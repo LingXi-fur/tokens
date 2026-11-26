@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from tokens_cli import config, outcomes, tasks
+from tokens_cli import config, outcomes, readers, tasks
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 
@@ -255,3 +255,195 @@ class TasksTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(block["available"])
+
+    def test_opencode_reasoning_aligned_no_mismatch_and_real_diff_reported(self):
+        # OpenCode stores output + reasoning in record["output"] while atb omits
+        # reasoning (and nested cache in segmented events).  Reasoning here is
+        # 50% of input + pure_output, well above 5%, yet must not mismatch.
+        aligned_rec = {
+            "source": "opencode", "ts": "2026-11-19T10:05:00Z",
+            "date": "2026-11-19", "model": "deepseek-v4-pro",
+            "input": 1000, "output": 1200,  # 200 pure output + 1000 reasoning
+            "cache_read": 50000, "cache_write": 0, "total": 52200,
+            "session": "ses_oc_1", "cwd": "/synthetic/repo",
+            "billing": readers._opencode_billing({
+                "input": 1000, "output": 200, "reasoning": 1000,
+                "cache_read": 50000, "cache_write": 0,
+            }),
+        }
+        # session_v2-style segment (atb reports cache_read/cache_write too,
+        # still without reasoning).
+        full_rec = {
+            "source": "opencode", "ts": "2026-11-19T11:05:00Z",
+            "date": "2026-11-19", "model": "deepseek-v4-pro",
+            "input": 2000, "output": 1500,  # 500 pure output + 1000 reasoning
+            "cache_read": 8000, "cache_write": 100, "total": 11600,
+            "session": "ses_oc_2", "cwd": "/synthetic/repo",
+            "billing": readers._opencode_billing({
+                "input": 2000, "output": 500, "reasoning": 1000,
+                "cache_read": 8000, "cache_write": 100,
+            }),
+        }
+        # Genuine 10% discrepancy after stripping reasoning must still report.
+        real_diff_rec = {
+            "source": "opencode", "ts": "2026-11-19T12:05:00Z",
+            "date": "2026-11-19", "model": "deepseek-v4-pro",
+            "input": 1100, "output": 1220,  # 220 pure output + 1000 reasoning
+            "cache_read": 5000, "cache_write": 0, "total": 7320,
+            "session": "ses_oc_3", "cwd": "/synthetic/repo",
+            "billing": readers._opencode_billing({
+                "input": 1100, "output": 220, "reasoning": 1000,
+                "cache_read": 5000, "cache_write": 0,
+            }),
+        }
+        self.fake_command(export([
+            task("T1", "opencode", [
+                segment("opencode", "ses_oc_1", "2026-11-19T10:00:00Z",
+                        "2026-11-19T10:10:00Z",
+                        usage={"input": 1000, "output": 200, "total": 1200}),
+            ]),
+            task("T2", "opencode", [
+                segment("opencode", "ses_oc_2", "2026-11-19T11:00:00Z",
+                        "2026-11-19T11:10:00Z",
+                        usage={"input": 2000, "output": 500,
+                               "cache_read": 8000, "cache_write": 100,
+                               "total": 10600}),
+            ]),
+            task("T3", "opencode", [
+                segment("opencode", "ses_oc_3", "2026-11-19T12:00:00Z",
+                        "2026-11-19T12:10:00Z",
+                        usage={"input": 1000, "output": 200, "total": 1200}),
+            ]),
+        ]))
+        block, reasons = self.build([aligned_rec, full_rec, real_diff_rec])
+        rows = {row["id"]: row for row in block["tasks"]}
+        # Alignment must not alter task token totals (reasoning stays counted).
+        self.assertEqual(52200, rows["T1"]["tokens"])
+        self.assertEqual(11600, rows["T2"]["tokens"])
+        self.assertEqual(7320, rows["T3"]["tokens"])
+        self.assertEqual(1, reasons["atb_usage_mismatch"])
+
+    def test_gemini_thoughts_and_native_total_alignment(self):
+        # Case A: atb passes native tokens.total (includes thoughts + tool).
+        rec_native = {
+            "source": "gemini", "ts": "2026-11-19T10:05:00Z",
+            "date": "2026-11-19", "model": "gemini-2.5-pro",
+            "input": 1000, "output": 900,  # 300 output + 600 thoughts
+            "cache_read": 4000, "cache_write": 0, "total": 6100,  # +200 tool
+            "session": "gem_1", "cwd": "/synthetic/repo",
+            "billing": readers._gemini_billing({
+                "input": 1000, "output": 300, "cached": 4000,
+                "thoughts": 600, "tool": 200, "total": 6100,
+            }),
+        }
+        # Case B: atb omits raw total so usage.total == input + pure_output + cache_read,
+        # even when tool > 0 marks billing uncertain (raw.output still available).
+        rec_sum = {
+            "source": "gemini", "ts": "2026-11-19T11:05:00Z",
+            "date": "2026-11-19", "model": "gemini-2.5-pro",
+            "input": 1000, "output": 900,
+            "cache_read": 4000, "cache_write": 0, "total": 6100,
+            "session": "gem_2", "cwd": "/synthetic/repo",
+            "billing": readers._gemini_billing({
+                "input": 1000, "output": 300, "cached": 4000,
+                "thoughts": 600, "tool": 200, "total": 6100,
+            }),
+        }
+        # Case C: real 10% total mismatch must still report.
+        rec_bad = dict(rec_native, ts="2026-11-19T12:05:00Z", session="gem_3",
+                       total=6800)
+        self.fake_command(export([
+            task("T1", "gemini", [
+                segment("gemini-cli", "gem_1", "2026-11-19T10:00:00Z",
+                        "2026-11-19T10:10:00Z",
+                        usage={"input": 1000, "output": 300,
+                               "cache_read": 4000, "total": 6100}),
+            ]),
+            task("T2", "gemini", [
+                segment("gemini-cli", "gem_2", "2026-11-19T11:00:00Z",
+                        "2026-11-19T11:10:00Z",
+                        usage={"input": 1000, "output": 300,
+                               "cache_read": 4000, "total": 5300}),
+            ]),
+            task("T3", "gemini", [
+                segment("gemini-cli", "gem_3", "2026-11-19T12:00:00Z",
+                        "2026-11-19T12:10:00Z",
+                        usage={"input": 1000, "output": 300,
+                               "cache_read": 4000, "total": 6100}),
+            ]),
+        ]))
+        _, reasons = self.build([rec_native, rec_sum, rec_bad])
+        self.assertEqual(1, reasons["atb_usage_mismatch"])
+
+    def test_codex_cached_input_double_count_and_fixed_total(self):
+        # Codex native input_tokens (10000) includes cached_input_tokens (9000);
+        # tokens sets record["total"] = input + output = 10500.
+        codex_billing = readers._codex_billing({
+            "input_tokens": 10000, "output_tokens": 500,
+            "cached_input_tokens": 9000, "reasoning_output_tokens": 100,
+            "total_tokens": 10500,
+        })
+        def codex_rec(sid, ts, total=10500, inp=10000, outp=500, cached=9000):
+            return {
+                "source": "codex", "ts": ts, "date": ts[:10],
+                "model": "gpt-5.6-sol", "input": inp, "output": outp,
+                "cache_read": cached, "cache_write": 0, "total": total,
+                "session": None, "native_session": sid, "cwd": "/synthetic/repo",
+                "billing": codex_billing,
+            }
+
+        self.fake_command(export([
+            # Current atb codex adapter: total = input + output + cache_read = 19500.
+            task("T1", "codex", [
+                segment("codex", "cx_1", "2026-11-19T10:00:00Z",
+                        "2026-11-19T10:10:00Z",
+                        usage={"input": 10000, "output": 500,
+                               "cache_read": 9000, "cache_write": 0,
+                               "total": 19500}),
+            ]),
+            # Fixed atb codex adapter: total = input + output = 10500 (no double count).
+            task("T2", "codex", [
+                segment("codex", "cx_2", "2026-11-19T11:00:00Z",
+                        "2026-11-19T11:10:00Z",
+                        usage={"input": 10000, "output": 500,
+                               "cache_read": 9000, "cache_write": 0,
+                               "total": 10500}),
+            ]),
+            # Genuine 6% discrepancy must still trigger the 5% guard.
+            task("T3", "codex", [
+                segment("codex", "cx_3", "2026-11-19T12:00:00Z",
+                        "2026-11-19T12:10:00Z",
+                        usage={"input": 10000, "output": 500,
+                               "cache_read": 9000, "cache_write": 0,
+                               "total": 19500}),
+            ]),
+        ]))
+        records = [
+            codex_rec("cx_1", "2026-11-19T10:05:00Z"),
+            codex_rec("cx_2", "2026-11-19T11:05:00Z"),
+            codex_rec("cx_3", "2026-11-19T12:05:00Z", total=11200, inp=10700,
+                      cached=9500),
+        ]
+        _, reasons = self.build(records)
+        self.assertEqual(1, reasons["atb_usage_mismatch"])
+
+    def test_five_percent_threshold_stays_strict(self):
+        # 5% exact does not trigger; 6% triggers.
+        self.fake_command(export([
+            task("T1", "claude", [
+                segment("claude-code", "c1", "2026-11-19T10:00:00Z",
+                        "2026-11-19T10:10:00Z",
+                        usage={"input": 600, "output": 400, "total": 1000}),
+            ]),
+            task("T2", "claude", [
+                segment("claude-code", "c2", "2026-11-19T11:00:00Z",
+                        "2026-11-19T11:10:00Z",
+                        usage={"input": 600, "output": 400, "total": 1000}),
+            ]),
+        ]))
+        records = [
+            record("c1", "2026-11-19T10:05:00Z", total=1050, parts=(650, 400, 0, 0, 0)),
+            record("c2", "2026-11-19T11:05:00Z", total=1060, parts=(660, 400, 0, 0, 0)),
+        ]
+        _, reasons = self.build(records)
+        self.assertEqual(1, reasons["atb_usage_mismatch"])

@@ -23,7 +23,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from . import config, outcomes, sources as source_registry
+from . import config, outcomes, readers, sources as source_registry
 
 TASKS_SCHEMA = 1
 ATB_TIMEOUT_SECONDS = 120
@@ -299,6 +299,96 @@ def _assign_segment(at, ordered, starts):
     return None
 
 
+def _non_negative_int(value):
+    return (value if isinstance(value, int) and not isinstance(value, bool)
+            and value >= 0 else None)
+
+
+def _pure_output(record):
+    """Output tokens without reasoning/thoughts when billing records them.
+
+    For OpenCode (``readers.py:opencode_parse_state``) and Gemini CLI
+    (``readers.py:gemini_parse_state``), ``record["output"]`` stores
+    ``output + reasoning`` (or ``output + thoughts``) to keep generation totals
+    consistent, while ``billing.parts[1]`` (when certain) and
+    ``billing.raw["output"]`` preserve the raw output without reasoning.
+    ``atb``'s OpenCode and Gemini adapters emit raw output without reasoning
+    in ``usage["output"]``; comparing ``record["output"]`` directly would flag
+    any segment where reasoning exceeds 5% of ``input + output``.
+    """
+    parts, uncertain = readers.billing_view(record)
+    if not uncertain:
+        return parts[1]
+    billing = record.get("billing")
+    if isinstance(billing, dict):
+        raw = billing.get("raw")
+        if isinstance(raw, dict):
+            value = _non_negative_int(raw.get("output"))
+            if value is not None:
+                return value
+    return _non_negative_int(record.get("output")) or 0
+
+
+def _comparable_usage(adapter, rows, usage):
+    """Align tokens record components to the adapter's ``atb`` usage contract.
+
+    Returns ``(comparable, expected)`` or ``(None, None)`` when ``atb`` did not
+    report a positive ``total``.  Conversion rules follow both codebases:
+
+    - ``claude-code``: ``atb`` and ``tokens`` share identical definitions for
+      ``input``, ``output``, ``cache_read``, ``cache_write``, and ``total``.
+    - ``opencode``: ``atb`` omits ``reasoning`` (and in event-segmented mode
+      omits nested ``tokens.cache``), so ``output`` is compared against
+      ``_pure_output`` (excluding ``reasoning``) and only the components ``atb``
+      actually reported are summed.
+    - ``gemini-cli``: ``atb`` puts raw ``tokens.output`` (excluding
+      ``thoughts``) into ``usage["output"]``, but passes raw ``tokens.total``
+      (which includes ``thoughts`` and ``tool``) into ``usage["total"]`` when
+      present.  When ``usage["total"]`` equals the sum of reported components,
+      compare with ``_pure_output``; otherwise compare raw ``record["total"]``.
+    - ``codex``: ``tokens`` keeps native ``input_tokens`` (which includes
+      ``cached_input_tokens``) in ``record["input"]`` and sets
+      ``record["total"] = input_tokens + output_tokens``.  ``atb``'s Codex
+      adapter currently passes the same native ``input_tokens`` and
+      ``cached_input_tokens`` into ``finish_usage`` without ``total``, summing
+      all reported components (double-counting ``cache_read`` in ``total``).
+      Compare the sum of reported raw components when ``expected`` equals their
+      sum, and fall back to ``record["total"]`` when ``expected`` differs (for
+      example if ``atb`` reports the non-double-counted native total).
+    """
+    if not isinstance(usage, dict):
+        return None, None
+    expected = _non_negative_int(usage.get("total"))
+    if not expected:
+        return None, None
+    reported = [part for part in ("input", "output", "cache_read", "cache_write")
+                if _non_negative_int(usage.get(part)) is not None]
+    reported_sum = sum(usage[part] for part in reported)
+
+    segment_total = 0
+    for record in rows:
+        value = _non_negative_int(record.get("total"))
+        if value is not None:
+            segment_total += value
+    if not reported:
+        return segment_total, expected
+
+    if adapter in ("gemini-cli", "codex") and expected != reported_sum:
+        return segment_total, expected
+
+    strip_reasoning = adapter in ("opencode", "gemini-cli")
+    components = Counter()
+    for record in rows:
+        for part in reported:
+            if part == "output" and strip_reasoning:
+                components[part] += _pure_output(record)
+            else:
+                value = _non_negative_int(record.get(part))
+                if value is not None:
+                    components[part] += value
+    return sum(components[part] for part in reported), expected
+
+
 def _match(exports, index, rates_table):
     tasks_by_id, evidence = [], Counter()
     mismatch = 0
@@ -364,33 +454,15 @@ def _match(exports, index, rates_table):
             if not rows:
                 continue
             matched_segments += 1
-            segment_total = 0
-            components = Counter()
             for record in rows:
                 tokens += record.get("total", 0) or 0
-                segment_total += record.get("total", 0) or 0
-                for part in ("input", "output", "cache_read", "cache_write"):
-                    value = record.get(part)
-                    if isinstance(value, int) and not isinstance(value, bool) \
-                            and value >= 0:
-                        components[part] += value
                 priced = _price(record, rates_table)
                 if priced is not None:
                     cost += priced
-            usage = segment.get("usage")
-            expected = usage.get("total") if isinstance(usage, dict) else None
-            if isinstance(expected, int) and expected > 0:
-                # atb adapters expose different component sets (for example
-                # OpenCode omits cache reads).  Compare like for like against
-                # the components atb actually reported, instead of treating a
-                # definitional difference as a usage mismatch.
-                reported = [part for part in ("input", "output", "cache_read",
-                                              "cache_write")
-                            if part in usage]
-                comparable = (sum(components[part] for part in reported)
-                              if reported else segment_total)
-                if abs(comparable - expected) > 0.05 * max(1, expected):
-                    mismatch += 1
+            comparable, expected = _comparable_usage(
+                segment.get("adapter"), rows, segment.get("usage"))
+            if expected is not None and abs(comparable - expected) > 0.05 * max(1, expected):
+                mismatch += 1
         tasks.append({
             "repo": repo,
             "id": task.get("id"),
