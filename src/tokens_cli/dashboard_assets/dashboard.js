@@ -3800,8 +3800,12 @@ function renderValueComparison(){
       const low=!!row.low_sample;
       const per=Number(row.settled_cost)>0?valueNum(row.retained_per_dollar,1):'—';
       const badge=low?' <span class=value-badge>'+(en?'low sample':'样本少')+'</span>':'';
+      const aliases=valueMode==='source'||!Array.isArray(row.aliases)?[]:row.aliases.filter(a=>typeof a==='string'&&a);
+      const merged=aliases.length?(en?'Includes other spellings of the same model: ':'包含同一模型的其他写法：')+aliases.join(', '):'';
+      const cellTitle=merged?tooltip+'\n'+merged:tooltip;
+      const mergedMark=aliases.length?' <span class=value-merged data-aliases="'+esc(aliases.join(', '))+'">+'+aliases.length+'</span>':'';
       return '<tr'+(low?' class=value-low':'')+'>'
-        +'<td title="'+esc(tooltip)+'">'+esc(name)+badge+'</td>'
+        +'<td title="'+esc(cellTitle)+'">'+esc(name)+mergedMark+badge+'</td>'
         +'<td class=num>'+fmt(row.sessions)+'</td>'
         +'<td class=num>'+valueMoney(row.cost)+'</td>'
         +'<td class=num>'+valueNum(row.commits)+'</td>'

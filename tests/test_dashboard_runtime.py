@@ -587,6 +587,34 @@ class DashboardRuntimeTests(unittest.TestCase):
         finally:
             context.close()
 
+    def test_value_comparison_lists_merged_spellings_on_hover(self):
+        context, page, page_errors, console_errors = self.new_page()
+        try:
+            page.evaluate("""() => {
+              DATA.outcomes.models=[
+                {model:'glm-5.3-flash',aliases:['zhipu/glm-5.3-flash'],sessions:4,cost:5,
+                 settled_cost:5,commits:2,added:100,surviving:80,pending_added:0,
+                 rework_tax:0,retained_per_dollar:16,low_sample:false},
+                {model:'gemini-2.5-pro',sessions:3,cost:4,settled_cost:4,commits:1,
+                 added:50,surviving:40,pending_added:0,rework_tax:0,
+                 retained_per_dollar:10,low_sample:false}];
+              lazyState.value=Object.assign({},lazyState.value,{visible:true,rendered:true});
+              renderValueComparison();
+            }""")
+            first = page.locator("#value-tbody tr").nth(0).locator("td").nth(0)
+            self.assertIn("zhipu/glm-5.3-flash", first.get_attribute("title"))
+            self.assertIn("+1", first.inner_text())
+            # rows without aliases (older payloads) render unchanged
+            second = page.locator("#value-tbody tr").nth(1).locator("td").nth(0)
+            self.assertNotIn("+", second.inner_text())
+            page.evaluate("() => applyLanguage('en')")
+            page.evaluate("() => renderValueComparison()")
+            title = page.locator("#value-tbody tr").nth(0).locator("td").nth(0).get_attribute("title")
+            self.assertIn("other spellings", title)
+            self.assertEqual([], page_errors + console_errors)
+        finally:
+            context.close()
+
     def test_brief_names_best_value_only_with_two_ranked_models(self):
         context, page, page_errors, console_errors = self.new_page()
         try:

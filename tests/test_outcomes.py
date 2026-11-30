@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -572,8 +573,50 @@ class OutcomesTests(unittest.TestCase):
         }]
         block = self.build(records, since="2026-11-19", until="2026-11-19")
         row = block["models"][0]
-        self.assertEqual("claude-opus-5-5-medium", row["model"])
+        # #46: the by-model table groups the alias under its canonical name
+        # and lists the original spelling; pricing still uses the record.
+        self.assertEqual("claude-opus-5.5", row["model"])
+        self.assertEqual(["claude-opus-5-5-medium"], row["aliases"])
         self.assertAlmostEqual(24.0, row["cost"], places=2)
+
+    # ---- one row per model across spellings (#46) ---------------------------
+
+    def test_canonical_model_name_uses_only_alias_and_exact_prefix_rules(self):
+        name = outcomes.canonical_model_name
+        self.assertEqual("glm-5.3-flash", name("zhipu/glm-5.3-flash"))
+        self.assertEqual("claude-opus-5.5", name("claude-opus-5-5-medium"))
+        self.assertEqual("claude-opus-5.5", name("vendor/claude-opus-5-5-high"))
+        for unchanged in ("glm-5.3-flash", "zhipu/not-a-priced-model",
+                          "a/b/glm-5.3-flash", "GLM-5.3-FLASH",
+                          "glm-5.3-flash-20261101", "claude-opus-5-5-max",
+                          "", None):
+            self.assertEqual(unchanged, name(unchanged))
+
+    def test_spellings_of_one_model_share_a_row_and_rank_together(self):
+        records = []
+        for index, model in enumerate(("glm-5.3-flash", "zhipu/glm-5.3-flash",
+                                       "glm-5.3-flash", "zhipu/unpriced-x")):
+            records.append(_record(f"2026-11-1{index + 1}T09:00:00Z",
+                                   f"ses-{index}", None, model=model))
+        block = self.build(records, since="2026-11-10", until="2026-11-20")
+        rows = {row["model"]: row for row in block["models"]}
+        self.assertNotIn("zhipu/glm-5.3-flash", rows)
+        self.assertEqual(3, rows["glm-5.3-flash"]["sessions"])
+        self.assertEqual(["zhipu/glm-5.3-flash"], rows["glm-5.3-flash"]["aliases"])
+        # unpriced names keep their own row and are never folded
+        self.assertEqual([], rows["zhipu/unpriced-x"]["aliases"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            outcomes.print_report(block, lang="en")
+        self.assertIn("glm-5.3-flash includes zhipu/glm-5.3-flash", output.getvalue())
+
+    def test_canonical_model_tables_keep_their_own_names(self):
+        records = [_record("2026-11-12T09:00:00Z", "ses-1", None,
+                           model="zhipu/glm-5.3-flash")]
+        block = self.build(records, since="2026-11-10", until="2026-11-20",
+                           model_of=lambda record: "Model-A")
+        self.assertEqual(["Model-A"], [row["model"] for row in block["models"]])
+        self.assertEqual([], block["models"][0]["aliases"])
 
     def test_two_models_in_one_session_split_cost_and_output_by_spend(self):
         repo = _init_repo(self.root / "proj")

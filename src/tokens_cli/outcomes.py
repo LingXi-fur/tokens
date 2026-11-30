@@ -90,6 +90,7 @@ def _reference_rates():
     if cache is not None:
         return cache
     rates = {}
+    aliases = {}
     try:
         path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
@@ -109,10 +110,37 @@ def _reference_rates():
                 alias, target = match.groups()
                 if target in rates:
                     rates[alias] = rates[target]
+                    aliases[alias] = target
     except OSError:
         pass
     _reference_rates._cache = rates
+    _reference_rates._aliases = aliases
     return rates
+
+
+def canonical_model_name(name):
+    """Name used to group the "by model" value table; never used for pricing.
+
+    Exactly two rules, both anchored on the reference price table:
+
+    * an explicit ``COST_ALIASES`` entry maps to its target
+      (``claude-opus-5-5-medium`` -> ``claude-opus-5.5``);
+    * ``<prefix>/<name>`` drops the provider prefix when ``<name>`` is an exact
+      reference name or alias (``zhipu/glm-5.3-flash`` -> ``glm-5.3-flash``).
+
+    Anything else is returned unchanged: no fuzzy matching, no date or case
+    folding.
+    """
+    if not isinstance(name, str) or not name:
+        return name
+    rates = _reference_rates()
+    aliases = getattr(_reference_rates, "_aliases", {})
+    if name in aliases:
+        return aliases[name]
+    _prefix, slash, tail = name.partition("/")
+    if slash and tail and "/" not in tail and tail in rates:
+        return aliases.get(tail, tail)
+    return name
 
 
 def _extra_emails():
@@ -671,7 +699,7 @@ def _session_windows(records, rates_table, reasons, model_of=None):
         window["source_tokens"][source] = (
             window["source_tokens"].get(source, 0) + total)
         model = (model_of(record) if model_of is not None
-                 else record.get("model"))
+                 else canonical_model_name(record.get("model")))
         if model:
             window["models"][model] = window["models"].get(model, 0) + total
         parts, rates = _model_rates(record, rates_table)
@@ -746,7 +774,9 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
     }
     cache = _load_outcomes_cache(reasons)
     sessions = None
-    model_key = "canon" if model_of is not None else "raw"
+    # "raw" sessions group by canonical_model_name; the key changed when
+    # that grouping was introduced so older cached windows are not reused.
+    model_key = "canon" if model_of is not None else "raw-c1"
     if records_key:
         summary = cache["sessions"].get(f"{records_key}\0{model_key}")
         if summary is not None:
@@ -1120,9 +1150,17 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         row["added"] = round(row["added"], 3)
         row["surviving"] = round(row["surviving"], 3)
         row["pending_added"] = round(row["pending_added"], 3)
+    merged = {}
+    if model_of is None:
+        names = {record.get("model") for record in records
+                 if isinstance(record, dict)}
+        for name in names:
+            canonical = canonical_model_name(name)
+            if name and canonical != name:
+                merged.setdefault(canonical, set()).add(name)
     block["models"] = [
-        dict(row, model=label) for label, row in sorted(per_model.items(),
-                                                        key=_value_sort)
+        dict(row, model=label, aliases=sorted(merged.get(label, ())))
+        for label, row in sorted(per_model.items(), key=_value_sort)
     ]
     block["sources"] = [
         dict(row, source=label) for label, row in sorted(per_source.items(),
@@ -1227,6 +1265,7 @@ _STATUS_TEXT = {
         "value_per_dollar": "每 $1 留存行",
         "value_tax": "返工税",
         "value_low_sample": "* 样本少（少于 3 个会话或已定案花费低于 $1），不参与排名",
+        "value_merged": "{name} 包含 {aliases}（同一模型的不同写法，按同一行统计）",
         "value_alloc": "提交与行数按会话内花费占比分摊；手工提交不计入；同一会话可出现在多行。",
         "value_empty": "该范围没有可统计的模型或工具产出。",
         "tasks_title": "按 agent（来自 atb）",
@@ -1283,6 +1322,7 @@ _STATUS_TEXT = {
         "value_per_dollar": "Kept / $1",
         "value_tax": "Rework",
         "value_low_sample": "* low sample (fewer than 3 sessions or under $1 settled spend); not ranked",
+        "value_merged": "{name} includes {aliases} (other spellings of the same model, counted as one row)",
         "value_alloc": "Commits and lines are allocated by spend share inside each session; manual commits are excluded; one session can appear in several rows.",
         "value_empty": "No measurable models or tools in this range.",
         "tasks_title": "By agent (from atb)",
@@ -1364,6 +1404,11 @@ def _print_value_table(rows, title, text, key):
     print(text["value_alloc"])
     if low_sample:
         print(text["value_low_sample"])
+    for row in rows:
+        aliases = row.get("aliases") or []
+        if aliases:
+            print(text["value_merged"].format(
+                name=row[key], aliases=", ".join(aliases)))
 
 
 def _clip_path(path, width):

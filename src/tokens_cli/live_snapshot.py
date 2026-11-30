@@ -479,7 +479,7 @@ _VALUE_FIELDS = (
     "surviving", "pending_added", "rework_tax", "retained_per_dollar",
     "low_sample",
 )
-_OUTCOMES_MODEL = frozenset(("model",) + _VALUE_FIELDS)
+_OUTCOMES_MODEL = frozenset(("model", "aliases") + _VALUE_FIELDS)
 _OUTCOMES_SOURCE = frozenset(("source",) + _VALUE_FIELDS)
 _OUTCOMES_NO_COMMIT = frozenset((
     "session", "project", "repo", "cost", "tokens", "duration_min",
@@ -664,8 +664,13 @@ def _outcomes_shape(outcomes):
             _require(type(row) is dict and set(row) == row_shape)
             _require(type(row[label]) is str and 0 < len(row[label]) <= 4096)
             _require(type(row["low_sample"]) is bool)
+            if key == "models":
+                aliases = row["aliases"]
+                _require(type(aliases) is list and len(aliases) <= 64)
+                _require(all(type(name) is str and 0 < len(name) <= 4096
+                             for name in aliases))
             for field, value in row.items():
-                if field not in (label, "low_sample"):
+                if field not in (label, "low_sample", "aliases"):
                     _require(type(value) in (int, float) and value >= 0)
     for row in outcomes["no_commit_sessions"]:
         _require(type(row) is dict and set(row) == _OUTCOMES_NO_COMMIT)

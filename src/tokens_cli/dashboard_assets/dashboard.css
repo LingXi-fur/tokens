@@ -1117,6 +1117,7 @@ section.dig.dig-collapsed .dig-chev{color:var(--faint)}
 .value-foot{margin:8px 0 0;color:var(--faint);font-size:11px;line-height:1.45}
 .value-table td.value-low,.value-table tr.value-low td{color:var(--faint)}
 .value-badge{display:inline-block;margin-left:6px;padding:1px 6px;border:1px solid var(--border-2);border-radius:999px;color:var(--faint);font-size:10px;vertical-align:1px;white-space:nowrap}
+.value-merged{display:inline-block;margin-left:6px;color:var(--faint);font-size:10px;vertical-align:1px;cursor:help}
 
 /* HUD 额度燃尽预测（#41） */
 .hud-quota{display:grid;gap:8px;margin:10px 0 0;padding-top:10px;border-top:1px solid var(--chrome-brd)}
