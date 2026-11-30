@@ -553,7 +553,8 @@ class OutcomesTests(unittest.TestCase):
         rates = outcomes._reference_rates()
         self.assertEqual(rates["claude-opus-5.5"],
                          rates["claude-opus-5-5-medium"])
-        for unknown in ("claude-opus-5-5-max", "claude-opus-5-6-medium"):
+        for unknown in ("claude-opus-5-5-max", "claude-opus-5-6-medium",
+                        "gemini-4-hydrogen-tiered-high"):
             self.assertNotIn(unknown, rates)
         records = [{
             "source": "antigravity", "ts": "2026-11-19T10:00:00Z",
@@ -589,6 +590,7 @@ class OutcomesTests(unittest.TestCase):
         for unchanged in ("glm-5.3-flash", "zhipu/not-a-priced-model",
                           "a/b/glm-5.3-flash", "GLM-5.3-FLASH",
                           "glm-5.3-flash-20261101", "claude-opus-5-5-max",
+                          "gemini-4-hydrogen-tiered-high",
                           "", None):
             self.assertEqual(unchanged, name(unchanged))
 

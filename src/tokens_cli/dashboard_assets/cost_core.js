@@ -41,7 +41,10 @@ const COST_REFERENCE={
     /* Google Gemini：2026-11-19 对照 ai.google.dev/gemini-api/docs/pricing 的 Standard 付费档；
        官网“输出价含思考 token”，故 thoughts=输出价；缓存写官网只列按小时计的存储价，无法折成每百万 token，留空。
        官网未列出的精确名（gemini-3-pro-preview、gemini-3.8-flash-n、gemini-4-argon-trial 等）不入表、不猜价。
-       2026-11-25 复核：官网列出 gemini-4-argon / gemini-3.8-flash 基础名，但没有 -trial / -n 变体。 */
+       2026-11-25 复核：官网列出 gemini-4-argon / gemini-3.8-flash 基础名，但没有 -trial / -n 变体。
+       2026-11-30 复核 gemini-4-hydrogen-tiered-high（Antigravity 11-26 起出现）：价格页（现为 aistudio.google.com/docs/pricing）
+       只列 gemini-4-hydrogen，Standard 档不分上下文长度，全文没有 tiered；Antigravity Agent 文档也没有该变体或思考档位说明，
+       只写明按底层 Gemini 模型的标准价计费。后缀含义没有官方依据，不入表、不做别名。 */
     'gemini-4-neon':{vendor:'google',date:'2026-11-19',rates:['3','15','0.15','','15'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-4-hydrogen':{vendor:'google',date:'2026-11-19',rates:['1.50','7.50','0.075','','7.50'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-2.5-pro':{vendor:'google',date:'2026-11-19',rates:['1.25','10','0.125','','10'],tier:'Standard Paid ≤200K 上下文档（>200K 为输入 $2.50／输出 $15／缓存读 $0.25）；输出价含思考 token；缓存存储 $4.50/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.8-flash 计价'},
