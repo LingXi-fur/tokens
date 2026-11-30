@@ -14,6 +14,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - The documentation site (English and Chinese) now covers 0.3.0: installing the GitHub Release wheel, `tokens outcomes`, the daily briefing, model comparison, the HUD quota rows, and what outcomes reads locally. (#43)
 - The atb usage check compares each adapter on its own definitions: OpenCode and Gemini output is compared without reasoning/thoughts, and Codex follows whichever total atb reports. On real data the 28 `atb_usage_mismatch` segments were all OpenCode reasoning and drop to 0; task costs and token totals are unchanged, and the 5% threshold stays. (#44)
 - The documentation site also covers task cost from agent-taskboard (`TOKENS_ATB_CMD`, `TOKENS_ATB_REPOS`, reason codes, the dashboard card) and Antigravity alias pricing. (#45)
+- The by-model value table (`tokens outcomes` and the dashboard's model comparison) counts spellings of one model as one row. Only two rules merge names: an explicit `COST_ALIASES` entry (`claude-opus-5-5-medium` → `claude-opus-5.5`), and a `<prefix>/<name>` whose `<name>` is an exact reference price name (`zhipu/glm-5.3-flash` → `glm-5.3-flash`); nothing is fuzzy-matched. Merged rows list the original names in `aliases`, in a terminal footnote and on hover, and low-sample flags and rankings use the merged row. Pricing still uses each record's own name; anonymized reports keep their own model identities. (#46)
 
 ### Fixed
 
