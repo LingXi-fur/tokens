@@ -12,6 +12,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Antigravity's Claude names `claude-opus-5-5-low` / `-medium` / `-high` are explicit aliases of the official `claude-opus-5.5` reference rate (thinking tiers do not change the price) in both the dashboard and `tokens outcomes`; the original name stays visible and the estimate is labelled. `gemini-4-argon-trial` and `gemini-3.8-flash-n` were re-checked against Google's pricing page, which lists only the base names, so they stay pending instead of guessed. A check on real data confirmed Antigravity thinking tokens are already included in output. (#42)
 - The documentation site (English and Chinese) now covers 0.3.0: installing the GitHub Release wheel, `tokens outcomes`, the daily briefing, model comparison, the HUD quota rows, and what outcomes reads locally. (#43)
+- The atb usage check compares each adapter on its own definitions: OpenCode and Gemini output is compared without reasoning/thoughts, and Codex follows whichever total atb reports. On real data the 28 `atb_usage_mismatch` segments were all OpenCode reasoning and drop to 0; task costs and token totals are unchanged, and the 5% threshold stays. (#44)
+- The documentation site also covers task cost from agent-taskboard (`TOKENS_ATB_CMD`, `TOKENS_ATB_REPOS`, reason codes, the dashboard card) and Antigravity alias pricing. (#45)
+
+### Fixed
+
+- `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 
 ## [0.3.0] - 2026-11-25
 
