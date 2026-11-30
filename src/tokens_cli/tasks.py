@@ -45,6 +45,12 @@ _LOCK = threading.Lock()
 # cached, so ``tokens serve`` can rebuild its snapshot right away instead of
 # showing "refreshing" until the next scheduled scan.
 _LISTENERS = []
+# Bumped after every finished background export, and the repositories the
+# last build looked at.  ``refresh_signature`` folds both into the live
+# dashboard's change check, so a finished export or a changed `.taskboard/`
+# forces a rebuild even when no usage log changed.
+_GENERATION = 0
+_LAST_REPOS = ()
 
 
 def add_refresh_listener(callback):
@@ -57,6 +63,13 @@ def remove_refresh_listener(callback):
     with _LOCK:
         if callback in _LISTENERS:
             _LISTENERS.remove(callback)
+
+
+def refresh_signature():
+    """Hashable state that must trigger a rebuild when it changes."""
+    with _LOCK:
+        generation, repos = _GENERATION, _LAST_REPOS
+    return generation, tuple((repo, _taskboard_signature(repo)) for repo in repos)
 
 
 def _notify_listeners():
@@ -239,6 +252,7 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
             _RUNNING.add(repo)
 
             def work():
+                global _GENERATION
                 export, error = _run_export(repo)
                 data = _load_cache()
                 data["repos"][repo] = {
@@ -248,6 +262,7 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
                 _save_cache(data)
                 with _LOCK:
                     _RUNNING.discard(repo)
+                    _GENERATION += 1
                 _notify_listeners()
 
             threading.Thread(target=work, daemon=True).start()
@@ -539,7 +554,10 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
                 background=False):
     """(tasks block or None, reasons Counter) for the outcomes build."""
     reasons = Counter()
+    global _LAST_REPOS
     candidates = _candidate_repos(repos)
+    with _LOCK:
+        _LAST_REPOS = tuple(candidates)
     if not candidates:
         return None, reasons
     cache = _load_cache()

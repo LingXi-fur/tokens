@@ -286,7 +286,10 @@ class LiveDashboard:
                 # stat / read / build / encode all happen outside the state
                 # lock, and any failure here (not just OSError) is contained so
                 # the background loop can never die on a bad signature.
-                signature = self._file_signature()
+                # atb state rides along (#40): a finished background export
+                # or a changed `.taskboard/` must rebuild the task-cost block
+                # even when no usage log changed.
+                signature = (self._file_signature(), tasks_module.refresh_signature())
                 with self._lock:
                     unchanged = (not force and self._error is None
                                  and signature == self._signature and self._wire is not None)

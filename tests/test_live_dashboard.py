@@ -392,6 +392,20 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual(1, read_all.call_count)
         self.assertIsNotNone(dashboard.response()["wire"])
 
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
+    def test_changed_atb_state_rebuilds_with_unchanged_logs(self, read_all):
+        # #40: a finished background export (or an edited .taskboard/) must
+        # rebuild the task-cost block even though no usage log changed.
+        dashboard = live_dashboard.LiveDashboard(["claude"])
+        files = (("claude", "x", 1, 2),)
+        with mock.patch.object(dashboard, "_file_signature", return_value=files), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature",
+                           side_effect=[(0, ()), (0, ()), (1, ())]):
+            dashboard.refresh(force=True)
+            dashboard.refresh()
+            dashboard.refresh()
+        self.assertEqual(2, read_all.call_count)
+
     @mock.patch("tokens_cli.live_dashboard.readers.read_all")
     def test_failed_refresh_keeps_last_successful_snapshot(self, read_all):
         read_all.side_effect = [[], RuntimeError("private path should not escape")]
@@ -724,7 +738,8 @@ class LiveDashboardTests(unittest.TestCase):
         with mock.patch.object(dashboard, "_file_signature", return_value=signature):
             self.assertTrue(dashboard.refresh(force=True))
         self.assertTrue(dashboard.response()["has_snapshot"])
-        self.assertEqual(signature, dashboard._signature)
+        # The stored signature is (file signature, atb refresh signature).
+        self.assertEqual(signature, dashboard._signature[0])
 
     @mock.patch("tokens_cli.live_dashboard.readers.read_all")
     def test_anonymized_aliases_stay_stable_across_refreshes(self, read_all):

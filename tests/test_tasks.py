@@ -275,6 +275,26 @@ class TasksTests(unittest.TestCase):
         tasks.remove_refresh_listener(done.set)
         self.assertNotIn(done.set, tasks._LISTENERS)
 
+    def test_refresh_signature_tracks_exports_and_taskboard(self):
+        import os
+        import threading
+        self.fake_command(export([task("T1", "a", [
+            segment("claude-code", "s", "2026-11-19T10:00:00Z",
+                    "2026-11-19T10:10:00Z")])]), sleep=0.1)
+        done = threading.Event()
+        tasks.add_refresh_listener(done.set)
+        self.addCleanup(tasks.remove_refresh_listener, done.set)
+        self.build([record("s", "2026-11-19T10:05:00Z")], background=True)
+        before = tasks.refresh_signature()
+        self.assertEqual(1, len(before[1]), "the built repository is tracked")
+        self.assertTrue(done.wait(5))
+        after_export = tasks.refresh_signature()
+        self.assertNotEqual(before, after_export)
+        board = os.path.join(before[1][0][0], ".taskboard")
+        stamp = os.stat(board).st_mtime_ns + 5_000_000_000
+        os.utime(board, ns=(stamp, stamp))
+        self.assertNotEqual(after_export, tasks.refresh_signature())
+
     def test_opencode_reasoning_aligned_no_mismatch_and_real_diff_reported(self):
         # OpenCode stores output + reasoning in record["output"] while atb omits
         # reasoning (and nested cache in segmented events).  Reasoning here is
