@@ -256,6 +256,25 @@ class TasksTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(block["available"])
 
+    def test_finished_background_export_notifies_listeners(self):
+        import threading
+        self.fake_command(export([task("T1", "a", [
+            segment("claude-code", "s", "2026-11-19T10:00:00Z",
+                    "2026-11-19T10:10:00Z")])]), sleep=0.1)
+        done = threading.Event()
+        tasks.add_refresh_listener(done.set)
+        self.addCleanup(tasks.remove_refresh_listener, done.set)
+        block, _ = self.build([record("s", "2026-11-19T10:05:00Z")],
+                              background=True)
+        self.assertTrue(block["loading"])
+        self.assertTrue(done.wait(5), "serve must be told the export is cached")
+        block, _ = self.build([record("s", "2026-11-19T10:05:00Z")],
+                              background=True)
+        self.assertTrue(block["available"])
+        self.assertFalse(block["loading"])
+        tasks.remove_refresh_listener(done.set)
+        self.assertNotIn(done.set, tasks._LISTENERS)
+
     def test_opencode_reasoning_aligned_no_mismatch_and_real_diff_reported(self):
         # OpenCode stores output + reasoning in record["output"] while atb omits
         # reasoning (and nested cache in segmented events).  Reasoning here is

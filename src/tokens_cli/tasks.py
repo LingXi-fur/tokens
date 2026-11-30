@@ -41,6 +41,32 @@ BASIS_KINDS = ("worktree", "command", "time_window")
 
 _RUNNING = set()
 _LOCK = threading.Lock()
+# Called (without arguments) after a background export finished and was
+# cached, so ``tokens serve`` can rebuild its snapshot right away instead of
+# showing "refreshing" until the next scheduled scan.
+_LISTENERS = []
+
+
+def add_refresh_listener(callback):
+    with _LOCK:
+        if callback not in _LISTENERS:
+            _LISTENERS.append(callback)
+
+
+def remove_refresh_listener(callback):
+    with _LOCK:
+        if callback in _LISTENERS:
+            _LISTENERS.remove(callback)
+
+
+def _notify_listeners():
+    with _LOCK:
+        listeners = list(_LISTENERS)
+    for callback in listeners:
+        try:
+            callback()
+        except Exception:
+            pass
 
 
 def _cache_path():
@@ -222,6 +248,7 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
                 _save_cache(data)
                 with _LOCK:
                     _RUNNING.discard(repo)
+                _notify_listeners()
 
             threading.Thread(target=work, daemon=True).start()
     stale = entry.get("export") if isinstance(entry, dict) else None

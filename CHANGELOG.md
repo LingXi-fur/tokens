@@ -20,6 +20,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
+- `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, instead of waiting a full scan interval; the task-cost card no longer stays on "refreshing atb in the background" until the next scan. (#40)
 
 ## [0.3.0] - 2026-11-25
 

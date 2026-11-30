@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from . import dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
+from . import tasks as tasks_module
 
 
 _SCAN_FAILED_ERROR = (
@@ -126,6 +127,10 @@ class LiveDashboard:
         self._lock = threading.Lock()
         self._work_lock = threading.Lock()
         self._stop_event = threading.Event()
+        # Set by stop() and by a finished background atb export (#40): the
+        # scan loop wakes early so the task-cost block does not stay in its
+        # "refreshing" state for a whole interval.
+        self._wake_event = threading.Event()
         self._scan_thread = None
         # Render shell for the very first page before any real scan succeeded.
         # Built with explicit empty records and an explicit empty title map, so
@@ -182,6 +187,8 @@ class LiveDashboard:
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
+        tasks_module.add_refresh_listener(self._wake_event.set)
         self._scan_thread = threading.Thread(
             target=self._scan_loop,
             args=(float(interval),),
@@ -198,6 +205,8 @@ class LiveDashboard:
         another scan once the in-flight one returns.
         """
         self._stop_event.set()
+        self._wake_event.set()
+        tasks_module.remove_refresh_listener(self._wake_event.set)
         thread = self._scan_thread
         if thread is not None:
             thread.join(timeout)
@@ -209,8 +218,8 @@ class LiveDashboard:
     def _scan_loop(self, interval):
         while not self._stop_event.is_set():
             self.refresh()
-            if self._stop_event.wait(interval):
-                break
+            self._wake_event.wait(interval)
+            self._wake_event.clear()
 
     # -- scanning -------------------------------------------------------------
     def _file_signature(self):

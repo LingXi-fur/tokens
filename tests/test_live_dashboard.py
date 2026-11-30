@@ -60,6 +60,38 @@ class _FakeDashboard:
         }
 
 
+class ScanLoopWakeTests(unittest.TestCase):
+    """A finished atb export wakes the scan loop instead of waiting an interval."""
+
+    def test_wake_rescans_early_and_stop_exits(self):
+        holder = type("Holder", (), {})()
+        holder._stop_event = threading.Event()
+        holder._wake_event = threading.Event()
+        scans = []
+        second = threading.Event()
+
+        def refresh():
+            scans.append(time.monotonic())
+            if len(scans) >= 2:
+                second.set()
+
+        holder.refresh = refresh
+        thread = threading.Thread(
+            target=live_dashboard.LiveDashboard._scan_loop,
+            args=(holder, 3600.0), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not scans and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(1, len(scans))
+        holder._wake_event.set()
+        self.assertTrue(second.wait(5), "a wake must trigger a scan before the interval")
+        holder._stop_event.set()
+        holder._wake_event.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+
 class LiveDashboardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
