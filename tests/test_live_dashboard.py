@@ -91,6 +91,191 @@ class ScanLoopWakeTests(unittest.TestCase):
         thread.join(5)
         self.assertFalse(thread.is_alive())
 
+    @staticmethod
+    def _make_holder(refresh_fn):
+        holder = type("Holder", (), {})()
+        holder._stop_event = threading.Event()
+        holder._wake_event = threading.Event()
+        holder._lock = threading.Lock()
+        holder._signature = None
+        holder.refresh = refresh_fn
+        return holder
+
+    @staticmethod
+    def _stop_holder(holder, thread):
+        holder._stop_event.set()
+        holder._wake_event.set()
+        thread.join(5)
+
+    def test_default_taskboard_poll_interval_is_fifteen_seconds(self):
+        self.assertEqual(15, live_dashboard.TASKBOARD_POLL_SECONDS)
+
+    def test_taskboard_change_rescans_before_interval(self):
+        state = {"sig": (0, (("/repo", 100),))}
+        scans = []
+        first = threading.Event()
+        second = threading.Event()
+
+        def refresh():
+            with holder._lock:
+                holder._signature = ((), state["sig"])
+            scans.append(time.monotonic())
+            first.set()
+            if len(scans) >= 2:
+                second.set()
+
+        holder = self._make_holder(refresh)
+        holder._file_signature = mock.Mock(side_effect=AssertionError("must not stat logs while waiting"))
+        with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 0.02), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                  side_effect=lambda: state["sig"]):
+            thread = threading.Thread(
+                target=live_dashboard.LiveDashboard._scan_loop,
+                args=(holder, 3600.0), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(first.wait(5))
+                self.assertEqual(1, len(scans))
+                state["sig"] = (0, (("/repo", 200),))
+                self.assertTrue(second.wait(5), "a .taskboard/ change must trigger a scan before the interval")
+                holder._file_signature.assert_not_called()
+            finally:
+                self._stop_holder(holder, thread)
+        self.assertFalse(thread.is_alive())
+
+    def test_unchanged_taskboard_does_not_rescan_early(self):
+        for signature in ((0, (("/repo", 100),)), (0, ())):
+            with self.subTest(signature=signature):
+                scans = []
+                first = threading.Event()
+                polled = threading.Event()
+                poll_count = {"n": 0}
+                started_wait = {}
+
+                def refresh():
+                    with holder._lock:
+                        holder._signature = ((), signature)
+                    scans.append(time.monotonic())
+                    started_wait.setdefault("t", time.monotonic())
+                    first.set()
+
+                def refresh_sig():
+                    poll_count["n"] += 1
+                    if poll_count["n"] >= 4:
+                        polled.set()
+                    return signature
+
+                holder = self._make_holder(refresh)
+                with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 0.02), \
+                        mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                          side_effect=refresh_sig):
+                    thread = threading.Thread(
+                        target=live_dashboard.LiveDashboard._scan_loop,
+                        args=(holder, 3600.0), daemon=True)
+                    thread.start()
+                    try:
+                        self.assertTrue(first.wait(5))
+                        self.assertTrue(polled.wait(5))
+                        elapsed = time.monotonic() - started_wait["t"]
+                        self.assertGreaterEqual(elapsed, 0.04)
+                        self.assertEqual(1, len(scans))
+                    finally:
+                        self._stop_holder(holder, thread)
+                self.assertFalse(thread.is_alive())
+
+    def test_no_prior_signature_does_not_rescan_early(self):
+        scans = []
+        first = threading.Event()
+        calls = {"n": 0}
+
+        def refresh():
+            scans.append(time.monotonic())
+            first.set()
+
+        def changing_sig():
+            calls["n"] += 1
+            return (0, (("/repo", calls["n"]),))
+
+        holder = self._make_holder(refresh)
+        with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 0.02), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                  side_effect=changing_sig):
+            thread = threading.Thread(
+                target=live_dashboard.LiveDashboard._scan_loop,
+                args=(holder, 3600.0), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(first.wait(5))
+                time.sleep(0.08)
+                self.assertEqual(1, len(scans))
+            finally:
+                self._stop_holder(holder, thread)
+        self.assertFalse(thread.is_alive())
+
+    def test_taskboard_poll_exception_keeps_loop_alive(self):
+        scans = []
+        first = threading.Event()
+        second = threading.Event()
+        errored = threading.Event()
+        calls = {"n": 0}
+
+        def refresh():
+            with holder._lock:
+                holder._signature = ((), (0, (("/repo", 100),)))
+            scans.append(time.monotonic())
+            first.set()
+            if len(scans) >= 2:
+                second.set()
+
+        def flaky_sig():
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                if calls["n"] == 2:
+                    errored.set()
+                raise OSError("stat failed")
+            return (0, (("/repo", 200),))
+
+        holder = self._make_holder(refresh)
+        with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 0.02), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                  side_effect=flaky_sig):
+            thread = threading.Thread(
+                target=live_dashboard.LiveDashboard._scan_loop,
+                args=(holder, 3600.0), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(first.wait(5))
+                self.assertTrue(errored.wait(5))
+                self.assertTrue(thread.is_alive())
+                self.assertTrue(second.wait(5), "loop must survive refresh_signature errors and keep polling")
+            finally:
+                self._stop_holder(holder, thread)
+        self.assertFalse(thread.is_alive())
+
+    def test_stop_exits_immediately_during_taskboard_wait(self):
+        first = threading.Event()
+
+        def refresh():
+            with holder._lock:
+                holder._signature = ((), (0, (("/repo", 100),)))
+            first.set()
+
+        holder = self._make_holder(refresh)
+        with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 60.0), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                  return_value=(0, (("/repo", 100),))):
+            thread = threading.Thread(
+                target=live_dashboard.LiveDashboard._scan_loop,
+                args=(holder, 3600.0), daemon=True)
+            thread.start()
+            self.assertTrue(first.wait(5))
+            time.sleep(0.02)
+            started = time.monotonic()
+            self._stop_holder(holder, thread)
+            elapsed = time.monotonic() - started
+        self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 1.0)
+
 
 class LiveDashboardTests(unittest.TestCase):
     def setUp(self):
