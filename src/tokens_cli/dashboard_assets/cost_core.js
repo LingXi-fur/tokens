@@ -54,10 +54,11 @@ const COST_REFERENCE={
     'deepseek-v4-flash':{vendor:'deepseek',date:'2026-11-18',rates:['0.30','1.20','0.006','','1.20'],tier:'峰时基准（off-peak 五折；官网注明由 V4.1-Flash 按同价服务）；官网按输入、输出 token 总量计费，思考内容按输出计'},
     'deepseek-v4-pro':{vendor:'deepseek',date:'2026-11-18',rates:['1.32','3.96','0.044','','3.96'],tier:'峰时基准（off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计'},
     'deepseek-v4.1-flash':{vendor:'deepseek',date:'2026-11-18',rates:['0.30','1.20','0.006','','1.20'],tier:'峰时基准（即 deepseek-flash，DeepSeek-V4.1-Flash-1017；off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计'},
-    /* Z.ai GLM：2026-11-19 对照 docs.z.ai/guides/overview/pricing（USD／百万 token）。
+    /* Z.ai GLM：2026-11-19（glm-5.4 于 2026-12-02 核对）对照 docs.z.ai/guides/overview/pricing（USD／百万 token）。
        思考分量=输出价的依据：价目表无单独思考价，官方 Deep Thinking 文档
        （docs.z.ai/guides/capabilities/thinking.md）的响应示例把 reasoning_content
        计入 completion_tokens，usage 无单独思考字段，故按输出价计。 */
+    'glm-5.4':{vendor:'zai',date:'2026-12-02',rates:['1.40','4.40','0.26','0','4.40'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'glm-5.3':{vendor:'zai',date:'2026-11-19',rates:['1.40','4.40','0.26','0','4.40'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'glm-5.3-flash':{vendor:'zai',date:'2026-11-19',rates:['0.15','0.50','0.03','0','0.50'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'glm-5.3-flashx':{vendor:'zai',date:'2026-11-19',rates:['0.37','1.25','0.075','0','1.25'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
@@ -65,6 +66,7 @@ const COST_REFERENCE={
     'glm-5.1':{vendor:'zai',date:'2026-11-19',rates:['1.40','4.40','0.26','0','4.40'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'glm-5':{vendor:'zai',date:'2026-11-19',rates:['1','3.20','0.20','0','3.20'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     /* 直写 provider 前缀的记录（非 CCR hex 别名，如 zhipu/glm-5.3-flash）：同后端同价，精确名单独入表。 */
+    'zhipu/glm-5.4':{vendor:'zai',date:'2026-12-02',rates:['1.40','4.40','0.26','0','4.40'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'zhipu/glm-5.3':{vendor:'zai',date:'2026-11-19',rates:['1.40','4.40','0.26','0','4.40'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'zhipu/glm-5.3-flash':{vendor:'zai',date:'2026-11-19',rates:['0.15','0.50','0.03','0','0.50'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},
     'zhipu/glm-5.3-flashx':{vendor:'zai',date:'2026-11-19',rates:['0.37','1.25','0.075','0','1.25'],tier:'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计'},

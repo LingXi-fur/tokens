@@ -223,6 +223,11 @@ GLM_GEMINI_2026_11_19 = {
     "gemini-2.5-flash": ["0.30", "2.50", "0.03", "", "2.50"],
     "gemini-3-flash-preview": ["0.50", "3", "0.05", "", "3"],
 }
+# 2026-12-02 对照 Z.ai 官网核对的 GLM-5.4 条目（USD／百万 token；顺序同 COST_PARTS）。
+GLM_5_4_2026_12_02 = {
+    "glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
+    "zhipu/glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
+}
 # 官网未列出的精确名：保持待定价，不得出现在参考表里。
 UNLISTED_GEMINI = ["gemini-3-pro-preview", "gemini-3.8-flash-n", "gemini-4-argon-trial"]
 
@@ -640,11 +645,22 @@ class CostCoreContractTests(unittest.TestCase):
                 self.assertEqual("", entry["rates"][3], name)  # 官网只列按小时存储价，不折算
                 self.assertEqual(entry["rates"][1], entry["rates"][4], name)  # 输出价含思考 token
                 self.assertIn("Standard", entry["tier"], name)
+        for name, rates in GLM_5_4_2026_12_02.items():
+            entry = table["prices"][name]
+            self.assertEqual(rates, entry["rates"], name)
+            self.assertEqual("2026-12-02", entry["date"], name)
+            self.assertEqual(5, len(entry["rates"]), name)
+            for rate in entry["rates"]:
+                self.assertRegex(rate, r"^(|\d{1,12}(\.\d{1,6})?)$", name)
+            self.assertEqual("zai", entry["vendor"], name)
+            self.assertIn("Z.ai 国际美元价，非国内智谱同价", entry["tier"], name)
+            self.assertIn("缓存存储限时免费", entry["tier"], name)
+            self.assertEqual("0", entry["rates"][3], name)
         for name in UNLISTED_GEMINI:
             self.assertNotIn(name, table["prices"], name)
         # 所有 GLM / Gemini 条目都必须已在上表中逐一核对过，避免漏核
         audited = {k for k in table["prices"] if k.startswith(("glm", "zhipu/", "gemini"))}
-        self.assertEqual(set(GLM_GEMINI_2026_11_19), audited)
+        self.assertEqual(set(GLM_GEMINI_2026_11_19) | set(GLM_5_4_2026_12_02), audited)
 
     def test_official_pricing_2026_11_19_glm_gemini(self):
         view = self.result["views"]["official-pricing-2026-11-19-glm-gemini"]
