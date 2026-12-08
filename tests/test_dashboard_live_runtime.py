@@ -308,8 +308,22 @@ def _start_server(html):
             except OSError:
                 pass  # the page aborted this request (watchdog / cancel)
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    httpd.daemon_threads = True
+    class _Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            # Browsers drop idle keep-alive connections during teardown, which
+            # is a ConnectionResetError in readline(), not a test failure.  The
+            # default handler prints a traceback to sys.stderr; another test in
+            # the same process captures sys.stderr, so a lingering reset from an
+            # earlier browser test could fail it.
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                                ConnectionAbortedError)):
+                return
+            super().handle_error(request, client_address)
+
+    httpd = _Server(("127.0.0.1", 0), _Handler)
     # Small poll_interval so httpd.shutdown() returns promptly in cleanup.
     thread = threading.Thread(
         target=lambda: httpd.serve_forever(poll_interval=0.05), daemon=True)
