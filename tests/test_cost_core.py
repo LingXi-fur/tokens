@@ -670,6 +670,44 @@ class CostCoreContractTests(unittest.TestCase):
         # 合计：8.26 + 1.695 + 5.20 + 6.06 + 18.15 + 5.05 = $44.415
         self.assertEqual("BigInt:44415000000000", view["subtotal"])
 
+    def test_source_scope_filters_rows(self):
+        script = r'''
+const fs=require('fs'),vm=require('vm'),ctx={};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx,{filename:'cost_core.js'});
+const cost={
+  schema:1,
+  components:['input','output','cache_read','cache_write','thoughts'],
+  models:[
+    {source:'claude',model:'claude-sonnet-5.5',identity:'claude-sonnet-5.5',hidden:false},
+    {source:'codex',model:'claude-sonnet-5.5',identity:'claude-sonnet-5.5',hidden:false},
+  ],
+  rows:[
+    ['2026-07-01',0,[1000000,0,0,0,0],1000000,2,false],
+    ['2026-07-01',1,[2000000,0,0,0,0],2000000,3,false],
+  ],
+};
+const days=new Set(['2026-07-01']),models=new Set(['claude-sonnet-5.5']);
+const cfg={v:1,currency:'USD',reference:true,prices:{}};
+const all=ctx.CostCore.compute(cost,{days,models,config:cfg});
+const claudeOnly=ctx.CostCore.compute(cost,{days,models,sources:new Set(['claude']),config:cfg});
+const bi=(k,v)=>typeof v==='bigint'?'BigInt:'+v.toString():v;
+process.stdout.write(JSON.stringify({all,claudeOnly},bi));
+'''
+        proc = subprocess.run(
+            ["node", "-e", script, str(CORE)],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(2, len(data["all"]["entries"]))
+        self.assertEqual("BigInt:3000000", data["all"]["totalTokens"])
+        self.assertEqual("BigInt:5", data["all"]["totalCalls"])
+        self.assertEqual(1, len(data["claudeOnly"]["entries"]))
+        self.assertEqual("claude", data["claudeOnly"]["entries"][0]["model"]["source"])
+        self.assertEqual("BigInt:1000000", data["claudeOnly"]["totalTokens"])
+        self.assertEqual("BigInt:2", data["claudeOnly"]["totalCalls"])
+
 
 if __name__ == "__main__":
     unittest.main()

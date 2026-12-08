@@ -175,6 +175,7 @@ function costEffectivePrice(model,config){
    config=已净化价格（costSanitizeConfig 输出形状）。范围由调用方展开。 */
 function costCompute(cost,scope){
   const days=scope.days,models=scope.models,config=scope.config;
+  const sources=scope.sources&&typeof scope.sources.has==='function'?scope.sources:null;
   if(!cost||typeof cost!=='object'||Array.isArray(cost))return {supported:false};
   if(cost.schema!==1||!Array.isArray(cost.components)||!Array.isArray(cost.models)||!Array.isArray(cost.rows))return {supported:false};
   const partIndex=COST_PARTS.map(name=>cost.components.indexOf(name));
@@ -197,6 +198,7 @@ function costCompute(cost,scope){
     const model=cost.models[idx];
     if(!model||typeof model!=='object'||typeof model.source!=='string'||typeof model.model!=='string'||typeof model.identity!=='string'){invalidRows++;invalidUnknown(safeCalls,safeTotal);continue;}
     if(!days.has(day)||!models.has(model.identity))continue;
+    if(sources&&!sources.has(model.source))continue;
     totalCalls+=BigInt(safeCalls);totalTokens+=BigInt(safeTotal);
     if(uncertain===true){addUnknown(safeCalls,safeTotal);continue;} // 口径未确认：整行不计费，不猜
     // 后端可把同桶拆成多行：不假设 day/index/mask 唯一，全部行求和；BigInt 累加，总和可超 2^53-1 且精确
