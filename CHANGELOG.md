@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 - `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, and also when a `.taskboard/` changes, even if no usage log changed; the task-cost card no longer stays on "refreshing atb in the background" or shows old tasks until some log moves. (#40)
+- A warm quota scan no longer rewrites the multi-megabyte `quota-v1.json` when no scanned file changed: the cache is written only when a file was parsed or the set of files changed (a removed file still leaves the cache). On real data a warm scan drops from about 0.29 s to 0.03 s, and the cold path is unchanged.
 
 ## [0.3.0] - 2026-11-25
 
