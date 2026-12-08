@@ -429,6 +429,38 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
         self.assertEqual("6,980", page4.locator("#k-total-exact").text_content())
         self.assertEqual([], errors4)
 
+        # Unavailable localStorage (throws SecurityError) falls back to showing all tools without errors
+        ctx5 = self._browser.new_context(viewport={"width": 1280, "height": 900})
+        ctx5.add_init_script("""
+          Object.defineProperty(window, 'localStorage', {
+            configurable: true,
+            get() { throw new DOMException('Blocked by test', 'SecurityError'); },
+          });
+        """)
+        page5 = ctx5.new_page()
+        errors5 = []
+        page5.on("pageerror", lambda exc: errors5.append(str(exc)))
+        page5.on("console", lambda msg: errors5.append(msg.text) if msg.type == "error" else None)
+        page5.goto(self._path.as_uri())
+        freeze_motion(page5)
+        self.addCleanup(ctx5.close)
+        st5 = page5.evaluate("""() => ({
+          checkedCount: [...document.querySelectorAll('#sources-list input[data-source]')].filter(i => i.checked).length,
+          pillHidden: document.getElementById('hidden-sources-pill').hidden,
+          kTotal: document.getElementById('k-total-exact').textContent,
+        })""")
+        self.assertEqual(3, st5["checkedCount"])
+        self.assertTrue(st5["pillHidden"])
+        self.assertEqual("6,980", st5["kTotal"])
+        self.assertEqual([], errors5)
+
+        # Static report HTML must not embed any persisted tk-sources-v1 user preference value
+        raw_html = self._path.read_text(encoding="utf-8")
+        self.assertNotIn('"hidden":', raw_html)
+        decoded_keys = page.evaluate("() => Object.keys(DATA)")
+        self.assertNotIn("tk-sources-v1", decoded_keys)
+        self.assertNotIn("hidden_sources", decoded_keys)
+
     def test_hidden_sources_pill_badges_and_bilingual_labels(self):
         page, errors = self.open_page()
 
@@ -504,6 +536,21 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
         for title in en["csvTitles"]:
             self.assertIn("always includes all tools", title)
 
+        # Hide gemini too: verify multi-tool separator in en (", ") & zh ("、") and English lock title
+        self.toggle_source(page, "gemini")
+        multi_en = page.evaluate("""() => {
+          const locked = document.querySelector('#sources-list .mrow.is-locked');
+          return {
+            pillText: document.getElementById('hidden-sources-pill').textContent,
+            lockTitle: locked ? locked.getAttribute('title') : null,
+          };
+        }""")
+        self.assertEqual("Hidden: Codex, Gemini CLI", multi_en["pillText"])
+        self.assertEqual("Keep at least one tool visible", multi_en["lockTitle"])
+        page.evaluate("() => applyLanguage('zh')")
+        self.assertEqual("已隐藏：Codex、Gemini CLI", page.locator("#hidden-sources-pill").text_content())
+        page.evaluate("() => applyLanguage('en')")
+
         # Click pill to restore all tools
         page.locator("#hidden-sources-pill").click()
         restored = page.evaluate("""() => ({
@@ -522,17 +569,47 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
         page, errors = self.open_page()
         page.evaluate("() => { renderLazy('cost', true); renderLazy('value', true); renderLazy('reuse', true); }")
 
-        # Baseline KPI check
-        self.assertEqual("6,980", page.locator("#k-total-exact").text_content())
-        self.assertEqual("9", page.locator("#k-calls").text_content())
+        # Baseline KPI, Cost Ledger, and Today HUD check
+        # Today (2026-07-02): claude 1000 (1 call) + codex 500 (1 call) + gemini 800 (1 call) = 2300 (3 calls)
+        baseline = page.evaluate("""() => ({
+          kTotal: document.getElementById('k-total-exact').textContent,
+          kCalls: document.getElementById('k-calls').textContent,
+          costHero: document.querySelector('#cost-body .cost-value')?.textContent || '',
+          costSubtotal: costView().subtotal.toString(),
+          hudTotal: document.getElementById('hud-total')?.textContent || '',
+          hudMini: document.getElementById('hud-mini')?.textContent || '',
+          hudCalls: document.getElementById('hud-calls')?.textContent || '',
+          hudTop: document.getElementById('hud-top')?.textContent || '',
+          trendLegend: [...document.querySelectorAll('#trend-legend [data-model-toggle]')].map(b => b.dataset.modelToggle),
+          donutLegend: [...document.querySelectorAll('#donut-legend [data-model-toggle]')].map(b => b.dataset.modelToggle),
+          barTotal: selectedRows(true).reduce((acc, r) => acc + r.total, 0),
+        })""")
+        self.assertEqual("6,980", baseline["kTotal"])
+        self.assertEqual("9", baseline["kCalls"])
+        self.assertEqual("2300", baseline["hudMini"])
+        self.assertEqual("3", baseline["hudCalls"])
+        self.assertIn("gpt-6.2-sol", baseline["trendLegend"])
+        self.assertIn("gpt-6.2-sol", baseline["donutLegend"])
+        self.assertEqual(6980, baseline["barTotal"])
 
         # Hide codex -> remaining claude (3700, 4 calls) + gemini (880, 2 calls) = 4580, 6 calls
+        # Today (2026-07-02) drops codex 500 -> claude 1000 + gemini 800 = 1800, 2 calls
         self.toggle_source(page, "codex")
 
         state = page.evaluate("""() => {
           const filterModels = [...document.querySelectorAll('#filters input[type="checkbox"][value]')].map(i => i.value);
+          const trendLegend = [...document.querySelectorAll('#trend-legend [data-model-toggle]')].map(b => b.dataset.modelToggle);
+          const donutLegend = [...document.querySelectorAll('#donut-legend [data-model-toggle]')].map(b => b.dataset.modelToggle);
+          const barTotal = selectedRows(true).reduce((acc, r) => acc + r.total, 0);
+          const barText = document.getElementById('bar')?.textContent || '';
           const costSources = [...new Set(costView().entries.map(e => e.model.source))];
           const costTokens = Number(costView().totalTokens);
+          const costSubtotal = costView().subtotal.toString();
+          const costHero = document.querySelector('#cost-body .cost-value')?.textContent || '';
+          const hudTotal = document.getElementById('hud-total')?.textContent || '';
+          const hudMini = document.getElementById('hud-mini')?.textContent || '';
+          const hudCalls = document.getElementById('hud-calls')?.textContent || '';
+          const hudTop = document.getElementById('hud-top')?.textContent || '';
           const reuseSum = selectedReuseRows().reduce((acc, r) => acc + r.slice(1).reduce((a, b) => a + b, 0), 0);
           const day1Row = selectedRows().find(r => r.period === '2026-07-01') || null;
           const dailyRows = dailyModelRows();
@@ -547,8 +624,18 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
             kTotal: document.getElementById('k-total-exact').textContent,
             kCalls: document.getElementById('k-calls').textContent,
             filterModels,
+            trendLegend,
+            donutLegend,
+            barTotal,
+            barText,
             costSources,
             costTokens,
+            costSubtotal,
+            costHero,
+            hudTotal,
+            hudMini,
+            hudCalls,
+            hudTop,
             reuseSum,
             day1SonnetTokens: day1Sonnet ? day1Sonnet.tokens : null,
             day1SonnetCalls: day1Sonnet ? day1Sonnet.calls : null,
@@ -562,10 +649,21 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
         }""")
         self.assertEqual("4,580", state["kTotal"])
         self.assertEqual("6", state["kCalls"])
+        self.assertEqual(4580, state["barTotal"])
+        self.assertNotIn("gpt-6.2-sol", state["barText"])
         self.assertNotIn("gpt-6.2-sol", state["filterModels"])
+        self.assertNotIn("gpt-6.2-sol", state["trendLegend"])
+        self.assertNotIn("gpt-6.2-sol", state["donutLegend"])
         self.assertIn("claude-opus-5.5", state["filterModels"])
         self.assertIn("claude-sonnet-5.5", state["filterModels"])
         self.assertIn("gemini-4-neon", state["filterModels"])
+        # Cost ledger subtotal and DOM hero recomputed downward
+        self.assertLess(int(state["costSubtotal"]), int(baseline["costSubtotal"]))
+        self.assertNotEqual(baseline["costHero"], state["costHero"])
+        # Today HUD recomputed: 2300 -> 1800 tokens, 3 -> 2 calls, top model claude-opus-5.5
+        self.assertEqual("2", state["hudCalls"])
+        self.assertEqual("1800", state["hudMini"])
+        self.assertEqual("claude-opus-5.5", state["hudTop"])
         # Mixed (day 1, claude-sonnet-5.5) splits cleanly: 600 tokens / 1 call from claude (codex's 400 excluded)
         self.assertEqual(600, state["day1SonnetTokens"])
         self.assertEqual(1, state["day1SonnetCalls"])
@@ -715,6 +813,34 @@ class DashboardSourceVisibilityTests(unittest.TestCase):
         self.assertFalse(boundary["nonExpiredOld"])
         self.assertTrue(boundary["topLevelExpired"])
         self.assertFalse(boundary["badMinutes"])
+
+        # When every quota row is hidden (e.g. both codex and claude hidden -> only gemini visible),
+        # the entire #hud-quota container must be hidden.
+        self.toggle_source(page, "codex")
+        self.toggle_source(page, "claude")
+        empty_quota = page.evaluate("""() => ({
+          rows: quotaHudRows().length,
+          hudQuotaHidden: document.getElementById('hud-quota').hidden,
+          hudQuotaHtml: document.getElementById('hud-quota').innerHTML,
+        })""")
+        self.assertEqual(0, empty_quota["rows"])
+        self.assertTrue(empty_quota["hudQuotaHidden"])
+        self.assertEqual("", empty_quota["hudQuotaHtml"])
+
+        # Briefing quota hit tip must disappear when the hitting source is hidden
+        page2, errors2 = self.open_page()
+        tip_check = page2.evaluate("""() => {
+          DATA.quota.codex[0].projection = {status: 'hit', projected_at: '2026-07-02T19:00:00+08:00'};
+          renderBrief();
+          const before = briefQuotaTip(false);
+          setSourceHidden('codex', true);
+          const after = briefQuotaTip(false);
+          return {before, after};
+        }""")
+        self.assertIsNotNone(tip_check["before"])
+        self.assertIn("Codex", tip_check["before"])
+        self.assertIsNone(tip_check["after"])
+        self.assertEqual([], errors2)
         self.assertEqual([], errors)
 
 
