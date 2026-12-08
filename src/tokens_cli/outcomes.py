@@ -605,22 +605,48 @@ def _log_cache_usable(cached, blame_cache, identity, now_epoch):
     return True
 
 
-def _store_outcomes_cache(data):
+def _trimmed_cache_payload(data):
+    """Serialize within BLAME_CACHE_MAX_BYTES without O(n²) re-encoding.
+
+    The old loop re-encoded the whole cache once per evicted blame entry; on a
+    large store that is quadratic and made every dashboard build wait seconds
+    in json.dumps.  Prune sessions/entries once by count, then evict whole
+    batches per bucket (logs first: they are the largest and can be re-read).
+    """
+    entries = data.setdefault("entries", {})
+    logs = data.setdefault("logs", {})
+    sessions = data.setdefault("sessions", {})
+    while len(sessions) > 64:  # a few ranges x model views is plenty
+        sessions.pop(next(iter(sessions)))
+    if len(entries) > BLAME_CACHE_MAX_ENTRIES:
+        ordered = sorted(entries.items(), key=lambda kv: kv[1].get("t", 0))
+        for key, _value in ordered[:len(entries) - BLAME_CACHE_MAX_ENTRIES]:
+            del entries[key]
+    while True:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        size = len(payload.encode("utf-8"))
+        if size <= BLAME_CACHE_MAX_BYTES:
+            return payload
+        excess = size - BLAME_CACHE_MAX_BYTES
+        for bucket in (logs, entries, sessions):
+            if not bucket:
+                continue
+            count = len(bucket)
+            per_item = max(1, size // max(1, count))
+            take = min(count, max(1, (excess + per_item - 1) // per_item))
+            keys = list(bucket)[:take]
+            for key in keys:
+                bucket.pop(key, None)
+            break
+        else:
+            return payload  # nothing left to prune; keep a valid JSON write
+
+
+def _store_outcomes_cache(data, trim=True):
     try:
         os.makedirs(config.CACHE_DIR, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        entries = data["entries"]
-        while len(payload.encode("utf-8")) > BLAME_CACHE_MAX_BYTES and entries:
-            key = min(entries, key=lambda k: entries[k].get("t", 0))
-            entries.pop(key)
-            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        sessions = data.setdefault("sessions", {})
-        while len(sessions) > 64:  # a few ranges x model views is plenty
-            sessions.pop(next(iter(sessions)))
-        if len(entries) > BLAME_CACHE_MAX_ENTRIES:
-            ordered = sorted(entries.items(), key=lambda kv: kv[1].get("t", 0))
-            for key, _value in ordered[:len(entries) - BLAME_CACHE_MAX_ENTRIES]:
-                del entries[key]
+        payload = (_trimmed_cache_payload(data) if trim else
+                   json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         fd, tmp = tempfile.mkstemp(prefix=".outcomes-blame-", dir=config.CACHE_DIR)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -785,7 +811,10 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         sessions = _session_windows(records, rates_table, reasons, model_of)
         if records_key and sessions:
             cache["sessions"][f"{records_key}\0{model_key}"] = _freeze_sessions(sessions)
-            _store_outcomes_cache(cache)
+            # Persist the session summary before the (possibly slow) git pass,
+            # but do not prune the log/blame budgets twice in one build; the
+            # final store below trims once with the complete data.
+            _store_outcomes_cache(cache, trim=False)
     if not sessions:
         return _decimals_to_floats(block)
     git_ready = _git_executable() is not None
@@ -840,6 +869,8 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
                 commits = None
             if commits is not None:
                 # Warm path: no git subprocess at all for this repository.
+                # Re-insert so budget pruning evicts genuinely cold logs first.
+                log_cache[log_key] = log_cache.pop(log_key, cached)
                 commits_by_repo[repo] = commits
                 heads[repo] = cached["head"]
                 continue
@@ -855,6 +886,7 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         commits_by_repo[repo] = commits
         heads[repo] = head
         if state is not None:
+            log_cache.pop(log_key, None)
             log_cache[log_key] = {
                 "state": state, "head": head,
                 "commits": _freeze_commits(commits),

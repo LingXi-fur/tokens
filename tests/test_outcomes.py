@@ -358,6 +358,27 @@ class OutcomesTests(unittest.TestCase):
         self.assertNotIn(EMAIL, serialized)
         self.assertNotIn(NAME, serialized)
 
+    def test_cache_budget_prunes_in_batches_and_keeps_valid_json(self):
+        data = {
+            "v": outcomes.BLAME_CACHE_VERSION, "entries": {
+                "keep": {"s": 3, "t": 1},
+                "drop": {"s": 4, "t": 2},
+            }, "heads": {}, "sessions": {},
+            "logs": {"old": "x" * 400, "new": "y" * 400},
+        }
+        with mock.patch.object(outcomes, "BLAME_CACHE_MAX_BYTES", 500), \
+                mock.patch.object(outcomes, "BLAME_CACHE_MAX_ENTRIES", 10):
+            payload = outcomes._trimmed_cache_payload(data)
+        self.assertLessEqual(len(payload.encode("utf-8")), 500)
+        restored = json.loads(payload)
+        self.assertIn("keep", restored["entries"])
+        self.assertLessEqual(len(restored["logs"]), 1)
+        self.assertIn("keep", restored["entries"])
+        with mock.patch.object(outcomes, "BLAME_CACHE_MAX_BYTES", 500), \
+                mock.patch.object(outcomes, "BLAME_CACHE_MAX_ENTRIES", 1):
+            trimmed = outcomes._trimmed_cache_payload(data)
+        self.assertEqual(1, len(json.loads(trimmed)["entries"]))
+
     def test_blame_cache_is_reused_and_stays_count_only(self):
         repo = _init_repo(self.root / "proj")
         _commit(repo, {"app.py": "x = 1\n"}, date_epoch=NOW.timestamp() - 8 * DAY)

@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 - `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, and also when a `.taskboard/` changes, even if no usage log changed; the task-cost card no longer stays on "refreshing atb in the background" or shows old tasks until some log moves. (#40)
+- The local outcomes cache no longer re-encodes the whole store once per evicted blame entry, which was quadratic and could hold a warm dashboard build for about 18 seconds. It now prunes by count first and then evicts whole batches per bucket (re-readable logs first, then blame entries, then session summaries), and moves a log cache hit to the end so the budget drops genuinely cold repositories. The session summary is still saved before the git pass, but the log/blame budget is trimmed once per build. On real data a warm build drops to about 2–3 seconds and the cache file stays valid JSON.
 
 ## [0.3.0] - 2026-11-25
 
