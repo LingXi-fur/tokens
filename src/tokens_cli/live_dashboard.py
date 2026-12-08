@@ -25,6 +25,7 @@ _SCAN_FAILED_ERROR = (
 _SCAN_THREAD_NAME = "tokens-live-scan"
 _STOP_JOIN_TIMEOUT = 5.0
 _MAX_CLIENT_POLL_SECONDS = 60
+TASKBOARD_POLL_SECONDS = 15
 _SCAN_STAGES = ("discovery", "collection", "payload", "encoding")
 _PROGRESS_PUBLISH_SECONDS = 0.25
 _PROGRESS_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
@@ -95,6 +96,18 @@ class _ScanProgress:
 
 def _utc_timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _last_taskboard_signature(dashboard):
+    lock = getattr(dashboard, "_lock", None)
+    if lock is not None:
+        with lock:
+            signature = getattr(dashboard, "_signature", None)
+    else:
+        signature = getattr(dashboard, "_signature", None)
+    if isinstance(signature, tuple) and len(signature) >= 2:
+        return True, signature[1]
+    return False, None
 
 
 class LiveDashboard:
@@ -216,10 +229,40 @@ class LiveDashboard:
                 self._scan_thread = None
 
     def _scan_loop(self, interval):
+        # The atb signature that already triggered an early rescan.  If that
+        # rescan failed, `_signature` keeps the old value and every poll would
+        # see a "change" again, turning a 600 s retry into a full scan every
+        # 15 s; one trigger per distinct signature avoids that.
+        triggered_for = None
         while not self._stop_event.is_set():
             self.refresh()
-            self._wake_event.wait(interval)
-            self._wake_event.clear()
+            deadline = time.monotonic() + max(0.0, interval)
+            while not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._wake_event.clear()
+                    break
+                poll = TASKBOARD_POLL_SECONDS
+                step = min(remaining, poll) if poll > 0 else remaining
+                if self._wake_event.wait(step):
+                    self._wake_event.clear()
+                    break
+                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                    self._wake_event.clear()
+                    break
+                # Cheaply stat `.taskboard/` during long intervals without
+                # invoking `_file_signature()` over hundreds of log files (#48).
+                has_sig, last_taskboard = _last_taskboard_signature(self)
+                if not has_sig:
+                    continue
+                try:
+                    current = tasks_module.refresh_signature()
+                except Exception:
+                    continue
+                if current != last_taskboard and current != triggered_for:
+                    triggered_for = current
+                    self._wake_event.clear()
+                    break
 
     # -- scanning -------------------------------------------------------------
     def _file_signature(self):
