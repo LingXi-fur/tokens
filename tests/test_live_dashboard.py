@@ -143,6 +143,47 @@ class ScanLoopWakeTests(unittest.TestCase):
                 self._stop_holder(holder, thread)
         self.assertFalse(thread.is_alive())
 
+    def test_failed_rescan_is_not_retried_every_poll(self):
+        # A rescan that fails keeps the old `_signature`; the same atb
+        # signature must not trigger another early scan on every poll.
+        scans = []
+        first = threading.Event()
+        retriggered = threading.Event()
+
+        def refresh():
+            scans.append(time.monotonic())
+            if len(scans) == 1:
+                with holder._lock:
+                    holder._signature = ((), (0, (("/repo", 100),)))
+                first.set()
+            elif len(scans) >= 3:
+                retriggered.set()
+            # Later scans "fail": `_signature` stays at the old value.
+
+        holder = self._make_holder(refresh)
+        state = {"sig": (0, (("/repo", 100),))}
+        with mock.patch.object(live_dashboard, "TASKBOARD_POLL_SECONDS", 0.02), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature",
+                                  side_effect=lambda: state["sig"]):
+            thread = threading.Thread(
+                target=live_dashboard.LiveDashboard._scan_loop,
+                args=(holder, 3600.0), daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(first.wait(5))
+                state["sig"] = (0, (("/repo", 200),))
+                deadline = time.monotonic() + 5
+                while len(scans) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(2, len(scans), "the change triggers one early scan")
+                self.assertFalse(retriggered.wait(0.5),
+                                 "a failed scan must not be retried every poll")
+                state["sig"] = (0, (("/repo", 300),))
+                self.assertTrue(retriggered.wait(5), "a newer change triggers again")
+            finally:
+                self._stop_holder(holder, thread)
+        self.assertFalse(thread.is_alive())
+
     def test_unchanged_taskboard_does_not_rescan_early(self):
         for signature in ((0, (("/repo", 100),)), (0, ())):
             with self.subTest(signature=signature):

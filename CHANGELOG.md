@@ -16,11 +16,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - The documentation site also covers task cost from agent-taskboard (`TOKENS_ATB_CMD`, `TOKENS_ATB_REPOS`, reason codes, the dashboard card) and Antigravity alias pricing. (#45)
 - The by-model value table (`tokens outcomes` and the dashboard's model comparison) counts spellings of one model as one row. Only two rules merge names: an explicit `COST_ALIASES` entry (`claude-opus-5-5-medium` → `claude-opus-5.5`), and a `<prefix>/<name>` whose `<name>` is an exact reference price name (`zhipu/glm-5.3-flash` → `glm-5.3-flash`); nothing is fuzzy-matched. Merged rows list the original names in `aliases`, in a terminal footnote and on hover, and low-sample flags and rankings use the merged row. Pricing still uses each record's own name; anonymized reports keep their own model identities. (#46)
 - `gemini-4-hydrogen-tiered-high`, a new Antigravity name seen since 2026-11-26, stays pending: Google's pricing page lists only `gemini-4-hydrogen` with no context or effort tiers, and the Antigravity Agent docs describe no such variant, so it is neither priced nor aliased. The documentation site explains the by-model merge rules. (#47)
+- GLM-5.4 (`glm-5.4`, `zhipu/glm-5.4`) is priced from Z.ai's official USD list (checked 2026-12-02): $1.40 input, $0.26 cached input, $4.40 output per million tokens; cache storage is free for a limited time.
 
 ### Fixed
 
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 - `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, and also when a `.taskboard/` changes, even if no usage log changed; the task-cost card no longer stays on "refreshing atb in the background" or shows old tasks until some log moves. (#40)
+- `tokens serve` checks `.taskboard/` every 15 seconds while it waits between scans (a few `stat` calls, no log scan), so creating, starting or merging an atb task shows up in the task-cost card within about 15 seconds instead of at the next scan (up to `--interval`). A rescan that fails is not retried on every check. (#48)
 
 ## [0.3.0] - 2026-11-25
 

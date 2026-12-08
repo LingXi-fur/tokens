@@ -229,6 +229,11 @@ class LiveDashboard:
                 self._scan_thread = None
 
     def _scan_loop(self, interval):
+        # The atb signature that already triggered an early rescan.  If that
+        # rescan failed, `_signature` keeps the old value and every poll would
+        # see a "change" again, turning a 600 s retry into a full scan every
+        # 15 s; one trigger per distinct signature avoids that.
+        triggered_for = None
         while not self._stop_event.is_set():
             self.refresh()
             deadline = time.monotonic() + max(0.0, interval)
@@ -254,7 +259,8 @@ class LiveDashboard:
                     current = tasks_module.refresh_signature()
                 except Exception:
                     continue
-                if current != last_taskboard:
+                if current != last_taskboard and current != triggered_for:
+                    triggered_for = current
                     self._wake_event.clear()
                     break
 
