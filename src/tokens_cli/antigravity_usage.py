@@ -1,14 +1,31 @@
 """Read-only Antigravity conversation SQLite usage reader.
 
 Only usage metadata (token counts, model name, step timestamp, and opaque IDs)
-is extracted. Conversation payloads and summaries are never queried or retained.
+and tool-call file references (paths/URLs, used solely to attribute a session
+to one local git repository) are extracted. Message text and summaries are
+never extracted or retained.
+
+Session attribution (tokens #51)
+--------------------------------
+Antigravity logs carry no workspace directory. For every conversation DB the
+reader scans tool-call arguments and executed-tool file links. A path counts
+only when it exists on this machine and has a ``.git`` ancestor; the ``.git``
+may be a directory or a file (linked worktrees). If every valid path falls
+inside exactly one repository, that repository root becomes the record
+``cwd``. Paths from several repositories, or no valid path at all, leave
+``cwd`` empty (``None``) — attribution never guesses. Placeholder URLs such as
+``file:///absolute/path/to/file#L1-L2`` do not exist here and are ignored.
+Only tool metadata is read for evidence; assistant/user message text is never
+inspected.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import os
+import re
 import sqlite3
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 from . import readers
 
@@ -97,28 +114,332 @@ def _decode_utf8(raw: bytes) -> str | None:
     return text if text else None
 
 
-def _extract_step_timestamps(con: sqlite3.Connection) -> tuple[dict[int, int], int]:
-    """Read only (idx, metadata) from steps and map idx -> Unix seconds (metadata.1.1).
+# Protobuf fields used as file evidence. Field numbers were verified against
+# local Antigravity conversation databases (2026-12) and are parsed with the
+# module's own varint reader — never by regexing the whole blob:
+#
+#   steps.metadata   1.1        Unix seconds of the step (existing timestamp).
+#   steps.metadata   4          Tool call: 4.2 = tool name, 4.3 = JSON arguments
+#                               (read_file {"Path": ...}, run_command
+#                               {"CommandLine": ...}, edit/write_file {"Target": ...}).
+#   steps.step_payload 140      Tool execution record:
+#                       140.1      argument key/value map, value at subfield 2;
+#                       140.2.6    google.protobuf.Any typed tool input
+#                                  (6.1 type URL, 6.2 payload);
+#                       140.2.3.9.2.1  file:/// link of the file the tool
+#                                  operated on (URL-encoded, optional #L..
+#                                  line fragment).
+#
+# Fields 19/20 (user/assistant prose) and 140.2.7 (system output artifact) are
+# deliberately ignored: they are text/derived output, not tool input evidence.
 
-    Returns (step_ts, partial): a metadata blob that fails to decode as protobuf
-    is counted as a partially damaged record instead of disappearing silently.
+#: ``file:///...`` URLs inside tool arguments/results.
+_FILE_URL_RE = re.compile(r"file:///[^\s)\]\"'<>]+", re.IGNORECASE)
+#: Absolute POSIX path tokens inside commands and JSON string values.
+_ABS_PATH_RE = re.compile(r"(?<![\w:])/(?:[^\s\"'<>|;*?]+)")
+
+
+def _iter_top_level_spans(buf: bytes):
+    """Yield ``(field, wire_type, value)`` without copying big blobs.
+
+    For length-delimited fields ``value`` is ``(start, length)`` so callers can
+    slice only the interesting field; varint fields yield the decoded integer.
+    """
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        key, pos = _read_varint(buf, pos)
+        field_num = key >> 3
+        wire_type = key & 7
+        if field_num == 0:
+            raise _BadProtobuf("invalid field number 0")
+        if wire_type == _WIRE_VARINT:
+            value, pos = _read_varint(buf, pos)
+            yield field_num, wire_type, value
+        elif wire_type == _WIRE_FIXED64:
+            if pos + 8 > end:
+                raise _BadProtobuf("truncated fixed64")
+            yield field_num, wire_type, buf[pos : pos + 8]
+            pos += 8
+        elif wire_type == _WIRE_FIXED32:
+            if pos + 4 > end:
+                raise _BadProtobuf("truncated fixed32")
+            yield field_num, wire_type, buf[pos : pos + 4]
+            pos += 4
+        elif wire_type == _WIRE_BYTES:
+            length, pos = _read_varint(buf, pos)
+            if length < 0 or pos + length > end:
+                raise _BadProtobuf("truncated length-delimited field")
+            yield field_num, wire_type, (pos, length)
+            pos += length
+        else:
+            raise _BadProtobuf(f"unknown wire type {wire_type}")
+
+
+def _iter_nested_strings(buf: bytes, depth: int = 0):
+    """Yield UTF-8 strings from a protobuf message (bounded recursion)."""
+    if depth > 8:
+        return
+    for _field, wire_type, value in _iter_fields(buf):
+        if wire_type != _WIRE_BYTES:
+            continue
+        decoded = _decode_utf8(value)
+        if decoded is not None:
+            if len(decoded) <= _MAX_EVIDENCE_TEXT:
+                yield decoded
+        else:
+            yield from _iter_nested_strings(value, depth + 1)
+
+
+#: Argument-name fragments that can carry a path/command. File *content* and
+#: replacement text are excluded: code that merely mentions a path is not
+#: evidence of which project the session worked on.
+_EVIDENCE_ARG_HINTS = ("path", "target", "command", "cmd", "cwd", "file",
+                       "url", "uri", "dir")
+#: Ignore very long strings (file contents); paths and commands are short.
+_MAX_EVIDENCE_TEXT = 8192
+
+
+def _iter_json_evidence(value, key: str | None = None):
+    """Yield path/command-bearing strings from decoded tool arguments."""
+    if isinstance(value, str):
+        if key is None or any(hint in key.lower() for hint in _EVIDENCE_ARG_HINTS):
+            yield value
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield from _iter_json_evidence(item, name if isinstance(name, str) else key)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_json_evidence(item, key)
+
+
+def _tool_call_texts(meta: bytes):
+    """Yield tool-argument strings from ``steps.metadata`` field 4.3."""
+    for field, wire_type, value in _iter_fields(meta):
+        if field != 4 or wire_type != _WIRE_BYTES:
+            continue
+        for sub_field, sub_wire, sub_value in _iter_fields(value):
+            if sub_field == 3 and sub_wire == _WIRE_BYTES:
+                decoded = _decode_utf8(sub_value)
+                if decoded is None:
+                    continue
+                try:
+                    parsed = json.loads(decoded)
+                except (TypeError, ValueError):
+                    if len(decoded) <= _MAX_EVIDENCE_TEXT:
+                        yield decoded
+                else:
+                    for item in _iter_json_evidence(parsed):
+                        if len(item) <= _MAX_EVIDENCE_TEXT:
+                            yield item
+
+
+def _execution_texts(payload: bytes):
+    """Yield path-bearing strings from ``steps.step_payload`` field 140."""
+    for field, wire_type, value in _iter_top_level_spans(payload):
+        if field != 140 or wire_type != _WIRE_BYTES:
+            continue
+        start, length = value
+        for sub_field, sub_wire, sub_value in _iter_fields(payload[start : start + length]):
+            if sub_field == 1 and sub_wire == _WIRE_BYTES:
+                # 140.1 argument map: entries have key=1, value=2.
+                for key, key_wire, entry in _iter_fields(sub_value):
+                    if key == 2 and key_wire == _WIRE_BYTES:
+                        decoded = _decode_utf8(entry)
+                        if decoded is not None:
+                            yield decoded
+            elif sub_field == 2 and sub_wire == _WIRE_BYTES:
+                for part, part_wire, part_value in _iter_fields(sub_value):
+                    if part == 6 and part_wire == _WIRE_BYTES:
+                        # 140.2.6 google.protobuf.Any: payload at subfield 2.
+                        for any_field, any_wire, any_value in _iter_fields(part_value):
+                            if any_field == 2 and any_wire == _WIRE_BYTES:
+                                yield from _iter_nested_strings(any_value)
+                    elif part == 3 and part_wire == _WIRE_BYTES:
+                        # 140.2.3 result view: file link at 3.9.2.1.
+                        for view, view_wire, view_value in _iter_fields(part_value):
+                            if view != 9 or view_wire != _WIRE_BYTES:
+                                continue
+                            for link, link_wire, link_value in _iter_fields(view_value):
+                                if link != 2 or link_wire != _WIRE_BYTES:
+                                    continue
+                                for item, item_wire, item_value in _iter_fields(link_value):
+                                    if item == 1 and item_wire == _WIRE_BYTES:
+                                        decoded = _decode_utf8(item_value)
+                                        if decoded is not None:
+                                            yield decoded
+
+
+def _path_candidates(text: str):
+    """Yield raw path/URL candidates from one tool-call string.
+
+    The whole string is tried too, so a JSON value such as
+    ``/Users/me/My Project/file.py`` keeps its spaces.
+    """
+    yield text
+    for match in _FILE_URL_RE.finditer(text):
+        yield match.group(0)
+    for match in _ABS_PATH_RE.finditer(text):
+        yield match.group(0)
+
+
+def _normalise_path(raw: str) -> str | None:
+    """Decode/normalise a candidate; drop fragments and non-absolute input."""
+    if not raw or "\x00" in raw:
+        return None
+    if raw.lower().startswith("file:"):
+        parsed = urlparse(raw)
+        path = unquote(parsed.path)
+    else:
+        path = raw.split("#", 1)[0]
+    path = path.strip()
+    if not path.startswith("/"):
+        return None
+    path = re.sub(r"^/+", "/", path)
+    return path
+
+
+def _canonical_repo(root: str) -> str:
+    """Map a linked worktree to its repository's main root.
+
+    A linked worktree has a ``.git`` *file* with ``gitdir:`` pointing at
+    ``<main>/.git/worktrees/<name>``. Worktrees of one repository must count
+    as the same repository, otherwise a session that visits both would look
+    like it touched two repositories and lose attribution.
+    """
+    marker = os.path.join(root, ".git")
+    if not os.path.isfile(marker):
+        return root
+    try:
+        with open(marker, "r", encoding="utf-8", errors="replace") as handle:
+            content = handle.read(4096)
+    except OSError:
+        return root
+    for line in content.splitlines():
+        if not line.startswith("gitdir:"):
+            continue
+        gitdir = line.split(":", 1)[1].strip()
+        if not gitdir:
+            return root
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.join(root, gitdir)
+        try:
+            gitdir = os.path.realpath(gitdir)
+        except (OSError, ValueError):
+            return root
+        if os.path.basename(gitdir) == ".git":
+            return os.path.dirname(gitdir)
+        if os.path.basename(os.path.dirname(gitdir)) == "worktrees":
+            main_git = os.path.dirname(os.path.dirname(gitdir))
+            if os.path.basename(main_git) == ".git":
+                return os.path.dirname(main_git)
+        return root
+    return root
+
+
+def _repo_root(path: str, dir_cache: dict[str, str | None]) -> str | None:
+    """Nearest ancestor holding ``.git``, canonicalised to the main root."""
+    try:
+        if not os.path.exists(path):
+            return None
+        base = os.path.realpath(path if os.path.isdir(path) else os.path.dirname(path))
+    except (OSError, ValueError):
+        return None
+    visited: list[str] = []
+    result: str | None = None
+    current = base
+    while True:
+        if current in dir_cache:
+            result = dir_cache[current]
+            break
+        visited.append(current)
+        marker = os.path.join(current, ".git")
+        if os.path.isdir(marker) or os.path.isfile(marker):
+            result = _canonical_repo(current)
+            break
+        parent = os.path.dirname(current)
+        if parent == current:
+            result = None
+            break
+        current = parent
+    for directory in visited:
+        dir_cache[directory] = result
+    return result
+
+
+def _repo_for_candidate(
+    raw: str,
+    file_cache: dict[str, str | None],
+    dir_cache: dict[str, str | None],
+) -> str | None:
+    path = _normalise_path(raw)
+    if path is None:
+        return None
+    candidates = [path]
+    trimmed = path.rstrip(".,;:")
+    if trimmed and trimmed != path:
+        candidates.append(trimmed)
+    for candidate in candidates:
+        if candidate in file_cache:
+            repo = file_cache[candidate]
+        else:
+            repo = _repo_root(candidate, dir_cache)
+            file_cache[candidate] = repo
+        if repo is not None:
+            return repo
+    return None
+
+
+def _extract_steps(
+    con: sqlite3.Connection,
+) -> tuple[dict[int, int], int, str | None]:
+    """Read steps once: timestamps, damage count, and the session's repo root.
+
+    Returns ``(step_ts, partial, cwd)``. A metadata blob that fails to decode
+    as protobuf is counted as a partially damaged record. ``cwd`` is the single
+    repository root evidenced by tool-call file paths, or ``None`` when the
+    conversation references several repositories or no valid path.
     """
     step_ts: dict[int, int] = {}
     partial = 0
-    for idx, meta in con.execute("SELECT idx, metadata FROM steps"):
-        if type(idx) is not int or not isinstance(meta, (bytes, bytearray)):
+    repos: set[str] = set()
+    file_cache: dict[str, str | None] = {}
+    dir_cache: dict[str, str | None] = {}
+
+    for idx, meta, payload in con.execute(
+        "SELECT idx, metadata, step_payload FROM steps"
+    ):
+        if type(idx) is not int:
             continue
-        meta_bytes = bytes(meta)
-        try:
-            for f1, wt1, val1 in _iter_fields(meta_bytes):
-                if f1 == 1 and wt1 == _WIRE_BYTES:
-                    for f2, wt2, val2 in _iter_fields(val1):
-                        if f2 == 1 and wt2 == _WIRE_VARINT and val2 > 0:
-                            step_ts[idx] = val2
-                            break
-        except _BadProtobuf:
-            partial += 1
-    return step_ts, partial
+        if isinstance(meta, (bytes, bytearray)):
+            meta_bytes = bytes(meta)
+            try:
+                for f1, wt1, val1 in _iter_fields(meta_bytes):
+                    if f1 == 1 and wt1 == _WIRE_BYTES:
+                        for f2, wt2, val2 in _iter_fields(val1):
+                            if f2 == 1 and wt2 == _WIRE_VARINT and val2 > 0:
+                                step_ts[idx] = val2
+                                break
+                for text in _tool_call_texts(meta_bytes):
+                    for raw in _path_candidates(text):
+                        repo = _repo_for_candidate(raw, file_cache, dir_cache)
+                        if repo is not None:
+                            repos.add(repo)
+            except _BadProtobuf:
+                partial += 1
+        if isinstance(payload, (bytes, bytearray)):
+            try:
+                for text in _execution_texts(bytes(payload)):
+                    for raw in _path_candidates(text):
+                        repo = _repo_for_candidate(raw, file_cache, dir_cache)
+                        if repo is not None:
+                            repos.add(repo)
+            except _BadProtobuf:
+                # Damaged execution payloads never affect usage accounting.
+                pass
+
+    cwd = next(iter(repos)) if len(repos) == 1 else None
+    return step_ts, partial, cwd
 
 
 def _parse_usage(raw_usage: bytes) -> tuple[int, int, int] | None:
@@ -246,7 +567,7 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     con = _connect_ro(path)
 
     try:
-        step_ts, bad_steps = _extract_step_timestamps(con)
+        step_ts, bad_steps, cwd = _extract_steps(con)
         rows = con.execute("SELECT data FROM gen_metadata").fetchall()
     except sqlite3.Error as exc:
         readers._raise_sqlite_failure(exc, "antigravity")
@@ -312,6 +633,7 @@ def parse_state(path: str) -> tuple[list[dict], int]:
             "cache_write": 0,
             "total": inp + outp + cache_read,
             "session": parsed["cascade_id"],
+            "cwd": cwd,
             "billing": billing,
         })
     return out, partial
