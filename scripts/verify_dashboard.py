@@ -39,6 +39,7 @@ LOGIC_TESTS = (
     "tests.test_outcomes", "tests.test_tasks",
     "tests.test_release_contracts", "tests.test_report_term_sorting",
     "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle",
+    "tests.test_audit_opencode",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
