@@ -2,6 +2,7 @@ from tests import _hermetic  # noqa: F401
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -17,8 +18,9 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        readers, report_html, report_term)
+from tokens_cli import (cli, config, dashboard_wire, demo, digest, doctor,
+                        lang as lang_module, outcomes, readers, report_html,
+                        report_term)
 
 
 class CliTests(unittest.TestCase):
@@ -501,6 +503,205 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         self.assertEqual(0, result)
         coverage.assert_not_called()
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
+
+
+NOW = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+CURRENT = ("2026-12-03", "2026-12-09")
+PRICED = "gpt-5.6-luna"
+UNPRICED = "totally-unknown-model"
+TOKENS = (1_000_000, 1_000_000, 0, 0, 0)
+
+
+def _digest_record(day, *, source="claude", model=PRICED, parts=TOKENS,
+                   session="ses-1", cwd="/synthetic/project-a"):
+    total = sum(parts)
+    return {
+        "source": source,
+        "ts": f"{day}T12:00:00Z",
+        "date": day,
+        "model": model,
+        "input": parts[0], "output": parts[1],
+        "cache_read": parts[2], "cache_write": parts[3],
+        "total": total,
+        "session": session,
+        "cwd": cwd,
+        "billing": {
+            "v": 1,
+            "present": {"input": True, "output": True, "cache_read": True,
+                        "cache_write": True, "thoughts": True},
+            "raw": {"input": parts[0], "output": parts[1], "cache_read": parts[2],
+                    "cache_write": parts[3], "thoughts": parts[4]},
+            "parts": list(parts),
+            "uncertain": False,
+            "reasons": [],
+        },
+    }
+
+
+def _build_digest(records, lang="en", anonymize=False):
+    with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+            mock.patch.object(outcomes, "_load_outcomes_cache",
+                              return_value=outcomes._empty_cache()), \
+            mock.patch.object(outcomes, "_store_outcomes_cache"):
+        return digest.build_digest(
+            records, CURRENT[0], CURRENT[1], lang=lang,
+            anonymize=anonymize, now=NOW)
+
+
+def _digest_data(records):
+    with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+            mock.patch.object(outcomes, "_load_outcomes_cache",
+                              return_value=outcomes._empty_cache()), \
+            mock.patch.object(outcomes, "_store_outcomes_cache"):
+        return digest.build_data(records, CURRENT[0], CURRENT[1], now=NOW)
+
+
+class DigestTests(unittest.TestCase):
+    def test_sections_numbers_and_previous_period(self):
+        records = [
+            _digest_record("2026-12-03", source="claude"),
+            _digest_record("2026-12-04", source="claude"),
+            _digest_record("2026-12-05", source="codex"),
+            _digest_record("2026-11-30", source="claude"),  # previous: $1.40
+        ]
+        markdown = _build_digest(records)
+        lines = markdown.splitlines()
+        self.assertLessEqual(len(lines), 30)
+        self.assertIn("AI coding weekly digest · 2026-12-03 → 2026-12-09", markdown)
+        # 3 current records x $1.40 = $4.20; previous $1.40 -> +200%.
+        self.assertIn("$4.20", markdown)
+        self.assertIn("6.0M", markdown)
+        self.assertIn("+200.0%", markdown)
+        self.assertIn("- claude: $2.80 · 66.7%", markdown)
+        self.assertIn("- codex: $1.40 · 33.3%", markdown)
+        self.assertIn("- gpt-5.6-luna: $4.20 · 100.0%", markdown)
+        self.assertIn("- project-a: $4.20", markdown)
+        self.assertIn("Estimated with official reference prices", markdown)
+
+    def test_previous_period_zero_is_marked_new(self):
+        markdown = _build_digest([_digest_record("2026-12-03")])
+        self.assertIn("new", markdown)
+
+    def test_no_change_when_both_periods_are_empty(self):
+        markdown = _build_digest([_digest_record("2026-10-01")])  # outside both windows
+        self.assertIn("no change", markdown)
+
+    def test_each_notable_rule_and_at_most_two(self):
+        base = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(6)
+        ]
+        previous = [
+            _digest_record("2026-11-30", session=f"p{i}", cwd=f"/synthetic/p{i}")
+            for i in range(6)
+        ]
+        # Six sessions keep the single-session share under 20%: no rule.
+        self.assertEqual([], _digest_data(base)["notable"])
+
+        doubled = _build_digest(base * 2 + previous)
+        self.assertIn("spend more than doubled", doubled)
+
+        unpriced = _digest_data(base + [_digest_record("2026-12-04", model=UNPRICED,
+                                         session="u", cwd="/synthetic/u")])
+        self.assertIn("unpriced_tokens", [rule for rule, _ in unpriced["notable"]])
+
+        one_big = _digest_data([_digest_record("2026-12-03", session="big", cwd="/synthetic/big")])
+        self.assertEqual(["single_session"], [rule for rule, _ in one_big["notable"]])
+
+        unassigned = _digest_data([
+            _digest_record("2026-12-03", session=f"n{i}", cwd="")
+            for i in range(3)
+        ])
+        self.assertIn("unassigned_cost", [rule for rule, _ in unassigned["notable"]])
+
+        everything = _digest_data(
+            base * 2 + previous + [
+                _digest_record("2026-12-04", model=UNPRICED, session="u",
+                        parts=(4_000_000, 0, 0, 0, 0), cwd="/synthetic/u"),
+                _digest_record("2026-12-05", session="huge", cwd=""),
+            ])
+        self.assertEqual(2, len(everything["notable"]))
+        self.assertEqual(["tool_doubled", "unpriced_tokens"],
+                         [rule for rule, _ in everything["notable"]])
+
+    def test_chinese_and_english(self):
+        records = [_digest_record("2026-12-03")]
+        zh = _build_digest(records, lang="zh")
+        en = _build_digest(records, lang="en")
+        self.assertIn("AI 编程周报", zh)
+        self.assertIn("估算花费", zh)
+        self.assertIn("金额按官方参考价估算", zh)
+        self.assertIn("AI coding weekly digest", en)
+        self.assertNotIn("估算花费", en)
+
+    def test_anonymize_hides_project_paths(self):
+        markdown = _build_digest([_digest_record("2026-12-03", cwd="/synthetic/project-a")],
+                          anonymize=True)
+        self.assertNotIn("/synthetic", markdown)
+        self.assertIn("Project-", markdown)
+        self.assertNotIn("project-a", markdown)
+
+    def test_copy_without_clipboard_tool_is_false_and_silent(self):
+        with mock.patch.object(digest.shutil, "which", return_value=None):
+            self.assertFalse(digest.copy_to_clipboard("x"))
+        with mock.patch.object(digest.shutil, "which", return_value=None), \
+                mock.patch.object(digest.subprocess, "run") as run:
+            self.assertFalse(digest.copy_to_clipboard("x", system="Linux"))
+            run.assert_not_called()
+
+    def test_copy_uses_platform_tool(self):
+        with mock.patch.object(digest.shutil, "which",
+                               side_effect=lambda name: name), \
+                mock.patch.object(digest.subprocess, "run") as run:
+            self.assertTrue(digest.copy_to_clipboard("x", system="Darwin"))
+            run.assert_called_once()
+            self.assertEqual(["pbcopy"], run.call_args.args[0])
+
+    def test_cli_copy_output_and_no_clipboard_tool(self):
+        records = [_digest_record("2026-12-03")]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "digest.md")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(digest.readers, "read_all",
+                                   return_value=records), \
+                    mock.patch.object(digest, "copy_to_clipboard",
+                                      return_value=False), \
+                    mock.patch.object(outcomes, "_git_executable",
+                                      return_value=None), \
+                    mock.patch.object(outcomes, "_load_outcomes_cache",
+                                      return_value=outcomes._empty_cache()), \
+                    mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch("sys.stderr", stderr):
+                status = cli.main([
+                    "digest", "--copy", "--output", path,
+                    "--since", "2026-12-03", "--until", "2026-12-09",
+                    "--lang", "en",
+                ])
+            self.assertEqual(0, status)
+            self.assertIn("AI coding weekly digest", stdout.getvalue())
+            self.assertIn("clipboard tool", stderr.getvalue())
+            self.assertTrue(Path(path).read_text(encoding="utf-8").startswith("## "))
+
+    def test_cli_day_conflicts_with_since(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            status = cli.main(["digest", "--day", "--since", "2026-12-03"])
+        self.assertEqual(2, status)
+        self.assertIn("--day cannot be combined", stderr.getvalue())
+
+    def test_day_period_uses_only_today(self):
+        since, until, previous_since, previous_until = digest.resolve_period(
+            day=True, today=date(2026, 12, 9))
+        self.assertEqual(("2026-12-09", "2026-12-09",
+                          "2026-12-08", "2026-12-08"),
+                         (since, until, previous_since, previous_until))
+
+    def test_line_limit_with_long_sections(self):
+        records = [_digest_record(f"2026-12-0{day}", session=f"s{day}",
+                           cwd=f"/synthetic/p{day}") for day in range(3, 10)]
+        markdown = _build_digest(records)
+        self.assertLessEqual(len(markdown.splitlines()), 30)
 
 
 if __name__ == "__main__":

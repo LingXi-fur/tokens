@@ -5,13 +5,14 @@ import json
 import sys
 from datetime import date, datetime, timedelta
 
-from . import (__version__, aggregate, config, demo, doctor, lang as lang_module, live_dashboard,
-               outcomes, quota, readers, report_dashboard, report_html, report_term,
+from . import (__version__, aggregate, config, demo, digest, doctor,
+               lang as lang_module, live_dashboard, outcomes, quota, readers,
+               report_dashboard, report_html, report_term,
                sources as source_registry)
 from .opener import open_url
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes"]
+            "outcomes", "digest"]
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -56,7 +57,8 @@ def build_parser():
     parser.add_argument("--anonymize", action="store_true",
                         help="pseudonymize identifiers in an offline or live dashboard")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
-    parser.add_argument("--output", metavar="DIR", help="output directory (default: ./out)")
+    parser.add_argument("--output", metavar="PATH",
+                        help="output directory (default: ./out); with digest, a Markdown file")
     parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
     parser.add_argument("--lang", choices=lang_module.SUPPORTED,
                         help="terminal and static HTML language (en or zh; default: system locale)")
@@ -65,6 +67,10 @@ def build_parser():
                         help="with doctor, show how Claude request names map to models")
     parser.add_argument("--json", action="store_true",
                         help="with doctor --models, quota, or outcomes, print machine-readable JSON")
+    parser.add_argument("--day", action="store_true",
+                        help="with digest, report only today")
+    parser.add_argument("--copy", action="store_true",
+                        help="with digest, copy the Markdown to the clipboard")
     parser.add_argument("--interval", type=_positive_float, default=300.0,
                         help="live Dashboard check interval in seconds (default: 300)")
     parser.add_argument("--port", type=_port, default=8765,
@@ -104,7 +110,7 @@ def _date(value, flag, parser):
 
 
 def _configure(args, parser):
-    if args.output:
+    if args.output and args.range != "digest":
         config.set_output_dir(args.output)
     if args.timezone:
         try:
@@ -120,13 +126,17 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest")
     ):
-        parser.error("--anonymize requires dashboard, demo, or serve mode")
+        parser.error("--anonymize requires dashboard, demo, serve, or digest mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.json and not (args.range in ("doctor", "quota", "outcomes")):
         parser.error("--json requires doctor, quota, or outcomes")
+    if args.day and args.range != "digest":
+        parser.error("--day requires digest mode")
+    if args.copy and args.range != "digest":
+        parser.error("--copy requires digest mode")
 
 
 def _open_generated(path):
@@ -165,7 +175,7 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range != "demo":
+    if discovery_text and not args.json and args.range not in ("demo", "digest"):
         print(discovery_text, flush=True)
 
     if args.range == "doctor":
@@ -292,6 +302,9 @@ def main(argv=None):
         finally:
             server.server_close()
         return 0
+
+    if args.range == "digest":
+        return digest.run(args, selected_sources, args.lang)
 
     if args.range == "outcomes":
         if not selected_sources:
