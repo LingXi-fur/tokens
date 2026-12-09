@@ -171,6 +171,12 @@ def main(argv=None):
     if args.range == "doctor":
         if not args.models:
             env_report = doctor.collect(sources=selected_sources)
+            # Print the cheap environment section first: coverage reads every
+            # source, which can take seconds on large logs, and an incomplete
+            # collection must not hide the diagnostics that were already known.
+            if not args.json:
+                doctor.print_report(env_report, lang=args.lang)
+                print(flush=True)
             try:
                 coverage = doctor.collect_pricing_coverage(
                     sources=selected_sources,
@@ -178,10 +184,18 @@ def main(argv=None):
                 )
             except readers.CollectionIncompleteError:
                 print(
-                    "Local log collection is incomplete; no pricing coverage was produced. "
+                    "Local log collection is incomplete; pricing coverage was skipped. "
                     "Check log readability and collection limits, then retry.",
                     file=sys.stderr,
                 )
+                if args.json:
+                    payload = dict(env_report)
+                    payload["pricing_coverage"] = None
+                    payload["pricing_coverage_error"] = "incomplete_collection"
+                    if auto_used:
+                        payload["sources_detected"] = [source.name for source in detected]
+                        payload["sources_skipped"] = skipped
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 1
             if args.json:
                 payload = dict(env_report)
@@ -191,7 +205,7 @@ def main(argv=None):
                     payload["sources_skipped"] = skipped
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
-                doctor.print_report(env_report, coverage=coverage, lang=args.lang)
+                doctor.print_pricing_coverage(coverage, lang=args.lang)
             return 0
         try:
             report = doctor.collect_models(
