@@ -623,6 +623,32 @@ class AntigravityCwdTests(unittest.TestCase):
                 records = antigravity_usage.parse(db)
             self.assertEqual(records[0]["cwd"], os.path.realpath(project))
 
+    def test_nested_roots_use_the_most_specific_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "proj")
+            sub = self._project(project, "sub")
+            target = self._file(sub, "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            nested = os.pathsep.join([root, project])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": nested}):
+                records = antigravity_usage.parse(db)
+            # /code/proj is a root itself, so the project is /code/proj/sub.
+            self.assertEqual(records[0]["cwd"], os.path.realpath(sub))
+
+    def test_file_directly_under_root_is_not_a_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            target = self._file(root, "note.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
     def test_git_rule_wins_over_project_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp, "code")

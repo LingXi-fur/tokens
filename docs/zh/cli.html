@@ -55,7 +55,8 @@ tokens all
 tokens doctor --models --json
 tokens quota --json
 tokens outcomes --since 2026-10-01
-tokens outcomes --since 2026-10-01 --until 2026-10-31 --json</code></pre><h3 id="source-examples">多来源</h3><pre><code>tokens day --source claude --source gemini
+tokens outcomes --since 2026-10-01 --until 2026-10-31 --json
+TOKENS_PROJECT_ROOTS="/synthetic/code" tokens outcomes --since 2026-10-01</code></pre><h3 id="source-examples">多来源</h3><pre><code>tokens day --source claude --source gemini
 tokens month --source codex
 tokens day --source opencode
 tokens day --source antigravity</code></pre><h3 id="date-examples">精确日期范围</h3><pre><code>tokens day --since 2026-01-01 --until 2026-03-31

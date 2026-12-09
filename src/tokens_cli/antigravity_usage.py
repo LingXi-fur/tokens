@@ -21,7 +21,8 @@ or a file (linked worktrees).
    Only paths under a configured root are considered here; other existing
    paths are ignored just like non-repository paths in the git rule. If those
    in-root paths all belong to one first-level child of one root, that child
-   becomes ``cwd``.
+   becomes ``cwd``. Nested roots use the most specific (longest) root, and
+   the first-level child must be a directory.
 
 Several repositories/project children, or no valid path, leave ``cwd`` empty
 (``None``) — attribution never guesses. Placeholder URLs such as
@@ -37,6 +38,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
 
@@ -373,11 +375,15 @@ def _resolve_path(
         else:
             resolved = None
             try:
-                if os.path.exists(candidate):
-                    resolved = (os.path.realpath(candidate),
-                                os.path.isdir(candidate))
+                mode = os.stat(candidate).st_mode
             except (OSError, ValueError):
-                resolved = None
+                mode = 0
+            if mode:
+                try:
+                    resolved = (os.path.realpath(candidate),
+                                stat.S_ISDIR(mode))
+                except (OSError, ValueError):
+                    resolved = None
             path_cache[candidate] = resolved
         if resolved is not None:
             return resolved
@@ -400,7 +406,11 @@ def _repo_root(
             break
         visited.append(current)
         marker = os.path.join(current, ".git")
-        if os.path.isdir(marker) or os.path.isfile(marker):
+        try:
+            mode = os.stat(marker).st_mode
+        except OSError:
+            mode = 0
+        if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
             result = _canonical_repo(current)
             break
         parent = os.path.dirname(current)
@@ -429,11 +439,13 @@ def _project_for_candidate(
     roots: list[str],
     path_cache: dict[str, tuple[str, bool] | None],
     project_cache: dict[str, str | None],
+    child_cache: dict[str, bool],
 ) -> str | None:
     """First-level project directory under a configured root, if any.
 
     ``roots`` are absolute, existing directories. A candidate outside every
-    root (or equal to a root itself) is not project evidence.
+    root, equal to a root itself, or directly inside a root without a
+    first-level directory is not project evidence.
     """
     resolved = _resolve_path(raw, path_cache)
     if resolved is None:
@@ -442,14 +454,19 @@ def _project_for_candidate(
     if real in project_cache:
         return project_cache[real]
     project = None
+    real_key = os.path.normcase(real)
     for root in roots:
         prefix = root if root.endswith(os.sep) else root + os.sep
-        if not real.startswith(prefix):
+        if not real_key.startswith(os.path.normcase(prefix)):
             continue
         relative = real[len(prefix):]
         first = relative.split(os.sep, 1)[0]
         if first:
-            project = os.path.join(root, first)
+            child = os.path.join(root, first)
+            if child not in child_cache:
+                child_cache[child] = os.path.isdir(child)
+            if child_cache[child]:
+                project = child
         break
     project_cache[real] = project
     return project
@@ -470,10 +487,12 @@ def _extract_steps(
     partial = 0
     repos: set[str] = set()
     projects: set[str] = set()
-    roots = config.project_roots()
+    # Most-specific root wins when roots are nested.
+    roots = sorted(config.project_roots(), key=len, reverse=True)
     path_cache: dict[str, tuple[str, bool] | None] = {}
     dir_cache: dict[str, str | None] = {}
     project_cache: dict[str, str | None] = {}
+    child_cache: dict[str, bool] = {}
 
     for idx, meta, payload in con.execute(
         "SELECT idx, metadata, step_payload FROM steps"
@@ -496,7 +515,8 @@ def _extract_steps(
                             repos.add(repo)
                         if roots:
                             project = _project_for_candidate(
-                                raw, roots, path_cache, project_cache)
+                                raw, roots, path_cache, project_cache,
+                                child_cache)
                             if project is not None:
                                 projects.add(project)
             except _BadProtobuf:
@@ -510,7 +530,8 @@ def _extract_steps(
                             repos.add(repo)
                         if roots:
                             project = _project_for_candidate(
-                                raw, roots, path_cache, project_cache)
+                                raw, roots, path_cache, project_cache,
+                                child_cache)
                             if project is not None:
                                 projects.add(project)
             except _BadProtobuf:
