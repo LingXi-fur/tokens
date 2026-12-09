@@ -230,12 +230,16 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 <section class="card cost-ledger" data-module=cost data-lazy=cost id=section-cost>
  <div class=row-between>
   <div><h2 style=margin:0>费用账本 · Cost Ledger</h2><p class=sub style="margin:3px 0 0;color:var(--faint)">按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告</p></div>
-  <div class="cost-actions"><button class=ghostbtn id=cost-price-btn type=button>设置单价</button><button class=ghostbtn id=cost-csv-btn type=button title="导出费用明细为 CSV（始终包含全部工具）">导出费用 CSV</button></div>
+  <div class="cost-actions"><button class=ghostbtn id=cost-price-btn type=button>设置单价</button><button class=ghostbtn id=cost-credit-btn type=button>设置额度</button><button class=ghostbtn id=cost-csv-btn type=button title="导出费用明细为 CSV（始终包含全部工具）">导出费用 CSV</button></div>
  </div>
  <div class=cost-body id=cost-body></div>
  <section class=budget-panel aria-labelledby=budget-title>
   <div class=row-between><div class=budget-head><h3 id=budget-title>月度预算</h3><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div><div class=cost-actions><button class=ghostbtn id=budget-edit type=button>设置预算</button><button class=ghostbtn id=budget-manage type=button>已存预算</button><button class=ghostbtn id=budget-clear type=button disabled>清除本月预算</button></div></div>
   <div id=budget-body></div>
+ </section>
+ <section class=credit-panel id=credit-panel aria-labelledby=credit-title>
+  <div class=row-between><div class=budget-head><h3 id=credit-title>额度到期追踪</h3><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div><div class=cost-actions><button class=ghostbtn id=credit-add-btn type=button>添加额度</button></div></div>
+  <div id=credit-body data-i18n-skip></div>
  </section>
  <details class="cost-details" id=cost-details>
   <summary>费用明细表</summary>
@@ -495,6 +499,28 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  </div>
 </div>
 
+<div class="modal cost-modal" id=credit-modal aria-hidden=true>
+ <div class="sheet credit-sheet" role=dialog aria-modal=true aria-labelledby=credit-modal-title data-i18n-skip>
+  <button class=x id=credit-x type=button aria-label=关闭>×</button>
+  <h3 id=credit-modal-title>添加额度</h3>
+  <p id=credit-modal-note class=cost-ed-note></p>
+  <div class=credit-form>
+   <label class=credit-field for=credit-name><span id=credit-name-label>名称</span><input id=credit-name type=text maxlength=80 autocomplete=off></label>
+   <fieldset class=credit-fieldset><legend id=credit-sources-label>适用来源（多选）</legend><div class=credit-sources id=credit-sources-list role=group aria-labelledby=credit-sources-label></div></fieldset>
+   <label class=credit-field for=credit-prefixes><span id=credit-prefixes-label>模型名前缀（可选，逗号分隔）</span><input id=credit-prefixes type=text autocomplete=off spellcheck=false></label>
+   <fieldset class=credit-fieldset><legend id=credit-unit-label>额度口径</legend><div class=credit-unit-row><label class=credit-radio><input type=radio name=credit-unit id=credit-unit-usd value=usd checked><span id=credit-unit-usd-label>金额（USD，按费用账本口径）</span></label><label class=credit-radio><input type=radio name=credit-unit id=credit-unit-tokens value=tokens><span id=credit-unit-tokens-label>Token 数</span></label></div></fieldset>
+   <label class=credit-field for=credit-amount><span id=credit-amount-label>额度金额（USD）</span><input id=credit-amount type=text inputmode=decimal autocomplete=off maxlength=32 aria-describedby="credit-amount-help credit-editor-status"></label>
+   <p id=credit-amount-help class=cost-ed-note></p>
+   <div class=credit-dates>
+    <label class=credit-field for=credit-start><span id=credit-start-label>开始日期</span><input id=credit-start type=date></label>
+    <label class=credit-field for=credit-end><span id=credit-end-label>到期日期</span><input id=credit-end type=date></label>
+   </div>
+  </div>
+  <div id=credit-editor-status class=cost-ed-status role=alert aria-live=polite></div>
+  <div class=cost-ed-actions><button class="ghostbtn strong" id=credit-save type=button>保存额度</button><button class=ghostbtn id=credit-cancel type=button>取消</button></div>
+ </div>
+</div>
+
 <div class="modal cost-modal" id=cost-modal aria-hidden=true>
  <div class="sheet cost-sheet" role=dialog aria-modal=true aria-labelledby=cost-modal-title>
   <button class=x id=cost-x aria-label=关闭>×</button>
@@ -542,6 +568,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
    <div><dt id=hud-top-k>主力模型</dt><dd><i class=hud-dot id=hud-dot aria-hidden=true></i><span id=hud-top>—</span></dd></div>
   </dl>
   <div class=hud-quota id=hud-quota hidden></div>
+  <div class="hud-quota hud-credits" id=hud-credits hidden></div>
  </div>
 </aside>
 <script>
