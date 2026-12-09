@@ -7,7 +7,6 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from unittest import mock
 
@@ -482,7 +481,7 @@ class AntigravityCwdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._repo(tmp)
             target = self._file(repo, "代码", "文件.py")
-            url = "file://" + quote(target, safe="/")
+            url = Path(target).as_uri()  # file:///C:/... on Windows
             self.assertIn("%E4%BB%A3%E7%A0%81", url)
 
             db = self._db(tmp, [

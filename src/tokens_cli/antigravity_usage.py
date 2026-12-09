@@ -25,7 +25,8 @@ import json
 import os
 import re
 import sqlite3
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, urlparse
+from urllib.request import url2pathname
 
 from . import readers
 
@@ -274,7 +275,7 @@ def _path_candidates(text: str):
     """Yield raw path/URL candidates from one tool-call string.
 
     The whole string is tried too, so a JSON value such as
-    ``/Users/me/My Project/file.py`` keeps its spaces.
+    ``/srv/My Project/file.py`` keeps its spaces.
     """
     yield text
     for match in _FILE_URL_RE.finditer(text):
@@ -289,13 +290,18 @@ def _normalise_path(raw: str) -> str | None:
         return None
     if raw.lower().startswith("file:"):
         parsed = urlparse(raw)
-        path = unquote(parsed.path)
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return None  # remote/UNC file URLs are never local evidence
+        # url2pathname percent-decodes and, on Windows, turns
+        # ``/C:/Users/x`` or ``/c%3A/Users/x`` into ``C:\\Users\\x``.
+        path = url2pathname(parsed.path)
     else:
         path = raw.split("#", 1)[0]
     path = path.strip()
-    if not path.startswith("/"):
+    if not os.path.isabs(path):
         return None
-    path = re.sub(r"^/+", "/", path)
+    if os.sep == "/":
+        path = re.sub(r"^/+", "/", path)
     return path
 
 
