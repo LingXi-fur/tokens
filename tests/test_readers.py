@@ -20,6 +20,17 @@ from tokens_cli import readers
 
 
 class ReadersTests(unittest.TestCase):
+    def test_budget_helpers_reuse_a_known_record_size(self):
+        record = {"ts": "2026-11-19T00:00:00Z"}
+        sizes = {id(record): 123}
+        with mock.patch.object(readers, "_record_retained_bytes",
+                               side_effect=AssertionError("size must be reused")):
+            out = []
+            readers._extend_records(out, [record], 0, sizes)
+        self.assertEqual([record], out)
+        self.assertEqual(123, readers._record_size(record, sizes))
+        # A missing entry falls back to the encoder.
+        self.assertGreater(readers._record_size({}, {}), 0)
     def test_session_title_uses_supplied_index_without_glob(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session-a.jsonl"

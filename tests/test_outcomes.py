@@ -358,6 +358,24 @@ class OutcomesTests(unittest.TestCase):
         self.assertNotIn(EMAIL, serialized)
         self.assertNotIn(NAME, serialized)
 
+    def test_trimmed_cache_payload_evicts_in_batches_and_stays_valid(self):
+        data = {
+            "v": outcomes.BLAME_CACHE_VERSION,
+            "entries": {f"k{i}": {"s": 3, "t": i} for i in range(8)},
+            "heads": {},
+            "sessions": {f"ses{i}": "x" * 200 for i in range(8)},
+            "logs": {f"log{i}": "y" * 200 for i in range(4)},
+        }
+        with mock.patch.object(outcomes, "BLAME_CACHE_MAX_BYTES", 900), \
+                mock.patch.object(outcomes, "BLAME_CACHE_MAX_ENTRIES", 4):
+            payload = outcomes._trimmed_cache_payload(data)
+        self.assertLessEqual(len(payload.encode("utf-8")), 900)
+        restored = json.loads(payload)
+        self.assertLessEqual(len(restored["entries"]), 4)
+        self.assertLess(len(restored["sessions"]), 8)
+        self.assertLess(len(restored["logs"]), 4)
+        self.assertEqual({"v", "entries", "heads", "sessions", "logs"}, set(restored))
+
     def test_blame_cache_is_reused_and_stays_count_only(self):
         repo = _init_repo(self.root / "proj")
         _commit(repo, {"app.py": "x = 1\n"}, date_epoch=NOW.timestamp() - 8 * DAY)

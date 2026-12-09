@@ -514,6 +514,32 @@ class QuotaCollectionTests(unittest.TestCase):
         self.assertEqual(1, scanner.call_count)
         self.assertTrue((self.cache_root / "quota-v1.json").is_file())
 
+    def test_unchanged_rescan_skips_the_cache_write(self):
+        write_lines(self.claude_file, [
+            {"timestamp": NOW.isoformat(), "error": "rate_limit",
+             "isApiErrorMessage": True, "apiErrorStatus": 429,
+             "quotaLimits": {"rateLimitType": "five_hour",
+                             "resetsAt": int((NOW + timedelta(hours=1)).timestamp())}},
+        ])
+        patches = self._patches()
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            quota.collect(sources=["claude"], use_cache=True, now=NOW)
+            with mock.patch.object(quota, "_save_cache",
+                                   wraps=quota._save_cache) as save:
+                quota.collect(sources=["claude"], use_cache=True, now=NOW)
+            self.assertEqual(0, save.call_count)
+            # A changed file must still be parsed and written back.
+            write_lines(self.claude_file, [
+                {"timestamp": NOW.isoformat(), "error": "rate_limit",
+                 "isApiErrorMessage": True, "apiErrorStatus": 429,
+                 "quotaLimits": {"rateLimitType": "five_hour",
+                                 "resetsAt": int((NOW + timedelta(hours=2)).timestamp())}},
+            ])
+            with mock.patch.object(quota, "_save_cache",
+                                   wraps=quota._save_cache) as save:
+                quota.collect(sources=["claude"], use_cache=True, now=NOW)
+            self.assertEqual(1, save.call_count)
+
     def test_prefilter_skips_json_loads_for_unrelated_lines(self):
         write_lines(self.claude_file, [
             {"timestamp": NOW.isoformat(), "message": {"content": SECRET}},

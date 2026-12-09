@@ -262,7 +262,7 @@ def _reuse_parts(source, total, input_value, output_value, cache_read, cache_wri
 
 
 def _period_add(buckets, period, model, total, input_value=0, output_value=0,
-                cache_read=0, cache_write=0, source="unknown"):
+                cache_read=0, cache_write=0, source="unknown", parts=None):
     item = buckets.get(period)
     if item is None:
         item = {
@@ -277,10 +277,14 @@ def _period_add(buckets, period, model, total, input_value=0, output_value=0,
     item["calls"] += 1
     item["models"][model] = item["models"].get(model, 0) + total
     item["model_calls"][model] = item["model_calls"].get(model, 0) + 1
-    parts = item["reuse_models"].setdefault(model, [0, 0, 0, 0, 0])
-    for index, value in enumerate(_reuse_parts(
-            source, total, input_value, output_value, cache_read, cache_write)):
-        parts[index] += value
+    reuse = item["reuse_models"].setdefault(model, [0, 0, 0, 0, 0])
+    if parts is None:
+        parts = _reuse_parts(
+            source, total, input_value, output_value, cache_read, cache_write)
+    # The same record feeds day/week/month buckets; callers pass one shared
+    # parts tuple instead of recomputing it three times.
+    for index, value in enumerate(parts):
+        reuse[index] += value
 
 
 
@@ -606,9 +610,17 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         parsed_day = date.fromisoformat(day)
         week = aggregate.week_start(parsed_day).isoformat()
         month = aggregate.month_start(parsed_day).isoformat()
-        _period_add(day_periods, day, model, total, input_value, output_value, cache_value, cache_write, source)
-        _period_add(week_periods, week, model, total, input_value, output_value, cache_value, cache_write, source)
-        _period_add(month_periods, month, model, total, input_value, output_value, cache_value, cache_write, source)
+        reuse_parts = _reuse_parts(
+            source, total, input_value, output_value, cache_value, cache_write)
+        _period_add(day_periods, day, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
+        _period_add(week_periods, week, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
+        _period_add(month_periods, month, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
         raw_request = record.get("request_model")
         if not anonymize and isinstance(raw_request, str) and raw_request != raw_model:
             day_request[day][model][raw_request] += total
