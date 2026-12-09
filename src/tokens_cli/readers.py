@@ -75,7 +75,8 @@ from . import sources as _source_registry
 #         旧缓存只含 assistant，需重读才能补上这几次调用
 #   v27 = Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；配置值也进缓存签名
 #   v28 = 项目根嵌套时取最具体的根；根目录下的文件不算项目（旧 cwd 作废）
-CACHE_VERSION = 28
+#   v29 = Antigravity 忽略自身数据目录（~/.gemini），Cwd/文件证据或多项目冲突时留空
+CACHE_VERSION = 29
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有

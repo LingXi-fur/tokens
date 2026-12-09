@@ -60,6 +60,13 @@ def _make_file_link_payload(url: str) -> bytes:
     return _pb_bytes(140, _pb_bytes(2, _pb_bytes(3, view)))
 
 
+def _make_arg_payload(values: dict[str, str]) -> bytes:
+    """step_payload.140.1 argument map (repeated key=1, value=2 entries)."""
+    entries = b"".join(_pb_str(1, key) + _pb_str(2, value)
+                       for key, value in values.items())
+    return _pb_bytes(140, _pb_bytes(1, entries))
+
+
 def _make_gen_data(
     *,
     model: str | None = "gemini-4-hydrogen",
@@ -565,6 +572,201 @@ class AntigravityCwdTests(unittest.TestCase):
         path = os.path.join(base, *parts)
         os.makedirs(path, exist_ok=True)
         return path
+
+    def test_command_cwd_in_repository_sets_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            workdir = os.path.join(repo, "src")
+            os.makedirs(workdir)
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command",
+                    {"CommandLine": "npm test", "Cwd": workdir})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_command_cwd_in_project_child_sets_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            workdir = self._project(project, "src")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": workdir})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(project))
+
+    def test_cwd_from_execution_payload_counts_as_same_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000)),
+            ], payloads={0: _make_arg_payload({"Cwd": repo})})
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_conflicting_cwd_and_file_evidence_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._repo(tmp, "repo-a")
+            second = self._repo(tmp, "repo-b")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": first})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(second, "b.py")})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_multiple_different_cwds_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._repo(tmp, "repo-a")
+            second = self._repo(tmp, "repo-b")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": first})),
+                (1, _make_step_metadata(
+                    1794600060, "run_command", {"Cwd": second})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_repeated_same_cwd_still_attributes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": repo})),
+                (1, _make_step_metadata(
+                    1794600060, "run_command", {"Cwd": repo})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_antigravity_data_directory_is_not_project_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            # Inside the project root, like $HOME/.gemini beside a $HOME root:
+            # without the ignore rule this would become the ".gemini" project.
+            agdata = self._project(root, ".gemini")
+            brain = self._project(agdata, "brain", "conv")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": brain})),
+                (1, _make_step_metadata(
+                    1794600060, "run_command", {"Cwd": project})),
+            ])
+            with mock.patch.dict(os.environ, {
+                "TOKENS_PROJECT_ROOTS": root,
+                "TOKENS_ANTIGRAVITY_DIR": agdata,
+            }):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(project))
+
+    def test_only_antigravity_data_directory_leaves_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            self._project(root, "router")
+            agdata = self._project(root, ".gemini")
+            brain = self._project(agdata, "brain", "conv")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": brain})),
+            ])
+            with mock.patch.dict(os.environ, {
+                "TOKENS_PROJECT_ROOTS": root,
+                "TOKENS_ANTIGRAVITY_DIR": agdata,
+            }):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_root_level_file_is_not_a_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            notes = self._file(root, "README.md")
+            app = self._file(project, "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file", {"Path": notes})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file", {"Path": app})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(project))
+
+    def test_only_root_level_file_leaves_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            self._project(root, "router")
+            notes = self._file(root, "README.md")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file", {"Path": notes})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_cwd_project_conflicts_with_file_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            repo = self._repo(tmp, "outside-repo")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": project})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(repo, "app.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_repository_outside_root_does_not_borrow_in_root_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            inside = self._repo(root, "router")
+            outside = self._repo(tmp, "outside-repo")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(inside, "a.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(outside, "b.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_worktree_sibling_project_does_not_conflict_with_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            main = self._repo(root, "tokens")
+            worktree = os.path.join(root, "tokens-gm-x")
+            os.makedirs(worktree)
+            with open(os.path.join(worktree, ".git"), "w", encoding="utf-8") as fh:
+                fh.write("gitdir: %s\n" % os.path.join(
+                    main, ".git", "worktrees", "tokens-gm-x"))
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(main, "a.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(worktree, "b.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(main))
 
     def test_project_root_attributes_single_child(self):
         with tempfile.TemporaryDirectory() as tmp:

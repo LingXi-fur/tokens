@@ -5,12 +5,14 @@ and tool-call file references (paths/URLs, used solely to attribute a session
 to one local git repository) are extracted. Message text and summaries are
 never extracted or retained.
 
-Session attribution (tokens #51, extended by #56)
-------------------------------------------------
+Session attribution (tokens #51, #56, extended by #59)
+----------------------------------------------------
 Antigravity logs carry no workspace directory. For every conversation DB the
 reader scans tool-call arguments and executed-tool file links. A path counts
 only when it exists on this machine; the ``.git`` ancestor may be a directory
-or a file (linked worktrees).
+or a file (linked worktrees). ``Cwd`` arguments of command tools are directory
+candidates handled by exactly the same rules — it is explicit working-directory
+evidence, not a stronger vote:
 
 1. Git rule (highest priority): if every path with a ``.git`` ancestor falls
    inside exactly one repository, that repository root becomes the record
@@ -22,10 +24,16 @@ or a file (linked worktrees).
    paths are ignored just like non-repository paths in the git rule. If those
    in-root paths all belong to one first-level child of one root, that child
    becomes ``cwd``. Nested roots use the most specific (longest) root, and
-   the first-level child must be a directory.
+   the first-level child must be a directory (a root-level file is not a
+   project child).
 
-Several repositories/project children, or no valid path, leave ``cwd`` empty
-(``None``) — attribution never guesses. Placeholder URLs such as
+Several repositories/project children, several different ``Cwd`` values, or a
+``Cwd`` in one project beside file evidence in another are conflicts and leave
+``cwd`` empty (``None``) — attribution never guesses or takes a majority vote.
+No valid path leaves ``cwd`` empty as well. Two path groups never count as
+evidence: Antigravity's own data directory (``~/.gemini``, including brains and
+temporary files) and anything outside every configured root without a ``.git``
+ancestor (for example OS temp directories). Placeholder URLs such as
 ``file:///absolute/path/to/file#L1-L2`` do not exist here and are ignored.
 Only tool metadata is read for evidence; assistant/user message text is never
 inspected. A non-git ``cwd`` still counts as "outside git" in outcomes (no
@@ -423,17 +431,6 @@ def _repo_root(
     return result
 
 
-def _repo_for_candidate(
-    raw: str,
-    path_cache: dict[str, tuple[str, bool] | None],
-    dir_cache: dict[str, str | None],
-) -> str | None:
-    resolved = _resolve_path(raw, path_cache)
-    if resolved is None:
-        return None
-    return _repo_root(resolved[0], resolved[1], dir_cache)
-
-
 def _project_for_candidate(
     raw: str,
     roots: list[str],
@@ -445,7 +442,7 @@ def _project_for_candidate(
 
     ``roots`` are absolute, existing directories. A candidate outside every
     root, equal to a root itself, or directly inside a root without a
-    first-level directory is not project evidence.
+    first-level directory (a root-level file) is not project evidence.
     """
     resolved = _resolve_path(raw, path_cache)
     if resolved is None:
@@ -472,6 +469,66 @@ def _project_for_candidate(
     return project
 
 
+def _ignored_evidence_prefixes() -> tuple[str, ...]:
+    """Directories that are tool state, never project evidence.
+
+    Antigravity keeps its own conversations, brains and temporary files under
+    ``~/.gemini`` (default ``~/.gemini/antigravity/conversations``). When a user
+    configures a broad root such as ``$HOME``, those paths would otherwise name
+    ``.gemini`` as a "project"; they are ignored instead. Paths outside every
+    configured root and without a ``.git`` ancestor are already ignored by the
+    attribution rules (for example OS temp directories), so they need no entry
+    here and a project can still live in a temporary checkout.
+    """
+    candidates = [
+        _get_root(),
+        os.path.join(os.path.expanduser("~"), ".gemini"),
+    ]
+    prefixes: set[str] = set()
+    for candidate in candidates:
+        try:
+            real = os.path.realpath(os.path.abspath(os.fspath(candidate)))
+        except (OSError, ValueError):
+            continue
+        if real and real != os.sep:
+            prefixes.add(real)
+    return tuple(prefixes)
+
+
+def _is_ignored_evidence(real: str, prefixes: tuple[str, ...]) -> bool:
+    return any(real == prefix or real.startswith(prefix + os.sep)
+               for prefix in prefixes)
+
+
+def _candidate_targets(
+    raw: str,
+    roots: list[str],
+    path_cache: dict[str, tuple[str, bool] | None],
+    dir_cache: dict[str, str | None],
+    project_cache: dict[str, str | None],
+    child_cache: dict[str, bool],
+    ignored: tuple[str, ...],
+) -> tuple[str | None, str | None]:
+    """Resolve one candidate to its single repo and project-child evidence.
+
+    ``Cwd`` values from command tools are ordinary directory candidates here:
+    they resolve like a file path, so the same single-repository / single-child
+    rules apply. A Cwd in another project conflicts with file evidence (both
+    enter the sets and the session stays ambiguous); multiple different Cwds do
+    the same.
+    """
+    resolved = _resolve_path(raw, path_cache)
+    if resolved is None:
+        return None, None
+    real, is_dir = resolved
+    if _is_ignored_evidence(real, ignored):
+        return None, None
+    repo = _repo_root(real, is_dir, dir_cache)
+    project = (_project_for_candidate(
+        raw, roots, path_cache, project_cache, child_cache) if roots else None)
+    return repo, project
+
+
 def _extract_steps(
     con: sqlite3.Connection,
 ) -> tuple[dict[int, int], int, str | None]:
@@ -489,6 +546,7 @@ def _extract_steps(
     projects: set[str] = set()
     # Most-specific root wins when roots are nested.
     roots = sorted(config.project_roots(), key=len, reverse=True)
+    ignored = _ignored_evidence_prefixes()
     path_cache: dict[str, tuple[str, bool] | None] = {}
     dir_cache: dict[str, str | None] = {}
     project_cache: dict[str, str | None] = {}
@@ -510,37 +568,50 @@ def _extract_steps(
                                 break
                 for text in _tool_call_texts(meta_bytes):
                     for raw in _path_candidates(text):
-                        repo = _repo_for_candidate(raw, path_cache, dir_cache)
+                        repo, project = _candidate_targets(
+                            raw, roots, path_cache, dir_cache, project_cache,
+                            child_cache, ignored)
                         if repo is not None:
                             repos.add(repo)
-                        if roots:
-                            project = _project_for_candidate(
-                                raw, roots, path_cache, project_cache,
-                                child_cache)
-                            if project is not None:
-                                projects.add(project)
+                        elif project is not None:
+                            # Project children from files inside a repository
+                            # (including sibling worktrees of that repo) are
+                            # not independent project evidence; only non-git
+                            # paths can conflict with a single repository.
+                            projects.add(project)
             except _BadProtobuf:
                 partial += 1
         if isinstance(payload, (bytes, bytearray)):
             try:
                 for text in _execution_texts(bytes(payload)):
                     for raw in _path_candidates(text):
-                        repo = _repo_for_candidate(raw, path_cache, dir_cache)
+                        repo, project = _candidate_targets(
+                            raw, roots, path_cache, dir_cache, project_cache,
+                            child_cache, ignored)
                         if repo is not None:
                             repos.add(repo)
-                        if roots:
-                            project = _project_for_candidate(
-                                raw, roots, path_cache, project_cache,
-                                child_cache)
-                            if project is not None:
-                                projects.add(project)
+                        elif project is not None:
+                            # Project children from files inside a repository
+                            # (including sibling worktrees of that repo) are
+                            # not independent project evidence; only non-git
+                            # paths can conflict with a single repository.
+                            projects.add(project)
             except _BadProtobuf:
                 # Damaged execution payloads never affect usage accounting.
                 pass
 
     if len(repos) == 1:
-        cwd = next(iter(repos))
-    elif len(projects) == 1:
+        repo = next(iter(repos))
+        # A single repository only wins when no other project contradicts it:
+        # a Cwd/file in a non-git project beside this repository is a conflict,
+        # otherwise the session would be credited to the repository while a
+        # real project reference points elsewhere. The only acceptable project
+        # evidence is the first-level child that actually contains the repo.
+        repo_project = (_project_for_candidate(
+            repo, roots, path_cache, project_cache, child_cache)
+            if roots else None)
+        cwd = repo if not projects or projects == {repo_project} else None
+    elif not repos and len(projects) == 1:
         cwd = next(iter(projects))
     else:
         cwd = None
