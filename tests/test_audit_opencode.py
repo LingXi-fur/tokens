@@ -109,22 +109,25 @@ class AuditOpenCodeTests(unittest.TestCase):
         for name in ("input", "output_total", "cache_read", "cache_write", "calls"):
             self.assertEqual(0, totals["delta"][name])
 
-    def test_compaction_row_is_reported_with_cause(self):
+    def test_compaction_row_agrees_with_reader(self):
         build_db(self.db, [
             ("assistant", assistant(TOKENS)),
             ("compaction", compaction({"input": 1490, "output": 1934, "reasoning": 726,
                                        "cache": {"read": 849408, "write": 0}})),
         ])
         report = audit.build_report(self.db, SHANGHAI, "Asia/Shanghai")
-        self.assertEqual(1, report["difference_count"])
-        row = report["differences"][0]
-        self.assertEqual("deepseek-v4.1-flash", row["model"])
-        self.assertEqual(1490, row["delta"]["input"])
-        self.assertEqual(1934 + 726, row["delta"]["output_total"])
-        self.assertEqual(849408, row["delta"]["cache_read"])
-        self.assertEqual(1, row["delta"]["calls"])
-        self.assertTrue(any("compaction" in cause for cause in row["causes"]))
-        self.assertEqual(1, report["cause_summary"][0]["rows"])
+        # The reader now counts compaction as a real model call, so the
+        # independent audit and tokens must agree on both rows.
+        self.assertEqual(0, report["difference_count"])
+        self.assertEqual([], report["differences"])
+        totals = report["totals"]
+        self.assertEqual(2, totals["audit"]["calls"])
+        self.assertEqual(2, totals["tokens"]["calls"])
+        self.assertEqual(100 + 1490, totals["tokens"]["input"])
+        self.assertEqual(20 + 30 + 1934 + 726, totals["tokens"]["output"])
+        self.assertEqual(1000 + 849408, totals["tokens"]["cache_read"])
+        for name in ("input", "output_total", "cache_read", "cache_write", "calls"):
+            self.assertEqual(0, totals["delta"][name])
 
     def test_timezone_moves_the_date_and_both_sides_follow_it(self):
         build_db(self.db, [("assistant", assistant(TOKENS, created=T0 + 3600 * 1000))])

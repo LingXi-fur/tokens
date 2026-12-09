@@ -93,8 +93,9 @@ def _system_timezone():
 
 
 CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
-# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 25：Antigravity 记录
-# 按工具调用文件证据新增 cwd，旧版本缓存作废重读），旧文件不删除。
+# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 26：OpenCode 的
+# compaction 摘要调用也计入用量，旧版本缓存只含 assistant，需作废重读），
+# 旧文件不删除。
 CACHE_FILE = os.path.join(CACHE_DIR, "records-v8.json")
 OUT_DIR = os.path.abspath(os.path.join(os.getcwd(), "out"))
 SESSION_SUMMARY_FILE = os.path.join(OUT_DIR, "session_summaries.json")
