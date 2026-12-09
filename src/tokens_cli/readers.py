@@ -74,7 +74,8 @@ from . import sources as _source_registry
 #   v26 = OpenCode 的 compaction 消息（上下文压缩时的摘要模型调用）计入用量，
 #         旧缓存只含 assistant，需重读才能补上这几次调用
 #   v27 = Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；配置值也进缓存签名
-CACHE_VERSION = 27
+#   v28 = 项目根嵌套时取最具体的根；根目录下的文件不算项目（旧 cwd 作废）
+CACHE_VERSION = 28
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有

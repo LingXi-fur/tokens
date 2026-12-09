@@ -93,8 +93,9 @@ def _system_timezone():
 
 
 CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
-# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 27：v26 起 OpenCode 的
-# compaction 摘要调用计入用量，v27 起 Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；
+# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 28：v26 起 OpenCode 的
+# compaction 摘要调用计入用量，v27 起 Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd，
+# v28 起嵌套根目录取最具体的那个；
 # 旧版本缓存作废重读），旧文件不删除。
 CACHE_FILE = os.path.join(CACHE_DIR, "records-v8.json")
 OUT_DIR = os.path.abspath(os.path.join(os.getcwd(), "out"))
