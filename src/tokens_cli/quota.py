@@ -227,7 +227,10 @@ def scan_rate_limits(sources, use_cache=True):
                 "items": items,
             }
             sink.extend(items)
-    if entries:
+    # A warm rescan rebuilds identical entries; rewriting the multi-megabyte
+    # cache then costs more than the whole scan.  Only write when a file was
+    # parsed or the file set changed (a removed file has to leave the cache).
+    if entries and (scanned or set(entries) != set(cache)):
         _save_cache(entries)
     return {
         "claude_events": claude_events,

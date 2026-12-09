@@ -1736,7 +1736,7 @@ def _cached_billing_valid(billing, source):
     return billing == build_billing(evidence)
 
 
-def _cached_records_valid(records, source):
+def _cached_records_valid(records, source, sizes=None):
     if not isinstance(records, list):
         return False
     fields = (_RECORD_FIELDS | {"cwd"}
@@ -1759,11 +1759,25 @@ def _cached_records_valid(records, source):
                 record["billing"], source):
             return False
         # 类型/编码坏 cache 重新解析，不把畸形 cache 当作源头采集失败。
-        try:
-            _record_retained_bytes(record)
-        except (TypeError, ValueError, RecursionError, OverflowError):
-            return False
+        size = sizes.get(id(record)) if sizes is not None else None
+        if size is None:
+            try:
+                size = _record_retained_bytes(record)
+            except (TypeError, ValueError, RecursionError, OverflowError):
+                return False
+        if sizes is not None:
+            # The same record is budgeted again by _extend_records; hand the
+            # byte count over instead of running json.dumps a second time.
+            sizes[id(record)] = size
     return True
+
+
+def _record_size(record, sizes):
+    if sizes is not None:
+        size = sizes.get(id(record))
+        if size is not None:
+            return size
+    return _record_retained_bytes(record)
 
 
 def _cached_codex_keys_valid(records, keys):
@@ -1804,12 +1818,12 @@ def _cached_claude_keys_valid(records, keys):
     return True
 
 
-def _check_claude_budget(records, keys=None):
+def _check_claude_budget(records, keys=None, sizes=None):
     retained = 0
     for index, record in enumerate(records):
         if index >= MAX_CLAUDE_RECORDS:
             raise CollectionIncompleteError("claude", "record_limit")
-        retained += _record_retained_bytes(record)
+        retained += _record_size(record, sizes)
         if keys is not None:
             kind, value = keys[index]
             retained += _dedup_retained_bytes(tuple(value) if kind == "fallback" else value)
@@ -1817,12 +1831,12 @@ def _check_claude_budget(records, keys=None):
             raise CollectionIncompleteError("claude", "retained_bytes_limit")
 
 
-def _extend_records(out, records, retained):
+def _extend_records(out, records, retained, sizes=None):
     """cold / warm 同一路径逐项检查，在保留下一条之前阻止超预算。"""
     for record in records:
         if len(out) >= MAX_TOTAL_RECORDS:
             raise CollectionIncompleteError("all", "total_record_limit")
-        cost = _record_retained_bytes(record)
+        cost = _record_size(record, sizes)
         if retained + cost > MAX_TOTAL_RETAINED_BYTES:
             raise CollectionIncompleteError("all", "total_retained_bytes_limit")
         out.append(record)
@@ -2071,11 +2085,14 @@ class _ParseMemo:
             cost = 1024 + _encoded_retained_bytes(key)
             if cost > ceiling:
                 return
+            record_sizes = {}
             for record, token in zip(records, dedup):
-                cost += _record_retained_bytes(record) + _dedup_retained_bytes(token)
+                size = _record_retained_bytes(record)
+                record_sizes[id(record)] = size
+                cost += size + _dedup_retained_bytes(token)
                 if cost > ceiling:
                     return
-            if (not _cached_records_valid(records, key[0])
+            if (not _cached_records_valid(records, key[0], record_sizes)
                     or not (_cached_claude_keys_valid(records, dedup) if key[0] == "claude"
                             else _cached_codex_keys_valid(records, dedup))):
                 return
@@ -2244,6 +2261,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                 # A controlled safety/budget exception propagates immediately;
                 # only a normal miss may try the optional RAM fallback.
                 for cache_kind in ("disk", "memo"):
+                    record_sizes = {}
                     if cache_kind == "memo":
                         memo_entry = (memo_round.peek(active_memo_key)
                                       if memo_round else None)
@@ -2256,7 +2274,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                                   "identity": list(_stat_identity(st)),
                                   "version": list(memo_version)}
                     warm = (use_cache and isinstance(cached, dict) and cached.get("key") == key
-                            and _cached_records_valid(cached.get("records"), src))
+                            and _cached_records_valid(cached.get("records"), src, record_sizes))
                     # The version is compared on the handle opened below, so
                     # warm scans keep exactly one open per claude/codex file.
                     if warm and src == "claude":
@@ -2281,7 +2299,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             except OSError:
                                 raise CollectionIncompleteError(src, "read_failed") from None
                         if src == "claude":
-                            _check_claude_budget(recs, cached["dedup"])
+                            _check_claude_budget(recs, cached["dedup"], record_sizes)
                             try:
                                 # Warm path still safely opens/fstats/finishes.
                                 with _SafeReader(path) as reader:
@@ -2395,7 +2413,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             codex_seen[token] = record
                         selected.append(record)
                     recs = selected
-                retained = _extend_records(out, recs, retained)
+                retained = _extend_records(out, recs, retained, record_sizes)
                 if memo_round is not None and not disk_warm:
                     if src == "claude" and not warm and memo_proof != [True]:
                         parse_memo.discard(active_memo_key)
