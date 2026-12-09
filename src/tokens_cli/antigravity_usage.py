@@ -5,18 +5,30 @@ and tool-call file references (paths/URLs, used solely to attribute a session
 to one local git repository) are extracted. Message text and summaries are
 never extracted or retained.
 
-Session attribution (tokens #51)
---------------------------------
+Session attribution (tokens #51, extended by #56)
+------------------------------------------------
 Antigravity logs carry no workspace directory. For every conversation DB the
 reader scans tool-call arguments and executed-tool file links. A path counts
-only when it exists on this machine and has a ``.git`` ancestor; the ``.git``
-may be a directory or a file (linked worktrees). If every valid path falls
-inside exactly one repository, that repository root becomes the record
-``cwd``. Paths from several repositories, or no valid path at all, leave
-``cwd`` empty (``None``) — attribution never guesses. Placeholder URLs such as
+only when it exists on this machine; the ``.git`` ancestor may be a directory
+or a file (linked worktrees).
+
+1. Git rule (highest priority): if every path with a ``.git`` ancestor falls
+   inside exactly one repository, that repository root becomes the record
+   ``cwd``.
+2. Project roots: when the git rule yields no single repository, paths are
+   matched against ``TOKENS_PROJECT_ROOTS`` (absolute directories whose
+   first-level children are projects, configured in ``config.project_roots``).
+   Only paths under a configured root are considered here; other existing
+   paths are ignored just like non-repository paths in the git rule. If those
+   in-root paths all belong to one first-level child of one root, that child
+   becomes ``cwd``.
+
+Several repositories/project children, or no valid path, leave ``cwd`` empty
+(``None``) — attribution never guesses. Placeholder URLs such as
 ``file:///absolute/path/to/file#L1-L2`` do not exist here and are ignored.
 Only tool metadata is read for evidence; assistant/user message text is never
-inspected.
+inspected. A non-git ``cwd`` still counts as "outside git" in outcomes (no
+commits or lines), but the dashboard's project lens groups by it.
 """
 from __future__ import annotations
 
@@ -28,7 +40,7 @@ import sqlite3
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
 
-from . import readers
+from . import config, readers
 
 ROOT = os.environ.get("TOKENS_ANTIGRAVITY_DIR") or os.path.expanduser(
     "~/.gemini/antigravity/conversations"
@@ -343,14 +355,42 @@ def _canonical_repo(root: str) -> str:
     return root
 
 
-def _repo_root(path: str, dir_cache: dict[str, str | None]) -> str | None:
-    """Nearest ancestor holding ``.git``, canonicalised to the main root."""
-    try:
-        if not os.path.exists(path):
-            return None
-        base = os.path.realpath(path if os.path.isdir(path) else os.path.dirname(path))
-    except (OSError, ValueError):
+def _resolve_path(
+    raw: str,
+    path_cache: dict[str, tuple[str, bool] | None],
+) -> tuple[str, bool] | None:
+    """Resolve a raw candidate to ``(realpath, is_dir)`` if it exists."""
+    path = _normalise_path(raw)
+    if path is None:
         return None
+    candidates = [path]
+    trimmed = path.rstrip(".,;:")
+    if trimmed and trimmed != path:
+        candidates.append(trimmed)
+    for candidate in candidates:
+        if candidate in path_cache:
+            resolved = path_cache[candidate]
+        else:
+            resolved = None
+            try:
+                if os.path.exists(candidate):
+                    resolved = (os.path.realpath(candidate),
+                                os.path.isdir(candidate))
+            except (OSError, ValueError):
+                resolved = None
+            path_cache[candidate] = resolved
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _repo_root(
+    real_path: str,
+    is_dir: bool,
+    dir_cache: dict[str, str | None],
+) -> str | None:
+    """Nearest ancestor holding ``.git``, canonicalised to the main root."""
+    base = real_path if is_dir else os.path.dirname(real_path)
     visited: list[str] = []
     result: str | None = None
     current = base
@@ -375,42 +415,65 @@ def _repo_root(path: str, dir_cache: dict[str, str | None]) -> str | None:
 
 def _repo_for_candidate(
     raw: str,
-    file_cache: dict[str, str | None],
+    path_cache: dict[str, tuple[str, bool] | None],
     dir_cache: dict[str, str | None],
 ) -> str | None:
-    path = _normalise_path(raw)
-    if path is None:
+    resolved = _resolve_path(raw, path_cache)
+    if resolved is None:
         return None
-    candidates = [path]
-    trimmed = path.rstrip(".,;:")
-    if trimmed and trimmed != path:
-        candidates.append(trimmed)
-    for candidate in candidates:
-        if candidate in file_cache:
-            repo = file_cache[candidate]
-        else:
-            repo = _repo_root(candidate, dir_cache)
-            file_cache[candidate] = repo
-        if repo is not None:
-            return repo
-    return None
+    return _repo_root(resolved[0], resolved[1], dir_cache)
+
+
+def _project_for_candidate(
+    raw: str,
+    roots: list[str],
+    path_cache: dict[str, tuple[str, bool] | None],
+    project_cache: dict[str, str | None],
+) -> str | None:
+    """First-level project directory under a configured root, if any.
+
+    ``roots`` are absolute, existing directories. A candidate outside every
+    root (or equal to a root itself) is not project evidence.
+    """
+    resolved = _resolve_path(raw, path_cache)
+    if resolved is None:
+        return None
+    real = resolved[0]
+    if real in project_cache:
+        return project_cache[real]
+    project = None
+    for root in roots:
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if not real.startswith(prefix):
+            continue
+        relative = real[len(prefix):]
+        first = relative.split(os.sep, 1)[0]
+        if first:
+            project = os.path.join(root, first)
+        break
+    project_cache[real] = project
+    return project
 
 
 def _extract_steps(
     con: sqlite3.Connection,
 ) -> tuple[dict[int, int], int, str | None]:
-    """Read steps once: timestamps, damage count, and the session's repo root.
+    """Read steps once: timestamps, damage count, and the session's cwd.
 
     Returns ``(step_ts, partial, cwd)``. A metadata blob that fails to decode
     as protobuf is counted as a partially damaged record. ``cwd`` is the single
-    repository root evidenced by tool-call file paths, or ``None`` when the
-    conversation references several repositories or no valid path.
+    repository root evidenced by tool-call file paths, or — when the git rule
+    finds no single repository — the single first-level project directory
+    under ``TOKENS_PROJECT_ROOTS``. Anything ambiguous stays ``None``.
     """
     step_ts: dict[int, int] = {}
     partial = 0
     repos: set[str] = set()
-    file_cache: dict[str, str | None] = {}
+    projects: set[str] = set()
+    roots = config.project_roots()
+    path_cache: dict[str, tuple[str, bool] | None] = {}
     dir_cache: dict[str, str | None] = {}
+    project_cache: dict[str, str | None] = {}
 
     for idx, meta, payload in con.execute(
         "SELECT idx, metadata, step_payload FROM steps"
@@ -428,23 +491,38 @@ def _extract_steps(
                                 break
                 for text in _tool_call_texts(meta_bytes):
                     for raw in _path_candidates(text):
-                        repo = _repo_for_candidate(raw, file_cache, dir_cache)
+                        repo = _repo_for_candidate(raw, path_cache, dir_cache)
                         if repo is not None:
                             repos.add(repo)
+                        if roots:
+                            project = _project_for_candidate(
+                                raw, roots, path_cache, project_cache)
+                            if project is not None:
+                                projects.add(project)
             except _BadProtobuf:
                 partial += 1
         if isinstance(payload, (bytes, bytearray)):
             try:
                 for text in _execution_texts(bytes(payload)):
                     for raw in _path_candidates(text):
-                        repo = _repo_for_candidate(raw, file_cache, dir_cache)
+                        repo = _repo_for_candidate(raw, path_cache, dir_cache)
                         if repo is not None:
                             repos.add(repo)
+                        if roots:
+                            project = _project_for_candidate(
+                                raw, roots, path_cache, project_cache)
+                            if project is not None:
+                                projects.add(project)
             except _BadProtobuf:
                 # Damaged execution payloads never affect usage accounting.
                 pass
 
-    cwd = next(iter(repos)) if len(repos) == 1 else None
+    if len(repos) == 1:
+        cwd = next(iter(repos))
+    elif len(projects) == 1:
+        cwd = next(iter(projects))
+    else:
+        cwd = None
     return step_ts, partial, cwd
 
 

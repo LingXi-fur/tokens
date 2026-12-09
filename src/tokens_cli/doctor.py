@@ -421,6 +421,8 @@ def print_report(report):
     print(f"  Timezone: {report['timezone']}")
     print(f"  Output:   {report['output']} ({_status(report['output_parent_writable'])})")
     print(f"  Cache:    {report['cache']} ({_status(report['cache_parent_writable'])})")
+    roots = config.project_roots()
+    print(f"  Project roots: {os.pathsep.join(roots) if roots else '(none)'}")
     print("  Sources:")
     for row in report["sources"]:
         if row.get("error"):

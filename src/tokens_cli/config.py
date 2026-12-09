@@ -93,14 +93,50 @@ def _system_timezone():
 
 
 CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
-# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 26：OpenCode 的
-# compaction 摘要调用也计入用量，旧版本缓存只含 assistant，需作废重读），
-# 旧文件不删除。
+# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 27：v26 起 OpenCode 的
+# compaction 摘要调用计入用量，v27 起 Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；
+# 旧版本缓存作废重读），旧文件不删除。
 CACHE_FILE = os.path.join(CACHE_DIR, "records-v8.json")
 OUT_DIR = os.path.abspath(os.path.join(os.getcwd(), "out"))
 SESSION_SUMMARY_FILE = os.path.join(OUT_DIR, "session_summaries.json")
 TZ = _system_timezone()
 DEFAULT_SOURCES = ["auto"]
+
+#: Environment variable listing directories whose first-level children are
+#: treated as projects (used when a session has no single git repository).
+PROJECT_ROOTS_ENV = "TOKENS_PROJECT_ROOTS"
+
+
+def project_roots():
+    """Absolute, existing directories from ``TOKENS_PROJECT_ROOTS``.
+
+    Entries are separated by :data:`os.pathsep`. Relative paths, missing
+    directories, empty entries and duplicates are ignored, so an invalid
+    configuration behaves exactly like an unset one.
+    """
+    raw = os.environ.get(PROJECT_ROOTS_ENV, "")
+    roots = []
+    seen = set()
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            if not os.path.isdir(entry):
+                continue
+            root = os.path.realpath(entry)
+        except (OSError, ValueError):
+            continue
+        if root in seen:
+            continue
+        seen.add(root)
+        roots.append(root)
+    return roots
+
+
+def project_roots_signature():
+    """Cache signature: the effective roots, empty when none are configured."""
+    return os.pathsep.join(project_roots())
 
 # Optional CCR (claude-code-router) configuration. When present, readers can
 # resolve request aliases using this user's current router. A missing router

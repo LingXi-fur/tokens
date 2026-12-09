@@ -73,7 +73,8 @@ from . import sources as _source_registry
 #   v25 = Antigravity 按工具调用文件证据归项目（record.cwd），旧缓存需重读
 #   v26 = OpenCode 的 compaction 消息（上下文压缩时的摘要模型调用）计入用量，
 #         旧缓存只含 assistant，需重读才能补上这几次调用
-CACHE_VERSION = 26
+#   v27 = Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；配置值也进缓存签名
+CACHE_VERSION = 27
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有
@@ -2183,6 +2184,10 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if use_cache and cache.get("_router") != router_sig:
         cache = {}
         changed = True
+    project_roots_key = config.project_roots_signature()
+    if use_cache and cache.get("_project_roots") != project_roots_key:
+        cache = {}
+        changed = True
 
     for src in sources:
         if src not in SOURCES:
@@ -2423,5 +2428,6 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if changed and use_cache:
         cache["_router"] = router_sig
         cache["_timezone"] = timezone_key
+        cache["_project_roots"] = project_roots_key
         _save_cache(cache)
     return out

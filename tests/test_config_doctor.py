@@ -364,5 +364,62 @@ class DoctorModelsTests(unittest.TestCase):
         self.assertEqual(2, caught.exception.code)
 
 
+
+class ProjectRootsConfigTests(unittest.TestCase):
+    def test_unset_means_no_roots(self):
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            self.assertEqual([], config.project_roots())
+            self.assertEqual("", config.project_roots_signature())
+
+    def test_relative_missing_and_duplicate_entries_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "code")
+            os.makedirs(root)
+            raw = os.pathsep.join([
+                root,
+                "relative/dir",
+                os.path.join(tmp, "missing"),
+                root + os.sep,
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": raw}):
+                self.assertEqual([os.path.realpath(root)], config.project_roots())
+                self.assertEqual(os.path.realpath(root),
+                                 config.project_roots_signature())
+
+    def test_signature_tracks_the_configured_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = os.path.join(tmp, "first")
+            second = os.path.join(tmp, "second")
+            os.makedirs(first)
+            os.makedirs(second)
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": first}):
+                first_sig = config.project_roots_signature()
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": second}):
+                second_sig = config.project_roots_signature()
+            self.assertNotEqual(first_sig, second_sig)
+
+
+class DoctorProjectRootsTests(unittest.TestCase):
+    def _doctor_text(self) -> str:
+        report = doctor.collect(sources=[])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            doctor.print_report(report)
+        return out.getvalue()
+
+    def test_print_report_shows_effective_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "code")
+            os.makedirs(root)
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                text = self._doctor_text()
+            self.assertIn("Project roots:", text)
+            self.assertIn(os.path.realpath(root), text)
+
+    def test_print_report_says_none_when_unset(self):
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            text = self._doctor_text()
+        self.assertIn("Project roots: (none)", text)
+
 if __name__ == "__main__":
     unittest.main()
