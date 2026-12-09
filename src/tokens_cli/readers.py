@@ -71,7 +71,7 @@ from . import sources as _source_registry
 #   v22 = Gemini/OpenCode/Antigravity 的缓存条目记录 partial（局部损坏消息数），
 #         整文件损坏不再写空缓存；升级后首次读取会重算健康计数
 #   v25 = Antigravity 按工具调用文件证据归项目（record.cwd），旧缓存需重读
-CACHE_VERSION = 25
+CACHE_VERSION = 26
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有
@@ -2175,6 +2175,10 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if use_cache and cache.get("_router") != router_sig:
         cache = {}
         changed = True
+    project_roots_key = config.project_roots_signature()
+    if use_cache and cache.get("_project_roots") != project_roots_key:
+        cache = {}
+        changed = True
 
     for src in sources:
         if src not in SOURCES:
@@ -2415,5 +2419,6 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if changed and use_cache:
         cache["_router"] = router_sig
         cache["_timezone"] = timezone_key
+        cache["_project_roots"] = project_roots_key
         _save_cache(cache)
     return out

@@ -389,11 +389,15 @@ if __name__ == "__main__":
 
 
 class AntigravityCwdTests(unittest.TestCase):
-    """tokens #51: attribute a conversation to one repo from file evidence."""
+    """tokens #51/#56: attribute a conversation to one repo or project."""
 
     def setUp(self):
         self._orig_missing = antigravity_usage.MISSING_TIME_COUNT
         antigravity_usage.MISSING_TIME_COUNT = 0
+        self._roots_env = mock.patch.dict(
+            os.environ, {"TOKENS_PROJECT_ROOTS": ""})
+        self._roots_env.start()
+        self.addCleanup(self._roots_env.stop)
 
     def tearDown(self):
         antigravity_usage.MISSING_TIME_COUNT = self._orig_missing
@@ -556,6 +560,188 @@ class AntigravityCwdTests(unittest.TestCase):
             ])
             records = antigravity_usage.parse(db)
             self.assertIsNone(records[0]["cwd"])
+
+    def _project(self, base: str, *parts: str) -> str:
+        path = os.path.join(base, *parts)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def test_project_root_attributes_single_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            target = self._file(project, "src", "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(project))
+
+    def test_project_root_multiple_children_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            first = self._project(root, "router")
+            second = self._project(root, "tokens")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(first, "a.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(second, "b.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_path_outside_project_roots_leaves_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            self._project(root, "router")
+            outside = self._file(tmp, "scratch", "note.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": outside})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_outside_root_paths_are_ignored_beside_in_root_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            inside = self._file(project, "app.py")
+            scratch = self._file(tmp, "scratch", "note.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file", {"Path": inside})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file", {"Path": scratch})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(project))
+
+    def test_git_rule_wins_over_project_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            repo = self._repo(project, "inner-repo")
+            target = self._file(repo, "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_invalid_project_roots_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "router")
+            target = self._file(project, "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            invalid = os.pathsep.join([
+                "relative/dir", os.path.join(tmp, "missing"), "",
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": invalid}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_project_roots_change_invalidates_cache(self):
+        from tokens_cli import config, readers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_dir = os.path.join(tmp, "ag")
+            cache_dir = os.path.join(tmp, "cache")
+            os.makedirs(ag_dir, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)
+            first_root = self._project(tmp, "first")
+            project = self._project(first_root, "proj")
+            target = self._file(project, "app.py")
+            second_root = self._project(tmp, "second")
+            self._db(ag_dir, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+
+            with mock.patch.dict(os.environ, {
+                    "TOKENS_ANTIGRAVITY_DIR": ag_dir,
+                    "TOKENS_PROJECT_ROOTS": first_root,
+                 }), \
+                 mock.patch.object(config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(config, "CACHE_FILE",
+                                   os.path.join(cache_dir, "records.json")), \
+                 mock.patch.object(config, "TZ", ZoneInfo("UTC")):
+                first = readers.read_all(sources=["antigravity"], use_cache=True)
+                self.assertEqual(first[0]["cwd"], os.path.realpath(project))
+
+                os.environ["TOKENS_PROJECT_ROOTS"] = second_root
+                with mock.patch(
+                    "tokens_cli.antigravity_usage.parse_state",
+                    wraps=antigravity_usage.parse_state,
+                ) as parse_spy:
+                    second = readers.read_all(
+                        sources=["antigravity"], use_cache=True)
+                self.assertGreaterEqual(parse_spy.call_count, 1)
+                self.assertIsNone(second[0]["cwd"])
+
+    def test_dashboard_project_lens_groups_by_project_cwd(self):
+        from tokens_cli import dashboard_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "lens-project")
+            record = {
+                "source": "antigravity",
+                "ts": "2026-07-01T10:00:00Z",
+                "date": "2026-07-01",
+                "model": "gemini-4-hydrogen",
+                "input": 10,
+                "output": 5,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 15,
+                "session": "cas-1",
+                "cwd": os.path.realpath(project),
+            }
+            payload = dashboard_payload.build_payload(
+                [record], sources=["antigravity"])
+            idents = {item[2] for item in payload["top_cwds"]}
+            self.assertIn(os.path.realpath(project), idents)
+            labels = {item[0] for item in payload["top_cwds"]}
+            self.assertTrue(any("lens-project" in label for label in labels))
+
+    def test_anonymized_report_hides_project_root_cwd(self):
+        from tokens_cli import dashboard_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project = self._project(root, "secret-project")
+            record = {
+                "source": "antigravity",
+                "ts": "2026-07-01T10:00:00Z",
+                "date": "2026-07-01",
+                "model": "gemini-4-hydrogen",
+                "input": 10,
+                "output": 5,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 15,
+                "session": "cas-secret-session",
+                "cwd": os.path.realpath(project),
+            }
+            payload = dashboard_payload.build_payload(
+                [record], sources=["antigravity"], anonymize=True)
+            serialized = json.dumps(payload, ensure_ascii=False)
+            for sensitive in (os.path.realpath(project), "secret-project",
+                              "cas-secret-session"):
+                self.assertNotIn(sensitive, serialized)
+            project_ids = {item[2] for item in payload["top_cwds"]}
+            self.assertTrue(project_ids)
+            self.assertTrue(all(pid.startswith("Project-") for pid in project_ids))
 
     def test_cache_version_upgrade_reparses_and_keeps_cwd(self):
         from tokens_cli import config, readers
