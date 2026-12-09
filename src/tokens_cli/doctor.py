@@ -4,13 +4,20 @@
 `tokens doctor --models`, reuses the normal reader/cache path to explain how
 each Claude request name was attributed to a model and to summarize OpenCode
 records without exposing message bodies.
+
+`collect_pricing_coverage` reuses the same aggregated reader path and asks
+`outcomes._reference_rates` / `outcomes._model_rates` whether each record can
+be priced, so the doctor report and the cost ledger can never disagree about
+what is unpriced.  It never sees message bodies: only source, model, date and
+token totals leave the reader.
 """
 import os
 import shutil
 import sqlite3
 import unicodedata
+from datetime import datetime, timedelta
 
-from . import aggregate, config, readers, sources as source_registry
+from . import aggregate, config, outcomes, readers, sources as source_registry
 
 BASIS_HEX_ALIAS = "hex_alias"
 BASIS_LOGGED = "logged"
@@ -21,6 +28,14 @@ BASIS_OPENCODE_LOGGED = "opencode_logged"
 # OpenCode records have no request_model; the request column stays explicit.
 OPENCODE_REQUEST = "-"
 _MODEL_SOURCES = ("claude", "opencode")
+
+# Pricing coverage looks back over a fixed inclusive window (today + 29 days),
+# the same convention day mode uses, and never enumerates every model.
+PRICING_WINDOW_DAYS = 30
+PRICING_TOP_MODELS = 10
+REASON_UNKNOWN_MODEL = "unknown_model"
+REASON_MISSING_RATE = "missing_component"
+REASON_UNVERIFIABLE = "unverifiable_billing"
 
 
 def collect(sources=None):
@@ -163,6 +178,131 @@ def collect_models(sources=None, since=None, until=None, use_cache=True):
     if enabled["opencode"]:
         report["opencode_health"] = _opencode_health(config.OPENCODE_DB, opencode_produced)
     return report
+
+
+def collect_pricing_coverage(sources=None, days=PRICING_WINDOW_DAYS,
+                             use_cache=True, now=None):
+    """Price coverage for the last ``days`` days, in the user's timezone.
+
+    Uses the normal reader entry point (aggregated records only) and the same
+    price table and per-record decision as the cost ledger, so "unpriced" here
+    means exactly what it means on the dashboard and in `tokens outcomes`.
+    """
+    selected = (list(sources) if sources is not None
+                else [source.name for source in source_registry.SOURCES])
+    records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
+    today = (now or datetime.now(config.TZ)).date()
+    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    until = today.isoformat()
+    rates_table = outcomes._reference_rates()
+
+    per_source = {}
+    unpriced_models = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        source, day = record.get("source"), record.get("date")
+        if not isinstance(source, str) or not isinstance(day, str):
+            continue
+        if day < since or day > until:
+            continue
+        total = record.get("total")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        bucket = per_source.get(source)
+        if bucket is None:
+            bucket = per_source[source] = {
+                "source": source,
+                "label": _source_label(source),
+                "tokens": 0, "priced_tokens": 0, "unpriced_tokens": 0,
+                "calls": 0, "unpriced_calls": 0,
+            }
+        bucket["tokens"] += total
+        bucket["calls"] += 1
+        _parts, rates = outcomes._model_rates(record, rates_table)
+        if rates is not None:
+            bucket["priced_tokens"] += total
+            continue
+        bucket["unpriced_tokens"] += total
+        bucket["unpriced_calls"] += 1
+        model = record.get("model")
+        model = model if isinstance(model, str) and model else "unknown"
+        reason, missing = _pricing_reason(record, rates_table)
+        entry = unpriced_models.setdefault((source, model), {
+            "source": source,
+            "label": bucket["label"],
+            "model": model,
+            "calls": 0,
+            "tokens": 0,
+            "first": day,
+            "last": day,
+            "reason": reason,
+            "missing_rates": list(missing),
+        })
+        entry["calls"] += 1
+        entry["tokens"] += total
+        entry["first"] = min(entry["first"], day)
+        entry["last"] = max(entry["last"], day)
+        if reason != REASON_MISSING_RATE:
+            entry["missing_rates"] = []
+        elif not entry["missing_rates"]:
+            entry["missing_rates"] = list(missing)
+
+    source_rows = []
+    for source in selected:
+        row = per_source.get(source)
+        if row is None:
+            continue
+        row["priced_ratio"] = (row["priced_tokens"] / row["tokens"]) if row["tokens"] else 1.0
+        source_rows.append(row)
+    source_rows.sort(key=lambda row: (-row["tokens"], row["source"]))
+
+    ranked = sorted(unpriced_models.values(),
+                    key=lambda row: (-row["tokens"], row["source"], row["model"]))
+    totals = {
+        "tokens": sum(row["tokens"] for row in source_rows),
+        "priced_tokens": sum(row["priced_tokens"] for row in source_rows),
+        "unpriced_tokens": sum(row["unpriced_tokens"] for row in source_rows),
+        "calls": sum(row["calls"] for row in source_rows),
+        "unpriced_calls": sum(row["unpriced_calls"] for row in source_rows),
+    }
+    totals["priced_ratio"] = (totals["priced_tokens"] / totals["tokens"]
+                              if totals["tokens"] else 1.0)
+    return {
+        "days": days,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "totals": totals,
+        "sources": source_rows,
+        "unpriced_model_count": len(ranked),
+        "unpriced_models": ranked[:PRICING_TOP_MODELS],
+    }
+
+
+def _source_label(source):
+    registered = source_registry.BY_NAME.get(source)
+    return registered.label if registered is not None else source
+
+
+def _pricing_reason(record, rates_table):
+    """Why `_model_rates` refused this record: name, component, or evidence."""
+    model = record.get("model")
+    rates = rates_table.get(model) if isinstance(model, str) else None
+    if rates is None:
+        return REASON_UNKNOWN_MODEL, []
+    parts, uncertain = readers.billing_view(record)
+    if uncertain:
+        return REASON_UNVERIFIABLE, []
+    if len(rates) != len(parts):
+        return REASON_UNKNOWN_MODEL, []
+    missing = [name for name, part, rate in zip(readers.BILLING_COMPONENTS, parts, rates)
+               if rate is None and part]
+    if missing:
+        return REASON_MISSING_RATE, missing
+    # Rates cover every used component, so _model_rates would have priced it;
+    # keep the fallback explicit instead of guessing.
+    return REASON_UNVERIFIABLE, []
 
 
 def _add_group(groups, source, request, model, day, total, basis):
@@ -416,7 +556,115 @@ def _parent_writable(path):
     return os.path.isdir(probe) and os.access(probe, os.W_OK)
 
 
-def print_report(report):
+_COMPONENT_LABELS = {
+    "en": {"input": "input", "output": "output", "cache_read": "cache read",
+           "cache_write": "cache write", "thoughts": "reasoning"},
+    "zh": {"input": "输入", "output": "输出", "cache_read": "缓存读",
+           "cache_write": "缓存写", "thoughts": "推理"},
+}
+
+_PRICING_TEXT = {
+    "en": {
+        "title": "Pricing coverage (last {days} days, {since}..{until})",
+        "source": "source", "tokens": "tokens", "priced": "priced",
+        "unpriced": "unpriced", "share": "priced share",
+        "top": "Unpriced models (top {limit} by tokens):",
+        "model": "model", "calls": "calls", "span": "first..last",
+        "all_priced": "all priced",
+        "no_usage": "no usage in this window",
+        "reason_unknown_model": "name not in the price table",
+        "reason_missing_component": "price table has no rate for: {parts}",
+        "reason_unverifiable_billing": "usage evidence is incomplete; cannot price",
+        "tip_prices": "Set your own rates in the dashboard under Cost ledger → Set unit prices.",
+        "tip_report": "When reporting to the project, the model name alone is enough.",
+        "more": "… and {n} more unpriced models",
+    },
+    "zh": {
+        "title": "定价覆盖（最近 {days} 天，{since}..{until}）",
+        "source": "来源", "tokens": "token", "priced": "已定价",
+        "unpriced": "待定价", "share": "已定价占比",
+        "top": "待定价模型（按 token 前 {limit} 个）：",
+        "model": "模型", "calls": "次调用", "span": "首次..末次",
+        "all_priced": "全部已定价",
+        "no_usage": "该窗口内没有用量",
+        "reason_unknown_model": "名字不在价格表",
+        "reason_missing_component": "价格表缺分量：{parts}",
+        "reason_unverifiable_billing": "用量证据不完整，无法定价",
+        "tip_prices": "可以在看板「费用账本 → 设置单价」里自己填价。",
+        "tip_report": "报给项目时，只需要提供模型名。",
+        "more": "…另有 {n} 个待定价模型未列出",
+    },
+}
+
+
+def print_pricing_coverage(coverage, lang="en"):
+    """Print the pricing coverage section; one line when everything is priced."""
+    text = _PRICING_TEXT.get(lang, _PRICING_TEXT["en"])
+    header = text["title"].format(days=coverage["days"], since=coverage["since"],
+                                  until=coverage["until"])
+    totals = coverage["totals"]
+    print()
+    if not totals["tokens"]:
+        print(f"  {header}: {text['no_usage']}")
+        return
+    if coverage["unpriced_model_count"] == 0:
+        print(f"  {header}: {text['all_priced']}")
+        return
+    print(f"  {header}:")
+    rows = coverage["sources"]
+    source_width = max([_display_width(text["source"])]
+                       + [_display_width(row["label"]) for row in rows])
+    number_widths = [
+        max(_display_width(text["tokens"]),
+            max(len(f"{row['tokens']:,}") for row in rows)),
+        max(_display_width(text["priced"]),
+            max(len(f"{row['priced_tokens']:,}") for row in rows)),
+        max(_display_width(text["unpriced"]),
+            max(len(f"{row['unpriced_tokens']:,}") for row in rows)),
+        max(_display_width(text["share"]), len("100.0%")),
+    ]
+    print(f"    {_pad(text['source'], source_width)}  "
+          f"{_rpad(text['tokens'], number_widths[0])}  "
+          f"{_rpad(text['priced'], number_widths[1])}  "
+          f"{_rpad(text['unpriced'], number_widths[2])}  "
+          f"{_rpad(text['share'], number_widths[3])}")
+    for row in rows:
+        print(f"    {_pad(row['label'], source_width)}  "
+              f"{row['tokens']:>{number_widths[0]},}  "
+              f"{row['priced_tokens']:>{number_widths[1]},}  "
+              f"{row['unpriced_tokens']:>{number_widths[2]},}  "
+              f"{row['priced_ratio'] * 100:>{number_widths[3] - 1}.1f}%")
+    models = coverage["unpriced_models"]
+    print()
+    print("  " + text["top"].format(limit=PRICING_TOP_MODELS))
+    label_width = max([_display_width(text["source"])]
+                      + [_display_width(row["label"]) for row in models])
+    model_width = max([_display_width(text["model"])]
+                      + [_display_width(row["model"]) for row in models])
+    calls_width = max([_display_width(text["calls"])]
+                      + [len(str(row["calls"])) for row in models])
+    tokens_width = max([_display_width(text["tokens"])]
+                       + [len(f"{row['tokens']:,}") for row in models])
+    for row in models:
+        reason = text["reason_" + row["reason"]]
+        if row["reason"] == REASON_MISSING_RATE and row["missing_rates"]:
+            parts = ", ".join(_COMPONENT_LABELS.get(lang, _COMPONENT_LABELS["en"])
+                              .get(name, name) for name in row["missing_rates"])
+            reason = reason.format(parts=parts)
+        print(f"    {_pad(row['label'], label_width)}  "
+              f"{_pad(row['model'], model_width)}  "
+              f"{row['calls']:>{calls_width}} {text['calls']}  "
+              f"{row['tokens']:>{tokens_width},} {text['tokens']}  "
+              f"{row['first']}..{row['last']}  {reason}")
+    hidden = coverage["unpriced_model_count"] - len(models)
+    if hidden > 0:
+        print("    " + text["more"].format(n=hidden))
+    print()
+    print("  " + text["tip_prices"])
+    print("  " + text["tip_report"])
+
+
+def print_report(report, coverage=None, lang="en"):
     print("tokens doctor")
     print(f"  Timezone: {report['timezone']}")
     print(f"  Output:   {report['output']} ({_status(report['output_parent_writable'])})")
@@ -443,6 +691,8 @@ def print_report(report):
         if row["exists"] and not row["readable"]:
             state = "unreadable"
         print(f"    {row['label']:<12} {state:<9} {row['root']} ({row['files']} candidates)")
+    if coverage is not None:
+        print_pricing_coverage(coverage, lang=lang)
 
 
 def _status(ok):

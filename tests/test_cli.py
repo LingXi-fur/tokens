@@ -1,12 +1,15 @@
 from tests import _hermetic  # noqa: F401
+import contextlib
 import io
 import json
 import re
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -14,7 +17,8 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import cli, config, dashboard_wire, demo, lang as lang_module, report_html, report_term
+from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
+                        report_html, report_term)
 
 
 class CliTests(unittest.TestCase):
@@ -121,16 +125,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual("UTC", config.timezone_name())
         write_dashboard.assert_called_once()
 
-    def test_doctor_does_not_read_log_contents(self):
+    def test_doctor_reads_only_aggregated_records_for_pricing(self):
         report = {"sources": []}
+        coverage = {"days": 30, "since": "2026-11-10", "until": "2026-12-09",
+                    "timezone": "UTC", "totals": {"tokens": 0}, "sources": [],
+                    "unpriced_model_count": 0, "unpriced_models": []}
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report) as collect, \
-                mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
-                mock.patch("tokens_cli.cli.readers.read_all") as read_all:
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
+                           return_value=coverage) as collect_coverage, \
+                mock.patch("tokens_cli.cli.doctor.print_report") as print_report:
             result = cli.main(["doctor"])
         self.assertEqual(0, result)
         collect.assert_called_once_with(sources=["claude"])
-        print_report.assert_called_once_with(report)
-        read_all.assert_not_called()
+        collect_coverage.assert_called_once()
+        print_report.assert_called_once_with(report, coverage=coverage, lang="en")
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[])
     def test_no_logs_points_to_doctor(self, _read_all):
@@ -329,6 +337,141 @@ class CliTests(unittest.TestCase):
         self.assertIn("~/.local/share/opencode", chinese)
         for path in ("~/.claude", "~/.gemini", "~/.codex", "~/.local/share/opencode"):
             self.assertIn(path, all_sources)
+
+
+class DoctorPricingCoverageTests(unittest.TestCase):
+    """Synthetic coverage reports; no log files or real prices are read."""
+
+    RATES = {
+        "priced-model": [Decimal("1"), Decimal("2"), Decimal("0.1"), None, Decimal("2")],
+        "priced-full": [Decimal("1"), Decimal("2"), Decimal("0.1"), Decimal("0.2"), Decimal("2")],
+    }
+
+    def record(self, model, day, total, parts=None, source="claude"):
+        parts = parts if parts is not None else [total, 0, 0, 0, 0]
+        return {
+            "source": source, "date": day, "model": model, "total": total,
+            "billing": {"v": 1, "uncertain": False, "parts": list(parts)},
+        }
+
+    def coverage(self, records, now=None, days=30):
+        now = now or datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.doctor.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.doctor.outcomes._reference_rates",
+                           return_value=self.RATES):
+            return doctor.collect_pricing_coverage(days=days, now=now, use_cache=False)
+
+    def test_all_priced_prints_a_single_line(self):
+        report = self.coverage([self.record("priced-full", "2026-12-01", 100)])
+        self.assertEqual(0, report["unpriced_model_count"])
+        self.assertEqual(100, report["totals"]["priced_tokens"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            doctor.print_pricing_coverage(report, lang="en")
+        lines = [line for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(1, len(lines))
+        self.assertIn("all priced", lines[0])
+
+    def test_unknown_name_is_listed_with_its_reason(self):
+        report = self.coverage([
+            self.record("mystery-model", "2026-12-02", 400),
+            self.record("priced-full", "2026-12-02", 100),
+        ])
+        self.assertEqual(1, report["unpriced_model_count"])
+        row = report["unpriced_models"][0]
+        self.assertEqual("mystery-model", row["model"])
+        self.assertEqual(400, row["tokens"])
+        self.assertEqual("unknown_model", row["reason"])
+        self.assertEqual(1, row["calls"])
+        self.assertEqual((0.2, 500), (round(report["totals"]["priced_ratio"], 3), report["totals"]["tokens"]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            doctor.print_pricing_coverage(report, lang="en")
+        text = out.getvalue()
+        self.assertIn("name not in the price table", text)
+        self.assertIn("Cost ledger", text)
+
+    def test_missing_component_is_not_reported_as_an_unknown_name(self):
+        report = self.coverage([
+            self.record("priced-model", "2026-12-03", 150, [100, 0, 0, 50, 0]),
+            self.record("priced-model", "2026-12-03", 100, [100, 0, 0, 0, 0]),
+        ])
+        self.assertEqual(1, report["unpriced_model_count"])
+        row = report["unpriced_models"][0]
+        self.assertEqual("missing_component", row["reason"])
+        self.assertEqual(["cache_write"], row["missing_rates"])
+        self.assertEqual(150, row["tokens"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            doctor.print_pricing_coverage(report, lang="en")
+        self.assertIn("price table has no rate for: cache write", out.getvalue())
+
+    def test_window_boundary_follows_the_timezone(self):
+        instant = datetime(2026, 12, 9, 20, 0, tzinfo=timezone.utc)
+        records = [self.record("priced-full", "2026-11-10", 100),
+                   self.record("priced-full", "2026-11-11", 7)]
+        utc = self.coverage(records, now=instant.astimezone(ZoneInfo("UTC")))
+        shanghai = self.coverage(records, now=instant.astimezone(ZoneInfo("Asia/Shanghai")))
+        self.assertEqual(("2026-11-10", "2026-12-09"), (utc["since"], utc["until"]))
+        self.assertEqual(("2026-11-11", "2026-12-10"), (shanghai["since"], shanghai["until"]))
+        self.assertEqual(107, utc["totals"]["tokens"])
+        self.assertEqual(7, shanghai["totals"]["tokens"])
+
+    def test_top_ten_models_and_overflow_are_capped(self):
+        records = [self.record(f"mystery-{index:02d}", "2026-12-04", 100 + index)
+                   for index in range(12)]
+        report = self.coverage(records)
+        self.assertEqual(12, report["unpriced_model_count"])
+        self.assertEqual(10, len(report["unpriced_models"]))
+        self.assertEqual(["mystery-11", "mystery-10"], [row["model"] for row in report["unpriced_models"][:2]])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            doctor.print_pricing_coverage(report, lang="en")
+        self.assertIn("and 2 more unpriced models", out.getvalue())
+
+    def test_chinese_and_english_sections(self):
+        report = self.coverage([self.record("mystery-model", "2026-12-05", 400)])
+        english, chinese = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(english):
+            doctor.print_pricing_coverage(report, lang="en")
+        with contextlib.redirect_stdout(chinese):
+            doctor.print_pricing_coverage(report, lang="zh")
+        self.assertIn("Pricing coverage", english.getvalue())
+        self.assertIn("定价覆盖", chinese.getvalue())
+        self.assertIn("名字不在价格表", chinese.getvalue())
+        self.assertIn("只需要提供模型名", chinese.getvalue())
+
+    def test_cli_doctor_json_carries_the_coverage_block(self):
+        coverage = self.coverage([self.record("mystery-model", "2026-12-05", 400)])
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
+                           return_value=coverage) as collect, \
+                mock.patch("tokens_cli.cli.doctor.collect_models") as models, \
+                mock.patch("sys.stdout", stdout):
+            result = cli.main(["doctor", "--json", "--source", "claude", "--no-cache"])
+        self.assertEqual(0, result)
+        models.assert_not_called()
+        self.assertFalse(collect.call_args.kwargs["use_cache"])
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("pricing_coverage", payload)
+        block = payload["pricing_coverage"]
+        self.assertEqual(
+            {"days", "since", "until", "timezone", "totals", "sources",
+             "unpriced_model_count", "unpriced_models"},
+            set(block))
+        self.assertEqual("mystery-model", block["unpriced_models"][0]["model"])
+
+    def test_doctor_models_json_still_uses_the_models_report(self):
+        report = {"groups": [], "totals": {"groups": 0, "records": 0, "tokens": 0}}
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect_models", return_value=report), \
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage") as coverage, \
+                mock.patch("sys.stdout", stdout):
+            result = cli.main(["doctor", "--models", "--json", "--source", "claude"])
+        self.assertEqual(0, result)
+        coverage.assert_not_called()
+        self.assertEqual([], json.loads(stdout.getvalue())["groups"])
 
 
 if __name__ == "__main__":
