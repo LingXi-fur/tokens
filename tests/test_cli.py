@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, str(SRC))
 
 from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        report_html, report_term)
+                        readers, report_html, report_term)
 
 
 class CliTests(unittest.TestCase):
@@ -133,12 +133,41 @@ class CliTests(unittest.TestCase):
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report) as collect, \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value=coverage) as collect_coverage, \
-                mock.patch("tokens_cli.cli.doctor.print_report") as print_report:
+                mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
+                mock.patch("tokens_cli.cli.doctor.print_pricing_coverage") as print_coverage:
             result = cli.main(["doctor"])
         self.assertEqual(0, result)
         collect.assert_called_once_with(sources=["claude"])
         collect_coverage.assert_called_once()
-        print_report.assert_called_once_with(report, coverage=coverage, lang="en")
+        print_report.assert_called_once_with(report, lang="en")
+        print_coverage.assert_called_once_with(coverage, lang="en")
+
+    def test_incomplete_collection_still_prints_the_environment_report(self):
+        report = {"sources": []}
+        stderr = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
+                           side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
+                mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
+                mock.patch("sys.stderr", stderr):
+            result = cli.main(["doctor"])
+        self.assertEqual(1, result)
+        print_report.assert_called_once()
+        self.assertIn("pricing coverage was skipped", stderr.getvalue())
+
+    def test_incomplete_collection_in_json_mode_keeps_the_payload(self):
+        report = {"sources": []}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
+                           side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
+                mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            result = cli.main(["doctor", "--json", "--source", "claude"])
+        self.assertEqual(1, result)
+        payload = json.loads(stdout.getvalue())
+        self.assertIsNone(payload["pricing_coverage"])
+        self.assertEqual("incomplete_collection", payload["pricing_coverage_error"])
+        self.assertIn("pricing coverage was skipped", stderr.getvalue())
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[])
     def test_no_logs_points_to_doctor(self, _read_all):
