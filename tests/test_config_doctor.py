@@ -357,10 +357,20 @@ class DoctorModelsTests(unittest.TestCase):
         self.assertFalse(collect.call_args.kwargs["use_cache"])
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
 
-    def test_json_requires_models_mode(self):
+    def test_doctor_json_without_models_is_allowed(self):
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
+                           return_value={"totals": {"tokens": 0}}), \
+                mock.patch("sys.stdout", stdout):
+            result = cli.main(["doctor", "--json", "--source", "claude"])
+        self.assertEqual(0, result)
+        self.assertIn("pricing_coverage", json.loads(stdout.getvalue()))
+
+    def test_json_still_requires_a_supporting_mode(self):
         with mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit) as caught:
-                cli.main(["doctor", "--json"])
+                cli.main(["day", "--json"])
         self.assertEqual(2, caught.exception.code)
 
 

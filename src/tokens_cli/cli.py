@@ -125,9 +125,8 @@ def _configure(args, parser):
         parser.error("--anonymize requires dashboard, demo, or serve mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
-    if args.json and not ((args.range == "doctor" and args.models)
-                          or args.range in ("quota", "outcomes")):
-        parser.error("--json requires doctor --models, quota, or outcomes")
+    if args.json and not (args.range in ("doctor", "quota", "outcomes")):
+        parser.error("--json requires doctor, quota, or outcomes")
 
 
 def _open_generated(path):
@@ -171,7 +170,28 @@ def main(argv=None):
 
     if args.range == "doctor":
         if not args.models:
-            doctor.print_report(doctor.collect(sources=selected_sources))
+            env_report = doctor.collect(sources=selected_sources)
+            try:
+                coverage = doctor.collect_pricing_coverage(
+                    sources=selected_sources,
+                    use_cache=not args.no_cache,
+                )
+            except readers.CollectionIncompleteError:
+                print(
+                    "Local log collection is incomplete; no pricing coverage was produced. "
+                    "Check log readability and collection limits, then retry.",
+                    file=sys.stderr,
+                )
+                return 1
+            if args.json:
+                payload = dict(env_report)
+                payload["pricing_coverage"] = coverage
+                if auto_used:
+                    payload["sources_detected"] = [source.name for source in detected]
+                    payload["sources_skipped"] = skipped
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                doctor.print_report(env_report, coverage=coverage, lang=args.lang)
             return 0
         try:
             report = doctor.collect_models(
