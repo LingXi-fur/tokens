@@ -23,15 +23,21 @@ All notable changes to this project are documented here. The format follows [Kee
 - The by-model value table (`tokens outcomes` and the dashboard's model comparison) counts spellings of one model as one row. Only two rules merge names: an explicit `COST_ALIASES` entry (`claude-opus-5-5-medium` → `claude-opus-5.5`), and a `<prefix>/<name>` whose `<name>` is an exact reference price name (`zhipu/glm-5.3-flash` → `glm-5.3-flash`); nothing is fuzzy-matched. Merged rows list the original names in `aliases`, in a terminal footnote and on hover, and low-sample flags and rankings use the merged row. Pricing still uses each record's own name; anonymized reports keep their own model identities. (#46)
 - `gemini-4-hydrogen-tiered-high`, a new Antigravity name seen since 2026-11-26, stays pending: Google's pricing page lists only `gemini-4-hydrogen` with no context or effort tiers, and the Antigravity Agent docs describe no such variant, so it is neither priced nor aliased. The documentation site explains the by-model merge rules. (#47)
 - GLM-5.4 (`glm-5.4`, `zhipu/glm-5.4`) is priced from Z.ai's official USD list (checked 2026-12-02): $1.40 input, $0.26 cached input, $4.40 output per million tokens; cache storage is free for a limited time.
+- With nested `TOKENS_PROJECT_ROOTS`, an Antigravity path is attributed under the most specific root; paths are compared case-insensitively where the OS is, and loose files directly in a root are not a project. Records cached by older versions are re-read once. / `TOKENS_PROJECT_ROOTS` 有嵌套时，Antigravity 路径按最具体的那个根目录归属；在不区分大小写的系统上按不区分大小写比较；直接放在根目录下的文件不算项目。旧版本缓存的记录会重读一次。
+- `tokens doctor` prints the environment report before reading logs for pricing coverage, so a slow or incomplete collection no longer hides it; with `--json`, an incomplete collection reports `pricing_coverage_error` and exits 1. / `tokens doctor` 先打印环境报告，再读取日志计算定价覆盖率，采集慢或不完整时不会再把环境报告挡住；`--json` 下采集不完整时输出 `pricing_coverage_error`，退出码为 1。
 
 ### Fixed
 
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 - `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, and also when a `.taskboard/` changes, even if no usage log changed; the task-cost card no longer stays on "refreshing atb in the background" or shows old tasks until some log moves. (#40)
 - `tokens serve` checks `.taskboard/` every 15 seconds while it waits between scans (a few `stat` calls, no log scan), so creating, starting or merging an atb task shows up in the task-cost card within about 15 seconds instead of at the next scan (up to `--interval`). A rescan that fails is not retried on every check. (#48)
+- OpenCode context-compaction calls (`session_message.type = 'compaction'`, the model call that writes the summary) are counted like assistant messages; they were skipped. On this machine that added about 4.9M cache-read tokens since November, and `scripts/audit_opencode.py` now finds no difference. The reader cache version is bumped. (#54)
+
+### Performance
+
+- With a warm cache, `tokens outcomes` runs in about 4 s instead of 21 s and `tokens dashboard` in about 5 s instead of 23 s (#57). The outcomes cache was re-serialised for every evicted blame entry; it is now trimmed in batches once per build. Reader budgets reuse each record's byte size instead of encoding it again, dashboard buckets share per-record work, and the quota cache is only rewritten when its files change. `scripts/compare_outputs.py` checks that two source trees produce byte-identical readers output, outcomes, dashboard payload and wire data. / 缓存热时 `tokens outcomes` 从约 21 秒降到约 4 秒，`tokens dashboard` 从约 23 秒降到约 5 秒（#57）。outcomes 缓存原来每淘汰一条 blame 记录就整体重新序列化一次，现在每次构建只批量裁剪一次；读取预算复用每条记录已算好的字节数，看板各时间桶共用逐条计算，额度缓存只在文件变化时重写。新增 `scripts/compare_outputs.py`，用来比较两份源码的读取结果、outcomes、看板数据和传输数据是否逐字节一致。
 
 ## [0.3.0] - 2026-11-25
-- OpenCode context-compaction calls (`session_message.type = 'compaction'`, the model call that writes the summary) are counted like assistant messages; they were skipped. On this machine that added about 4.9M cache-read tokens since November, and `scripts/audit_opencode.py` now finds no difference. The reader cache version is bumped. (#54)
 
 ### Added
 
