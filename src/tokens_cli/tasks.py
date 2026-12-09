@@ -36,6 +36,7 @@ ADAPTER_SOURCES = {
     "codex": "codex",
     "gemini-cli": "gemini",
     "opencode": "opencode",
+    "antigravity": "antigravity",
 }
 BASIS_KINDS = ("worktree", "command", "time_window")
 

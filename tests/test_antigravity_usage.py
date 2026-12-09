@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from tests import _hermetic  # noqa: F401
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from unittest import mock
 
@@ -36,8 +39,26 @@ def _pb_str(field_num: int, text: str) -> bytes:
     return _pb_bytes(field_num, text.encode("utf-8"))
 
 
-def _make_step_metadata(unix_sec: int) -> bytes:
-    return _pb_bytes(1, _pb_varint(1, unix_sec))
+def _make_step_metadata(unix_sec: int, tool: str | None = None,
+                        args: dict | None = None) -> bytes:
+    fields = bytearray(_pb_bytes(1, _pb_varint(1, unix_sec)))
+    if tool is not None:
+        call = bytearray(_pb_str(2, tool))
+        if args is not None:
+            call.extend(_pb_str(3, json.dumps(args, ensure_ascii=False)))
+        fields.extend(_pb_bytes(4, bytes(call)))
+    return bytes(fields)
+
+
+def _make_text_metadata(unix_sec: int, text: str) -> bytes:
+    return _pb_bytes(1, _pb_varint(1, unix_sec)) + _pb_str(20, text)
+
+
+def _make_file_link_payload(url: str) -> bytes:
+    """step_payload.140.2.3.9.2.1 = file link of the operated file."""
+    link = _pb_str(1, url)
+    view = _pb_bytes(9, _pb_bytes(2, link))
+    return _pb_bytes(140, _pb_bytes(2, _pb_bytes(3, view)))
 
 
 def _make_gen_data(
@@ -78,16 +99,18 @@ def _make_gen_data(
     return _pb_bytes(1, bytes(inner))
 
 
-def _create_db(path: str, steps: list[tuple[int, bytes]], gens: list[tuple[int, bytes]], wal: bool = False):
+def _create_db(path: str, steps: list[tuple[int, bytes]], gens: list[tuple[int, bytes]],
+               wal: bool = False, payloads: dict[int, bytes] | None = None):
     con = sqlite3.connect(path)
     if wal:
         con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE steps (idx INTEGER, step_payload BLOB, metadata BLOB, render_info BLOB)")
     con.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB, size INTEGER)")
     for idx, meta in steps:
+        payload = (payloads or {}).get(idx, b"secret-payload")
         con.execute(
             "INSERT INTO steps (idx, step_payload, metadata, render_info) VALUES (?, ?, ?, ?)",
-            (idx, b"secret-payload", meta, b"secret-render"),
+            (idx, payload, meta, b"secret-render"),
         )
     for idx, data in gens:
         con.execute(
@@ -137,7 +160,7 @@ class AntigravityUsageTests(unittest.TestCase):
             self.assertEqual(rec["cache_write"], 0)
             self.assertEqual(rec["total"], 120 + 45 + 800)
             self.assertEqual(rec["session"], "cas-xyz")
-            self.assertNotIn("cwd", rec)
+            self.assertIsNone(rec["cwd"])
             self.assertIsInstance(rec["billing"], dict)
             self.assertEqual(rec["billing"]["parts"], [120, 45, 800, 0, 0])
             self.assertFalse(rec["billing"]["uncertain"])
@@ -305,7 +328,9 @@ class AntigravityUsageTests(unittest.TestCase):
             self.assertEqual(len(records), 1)
             self.assertTrue(executed_sql)
             joined = " ".join(executed_sql).lower()
-            for forbidden in ("step_payload", "render_info", "task_details", "select *"):
+            # step_payload is read only for tool file links (tokens #51); the
+            # rendered/conversation-only columns stay unread.
+            for forbidden in ("render_info", "task_details", "select *"):
                 self.assertNotIn(forbidden, joined)
 
     def test_cache_roundtrip_and_wal_invalidation(self):
@@ -333,7 +358,7 @@ class AntigravityUsageTests(unittest.TestCase):
                      mock.patch.object(config, "TZ", ZoneInfo("UTC")):
                     first = readers.read_all(sources=["antigravity"], use_cache=True)
                     self.assertEqual(len(first), 1)
-                    self.assertNotIn("cwd", first[0])
+                    self.assertIsNone(first[0]["cwd"])
                     self.assertTrue(readers._cached_records_valid(first, "antigravity"))
 
                     # Second call must hit cache without calling antigravity_usage.parse
@@ -362,3 +387,240 @@ class AntigravityUsageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AntigravityCwdTests(unittest.TestCase):
+    """tokens #51: attribute a conversation to one repo from file evidence."""
+
+    def setUp(self):
+        self._orig_missing = antigravity_usage.MISSING_TIME_COUNT
+        antigravity_usage.MISSING_TIME_COUNT = 0
+
+    def tearDown(self):
+        antigravity_usage.MISSING_TIME_COUNT = self._orig_missing
+
+    def _repo(self, base: str, name: str = "proj", worktree: bool = False) -> str:
+        root = os.path.join(base, name)
+        os.makedirs(root)
+        if worktree:
+            # linked worktrees have a .git file, not a directory
+            with open(os.path.join(root, ".git"), "w", encoding="utf-8") as fh:
+                fh.write("gitdir: /elsewhere/.git/worktrees/linked\n")
+        else:
+            os.makedirs(os.path.join(root, ".git"))
+        return root
+
+    def _file(self, root: str, *parts: str) -> str:
+        path = os.path.join(root, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        return path
+
+    def _db(self, directory: str, steps, payloads=None, name: str = "conv.db",
+            request_id: str = "r1", last_step_index: str = "0") -> str:
+        path = os.path.join(directory, name)
+        con = _create_db(
+            path,
+            steps=steps,
+            gens=[(0, _make_gen_data(request_id=request_id,
+                                     last_step_index=last_step_index))],
+            payloads=payloads,
+        )
+        con.close()
+        return path
+
+    def test_single_repository_tool_path_sets_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            target = self._file(repo, "src", "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_multiple_repositories_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self._repo(tmp, "repo-a")
+            second = self._repo(tmp, "repo-b")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(first, "a.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(second, "b.py")})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(len(records), 1)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_placeholder_and_missing_paths_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            placeholder = "file:///absolute/path/to/file#L123-L145"
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": placeholder, "Content": "/definitely/not/here.py"})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+            repo = self._repo(tmp)
+            target = self._file(repo, "real.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": target, "Note": placeholder})),
+            ], name="conv2.db", request_id="r2")
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_url_encoded_chinese_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            target = self._file(repo, "代码", "文件.py")
+            url = "file://" + quote(target, safe="/")
+            self.assertIn("%E4%BB%A3%E7%A0%81", url)
+
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": url})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+            # The same URL in the executed-tool file link (no tool arguments).
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000)),
+            ], payloads={0: _make_file_link_payload(url)},
+               name="conv2.db", request_id="r2")
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_path_with_spaces_is_kept_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            target = self._file(repo, "My Project", "app.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo))
+
+    def test_worktree_git_file_counts_as_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main = self._repo(tmp, "tokens")
+            worktree = os.path.join(tmp, "tokens-gm-x")
+            os.makedirs(worktree)
+            with open(os.path.join(worktree, ".git"), "w", encoding="utf-8") as fh:
+                fh.write("gitdir: %s\n" % os.path.join(
+                    main, ".git", "worktrees", "tokens-gm-x"))
+            target = self._file(worktree, "src", "mod.py")
+            # A path in the main worktree plus one in the linked worktree is
+            # still one repository.
+            main_target = self._file(main, "README.md")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file", {"Path": target})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file", {"Path": main_target})),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(main))
+
+    def test_file_content_is_not_path_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            mentioned = self._file(repo, "mentioned.py")
+            # write_file: Path points outside any repo, Content merely mentions
+            # a repo path; only the operated path counts as evidence.
+            outside = os.path.join(tmp, "scratch")
+            os.makedirs(outside)
+            target = os.path.join(outside, "note.py")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(1794600000, "write_file", {
+                    "Path": target,
+                    "Content": f"# see {mentioned}\n",
+                })),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_message_prose_is_not_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            target = self._file(repo, "secret.py")
+            db = self._db(tmp, [
+                (0, _make_text_metadata(1794600000, f"see {target} for details")),
+            ])
+            records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_cache_version_upgrade_reparses_and_keeps_cwd(self):
+        from tokens_cli import config, readers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_dir = os.path.join(tmp, "ag")
+            cache_dir = os.path.join(tmp, "cache")
+            os.makedirs(ag_dir, exist_ok=True)
+            os.makedirs(cache_dir, exist_ok=True)
+            repo = self._repo(tmp)
+            target = self._file(repo, "src", "app.py")
+            self._db(ag_dir, [
+                (0, _make_step_metadata(1794600000, "read_file", {"Path": target})),
+            ])
+
+            with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ag_dir}), \
+                 mock.patch.object(config, "CACHE_DIR", cache_dir), \
+                 mock.patch.object(config, "CACHE_FILE",
+                                   os.path.join(cache_dir, "records.json")), \
+                 mock.patch.object(config, "TZ", ZoneInfo("UTC")):
+                first = readers.read_all(sources=["antigravity"], use_cache=True)
+                self.assertEqual(first[0]["cwd"], os.path.realpath(repo))
+
+                with open(config.CACHE_FILE, encoding="utf-8") as fh:
+                    cache = json.load(fh)
+                cache["_v"] = readers.CACHE_VERSION - 1
+                with open(config.CACHE_FILE, "w", encoding="utf-8") as fh:
+                    json.dump(cache, fh)
+
+                with mock.patch(
+                    "tokens_cli.antigravity_usage.parse_state",
+                    wraps=antigravity_usage.parse_state,
+                ) as parse_spy:
+                    second = readers.read_all(
+                        sources=["antigravity"], use_cache=True)
+                self.assertGreaterEqual(parse_spy.call_count, 1)
+                self.assertEqual(second, first)
+                self.assertEqual(second[0]["cwd"], os.path.realpath(repo))
+
+    def test_anonymized_report_hides_antigravity_cwd(self):
+        from tokens_cli import dashboard_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp, "secret-repo")
+            record = {
+                "source": "antigravity",
+                "ts": "2026-07-01T10:00:00Z",
+                "date": "2026-07-01",
+                "model": "gemini-4-hydrogen",
+                "input": 10,
+                "output": 5,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 15,
+                "session": "cas-secret-session",
+                "cwd": os.path.realpath(repo),
+            }
+            payload = dashboard_payload.build_payload(
+                [record], sources=["antigravity"], anonymize=True)
+            serialized = json.dumps(payload, ensure_ascii=False)
+            self.assertTrue(payload["anonymized"])
+            for sensitive in (os.path.realpath(repo), "secret-repo",
+                              "cas-secret-session"):
+                self.assertNotIn(sensitive, serialized)
+            project_ids = {item[2] for item in payload["top_cwds"]}
+            self.assertTrue(project_ids)
+            self.assertTrue(all(pid.startswith("Project-") for pid in project_ids))
