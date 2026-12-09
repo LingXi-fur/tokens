@@ -45,6 +45,7 @@ BROWSER_TESTS = (
     "tests.test_dashboard_live_runtime", "tests.test_dashboard_cost",
     "tests.test_dashboard_cost_actions",
     "tests.test_dashboard_insights_runtime",
+    "tests.test_dashboard_source_visibility",
     "tests.test_dashboard_budget.DashboardBudgetTests",
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
 )

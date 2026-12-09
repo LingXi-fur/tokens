@@ -31,6 +31,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
     <button class="seg freshness-beacon" id=freshness-beacon type=button title="查看数据可信度"><span class=led></span><span id=freshness-text>数据体检 —</span></button>
     <button class="seg status-pulse" id=status-pulse type=button title="用量状态计算中"><span class=led></span><span id=status-text>状态 —</span></button>
     <div class=seg id=source-pill><span class=led></span><span id=source-txt>—</span></div>
+    <button class="seg hidden-sources-pill" id=hidden-sources-pill type=button hidden data-i18n-skip title="点击恢复显示全部工具"></button>
     <button class=themebtn id=theme-btn aria-label="切换主题" title="主题：自动"></button>
     <select class=motion-select id=motion-select aria-label="环境动效强度" title="环境动效强度"><option value=auto>动效 · 自动</option><option value=full>动效 · 完整</option><option value=low>动效 · 克制</option><option value=off>动效 · 关闭</option></select>
     <div class=pop style=position:relative>
@@ -50,12 +51,16 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
         <div class=mrow><label><input type=checkbox data-mod=almanac checked>Token 年鉴</label><span class="switch on" aria-hidden=true data-sw=almanac></span></div>
         <div class=mrow><label><input type=checkbox data-mod=badges checked>成就徽章</label><span class="switch on" aria-hidden=true data-sw=badges></span></div>
         <div class=mrow><label><input type=checkbox data-mod=top checked>Top 榜</label><span class="switch on" aria-hidden=true data-sw=top></span></div>
+        <div class=pop-section id=sources-section hidden>
+          <h3 id=sources-heading>显示的工具</h3>
+          <div id=sources-list role=group aria-labelledby=sources-heading data-i18n-skip></div>
+        </div>
       </div>
     </div>
   </div>
 </header>
 <section class="card brief" id=section-brief data-i18n-skip>
- <div class=brief-k id=brief-k>BRIEF · 今日简报</div>
+ <div class=brief-head><div class=brief-k id=brief-k>BRIEF · 今日简报</div><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div>
  <p class=brief-line id=brief-line aria-live=polite></p>
  <p class=brief-status id=brief-status hidden></p>
  <div class=brief-cards id=brief-cards></div>
@@ -177,7 +182,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  <div class=table-panel>
   <div class=row-between>
    <div><h3 style=margin:0 data-i18n-key="Exact details">Exact details</h3><p class=sub style="margin:3px 0 0;color:var(--faint)" data-i18n-key="Exact values behind the trend chart and export actions">Exact values behind the trend chart and export actions</p></div>
-   <div style="display:flex;gap:8px"><button class=ghostbtn id=md-btn title="下载当前明细为 Markdown">◇ 导出 MD</button><button class=ghostbtn id=csv-btn title="下载当前明细为 CSV">⤓ 导出 CSV</button></div>
+   <div style="display:flex;gap:8px"><button class=ghostbtn id=md-btn title="下载当前明细为 Markdown">◇ 导出 MD</button><button class=ghostbtn id=csv-btn title="下载当前明细为 CSV（始终包含全部工具）">⤓ 导出 CSV</button></div>
   </div>
   <details class="cost-details" id=trend-table-details><summary>精确明细表</summary><div class=table-scroll tabindex=0 role=region aria-label="Token 明细，可横向滚动"><table class=detail-table><thead id=thead></thead><tbody id=tbody></tbody></table></div></details>
  </div>
@@ -186,7 +191,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 <section class=card id=section-daily-models>
  <div class=row-between>
   <div><h2 style=margin:0 data-i18n-key="Daily model usage">每日模型用量</h2><p class=sub style="margin:3px 0 0;color:var(--faint)" data-i18n-key="Filtered by the current date range and models; tokens and recorded calls use day aggregates; costs sum trusted parts rows only.">按当前日期范围与模型筛选；Token/已记录调用取 day 聚合，费用只汇总可信 parts 行</p></div>
-  <div><span id=daily-scope></span><button type=button class=ghostbtn id=glm-compare-btn data-i18n-key="Compare GLM">GLM 对比</button><button type=button class=ghostbtn id=daily-csv-btn data-i18n-key="Export model usage CSV">导出模型用量 CSV</button></div>
+  <div><span id=daily-scope></span><button type=button class=ghostbtn id=glm-compare-btn data-i18n-key="Compare GLM">GLM 对比</button><button type=button class=ghostbtn id=daily-csv-btn data-i18n-key="Export model usage CSV" title="导出每日模型用量为 CSV（始终包含全部工具）">导出模型用量 CSV</button></div>
  </div>
  <div class=share-stream id=share-stream data-i18n-skip hidden>
   <div class=share-stream-head>
@@ -225,11 +230,11 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 <section class="card cost-ledger" data-module=cost data-lazy=cost id=section-cost>
  <div class=row-between>
   <div><h2 style=margin:0>费用账本 · Cost Ledger</h2><p class=sub style="margin:3px 0 0;color:var(--faint)">按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告</p></div>
-  <div class="cost-actions"><button class=ghostbtn id=cost-price-btn type=button>设置单价</button><button class=ghostbtn id=cost-csv-btn type=button>导出费用 CSV</button></div>
+  <div class="cost-actions"><button class=ghostbtn id=cost-price-btn type=button>设置单价</button><button class=ghostbtn id=cost-csv-btn type=button title="导出费用明细为 CSV（始终包含全部工具）">导出费用 CSV</button></div>
  </div>
  <div class=cost-body id=cost-body></div>
  <section class=budget-panel aria-labelledby=budget-title>
-  <div class=row-between><h3 id=budget-title>月度预算</h3><div class=cost-actions><button class=ghostbtn id=budget-edit type=button>设置预算</button><button class=ghostbtn id=budget-manage type=button>已存预算</button><button class=ghostbtn id=budget-clear type=button disabled>清除本月预算</button></div></div>
+  <div class=row-between><div class=budget-head><h3 id=budget-title>月度预算</h3><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div><div class=cost-actions><button class=ghostbtn id=budget-edit type=button>设置预算</button><button class=ghostbtn id=budget-manage type=button>已存预算</button><button class=ghostbtn id=budget-clear type=button disabled>清除本月预算</button></div></div>
   <div id=budget-body></div>
  </section>
  <details class="cost-details" id=cost-details>
@@ -247,7 +252,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class=card data-module=provenance id=section-provenance>
  <div class=row-between>
-  <div><h2 style=margin:0>数据可信度实验室 · DATA PROVENANCE</h2><p class=sub style="margin:3px 0 0;color:var(--faint)">解释这份快照能支持哪些分析，以及某些视图为什么可能稀疏</p></div>
+  <div><h2 style=margin:0>数据可信度实验室 · DATA PROVENANCE <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><p class=sub style="margin:3px 0 0;color:var(--faint)">解释这份快照能支持哪些分析，以及某些视图为什么可能稀疏</p></div>
   <button class=ghostbtn id=provenance-copy type=button>复制体检摘要</button>
  </div>
  <div class=prov-summary><div class=prov-stamp id=prov-stamp></div><div class=prov-copy id=prov-copy></div></div>
@@ -258,7 +263,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class="card token-almanac" data-module=almanac data-lazy=almanac id=section-almanac>
  <div class=almanac-head>
-  <div><div class=almanac-k>THE TOKEN ALMANAC · LOCAL MEMORY</div><h2>Token 年鉴 · 会记得你的 Dashboard</h2><p>赛季与跨快照时间胶囊只由本地聚合数据生成；这是个人历史，不是全球排名。</p></div>
+  <div><div class=almanac-k>THE TOKEN ALMANAC · LOCAL MEMORY</div><h2>Token 年鉴 · 会记得你的 Dashboard <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><p>赛季与跨快照时间胶囊只由本地聚合数据生成；这是个人历史，不是全球排名。</p></div>
   <div class=almanac-actions><span class=scope-tag data-i18n-key="Full report · not filtered by the date range">全报告 · 不受日期范围筛选</span><button class=ghostbtn id=almanac-open type=button>✦ 打开时间胶囊</button><button class=ghostbtn id=almanac-export type=button>导出年鉴</button><button class=ghostbtn id=almanac-clear type=button>清除本地年鉴</button></div>
  </div>
  <div class=almanac-letter id=almanac-letter aria-live=polite></div>
@@ -270,7 +275,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class="card achievement-center" data-module=badges data-lazy=badges id=section-achievements>
  <div class=row-between>
-  <div><h2 style=margin:0>🏆 Achievement Center · 成就中心</h2><p class=sub style="margin:3px 0 0;color:var(--faint)">把本地日志聚合出的指标（累计、连续、缓存、模型、作息、彩蛋）拆成 3000+ 道阶梯门槛，报告范围内首次越过即解锁；纯本地收藏，阶位不代表全球用户稀有度</p></div>
+  <div><h2 style=margin:0>🏆 Achievement Center · 成就中心 <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><p class=sub style="margin:3px 0 0;color:var(--faint)">把本地日志聚合出的指标（累计、连续、缓存、模型、作息、彩蛋）拆成 3000+ 道阶梯门槛，报告范围内首次越过即解锁；纯本地收藏，阶位不代表全球用户稀有度</p></div>
   <div class=ach-entry><span class=scope-tag data-i18n-key="Full report · not filtered by the date range">全报告 · 不受日期范围筛选</span><span class=ach-meta id=ach-meta></span><button type=button class="ghostbtn ach-view-earned" id=ach-view-earned>查看已解锁成就与达成条件 →</button></div>
  </div>
  <div class=ach-center-grid>
@@ -283,7 +288,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class=card data-module=project data-lazy=project id=section-project>
  <div class=row-between>
-  <div><h2 style=margin:0>项目透镜 · Project Lens</h2><p class=sub style="margin:3px 0 0;color:var(--faint)">追踪一个项目在当前粒度、模型筛选与时光探针下的 Token 轨迹</p></div>
+  <div><h2 style=margin:0>项目透镜 · Project Lens <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><p class=sub style="margin:3px 0 0;color:var(--faint)">追踪一个项目在当前粒度、模型筛选与时光探针下的 Token 轨迹</p></div>
   <label class=project-picker>项目 <select id=project-select aria-label="选择项目"></select></label>
  </div>
  <div class=project-kpis id=project-kpis></div>
@@ -300,7 +305,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  </section>
  <section class=card data-module=block>
   <div class=row-between>
-   <h2 style=margin:0>近 6 个小时桶，非计费窗口 <span class=scope-tag data-i18n-key="Fixed window">固定窗口</span></h2>
+   <h2 style=margin:0>近 6 个小时桶，非计费窗口 <span class=scope-tag data-i18n-key="Fixed window">固定窗口</span> <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2>
    <span class=sub id=block-total style=margin:0;color:var(--faint)></span>
   </div>
   <div class=block-bars id=block-bars></div>
@@ -311,7 +316,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class=card data-module=rhythm id=section-rhythm>
  <div class=row-between>
-   <h2 style=margin:0>作息织锦 · 14 天 × 24 小时</h2>
+   <h2 style=margin:0>作息织锦 · 14 天 × 24 小时 <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2>
    <span class=sub style="margin:0;color:var(--faint)"><span id=rhythm-scope>最近 14 个日历日 · 固定窗口</span> · <span data-i18n-key="Each cell is an hour of compute texture">每一个方格，都是一小时留下的算力纹理</span></span>
  </div>
  <div class=rhythm id=rhythm style=margin-top:16px></div>
@@ -328,7 +333,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class="card work-mode-atlas" data-module=modes data-lazy=modes id=section-modes>
  <div class=mode-head>
-  <div><div class=mode-k>WORK MODE ATLAS · LOCAL PATTERNS</div><h2>工作模式图鉴</h2><p>按每日聚合特征描述使用形态；不评价生产力、代码质量或工作表现。</p></div>
+  <div><div class=mode-k>WORK MODE ATLAS · LOCAL PATTERNS</div><h2>工作模式图鉴 <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><p>按每日聚合特征描述使用形态；不评价生产力、代码质量或工作表现。</p></div>
   <span class=mode-scope id=mode-scope></span>
  </div>
  <div class=mode-summary id=mode-summary></div>
@@ -343,7 +348,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 </section>
 
 <section class=card data-module=flow data-lazy=flow id=section-flow>
- <div class=row-between><h2 style=margin:0>用量去向 · 项目 / 模型 / 会话</h2><div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap"><span class=sub style="margin:0;color:var(--faint)">左侧项目/模型为真实聚合；右侧会话来自真实模型→会话流向，不推导项目→会话配对。</span><button class=ghostbtn id=flow-save type=button title="导出当前去向概览为 SVG">导出 SVG</button></div></div>
+ <div class=row-between><h2 style=margin:0>用量去向 · 项目 / 模型 / 会话 <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2><div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap"><span class=sub style="margin:0;color:var(--faint)">左侧项目/模型为真实聚合；右侧会话来自真实模型→会话流向，不推导项目→会话配对。</span><button class=ghostbtn id=flow-save type=button title="导出当前去向概览为 SVG">导出 SVG</button></div></div>
  <div class=dest-grid id=flow-map style=margin-top:14px></div>
  <div class=flow-panel id=flow-panel aria-live=polite><b>用量去向</b><span>悬停或聚焦项目/模型/会话查看证据；点击可锁定到 Signal Dock，或打开会话回放。</span></div>
  <div class=flow-stats id=flow-stats></div>
@@ -351,7 +356,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class="card value-compare" data-module=value data-lazy=value id=section-value>
  <div class=row-between>
-  <div><div class=mode-k>VALUE BY MODEL · PER $1</div><h2 style=margin:0>模型对比 · 谁最划算</h2><p class=sub style="margin:6px 0 0;color:var(--faint)">花费按会话内各模型的实际用量精确拆分；提交与行数按花费占比分摊；样本少（会话 &lt; 3 或已定案花费 &lt; $1）不参与排名。</p></div>
+  <div><div class=mode-k>VALUE BY MODEL · PER $1</div><h2 style=margin:0>模型对比 · 谁最划算 <span class="scope-tag all-tools-tag" data-all-tools-badge="value" data-i18n-skip hidden>含全部工具</span></h2><p class=sub style="margin:6px 0 0;color:var(--faint)">花费按会话内各模型的实际用量精确拆分；提交与行数按花费占比分摊；样本少（会话 &lt; 3 或已定案花费 &lt; $1）不参与排名。</p></div>
   <div class=value-modes role=group aria-label="按模型或按工具对比">
    <button class="ghostbtn value-mode is-on" type=button data-value-mode=model aria-pressed=true>按模型</button>
    <button class="ghostbtn value-mode" type=button data-value-mode=source aria-pressed=false>按工具</button>
@@ -379,7 +384,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <section class=card data-module=top id=section-top>
  <details class=top-details id=top-details>
-  <summary>Top 项目 / 会话 <span class=sub id=top-hint></span></summary>
+  <summary>Top 项目 / 会话 <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span> <span class=sub id=top-hint></span></summary>
   <div class=top2 style="margin-top:14px">
    <div><h2 style=margin:0>烧 token 的项目（cwd）</h2><div id=top-cwd style=margin-top:8px></div></div>
    <div><h2 style=margin:0>烧 token 的会话</h2><div id=top-sess style=margin-top:8px></div></div>
