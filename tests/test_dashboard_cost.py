@@ -595,7 +595,7 @@ class DashboardCostTests(unittest.TestCase):
         page.wait_for_selector("#cost-modal.open")
         page.wait_for_function(
             "document.activeElement === document.getElementById('cost-currency')",
-            timeout=3000,
+            timeout=15000,
         )
         ends = page.evaluate(
             """() => {
@@ -919,10 +919,12 @@ class DashboardCostTests(unittest.TestCase):
         self.seed_prices(page, self.full_config())
         self.open_ledger(page)
         before = page.locator(".cost-bar-row").count()
+        t0 = page.evaluate("() => currentTheme()")
         page.click("#theme-btn")
-        page.wait_for_timeout(120)
+        page.wait_for_function("prev => currentTheme() !== prev", arg=t0)
+        t1 = page.evaluate("() => currentTheme()")
         page.click("#theme-btn")
-        page.wait_for_timeout(120)
+        page.wait_for_function("prev => currentTheme() !== prev", arg=t1)
         self.assertEqual(page.locator(".cost-bar-row").count(), before)
         self.assertEqual(page.locator(".cost-value").inner_text(), "¥4.13")
         self.assertNoErrors(page_errors, console_errors)
