@@ -277,7 +277,7 @@ const I18N_FEATURE_EXACT = Object.freeze({
   '赛季与跨快照时间胶囊只由本地聚合数据生成；这是个人历史，不是全球排名。':'Seasons and cross-snapshot time capsules use local aggregates only; this is personal history, not a global leaderboard.',
   '使用官方参考价（USD）':'Use official reference prices (USD)',
   '官方参考为只读美元基准，不是渠道实际扣费。未改动的空输入使用参考；一旦手填，整条模型价格优先，清空并保存仍保留待定价覆盖。关闭参考可自行填写；CNY 不套 USD，不自动换算。开启参考并确认换币会移除旧手填条目和备注。':'Official references are read-only USD baselines, not actual channel charges. Untouched empty inputs use references; a custom entry takes priority as a whole, even when cleared and saved. Disable references for custom pricing; CNY never uses USD rates or auto conversion. Enabling references and confirming a currency change removes old custom entries and notes.',
-  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
+  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','设置额度':'Manage credits','额度到期追踪':'Credit expiry tracking','添加额度':'Add credit','编辑额度':'Edit credit','保存额度':'Save credit','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
 });
 const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^([\d,]+) Token · 点击 Pin 到 Signal Dock$/,(_,v)=>`${v} Tokens · Click to Pin in Signal Dock`],
@@ -3372,6 +3372,7 @@ function renderHud(){
   if(hudDelta){deltaEl.dataset.lead=race.lead;deltaEl.textContent=hudDelta+(en?' vs yesterday, same time':' 较昨日同一时刻');}
   else{delete deltaEl.dataset.lead;deltaEl.textContent=race?insightAlmostNothing(en):'';}
   renderHudQuota(en);
+  if(typeof renderHudCredits==='function')renderHudCredits(en);
   setHudCollapsed(hudPrefs.c,false);
 }
 
@@ -3600,6 +3601,7 @@ function renderLanguageViews(){
   renderDominantShift();
   renderDelta();
   renderBudget();
+  renderCredits();
   syncAllToolsBadges();
   syncCsvExportTitles();
   const blockNow=document.getElementById('block-now');
@@ -5882,6 +5884,389 @@ function confirmBudgetDeletion(){
   modal?.addEventListener('click',event=>{if(event.target===modal)closeBudgetManager();});
   modal?.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();if(budgetManager.pending)cancelBudgetDeletion();else closeBudgetManager();}else trapModalFocus(event,modal);});
 })();
+/* ---- 额度到期追踪（#55）：纯计算在 credit_core.js，配置仅存本机浏览器 ---- */
+const CREDITS_KEY='tk-credits-v1',CREDITS_MAX_JSON=32768;
+const creditCore=CreditCore.create({CostCore,isoDayValid,addISODays});
+let creditStorageMode='ok',creditConfig={v:1,credits:[]},creditDraft=null,creditPendingDeleteId=null;
+function creditLoadConfig(){
+  let stored;
+  try{stored=localStorage.getItem(CREDITS_KEY);}catch(e){creditStorageMode='unavailable';return {v:1,credits:[]};}
+  if(stored===null)return {v:1,credits:[]};
+  let clean=null;
+  if(stored.length<=CREDITS_MAX_JSON)try{clean=creditCore.sanitizeConfig(JSON.parse(stored));}catch(e){}
+  if(!clean){creditStorageMode='corrupt';return {v:1,credits:[]};}
+  return clean;
+}
+creditConfig=creditLoadConfig();
+function creditStorageNotice(en){
+  if(creditStorageMode==='corrupt')return en?'Local credit config is corrupt and was ignored without overwriting; saving replaces the unusable config.':'本地额度配置损坏，已忽略且未覆盖；显式保存将替换不可用配置。';
+  if(creditStorageMode==='unavailable')return en?'Browser storage unavailable; credits apply to this page session only.':'浏览器存储不可用，额度仅本次页面有效。';
+  return '';
+}
+function creditToday(){
+  const d=generatedDay();
+  if(d)return d;
+  const b=typeof briefToday==='function'?briefToday():'';
+  return isoDayValid(b)?b:null;
+}
+function creditAvailableSources(extra){
+  const seen=new Set(),ordered=[];
+  const add=s=>{if(typeof s==='string'&&s&&!seen.has(s)){seen.add(s);ordered.push(s);}};
+  availableSources().forEach(add);
+  (DATA.cost&&Array.isArray(DATA.cost.models)?DATA.cost.models:[]).forEach(m=>{if(m&&typeof m.source==='string')add(m.source);});
+  (Array.isArray(extra)?extra:[]).forEach(add);
+  if(!ordered.length)Object.keys(DATA.source_labels||{}).forEach(add);
+  return ordered;
+}
+function creditTokenText(bi,en){
+  const v=typeof bi==='bigint'?bi:BigInt(Math.max(0,Math.round(Number(bi)||0)));
+  if(v<1000n)return v.toString();
+  const num=Number(v);
+  if(!Number.isFinite(num)||v>9007199254740991n)return costGroup(v);
+  const trim=s=>s.replace(/\.0+$/,'').replace(/(\.\d*[1-9])0+$/,'$1');
+  if(en){
+    if(num>=1e9)return trim((num/1e9).toFixed(2))+'B';
+    if(num>=1e6)return trim((num/1e6).toFixed(2))+'M';
+    if(num>=1e3)return trim((num/1e3).toFixed(1))+'K';
+    return costGroup(v);
+  }
+  if(num>=1e8)return trim((num/1e8).toFixed(2))+' 亿';
+  if(num>=1e4)return trim((num/1e4).toFixed(1))+' 万';
+  return costGroup(v);
+}
+function creditFormatValue(unit,val,en){
+  if(unit==='usd')return CostCore.moneyText(val,'USD');
+  return creditTokenText(val,en)+(en?' tokens':' token');
+}
+function creditFormatRational(unit,rat,en){
+  if(!rat)return unit==='usd'?'$0.00':(en?'0 tokens':'0 token');
+  if(unit==='usd')return creditCore.rationalMoneyText(rat.num,rat.den);
+  return creditTokenText(creditCore.rationalTokensRound(rat.num,rat.den),en)+(en?' tokens':' token');
+}
+function creditComputedViews(){
+  if(typeof creditCore==='undefined')return [];
+  const today=creditToday();
+  if(!today)return [];
+  return creditCore.computeAll({credits:creditConfig.credits,today,cost:DATA.cost,config:costPrices});
+}
+function creditAlertItems(){
+  return creditComputedViews().filter(r=>r.shouldAlert);
+}
+function creditConclusionText(r,en){
+  if(r.status==='upcoming'){
+    return en?('Not started yet (starts '+r.credit.startDate+')'):('尚未开始（'+r.credit.startDate+' 生效）');
+  }
+  if(r.status==='expired'){
+    if(r.outcome==='exhausted')return en?'Expired (exhausted)':'已过期（已用完）';
+    const rem=creditFormatValue(r.unit,r.remainingClamped,en);
+    return en?('Expired: '+rem+' unused'):('已过期：剩余 '+rem+' 未用完');
+  }
+  if(r.outcome==='exhausted')return en?'Exhausted':'已用完';
+  if(r.outcome==='early'){
+    const mmdd=r.depletionDate?r.depletionDate.slice(5):'—';
+    return en?('Will run out early on '+mmdd):('会在 '+mmdd+' 提前用完');
+  }
+  if(r.outcome==='on_track')return en?'On track to finish right on time':'按当前速度刚好用完';
+  const proj=creditFormatRational(r.unit,r.projectedRemaining,en);
+  const extra=creditFormatRational(r.unit,r.extraPerDay,en);
+  if(r.daysLeft===0){
+    return en
+      ?("Won't finish before expiry: est. "+proj+' left, need ~'+extra+' today')
+      :('到期前用不完：预计剩 '+proj+'，今天还需用约 '+extra);
+  }
+  return en
+    ?("Won't finish before expiry: est. "+proj+' left, need ~'+extra+'/day more')
+    :('到期前用不完：预计剩 '+proj+'，需要每天多用约 '+extra);
+}
+function briefCreditTips(en){
+  return creditAlertItems().map(r=>{
+    const daysText=r.daysLeft===0
+      ?(en?'expires today':'今天到期')
+      :(en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天'));
+    const proj=creditFormatRational(r.unit,r.projectedRemaining,en);
+    const extra=creditFormatRational(r.unit,r.extraPerDay,en);
+    const text=r.daysLeft===0
+      ?(en
+        ?('Credit "'+r.credit.name+'" ('+daysText+'): projected '+proj+' left; use ~'+extra+' today.')
+        :('额度「'+r.credit.name+'」'+daysText+'，预计剩 '+proj+'，今天还需用约 '+extra+'。'))
+      :(en
+        ?('Credit "'+r.credit.name+'" ('+daysText+'): projected '+proj+' left at expiry; use ~'+extra+'/day more.')
+        :('额度「'+r.credit.name+'」'+daysText+'，到期前预计剩 '+proj+'，需要每天多用约 '+extra+'。'));
+    return {amount:null,creditId:r.credit.id,text};
+  });
+}
+function renderHudCredits(en){
+  const box=document.getElementById('hud-credits');if(!box)return;
+  const alerts=creditAlertItems();
+  box.hidden=!alerts.length;
+  if(!alerts.length){box.innerHTML='';return;}
+  box.innerHTML=alerts.map(r=>{
+    const pct=Math.max(0,Math.min(100,Number(r.usedPctTenths)/10));
+    const badge=en?'credit':'额度';
+    const leftText=r.daysLeft===0?(en?'expires today':'今日到期'):(en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天'));
+    const projShort=r.unit==='usd'
+      ?creditCore.rationalMoneyText(r.projectedRemaining.num,r.projectedRemaining.den)
+      :creditTokenText(creditCore.rationalTokensRound(r.projectedRemaining.num,r.projectedRemaining.den),en)+' tk';
+    const note=en?('est. '+projShort+' left'):('预计剩 '+projShort);
+    const tip=r.credit.name+' · '+creditConclusionText(r,en);
+    return '<div class=hq-row data-kind="credit" data-warn="true" data-credit-id="'+esc(r.credit.id)+'" title="'+esc(tip)+'">'
+      +'<div class=hq-top><span class=hq-name>'+esc(r.credit.name)+'</span><span class=hq-badge>'+badge+'</span><span class=hq-pct>'+Math.round(pct)+'%</span></div>'
+      +'<div class=hq-track><i style="width:'+pct.toFixed(1)+'%"></i></div>'
+      +'<div class=hq-meta><span>'+esc(leftText)+'</span><span class=hq-note>'+esc(note)+'</span></div>'
+      +'</div>';
+  }).join('');
+}
+function creditPersistConfig(next){
+  creditConfig=next;
+  try{localStorage.setItem(CREDITS_KEY,JSON.stringify(next));creditStorageMode='ok';}
+  catch(e){creditStorageMode='unavailable';}
+  renderCredits();
+  renderBriefTipsNow();
+  renderHud();
+}
+function renderCredits(){
+  const host=document.getElementById('credit-body');if(!host)return;
+  const en=dashboardLanguage==='en';
+  const topBtn=document.getElementById('cost-credit-btn');
+  if(topBtn)topBtn.textContent=en?'Manage credits':'设置额度';
+  const titleEl=document.getElementById('credit-title');
+  if(titleEl)titleEl.textContent=en?'Credit expiry tracking':'额度到期追踪';
+  const addBtn=document.getElementById('credit-add-btn');
+  if(addBtn)addBtn.textContent=en?'Add credit':'添加额度';
+  const views=creditComputedViews();
+  let html='';
+  if(!views.length){
+    html='<p class=credit-empty>'+esc(en
+      ?'No prepaid or promotional credits tracked yet. Click "Add credit" or "Manage credits" to enter an allowance, scope, and expiry date, and forecast burn rate from the last 7 days. Stored in this browser only; never written to static reports.'
+      :'尚未添加预付或赠送额度。点击“添加额度”或“设置额度”录入额度、适用范围与到期日，按近 7 日速度预测是否用得完。仅存本机浏览器，不写入静态报告。')+'</p>';
+  }else{
+    html='<div class=credit-list>'+views.map(r=>{
+      const c=r.credit;
+      const pctNum=Math.max(0,Math.min(100,Number(r.usedPctTenths)/10));
+      const pctText=(r.usedPctTenths/10n).toString()+'.'+(r.usedPctTenths%10n).toString()+'%';
+      const scopeSources=c.sources.map(sourceDisplayName).join(en?', ':'、');
+      const scopeText=c.prefixes.length?scopeSources+' · '+c.prefixes.join(', '):scopeSources;
+      const unitBadge=c.unit==='usd'?'USD':'Token';
+      let statusBadge='',statusCls='';
+      if(r.status==='expired'){statusBadge=en?'Expired':'已过期';}
+      else if(r.status==='upcoming'){statusBadge=en?('Starts in '+r.daysUntilStart+'d'):(r.daysUntilStart+' 天后开始');}
+      else if(r.daysLeft===0){statusBadge=en?'Expires today':'今日到期';statusCls=r.shouldAlert?' is-alert':'';}
+      else{statusBadge=en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天');statusCls=r.shouldAlert?' is-alert':r.outcome==='on_track'?' is-ok':'';}
+      const usedText=creditFormatValue(r.unit,r.used,en);
+      const limitText=creditFormatValue(r.unit,r.limit,en);
+      const remText=creditFormatValue(r.unit,r.remainingClamped,en);
+      const rateText=creditFormatRational(r.unit,r.dailyRate,en);
+      const rateLabel=r.rateWindowDays>0
+        ?(en?('Last '+r.rateWindowDays+'d avg '+rateText+'/day'):('近 '+r.rateWindowDays+' 日均 '+rateText+'/天'))
+        :(en?'Not started':'尚未开始');
+      const verdict=creditConclusionText(r,en);
+      const unpricedHtml=(r.unit==='usd'&&r.unpricedTokens>0n)
+        ?'<p class=credit-unpriced>'+esc(en
+          ?(creditTokenText(r.unpricedTokens,true)+' unpriced tokens excluded')
+          :('另有 '+creditTokenText(r.unpricedTokens,false)+' token 未定价，未计入'))+'</p>'
+        :'';
+      const fallbackHtml=r.currencyFallback
+        ?'<p class=credit-subnote>'+esc(en
+          ?('Cost ledger is in '+costPrices.currency+'; this USD credit uses official USD reference prices.')
+          :('当前账本币种为 '+costPrices.currency+'，此 USD 额度按官方 USD 参考价估算。'))+'</p>'
+        :'';
+      const confirmHtml=creditPendingDeleteId===c.id
+        ?'<div class=credit-delete-confirm role=region aria-label="'+esc(en?'Confirm deletion':'确认删除')+'"><span>'+esc(en?('Delete credit "'+c.name+'"?'):('删除额度「'+c.name+'」？'))+'</span><div><button class=ghostbtn type=button data-credit-cancel-delete>'+esc(en?'Cancel':'取消')+'</button><button class="ghostbtn strong" type=button data-credit-confirm-delete="'+esc(c.id)+'">'+esc(en?'Confirm delete':'确认删除')+'</button></div></div>'
+        :'';
+      return '<article class=credit-row data-credit-id="'+esc(c.id)+'" data-credit-status="'+esc(r.status)+'" data-credit-outcome="'+esc(r.outcome)+'" data-credit-alert="'+String(r.shouldAlert)+'">'
+        +'<div class=credit-row-top>'
+          +'<div class=credit-row-title><span class=credit-name>'+esc(c.name)+'</span><span class=credit-tag>'+esc(unitBadge)+'</span><span class="credit-tag'+statusCls+'">'+esc(statusBadge)+'</span></div>'
+          +'<div class=credit-row-actions><button class=ghostbtn type=button data-credit-edit="'+esc(c.id)+'">'+esc(en?'Edit':'编辑')+'</button><button class=ghostbtn type=button data-credit-delete="'+esc(c.id)+'">'+esc(en?'Delete':'删除')+'</button></div>'
+        +'</div>'
+        +'<div class=credit-meta><span>'+esc(scopeText)+'</span><span>·</span><span>'+esc(c.startDate+' → '+c.endDate)+'</span></div>'
+        +'<div class=credit-bar-wrap>'
+          +'<div class=credit-bar-numbers><span><strong>'+esc(usedText)+'</strong> / '+esc(limitText)+' ('+esc(pctText)+')</span><span>'+esc((en?'Left ':'剩 ')+remText+' · '+rateLabel)+'</span></div>'
+          +'<div class=credit-bar-track role=progressbar aria-valuemin=0 aria-valuemax=100 aria-valuenow="'+Math.round(pctNum)+'" aria-label="'+esc(c.name)+'"><i class=credit-bar-fill style="width:'+pctNum.toFixed(1)+'%"></i></div>'
+        +'</div>'
+        +'<p class=credit-verdict>'+esc(verdict)+'</p>'
+        +unpricedHtml+fallbackHtml+confirmHtml
+        +'</article>';
+    }).join('')+'</div>';
+  }
+  const notice=creditStorageNotice(en);
+  const foot=en
+    ?'Calculated across all tools (unaffected by Visible Tools or date/model filters). Stored in this browser only; never embedded in static or shared reports.'
+    :'按全部工具真实用量计算，不受“显示的工具”隐藏或日期 / 模型筛选影响；仅存本机浏览器，不写入静态报告或分享卡。';
+  host.innerHTML=html+'<p class=budget-note>'+esc(foot)+'</p>'+(notice?'<p class=budget-storage id=credit-storage role=status>'+esc(notice)+'</p>':'');
+  syncCreditEditorText();
+}
+function creditSelectedUnit(){
+  const tok=document.getElementById('credit-unit-tokens');
+  return tok&&tok.checked?'tokens':'usd';
+}
+function syncCreditUnitUI(){
+  const en=dashboardLanguage==='en',unit=creditSelectedUnit();
+  const label=document.getElementById('credit-amount-label');
+  const help=document.getElementById('credit-amount-help');
+  const input=document.getElementById('credit-amount');
+  if(unit==='usd'){
+    if(label)label.textContent=en?'Credit amount (USD)':'额度金额（USD）';
+    if(help)help.textContent=en?'Positive USD amount, up to 2 decimal places, max 1,000,000 (e.g. 500 or 500.00).':'正数美元金额，最多两位小数，上限 1,000,000（如 500 或 500.00）。';
+    if(input)input.placeholder='500.00';
+  }else{
+    if(label)label.textContent=en?'Credit token allowance':'额度 Token 数';
+    if(help)help.textContent=en?'Positive integer; supports K / M / B suffixes (e.g. 50000000 or 50M).':'正整数，支持 K / M / B 后缀（如 50000000 或 50M）。';
+    if(input)input.placeholder='50M';
+  }
+}
+function syncCreditEditorText(){
+  const modal=document.getElementById('credit-modal');if(!modal)return;
+  const en=dashboardLanguage==='en',editing=!!(creditDraft&&creditDraft.id);
+  const set=(id,zh,enText)=>{const el=document.getElementById(id);if(el)el.textContent=en?enText:zh;};
+  set('credit-modal-title',editing?'编辑额度':'添加额度',editing?'Edit credit':'Add credit');
+  set('credit-modal-note','按费用账本口径（USD）或 Token 总量追踪预付/赠送额度；仅保存在本机浏览器，不进入静态报告。','Track prepaid or promotional credits by Cost Ledger USD spend or total tokens. Stored in this browser only; never written to static reports.');
+  set('credit-name-label','名称','Name');
+  set('credit-sources-label','适用来源（多选）','Applicable sources (multi-select)');
+  set('credit-prefixes-label','模型名前缀（可选，逗号分隔）','Model name prefixes (optional, comma-separated)');
+  set('credit-unit-label','额度口径','Credit unit');
+  set('credit-unit-usd-label','金额（USD，按费用账本口径）','Amount (USD, Cost Ledger rates)');
+  set('credit-unit-tokens-label','Token 数','Token count');
+  set('credit-start-label','开始日期','Start date');
+  set('credit-end-label','到期日期','Expiry date');
+  set('credit-save','保存额度','Save credit');
+  set('credit-cancel','取消','Cancel');
+  const x=document.getElementById('credit-x');if(x)x.setAttribute('aria-label',en?'Close':'关闭');
+  const nameIn=document.getElementById('credit-name');
+  if(nameIn)nameIn.placeholder=en?'e.g. OpenCode promo $500':'例如：OpenCode 赠送额度';
+  const prefIn=document.getElementById('credit-prefixes');
+  if(prefIn)prefIn.placeholder=en?'e.g. deepseek-, glm- (blank = all models)':'例如：deepseek-, glm-（留空表示所选来源的全部模型）';
+  syncCreditUnitUI();
+}
+function openCreditEditor(editId){
+  if(activeModal())return;
+  const existing=editId?creditConfig.credits.find(c=>c.id===editId)||null:null;
+  const today=creditToday()||'2026-01-01';
+  creditDraft={id:existing?existing.id:null};
+  const nameIn=document.getElementById('credit-name');
+  const prefIn=document.getElementById('credit-prefixes');
+  const amountIn=document.getElementById('credit-amount');
+  const startIn=document.getElementById('credit-start');
+  const endIn=document.getElementById('credit-end');
+  const usdRadio=document.getElementById('credit-unit-usd');
+  const tokRadio=document.getElementById('credit-unit-tokens');
+  const srcHost=document.getElementById('credit-sources-list');
+  const status=document.getElementById('credit-editor-status');
+  const sources=creditAvailableSources(existing?existing.sources:[]);
+  const checkedSet=new Set(existing?existing.sources:(sources.length===1?[sources[0]]:[]));
+  if(srcHost){
+    srcHost.innerHTML=sources.map(src=>'<label class=credit-src-opt><input type=checkbox name=credit-source value="'+esc(src)+'"'+(checkedSet.has(src)?' checked':'')+'><span>'+esc(sourceDisplayName(src))+'</span></label>').join('');
+  }
+  if(nameIn){nameIn.value=existing?existing.name:'';nameIn.removeAttribute('aria-invalid');}
+  if(prefIn)prefIn.value=existing?existing.prefixes.join(', '):'';
+  if(usdRadio)usdRadio.checked=!existing||existing.unit==='usd';
+  if(tokRadio)tokRadio.checked=!!(existing&&existing.unit==='tokens');
+  if(amountIn){amountIn.value=existing?existing.amount:'';amountIn.removeAttribute('aria-invalid');}
+  if(startIn){startIn.value=existing?existing.startDate:today;startIn.removeAttribute('aria-invalid');}
+  if(endIn){endIn.value=existing?existing.endDate:addISODays(today,30);endIn.removeAttribute('aria-invalid');}
+  if(status)status.textContent=creditStorageNotice(dashboardLanguage==='en');
+  syncCreditEditorText();
+  openModal(document.getElementById('credit-modal'),nameIn);
+}
+function closeCreditEditor(){
+  creditDraft=null;
+  closeModal(document.getElementById('credit-modal'));
+}
+function saveCredit(){
+  if(!creditDraft)return;
+  const en=dashboardLanguage==='en';
+  const status=document.getElementById('credit-editor-status');
+  const nameIn=document.getElementById('credit-name');
+  const prefIn=document.getElementById('credit-prefixes');
+  const amountIn=document.getElementById('credit-amount');
+  const startIn=document.getElementById('credit-start');
+  const endIn=document.getElementById('credit-end');
+  [nameIn,amountIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  const name=(nameIn?nameIn.value:'').replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,80);
+  if(!name){
+    if(nameIn){nameIn.setAttribute('aria-invalid','true');nameIn.focus();}
+    if(status)status.textContent=en?'Please enter a credit name.':'请输入额度名称。';
+    return;
+  }
+  const selectedSources=[...document.querySelectorAll('#credit-sources-list input[name=credit-source]:checked')].map(el=>el.value);
+  if(!selectedSources.length){
+    if(status)status.textContent=en?'Select at least one source.':'请至少选择一个适用来源。';
+    document.querySelector('#credit-sources-list input[name=credit-source]')?.focus();
+    return;
+  }
+  const unit=creditSelectedUnit();
+  const rawAmount=(amountIn?amountIn.value:'').trim();
+  const parsedAmount=unit==='usd'?creditCore.parseUsdAmount(rawAmount):creditCore.parseTokenInput(rawAmount);
+  if(!parsedAmount.ok){
+    if(amountIn){amountIn.setAttribute('aria-invalid','true');amountIn.focus();}
+    if(status)status.textContent=unit==='usd'
+      ?(en?'Enter a positive USD amount (up to 2 decimals, max 1,000,000).':'请输入正数美元金额（最多两位小数，上限 1,000,000）。')
+      :(en?'Enter a positive token count (integer or K/M/B suffix, max 1e15).':'请输入正整数 Token 数（支持 K/M/B 后缀，上限 1e15）。');
+    return;
+  }
+  const startDate=(startIn?startIn.value:'').trim();
+  const endDate=(endIn?endIn.value:'').trim();
+  if(!isoDayValid(startDate)){
+    if(startIn){startIn.setAttribute('aria-invalid','true');startIn.focus();}
+    if(status)status.textContent=en?'Enter a valid start date.':'请输入有效的开始日期。';
+    return;
+  }
+  if(!isoDayValid(endDate)){
+    if(endIn){endIn.setAttribute('aria-invalid','true');endIn.focus();}
+    if(status)status.textContent=en?'Enter a valid expiry date.':'请输入有效的到期日期。';
+    return;
+  }
+  if(endDate<startDate){
+    if(endIn){endIn.setAttribute('aria-invalid','true');endIn.focus();}
+    if(status)status.textContent=en?'Expiry date cannot be earlier than start date.':'到期日期不能早于开始日期。';
+    return;
+  }
+  const prefixes=creditCore.parsePrefixesInput(prefIn?prefIn.value:'');
+  const id=creditDraft.id||('cr-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
+  const candidate={id,name,sources:selectedSources,prefixes,unit,amount:parsedAmount.text,startDate,endDate};
+  const nextCredits=creditDraft.id
+    ?creditConfig.credits.map(c=>c.id===creditDraft.id?candidate:c)
+    :[...creditConfig.credits,candidate];
+  const clean=creditCore.sanitizeConfig({v:1,credits:nextCredits});
+  if(!clean||JSON.stringify(clean).length>CREDITS_MAX_JSON){
+    if(status)status.textContent=en?'Local credit capacity reached; not saved.':'本地额度数量或容量已达上限，未保存。';
+    return;
+  }
+  creditPendingDeleteId=null;
+  creditPersistConfig(clean);
+  closeCreditEditor();
+  toast(en?'Credit saved.':'额度已保存。');
+}
+(function bindCredits(){
+  document.getElementById('cost-credit-btn')?.addEventListener('click',()=>openCreditEditor(null));
+  document.getElementById('credit-add-btn')?.addEventListener('click',()=>openCreditEditor(null));
+  document.getElementById('credit-save')?.addEventListener('click',saveCredit);
+  for(const id of ['credit-x','credit-cancel'])document.getElementById(id)?.addEventListener('click',closeCreditEditor);
+  for(const id of ['credit-unit-usd','credit-unit-tokens'])document.getElementById(id)?.addEventListener('change',syncCreditUnitUI);
+  const modal=document.getElementById('credit-modal');
+  modal?.addEventListener('click',event=>{if(event.target===modal)closeCreditEditor();});
+  modal?.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeCreditEditor();}
+    else trapModalFocus(event,modal);
+  });
+  document.getElementById('credit-body')?.addEventListener('click',event=>{
+    const editBtn=event.target.closest('[data-credit-edit]');
+    if(editBtn){openCreditEditor(editBtn.dataset.creditEdit);return;}
+    const delBtn=event.target.closest('[data-credit-delete]');
+    if(delBtn){creditPendingDeleteId=delBtn.dataset.creditDelete;renderCredits();return;}
+    const cancelDel=event.target.closest('[data-credit-cancel-delete]');
+    if(cancelDel){creditPendingDeleteId=null;renderCredits();return;}
+    const confirmDel=event.target.closest('[data-credit-confirm-delete]');
+    if(confirmDel){
+      const targetId=confirmDel.dataset.creditConfirmDelete;
+      creditPendingDeleteId=null;
+      const next=creditCore.sanitizeConfig({v:1,credits:creditConfig.credits.filter(c=>c.id!==targetId)});
+      if(next){
+        creditPersistConfig(next);
+        toast(dashboardLanguage==='en'?'Credit deleted.':'额度已删除。');
+      }
+    }
+  });
+})();
 function costComputeView(){
   // 日期 scope 在此外壳展开（gran/focusPeriod→day 集合），核心 compute 保持纯函数
   const granRows=scopedGranRows();
@@ -5928,6 +6313,7 @@ function renderCostPagerInto(pager,page,pageCount,onStep,total){
 }
 function renderCostLedger(){
   renderBudget();
+  renderCredits();
   const host=document.getElementById('cost-body');if(!host)return;
   const button=document.getElementById('cost-price-btn'),details=document.getElementById('cost-details');
   const csvButton=document.getElementById('cost-csv-btn');
@@ -6137,6 +6523,8 @@ function costSaveDraft(){
     if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
     else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
   }
+  renderBriefTipsNow();
+  renderHud();
   toast(saved?costT('单价已保存并生效。','Prices saved and applied.'):costT('保存失败：浏览器存储不可用或已满，本次配置仅内存生效。','Save failed: browser storage unavailable or full; the config applies in-memory only.'));
 }
 (function(){
@@ -6642,9 +7030,11 @@ function renderBriefTips(en,o,tot,status){
   if(quotaTip)tips.unshift({amount:null,text:quotaTip});
   const taskTip=briefTaskTip(en);
   if(taskTip)tips.unshift({amount:null,text:taskTip});
-  const top=tips.slice(0,3);
+  const creditTips=typeof briefCreditTips==='function'?briefCreditTips(en):[];
+  for(let i=creditTips.length-1;i>=0;i--)tips.unshift(creditTips[i]);
+  const top=tips.slice(0,Math.max(3,creditTips.length));
   box.hidden=!top.length;
-  box.innerHTML=top.map(tip=>`<div class="brief-tip"><b class=tip-tag>${tip.amount!==null?(en?'can save ≈ ':'可省约 ')+briefMoney(tip.amount):(en?'watch':'关注')}</b>${esc(tip.text)}</div>`).join('');
+  box.innerHTML=top.map(tip=>`<div class="brief-tip"${tip.creditId?' data-credit-tip="'+esc(tip.creditId)+'"':''}><b class=tip-tag>${tip.amount!==null?(en?'can save ≈ ':'可省约 ')+briefMoney(tip.amount):(en?'watch':'关注')}</b>${esc(tip.text)}</div>`).join('');
 }
 
 function renderBriefTipsNow(){renderBriefTips(dashboardLanguage==='en',briefO(),briefTotals(briefO()||{}),(briefO()||{}).status);}

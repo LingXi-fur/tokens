@@ -1131,6 +1131,7 @@ section.dig.dig-collapsed .dig-chev{color:var(--faint)}
 
 /* HUD 额度燃尽预测（#41） */
 .hud-quota{display:grid;gap:8px;margin:10px 0 0;padding-top:10px;border-top:1px solid var(--chrome-brd)}
+.hud-quota[hidden]{display:none}
 .hq-row{display:grid;gap:4px;min-width:0}
 .hq-top{display:flex;align-items:center;gap:6px;min-width:0;font-size:11px}
 .hq-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650;color:var(--ink)}
@@ -1152,3 +1153,50 @@ section.dig.dig-collapsed .dig-chev{color:var(--faint)}
 .task-agent{color:var(--muted);white-space:nowrap}
 .task-flags{color:var(--faint);font-size:11px;white-space:nowrap}
 @media(max-width:620px){.task-top-row{grid-template-columns:22px minmax(0,1fr);gap:4px 8px}.task-top-row .num,.task-top-row .task-agent,.task-top-row .task-flags{grid-column:2}}
+
+/* 额度到期追踪（#55） */
+.credit-panel{margin-top:20px;padding-top:18px;border-top:1px solid var(--border);min-width:0}
+.credit-panel h3{margin:0}
+.credit-panel .row-between{flex-wrap:wrap;gap:12px}
+.credit-empty{margin:12px 0 0;font-size:12.5px;color:var(--faint);line-height:1.65}
+.credit-list{display:grid;gap:12px;margin:14px 0 10px}
+.credit-row{padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);display:grid;gap:8px;min-width:0}
+.credit-row[data-credit-alert=true]{border-color:var(--bad)}
+.credit-row[data-credit-status=expired]{opacity:.78}
+.credit-row-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}
+.credit-row-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.credit-name{font-weight:700;font-size:14px;color:var(--ink);overflow-wrap:anywhere}
+.credit-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;border:1px solid var(--border-2);font-size:11px;color:var(--muted);background:var(--surface);white-space:nowrap}
+.credit-tag.is-alert{border-color:var(--bad);color:var(--bad);font-weight:650}
+.credit-tag.is-ok{border-color:var(--good);color:var(--good)}
+.credit-row-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex-shrink:0}
+.credit-row-actions .ghostbtn{padding:4px 10px;font-size:12px}
+.credit-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums}
+.credit-bar-wrap{display:grid;gap:5px}
+.credit-bar-numbers{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.credit-bar-numbers strong{color:var(--ink);font-weight:650}
+.credit-bar-track{height:8px;border-radius:999px;background:var(--track);overflow:hidden}
+.credit-bar-fill{display:block;height:100%;border-radius:inherit;background:var(--accent);transition:width .25s ease}
+.credit-row[data-credit-alert=true] .credit-bar-fill{background:var(--bad)}
+.credit-row[data-credit-outcome=on_track] .credit-bar-fill,.credit-row[data-credit-outcome=exhausted] .credit-bar-fill{background:var(--good)}
+.credit-verdict{margin:0;font-size:13px;font-weight:600;color:var(--ink);line-height:1.55;overflow-wrap:anywhere}
+.credit-row[data-credit-alert=true] .credit-verdict{color:var(--bad)}
+.credit-row[data-credit-outcome=on_track] .credit-verdict{color:var(--good)}
+.credit-unpriced{margin:0;font-size:12px;color:var(--bad);line-height:1.5}
+.credit-subnote{margin:0;font-size:11.5px;color:var(--faint);line-height:1.5}
+.credit-delete-confirm{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--bad);border-radius:10px;background:var(--surface);font-size:12px;color:var(--ink)}
+.credit-delete-confirm>div{display:flex;gap:6px;flex-wrap:wrap}
+.credit-sheet{width:min(540px,94vw);max-height:90vh;overflow-y:auto;box-sizing:border-box}
+.credit-form{display:grid;gap:12px;margin-top:10px}
+.credit-field{display:grid;gap:6px;font-size:12.5px;color:var(--muted)}
+.credit-field input[type=text],.credit-field input[type=date]{box-sizing:border-box;width:100%;min-height:40px;padding:8px 10px;border:1px solid var(--border-2);border-radius:10px;background:var(--bg);color:var(--ink);font:inherit}
+.credit-field input[aria-invalid=true]{border-color:var(--bad)}
+.credit-fieldset{margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:10px;min-width:0}
+.credit-fieldset legend{padding:0 4px;font-size:12px;color:var(--muted)}
+.credit-sources{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:4px}
+.credit-src-opt,.credit-radio{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink);cursor:pointer}
+.credit-unit-row{display:flex;flex-wrap:wrap;gap:10px 18px;margin-top:4px}
+.credit-dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.hud-credits .hq-badge{border-color:var(--bad);color:var(--bad)}
+@media(max-width:640px){.credit-dates{grid-template-columns:minmax(0,1fr)}.credit-field input[type=text],.credit-field input[type=date]{min-height:44px}.credit-row-actions .ghostbtn{min-height:38px}}
+@media(forced-colors:active){.credit-row,.credit-bar-track,.credit-fieldset{border-color:CanvasText}.credit-bar-fill{background:CanvasText!important}.credit-row[data-credit-alert=true] .credit-verdict,.credit-unpriced{color:CanvasText}}
