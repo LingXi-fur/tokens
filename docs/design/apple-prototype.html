@@ -1,0 +1,1024 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token 用量 — 原型</title>
+<style>
+@property --hx {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+@property --hy {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+:root {
+  /* 颜色：浅色模式（严格对齐 apple-style-spec.md 第 2 节） */
+  --bg-page: #EFEFF4;
+  --bg-surface: #FFFFFF;
+  --bg-surface-alt: #EFEFF4;
+  --bg-elevated: #FFFFFF;
+  --fill-control: #FFFFFF;
+
+  --text-primary: #1D1D1F;
+  --text-secondary: #636366;
+  --text-tertiary: #86868B;
+  --text-on-accent: #FFFFFF;
+
+  --separator: rgba(60, 60, 67, 0.16);
+  --separator-strong: rgba(60, 60, 67, 0.28);
+
+  --accent: #0071E3;
+  --accent-tint: rgba(0, 113, 227, 0.10);
+
+  --status-success: #1D7E36;
+  --status-warning: #B25000;
+  --status-error: #D70015;
+
+  /* 单卡单主色阶梯（第 2.5 节） */
+  --bar-1: #0071E3;
+  --bar-2: #8E8E93;
+  --bar-3: #AEAEB2;
+  --bar-4: #C7C7CC;
+
+  /* 材质：毛玻璃白名单（第 5.1 节） */
+  --glass-bg: rgba(255, 255, 255, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.45);
+
+  /* 阴影：仅 2 档（第 6 节） */
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 1px rgba(0, 0, 0, 0.04);
+  --shadow-2: 0 12px 32px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.06);
+
+  /* 字体（第 3.1 节：禁止等宽字体） */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+
+  /* 圆角档位（第 4.3 节） */
+  --radius-card: 20px;
+  --radius-control: 12px;
+  --radius-thumb: 10px;
+  --radius-bar: 4px;
+  --radius-pill: 9999px;
+
+  /* 控件高度三档（第 4.4 节） */
+  --ctrl-sm: 32px;
+  --ctrl-md: 40px;
+  --ctrl-lg: 48px;
+
+  /* 弹簧曲线（第 7.2 节） */
+  --spring-press-duration: 647ms;
+  --spring-press-ease: linear(
+    0, 0.1078, 0.34, 0.5937, 0.8093, 0.9624, 1.052, 1.09, 1.093,
+    1.076, 1.052, 1.029, 1.011, 0.9993, 0.9931, 0.9911, 0.9917,
+    0.9937, 0.996, 0.998, 1
+  );
+
+  --spring-hover-x-duration: 870ms;
+  --spring-hover-x-ease: linear(
+    0, 0.1562, 0.4918, 0.8379, 1.091, 1.215, 1.228, 1.169, 1.086,
+    1.012, 0.9641, 0.946, 0.9507, 0.9677, 0.9871, 1.002, 1.011,
+    1.013, 1.01, 1.006, 1.002, 0.9985, 0.9971, 0.9972, 1
+  );
+
+  --spring-hover-y-duration: 1523ms;
+  --spring-hover-y-ease: linear(
+    0, 0.2346, 0.7045, 1.112, 1.306, 1.29, 1.155, 1.008, 0.9168,
+    0.8983, 0.9312, 0.9805, 1.018, 1.033, 1.027, 1.012, 0.998,
+    0.9904, 0.9899, 0.994, 0.999, 1.002, 1.003, 1.002, 1
+  );
+
+  --spring-seg-duration: 379ms;
+  --spring-seg-ease: linear(
+    0, 0.0865, 0.2661, 0.4611, 0.6333, 0.7687, 0.8663, 0.9317,
+    0.9722, 0.9951, 1.006, 1.011, 1.011, 1.009, 1.007, 1.005, 1
+  );
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-page: #000000;
+    --bg-surface: #1C1C1E;
+    --bg-surface-alt: #2C2C2E;
+    --bg-elevated: #2C2C2E;
+    --fill-control: #3A3A3C;
+
+    --text-primary: #F5F5F7;
+    --text-secondary: #98989D;
+    --text-tertiary: #6E6E73;
+    --text-on-accent: #FFFFFF;
+
+    --separator: rgba(84, 84, 88, 0.60);
+    --separator-strong: rgba(84, 84, 88, 0.85);
+
+    --accent: #0A84FF;
+    --accent-tint: rgba(10, 132, 255, 0.16);
+
+    --status-success: #30D158;
+    --status-warning: #FF9F0A;
+    --status-error: #FF453A;
+
+    --bar-1: #0A84FF;
+    --bar-2: #8E8E93;
+    --bar-3: #636366;
+    --bar-4: #48484A;
+
+    --glass-bg: rgba(28, 28, 30, 0.72);
+    --glass-border: rgba(255, 255, 255, 0.12);
+
+    --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 0.5px rgba(255, 255, 255, 0.10);
+
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg-page: #000000;
+  --bg-surface: #1C1C1E;
+  --bg-surface-alt: #2C2C2E;
+  --bg-elevated: #2C2C2E;
+  --fill-control: #3A3A3C;
+
+  --text-primary: #F5F5F7;
+  --text-secondary: #98989D;
+  --text-tertiary: #6E6E73;
+  --text-on-accent: #FFFFFF;
+
+  --separator: rgba(84, 84, 88, 0.60);
+  --separator-strong: rgba(84, 84, 88, 0.85);
+
+  --accent: #0A84FF;
+  --accent-tint: rgba(10, 132, 255, 0.16);
+
+  --status-success: #30D158;
+  --status-warning: #FF9F0A;
+  --status-error: #FF453A;
+
+  --bar-1: #0A84FF;
+  --bar-2: #8E8E93;
+  --bar-3: #636366;
+  --bar-4: #48484A;
+
+  --glass-bg: rgba(28, 28, 30, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.12);
+
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 0 0.5px rgba(255, 255, 255, 0.10);
+
+  color-scheme: dark;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  min-height: 100vh;
+}
+
+.num {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* 吸顶顶栏（毛玻璃白名单第 1 类） */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--separator);
+}
+
+@supports not (backdrop-filter: blur(20px)) {
+  .topbar {
+    background: var(--bg-elevated);
+  }
+}
+
+.topbar-inner {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 12px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.page-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px; /* ≥ 8px 相邻控件间距 */
+  flex-shrink: 0;
+}
+
+/* 分段控件（外框 40px，滑块 32px，内边距 4px） */
+.segmented {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-items: center;
+  height: var(--ctrl-md);
+  width: 216px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface-alt);
+}
+
+.seg-thumb {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: calc((100% - 8px) / 3);
+  height: var(--ctrl-sm);
+  border-radius: var(--radius-thumb);
+  background: var(--fill-control);
+  box-shadow: var(--shadow-1);
+  transform: translateX(calc(var(--active-idx, 0) * 100%));
+  transition: transform var(--spring-seg-duration) var(--spring-seg-ease);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.seg-btn {
+  position: relative;
+  z-index: 1;
+  height: var(--ctrl-sm);
+  border: 0;
+  padding: 0 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: var(--radius-thumb);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.seg-btn[aria-pressed="true"] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.seg-btn:focus-visible,
+.theme-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 独立毛玻璃按钮（仅双轴悬停弹簧，单组件单动作） */
+.theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctrl-md);
+  height: var(--ctrl-md);
+  padding: 0;
+  border-radius: var(--radius-control);
+  background: var(--glass-bg);
+  border: 1px solid var(--separator);
+  color: var(--text-primary);
+  cursor: pointer;
+  transform: scale(var(--hx), var(--hy));
+  transition:
+    --hx var(--spring-hover-x-duration) var(--spring-hover-x-ease),
+    --hy var(--spring-hover-y-duration) var(--spring-hover-y-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.theme-btn:hover {
+  --hx: 1.03;
+  --hy: 1.02;
+}
+
+.theme-btn svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* 主体容器 */
+.main {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 24px 24px 48px;
+}
+
+.row-kpi {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.row-detail {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 24px;
+}
+
+/* 常规数据卡片：纯白表面、无边框、无阴影、无动效 */
+.card {
+  background: var(--bg-surface);
+  border: none;
+  border-radius: var(--radius-card);
+  padding: 24px;
+  box-shadow: none;
+  min-width: 0;
+}
+
+/* 花费卡 */
+.kpi-label {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.kpi-value {
+  margin: 12px 0 0;
+  font-family: var(--font-display);
+  font-size: 44px;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.kpi-meta {
+  margin: 12px 0 0;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.40;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.delta-good {
+  color: var(--status-success);
+  font-weight: 500;
+}
+
+.delta-neutral {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+/* 卡片头部 */
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.30;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.card-sub {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.40;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 按工具用量条（单卡单主色） */
+.tool-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tool-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.tool-name {
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tool-cost {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.tool-share {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  min-width: 34px;
+  text-align: right;
+}
+
+.bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--radius-bar);
+  background: var(--bg-surface-alt);
+  overflow: hidden;
+}
+
+.bar-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-bar);
+  clip-path: inset(0 calc((1 - var(--ratio, 0)) * 100%) 0 0 round 4px);
+  transition: clip-path 240ms var(--spring-seg-ease);
+}
+
+.bar-fill.rank-1 { background: var(--bar-1); }
+.bar-fill.rank-2 { background: var(--bar-2); }
+.bar-fill.rank-3 { background: var(--bar-3); }
+.bar-fill.rank-4 { background: var(--bar-4); }
+
+/* 趋势小图 */
+.chart-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.chart-svg {
+  display: block;
+  width: 100%;
+  height: 204px;
+  overflow: visible;
+}
+
+.chart-baseline {
+  stroke: var(--separator);
+  stroke-width: 1;
+}
+
+.chart-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.chart-dot {
+  fill: var(--accent);
+}
+
+.chart-dot-ring {
+  fill: var(--bg-surface);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.chart-axis-text {
+  fill: var(--text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-hit {
+  fill: transparent;
+  cursor: pointer;
+}
+
+/* 图表 Tooltip（毛玻璃白名单第 2 类 + 第 2 档阴影） */
+.chart-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-2);
+  opacity: 0;
+  transform: translate(-50%, -100%);
+  transition: opacity 140ms ease;
+  white-space: nowrap;
+  z-index: 10;
+}
+
+.chart-tip.below {
+  transform: translate(-50%, 0);
+}
+
+@supports not (backdrop-filter: blur(20px)) {
+  .chart-tip {
+    background: var(--bg-elevated);
+  }
+}
+
+.chart-tip.visible {
+  opacity: 1;
+}
+
+.chart-tip-label {
+  display: block;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.chart-tip-val {
+  display: block;
+  margin-top: 2px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+/* 窄屏 < 640px（含 390px 验证） */
+@media (max-width: 639px) {
+  .topbar-inner {
+    padding: 12px 16px;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .page-title {
+    font-size: 24px;
+  }
+
+  .topbar-controls {
+    width: 100%;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .segmented {
+    flex: 1 1 auto;
+    width: auto;
+    height: 44px;
+  }
+
+  .seg-thumb,
+  .seg-btn {
+    height: 36px;
+  }
+
+  .theme-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .main {
+    padding: 16px 16px 32px;
+  }
+
+  .row-kpi,
+  .row-detail {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .row-detail {
+    margin-top: 20px;
+  }
+
+  .card {
+    padding: 20px;
+  }
+
+  .kpi-value {
+    font-size: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+<script>
+(function () {
+  try {
+    var q = (new URLSearchParams(location.search).get("theme") || new URLSearchParams(location.search).get("t") || "").toLowerCase();
+    if (q === "dark" || q === "light") {
+      document.documentElement.setAttribute("data-theme", q);
+    }
+  } catch (e) {}
+})();
+</script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <h1 class="page-title">Token 用量</h1>
+    <div class="topbar-controls">
+      <div class="segmented" id="period-seg" role="group" aria-label="统计周期" style="--active-idx: 0">
+        <div class="seg-thumb" id="seg-thumb" aria-hidden="true"></div>
+        <button type="button" class="seg-btn" data-period="day" data-idx="0" aria-pressed="true">日</button>
+        <button type="button" class="seg-btn" data-period="week" data-idx="1" aria-pressed="false">周</button>
+        <button type="button" class="seg-btn" data-period="month" data-idx="2" aria-pressed="false">月</button>
+      </div>
+      <button type="button" class="theme-btn" id="theme-btn" aria-label="切换浅色或深色模式" title="切换外观">
+        <svg id="theme-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M13.5 9.8A5.5 5.5 0 0 1 6.2 2.5a5.5 5.5 0 1 0 7.3 7.3Z"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="main">
+  <section class="row-kpi" aria-label="花费摘要">
+    <article class="card">
+      <p class="kpi-label" id="kpi-1-label">今日花费</p>
+      <p class="kpi-value num" id="kpi-1-val">$14.80</p>
+      <p class="kpi-meta num" id="kpi-1-meta"><span class="delta-good">-12.4% 较昨日</span><span>1.82M Token</span></p>
+    </article>
+    <article class="card">
+      <p class="kpi-label" id="kpi-2-label">本月花费</p>
+      <p class="kpi-value num" id="kpi-2-val">$286.40</p>
+      <p class="kpi-meta num" id="kpi-2-meta"><span class="delta-neutral">+8.2% 较上月同期</span><span>34.6M Token</span></p>
+    </article>
+  </section>
+
+  <section class="row-detail" aria-label="用量分布与趋势">
+    <article class="card">
+      <div class="card-head">
+        <h2 class="card-title">按工具用量</h2>
+        <p class="card-sub num" id="tools-total">1.82M Token</p>
+      </div>
+      <ul class="tool-list" id="tool-list"></ul>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2 class="card-title" id="trend-title">今日花费趋势</h2>
+        <p class="card-sub num" id="trend-range">00:00 – 24:00</p>
+      </div>
+      <div class="chart-wrap" id="chart-wrap">
+        <svg class="chart-svg" id="trend-svg" viewBox="0 0 410 204" role="img" aria-label="花费趋势折线图"></svg>
+        <div class="chart-tip" id="chart-tip" role="status" aria-live="polite">
+          <span class="chart-tip-label num" id="tip-label"></span>
+          <span class="chart-tip-val num" id="tip-val"></span>
+        </div>
+      </div>
+    </article>
+  </section>
+</main>
+
+<script>
+(function () {
+  var DATA = {
+    day: {
+      kpi1: { label: "今日花费", val: "$14.80", delta: "-12.4% 较昨日", tone: "good", tokens: "1.82M Token" },
+      kpi2: { label: "本月花费", val: "$286.40", delta: "+8.2% 较上月同期", tone: "neutral", tokens: "34.6M Token" },
+      toolsTotal: "1.82M Token",
+      tools: [
+        { name: "Claude Code", cost: "$7.25", share: 49 },
+        { name: "Codex", cost: "$4.14", share: 28 },
+        { name: "Gemini CLI", cost: "$2.22", share: 15 },
+        { name: "OpenCode", cost: "$1.19", share: 8 }
+      ],
+      trendTitle: "今日花费趋势",
+      trendRange: "00:00 – 24:00",
+      yMax: 4,
+      series: [
+        { x: "04:00", v: 0.40 },
+        { x: "08:00", v: 1.15 },
+        { x: "12:00", v: 3.20 },
+        { x: "16:00", v: 3.65 },
+        { x: "20:00", v: 2.80 },
+        { x: "24:00", v: 1.90 }
+      ]
+    },
+    week: {
+      kpi1: { label: "本周花费", val: "$92.60", delta: "-6.1% 较上周", tone: "good", tokens: "11.4M Token" },
+      kpi2: { label: "本月花费", val: "$286.40", delta: "+8.2% 较上月同期", tone: "neutral", tokens: "34.6M Token" },
+      toolsTotal: "11.4M Token",
+      tools: [
+        { name: "Claude Code", cost: "$42.60", share: 46 },
+        { name: "Codex", cost: "$26.85", share: 29 },
+        { name: "Gemini CLI", cost: "$14.82", share: 16 },
+        { name: "OpenCode", cost: "$8.33", share: 9 }
+      ],
+      trendTitle: "近 7 日花费趋势",
+      trendRange: "周一 – 周日",
+      yMax: 24,
+      series: [
+        { x: "周一", v: 12.40 },
+        { x: "周二", v: 16.80 },
+        { x: "周三", v: 11.20 },
+        { x: "周四", v: 19.50 },
+        { x: "周五", v: 13.10 },
+        { x: "周六", v: 4.80 },
+        { x: "周日", v: 14.80 }
+      ]
+    },
+    month: {
+      kpi1: { label: "今日花费", val: "$14.80", delta: "-12.4% 较昨日", tone: "good", tokens: "1.82M Token" },
+      kpi2: { label: "本月花费", val: "$286.40", delta: "+8.2% 较上月同期", tone: "neutral", tokens: "34.6M Token" },
+      toolsTotal: "34.6M Token",
+      tools: [
+        { name: "Claude Code", cost: "$126.02", share: 44 },
+        { name: "Codex", cost: "$85.92", share: 30 },
+        { name: "Gemini CLI", cost: "$51.55", share: 18 },
+        { name: "OpenCode", cost: "$22.91", share: 8 }
+      ],
+      trendTitle: "近 6 个月花费趋势",
+      trendRange: "7 月 – 12 月",
+      yMax: 360,
+      series: [
+        { x: "7月", v: 198.20 },
+        { x: "8月", v: 244.50 },
+        { x: "9月", v: 221.00 },
+        { x: "10月", v: 312.80 },
+        { x: "11月", v: 264.70 },
+        { x: "12月", v: 286.40 }
+      ]
+    }
+  };
+
+  var seg = document.getElementById("period-seg");
+  var segBtns = Array.prototype.slice.call(seg.querySelectorAll(".seg-btn"));
+  var toolList = document.getElementById("tool-list");
+  var trendSvg = document.getElementById("trend-svg");
+  var chartTip = document.getElementById("chart-tip");
+  var tipLabel = document.getElementById("tip-label");
+  var tipVal = document.getElementById("tip-val");
+  var themeBtn = document.getElementById("theme-btn");
+  var themeIcon = document.getElementById("theme-icon");
+
+  var currentPeriod = "day";
+  var chartWrap = document.getElementById("chart-wrap");
+
+  function fmtCurrency(n) {
+    return "$" + n.toFixed(2);
+  }
+
+  function fmtAxisY(n) {
+    return "$" + (n >= 10 ? Math.round(n) : n.toFixed(0));
+  }
+
+  function renderPeriod(key) {
+    currentPeriod = key;
+    var d = DATA[key];
+    document.getElementById("kpi-1-label").textContent = d.kpi1.label;
+    document.getElementById("kpi-1-val").textContent = d.kpi1.val;
+    document.getElementById("kpi-1-meta").innerHTML =
+      '<span class="delta-' + d.kpi1.tone + '">' + d.kpi1.delta + "</span><span>" + d.kpi1.tokens + "</span>";
+
+    document.getElementById("kpi-2-label").textContent = d.kpi2.label;
+    document.getElementById("kpi-2-val").textContent = d.kpi2.val;
+    document.getElementById("kpi-2-meta").innerHTML =
+      '<span class="delta-' + d.kpi2.tone + '">' + d.kpi2.delta + "</span><span>" + d.kpi2.tokens + "</span>";
+
+    document.getElementById("tools-total").textContent = d.toolsTotal;
+
+    var sorted = d.tools.slice().sort(function (a, b) { return b.share - a.share; });
+    toolList.innerHTML = sorted.map(function (item, idx) {
+      var rank = Math.min(idx + 1, 4);
+      var ratio = Math.max(0.02, Math.min(1, item.share / 100));
+      return (
+        '<li class="tool-item">' +
+          '<div class="tool-row">' +
+            '<span class="tool-name">' + item.name + "</span>" +
+            '<span class="tool-stats num">' +
+              '<span class="tool-cost">' + item.cost + "</span>" +
+              '<span class="tool-share">' + item.share + "%</span>" +
+            "</span>" +
+          "</div>" +
+          '<div class="bar-track" aria-hidden="true">' +
+            '<div class="bar-fill rank-' + rank + '" style="--ratio: ' + ratio.toFixed(3) + '"></div>' +
+          "</div>" +
+        "</li>"
+      );
+    }).join("");
+
+    document.getElementById("trend-title").textContent = d.trendTitle;
+    document.getElementById("trend-range").textContent = d.trendRange;
+    renderChart(d.series, d.yMax);
+  }
+
+  function renderChart(series, yMax) {
+    var measuredW = Math.round(chartWrap.clientWidth || 410);
+    var W = Math.max(240, measuredW);
+    var H = 204;
+    trendSvg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+    var padL = 40;
+    var padR = 16;
+    var padT = 16;
+    var padB = 28;
+    var plotW = W - padL - padR;
+    var plotH = H - padT - padB;
+
+    var stepX = series.length > 1 ? plotW / (series.length - 1) : 0;
+    var pts = series.map(function (item, i) {
+      var x = padL + i * stepX;
+      var y = padT + plotH - (item.v / yMax) * plotH;
+      return { x: x, y: y, label: item.x, val: item.v };
+    });
+
+    var pathD = pts.map(function (p, i) {
+      return (i === 0 ? "M" : "L") + p.x.toFixed(1) + "," + p.y.toFixed(1);
+    }).join(" ");
+
+    var yTicks = [0, yMax / 2, yMax];
+    var parts = [];
+
+    // 最多 2 条水平基线（0 线与中线），无垂直网格线、无虚线
+    yTicks.forEach(function (val, idx) {
+      var y = padT + plotH - (val / yMax) * plotH;
+      if (idx < 2) {
+        parts.push('<line class="chart-baseline" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '"/>');
+      }
+      parts.push('<text class="chart-axis-text" x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end">' + fmtAxisY(val) + "</text>");
+    });
+
+    // X 轴标签
+    pts.forEach(function (p) {
+      parts.push('<text class="chart-axis-text" x="' + p.x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + p.label + "</text>");
+    });
+
+    // 主折线
+    parts.push('<path class="chart-line" d="' + pathD + '"/>');
+
+    // 最新点标记
+    var last = pts[pts.length - 1];
+    parts.push('<circle class="chart-dot" cx="' + last.x.toFixed(1) + '" cy="' + last.y.toFixed(1) + '" r="4"/>');
+
+    // 悬停指示点（默认隐藏）
+    parts.push('<circle id="hover-ring" class="chart-dot-ring" cx="' + last.x.toFixed(1) + '" cy="' + last.y.toFixed(1) + '" r="5" opacity="0"/>');
+
+    // 透明交互热区
+    var hitW = Math.max(24, stepX);
+    pts.forEach(function (p, i) {
+      var hx = Math.max(padL - 8, p.x - hitW / 2);
+      parts.push(
+        '<rect class="chart-hit" data-i="' + i + '" x="' + hx.toFixed(1) + '" y="' + padT + '" width="' + hitW.toFixed(1) + '" height="' + plotH + '"/>'
+      );
+    });
+
+    trendSvg.innerHTML = parts.join("");
+
+    var hoverRing = document.getElementById("hover-ring");
+    var hits = trendSvg.querySelectorAll(".chart-hit");
+    Array.prototype.forEach.call(hits, function (rect) {
+      rect.addEventListener("mouseenter", function () {
+        var idx = Number(rect.getAttribute("data-i"));
+        var p = pts[idx];
+        hoverRing.setAttribute("cx", p.x.toFixed(1));
+        hoverRing.setAttribute("cy", p.y.toFixed(1));
+        hoverRing.setAttribute("opacity", "1");
+
+        tipLabel.textContent = p.label;
+        tipVal.textContent = fmtCurrency(p.val);
+
+        var leftPx = Math.min(Math.max(p.x, 48), W - 48);
+        var placeBelow = p.y < 72;
+        var topPx = placeBelow ? (p.y + 14) : (p.y - 12);
+
+        chartTip.classList.toggle("below", placeBelow);
+        chartTip.style.left = leftPx.toFixed(1) + "px";
+        chartTip.style.top = topPx.toFixed(1) + "px";
+        chartTip.classList.add("visible");
+      });
+    });
+
+    trendSvg.onmouseleave = function () {
+      hoverRing.setAttribute("opacity", "0");
+      chartTip.classList.remove("visible");
+    };
+  }
+
+  if (typeof ResizeObserver === "function") {
+    var ro = new ResizeObserver(function () {
+      var d = DATA[currentPeriod];
+      renderChart(d.series, d.yMax);
+    });
+    ro.observe(chartWrap);
+  }
+
+  segBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var idx = btn.getAttribute("data-idx");
+      var period = btn.getAttribute("data-period");
+      seg.style.setProperty("--active-idx", idx);
+      segBtns.forEach(function (b) {
+        b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+      });
+      renderPeriod(period);
+    });
+  });
+
+  function isDarkActive() {
+    var attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "dark") return true;
+    if (attr === "light") return false;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  }
+
+  function syncThemeIcon() {
+    if (isDarkActive()) {
+      themeIcon.innerHTML =
+        '<circle cx="8" cy="8" r="3"/>' +
+        '<path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>';
+    } else {
+      themeIcon.innerHTML =
+        '<path d="M13.5 9.8A5.5 5.5 0 0 1 6.2 2.5a5.5 5.5 0 1 0 7.3 7.3Z"/>';
+    }
+  }
+
+  themeBtn.addEventListener("click", function () {
+    var next = isDarkActive() ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    syncThemeIcon();
+  });
+
+  syncThemeIcon();
+  renderPeriod("day");
+})();
+</script>
+</body>
+</html>
