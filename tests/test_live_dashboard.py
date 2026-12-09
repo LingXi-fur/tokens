@@ -16,7 +16,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from tokens_cli import config, dashboard_payload, live_dashboard
+from tokens_cli import config, dashboard_payload, dashboard_wire, line, live_dashboard
 
 
 class _FakeDashboard:
@@ -1298,6 +1298,252 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual(7, live["revision"])
         self.assertEqual('"live-7"', live["etag"])
         self.assertEqual("2026-10-12T08:00:00+00:00", live["checked_at"])
+
+
+def _line_record(day, ts, source, model, inp, out, cache_read=0, cache_write=0, thoughts=0,
+                 *, uncertain=False):
+    total = inp + out + cache_read + cache_write + thoughts
+    parts = [0, 0, 0, 0, 0] if uncertain else [inp, out, cache_read, cache_write, thoughts]
+    return {
+        "date": day,
+        "ts": ts,
+        "source": source,
+        "model": model,
+        "input": inp,
+        "output": out,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "total": total,
+        "billing": {"v": 1, "uncertain": uncertain, "parts": parts},
+    }
+
+
+class LineEndpointTests(unittest.TestCase):
+    """Server-side /api/line endpoint tests using synthetic snapshots."""
+
+    def setUp(self):
+        self._orig_tz = config.TZ
+
+    def tearDown(self):
+        config.TZ = self._orig_tz
+
+    def _start_server(self, dashboard):
+        dashboard.start = lambda interval: None
+        dashboard.stop = lambda timeout=None: None
+        server = live_dashboard.LiveDashboardServer(0, dashboard, 300.0)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True,
+        )
+        thread.start()
+        return server, thread
+
+    def _stop_server(self, server, thread):
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+    def _get(self, port, path="/api/line", host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            headers = {}
+            if host is not None:
+                headers["Host"] = host
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, dict(resp.getheaders()), body
+        finally:
+            conn.close()
+
+    def _build_synthetic_dashboard(self, tz_name="UTC", *, prior_days=5,
+                                   today_records=None, generated_dt=None):
+        from datetime import datetime, timedelta, timezone
+        from zoneinfo import ZoneInfo
+
+        config.set_timezone(tz_name)
+        tz = ZoneInfo(tz_name)
+        now = generated_dt or datetime(2026, 12, 9, 14, 30, tzinfo=tz)
+        today = now.date().isoformat()
+        records = []
+        for offset in range(1, prior_days + 1):
+            past = now - timedelta(days=offset)
+            day_str = past.date().isoformat()
+            # 400k before cutoff + 200k inside cutoff hour (prorated 30/60 = 100k) => 500k at 14:30.
+            records.append(_line_record(
+                day_str,
+                datetime(past.year, past.month, past.day, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 320_000, 80_000,
+            ))
+            records.append(_line_record(
+                day_str,
+                datetime(past.year, past.month, past.day, 14, 15, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 160_000, 40_000,
+            ))
+            # Later hour (18:00) must not enter the 14:30 cumulative baseline.
+            records.append(_line_record(
+                day_str,
+                datetime(past.year, past.month, past.day, 18, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 800_000, 200_000,
+            ))
+        if today_records is None:
+            # Today: 560k tokens (+12% vs 500k baseline at 14:30).
+            # claude-sonnet-5.5: $2/M in, $10/M out -> 250k*$2 + 150k*$10 = $2.00
+            # gpt-6.1-sol:       $2/M in, $10/M out -> 60k*$2 + 100k*$10 = $1.12
+            # Total: $3.12, top = claude ($2.00 / $3.12 = 0.6410)
+            today_records = [
+                _line_record(today, datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                             "claude", "claude-sonnet-5.5", 250_000, 150_000),
+                _line_record(today, datetime(2026, 12, 9, 11, 0, tzinfo=tz).isoformat(),
+                             "codex", "gpt-6.1-sol", 60_000, 100_000),
+            ]
+        records.extend(today_records)
+        payload = dashboard_payload.build_payload(
+            records,
+            sources=["claude", "codex"],
+            generated_at=now,
+            session_titles={},
+            include_quota=False,
+            atb_background=True,
+        )
+        wire = dashboard_wire.encode_payload(payload)
+        dashboard = live_dashboard.LiveDashboard(["claude", "codex"], use_cache=False)
+        dashboard._wire = wire
+        dashboard._has_snapshot = True
+        dashboard._checked_at = now.astimezone(timezone.utc).isoformat(timespec="seconds")
+        return dashboard, now
+
+    def test_endpoint_fields_values_and_timezone_consistency(self):
+        for tz_name in ("UTC", "Asia/Shanghai"):
+            with self.subTest(tz=tz_name):
+                dashboard, now = self._build_synthetic_dashboard(tz_name=tz_name)
+                server, thread = self._start_server(dashboard)
+                try:
+                    status, headers, raw = self._get(server.server_port, "/api/line")
+                finally:
+                    self._stop_server(server, thread)
+
+                self.assertEqual(200, status)
+                self.assertIn("application/json", headers.get("Content-Type", ""))
+                self.assertEqual("no-store", headers.get("Cache-Control"))
+                self.assertLess(len(raw), 512)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["has_snapshot"])
+                self.assertEqual("2026-12-09", data["day"])
+                self.assertEqual(tz_name, data["timezone"])
+                self.assertAlmostEqual(3.12, data["cost_usd"], places=4)
+                self.assertEqual(560_000, data["tokens"])
+                self.assertEqual("claude", data["top_source"])
+                self.assertEqual("Claude", data["top_source_label"])
+                self.assertAlmostEqual(0.641, data["top_share"], places=3)
+                self.assertAlmostEqual(12.0, data["delta_pct"], places=1)
+                self.assertEqual(5, data["baseline_days"])
+                self.assertEqual(now.isoformat(timespec="seconds"), data["generated_at"])
+
+    def test_endpoint_rejects_foreign_host(self):
+        dashboard, _ = self._build_synthetic_dashboard()
+        server, thread = self._start_server(dashboard)
+        try:
+            status, _headers, _raw = self._get(server.server_port, "/api/line", host="evil.example:8765")
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(403, status)
+
+    def test_endpoint_never_triggers_scan_and_caches_wire_decode(self):
+        from datetime import timedelta, timezone
+
+        dashboard, now = self._build_synthetic_dashboard()
+        scan_calls = {"read_all": 0, "build_payload": 0, "file_sig": 0, "decode": 0}
+
+        def _count_read(*args, **kwargs):
+            scan_calls["read_all"] += 1
+            return []
+
+        def _count_build(*args, **kwargs):
+            scan_calls["build_payload"] += 1
+            return {}
+
+        def _count_sig():
+            scan_calls["file_sig"] += 1
+            return ()
+
+        orig_decode = dashboard_wire.decode_payload
+
+        def _count_decode(wire):
+            scan_calls["decode"] += 1
+            return orig_decode(wire)
+
+        dashboard._file_signature = _count_sig
+        server, thread = self._start_server(dashboard)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all", side_effect=_count_read), \
+                    mock.patch("tokens_cli.live_dashboard.dashboard_payload.build_payload", side_effect=_count_build), \
+                    mock.patch("tokens_cli.dashboard_wire.decode_payload", side_effect=_count_decode):
+                for _ in range(5):
+                    status, _h, raw = self._get(server.server_port, "/api/line")
+                    self.assertEqual(200, status)
+                    self.assertTrue(json.loads(raw)["has_snapshot"])
+
+                later = (now + timedelta(minutes=5)).astimezone(timezone.utc)
+                dashboard._checked_at = later.isoformat(timespec="seconds")
+                status, _h, raw = self._get(server.server_port, "/api/line")
+                self.assertEqual(200, status)
+                data = json.loads(raw)
+                self.assertEqual(later.isoformat(timespec="seconds"), data["generated_at"])
+        finally:
+            self._stop_server(server, thread)
+
+        self.assertEqual(0, scan_calls["read_all"])
+        self.assertEqual(0, scan_calls["build_payload"])
+        self.assertEqual(0, scan_calls["file_sig"])
+        self.assertEqual(1, scan_calls["decode"])
+
+    def test_endpoint_without_snapshot_returns_empty_and_no_scan(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        server, thread = self._start_server(dashboard)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all") as read_all:
+                status, _h, raw = self._get(server.server_port, "/api/line")
+                read_all.assert_not_called()
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(200, status)
+        data = json.loads(raw)
+        self.assertFalse(data["has_snapshot"])
+        self.assertIsNone(data["cost_usd"])
+        self.assertEqual(0, data["tokens"])
+        self.assertIsNone(data["delta_pct"])
+
+    def test_insufficient_baseline_history_yields_null_delta(self):
+        dashboard, _ = self._build_synthetic_dashboard(prior_days=2)
+        summary = dashboard.line()
+        self.assertIsNone(summary["delta_pct"])
+        self.assertEqual(2, summary["baseline_days"])
+
+    def test_unpriced_today_does_not_report_fake_zero_cost(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("UTC")
+        today_records = [
+            _line_record("2026-12-09", datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                         "claude", "unpriced-mystery-model", 100_000, 50_000),
+        ]
+        dashboard, _ = self._build_synthetic_dashboard(prior_days=0, today_records=today_records)
+        summary = dashboard.line()
+        self.assertIsNone(summary["cost_usd"])
+        self.assertEqual(150_000, summary["tokens"])
+        self.assertEqual("claude", summary["top_source"])
+        self.assertEqual("Claude", summary["top_source_label"])
+        self.assertAlmostEqual(1.0, summary["top_share"], places=4)
+
+    def test_zero_usage_today_reports_zero_cost_and_no_top_source(self):
+        dashboard, _ = self._build_synthetic_dashboard(prior_days=4, today_records=[])
+        summary = dashboard.line()
+        self.assertEqual(0.0, summary["cost_usd"])
+        self.assertEqual(0, summary["tokens"])
+        self.assertIsNone(summary["top_source"])
+        self.assertIsNone(summary["top_share"])
+        self.assertAlmostEqual(-100.0, summary["delta_pct"], places=1)
 
 
 if __name__ == "__main__":

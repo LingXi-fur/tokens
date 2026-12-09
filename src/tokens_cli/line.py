@@ -1,0 +1,752 @@
+"""Fast one-line spend summary for shell prompts, tmux, and Claude Code statusLine.
+
+Keep top-level imports minimal: ``tokens line`` runs on every prompt refresh and
+must stay fast (target median well under 150 ms including Python startup).
+Server-side snapshot summarization lazy-imports ``dashboard_wire``, ``decimal``,
+``outcomes``, and ``zoneinfo`` only when ``tokens serve`` handles ``/api/line``.
+"""
+import json
+import math
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+from . import lang as lang_module
+
+DEFAULT_PORT = 8765
+DEFAULT_TIMEOUT = 0.3
+STALE_SECONDS = 30 * 60
+MAX_RESPONSE_BYTES = 64 * 1024
+PLACEHOLDER = "tokens: —"
+WARN_ENV = "TOKENS_LINE_WARN_USD"
+FORMAT_FIELDS = frozenset({"cost", "tokens", "top", "top_share", "delta", "age"})
+SHORT_SOURCE_LABELS = {
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "antigravity": "Antigravity",
+}
+_COST_COMPONENTS = ("input", "output", "cache_read", "cache_write", "thoughts")
+_BASELINE_MIN_DAYS = 3
+_DELTA_FLOOR_SHARE = 0.01
+
+
+# ---------------------------------------------------------------------------
+# Server-side snapshot summarization (called by LiveDashboard.line())
+# ---------------------------------------------------------------------------
+
+def empty_summary():
+    """Shape returned by /api/line before the first snapshot is ready."""
+    return {
+        "has_snapshot": False,
+        "day": None,
+        "timezone": None,
+        "cost_usd": None,
+        "tokens": 0,
+        "top_source": None,
+        "top_source_label": None,
+        "top_share": None,
+        "delta_pct": None,
+        "baseline_days": 0,
+        "generated_at": None,
+    }
+
+
+def _valid_iso_day(value):
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    from datetime import date
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _load_tz(tz_name):
+    if not isinstance(tz_name, str) or not tz_name:
+        return None
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _parse_iso_dt(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _parse_generated_clock(generated):
+    if not isinstance(generated, str) or len(generated) < 16:
+        return None
+    tail = generated[11:16]
+    if len(tail) != 5 or tail[2] != ":":
+        return None
+    try:
+        hour = int(tail[:2])
+        minute = int(tail[3:5])
+    except ValueError:
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour, minute
+    return None
+
+
+def _resolve_generated_at(generated, tz_name, checked_at=None):
+    tz = _load_tz(tz_name)
+    if checked_at:
+        parsed = _parse_iso_dt(checked_at)
+        if parsed is not None:
+            if tz is not None:
+                parsed = parsed.astimezone(tz)
+            return parsed.isoformat(timespec="seconds")
+    if isinstance(generated, str) and generated.strip():
+        text = generated.strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=tz or timezone.utc)
+            elif tz is not None:
+                parsed = parsed.astimezone(tz)
+            return parsed.isoformat(timespec="seconds")
+    return None
+
+
+def _short_source_label(source, source_labels=None):
+    if not isinstance(source, str) or not source:
+        return None
+    if source in SHORT_SOURCE_LABELS:
+        return SHORT_SOURCE_LABELS[source]
+    if isinstance(source_labels, dict):
+        label = source_labels.get(source)
+        if isinstance(label, str) and label:
+            return label
+    return source
+
+
+def _valid_hourly(values):
+    if not isinstance(values, list) or len(values) < 24:
+        return None
+    out = []
+    for item in values[:24]:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        if not math.isfinite(item):
+            return None
+        out.append(float(item) if item > 0 else 0.0)
+    return out
+
+
+def _compute_today_cost_and_sources(payload, today):
+    from decimal import Decimal
+    from . import outcomes
+
+    cost = payload.get("cost")
+    source_costs = {}
+    source_tokens = {}
+    total_cost = Decimal(0)
+    priced_rows = 0
+    unpriced_rows = 0
+
+    if (isinstance(cost, dict) and cost.get("schema") == 1
+            and isinstance(cost.get("components"), list)
+            and isinstance(cost.get("models"), list)
+            and isinstance(cost.get("rows"), list)):
+        components = cost["components"]
+        part_indices = [
+            components.index(name) if name in components else -1
+            for name in _COST_COMPONENTS
+        ]
+        models = cost["models"]
+        rates_table = outcomes._reference_rates()
+        for row in cost["rows"]:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            row_day, idx, parts, reported, _calls, uncertain = (
+                row[0], row[1], row[2], row[3], row[4], row[5],
+            )
+            if row_day != today:
+                continue
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(models):
+                continue
+            model_entry = models[idx]
+            if not isinstance(model_entry, dict):
+                continue
+            source = model_entry.get("source")
+            model_name = model_entry.get("model")
+            if not isinstance(source, str) or not source or not isinstance(model_name, str):
+                continue
+            if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0:
+                source_tokens[source] = source_tokens.get(source, 0) + reported
+            if uncertain is True or model_entry.get("hidden"):
+                unpriced_rows += 1
+                continue
+            if not isinstance(parts, list):
+                unpriced_rows += 1
+                continue
+            rates = rates_table.get(model_name)
+            if rates is None or len(rates) != len(_COST_COMPONENTS):
+                unpriced_rows += 1
+                continue
+            row_cost = Decimal(0)
+            priceable = True
+            for comp_idx, pos in enumerate(part_indices):
+                val = parts[pos] if 0 <= pos < len(parts) else 0
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    priceable = False
+                    break
+                if val > 0:
+                    rate = rates[comp_idx]
+                    if rate is None:
+                        priceable = False
+                        break
+                    row_cost += Decimal(val) * rate
+            if not priceable:
+                unpriced_rows += 1
+                continue
+            row_usd = row_cost / Decimal(1_000_000)
+            total_cost += row_usd
+            source_costs[source] = source_costs.get(source, Decimal(0)) + row_usd
+            priced_rows += 1
+
+    if not source_tokens:
+        for entry in payload.get("achievement_daily") or ():
+            if isinstance(entry, dict) and entry.get("day") == today:
+                sources_map = entry.get("sources")
+                if isinstance(sources_map, dict):
+                    for src, val in sources_map.items():
+                        if isinstance(src, str) and not isinstance(val, bool) and isinstance(val, int) and val > 0:
+                            source_tokens[src] = source_tokens.get(src, 0) + val
+                break
+
+    if priced_rows > 0:
+        cost_usd = round(float(total_cost), 6)
+    elif unpriced_rows > 0:
+        cost_usd = None
+    else:
+        cost_usd = 0.0
+
+    top_source = None
+    top_share = None
+    priced_sources = [(src, val) for src, val in source_costs.items() if val > 0]
+    if priced_sources and total_cost > 0:
+        priced_sources.sort(key=lambda item: (-item[1], item[0]))
+        top_source = priced_sources[0][0]
+        top_share = round(float(priced_sources[0][1] / total_cost), 4)
+    elif source_tokens:
+        tok_sources = [(src, val) for src, val in source_tokens.items() if val > 0]
+        if tok_sources:
+            tok_total = sum(val for _, val in tok_sources)
+            tok_sources.sort(key=lambda item: (-item[1], item[0]))
+            top_source = tok_sources[0][0]
+            top_share = round(tok_sources[0][1] / tok_total, 4)
+
+    return cost_usd, top_source, top_share
+
+
+def _compute_baseline_delta(payload, today, today_tokens, clock):
+    """Compare today's cumulative tokens against the 7-day same-clock-time average."""
+    from datetime import date, timedelta
+
+    if not _valid_iso_day(today) or clock is None:
+        return None, 0
+    hour, minute = clock
+    range_info = payload.get("range") if isinstance(payload.get("range"), dict) else {}
+    since = range_info.get("since") if _valid_iso_day(range_info.get("since")) else None
+    until = range_info.get("until") if _valid_iso_day(range_info.get("until")) else None
+    if until and today > until:
+        return None, 0
+
+    day_totals = {}
+    earliest_row_day = None
+    for row in payload.get("day") or ():
+        if isinstance(row, dict) and _valid_iso_day(row.get("period")):
+            period = row["period"]
+            val = row.get("total")
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and val > 0:
+                day_totals[period] = int(val)
+            else:
+                day_totals[period] = 0
+            if earliest_row_day is None or period < earliest_row_day:
+                earliest_row_day = period
+
+    snapshot = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else {}
+    coverage = snapshot.get("coverage") if isinstance(snapshot.get("coverage"), dict) else {}
+    first_day = coverage.get("first_day") if _valid_iso_day(coverage.get("first_day")) else earliest_row_day
+    if since and first_day:
+        effective_start = max(since, first_day)
+    else:
+        effective_start = first_day or since
+    if not effective_start:
+        return None, 0
+
+    day_details = payload.get("day_details") if isinstance(payload.get("day_details"), dict) else {}
+    today_date = date.fromisoformat(today)
+    baseline_cutoffs = []
+    for offset in range(1, 8):
+        past_day = (today_date - timedelta(days=offset)).isoformat()
+        if past_day < effective_start:
+            break
+        detail = day_details.get(past_day)
+        hours = _valid_hourly(detail.get("hourly")) if isinstance(detail, dict) else None
+        if hours is None:
+            if day_totals.get(past_day, 0) > 0:
+                continue  # Records exist without hourly timestamps; never fabricate 0.
+            hours = [0.0] * 24
+        cutoff = sum(hours[:hour]) + hours[hour] * (minute / 60.0)
+        baseline_cutoffs.append(cutoff)
+
+    baseline_days = len(baseline_cutoffs)
+    if baseline_days < _BASELINE_MIN_DAYS:
+        return None, baseline_days
+
+    today_detail = day_details.get(today)
+    today_hours = _valid_hourly(today_detail.get("hourly")) if isinstance(today_detail, dict) else None
+    if today_hours is not None:
+        today_cum = sum(today_hours)
+    elif today_tokens == 0:
+        today_cum = 0.0
+    else:
+        return None, baseline_days
+
+    baseline_avg = sum(baseline_cutoffs) / baseline_days
+    if baseline_avg <= 0.0:
+        return None, baseline_days
+    if today_cum > 0.0 and baseline_avg <= today_cum * _DELTA_FLOOR_SHARE:
+        return None, baseline_days
+    delta_pct = round((today_cum - baseline_avg) / baseline_avg * 100.0, 1)
+    return delta_pct, baseline_days
+
+
+def summarize_snapshot(payload, checked_at=None):
+    """Derive the tiny /api/line JSON object from a decoded dashboard payload."""
+    if not isinstance(payload, dict):
+        return empty_summary()
+
+    snapshot = payload.get("snapshot") if isinstance(payload.get("snapshot"), dict) else {}
+    tz_name = snapshot.get("timezone") if isinstance(snapshot.get("timezone"), str) else None
+    raw_day = payload.get("calendar_day")
+    if not _valid_iso_day(raw_day):
+        gen = payload.get("generated")
+        raw_day = gen[:10] if isinstance(gen, str) and _valid_iso_day(gen[:10]) else None
+
+    today_tokens = 0
+    if raw_day:
+        for row in payload.get("day") or ():
+            if isinstance(row, dict) and row.get("period") == raw_day:
+                val = row.get("total")
+                if not isinstance(val, bool) and isinstance(val, int) and val >= 0:
+                    today_tokens = val
+                break
+
+    cost_usd, top_source, top_share = (
+        _compute_today_cost_and_sources(payload, raw_day)
+        if raw_day else (0.0, None, None)
+    )
+    top_source_label = _short_source_label(top_source, payload.get("source_labels"))
+    clock = _parse_generated_clock(payload.get("generated"))
+    delta_pct, baseline_days = _compute_baseline_delta(payload, raw_day, today_tokens, clock)
+    generated_at = _resolve_generated_at(payload.get("generated"), tz_name, checked_at=checked_at)
+
+    return {
+        "has_snapshot": True,
+        "day": raw_day,
+        "timezone": tz_name,
+        "cost_usd": cost_usd,
+        "tokens": today_tokens,
+        "top_source": top_source,
+        "top_source_label": top_source_label,
+        "top_share": top_share,
+        "delta_pct": delta_pct,
+        "baseline_days": baseline_days,
+        "generated_at": generated_at,
+    }
+
+
+def summarize_wire(wire, checked_at=None):
+    """Decode an in-memory dashboard wire and summarize it for /api/line."""
+    from . import dashboard_wire
+    payload = dashboard_wire.decode_payload(wire)
+    return summarize_snapshot(payload, checked_at=checked_at)
+
+
+def with_checked_at(summary, checked_at):
+    """Return a shallow copy of a cached summary updated with checked_at."""
+    result = dict(summary)
+    if checked_at:
+        updated = _resolve_generated_at(None, result.get("timezone"), checked_at=checked_at)
+        if updated:
+            result["generated_at"] = updated
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Client-side HTTP fetch & formatting (stdlib urllib only, 300ms total budget)
+# ---------------------------------------------------------------------------
+
+def _set_response_timeout(response, remaining):
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(max(0.001, remaining))
+
+
+def fetch_line(port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT, host="127.0.0.1"):
+    """Fetch /api/line from loopback tokens serve within a strict total timeout.
+
+    Never raises and never falls back to scanning local logs.
+    Returns ``(data_dict, None)`` on success, or ``(None, error_code)`` on failure.
+    """
+    deadline = time.monotonic() + max(0.001, float(timeout))
+    url = f"http://{host}:{port}/api/line"
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    # Bypass system and environment HTTP proxies for loopback.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "timeout"
+        with opener.open(request, timeout=remaining) as response:
+            status = getattr(response, "status", None)
+            if status is None:
+                status = response.getcode()
+            if status != 200:
+                return None, f"http_{status}"
+            chunks = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, "timeout"
+                _set_response_timeout(response, remaining)
+                chunk = response.read(min(8192, MAX_RESPONSE_BYTES - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    return None, "response_too_large"
+                chunks.append(chunk)
+    except urllib.error.HTTPError as exc:
+        return None, f"http_{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None, "unavailable"
+
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None, "invalid_json"
+    if not isinstance(data, dict):
+        return None, "invalid_json"
+    return data, None
+
+
+def _finite_number(value, allow_negative=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    if not allow_negative and value < 0:
+        return None
+    return float(value)
+
+
+def _nonneg_int(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _format_cost(cost_usd):
+    if cost_usd is None:
+        return "—"
+    if 0.0 < cost_usd < 0.01:
+        return "<$0.01"
+    return f"${cost_usd:,.2f}"
+
+
+def _format_tokens(count):
+    if count >= 1_000_000_000:
+        return f"{count / 1_000_000_000:.2f}B"
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 100_000:
+        return f"{count / 1_000:.0f}K"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return str(count)
+
+
+def _format_delta(delta_pct):
+    if delta_pct is None:
+        return "—"
+    rounded = int(round(delta_pct))
+    if rounded > 0:
+        return f"↑{rounded}%"
+    if rounded < 0:
+        return f"↓{abs(rounded)}%"
+    return "0%"
+
+
+def _format_age(age_seconds):
+    if age_seconds is None:
+        return "—"
+    if age_seconds < 60:
+        return f"{age_seconds}s"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60}m"
+    if age_seconds < 86400:
+        return f"{age_seconds // 3600}h"
+    return f"{age_seconds // 86400}d"
+
+
+def _parse_warn_threshold(warn_usd=None):
+    raw = os.environ.get(WARN_ENV) if warn_usd is None else warn_usd
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = float(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def validate_format_template(template):
+    """Validate --format placeholders against FORMAT_FIELDS only."""
+    out_fields = []
+    i = 0
+    n = len(template)
+    while i < n:
+        ch = template[i]
+        if ch == "{":
+            if i + 1 < n and template[i + 1] == "{":
+                i += 2
+                continue
+            end = template.find("}", i + 1)
+            if end == -1:
+                raise ValueError("unmatched '{' in --format")
+            name = template[i + 1:end]
+            if name not in FORMAT_FIELDS:
+                allowed = ", ".join(f"{{{k}}}" for k in sorted(FORMAT_FIELDS))
+                raise ValueError(f"unknown --format placeholder '{{{name}}}' (allowed: {allowed})")
+            out_fields.append(name)
+            i = end + 1
+        elif ch == "}":
+            if i + 1 < n and template[i + 1] == "}":
+                i += 2
+                continue
+            raise ValueError("unmatched '}' in --format")
+        else:
+            i += 1
+    return out_fields
+
+
+def _render_template(template, values):
+    validate_format_template(template)
+    parts = []
+    i = 0
+    n = len(template)
+    while i < n:
+        ch = template[i]
+        if ch == "{":
+            if i + 1 < n and template[i + 1] == "{":
+                parts.append("{")
+                i += 2
+                continue
+            end = template.find("}", i + 1)
+            parts.append(values[template[i + 1:end]])
+            i = end + 1
+        elif ch == "}":
+            parts.append("}")
+            i += 2
+        else:
+            parts.append(ch)
+            i += 1
+    return "".join(parts)
+
+
+def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
+    """Format an /api/line JSON object into a single status-bar line."""
+    if not isinstance(data, dict) or data.get("has_snapshot") is False:
+        return PLACEHOLDER
+
+    cost_usd = _finite_number(data.get("cost_usd"))
+    tokens_val = _nonneg_int(data.get("tokens"))
+    top_label = (
+        data.get("top_source_label")
+        or _short_source_label(data.get("top_source"))
+    )
+    top_share_val = _finite_number(data.get("top_share"))
+    delta_val = _finite_number(data.get("delta_pct"), allow_negative=True)
+
+    gen_dt = _parse_iso_dt(data.get("generated_at"))
+    if gen_dt is not None:
+        now_dt = now or datetime.now(timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        age_seconds = max(0, int((now_dt - gen_dt).total_seconds()))
+    else:
+        age_seconds = None
+    stale = age_seconds is not None and age_seconds > STALE_SECONDS
+
+    values = {
+        "cost": _format_cost(cost_usd),
+        "tokens": _format_tokens(tokens_val),
+        "top": str(top_label) if top_label else "—",
+        "top_share": f"{round(top_share_val * 100)}%" if top_share_val is not None else "—",
+        "delta": _format_delta(delta_val),
+        "age": _format_age(age_seconds),
+    }
+
+    if fmt is not None:
+        body = _render_template(fmt, values)
+    else:
+        today_word = "今日" if lang == "zh" else "today"
+        segments = [f"{values['cost']} {today_word}"]
+        if top_label:
+            if top_share_val is not None:
+                segments.append(f"{values['top']} {values['top_share']}")
+            else:
+                segments.append(values["top"])
+        if delta_val is not None:
+            segments.append(values["delta"])
+        body = " · ".join(segments)
+
+    if stale:
+        stale_tag = "·旧" if lang == "zh" else "·stale"
+        body = f"{body} {stale_tag}" if body else stale_tag
+
+    threshold = _parse_warn_threshold(warn_usd)
+    if threshold is not None and cost_usd is not None and cost_usd > threshold:
+        body = f"⚠ {body}" if body else "⚠"
+
+    return " ".join(body.splitlines())
+
+
+def _parse_port_arg(raw):
+    try:
+        port = int(raw)
+    except ValueError:
+        raise ValueError(f"invalid --port value: {raw!r}")
+    if port < 0 or port > 65535:
+        raise ValueError("--port must be between 0 and 65535")
+    return port
+
+
+def _line_help_text():
+    return (
+        "usage: tokens line [--port PORT] [--format TEMPLATE] [--lang {en,zh}] [--json]\n\n"
+        "Print a fast one-line today spend summary from the running `tokens serve` snapshot.\n"
+        "Times out after 300ms and outputs a placeholder (`tokens: —`) without scanning logs.\n\n"
+        "options:\n"
+        "  -h, --help         show this help message and exit\n"
+        "  --port PORT        live Dashboard loopback port (default: 8765)\n"
+        "  --format TEMPLATE  custom template using {cost} {tokens} {top} {top_share} {delta} {age}\n"
+        "  --lang {en,zh}     output language (default: TOKENS_LANG or system locale)\n"
+        "  --json             print raw JSON from /api/line\n"
+    )
+
+
+def _parse_line_argv(argv):
+    """Lightweight parser for the `tokens line` fast path (avoids importing argparse)."""
+    port = DEFAULT_PORT
+    fmt = None
+    lang_arg = None
+    as_json = False
+    saw_line = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok in ("-h", "--help"):
+            print(_line_help_text(), end="")
+            raise SystemExit(0)
+        if tok == "--json":
+            as_json = True
+            i += 1
+        elif tok == "--port":
+            if i + 1 >= n:
+                raise ValueError("--port requires an argument")
+            port = _parse_port_arg(argv[i + 1])
+            i += 2
+        elif tok.startswith("--port="):
+            port = _parse_port_arg(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--format":
+            if i + 1 >= n:
+                raise ValueError("--format requires an argument")
+            fmt = argv[i + 1]
+            i += 2
+        elif tok.startswith("--format="):
+            fmt = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--lang":
+            if i + 1 >= n:
+                raise ValueError("--lang requires an argument")
+            lang_arg = argv[i + 1]
+            i += 2
+        elif tok.startswith("--lang="):
+            lang_arg = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "line" and not saw_line:
+            saw_line = True
+            i += 1
+        else:
+            raise ValueError(f"unrecognized argument for line: {tok}")
+    if fmt is not None:
+        validate_format_template(fmt)
+    resolved_lang = lang_module.resolve_lang(lang_arg)
+    return port, fmt, resolved_lang, as_json
+
+
+def run_cli(argv, *, timeout=DEFAULT_TIMEOUT):
+    """Entry point for `tokens line`."""
+    try:
+        port, fmt, resolved_lang, as_json = _parse_line_argv(argv)
+    except ValueError as exc:
+        print(f"tokens line: error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+
+    data, error = fetch_line(port=port, timeout=timeout)
+    if as_json:
+        if data is not None:
+            print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps({"has_snapshot": False, "error": error},
+                             ensure_ascii=False, separators=(",", ":")))
+        return 0
+
+    if data is None:
+        print(PLACEHOLDER)
+        return 0
+
+    print(format_line(data, lang=resolved_lang, fmt=fmt))
+    return 0

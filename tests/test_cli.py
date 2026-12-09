@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, str(SRC))
 
 from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        readers, report_html, report_term)
+                        line, readers, report_html, report_term)
 
 
 class CliTests(unittest.TestCase):
@@ -501,6 +501,296 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         self.assertEqual(0, result)
         coverage.assert_not_called()
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
+
+
+class LineCliTests(unittest.TestCase):
+    """Client-side `tokens line` formatting, timeout, error handling, and docs tests."""
+
+    @staticmethod
+    def _closed_port():
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _sample_data(**overrides):
+        base = {
+            "has_snapshot": True,
+            "day": "2026-12-09",
+            "timezone": "Asia/Shanghai",
+            "cost_usd": 3.21,
+            "tokens": 1_842_500,
+            "top_source": "claude",
+            "top_source_label": "Claude",
+            "top_share": 0.62,
+            "delta_pct": 12.0,
+            "baseline_days": 7,
+            "generated_at": "2026-12-09T19:00:00+08:00",
+        }
+        base.update(overrides)
+        return base
+
+    def test_default_format_chinese_and_english(self):
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        data = self._sample_data()
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(data, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(data, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↓18%",
+            line.format_line(self._sample_data(delta_pct=-18.4), lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 today · Claude 62% · 0%",
+            line.format_line(self._sample_data(delta_pct=0.0), lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62%",
+            line.format_line(self._sample_data(delta_pct=None), lang="zh", now=now, warn_usd=""),
+        )
+
+    def test_custom_format_placeholders_and_validation(self):
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        data = self._sample_data()
+        rendered = line.format_line(
+            data,
+            lang="en",
+            fmt="[{cost}] {tokens} | {top}:{top_share} ({delta}) age={age} {{ok}}",
+            now=now,
+            warn_usd="",
+        )
+        self.assertEqual("[$3.21] 1.8M | Claude:62% (↑12%) age=5m {ok}", rendered)
+
+        missing = self._sample_data(cost_usd=None, top_source=None, top_source_label=None,
+                                    top_share=None, delta_pct=None, generated_at=None, tokens=850)
+        self.assertEqual(
+            "— 850 — — — —",
+            line.format_line(missing, fmt="{cost} {tokens} {top} {top_share} {delta} {age}", warn_usd=""),
+        )
+
+        for bad in ("{unknown}", "{cost.__class__}", "{unclosed", "extra}"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    line.validate_format_template(bad)
+
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+            cli.main(["line", "--format", "{nope}"])
+        self.assertEqual(2, caught.exception.code)
+
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+            cli.main(["day", "--format", "{cost}"])
+        self.assertEqual(2, caught.exception.code)
+
+    def test_stale_marker_after_30_minutes(self):
+        tz = ZoneInfo("Asia/Shanghai")
+        data = self._sample_data(generated_at="2026-12-09T19:00:00+08:00")
+        at_30m = datetime(2026, 12, 9, 19, 30, 0, tzinfo=tz)
+        at_31m = datetime(2026, 12, 9, 19, 31, 0, tzinfo=tz)
+
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(data, lang="zh", now=at_30m, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% ·旧",
+            line.format_line(data, lang="zh", now=at_31m, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% ·stale",
+            line.format_line(data, lang="en", now=at_31m, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 31m ·旧",
+            line.format_line(data, lang="zh", fmt="{cost} {age}", now=at_31m, warn_usd=""),
+        )
+
+    def test_warn_threshold_env_variable(self):
+        import os
+
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        data = self._sample_data(cost_usd=12.50)
+
+        with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": "10"}):
+            self.assertTrue(line.format_line(data, lang="zh", now=now).startswith("⚠ $12.50 今日"))
+            self.assertTrue(line.format_line(data, lang="en", fmt="{cost}", now=now).startswith("⚠ $12.50"))
+
+        with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": "12.50"}):
+            self.assertFalse(line.format_line(data, lang="zh", now=now).startswith("⚠"))
+        with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": "20"}):
+            self.assertFalse(line.format_line(data, lang="zh", now=now).startswith("⚠"))
+
+        for bad in ("", "  ", "abc", "-5", "nan", "inf"):
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": bad}):
+                out = line.format_line(data, lang="zh", now=now)
+                self.assertEqual("$12.50 今日 · Claude 62% · ↑12%", out)
+
+        with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": "1"}):
+            out = line.format_line(self._sample_data(cost_usd=None), lang="zh", now=now)
+            self.assertFalse(out.startswith("⚠"))
+
+    def test_client_server_down_outputs_placeholder_exit_zero(self):
+        import time
+
+        port = self._closed_port()
+        stdout = io.StringIO()
+        t0 = time.monotonic()
+        with mock.patch("sys.stdout", stdout):
+            rc = cli.main(["line", "--port", str(port), "--lang", "zh"])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(0, rc)
+        self.assertEqual("tokens: —", stdout.getvalue().strip())
+        self.assertLess(elapsed, 0.4)
+
+    def test_client_timeout_outputs_placeholder_exit_zero(self):
+        import threading
+        import time
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        release = threading.Event()
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                release.wait(2.0)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        stdout = io.StringIO()
+        try:
+            t0 = time.monotonic()
+            with mock.patch("sys.stdout", stdout):
+                rc = cli.main(["line", "--port", str(server.server_port), "--lang", "en"])
+            elapsed = time.monotonic() - t0
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        self.assertEqual(0, rc)
+        self.assertEqual("tokens: —", stdout.getvalue().strip())
+        self.assertLess(elapsed, 1.0)
+
+    def test_client_bad_json_and_http_error_output_placeholder_exit_zero(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        cases = [
+            (200, b"{not valid json"),
+            (200, b"[1, 2, 3]"),
+            (500, b'{"error": "boom"}'),
+            (200, json.dumps(line.empty_summary()).encode("utf-8")),
+        ]
+        for status_code, payload_bytes in cases:
+            with self.subTest(status=status_code, body=payload_bytes[:20]):
+                class StubHandler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload_bytes)))
+                        self.end_headers()
+                        self.wfile.write(payload_bytes)
+
+                    def log_message(self, *args):
+                        return
+
+                server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+                thread.start()
+                stdout = io.StringIO()
+                try:
+                    with mock.patch("sys.stdout", stdout):
+                        rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(5)
+                self.assertEqual(0, rc)
+                self.assertEqual("tokens: —", stdout.getvalue().strip())
+
+    def test_client_json_flag_prints_raw_json_and_bypasses_proxy(self):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        sample = self._sample_data()
+        encoded = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        class GoodHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), GoodHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        stdout = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"}), \
+                    mock.patch("sys.stdout", stdout):
+                rc = cli.main(["line", "--port", str(server.server_port), "--json"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        self.assertEqual(0, rc)
+        self.assertEqual(sample, json.loads(stdout.getvalue()))
+
+    def test_fast_path_does_not_import_heavy_modules_or_scan_logs(self):
+        import os
+        import subprocess
+
+        port = self._closed_port()
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            f"rc = cli.main(['line', '--port', '{port}', '--lang', 'en']); "
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.live_dashboard', 'tokens_cli.doctor', 'tokens_cli.quota') "
+            "if m in sys.modules]; "
+            "assert rc == 0 and not heavy, (rc, heavy)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual("tokens: —", proc.stdout.strip())
+
+    def test_docs_include_line_section_and_three_snippets(self):
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="line"', text)
+                self.assertIn("RPROMPT", text)
+                self.assertIn("status-right", text)
+                self.assertIn('"statusLine"', text)
+                self.assertIn('"command": "tokens line"', text)
+                self.assertIn("TOKENS_LINE_WARN_USD", text)
 
 
 if __name__ == "__main__":

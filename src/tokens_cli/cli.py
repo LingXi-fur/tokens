@@ -1,20 +1,90 @@
 #!/usr/bin/env python3
 """Command-line interface for local AI CLI token analytics."""
-import argparse
+import importlib
 import json
 import sys
 from datetime import date, datetime, timedelta
 
-from . import (__version__, aggregate, config, demo, doctor, lang as lang_module, live_dashboard,
-               outcomes, quota, readers, report_dashboard, report_html, report_term,
-               sources as source_registry)
-from .opener import open_url
+from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes"]
+            "outcomes", "line"]
+
+_LAZY_MODULES = {
+    "aggregate": ".aggregate",
+    "config": ".config",
+    "demo": ".demo",
+    "doctor": ".doctor",
+    "live_dashboard": ".live_dashboard",
+    "outcomes": ".outcomes",
+    "quota": ".quota",
+    "readers": ".readers",
+    "report_dashboard": ".report_dashboard",
+    "report_html": ".report_html",
+    "report_term": ".report_term",
+    "source_registry": ".sources",
+}
+
+_VALUE_FLAGS = frozenset({
+    "--since", "--until", "--days", "--weeks", "--months", "--source",
+    "--output", "--timezone", "--lang", "--interval", "--port", "--format",
+})
+
+
+def __getattr__(name):
+    if name == "argparse":
+        mod = importlib.import_module("argparse")
+        globals()[name] = mod
+        return mod
+    module_name = _LAZY_MODULES.get(name)
+    if module_name is not None:
+        mod = importlib.import_module(module_name, __package__)
+        globals()[name] = mod
+        return mod
+    if name == "open_url":
+        fn = importlib.import_module(".opener", __package__).open_url
+        globals()[name] = fn
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _ensure_cli_imports():
+    if "argparse" not in globals():
+        __getattr__("argparse")
+    for name in _LAZY_MODULES:
+        if name not in globals():
+            __getattr__(name)
+    if "open_url" not in globals():
+        __getattr__("open_url")
+
+
+def _is_line_argv(raw_argv):
+    """Return True when argv invokes the fast-path `tokens line` command."""
+    i = 0
+    n = len(raw_argv)
+    first_positional = None
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--version":
+            return False
+        if tok == "--":
+            if i + 1 < n and first_positional is None:
+                first_positional = raw_argv[i + 1]
+            break
+        if tok in _VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if first_positional is None:
+            first_positional = tok
+        i += 1
+    return first_positional == "line"
 
 
 def compute_window(mode, now, days, weeks, months):
+    _ensure_cli_imports()
     if mode == "day":
         since = (now - timedelta(days=days - 1)).isoformat()
         focus = now.isoformat()
@@ -37,6 +107,7 @@ def compute_window(mode, now, days, weeks, months):
 
 
 def build_parser():
+    _ensure_cli_imports()
     parser = argparse.ArgumentParser(
         prog="tokens",
         description="Local-first token usage analytics for Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity.",
@@ -64,11 +135,13 @@ def build_parser():
     parser.add_argument("--models", action="store_true",
                         help="with doctor, show how Claude request names map to models")
     parser.add_argument("--json", action="store_true",
-                        help="with doctor --models, quota, or outcomes, print machine-readable JSON")
+                        help="with doctor, quota, outcomes, or line, print machine-readable JSON")
+    parser.add_argument("--format", metavar="TEMPLATE",
+                        help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
     parser.add_argument("--interval", type=_positive_float, default=300.0,
                         help="live Dashboard check interval in seconds (default: 300)")
     parser.add_argument("--port", type=_port, default=8765,
-                        help="live Dashboard loopback port; 0 chooses a free port (default: 8765)")
+                        help="live Dashboard loopback port for serve/line; 0 chooses a free port (default: 8765)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -125,8 +198,10 @@ def _configure(args, parser):
         parser.error("--anonymize requires dashboard, demo, or serve mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
-    if args.json and not (args.range in ("doctor", "quota", "outcomes")):
-        parser.error("--json requires doctor, quota, or outcomes")
+    if args.format is not None and args.range != "line":
+        parser.error("--format requires line mode")
+    if args.json and not (args.range in ("doctor", "quota", "outcomes", "line")):
+        parser.error("--json requires doctor, quota, outcomes, or line")
 
 
 def _open_generated(path):
@@ -158,8 +233,13 @@ def _no_records_message(sources):
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if _is_line_argv(raw_argv):
+        from . import line as line_module
+        return line_module.run_cli(raw_argv)
+    _ensure_cli_imports()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     _configure(args, parser)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
