@@ -293,7 +293,7 @@ def _normalise_path(raw: str) -> str | None:
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return None  # remote/UNC file URLs are never local evidence
         # url2pathname percent-decodes and, on Windows, turns
-        # ``/C:/Users/x`` or ``/c%3A/Users/x`` into ``C:\\Users\\x``.
+        # ``/C:/data/x`` or ``/c%3A/data/x`` into a drive path (C: data x).
         path = url2pathname(parsed.path)
     else:
         path = raw.split("#", 1)[0]
