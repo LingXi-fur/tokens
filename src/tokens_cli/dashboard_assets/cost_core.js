@@ -242,6 +242,35 @@ function costCompute(cost,scope){
   const referenceCount=entries.filter(e=>e.reference).length;
   return {supported:true,currency:config.currency,referenceCount,totalIncomplete,entries,subtotal,anyPriced,fullEstimate,pricedCount,pendingCount,pendingTokens,totalCalls,totalTokens,unknownCalls,unknownTokens,invalidRows,hasCacheWrite,maxCost};
 }
+/* 提示缓存节省估算：对每个有 cache_read 用量的非隐藏模型，仅当 input 与 cache_read
+   单价均已公布（非 ''）时按 cache_read × (input 单价 − cache_read 单价) 以 BigInt 累加
+   （分母 10^12）；缺任一单价则计入未计入模型与未计入 token。各来源经 billing_view 归一后
+   parts[0] 均不含 cache_read，uncertain 行已在 costCompute 整行排除。 */
+function costCacheSavings(costOrView,scope){
+  const view=scope===undefined&&costOrView&&typeof costOrView==='object'&&Array.isArray(costOrView.entries)
+    ?costOrView
+    :costCompute(costOrView,scope||{});
+  if(!view||!view.supported)return {supported:false};
+  let savingsScaled=0n,pricedTokens=0n,excludedTokens=0n;
+  let pricedCount=0,excludedCount=0,referenceCount=0,customCount=0;
+  const excludedModels=[];
+  for(const e of view.entries){
+    const cacheRead=e.partSums[2];
+    if(cacheRead<=0n)continue;
+    const inRate=e.rates[0],crRate=e.rates[2];
+    if(!e.hidden&&inRate!==null&&crRate!==null){
+      savingsScaled+=cacheRead*(inRate-crRate);
+      pricedTokens+=cacheRead;
+      pricedCount++;
+      if(e.reference)referenceCount++;else customCount++;
+    }else{
+      excludedTokens+=cacheRead;
+      excludedCount++;
+      excludedModels.push(e.model.model);
+    }
+  }
+  return {supported:true,currency:view.currency,savingsScaled,pricedCount,pricedTokens,excludedCount,excludedTokens,excludedModels,referenceCount,customCount};
+}
 global.CostCore={
   parts:COST_PARTS,
   reference:COST_REFERENCE,
@@ -256,6 +285,7 @@ global.CostCore={
   effectivePrice:costEffectivePrice,
   moneyText:costMoneyText,
   moneyExact:costExactMoney,
-  compute:costCompute
+  compute:costCompute,
+  cacheSavings:costCacheSavings
 };
 })(globalThis);
