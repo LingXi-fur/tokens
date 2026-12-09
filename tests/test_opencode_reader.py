@@ -115,6 +115,68 @@ class OpenCodeReaderTests(unittest.TestCase):
             self.assertEqual(0, record["total"])
             self.assertTrue(record["billing"]["uncertain"])
 
+    def test_compaction_call_is_counted_and_priced_like_assistant(self):
+        build_db(self.db, [
+            ("assistant", assistant(TOKENS)),
+            ("compaction", assistant(TOKENS, created=T0 + 1000)),
+        ]).close()
+        records = readers.opencode_parse(self.db)
+        self.assertEqual(2, len(records))
+        for record in records:
+            self.assertEqual(1155, record["total"])
+            self.assertEqual(50, record["output"])
+            self.assertEqual(
+                (100, 1000, 5),
+                (record["input"], record["cache_read"], record["cache_write"]),
+            )
+            self.assertEqual([100, 20, 1000, 5, 30], record["billing"]["parts"])
+            self.assertFalse(record["billing"]["uncertain"])
+            self.assertEqual("deepseek-v4.1-flash", record["model"])
+            self.assertEqual("ses_1", record["session"])
+            self.assertEqual("/synthetic/project", record["cwd"])
+
+    def test_compaction_bad_json_is_partial(self):
+        build_db(self.db, [
+            ("compaction", "{not json"),
+            ("assistant", assistant(TOKENS)),
+        ]).close()
+        records, partial = readers.opencode_parse_state(self.db)
+        self.assertEqual(1, len(records))
+        self.assertEqual(1, partial)
+
+    def test_only_assistant_and_compaction_types_are_counted(self):
+        build_db(self.db, [
+            ("user", assistant(TOKENS)),
+            ("system", assistant(TOKENS)),
+            ("synthetic", assistant(TOKENS)),
+            ("idle", assistant(TOKENS)),
+            ("assistant", assistant(TOKENS)),
+            ("compaction", assistant(TOKENS)),
+        ]).close()
+        self.assertEqual(2, len(readers.opencode_parse(self.db)))
+
+    def test_old_cache_version_reparses_compaction(self):
+        build_db(self.db, [
+            ("assistant", assistant(TOKENS)),
+            ("compaction", assistant(TOKENS, created=T0 + 1000)),
+        ]).close()
+        cache_file = Path(self.tmp.name) / "records.json"
+        cache_file.write_text(
+            json.dumps({"_v": readers.CACHE_VERSION - 1}), encoding="utf-8"
+        )
+        with mock.patch.object(readers.config, "OPENCODE_DB", self.db), \
+                mock.patch.object(readers.config, "CACHE_DIR", self.tmp.name), \
+                mock.patch.object(readers.config, "CACHE_FILE", str(cache_file)), \
+                mock.patch.object(readers, "_ccr_signature", return_value=None):
+            records = readers.read_all(["opencode"])
+        # The stale cache held no records; only a real re-parse can return the
+        # assistant and compaction rows (and rewrite _v).
+        self.assertEqual(2, len(records))
+        self.assertEqual(
+            readers.CACHE_VERSION,
+            json.loads(cache_file.read_text(encoding="utf-8"))["_v"],
+        )
+
     def test_reporting_timezone_drives_the_date(self):
         build_db(self.db, [("assistant", assistant(TOKENS, created=T0 + 3600 * 1000))]).close()
         self.assertEqual("2026-11-11", readers.opencode_parse(self.db)[0]["date"])

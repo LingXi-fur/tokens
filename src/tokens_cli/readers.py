@@ -71,7 +71,9 @@ from . import sources as _source_registry
 #   v22 = Gemini/OpenCode/Antigravity 的缓存条目记录 partial（局部损坏消息数），
 #         整文件损坏不再写空缓存；升级后首次读取会重算健康计数
 #   v25 = Antigravity 按工具调用文件证据归项目（record.cwd），旧缓存需重读
-CACHE_VERSION = 25
+#   v26 = OpenCode 的 compaction 消息（上下文压缩时的摘要模型调用）计入用量，
+#         旧缓存只含 assistant，需重读才能补上这几次调用
+CACHE_VERSION = 26
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有
@@ -1392,6 +1394,11 @@ def gemini_parse(path):
 # ---------- OpenCode ----------
 # 只读打开 SQLite（mode=ro），用 json_extract 只取 tokens/model/time，不把消息
 # 正文载入 Python；库处于 WAL 模式，新写入先落 -wal，缓存签名需同时覆盖它。
+#
+# compaction 也要读：OpenCode 做上下文压缩时会发一次真实的模型调用生成摘要，
+# 结果存成 type='compaction' 的消息，带完整的 model/time/tokens，和 assistant
+# 的 JSON 结构一致。只读 assistant 会把这次调用整条漏掉，低估输入、输出和
+# 缓存读；它同样是一次计费调用，因此两者一起解析、同样计价。
 
 _OPENCODE_QUERY = """
 SELECT m.id, m.session_id, s.directory,
@@ -1401,7 +1408,7 @@ SELECT m.id, m.session_id, s.directory,
        json_extract(m.data, '$.time.created')
 FROM session_message AS m
 LEFT JOIN session_v2 AS s ON s.id = m.session_id
-WHERE m.type = 'assistant' AND json_valid(m.data)
+WHERE m.type IN ('assistant', 'compaction') AND json_valid(m.data)
   AND json_type(m.data, '$.tokens') = 'object'
 ORDER BY m.time_created, m.id
 """
@@ -1438,7 +1445,7 @@ def _opencode_tokens(raw):
 
 _OPENCODE_BAD_JSON_QUERY = """
 SELECT COUNT(*) FROM session_message
-WHERE type = 'assistant' AND NOT json_valid(data)
+WHERE type IN ('assistant', 'compaction') AND NOT json_valid(data)
 """
 
 
@@ -1446,8 +1453,9 @@ def opencode_parse_state(path):
     """Return (records, partial) for the OpenCode SQLite database.
 
     A non-SQLite file or a foreign schema is corrupt; locks and WAL/busy errors
-    stay retryable read failures.  Assistant rows with invalid JSON or unusable
-    timestamps are counted as partial instead of silently disappearing.
+    stay retryable read failures.  Assistant and compaction rows with invalid
+    JSON or unusable timestamps are counted as partial instead of silently
+    disappearing.
     """
     out, partial = [], 0
     try:
