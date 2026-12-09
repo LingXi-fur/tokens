@@ -32,11 +32,14 @@
 AI 编程工具在本机留下用量记录，但格式和 Token 口径不同。`tokens` 提供可检查的本地视图：
 
 - **在同一份报告中查看 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity**（默认按 `--source auto` 自动发现可读来源），同时保留各来源的计数语义。
+- **看清花费换来了什么：**`tokens outcomes` 与看板的“模型对比”回答“花掉的钱换来了多少提交和 7 天后仍留存的代码、哪个模型或工具最划算？”——按会话花费占比分摊产出，并按精确规则合并同一模型的不同写法。
+- **按任务核算花费（可选，agent-taskboard）：**当仓库带 `.taskboard/`（`atb`）时，`tokens outcomes` 与看板回答“每张任务、每个 agent 平均花了多少钱、返工率有多高？”——按精确的 `[from, to)` 会话段计价，绝不把长会话平均分摊。
+- **只看你在乎的工具：**看板右上角 ⚙ 里的**显示的工具**回答“去掉某个工具后，我的总量、图表、费用账本和投入产出是什么样？”——隐藏后立刻按剩余工具重算，服务端预聚合区块标出 `含全部工具`，选择只留在当前浏览器。
 - **找到值得继续查看的变化：**日 / 周 / 月趋势、两个时段的对比（主力模型易主时亮出换人徽章）与用量峰值。还可复制当前视图摘要（有可比窗口时包含环比），粘贴到笔记或消息里。
-- **追溯用量去向：**通过项目 / 模型概览与会话卡，在来源字段允许时查看模型、来源、项目和会话的用量构成。
+- **追溯用量去向：**通过项目 / 模型概览与会话卡，在来源字段允许时查看模型、来源、项目和会话的用量构成（含 Antigravity 根据工具调用文件证据归属到 git 仓库的会话）。
 - **查看订阅额度窗口：**运行 `tokens quota` 查看 Codex 官方额度快照与 Claude 容量估算及预计撞线时间，全程本地读取、不上传日志。
 - **默认暗色界面与今日浮窗：**默认暗色配柔和浅色主题，仅导航条与浮层等外壳使用半透明玻璃；附带配速赛道、模型份额流与活动日历等概览洞察，以及可拖动、可折叠的 Today HUD 今日浮窗。
-- **掌握输出：**精确表格、CSV / Markdown、本机实时刷新和自包含的离线 HTML 快照。
+- **掌握输出：**精确表格、本地参考价或手填费用估算、CSV / Markdown 导出、本机实时刷新和自包含的离线 HTML 快照。
 
 本地 CLI 与 Dashboard 无需账户、遥测端点、托管后端或外部运行资源；AI 编程工具和本站有各自的网络政策。核心解析、聚合、报告和回环服务使用 Python 标准库。Windows 另需纯数据包 `tzdata` 才能稳定使用 IANA 时区。
 
@@ -74,15 +77,15 @@ Claude 没有官方百分比，因此该区块明确标注为估算。对每个�
 
 不在任何 git 仓库中的会话（连同其花费）单独列出（没有工作目录的会话也计入此类），仓库里没有产生提交的会话也单独列出。区块带状态：全部测量完成时为 `ok`；仓库不可读、文件 blame 超过 10 秒失败、或单次构建 400 个提交的 blame 预算用尽时为 `partial`（`reasons` 标明失败的检查，如 `repo_unavailable`、`blame_timeout`、`blame_skipped`）；缺少 git 时为 `unavailable`——此时仍报告会话花费。其他原因计数包括 `no_repo`（不在任何 git 仓库的会话）、`bad_session_ts`（时间戳无法解析的记录被跳过）、`blame_cache_reset`（磁盘上的 blame 缓存损坏或版本不符，已重建）、`binary_commit`（涉及二进制文件的提交，numstat 不提供行数）和 `unestimated_cost`（没有官方参考价的记录）。
 
-按模型/按工具的价值表复用同一批已测提交，但绝不把整个会话算给“主力模型”。花费按 `(工具, 模型)` 桶精确拆分；提交、新增行、已定案留存行、待定行与返工税按该模型/工具在会话花费中的占比分摊，因此一个会话用了几个模型，就会在几行里各占一份比例；只有会话内所有可估价金额都为 0 时，才改用 token 数作为权重。少于 3 个会话或已定案花费低于 $1 的行标记为**样本少**，不参与排名（终端把这类行排在排名之后并加 `*`）。不属于任何会话的手工提交无法归到模型或工具，两张表都不计入。工作目录已被删除的会话仍可通过 OpenCode 的本地项目映射（含已删除的 worktree）找回仓库。
+按模型/按工具的价值表复用同一批已测提交，但绝不把整个会话算给“主力模型”。花费按 `(工具, 模型)` 桶精确拆分；提交、新增行、已定案留存行、待定行与返工税按该模型/工具在会话花费中的占比分摊，因此一个会话用了几个模型，就会在几行里各占一份比例；只有会话内所有可估价金额都为 0 时，才改用 token 数作为权重。在**按模型**表中，同一模型的不同写法只按两条精确规则合并为一行：参考价格表里的显式别名（例如 `claude-opus-5-5-medium` → `claude-opus-5.5`），或去掉前缀后精确命中参考价名称的 `<前缀>/<名字>`（例如 `zhipu/glm-5.3-flash` → `glm-5.3-flash`），绝不做模糊匹配；被合并的写法会列在终端脚注、看板悬停提示和 `--json` 的 `aliases` 中，计价仍按每条记录自己的模型名，匿名报告保留各自模型标识。少于 3 个会话或已定案花费低于 $1 的行（按合并后的行判定）标记为**样本少**，不参与排名（终端把这类行排在排名之后并加 `*`）。不属于任何会话的手工提交无法归到模型或工具，两张表都不计入。工作目录已被删除的会话仍可通过 OpenCode 的本地项目映射（含已删除的 worktree）或 `~/.gemini/projects.json` 找回仓库；Antigravity 会话若工具调用引用的真实文件全部落在同一个本机 git 仓库（含 worktree），也会归入该仓库。
 
 隐私口径不变：outcomes 块只含计数、比率和标签——绝不含提交信息、文件名或作者邮箱——项目名遵循 `--anonymize`。git 只被读取，每次调用都有超时上限。
 
 #### 任务成本（可选，agent-taskboard）
 
-安装 agent-taskboard 后，outcomes 可以把它的 `export --json` 接到同一份会话花费上。发现范围：outcomes 里出现且根目录有 `.taskboard/` 的仓库，加上 `TOKENS_ATB_REPOS`（用系统路径分隔符）列出的绝对路径仓库。命令优先取 `TOKENS_ATB_CMD`（例如 `python3 -m agent_taskboard`，用 `shlex` 拆分），否则用 `PATH` 里的 `atb`；找不到就整块不显示。导出以子进程运行，超时 120 秒——大日志库可能要几十秒，所以 `tokens serve` 在后台线程刷新（先显示上一次缓存或“正在读取 atb”），`tokens dashboard`/`tokens outcomes` 同步等待。结果按仓库路径和 `.taskboard/` 修改时间缓存，最多 10 分钟过期。
+安装 agent-taskboard 后，outcomes 可以把它的 `export --json` 接到同一份会话花费上。发现范围：outcomes 里出现且根目录有 `.taskboard/` 的仓库，加上 `TOKENS_ATB_REPOS`（用系统路径分隔符）列出的绝对路径仓库。命令优先取 `TOKENS_ATB_CMD`（例如 `python3 -m agent_taskboard`，用 `shlex` 拆分并保留 Windows 路径反斜杠），否则用 `PATH` 里的 `atb`；找不到就整块不显示。导出以子进程运行，超时 120 秒——大日志库可能要几十秒，所以 `tokens serve` 在后台线程刷新（先显示上一次缓存或“正在读取 atb”），后台导出完成后立即重建看板，并在扫描等待期间每 15 秒轻量检查 `.taskboard/`，新建、开始或合并任务即使没有用量日志变动也能在约 15 秒内出现在卡片里；`tokens dashboard`/`tokens outcomes` 则同步等待。结果按仓库路径和 `.taskboard/` 修改时间缓存，最多 10 分钟过期。
 
-atb 的每个会话段 `(adapter, 原生 ID, from, to)` 按同一工具、同一原生会话 ID 和 `[from, to)` 匹配记录：正好落在边界的记录归后一段，只有会话最后一段才包含自己的 `to`。适配器名映射到 tokens 来源（`claude-code` → `claude`、`codex` → `codex`、`gemini-cli` → `gemini`、`opencode` → `opencode`）。会话段花费使用同一套官方参考价；段自带的 `usage` 只用来核对（差异超过 5% 时累计 `atb_usage_mismatch`）。看板新增默认折叠的“任务成本”区块，含按 agent 表、花费最高的 5 个任务，以及 worktree/command/time_window 三种证据计数（`time_window` 是兜底、可信度最低）。任务标题只在本地看板显示，`--anonymize` 会去掉；payload 不含会话 ID 或路径。
+atb 的每个会话段 `(adapter, 原生 ID, from, to)` 按同一工具、同一原生会话 ID 和 `[from, to)` 匹配记录：正好落在边界的记录归后一段，只有会话最后一段才包含自己的 `to`。适配器名映射到 tokens 来源（`claude-code` → `claude`、`codex` → `codex`、`gemini-cli` → `gemini`、`opencode` → `opencode`）。会话段花费使用同一套官方参考价；段自带的 `usage` 只用来核对（先按各 adapter 自身口径对齐，例如 OpenCode 和 Gemini 的输出不含思考 token，Codex 跟随 atb 报告总量；差异超过 5% 时累计 `atb_usage_mismatch`，不改动估价数据）。看板新增默认折叠的“任务成本”区块，含按 agent 表、花费最高的 5 个任务，以及 worktree/command/time_window 三种证据计数（`time_window` 是兜底、可信度最低）。任务标题只在本地看板显示，`--anonymize` 会去掉；payload 不含会话 ID 或路径。
 
 示例（项目路径已替换为占位符）：
 
@@ -199,7 +202,10 @@ Windows 下使用 venv 里的 `Scripts\python.exe` / `Scripts\tokens.exe`。0.3.
 
 找出用量最高的日子，对比两个等长时段，并查看哪些**已有记录**中的模型、项目或会话构成了差异。最多 8 个独立模型各占固定分类色（每个活跃来源保底 1 个槽位），而 `Other` 改用中性灰并拆开逐个列出：Model mix 图例、趋势图例、环形图切片、趋势悬停、期间明细表展开（`Other (N)`）、导出与“更多模型”筛选都会直接列出具体模型及其来源与精确 Token；Today HUD 的主力模型永远显示真实模型名，脱敏报告不含被折叠原名。在来源确实提供相应字段时，你可以：
 
-- **发现变化：**查看日 / 周 / 月趋势、峰值时段与 Token 构成。
+- **发现变化：**查看日 / 周 / 月趋势、峰值时段与 Token 构成，回答“哪天用量暴涨，是由哪些模型拉高的？”。
+- **按工具聚焦（显示的工具）：**在右上角 ⚙ 面板隐藏当前不想看的工具，回答“只看剩下几个工具时，总量、图表、费用账本、Today HUD、模型对比和任务成本是多少？”。无法按来源拆分的服务端预聚合区块会标出 `含全部工具`，页头出现可一键恢复的 `已隐藏：…` 标签，设置仅存于当前浏览器（`tk-sources-v1`），CSV 导出始终包含全部工具；已重置且整窗未收到新快照的过期额度行会自动隐藏。
+- **按产出对比模型与工具：**回答“哪个模型或工具每 $1 留存代码最多、返工税最低？”。按模型视图通过显式别名与 `<前缀>/<名字>` 两条精确规则合并同一模型的不同写法，避免同一模型被拆散成多行。
+- **核算每张任务的成本（可选，`atb`）：**仓库带有 `.taskboard/` 时，回答“每个 agent 合并任务的平均与中位花费、返工率各是多少，哪 5 张任务最贵？”。`tokens serve` 会在 `.taskboard/` 变动后约 15 秒内或后台 `atb` 导出完成后立即刷新。
 - **追溯记录：**按来源和模型筛选，查看项目与会话聚合；非脱敏 Dashboard 还可查看归入 Other 的原始模型名。
 - **核对数字：**从图表切换到精确表格，导出 CSV / Markdown，或保存自包含离线 HTML 快照。
 
@@ -211,7 +217,7 @@ Token 增减只描述用量变化，不代表生产力或代码质量。Cache Re
 
 **费用账本**使用独立记录的计费分量，内置 2026-11-15 对照各官网核对的官方**参考价**（涵盖 Google Gemini、OpenAI、Anthropic、DeepSeek、Z.ai、Moonshot），也可在**设置单价**中填写你自己的价格。官网未公布的分量留空不推算，内部或已下线的模型名保持未定价。默认没有本地配置时，账本优先显示 USD 参考价估算，且在你保存前不会写入浏览器存储。
 
-- **内置参考价**为 2026-11-15 对照各厂商定价页核对的官方 USD 单价（每百万 Token）：Google Gemini Standard 付费档，2026-11-19 复核（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-2.5-pro` ≤200K 档、`gemini-2.5-flash`、`gemini-3-flash-preview`，思考 token 按输出价，官网未公布的缓存写留空不做推算；定价页未列出的型号名如 `gemini-3-pro-preview` 保持未定价）、OpenAI Standard 短上下文档（≤272K，含 `gpt-5.3-codex`）、Anthropic Claude 全系（含 `claude-fable-5-1`，缓存写取 5 分钟档）、DeepSeek 峰时基准、Z.ai 国际美元价，2026-11-19 复核（GLM-5.3、GLM-5.3-Flash、GLM-5.3-FlashX、GLM-5.2、GLM-5.1、GLM-5；并非国内智谱同价，缓存存储限时免费记为 0，思考内容按输出价计；直写 `zhipu/` 前缀的记录按同后端单独入表）、Moonshot Kimi。页面不会主动向供应商请求这些价格，公开参考价随页面资产嵌入；供应商来源链接只在你主动点击时打开。
+- **内置参考价**为 2026-11-15 对照各厂商定价页核对的官方 USD 单价（每百万 Token，后续新增按各厂商日期注明）：Google Gemini Standard 付费档，2026-11-19 复核（`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-2.5-pro` ≤200K 档、`gemini-2.5-flash`、`gemini-3-flash-preview`，思考 token 按输出价，官网未公布的缓存写留空不做推算；定价页未精确列出的型号名如 `gemini-3-pro-preview`、`gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high` 保持未定价）、OpenAI Standard 短上下文档（≤272K，含 `gpt-5.3-codex`）、Anthropic Claude 全系（含 `claude-fable-5-1`，以及 Antigravity 显式别名 `claude-opus-5-5-low`/`-medium`/`-high` → `claude-opus-5.5`；缓存写取 5 分钟档）、DeepSeek 峰时基准、Z.ai 国际美元价，2026-11-19 复核并于 2026-12-02 新增 GLM-5.4（`GLM-5.4`、`GLM-5.3`、`GLM-5.3-Flash`、`GLM-5.3-FlashX`、`GLM-5.2`、`GLM-5.1`、`GLM-5`；并非国内智谱同价，缓存存储限时免费记为 0，思考内容按输出价计；直写 `zhipu/` 前缀的记录如 `zhipu/glm-5.4`、`zhipu/glm-5.3-flash` 按同后端单独入表）、Moonshot Kimi。页面不会主动向供应商请求这些价格，公开参考价随页面资产嵌入；供应商来源链接只在你主动点击时打开。
 - **手填单价**按日志来源与原始模型分别保存，归入 Other 的模型也分别定价，并对该条目整体优先于内置参考价。日志来源不是供应商或计费渠道；模型名可能经过路由别名映射，不保证等同实际计费 SKU。明确填写 0 代表免费，空白仍为待定价。清空全部价格并保存会以此全空覆盖防止参考价回填；CNY 永不套用 USD 参考价。Gemini thoughts 单独计价。
 - **设置单价**新增**使用官方参考价 USD**开关。当前币种为 CNY 且已填价格时，开启会先请求确认，并一次性执行：清空你的自定义条目（含备注）并切换到 USD。不假设汇率、不换算已填条目；取消则保留原价格与币种。在此开关出现前保存的旧有效配置没有 reference 标记，会保留原币种与手填值，并保持参考价关闭。
 - **恢复官方参考**在单价编辑器内按单个模型操作。仅当草稿为 USD 且参考层开启、模型未隐藏、精确模型名命中内置参考、且该来源/模型存在已保存覆盖（全空、显式 0、仅备注都算覆盖）时显示。确认只清除该条目的单价与备注，其他模型不变；取消不做任何修改，不保存退出不落盘。恢复后再次输入价格仍会创建普通覆盖。
@@ -221,7 +227,7 @@ Token 增减只描述用量变化，不代表生产力或代码质量。Cache Re
 - 一次使用一种货币（CNY 或 USD）；换币须清空并重填单价，不假设汇率。
 - 价格配置仍仅保存在当前浏览器原有的 `tk-cost-v1` 本地存储中，不调用供应商、不需要 API 密钥，也不新增存储键；读取器与用量统计不变。私人手填价不嵌入报告。实时页面与离线文件的存储作用域可能不同；存储失败时仅当前页面有效。
 
-缺少计费数据的旧离线快照需要重新生成。当前记录缓存文件为 `records-v8.json`，其内部 schema 版本（当前 22）覆盖 Codex 事件身份、修正后的输出口径、已接受的零用量和有界上下文估算更新、混合格式并集计数契约、作为新账本基线处理的累计重算、重复累计锚点的无条件首见证据保留（跨模型边界也如此，换模型 resume 后的同锚点消费归入首见模型）、Claude 记录在路由解析后的后端名旁保留原始请求模型名这一信息性字段（不改变计数、去重或费用归账口径），以及直连 Anthropic 请求保留原始模型归属而不被当前 CCR 路由规则追溯改写；旧缓存文件保留。
+缺少计费数据的旧离线快照需要重新生成。当前记录缓存文件为 `records-v8.json`，其内部 schema 版本（当前 25）覆盖 Codex 事件身份与原生 rollout ID、修正后的输出口径、已接受的零用量和有界上下文估算更新、混合格式并集计数契约、作为新账本基线处理的累计重算、重复累计锚点的无条件首见证据保留（跨模型边界也如此，换模型 resume 后的同锚点消费归入首见模型）、Claude 记录在路由解析后的后端名旁保留原始请求模型名这一信息性字段（不改变计数、去重或费用归账口径）、直连 Anthropic 请求保留原始模型归属而不被当前 CCR 路由规则追溯改写、OpenCode 与 Gemini 项目目录找回，以及 Antigravity 按工具调用文件证据归属 git 仓库；旧缓存文件保留。
 
 ## 支持的数据源
 
@@ -230,10 +236,10 @@ Token 增减只描述用量变化，不代表生产力或代码质量。Cache Re
 | Claude Code | `~/.claude/projects/**/*.jsonl` | 有 | 有 | 总量为 input + output + cache read + cache write。 |
 | Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | 通常无 | 有 | 有来源 `tokens.total` 时优先使用。 |
 | Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst]` | 通常无 | 通常无 | cached input 已包含在 input 中，reasoning 已包含在 output 中，均不重复相加；压缩归档需要本机已有 `zstd` 可执行文件。 |
-| OpenCode | `~/.local/share/opencode/opencode.db`（SQLite，遵循 `XDG_DATA_HOME`） | 有 | 有 | 总量为 input + output + reasoning + cache read + cache write；OpenCode 的 input 不含缓存、output 不含 reasoning。只读打开，只查询 token、模型与时间字段，从不读取消息正文。 |
-| Antigravity | `~/.gemini/antigravity/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 无 | 有 | 总量为 input + output + cache read。只读打开，只取 token、模型与时间字段，从不读取对话正文或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
+| OpenCode | `~/.local/share/opencode/opencode.db`（SQLite，遵循 `XDG_DATA_HOME`） | 有 | 有 | 总量为 input + output + reasoning + cache read + cache write；OpenCode 的 input 不含缓存、output 不含 reasoning。只读打开，只查询 token、模型与时间字段，从不读取消息正文。如需按天、按模型把 `opencode.db` 与 `tokens` 读取结果做独立只读对账，可运行 `scripts/audit_opencode.py`。 |
+| Antigravity | `~/.gemini/antigravity/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 按 git 文件证据 | 有 | 总量为 input + output + cache read（思考 token 已包含在 output 中）。只读打开，只读取用量元数据与工具调用文件路径证据（用于单一 git 仓库归属），从不读取对话正文或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
 
-Antigravity 的 `claude-opus-5-5-low` / `-medium` / `-high` 通过显式别名按 Claude Opus 5.5 官方价估算（思考档位不改变单价）；看板和终端仍显示原始名称并标注估算来源。Google 官网没有精确列出的名字（例如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`）保持待定价，不猜价。Antigravity 记录目前没有工作目录，outcomes 无法归到仓库；对话摘要库的 `workspace_uris`/FTS workspace 列、annotations、state 与 brain 元数据均为空或没有可靠路径。
+Antigravity 的 `claude-opus-5-5-low` / `-medium` / `-high` 通过显式别名按 Claude Opus 5.5 官方价估算（思考档位不改变单价）；看板和终端仍显示原始名称并标注估算来源。Google 官网没有精确列出的名字（例如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价，不猜价。Antigravity 日志本身不记录工作目录（在临时目录模式或无工作区模式下同样没有工作目录）；现在 `tokens` 会检查对话工具调用中出现的真实本机文件路径与文件链接：当所有有效路径都落在同一个本机 git 仓库（含 linked worktree）内时，记录获得该仓库根目录作为 `cwd`，`tokens outcomes` 和项目透镜即可将其归入项目统计。若一次对话涉及多个仓库、仅操作非 git 文件夹（如临时目录）、路径不存在/仅为占位符或没有路径证据，`cwd` 保持为空，绝不猜测。
 
 默认按 `--source auto` 自动启用 `sources.py` 注册表内所有存在且可读的来源；可重复传入 `--source` 限定或组合指定来源（例如 `--source antigravity`）：
 
@@ -275,8 +281,8 @@ Codex 采集同时支持旧格式 `token_count` 与新格式 `token_usage_record
 ## CLI 要点
 
 ```text
-./run [day|week|month|all|dashboard|demo|serve|doctor|quota] [options]
-tokens [day|week|month|all|dashboard|demo|serve|doctor|quota] [options]  # 本地安装后
+./run [day|week|month|all|dashboard|demo|serve|doctor|quota|outcomes] [options]
+tokens [day|week|month|all|dashboard|demo|serve|doctor|quota|outcomes] [options]  # 本地安装后
 ```
 
 | 参数 | 用途 |
@@ -291,7 +297,7 @@ tokens [day|week|month|all|dashboard|demo|serve|doctor|quota] [options]  # 本�
 | `--dashboard` | 无论位置参数为何，生成交互式离线 Dashboard。 |
 | `--anonymize` | 在 Dashboard 或实时模式中假名化标识。 |
 | `--models` | 与 `doctor` 联用，展示模型归属报告（含 OpenCode）。 |
-| `--json` | 与 `doctor --models` 或 `quota` 联用，输出机器可读 JSON。 |
+| `--json` | 与 `doctor --models`、`quota` 或 `outcomes` 联用，输出机器可读 JSON。 |
 | `--interval SECONDS` | 设置后台日志扫描间隔；最小 1，默认 300。浏览器检查频率独立。 |
 | `--port PORT` | 设置回环端口；默认 8765，0 表示自动选择。 |
 | `--open` | 用默认浏览器打开生成文件或本机 URL。 |
@@ -327,14 +333,14 @@ tokens [day|week|month|all|dashboard|demo|serve|doctor|quota] [options]  # 本�
 
 ## 当前边界
 
-- 当前公共安装入口是源码检出；在确认存在可用发布版本前，不宣传软件包注册表安装命令。0.3.0 本机候选不改变这一点：它仅离线本机使用，不声称存在已核实的公开 0.3.0 软件包注册表版本。
-- 不传 `--source`（默认 `auto`）时只检查目录/文件存在性与可读权限，自动启用五个已登记来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity）中可读的来源；也可显式 `--source` 限定。
-- Claude 和 Codex JSONL 文件不再仅因超过 64 MiB 被整份跳过。超长物理行（包括超过 4 MiB 的行）使用有界流式 JSON 校验与用量投影；仍有深度、词法 token、保留数据及数值词元等工程限制，不代表内存无限或历史日志绝对完整。
-- Claude 和 Codex 采集不完整时，不把部分报告发布为成功结果；实时扫描保留最近成功快照，首次扫描失败则没有快照。Gemini、OpenCode 或 Antigravity 的单个文件读取或解析失败时，数据健康区会按来源显示跳过的文件数和原因，并在下次扫描时重试而不缓存失败结果。记录缓存 v8（`records-v8.json`）会重建不兼容的旧条目，不删除旧缓存文件。
-- Windows 缓存设置会处理 `os.fchmod` 缺失，跨 API 安全读取在平台支持时比较创建时间（birth time），macOS 与 Linux 保持完整 `ctime` 校验；Windows 上 Codex 的 `.zst` 归档通过写线程流式解压。跨平台 CI（Windows、macOS、Linux）与跨浏览器运行时测试（Chromium、Firefox、WebKit）均通过。
-- 来源格式提供的字段不同，部分项目、会话或 Context 视图可能不可用。
-- 终端和静态报告支持 `--lang en|zh`，默认跟随系统 locale；交互式 Dashboard 可在页面内切换语言。
-- 离线 Dashboard 是生成时快照。需要持续更新时使用 `./run serve --open`。
+- **分发与安装：**0.3.0 可通过源码检出或已校验的 [GitHub Releases](https://github.com/LingXi-fur/tokens/releases) wheel / sdist 在本机安装，目前尚未发布到 PyPI。
+- **来源发现与显示：**不传 `--source`（默认 `auto`）时只检查目录/文件存在性与可读权限，自动启用五个已登记来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity）中可读的来源；可显式 `--source` 限定扫描范围，也可在看板的本机浏览器**显示的工具**面板中按需隐藏并重算视图。
+- **大日志读取：**Claude 和 Codex JSONL 文件不再仅因超过 64 MiB 被整份跳过。超长物理行（包括超过 4 MiB 的行）使用有界流式 JSON 校验与用量投影；仍有深度、词法 token、保留数据及数值词元等工程限制，不代表内存无限或历史日志绝对完整。
+- **采集不完整与缓存：**Claude 和 Codex 采集不完整时，不把部分报告发布为成功结果；实时扫描保留最近成功快照，首次扫描失败则没有快照。Gemini、OpenCode 或 Antigravity 的单个文件读取或解析失败时，数据健康区会按来源显示跳过的文件数和原因，并在下次扫描时重试而不缓存失败结果。记录缓存 v8（`records-v8.json`）会重建不兼容的旧条目，不删除旧缓存文件。
+- **跨平台支持：**Windows 缓存设置会处理 `os.fchmod` 缺失，跨 API 安全读取在平台支持时比较创建时间（birth time），macOS 与 Linux 保持完整 `ctime` 校验，`TOKENS_ATB_CMD` 保留 Windows 路径反斜杠，Windows 上 Codex 的 `.zst` 归档通过写线程流式解压。跨平台 CI（Windows、macOS、Linux）与跨浏览器运行时测试（Chromium、Firefox、WebKit）均通过。
+- **项目归属与来源能力：**Antigravity 已不再完全缺失项目归属——工具调用文件证据现已能把单一仓库会话（含 worktree）归入其 git 仓库，OpenCode 已删除的 worktree 与 `~/.gemini/projects.json` 登记项目也能找回。但以下边界仍然存在：Antigravity 在临时目录 / 非 git 文件夹或跨多仓库会话中仍没有工作目录且不支持额度；OpenCode 没有官方额度数据；非 git 目录下的会话仍不计入 git 投入产出；厂商定价页未精确列出的模型名（如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价不猜价。如需独立核对 `opencode.db` 与读取结果，可运行只读脚本 `scripts/audit_opencode.py`。
+- **看板预聚合区块：**在看板**显示的工具**面板隐藏某个工具时，服务端预聚合、无法按来源拆分的区块仍标记为 `含全部工具`，且 CSV 导出始终包含全部工具。
+- **语言与快照：**终端和静态报告支持 `--lang en|zh`，默认跟随系统 locale；交互式 Dashboard 可在页面内切换语言。离线 Dashboard 是生成时快照，需要持续更新（包括约 15 秒检查一次 `.taskboard/` 刷新任务成本）请使用 `./run serve --open`。
 
 ## 故障排查
 
