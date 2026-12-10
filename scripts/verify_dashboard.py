@@ -42,6 +42,7 @@ LOGIC_TESTS = (
     "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle",
     "tests.test_audit_opencode",
     "tests.test_compare_outputs",
+    "tests.test_privacy_canary",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
