@@ -781,6 +781,52 @@ class LineCliTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual("tokens: —", proc.stdout.strip())
 
+    def test_abbreviated_flags_still_never_scan_logs(self):
+        # `--po` is an argparse abbreviation of --port, so the fast path does not
+        # recognise `line` as the first positional; the slow path must still hand
+        # over to the line client instead of resolving sources and reading logs.
+        port = self._closed_port()
+        stdout = io.StringIO()
+        cli._ensure_cli_imports()
+        with mock.patch.object(cli.source_registry, "resolve") as resolve, \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["--po", str(port), "line", "--la", "en"])
+        self.assertEqual(0, rc)
+        self.assertEqual("tokens: —", stdout.getvalue().strip())
+        resolve.assert_not_called()
+
+    def test_client_non_http_reply_outputs_placeholder_exit_zero(self):
+        import socket
+        import threading
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def reply_garbage():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"GARBAGE\r\n\r\n")
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=reply_garbage, daemon=True)
+        thread.start()
+        stdout = io.StringIO()
+        try:
+            with mock.patch("sys.stdout", stdout):
+                rc = cli.main(["line", "--port", str(listener.getsockname()[1]), "--lang", "en"])
+        finally:
+            listener.close()
+            thread.join(5)
+        self.assertEqual(0, rc)
+        self.assertEqual("tokens: —", stdout.getvalue().strip())
+
     def test_docs_include_line_section_and_three_snippets(self):
         for rel in ("docs/cli.html", "docs/zh/cli.html"):
             text = (ROOT / rel).read_text(encoding="utf-8")

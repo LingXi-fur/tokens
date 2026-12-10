@@ -241,6 +241,18 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     _configure(args, parser)
+    if args.range == "line":
+        # Abbreviated flags such as `--po 9000 line` miss the fast path above;
+        # `tokens line` must still never fall back to scanning logs.
+        from . import line as line_module
+        line_argv = ["line", "--port", str(args.port)]
+        if args.format is not None:
+            line_argv += ["--format", args.format]
+        if args.json:
+            line_argv.append("--json")
+        if args.lang:
+            line_argv += ["--lang", args.lang]
+        return line_module.run_cli(line_argv)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)

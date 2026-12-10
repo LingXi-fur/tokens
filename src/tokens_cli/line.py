@@ -5,6 +5,7 @@ must stay fast (target median well under 150 ms including Python startup).
 Server-side snapshot summarization lazy-imports ``dashboard_wire``, ``decimal``,
 ``outcomes``, and ``zoneinfo`` only when ``tokens serve`` handles ``/api/line``.
 """
+import http.client
 import json
 import math
 import os
@@ -447,7 +448,10 @@ def fetch_line(port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT, host="127.0.0.1"):
                 chunks.append(chunk)
     except urllib.error.HTTPError as exc:
         return None, f"http_{exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError,
+            OSError, ValueError):
+        # HTTPException covers a non-HTTP reply on the port (BadStatusLine,
+        # LineTooLong, IncompleteRead): the status bar gets the placeholder.
         return None, "unavailable"
 
     try:
@@ -735,7 +739,10 @@ def run_cli(argv, *, timeout=DEFAULT_TIMEOUT):
         print(f"tokens line: error: {exc}", file=sys.stderr)
         raise SystemExit(2)
 
-    data, error = fetch_line(port=port, timeout=timeout)
+    try:
+        data, error = fetch_line(port=port, timeout=timeout)
+    except Exception:  # a status-bar command must never print a traceback
+        data, error = None, "unavailable"
     if as_json:
         if data is not None:
             print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
@@ -748,5 +755,9 @@ def run_cli(argv, *, timeout=DEFAULT_TIMEOUT):
         print(PLACEHOLDER)
         return 0
 
-    print(format_line(data, lang=resolved_lang, fmt=fmt))
+    try:
+        text = format_line(data, lang=resolved_lang, fmt=fmt)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        text = PLACEHOLDER
+    print(text)
     return 0
