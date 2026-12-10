@@ -490,6 +490,24 @@ class LiveDashboard:
                 "scan": self._scan_state_locked(),
             }
 
+    def line(self):
+        """Tiny today summary derived solely from the published in-memory snapshot."""
+        from . import line as line_module
+        with self._lock:
+            wire = self._wire
+            has_snapshot = self._has_snapshot
+            checked_at = self._checked_at
+            cached = getattr(self, "_line_cache", None)
+        if not has_snapshot or wire is None:
+            return line_module.empty_summary()
+        if cached is not None and cached[0] is wire:
+            return line_module.with_checked_at(cached[1], checked_at)
+        summary = line_module.summarize_wire(wire, checked_at=checked_at)
+        with self._lock:
+            if self._wire is wire:
+                self._line_cache = (wire, summary)
+        return dict(summary)
+
 
 class LiveDashboardServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -567,6 +585,12 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             body = json.dumps(self.server.dashboard.status(), ensure_ascii=False,
+                              separators=(",", ":")).encode("utf-8")
+            self._headers(200, "application/json; charset=utf-8", len(body))
+            self.wfile.write(body)
+            return
+        if path == "/api/line":
+            body = json.dumps(self.server.dashboard.line(), ensure_ascii=False,
                               separators=(",", ":")).encode("utf-8")
             self._headers(200, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)

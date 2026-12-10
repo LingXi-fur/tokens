@@ -535,6 +535,11 @@ class QuotaCollectionTests(unittest.TestCase):
                  "quotaLimits": {"rateLimitType": "five_hour",
                                  "resetsAt": int((NOW + timedelta(hours=2)).timestamp())}},
             ])
+            # Same size as before: move mtime forward so coarse filesystem
+            # clocks (Windows) still see the rewrite as a change.
+            stat = os.stat(self.claude_file)
+            os.utime(self.claude_file, ns=(stat.st_atime_ns,
+                                           stat.st_mtime_ns + 2_000_000_000))
             with mock.patch.object(quota, "_save_cache",
                                    wraps=quota._save_cache) as save:
                 quota.collect(sources=["claude"], use_cache=True, now=NOW)
