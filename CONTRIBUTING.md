@@ -63,18 +63,18 @@ Register the tool once in `src/tokens_cli/sources.py`; reader registration, CLI 
 
 ## Reading a red CI run / CI 红了怎么判断与重跑
 
-CI runs Python 3.9–3.13 across Ubuntu (`ubuntu-24.04` for 3.9, `ubuntu-latest` for 3.10–3.13), `macos-latest` (3.9 and 3.13), and `windows-latest` (3.9 and 3.13), plus Chromium/Firefox/WebKit dashboard runtime, JavaScript syntax, and packaging jobs. Every job has an explicit `timeout-minutes` limit (`test`: 11, `browser`: 10, `browser-cross`: 18, `javascript`: 5, `package`: 5), and `concurrency` cancels older runs only for `pull_request` events; pushes to `main` and `workflow_dispatch` runs (including `feat/attribution-evidence`) are never cancelled. When a run turns red, inspect its jobs before rerunning:
+CI runs Python 3.9–3.13 across Ubuntu (`ubuntu-24.04` for 3.9, `ubuntu-latest` for 3.10–3.13), `macos-latest` (3.9 and 3.13), and `windows-latest` (3.9 and 3.13), plus Chromium/Firefox/WebKit dashboard runtime, JavaScript syntax, and packaging jobs. Every job has an explicit `timeout-minutes` limit (see `ci.yml`), and `concurrency` cancels in-progress runs only for `pull_request` events; a running push to `main` or `workflow_dispatch` run (including `feat/attribution-evidence`) is never cancelled, though a newer run in the same group can replace an older one that is still queued. When a run turns red, inspect its jobs before rerunning:
 
-CI 在 Ubuntu（3.9 用 `ubuntu-24.04`，3.10–3.13 用 `ubuntu-latest`）、`macos-latest`（3.9/3.13）和 `windows-latest`（3.9/3.13）上跑全量单测，并包含 Chromium/Firefox/WebKit 看板运行时、JavaScript 语法与打包安装检查。每个 job 均设置了显式 `timeout-minutes`（`test` 11、`browser` 10、`browser-cross` 18、`javascript` 5、`package` 5）；`concurrency` 仅在同一个 PR 有新提交时取消旧运行，推送到 `main` 或手动 `workflow_dispatch`（含 `feat/attribution-evidence`）的运行从不取消。CI 变红时，先检查各 job 状态再决定是否重跑：
+CI 在 Ubuntu（3.9 用 `ubuntu-24.04`，3.10–3.13 用 `ubuntu-latest`）、`macos-latest`（3.9/3.13）和 `windows-latest`（3.9/3.13）上跑全量单测，并包含 Chromium/Firefox/WebKit 看板运行时、JavaScript 语法与打包安装检查。每个 job 均设置了显式 `timeout-minutes`（数值见 `ci.yml`）；`concurrency` 仅在同一个 PR 有新提交时取消正在跑的旧运行；推送到 `main` 或手动 `workflow_dispatch`（含 `feat/attribution-evidence`）的运行一旦开始就不会被取消，但同组里还在排队的旧运行可能被更新的运行替换。CI 变红时，先检查各 job 状态再决定是否重跑：
 
 ```bash
 gh run view <run-id> --json jobs
 gh run view <run-id> --log-failed
 ```
 
-- **Runner-capacity cancellation (infrastructure)** — a job is `cancelled` with zero steps executed (`steps: []`, empty `runner_name` / `runner_id: 0`) and `--log-failed` is empty (annotations show *"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries such first-attempt runs once when every other job succeeded and no newer run superseded it; if the retry still hits runner capacity, rerun only the failed/cancelled jobs manually:
+- **Runner-capacity cancellation (infrastructure)** — a job is `cancelled` with zero steps executed (`steps: []`, empty `runner_name` / `runner_id: 0`) and `--log-failed` is empty (annotations show *"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries such first-attempt runs once when every other job succeeded and no newer run superseded it (GitHub only runs `workflow_run` workflows from the default branch, so the retry takes effect once this file is on `main`); if the retry still hits runner capacity, rerun only the failed/cancelled jobs manually:
 
-  **Runner 容量不足导致的取消（基础设施问题）**——job 状态为 `cancelled`、未执行任何步骤（`steps: []`、未分配 runner 且 `runner_id` 为 0），且 `--log-failed` 为空（注释提示 *"not acquired by Runner"*）。当其余 job 全部成功且没有更新的运行时，`.github/workflows/ci-retry-infra.yml` 会在首次遇到此类问题时自动重跑一次；若重跑仍遇容量不足，可手动只重跑失败/取消的 job：
+  **Runner 容量不足导致的取消（基础设施问题）**——job 状态为 `cancelled`、未执行任何步骤（`steps: []`、未分配 runner 且 `runner_id` 为 0），且 `--log-failed` 为空（注释提示 *"not acquired by Runner"*）。当其余 job 全部成功且没有更新的运行时，`.github/workflows/ci-retry-infra.yml` 会在首次遇到此类问题时自动重跑一次（GitHub 只从默认分支读取 `workflow_run` 工作流，所以这个文件进入 `main` 后自动重跑才生效）；若重跑仍遇容量不足，可手动只重跑失败/取消的 job：
 
   ```bash
   gh run rerun <run-id> --failed
