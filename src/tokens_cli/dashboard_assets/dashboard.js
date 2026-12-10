@@ -5627,6 +5627,27 @@ function costExactMoney(scaled){return CostCore.moneyExact(scaled);}
 function costModelKey(entry){return CostCore.modelKey(entry);}
 function costReferenceFor(model){return CostCore.referenceFor(model);}
 function costEffectivePrice(model,config){return CostCore.effectivePrice(model,config);}
+function costCacheSavings(view){return CostCore.cacheSavings(view);}
+const COST_CACHE_SAVINGS_COPY=Object.freeze({
+  zh:{
+    prefix:'提示缓存约少付 ',
+    basisRef:'按官方参考价估算',
+    basisCustom:'按当前配置单价估算',
+    basisMixed:'按当前单价与官方参考价估算',
+    excluded:n=>'，'+n+' 个模型未计入',
+    wrap:(basis,ex)=>'（'+basis+ex+'）',
+    formula:(pricedTokens,exCount,exTokens)=>'估算公式：按模型累加 cache_read × (输入单价 − 缓存读单价)，仅计入输入与缓存读单价均已确认的模型（已计 '+pricedTokens+' cache_read token'+(exCount>0?'；未计入 '+exCount+' 个模型，共 '+exTokens+' cache_read token':'')+'）。口径未确认记录不计入。'
+  },
+  en:{
+    prefix:'Prompt caching saved approx. ',
+    basisRef:'estimated at official reference rates',
+    basisCustom:'estimated at configured unit prices',
+    basisMixed:'estimated at configured and official reference rates',
+    excluded:n=>'; '+n+(n===1?' model':' models')+' excluded',
+    wrap:(basis,ex)=>' ('+basis+ex+')',
+    formula:(pricedTokens,exCount,exTokens)=>'Formula: sum of cache_read × (input rate − cache-read rate) per model, counting only models with both input and cache-read rates confirmed ('+pricedTokens+' cache_read tokens counted'+(exCount>0?'; '+exCount+(exCount===1?' model':' models')+' excluded, '+exTokens+' cache_read tokens':'')+'). Unverified records are excluded.'
+  }
+});
 /* 官方公开参考价数值/日期/来源冻结在 cost_core.js 的 CostCore.reference，未重新定价。 */
 function costT(zh,en){return dashboardLanguage==='en'?en:zh;}
 function costSourceLabel(source){const labels=DATA.source_labels||{};return labels[source]||source||'';}
@@ -6311,6 +6332,16 @@ function renderCostPagerInto(pager,page,pageCount,onStep,total){
   pager.innerHTML='<button type="button" class="ghostbtn" data-step="-1"'+(page===0?' disabled':'')+'>'+costT('上一页','Prev')+'</button><span class="pager-info">'+(page+1)+' / '+pageCount+totalText+'</span><button type="button" class="ghostbtn" data-step="1"'+(page>=pageCount-1?' disabled':'')+'>'+costT('下一页','Next')+'</button>';
   pager.querySelectorAll('button[data-step]').forEach(b=>b.addEventListener('click',()=>onStep(Number(b.dataset.step))));
 }
+function costCacheSavingsHtml(view){
+  const s=costCacheSavings(view);
+  if(!s.supported||s.pricedCount===0||s.savingsScaled<=0n)return '';
+  const copy=COST_CACHE_SAVINGS_COPY[dashboardLanguage==='en'?'en':'zh'];
+  const basis=s.referenceCount>0&&s.customCount>0?copy.basisMixed:s.referenceCount>0?copy.basisRef:copy.basisCustom;
+  const ex=s.excludedCount>0?copy.excluded(s.excludedCount):'';
+  const text=copy.prefix+costMoneyText(s.savingsScaled,s.currency)+copy.wrap(basis,ex);
+  const title=copy.formula(costGroup(s.pricedTokens),s.excludedCount,costGroup(s.excludedTokens));
+  return '<div class="cost-cache-savings" id="cost-cache-savings" title="'+esc(title)+'">'+esc(text)+'</div>';
+}
 function renderCostLedger(){
   renderBudget();
   renderCredits();
@@ -6350,7 +6381,8 @@ function renderCostLedger(){
   const chipsHtml=chips.map(c=>c.pendingToggle?'<button type="button" class="cost-chip cost-chip-toggle" id="cost-pending-toggle" aria-expanded="'+String(pendingOpen)+'" aria-controls="cost-pending-list" title="'+esc(costT('点击展开或收起待定价模型列表','Click to expand or collapse pending pricing models'))+'">'+esc(c.text)+'</button>':'<span class="cost-chip">'+esc(c.text)+'</span>').join('');
   const pendingListHtml=pendingOpen?'<div class="cost-pending-list" id="cost-pending-list" role="region" aria-label="'+esc(costT('待定价模型列表','Models pending pricing'))+'"><div class="cost-pending-head">'+esc(costT('待定价模型明细（按 Token 量降序）','Models pending pricing (sorted by tokens)'))+'</div><ul>'+pendingItems.map(({entry,tokens})=>'<li><span class="cost-pending-model">'+esc(entry.model.model)+'</span> · <span class="cost-pending-source">'+esc(costSourceLabel(entry.model.source))+'</span> · <b class="cost-pending-tokens">'+costGroup(tokens)+' tokens</b></li>').join('')+'</ul></div>':'';
   const notice=costStorageNoticeText();
-  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div><div class="cost-chips">'+chipsHtml+'</div>'+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
+  const cacheSavingsHtml=costCacheSavingsHtml(view);
+  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div>'+cacheSavingsHtml+'<div class="cost-chips">'+chipsHtml+'</div>'+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
   const bars=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
     const width=e.fullPriced&&view.maxCost>0n?Number(e.costScaled*10000n/view.maxCost)/100:0;
