@@ -103,6 +103,14 @@ def _canary_patterns(needle: str) -> list[tuple[str, bytes]]:
     patterns.append(("base64", b64_full.encode("ascii")))
     if b64_unpadded != b64_full:
         patterns.append(("base64_unpadded", b64_unpadded.encode("ascii")))
+    # base64 encodes 3-byte groups, so text before the canary shifts every
+    # character unless the prefix length is a multiple of 3. Encode the canary
+    # at all three offsets and keep only the middle: the first group can mix
+    # with prefix bytes and the last group with whatever follows.
+    for offset in range(3):
+        encoded = base64.b64encode(b"\0" * offset + raw).decode("ascii").rstrip("=")
+        middle = encoded[4 if offset else 0:-4]
+        patterns.append((f"base64_offset{offset}", middle.encode("ascii")))
     return patterns
 
 
@@ -1033,7 +1041,7 @@ class PrivacyCanaryTests(unittest.TestCase):
         thread.start()
         try:
             responses = {}
-            for endpoint in ("/", "/api/status", "/api/snapshot"):
+            for endpoint in ("/", "/api/status", "/api/snapshot", "/api/line"):
                 status, body = _http_get(server, endpoint)
                 self.assertEqual(200, status, f"GET {endpoint} (anonymize={anonymize}) returned {status}")
                 responses[endpoint] = body
@@ -1068,6 +1076,12 @@ class PrivacyCanaryTests(unittest.TestCase):
             "json_escaped": json.dumps({"body": CANARY}, ensure_ascii=True),
             "base64": f'{{"blob": "{base64.b64encode(CANARY.encode("utf-8")).decode("ascii")}"}}',
         }
+        # A prefix whose byte length is not a multiple of 3 shifts the base64
+        # alphabet; offsets 1 and 2 must still be caught.
+        for prefix in ("x", "xy", "Gemini用户消息 "):
+            encoded = base64.b64encode((prefix + CANARY).encode("utf-8")).decode("ascii")
+            samples[f"base64_offset{len(prefix.encode('utf-8')) % 3}"] = f'{{"blob": "{encoded}"}}'
+        
         for expected_form, text in samples.items():
             with self.assertRaises(AssertionError) as ctx:
                 _assert_no_canary(self, text, f"synthetic://{expected_form}")
