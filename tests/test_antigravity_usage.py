@@ -747,6 +747,100 @@ class AntigravityCwdTests(unittest.TestCase):
                 records = antigravity_usage.parse(db)
             self.assertIsNone(records[0]["cwd"])
 
+    def test_two_repositories_and_non_git_project_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            repo_a = self._repo(root, "repo-a")
+            repo_b = self._repo(tmp, "outside-repo")
+            project_p = self._project(root, "notes")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(repo_a, "a.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(repo_b, "b.py")})),
+                (2, _make_step_metadata(
+                    1794600120, "read_file",
+                    {"Path": self._file(project_p, "note.md")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_non_git_parent_cwd_allows_nested_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project_p = self._project(root, "workspace")
+            repo_a = self._repo(project_p, "repo-a")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": project_p})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(repo_a, "app.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertEqual(records[0]["cwd"], os.path.realpath(repo_a))
+
+    def test_in_root_repository_conflicts_with_sibling_non_git_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            repo_x = self._repo(root, "proj-x")
+            project_y = self._project(root, "proj-y")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "read_file",
+                    {"Path": self._file(repo_x, "app.py")})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(project_y, "note.md")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_nested_repository_conflicts_when_other_non_git_project_also_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project_p = self._project(root, "workspace")
+            repo_a = self._repo(project_p, "repo-a")
+            project_y = self._project(root, "other")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": project_p})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(repo_a, "app.py")})),
+                (2, _make_step_metadata(
+                    1794600120, "read_file",
+                    {"Path": self._file(project_y, "note.md")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
+    def test_two_nested_repositories_under_same_project_leave_cwd_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, "code")
+            project_p = self._project(root, "workspace")
+            repo_a = self._repo(project_p, "repo-a")
+            repo_b = self._repo(project_p, "repo-b")
+            db = self._db(tmp, [
+                (0, _make_step_metadata(
+                    1794600000, "run_command", {"Cwd": project_p})),
+                (1, _make_step_metadata(
+                    1794600060, "read_file",
+                    {"Path": self._file(repo_a, "a.py")})),
+                (2, _make_step_metadata(
+                    1794600120, "read_file",
+                    {"Path": self._file(repo_b, "b.py")})),
+            ])
+            with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": root}):
+                records = antigravity_usage.parse(db)
+            self.assertIsNone(records[0]["cwd"])
+
     def test_worktree_sibling_project_does_not_conflict_with_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp, "code")
