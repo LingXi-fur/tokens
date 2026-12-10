@@ -1301,10 +1301,10 @@ class LiveDashboardTests(unittest.TestCase):
 
 
 def _line_record(day, ts, source, model, inp, out, cache_read=0, cache_write=0, thoughts=0,
-                 *, uncertain=False):
+                 *, uncertain=False, session=None):
     total = inp + out + cache_read + cache_write + thoughts
     parts = [0, 0, 0, 0, 0] if uncertain else [inp, out, cache_read, cache_write, thoughts]
-    return {
+    rec = {
         "date": day,
         "ts": ts,
         "source": source,
@@ -1316,6 +1316,9 @@ def _line_record(day, ts, source, model, inp, out, cache_read=0, cache_write=0, 
         "total": total,
         "billing": {"v": 1, "uncertain": uncertain, "parts": parts},
     }
+    if session is not None:
+        rec["session"] = session
+    return rec
 
 
 class LineEndpointTests(unittest.TestCase):
@@ -1544,6 +1547,201 @@ class LineEndpointTests(unittest.TestCase):
         self.assertIsNone(summary["top_source"])
         self.assertIsNone(summary["top_share"])
         self.assertAlmostEqual(-100.0, summary["delta_pct"], places=1)
+
+    def test_endpoint_session_query_from_in_memory_snapshot_and_no_scan(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+        # claude-sonnet-5.5: $2/M in, $10/M out.
+        # sess-alpha spans 2 days:
+        #   day 1: 250k in + 50k out = $0.50 + $0.50 = $1.00
+        #   day 2: 500k in + 100k out = $1.00 + $1.00 = $2.00  -> total $3.00
+        records = [
+            _line_record(
+                "2026-12-08",
+                datetime(2026, 12, 8, 23, 50, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 250_000, 50_000,
+                session="sess-alpha",
+            ),
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 0, 10, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 500_000, 100_000,
+                session="sess-alpha",
+            ),
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "unpriced-mystery-model", 100_000, 20_000,
+                session="sess-unpriced",
+            ),
+        ]
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        dashboard._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)), \
+                mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}), \
+                mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}):
+            dashboard.refresh()
+
+        scan_calls = {"read_all": 0, "build_payload": 0, "file_sig": 0}
+
+        def _fail_read(*args, **kwargs):
+            scan_calls["read_all"] += 1
+            return []
+
+        def _fail_build(*args, **kwargs):
+            scan_calls["build_payload"] += 1
+            return {}
+
+        def _fail_sig():
+            scan_calls["file_sig"] += 1
+            return ()
+
+        dashboard._file_signature = _fail_sig
+        server, thread = self._start_server(dashboard)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all", side_effect=_fail_read), \
+                    mock.patch("tokens_cli.live_dashboard.dashboard_payload.build_payload", side_effect=_fail_build):
+                # Known priced session
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-alpha")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["has_snapshot"])
+                self.assertAlmostEqual(3.00, data["session_cost_usd"], places=4)
+                self.assertEqual("tokens", data["session_cost_source"])
+                self.assertNotIn("sess-alpha", raw.decode("utf-8"))
+
+                # Unpriced session -> null (never fabricated 0)
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-unpriced")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertIsNone(data["session_cost_usd"])
+                self.assertIsNone(data["session_cost_source"])
+
+                # Unknown session -> null
+                status, _h, raw = self._get(server.server_port, "/api/line?session=does-not-exist")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertIsNone(data["session_cost_usd"])
+                self.assertIsNone(data["session_cost_source"])
+
+                # Illegal session IDs -> null, never echo path or raw input
+                for bad_query in (
+                    "/api/line?session=..%2Fetc%2Fpasswd",
+                    "/api/line?session=..",
+                    "/api/line?session=" + "a" * 129,
+                    "/api/line?session=bad%20space",
+                    "/api/line?session=",
+                ):
+                    with self.subTest(bad_query=bad_query):
+                        status, _h, raw = self._get(server.server_port, bad_query)
+                        self.assertEqual(200, status)
+                        body_text = raw.decode("utf-8")
+                        data = json.loads(body_text)
+                        self.assertIsNone(data["session_cost_usd"])
+                        self.assertIsNone(data["session_cost_source"])
+                        self.assertNotIn("/etc/passwd", body_text)
+                        self.assertNotIn("..", body_text)
+
+                # Plain /api/line remains unchanged (no session_cost_usd polluted into cache)
+                status, _h, raw = self._get(server.server_port, "/api/line")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertNotIn("session_cost_usd", data)
+        finally:
+            self._stop_server(server, thread)
+
+        self.assertEqual(0, scan_calls["read_all"])
+        self.assertEqual(0, scan_calls["build_payload"])
+        self.assertEqual(0, scan_calls["file_sig"])
+
+    def test_endpoint_session_query_anonymized_and_without_snapshot_returns_null(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+
+        # Without snapshot yet
+        empty_dash = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        server, thread = self._start_server(empty_dash)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all") as read_all:
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-alpha")
+                read_all.assert_not_called()
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(200, status)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertFalse(data["has_snapshot"])
+        self.assertIsNone(data["session_cost_usd"])
+        self.assertIsNone(data["session_cost_source"])
+
+        # Anonymized dashboard never maps real session IDs
+        records = [
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 250_000, 50_000,
+                session="sess-secret",
+            ),
+        ]
+        anon_dash = live_dashboard.LiveDashboard(["claude"], anonymize=True, use_cache=False)
+        anon_dash._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)):
+            anon_dash.refresh()
+        summary = anon_dash.line(session_id="sess-secret")
+        self.assertIsNone(summary["session_cost_usd"])
+        self.assertIsNone(summary["session_cost_source"])
+
+    def test_end_to_end_cli_stdin_session_id_only_hits_live_endpoint(self):
+        import io
+        import os
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from tokens_cli import cli
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+        now = datetime(2026, 12, 9, 14, 30, tzinfo=tz)
+        records = [
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 500_000, 100_000,
+                session="sess-live-42",
+            ),
+        ]
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        dashboard._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)), \
+                mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}), \
+                mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}):
+            orig_build = dashboard_payload.build_payload
+            with mock.patch(
+                "tokens_cli.live_dashboard.dashboard_payload.build_payload",
+                side_effect=lambda recs, **kw: orig_build(recs, generated_at=now, **kw),
+            ):
+                dashboard.refresh()
+
+        server, thread = self._start_server(dashboard)
+        stdout = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}), \
+                    mock.patch("tokens_cli.live_dashboard.readers.read_all") as read_all, \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch("sys.stdin", io.StringIO('{"session_id":"sess-live-42"}')):
+                rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                read_all.assert_not_called()
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(0, rc)
+        self.assertEqual("本会话 $2.00 · 今日 $2.00 · Claude 100%", stdout.getvalue().strip())
 
 
 if __name__ == "__main__":
