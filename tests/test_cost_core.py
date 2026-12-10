@@ -798,11 +798,13 @@ const zeroNoCache=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['nocach
 const equalRateCfg={v:1,currency:'USD',reference:false,prices:{'["claude","claude-opus-5.5"]':{rates:['2','5','2','',''],note:''}}};
 const zeroEqualRate=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['opus']),config:equalRateCfg});
 const unsupported=Core.cacheSavings({schema:2,components:[],models:[],rows:[]},{days:day1,models:allIds,config:usd});
+const negativeCfg={v:1,currency:'USD',reference:true,prices:{'["claude","claude-opus-5.5"]':{rates:['2','5','5','',''],note:''}}};
+const negativeRate=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['opus','gpt61']),config:negativeCfg});
 
 // 5. Scope filters: source filter + day filter
 const claudeOnly=Core.cacheSavings(mixedCost,{days:new Set(['2026-07-01','2026-07-02']),models:allIds,sources:new Set(['claude']),config:partialCfg});
 
-process.stdout.write(JSON.stringify({fromView,fromScope,customOverride,big,zeroNoCache,zeroEqualRate,unsupported,claudeOnly},bi));
+process.stdout.write(JSON.stringify({fromView,fromScope,customOverride,big,zeroNoCache,zeroEqualRate,unsupported,claudeOnly,negativeRate},bi));
 '''
         proc = subprocess.run(
             ["node", "-e", script, str(CORE)],
@@ -851,6 +853,10 @@ process.stdout.write(JSON.stringify({fromView,fromScope,customOverride,big,zeroN
         self.assertEqual(0, data["zeroNoCache"]["excludedCount"])
         self.assertEqual("BigInt:0", data["zeroEqualRate"]["savingsScaled"])
         self.assertEqual(1, data["zeroEqualRate"]["pricedCount"])
+        # A user cache_read rate above the input rate counts as 0 for that model and
+        # must not cancel gpt-6.1-sol's 2M * (2 - 0.10) = $3.80.
+        self.assertEqual("BigInt:3800000000000", data["negativeRate"]["savingsScaled"])
+        self.assertEqual(2, data["negativeRate"]["pricedCount"])
         self.assertEqual({"supported": False}, data["unsupported"])
 
         # 5. Source & day scoping: claude across day1 + day2 = 2M * $3.80 = $7.60

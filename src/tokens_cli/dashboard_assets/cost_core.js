@@ -247,8 +247,11 @@ function costCompute(cost,scope){
 }
 /* 提示缓存节省估算：对每个有 cache_read 用量的非隐藏模型，仅当 input 与 cache_read
    单价均已公布（非 ''）时按 cache_read × (input 单价 − cache_read 单价) 以 BigInt 累加
-   （分母 10^12）；缺任一单价则计入未计入模型与未计入 token。各来源经 billing_view 归一后
-   parts[0] 均不含 cache_read，uncertain 行已在 costCompute 整行排除。 */
+   （分母 10^12）；缺任一单价则计入未计入模型与未计入 token。公式只用 cache_read 的 token 数，
+   不用 input 的 token 数，所以即使某来源的 input 含缓存也不会在这里重复计算：Claude 本身不含，
+   Codex 在 readers 里已扣除，Gemini CLI 与 uncertain 行在 costCompute 校验/排除；Antigravity
+   的 input 口径（逆向解析的字段）尚未核实，只可能影响原有花费，不影响本节省额。用户把
+   cache_read 单价填得不低于 input 单价时，该模型按 0 计，不抵消其他模型。 */
 function costCacheSavings(costOrView,scope){
   const view=scope===undefined&&costOrView&&typeof costOrView==='object'&&Array.isArray(costOrView.entries)
     ?costOrView
@@ -262,7 +265,8 @@ function costCacheSavings(costOrView,scope){
     if(cacheRead<=0n)continue;
     const inRate=e.rates[0],crRate=e.rates[2];
     if(!e.hidden&&inRate!==null&&crRate!==null){
-      savingsScaled+=cacheRead*(inRate-crRate);
+      const diff=inRate-crRate;
+      if(diff>0n)savingsScaled+=cacheRead*diff;
       pricedTokens+=cacheRead;
       pricedCount++;
       if(e.reference)referenceCount++;else customCount++;
