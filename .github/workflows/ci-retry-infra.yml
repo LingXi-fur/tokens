@@ -1,0 +1,138 @@
+name: CI Retry (Runner Capacity)
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    # No branches filter so main, feat/attribution-evidence, and all PR/feature
+    # branches are covered once this workflow is present on the default branch.
+
+permissions:
+  actions: write
+
+jobs:
+  retry-capacity-cancellation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Only consider first-attempt CI runs whose overall conclusion is 'failure':
+    # - run_attempt == 1 strictly caps retries at 1 (no retry loops).
+    # - conclusion == 'failure' excludes green runs and whole-run cancellations
+    #   (such as concurrency cancel-in-progress or manual cancellation).
+    #   GitHub marks partial runner-capacity cancellations as conclusion 'failure'.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    steps:
+      - name: Rerun cancelled jobs if failure is runner-capacity only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          workflow_id = os.environ["WORKFLOW_ID"]
+          run_number = int(os.environ["RUN_NUMBER"])
+          head_branch = os.environ["HEAD_BRANCH"]
+          head_repo = os.environ["HEAD_REPO"]
+          run_event = os.environ["RUN_EVENT"]
+
+          def gh_api(path, method="GET"):
+              cmd = ["gh", "api", "-X", method, path]
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              if p.returncode != 0:
+                  print(p.stderr, file=sys.stderr)
+                  raise SystemExit(p.returncode)
+              return json.loads(p.stdout) if p.stdout.strip() else {}
+
+          # Avoid rerunning a superseded commit or dispatch (which could cancel
+          # a newer PR run via CI's concurrency group or waste runner capacity).
+          if head_branch and run_event in ("push", "pull_request", "workflow_dispatch"):
+              qs = urllib.parse.urlencode({"branch": head_branch, "per_page": 10})
+              recent = gh_api(
+                  f"repos/{repo}/actions/workflows/{workflow_id}/runs?{qs}"
+              )
+              for other in recent.get("workflow_runs", []):
+                  other_repo = (other.get("head_repository") or {}).get("full_name", "")
+                  if (
+                      other.get("event") == run_event
+                      and other_repo == head_repo
+                      and int(other.get("run_number", 0)) > run_number
+                  ):
+                      print(
+                          f"Skipping rerun: superseded by run #{other['run_number']} "
+                          f"(id={other['id']})."
+                      )
+                      raise SystemExit(0)
+
+          data = gh_api(
+              f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs?per_page=100"
+          )
+          jobs = data.get("jobs", [])
+          if not jobs:
+              print("Skipping rerun: no jobs returned.")
+              raise SystemExit(0)
+          if data.get("total_count", len(jobs)) > len(jobs):
+              print("Skipping rerun: job list truncated.")
+              raise SystemExit(0)
+
+          infra_cancelled = []
+          for job in jobs:
+              name = job.get("name", "<unknown>")
+              conclusion = job.get("conclusion")
+              steps = job.get("steps") or []
+
+              # Never retry if any step failed or timed out.
+              bad_steps = [
+                  s.get("name", "<step>")
+                  for s in steps
+                  if s.get("conclusion") in ("failure", "timed_out")
+              ]
+              if bad_steps:
+                  print(f"Skipping rerun: real step failure in {name}: {bad_steps}")
+                  raise SystemExit(0)
+
+              if conclusion == "success":
+                  continue
+
+              # Only retry jobs cancelled before acquiring a hosted runner
+              # (no runner assigned and zero steps executed).
+              if conclusion == "cancelled":
+                  runner_id = job.get("runner_id") or 0
+                  runner_name = job.get("runner_name") or ""
+                  if runner_id == 0 and not runner_name and len(steps) == 0:
+                      infra_cancelled.append(name)
+                      continue
+                  print(
+                      f"Skipping rerun: {name} was cancelled after starting "
+                      f"(runner_id={runner_id}, runner_name={runner_name!r}, steps={len(steps)})."
+                  )
+                  raise SystemExit(0)
+
+              # Any other non-success conclusion (failure, timed_out, etc.) blocks retry.
+              print(f"Skipping rerun: {name} finished with conclusion={conclusion!r}.")
+              raise SystemExit(0)
+
+          if not infra_cancelled:
+              print("Skipping rerun: no runner-capacity cancelled jobs found.")
+              raise SystemExit(0)
+
+          print(
+              f"Triggering single rerun for runner-capacity cancelled jobs "
+              f"on run {run_id}: {infra_cancelled}"
+          )
+          gh_api(f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", method="POST")
+          print("Rerun requested successfully.")
+          PY

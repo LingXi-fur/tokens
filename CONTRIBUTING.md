@@ -61,6 +61,34 @@ Register the tool once in `src/tokens_cli/sources.py`; reader registration, CLI 
 - Remove registered Git worktrees only after checking tracked and untracked changes, commit ancestry, locks, and active ownership. Use `git worktree remove` without `--force`; keep branches and uncertain worktrees.
 - Do not delete real `out/` reports, backups, or historical evidence based on age or filenames. Use a reviewed, exact cleanup list and stop when permissions or ownership are unclear.
 
+## Reading a red CI run / CI 红了怎么判断与重跑
+
+CI runs Python 3.9–3.13 across Ubuntu (`ubuntu-24.04` for 3.9, `ubuntu-latest` for 3.10–3.13), `macos-latest` (3.9 and 3.13), and `windows-latest` (3.9 and 3.13), plus Chromium/Firefox/WebKit dashboard runtime, JavaScript syntax, and packaging jobs. Every job has an explicit `timeout-minutes` limit (`test`: 11, `browser`: 10, `browser-cross`: 18, `javascript`: 5, `package`: 5), and `concurrency` cancels older runs only for `pull_request` events; pushes to `main` and `workflow_dispatch` runs (including `feat/attribution-evidence`) are never cancelled. When a run turns red, inspect its jobs before rerunning:
+
+CI 在 Ubuntu（3.9 用 `ubuntu-24.04`，3.10–3.13 用 `ubuntu-latest`）、`macos-latest`（3.9/3.13）和 `windows-latest`（3.9/3.13）上跑全量单测，并包含 Chromium/Firefox/WebKit 看板运行时、JavaScript 语法与打包安装检查。每个 job 均设置了显式 `timeout-minutes`（`test` 11、`browser` 10、`browser-cross` 18、`javascript` 5、`package` 5）；`concurrency` 仅在同一个 PR 有新提交时取消旧运行，推送到 `main` 或手动 `workflow_dispatch`（含 `feat/attribution-evidence`）的运行从不取消。CI 变红时，先检查各 job 状态再决定是否重跑：
+
+```bash
+gh run view <run-id> --json jobs
+gh run view <run-id> --log-failed
+```
+
+- **Runner-capacity cancellation (infrastructure)** — a job is `cancelled` with zero steps executed (`steps: []`, empty `runner_name` / `runner_id: 0`) and `--log-failed` is empty (annotations show *"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries such first-attempt runs once when every other job succeeded and no newer run superseded it; if the retry still hits runner capacity, rerun only the failed/cancelled jobs manually:
+
+  **Runner 容量不足导致的取消（基础设施问题）**——job 状态为 `cancelled`、未执行任何步骤（`steps: []`、未分配 runner 且 `runner_id` 为 0），且 `--log-failed` 为空（注释提示 *"not acquired by Runner"*）。当其余 job 全部成功且没有更新的运行时，`.github/workflows/ci-retry-infra.yml` 会在首次遇到此类问题时自动重跑一次；若重跑仍遇容量不足，可手动只重跑失败/取消的 job：
+
+  ```bash
+  gh run rerun <run-id> --failed
+  ```
+
+- **Real failure or timeout** — any job finishes with `failure` or `timed_out`, has a failed/timed-out step, or ran steps on a runner before being cancelled. `.github/workflows/ci-retry-infra.yml` never retries these runs so real failures are never masked; inspect `--log-failed` and reproduce locally under both `TZ=UTC` and `TZ=Asia/Shanghai`:
+
+  **真实失败或超时**——任意 job 状态为 `failure` 或 `timed_out`、存在失败/超时步骤，或已分配 runner 并开始执行步骤后才被取消。`.github/workflows/ci-retry-infra.yml` 绝不会对此类运行重跑，以免掩盖真实问题；请查看 `--log-failed`，并在本地同时用 `TZ=UTC` 和 `TZ=Asia/Shanghai` 复现排查：
+
+  ```bash
+  PYTHONPATH=src TZ=UTC python3 scripts/run_tests_parallel.py --workers 3
+  PYTHONPATH=src TZ=Asia/Shanghai python3 scripts/run_tests_parallel.py --workers 3
+  ```
+
 ## Pull requests
 
 Describe the user-facing reason for the change and include a short test plan. For dashboard changes, verify desktop and mobile layouts, keyboard operation, reduced motion, empty states, and both themes. Keep privacy claims precise: `--anonymize` pseudonymizes identifiers but does not guarantee anonymity.
