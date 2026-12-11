@@ -219,9 +219,12 @@ GLM_GEMINI_2026_11_19 = {
     "zhipu/glm-5": ["1", "3.20", "0.20", "0", "3.20"],
     "gemini-4-neon": ["3", "15", "0.15", "", "15"],
     "gemini-4-hydrogen": ["1.50", "7.50", "0.075", "", "7.50"],
-    "gemini-2.5-pro": ["1.25", "10", "0.125", "", "10"],
     "gemini-2.5-flash": ["0.30", "2.50", "0.03", "", "2.50"],
     "gemini-3-flash-preview": ["0.50", "3", "0.05", "", "3"],
+}
+# 2026-12-11 对照 Google 官网复核：gemini-2.5-pro 已自 2026-12-01 起路由至 gemini-3.8-flash 计价（截至 2026-12-31）。
+GEMINI_2026_12_11 = {
+    "gemini-2.5-pro": ["0.75", "3.75", "0.075", "", "3.75"],
 }
 # 2026-12-02 对照 Z.ai 官网核对的 GLM-5.4 条目（USD／百万 token；顺序同 COST_PARTS）。
 GLM_5_4_2026_12_02 = {
@@ -229,7 +232,12 @@ GLM_5_4_2026_12_02 = {
     "zhipu/glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
 }
 # 官网未列出的精确名：保持待定价，不得出现在参考表里。
-UNLISTED_GEMINI = ["gemini-3-pro-preview", "gemini-3.8-flash-n", "gemini-4-argon-trial"]
+UNLISTED_GEMINI = [
+    "gemini-3-pro-preview",
+    "gemini-3.8-flash-n",
+    "gemini-4-argon-trial",
+    "gemini-4-hydrogen-tiered-high",
+]
 
 VIEW_KEYS = ["supported", "currency", "referenceCount", "totalIncomplete", "entries",
              "subtotal", "anyPriced", "fullEstimate", "pricedCount", "pendingCount",
@@ -561,10 +569,10 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual(0, view["pendingCount"])
         self.assertTrue(view["fullEstimate"])
         by_id = {e["model"]["identity"]: e for e in view["entries"]}
-        # gemini-2.5-pro: 1.25 + 10 + 0.125 + 0.5*10 = $16.375
-        self.assertEqual("BigInt:16375000000000", by_id["gpro"]["costScaled"])
+        # gemini-2.5-pro（2026-12-01 起按 gemini-3.8-flash 计价）: 0.75 + 3.75 + 0.075 + 0.5*3.75 = $6.45
+        self.assertEqual("BigInt:6450000000000", by_id["gpro"]["costScaled"])
         self.assertEqual("google", by_id["gpro"]["reference"]["vendor"])
-        self.assertEqual("2026-11-19", by_id["gpro"]["reference"]["date"])
+        self.assertEqual("2026-12-11", by_id["gpro"]["reference"]["date"])
         # gemini-4-hydrogen: 1.50 + 7.50 + 0.075 + 0.5*7.50 = $12.825（官网未单列缓存写）
         self.assertEqual("BigInt:12825000000000", by_id["ghyd"]["costScaled"])
         self.assertEqual("google", by_id["ghyd"]["reference"]["vendor"])
@@ -626,9 +634,9 @@ class CostCoreContractTests(unittest.TestCase):
     def test_glm_gemini_reference_entries_match_official_2026_11_19(self):
         table = json.loads(self.result["helpers"]["referenceTable"])
         self.assertEqual("https://docs.z.ai/guides/overview/pricing", table["vendors"]["zai"]["url"])
-        self.assertEqual("https://ai.google.dev/gemini-api/docs/pricing", table["vendors"]["google"]["url"])
+        self.assertEqual("https://aistudio.google.com/docs/pricing", table["vendors"]["google"]["url"])
         self.assertEqual("2026-11-19", table["vendors"]["zai"]["date"])
-        self.assertEqual("2026-11-19", table["vendors"]["google"]["date"])
+        self.assertEqual("2026-12-11", table["vendors"]["google"]["date"])
         for name, rates in GLM_GEMINI_2026_11_19.items():
             entry = table["prices"][name]
             self.assertEqual(rates, entry["rates"], name)
@@ -658,11 +666,25 @@ class CostCoreContractTests(unittest.TestCase):
             self.assertIn("Z.ai 国际美元价，非国内智谱同价", entry["tier"], name)
             self.assertIn("缓存存储限时免费", entry["tier"], name)
             self.assertEqual("0", entry["rates"][3], name)
+        for name, rates in GEMINI_2026_12_11.items():
+            entry = table["prices"][name]
+            self.assertEqual(rates, entry["rates"], name)
+            self.assertEqual("2026-12-11", entry["date"], name)
+            self.assertEqual(5, len(entry["rates"]), name)
+            for rate in entry["rates"]:
+                self.assertRegex(rate, r"^(|\d{1,12}(\.\d{1,6})?)$", name)
+            self.assertEqual("google", entry["vendor"], name)
+            self.assertEqual("", entry["rates"][3], name)
+            self.assertEqual(entry["rates"][1], entry["rates"][4], name)
+            self.assertIn("Standard", entry["tier"], name)
         for name in UNLISTED_GEMINI:
             self.assertNotIn(name, table["prices"], name)
         # 所有 GLM / Gemini 条目都必须已在上表中逐一核对过，避免漏核
         audited = {k for k in table["prices"] if k.startswith(("glm", "zhipu/", "gemini"))}
-        self.assertEqual(set(GLM_GEMINI_2026_11_19) | set(GLM_5_4_2026_12_02), audited)
+        self.assertEqual(
+            set(GLM_GEMINI_2026_11_19) | set(GEMINI_2026_12_11) | set(GLM_5_4_2026_12_02),
+            audited,
+        )
 
     def test_official_pricing_2026_11_19_glm_gemini(self):
         view = self.result["views"]["official-pricing-2026-11-19-glm-gemini"]

@@ -21,7 +21,7 @@ const COST_REFERENCE={
   vendors:{
     anthropic:{label:'Anthropic',date:'2026-12-11',url:'https://platform.claude.com/docs/en/about-claude/pricing'},
     openai:{label:'OpenAI',date:'2026-12-11',url:'https://developers.openai.com/api/docs/pricing'},
-    google:{label:'Google',date:'2026-11-19',url:'https://ai.google.dev/gemini-api/docs/pricing'},
+    google:{label:'Google',date:'2026-12-11',url:'https://aistudio.google.com/docs/pricing'},
     deepseek:{label:'DeepSeek',date:'2026-11-06',url:'https://api-docs.deepseek.com/quick_start/pricing'},
     zai:{label:'Z.ai',date:'2026-11-19',url:'https://docs.z.ai/guides/overview/pricing'},
     moonshot:{label:'Moonshot AI',date:'2026-11-06',url:'https://platform.kimi.ai/docs/pricing'}
@@ -47,10 +47,16 @@ const COST_REFERENCE={
        只写明按底层 Gemini 模型的标准价计费。后缀含义没有官方依据，不入表、不做别名。
        2026-12-09 复核 gemini-4-argon-trial / gemini-4-hydrogen-tiered-high / gemini-3.8-flash-n：
        复查 aistudio.google.com/docs（pricing/models/changelog/deprecations）及 antigravity.google/docs（models/enterprise/plans/changelog/blog），
-       三者仍无官方单独定价、同价别名或免费试用依据，继续保持待定价。 */
+       三者仍无官方单独定价、同价别名或免费试用依据，继续保持待定价。
+       2026-12-11 复核：对照 aistudio.google.com/docs（pricing/models/changelog/deprecations/antigravity-agent）
+       与 antigravity.google/docs（models/plans/pay-as-you-go/sdk/models/enterprise/changelog）：
+       gemini-4-neon / gemini-4-hydrogen / gemini-3-flash-preview 五项单价不变；
+       gemini-2.5-flash 已于 2026-12-01 起自动路由至 gemini-3.5-flash-lite，五项文本档单价不变（音频输入同步降至 $0.30）；
+       gemini-2.5-pro 已于 2026-12-01 起自动路由并按 gemini-3.8-flash 计价，更新为 2026-12-31 前单价（$0.75/$3.75/$0.075）；
+       gemini-4-hydrogen-tiered-high / gemini-4-argon-trial / gemini-3.8-flash-n / gemini-3-pro-preview 仍未列出。 */
     'gemini-4-neon':{vendor:'google',date:'2026-11-19',rates:['3','15','0.15','','15'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-4-hydrogen':{vendor:'google',date:'2026-11-19',rates:['1.50','7.50','0.075','','7.50'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
-    'gemini-2.5-pro':{vendor:'google',date:'2026-11-19',rates:['1.25','10','0.125','','10'],tier:'Standard Paid ≤200K 上下文档（>200K 为输入 $2.50／输出 $15／缓存读 $0.25）；输出价含思考 token；缓存存储 $4.50/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.8-flash 计价'},
+    'gemini-2.5-pro':{vendor:'google',date:'2026-12-11',rates:['0.75','3.75','0.075','','3.75'],tier:'Standard Paid；官网已弃用，2026-12-01 起自动路由并按 gemini-3.8-flash 计价（现价截至 2026-12-31，2027-01-01 起为输入 $1.50／输出 $7.50／缓存读 $0.15）；输出价含思考 token；缓存存储 $0.50/百万 token/小时未计（2027-01-01 起 $1.00）'},
     'gemini-2.5-flash':{vendor:'google',date:'2026-11-19',rates:['0.30','2.50','0.03','','2.50'],tier:'Standard Paid 文本/图像/视频档（音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.5-flash-lite 计价'},
     'gemini-3-flash-preview':{vendor:'google',date:'2026-11-19',rates:['0.50','3','0.05','','3'],tier:'Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计'},
     'deepseek-flash':{vendor:'deepseek',date:'2026-11-18',rates:['0.30','1.20','0.006','','1.20'],tier:'峰时基准（off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计'},
