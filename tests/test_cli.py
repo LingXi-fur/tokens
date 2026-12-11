@@ -839,5 +839,251 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
 
 
+class RelativeDateTests(unittest.TestCase):
+    def setUp(self):
+        self.output = config.OUT_DIR
+        self.summary = config.SESSION_SUMMARY_FILE
+        self.timezone = config.TZ
+
+    def tearDown(self):
+        config.OUT_DIR = self.output
+        config.SESSION_SUMMARY_FILE = self.summary
+        config.TZ = self.timezone
+
+    def test_every_supported_format_and_case_insensitivity(self):
+        # 2026-07-15 is a Wednesday.
+        today = date(2026, 7, 15)
+        cases = [
+            ("2026-07-01", "since", date(2026, 7, 1)),
+            ("2026-07-01", "until", date(2026, 7, 1)),
+            ("2026-07", "since", date(2026, 7, 1)),
+            ("2026-07", "until", date(2026, 7, 31)),
+            ("2026-02", "until", date(2026, 2, 28)),
+            ("2024-02", "until", date(2024, 2, 29)),
+            ("today", "since", date(2026, 7, 15)),
+            ("TODAY", "until", date(2026, 7, 15)),
+            ("  Today ", "since", date(2026, 7, 15)),
+            ("yesterday", "since", date(2026, 7, 14)),
+            ("Yesterday", "until", date(2026, 7, 14)),
+            ("1d", "since", date(2026, 7, 15)),
+            ("7d", "since", date(2026, 7, 9)),
+            ("7D", "until", date(2026, 7, 9)),
+            ("1w", "since", date(2026, 7, 9)),
+            ("2W", "since", date(2026, 7, 2)),
+            ("1m", "since", date(2026, 6, 15)),
+            ("3M", "since", date(2026, 4, 15)),
+            ("this-week", "since", date(2026, 7, 13)),
+            ("THIS-WEEK", "until", date(2026, 7, 19)),
+            ("last-week", "since", date(2026, 7, 6)),
+            ("Last-Week", "until", date(2026, 7, 12)),
+            ("this-month", "since", date(2026, 7, 1)),
+            ("THIS-MONTH", "until", date(2026, 7, 31)),
+            ("last-month", "since", date(2026, 6, 1)),
+            ("Last-Month", "until", date(2026, 6, 30)),
+        ]
+        for text, bound, expected in cases:
+            with self.subTest(text=text, bound=bound):
+                self.assertEqual(expected, cli.parse_relative_date(text, today, bound=bound))
+
+        # Default bound is "since".
+        self.assertEqual(date(2026, 7, 1), cli.parse_relative_date("this-month", today))
+        # datetime anchor is normalized to a plain date.
+        dt_today = datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc)
+        parsed = cli.parse_relative_date("today", dt_today)
+        self.assertIs(type(parsed), date)
+        self.assertEqual(date(2026, 7, 15), parsed)
+
+    def test_month_end_clamping(self):
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("1m", date(2026, 3, 31)))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("1m", date(2024, 3, 31)))
+        self.assertEqual(date(2026, 4, 30), cli.parse_relative_date("1m", date(2026, 5, 31)))
+        self.assertEqual(date(2023, 2, 28), cli.parse_relative_date("12m", date(2024, 2, 29)))
+
+    def test_cross_year_boundaries(self):
+        # 2026-01-01 is a Thursday.
+        new_year = date(2026, 1, 1)
+        self.assertEqual(date(2025, 12, 31), cli.parse_relative_date("yesterday", new_year))
+        self.assertEqual(date(2025, 12, 26), cli.parse_relative_date("7d", new_year))
+        self.assertEqual(date(2025, 12, 26), cli.parse_relative_date("1w", new_year))
+        self.assertEqual(date(2025, 12, 1), cli.parse_relative_date("1m", new_year))
+        self.assertEqual(date(2025, 10, 1), cli.parse_relative_date("3m", new_year))
+        self.assertEqual(date(2025, 12, 29), cli.parse_relative_date("this-week", new_year, bound="since"))
+        self.assertEqual(date(2026, 1, 4), cli.parse_relative_date("this-week", new_year, bound="until"))
+        self.assertEqual(date(2025, 12, 22), cli.parse_relative_date("last-week", new_year, bound="since"))
+        self.assertEqual(date(2025, 12, 28), cli.parse_relative_date("last-week", new_year, bound="until"))
+        self.assertEqual(date(2025, 12, 1), cli.parse_relative_date("last-month", new_year, bound="since"))
+        self.assertEqual(date(2025, 12, 31), cli.parse_relative_date("last-month", new_year, bound="until"))
+
+        # 2026-12-31 is a Thursday; its Sunday falls in 2027.
+        year_end = date(2026, 12, 31)
+        self.assertEqual(date(2026, 12, 28), cli.parse_relative_date("this-week", year_end, bound="since"))
+        self.assertEqual(date(2027, 1, 3), cli.parse_relative_date("this-week", year_end, bound="until"))
+
+    def test_chinese_aliases_start_and_end_bounds(self):
+        today = date(2026, 7, 15)
+        cases = [
+            ("今天", "since", date(2026, 7, 15)),
+            ("今天", "until", date(2026, 7, 15)),
+            ("昨天", "since", date(2026, 7, 14)),
+            ("昨天", "until", date(2026, 7, 14)),
+            ("本周", "since", date(2026, 7, 13)),
+            ("本周", "until", date(2026, 7, 19)),
+            ("上周", "since", date(2026, 7, 6)),
+            ("上周", "until", date(2026, 7, 12)),
+            ("本月", "since", date(2026, 7, 1)),
+            ("本月", "until", date(2026, 7, 31)),
+            ("上月", "since", date(2026, 6, 1)),
+            ("上月", "until", date(2026, 6, 30)),
+        ]
+        for alias, bound, expected in cases:
+            with self.subTest(alias=alias, bound=bound):
+                self.assertEqual(expected, cli.parse_relative_date(alias, today, bound=bound))
+
+    def test_since_and_until_resolution_through_cli(self):
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                fixed = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+                return fixed.astimezone(tz) if tz is not None else fixed
+
+        with mock.patch("tokens_cli.cli.datetime", _FixedDatetime), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "last-month", "--until", "last-month"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-06-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "2026-02", "--until", "2026-02"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-02-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-02-28", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "本月", "--until", "本月"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-07-31", write_dash.call_args.kwargs["until"])
+
+            # Inverted relative range is rejected.
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                cli.main(["dashboard", "--timezone", "UTC", "--since", "this-month", "--until", "last-month"])
+            self.assertEqual(2, caught.exception.code)
+            self.assertIn("--since must not be after --until", stderr.getvalue())
+
+    def test_today_follows_effective_timezone(self):
+        def make_clock(fixed_utc):
+            class _FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_utc.astimezone(tz) if tz is not None else fixed_utc
+            return _FixedDatetime
+
+        # 2026-07-01 18:00 UTC is already 2026-07-02 02:00 in Asia/Shanghai.
+        shanghai_ahead = datetime(2026, 7, 1, 18, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(shanghai_ahead)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("UTC")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+
+            # --timezone overrides config.TZ before --since is parsed.
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today", "--timezone", "Asia/Shanghai"]))
+            self.assertEqual("2026-07-02", write_dash.call_args.kwargs["since"])
+
+            # And --timezone UTC switches back even when config.TZ was Asia/Shanghai.
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "7d", "--timezone", "UTC"]))
+            self.assertEqual("2026-06-25", write_dash.call_args.kwargs["since"])
+
+        # 2026-07-02 02:00 UTC is still 2026-07-01 19:00 in America/Los_Angeles.
+        utc_ahead = datetime(2026, 7, 2, 2, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(utc_ahead)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("America/Los_Angeles")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today", "--timezone", "UTC"]))
+            self.assertEqual("2026-07-02", write_dash.call_args.kwargs["since"])
+
+        # Month-end timezone boundary: 2026-06-30 18:00 UTC is 2026-07-01 02:00 Asia/Shanghai.
+        month_boundary = datetime(2026, 6, 30, 18, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(month_boundary)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-06-30"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("UTC")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "yesterday", "--until", "本月"]))
+            self.assertEqual("2026-06-29", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-06-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "yesterday", "--until", "yesterday"]))
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-07-31", write_dash.call_args.kwargs["until"])
+
+    def test_leap_year_relative_and_invalid_dates(self):
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("yesterday", date(2024, 3, 1)))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("yesterday", date(2026, 3, 1)))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("last-month", date(2024, 3, 15), bound="until"))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("last-month", date(2026, 3, 15), bound="until"))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("this-month", date(2024, 2, 10), bound="until"))
+        with self.assertRaises(ValueError):
+            cli.parse_relative_date("2026-02-29", date(2026, 7, 15))
+
+    def test_invalid_inputs_and_error_message_list_supported_formats(self):
+        today = date(2026, 7, 15)
+        for bad in ("", "   ", "not-a-date", "0d", "0w", "0m", "-7d", "+7d",
+                    "2026-13", "2026-00", "2026-02-29", "2026-02-30", "999999999d", "99999m", "7x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    cli.parse_relative_date(bad, today)
+
+        for flag in ("--since", "--until"):
+            with self.subTest(flag=flag):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                    cli.main(["day", flag, "bad-value"])
+                self.assertEqual(2, caught.exception.code)
+                message = stderr.getvalue()
+                self.assertIn(f"{flag} must be", message)
+                for token in (
+                    "YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "2w", "3m",
+                    "this-week", "last-week", "this-month", "last-month",
+                    "今天", "昨天", "本周", "上周", "本月", "上月",
+                ):
+                    self.assertIn(token, message)
+
+    def test_help_and_docs_describe_relative_dates(self):
+        help_text = cli.build_parser().format_help()
+        for token in ("YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "this-week", "last-month", "本月"):
+            self.assertIn(token, help_text)
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            doc = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                for token in ("YYYY-MM", "today", "yesterday", "7d", "this-week", "last-month", "本月"):
+                    self.assertIn(token, doc)
+
+
 if __name__ == "__main__":
     unittest.main()
