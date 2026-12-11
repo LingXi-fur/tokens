@@ -1,8 +1,13 @@
 from tests import _hermetic  # noqa: F401
+from tests import _node
 import contextlib
+import csv
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -17,8 +22,9 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        line, readers, report_html, report_term)
+from tokens_cli import (cli, config, dashboard_payload, dashboard_wire, demo,
+                        doctor, export_cli, lang as lang_module, line,
+                        readers, report_html, report_term)
 
 
 class CliTests(unittest.TestCase):
@@ -837,6 +843,590 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn('"statusLine"', text)
                 self.assertIn('"command": "tokens line"', text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
+
+
+_DASHBOARD_JS = SRC / "tokens_cli" / "dashboard_assets" / "dashboard.js"
+_COST_CORE_JS = SRC / "tokens_cli" / "dashboard_assets" / "cost_core.js"
+_HAVE_NODE = shutil.which("node") is not None
+if os.environ.get("CI") and not _HAVE_NODE:
+
+    def _export_requires_node(test):
+        def wrapper(self):
+            self.fail("Node.js is required for dashboard CSV parity tests")
+
+        return wrapper
+
+else:
+    _export_requires_node = unittest.skipUnless(
+        _HAVE_NODE,
+        "Node.js is required for dashboard CSV parity tests",
+    )
+
+
+def _export_rec(
+    *,
+    source="claude",
+    day="2026-12-01",
+    model="claude-sonnet-5.5",
+    parts=(1000, 500, 200, 100, 0),
+    total=None,
+    uncertain=False,
+    session="abcdef1234567890",
+    cwd="/synthetic/work/alpha-repo",
+    ts=None,
+):
+    inp, outp, cread, cwrite, thoughts = parts
+    reported = sum(parts) if total is None else total
+    return {
+        "source": source,
+        "ts": ts or f"{day}T10:00:00+00:00",
+        "date": day,
+        "model": model,
+        "input": inp,
+        "output": outp + thoughts,
+        "cache_read": cread,
+        "cache_write": cwrite,
+        "total": reported,
+        "session": session,
+        "cwd": cwd,
+        "billing": {
+            "v": 1,
+            "uncertain": uncertain,
+            "parts": [0, 0, 0, 0, 0] if uncertain else list(parts),
+        },
+    }
+
+
+def _parse_export_csv(text, *, expect_bom=True):
+    if expect_bom:
+        assert text.startswith("\ufeff"), f"missing UTF-8 BOM: {text[:20]!r}"
+        text = text[1:]
+    else:
+        assert not text.startswith("\ufeff"), "unexpected UTF-8 BOM"
+    return list(csv.reader(io.StringIO(text)))
+
+
+class ExportDashboardAlignmentTests(unittest.TestCase):
+    def test_cost_columns_match_dashboard_js_verbatim(self):
+        source = _DASHBOARD_JS.read_text(encoding="utf-8")
+        match = re.search(r"const COST_CSV_COLUMNS=\[([^\]]+)\];", source)
+        self.assertIsNotNone(match, "COST_CSV_COLUMNS not found in dashboard.js")
+        dashboard_cols = tuple(re.findall(r"'([^']+)'", match.group(1)))
+        self.assertEqual(dashboard_cols, export_cli.COST_COLUMNS)
+
+    def test_daily_columns_align_with_dashboard_js_headers(self):
+        source = _DASHBOARD_JS.read_text(encoding="utf-8")
+        parts_match = re.search(r"const DAILY_COST_PARTS=Object\.freeze\(\[([^\]]+)\]\);", source)
+        self.assertIsNotNone(parts_match, "DAILY_COST_PARTS not found in dashboard.js")
+        daily_parts = tuple(re.findall(r"'([^']+)'", parts_match.group(1)))
+
+        daily_fn_start = source.index("function exportDailyCSV()")
+        daily_fn = source[daily_fn_start:daily_fn_start + 700]
+        head_match = re.search(r"const head=\[([^\n]+)\];", daily_fn)
+        self.assertIsNotNone(head_match, "exportDailyCSV head not found in dashboard.js")
+        static_daily_cols = tuple(re.findall(r"'([^']+)'", head_match.group(1)))
+
+        cost_match = re.search(r"const COST_CSV_COLUMNS=\[([^\]]+)\];", source)
+        self.assertIsNotNone(cost_match)
+        cost_cols = set(re.findall(r"'([^']+)'", cost_match.group(1)))
+
+        for col in ("date", "model", "total_tokens", "recorded_calls", *daily_parts, "component_coverage"):
+            self.assertIn(col, static_daily_cols + daily_parts)
+            self.assertIn(col, export_cli.DAILY_COLUMNS)
+        allowed = set(static_daily_cols) | set(daily_parts) | cost_cols
+        self.assertTrue(set(export_cli.DAILY_COLUMNS).issubset(allowed))
+
+    @_export_requires_node
+    def test_cost_csv_matches_dashboard_export_cost_csv_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="claude-sonnet-5.5",
+                        parts=(1_000_000, 200_000, 500_000, 100_000, 0)),
+            _export_rec(source="gemini", day="2026-12-02", model="gemini-4-neon",
+                        parts=(500_000, 100_000, 0, 0, 50_000)),
+            _export_rec(source="opencode", day="2026-12-02", model="mystery-unpriced-v9",
+                        parts=(300_000, 100_000, 0, 0, 0)),
+            _export_rec(source="codex", day="2026-12-02", model="gpt-6.1-sol",
+                        parts=(0, 0, 0, 0, 0), total=4200, uncertain=True),
+        ]
+        py_csv = export_cli.render_export(
+            records, kind="cost", fmt="csv",
+            since="2026-12-01", until="2026-12-02", bom=True,
+        )
+        payload = dashboard_payload.build_payload(
+            records, since="2026-12-01", until="2026-12-02",
+            sources=["claude", "gemini", "opencode", "codex"],
+            include_quota=False,
+        )
+        node_script = r'''
+const fs = require('fs');
+const vm = require('vm');
+const costCoreSrc = fs.readFileSync(process.argv[2], 'utf8');
+const dashSrc = fs.readFileSync(process.argv[3], 'utf8');
+const payload = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
+
+const csvCellStart = dashSrc.indexOf('function csvCell(');
+const csvCellEnd = dashSrc.indexOf('\nconst modalState=', csvCellStart);
+const costCsvStart = dashSrc.indexOf('const COST_CSV_COLUMNS=');
+const costCsvEnd = dashSrc.indexOf('\nfunction costEditorModels()', costCsvStart);
+
+let captured = null;
+const ctx = {
+  DATA: payload,
+  state: { gran: 'day', focusPeriod: null, models: new Set(payload.models) },
+  hasHiddenSources: () => false,
+  rangeInfo: () => ({ since: '2026-12-01', until: '2026-12-02' }),
+  costSourceLabel: s => (payload.source_labels && payload.source_labels[s]) || s || '',
+  costT: (_zh, en) => en,
+  toast: () => {},
+  downloadBlob: (content) => { captured = content; },
+};
+vm.createContext(ctx);
+vm.runInContext(costCoreSrc, ctx);
+ctx.costExactMoney = ctx.CostCore.moneyExact;
+ctx.costView = () => ctx.CostCore.compute(payload.cost, {
+  days: new Set(['2026-12-01', '2026-12-02']),
+  models: new Set(payload.models),
+  config: ctx.CostCore.defaultConfig(),
+});
+vm.runInContext(dashSrc.slice(csvCellStart, csvCellEnd), ctx);
+vm.runInContext(dashSrc.slice(costCsvStart, costCsvEnd), ctx);
+ctx.exportCostCSV();
+process.stdout.write(captured);
+'''
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tmp:
+            json.dump(payload, tmp, ensure_ascii=False)
+            payload_path = tmp.name
+        try:
+            proc = _node.run_node(
+                node_script, str(_COST_CORE_JS), str(_DASHBOARD_JS), payload_path,
+                cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
+            )
+        finally:
+            os.unlink(payload_path)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        js_csv = proc.stdout + "\n"
+        self.assertEqual(js_csv, py_csv)
+
+
+class ExportKindsAndValuesTests(unittest.TestCase):
+    RATES = {
+        "priced-a": [Decimal("2"), Decimal("10"), Decimal("0.10"), Decimal("2.50"), None],
+        "priced-b": [Decimal("3"), Decimal("15"), Decimal("0.15"), None, Decimal("15")],
+    }
+
+    def test_daily_kind_columns_and_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 100_000, 500_000, 0, 0)),
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 100_000, 0, 100_000, 0)),
+            _export_rec(source="gemini", day="2026-12-02", model="priced-b",
+                        parts=(500_000, 100_000, 0, 0, 100_000)),
+            _export_rec(source="opencode", day="2026-12-02", model="unpriced-x",
+                        parts=(1000, 500, 0, 0, 0)),
+            _export_rec(source="codex", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=700, uncertain=True),
+        ]
+        text = export_cli.render_export(
+            records, kind="daily", fmt="csv", bom=True, rates_table=self.RATES,
+        )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.DAILY_COLUMNS), rows[0])
+        by_key = {(r[0], r[1], r[3]): dict(zip(rows[0], r)) for r in rows[1:]}
+        self.assertEqual(4, len(by_key))
+        self.assertEqual("2026-12-02", rows[1][0])
+        self.assertEqual("2026-12-01", rows[-1][0])
+
+        c = by_key[("2026-12-01", "claude", "priced-a")]
+        self.assertEqual("Claude Code", c["source_label"])
+        self.assertEqual("1800000", c["total_tokens"])
+        self.assertEqual("2", c["recorded_calls"])
+        self.assertEqual("1000000", c["input"])
+        self.assertEqual("200000", c["output"])
+        self.assertEqual("500000", c["cache_read"])
+        self.assertEqual("100000", c["cache_write"])
+        self.assertEqual("0", c["thoughts"])
+        self.assertEqual("complete", c["component_coverage"])
+        self.assertEqual("USD", c["currency"])
+        self.assertEqual("priced_reference", c["status"])
+        self.assertEqual("4.3", c["estimated_cost"])
+
+        g = by_key[("2026-12-02", "gemini", "priced-b")]
+        self.assertEqual("100000", g["thoughts"])
+        self.assertEqual("priced_reference", g["status"])
+        self.assertEqual("4.5", g["estimated_cost"])
+
+        u = by_key[("2026-12-02", "opencode", "unpriced-x")]
+        self.assertEqual("pending", u["status"])
+        self.assertEqual("", u["estimated_cost"])
+
+        x = by_key[("2026-12-01", "codex", "priced-a")]
+        self.assertEqual("unknown", x["component_coverage"])
+        self.assertEqual("", x["input"])
+        self.assertEqual("unknown", x["status"])
+        self.assertEqual("", x["estimated_cost"])
+
+    def test_daily_and_sessions_partial_and_cost_edge_cases(self):
+        daily_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 0, 0, 0, 0)),
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=500, uncertain=True),
+        ]
+        daily_rows = export_cli.build_daily_rows(daily_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(daily_rows))
+        self.assertEqual("partial", daily_rows[0]["component_coverage"])
+        self.assertEqual("partial", daily_rows[0]["status"])
+        self.assertEqual("2", daily_rows[0]["estimated_cost"])
+
+        bad_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=-1, uncertain=True),
+        ]
+        cost_rows = export_cli.build_cost_rows(bad_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(cost_rows))
+        self.assertEqual("summary", cost_rows[0]["row_type"])
+        self.assertEqual("no_entries", cost_rows[0]["status"])
+        self.assertIs(True, cost_rows[0]["total_incomplete"])
+        self.assertIs(False, cost_rows[0]["full_estimate"])
+        self.assertIsNone(cost_rows[0]["priced_subtotal"])
+
+        sess_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(500_000, 0, 0, 0, 0), session="sess99990000", cwd=None),
+            _export_rec(source="claude", day="2026-12-01", model="unpriced-z",
+                        parts=(100_000, 0, 0, 0, 0), session="sess99990000", cwd=None),
+        ]
+        sess_rows = export_cli.build_session_rows(sess_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(sess_rows))
+        self.assertEqual("sess9999", sess_rows[0]["session_id"])
+        self.assertEqual("", sess_rows[0]["project"])
+        self.assertEqual("", sess_rows[0]["project_path"])
+        self.assertEqual("partial", sess_rows[0]["status"])
+        self.assertEqual("1", sess_rows[0]["estimated_cost"])
+
+    def test_cost_kind_columns_and_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 500_000, 0, 0, 0)),
+            _export_rec(source="gemini", day="2026-12-01", model="priced-b",
+                        parts=(100_000, 0, 0, 50_000, 0)),
+            _export_rec(source="codex", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=900, uncertain=True),
+        ]
+        text = export_cli.render_export(
+            records, kind="cost", fmt="csv",
+            since="2026-12-01", until="2026-12-01", bom=True,
+            rates_table=self.RATES,
+        )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.COST_COLUMNS), rows[0])
+        self.assertEqual(4, len(rows))
+
+        e1 = dict(zip(rows[0], rows[1]))
+        self.assertEqual("entry", e1["row_type"])
+        self.assertEqual("2026-12-01..2026-12-01", e1["period"])
+        self.assertEqual("claude", e1["source"])
+        self.assertEqual("priced-a", e1["model"])
+        self.assertEqual("USD", e1["currency"])
+        self.assertEqual("priced_reference", e1["status"])
+        self.assertEqual("2", e1["input_rate"])
+        self.assertEqual("10", e1["output_rate"])
+        self.assertEqual("0.10", e1["cache_read_rate"])
+        self.assertEqual("2.50", e1["cache_write_rate"])
+        self.assertEqual("", e1["thoughts_rate"])
+        self.assertEqual("7", e1["estimated_cost"])
+
+        e2 = dict(zip(rows[0], rows[2]))
+        self.assertEqual("entry", e2["row_type"])
+        self.assertEqual("gemini", e2["source"])
+        self.assertEqual("priced-b", e2["model"])
+        self.assertEqual("pending", e2["status"])
+        self.assertEqual("", e2["estimated_cost"])
+
+        summary = dict(zip(rows[0], rows[3]))
+        self.assertEqual("summary", summary["row_type"])
+        self.assertEqual("summary", summary["status"])
+        self.assertEqual("3", summary["total_calls"])
+        self.assertEqual("1", summary["unknown_calls"])
+        self.assertEqual("900", summary["unknown_tokens"])
+        self.assertEqual("0", summary["invalid_rows"])
+        self.assertEqual("false", summary["total_incomplete"])
+        self.assertEqual("false", summary["full_estimate"])
+        self.assertEqual("7", summary["priced_subtotal"])
+
+    def test_sessions_kind_truncates_id_and_never_reads_content(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(500_000, 100_000, 0, 0, 0),
+                        session="12345678-aaaa-bbbb-cccc-ddddeeeeffff",
+                        cwd="/synthetic/projects/payments"),
+            _export_rec(source="claude", day="2026-12-03", model="priced-b",
+                        parts=(200_000, 100_000, 0, 0, 0),
+                        session="12345678-aaaa-bbbb-cccc-ddddeeeeffff",
+                        cwd="/synthetic/projects/payments"),
+            _export_rec(source="codex", day="2026-12-02", model="priced-a",
+                        parts=(100, 50, 0, 0, 0), session=None, cwd="/synthetic/other"),
+        ]
+        with mock.patch.object(readers, "session_title", side_effect=AssertionError("must not read titles")), \
+                mock.patch.object(readers, "load_session_summaries", side_effect=AssertionError("must not read summaries")):
+            text = export_cli.render_export(
+                records, kind="sessions", fmt="csv", bom=True,
+                rates_table=self.RATES,
+            )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.SESSION_COLUMNS), rows[0])
+        self.assertEqual(2, len(rows))
+        row = dict(zip(rows[0], rows[1]))
+        self.assertEqual("12345678", row["session_id"])
+        self.assertNotIn("aaaa-bbbb", text)
+        self.assertEqual("claude", row["source"])
+        self.assertEqual("projects/payments", row["project"])
+        self.assertEqual("/synthetic/projects/payments", row["project_path"])
+        self.assertEqual("2026-12-01", row["first_date"])
+        self.assertEqual("2026-12-03", row["last_date"])
+        self.assertEqual("priced-a;priced-b", row["models"])
+        self.assertEqual("900000", row["total_tokens"])
+        self.assertEqual("2", row["recorded_calls"])
+        self.assertEqual("4.1", row["estimated_cost"])
+        self.assertEqual("priced_reference", row["status"])
+
+
+class ExportFormatAndSecurityTests(unittest.TestCase):
+    def test_bom_and_no_bom(self):
+        records = [_export_rec()]
+        with_bom = export_cli.render_export(records, kind="daily", fmt="csv", bom=True)
+        without_bom = export_cli.render_export(records, kind="daily", fmt="csv", bom=False)
+        self.assertTrue(with_bom.startswith("\ufeff"))
+        self.assertEqual(b"\xef\xbb\xbf", with_bom.encode("utf-8")[:3])
+        self.assertFalse(without_bom.startswith("\ufeff"))
+        self.assertEqual(with_bom[1:], without_bom)
+
+    def test_csv_injection_and_rfc4180_escaping(self):
+        dangerous = [
+            "=CMD|' /C calc'!A0",
+            "+1+1",
+            "-2+3",
+            "@SUM(1+1)",
+            "  =1+1",
+            "\t+1",
+            "\u00a0-1",
+            "\ufeff@evil",
+            "\x00=1",
+        ]
+        for value in dangerous:
+            with self.subTest(value=value):
+                cell = export_cli.csv_cell(value)
+                parsed = next(csv.reader(io.StringIO(cell)))[0]
+                self.assertEqual("'" + value, parsed)
+
+        self.assertEqual('"a,b"', export_cli.csv_cell("a,b"))
+        self.assertEqual('"say ""hi"""', export_cli.csv_cell('say "hi"'))
+        self.assertEqual('"line1\nline2"', export_cli.csv_cell("line1\nline2"))
+        combined = export_cli.csv_cell('=HYPERLINK("http://x","click"),bad')
+        self.assertTrue(combined.startswith('"\'='))
+        self.assertEqual("'=HYPERLINK(\"http://x\",\"click\"),bad",
+                         next(csv.reader(io.StringIO(combined)))[0])
+
+        records = [_export_rec(model="=SUM(A1)", session="=bad12345678", cwd="@evil/path,dir")]
+        csv_text = export_cli.render_export(records, kind="sessions", fmt="csv", bom=False)
+        rows = _parse_export_csv(csv_text, expect_bom=False)
+        row = dict(zip(rows[0], rows[1]))
+        self.assertTrue(row["session_id"].startswith("'="))
+        self.assertTrue(row["models"].startswith("'="))
+        self.assertTrue(row["project"].startswith("'@"))
+        self.assertTrue(row["project_path"].startswith("'@"))
+
+        jsonl_text = export_cli.render_export(records, kind="sessions", fmt="jsonl")
+        obj = json.loads(jsonl_text.strip())
+        self.assertEqual("=bad1234", obj["session_id"])
+        self.assertEqual("@evil/path,dir", obj["project_path"])
+
+    def test_anonymize_pseudonymizes_projects_paths_sessions_and_overflow_models(self):
+        records = []
+        for idx in range(10):
+            records.append(
+                _export_rec(
+                    day="2026-12-01",
+                    model=f"model-{idx:02d}",
+                    parts=((10 - idx) * 1000, 0, 0, 0, 0),
+                    session="secret-session-99887766",
+                    cwd="/private/client/super-secret-repo",
+                    ts=f"2026-12-01T10:{59 - idx:02d}:00+00:00",
+                )
+            )
+        sessions_csv = export_cli.render_export(
+            records, kind="sessions", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("super-secret-repo", sessions_csv)
+        self.assertNotIn("/private/client", sessions_csv)
+        self.assertNotIn("secret-s", sessions_csv)
+        self.assertNotIn("model-08", sessions_csv)
+        self.assertNotIn("model-09", sessions_csv)
+        rows = _parse_export_csv(sessions_csv, expect_bom=False)
+        row = dict(zip(rows[0], rows[1]))
+        self.assertTrue(row["session_id"].startswith("Session-"))
+        self.assertTrue(row["project"].startswith("Project-"))
+        self.assertEqual(row["project"], row["project_path"])
+
+        daily_csv = export_cli.render_export(
+            records, kind="daily", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("model-08", daily_csv)
+        self.assertNotIn("model-09", daily_csv)
+        self.assertIn(",other,", daily_csv)
+
+        cost_csv = export_cli.render_export(
+            records, kind="cost", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("model-08", cost_csv)
+        self.assertNotIn("model-09", cost_csv)
+
+    def test_jsonl_format_for_all_kinds(self):
+        records = [_export_rec(day="2026-12-01", model="claude-sonnet-5.5", parts=(1000, 500, 0, 0, 0))]
+        for kind in export_cli.KINDS:
+            with self.subTest(kind=kind):
+                out = export_cli.render_export(records, kind=kind, fmt="jsonl")
+                self.assertFalse(out.startswith("\ufeff"))
+                lines = out.strip().splitlines()
+                self.assertGreaterEqual(len(lines), 1)
+                for line_text in lines:
+                    obj = json.loads(line_text)
+                    self.assertEqual(list(export_cli.COLUMNS_BY_KIND[kind]), list(obj.keys()))
+                if kind == "daily":
+                    obj = json.loads(lines[0])
+                    self.assertIsInstance(obj["total_tokens"], int)
+                    self.assertIsInstance(obj["recorded_calls"], int)
+                elif kind == "cost":
+                    summary = json.loads(lines[-1])
+                    self.assertEqual("summary", summary["row_type"])
+                    self.assertIs(True, summary["full_estimate"])
+                    self.assertIs(False, summary["total_incomplete"])
+
+    def test_empty_data_outputs_only_header_for_csv_and_empty_for_jsonl(self):
+        for kind in export_cli.KINDS:
+            with self.subTest(kind=kind):
+                out_bom = export_cli.render_export([], kind=kind, fmt="csv", bom=True)
+                rows = _parse_export_csv(out_bom, expect_bom=True)
+                self.assertEqual([list(export_cli.COLUMNS_BY_KIND[kind])], rows)
+
+                out_no_bom = export_cli.render_export([], kind=kind, fmt="csv", bom=False)
+                rows_no_bom = _parse_export_csv(out_no_bom, expect_bom=False)
+                self.assertEqual([list(export_cli.COLUMNS_BY_KIND[kind])], rows_no_bom)
+
+                out_jsonl = export_cli.render_export([], kind=kind, fmt="jsonl")
+                self.assertEqual("", out_jsonl)
+
+                out_filtered = export_cli.render_export(
+                    [_export_rec(day="2026-01-01")],
+                    kind=kind, fmt="csv", since="2026-12-01", until="2026-12-31", bom=False,
+                )
+                self.assertEqual(
+                    [list(export_cli.COLUMNS_BY_KIND[kind])],
+                    _parse_export_csv(out_filtered, expect_bom=False),
+                )
+
+
+class ExportCliIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.output = config.OUT_DIR
+        self.timezone = config.TZ
+
+    def tearDown(self):
+        config.OUT_DIR = self.output
+        config.TZ = self.timezone
+
+    def test_cli_export_stdout_and_output_file_without_discovery_noise(self):
+        records = [_export_rec(day="2026-12-05", model="claude-sonnet-5.5", parts=(1000, 500, 0, 0, 0))]
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [mock.Mock(name="claude")], [], True)), \
+                mock.patch("tokens_cli.cli.source_registry.format_detection",
+                           return_value="Auto-detected sources: Claude Code"), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=records), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["export", "--kind", "cost", "--since", "2026-12-01", "--until", "2026-12-07"])
+        self.assertEqual(0, rc)
+        text = stdout.getvalue()
+        self.assertNotIn("Auto-detected", text)
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.COST_COLUMNS), rows[0])
+        self.assertEqual(3, len(rows))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "sub" / "report.csv"
+            orig_out_dir = config.OUT_DIR
+            with mock.patch("tokens_cli.cli.source_registry.resolve",
+                            return_value=(["claude"], [], [], False)), \
+                    mock.patch("tokens_cli.cli.readers.read_all", return_value=records):
+                rc = cli.main(["export", "--kind", "daily", "--output", str(out_file), "--timezone", "UTC"])
+            self.assertEqual(0, rc)
+            self.assertEqual(orig_out_dir, config.OUT_DIR)
+            self.assertEqual("UTC", config.timezone_name())
+            raw_bytes = out_file.read_bytes()
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            rows = _parse_export_csv(raw_bytes.decode("utf-8"), expect_bom=True)
+            self.assertEqual(list(export_cli.DAILY_COLUMNS), rows[0])
+            self.assertEqual(2, len(rows))
+
+    def test_cli_export_empty_sources_outputs_header_only_and_exits_zero(self):
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=([], [], [], False)), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["export", "--kind", "sessions", "--no-bom"])
+        self.assertEqual(0, rc)
+        rows = _parse_export_csv(stdout.getvalue(), expect_bom=False)
+        self.assertEqual([list(export_cli.SESSION_COLUMNS)], rows)
+
+    def test_cli_export_incomplete_collection_returns_one(self):
+        stderr = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all",
+                           side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
+                mock.patch("sys.stderr", stderr):
+            rc = cli.main(["export", "--kind", "daily"])
+        self.assertEqual(1, rc)
+        self.assertIn("incomplete", stderr.getvalue())
+
+    def test_cli_export_flag_validation(self):
+        invalid_invocations = [
+            ["export", "--csv", "--jsonl"],
+            ["day", "--kind", "daily"],
+            ["day", "--csv"],
+            ["day", "--jsonl"],
+            ["day", "--no-bom"],
+            ["export", "--kind", "bogus"],
+        ]
+        for argv in invalid_invocations:
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as caught:
+                cli.main(argv)
+            self.assertEqual(2, caught.exception.code)
+
+    def test_export_cli_is_lazy_loaded(self):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            "assert 'tokens_cli.export_cli' not in sys.modules; "
+            "assert 'export_cli' in cli._LAZY_MODULES"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+    def test_docs_include_export_section(self):
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="export"', text)
+                self.assertIn("tokens export", text)
+                self.assertIn("--kind", text)
+                self.assertIn("--jsonl", text)
+                self.assertIn("--no-bom", text)
 
 
 if __name__ == "__main__":

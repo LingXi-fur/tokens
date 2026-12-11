@@ -8,13 +8,14 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line"]
+            "outcomes", "line", "export"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
     "config": ".config",
     "demo": ".demo",
     "doctor": ".doctor",
+    "export_cli": ".export_cli",
     "live_dashboard": ".live_dashboard",
     "outcomes": ".outcomes",
     "quota": ".quota",
@@ -28,6 +29,7 @@ _LAZY_MODULES = {
 _VALUE_FLAGS = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
+    "--kind",
 })
 
 
@@ -125,9 +127,10 @@ def build_parser():
     parser.add_argument("--html", action="store_true", help="write a static HTML report")
     parser.add_argument("--dashboard", action="store_true", help="write the interactive offline dashboard")
     parser.add_argument("--anonymize", action="store_true",
-                        help="pseudonymize identifiers in an offline or live dashboard")
+                        help="pseudonymize identifiers in dashboard, demo, serve, or export mode")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
-    parser.add_argument("--output", metavar="DIR", help="output directory (default: ./out)")
+    parser.add_argument("--output", metavar="PATH",
+                        help="output directory (default: ./out), or file path with export")
     parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
     parser.add_argument("--lang", choices=lang_module.SUPPORTED,
                         help="terminal and static HTML language (en or zh; default: system locale)")
@@ -136,6 +139,14 @@ def build_parser():
                         help="with doctor, show how Claude request names map to models")
     parser.add_argument("--json", action="store_true",
                         help="with doctor, quota, outcomes, or line, print machine-readable JSON")
+    parser.add_argument("--kind", choices=export_cli.KINDS,
+                        help="with export, dataset to export: daily, cost, or sessions (default: daily)")
+    parser.add_argument("--csv", action="store_true",
+                        help="with export, write RFC 4180 CSV (default)")
+    parser.add_argument("--jsonl", action="store_true",
+                        help="with export, write JSON Lines instead of CSV")
+    parser.add_argument("--no-bom", action="store_true",
+                        help="with export --csv, omit the UTF-8 BOM")
     parser.add_argument("--format", metavar="TEMPLATE",
                         help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
     parser.add_argument("--interval", type=_positive_float, default=300.0,
@@ -177,7 +188,7 @@ def _date(value, flag, parser):
 
 
 def _configure(args, parser):
-    if args.output:
+    if args.output and args.range != "export":
         config.set_output_dir(args.output)
     if args.timezone:
         try:
@@ -193,15 +204,23 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "export")
     ):
-        parser.error("--anonymize requires dashboard, demo, or serve mode")
+        parser.error("--anonymize requires dashboard, demo, serve, or export mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.format is not None and args.range != "line":
         parser.error("--format requires line mode")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line")):
         parser.error("--json requires doctor, quota, outcomes, or line")
+    if args.kind is not None and args.range != "export":
+        parser.error("--kind requires export mode")
+    if (args.csv or args.jsonl) and args.range != "export":
+        parser.error("--csv and --jsonl require export mode")
+    if args.no_bom and args.range != "export":
+        parser.error("--no-bom requires export mode")
+    if args.csv and args.jsonl:
+        parser.error("--csv and --jsonl cannot be used together")
 
 
 def _open_generated(path):
@@ -257,8 +276,33 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range != "demo":
+    if discovery_text and not args.json and args.range not in ("demo", "export"):
         print(discovery_text, flush=True)
+
+    if args.range == "export":
+        if selected_sources:
+            try:
+                records = readers.read_all(sources=selected_sources,
+                                           use_cache=not args.no_cache)
+            except readers.CollectionIncompleteError:
+                print(
+                    "Local log collection is incomplete; no export was written. "
+                    "Check log readability and collection limits, then retry.",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            records = []
+        return export_cli.run_export(
+            records,
+            kind=args.kind or export_cli.DEFAULT_KIND,
+            fmt="jsonl" if args.jsonl else "csv",
+            since=args.since,
+            until=args.until,
+            anonymize=args.anonymize,
+            bom=not args.no_bom,
+            output=args.output,
+        )
 
     if args.range == "doctor":
         if not args.models:
