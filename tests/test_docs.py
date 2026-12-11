@@ -96,7 +96,12 @@ class DocumentParser(HTMLParser):
 class DocsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.html_files = sorted(DOCS.rglob("*.html"))
+        # docs/design/ holds internal prototypes, not published site pages:
+        # they have no lang/viewport/aria contract and are not in the sitemap.
+        cls.html_files = sorted(
+            path for path in DOCS.rglob("*.html")
+            if "design" not in path.relative_to(DOCS).parts
+        )
         cls.parsers = {}
         for path in cls.html_files:
             parser = DocumentParser()
