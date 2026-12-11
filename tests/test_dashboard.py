@@ -656,6 +656,15 @@ class DashboardTests(unittest.TestCase):
         explicit_overrides = tail[media_end + 2:].strip()
         norm = lambda s: re.sub(r"\s+", " ", s.replace(":root:not([data-theme=light])", ":root[data-theme=dark]")).strip()
         self.assertEqual(norm(auto_overrides), norm(explicit_overrides))
+        for snippet in (
+            ":root[data-theme=dark] .passport{background:var(--surface);color:var(--ink);",
+            ":root[data-theme=dark] .hud::before{background:none}",
+            ":root[data-theme=dark] .kpi.is-primary::before,",
+            ":root[data-theme=dark] .badge.tier-prismatic.on .ring{background:var(--surface-2);border-color:var(--accent)}",
+            ":root[data-theme=dark] .almanac-modal{background:rgba(0,0,0,.72)}",
+            ":root[data-theme=dark] .mode-explore{--mode-color:#BF5AF2}",
+        ):
+            self.assertIn(snippet, explicit_overrides)
 
     def test_template_filters_flow_and_keeps_mobile_targets_and_status_cases(self):
         template = report_dashboard._TEMPLATE
