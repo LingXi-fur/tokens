@@ -788,6 +788,7 @@ class DocsTests(unittest.TestCase):
             "--surface": "#1c1c1e",
             "--surface-solid": "#1c1c1e",
             "--surface-2": "#2c2c2e",
+            "--fill-control": "#3a3a3c",
             "--text": "#f5f5f7",
             "--muted": "#98989d",
             "--faint": "#6e6e73",
@@ -814,6 +815,8 @@ class DocsTests(unittest.TestCase):
             with self.subTest(dark_glass=label):
                 self.assertIn("backdrop-filter: saturate(180%) blur(20px)", chunk)
                 self.assertIn("background: var(--bg)", chunk)
+                self.assertIn("background: var(--bg-elevated)", chunk)
+                self.assertIn("background: var(--fill-control)", chunk)
 
         # 3. 亮色块与改动前完全一致
         expected_light = {

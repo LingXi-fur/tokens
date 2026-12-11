@@ -409,10 +409,14 @@ tr:last-child td { border-bottom: 0; }
   :root[data-theme="dark"] .search-modal { background: rgba(0, 0, 0, 0.72); }
   :root[data-theme="dark"] .search-panel,
   :root[data-theme="dark"] .theme-menu,
-  :root[data-theme="dark"] .mobile-panel { background: var(--surface-solid); box-shadow: none; }
+  :root[data-theme="dark"] .mobile-panel { background: var(--bg-elevated); box-shadow: none; }
   :root[data-theme="dark"] .theme-option { background: transparent; color: var(--text); }
+  :root[data-theme="dark"] .search-result:hover,
+  :root[data-theme="dark"] .search-result.active,
   :root[data-theme="dark"] .theme-option:hover,
-  :root[data-theme="dark"] .theme-option.active { background: var(--surface-2); color: var(--text); }
+  :root[data-theme="dark"] .theme-option.active,
+  :root[data-theme="dark"] .mobile-panel a:hover,
+  :root[data-theme="dark"] .mobile-panel a[aria-current="page"] { background: var(--fill-control); color: var(--text); }
   :root[data-theme="dark"] .not-found-code { text-shadow: none; }
 
   @supports not ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
@@ -496,10 +500,14 @@ tr:last-child td { border-bottom: 0; }
   :root:not([data-theme="light"]) .search-modal { background: rgba(0, 0, 0, 0.72); }
   :root:not([data-theme="light"]) .search-panel,
   :root:not([data-theme="light"]) .theme-menu,
-  :root:not([data-theme="light"]) .mobile-panel { background: var(--surface-solid); box-shadow: none; }
+  :root:not([data-theme="light"]) .mobile-panel { background: var(--bg-elevated); box-shadow: none; }
   :root:not([data-theme="light"]) .theme-option { background: transparent; color: var(--text); }
+  :root:not([data-theme="light"]) .search-result:hover,
+  :root:not([data-theme="light"]) .search-result.active,
   :root:not([data-theme="light"]) .theme-option:hover,
-  :root:not([data-theme="light"]) .theme-option.active { background: var(--surface-2); color: var(--text); }
+  :root:not([data-theme="light"]) .theme-option.active,
+  :root:not([data-theme="light"]) .mobile-panel a:hover,
+  :root:not([data-theme="light"]) .mobile-panel a[aria-current="page"] { background: var(--fill-control); color: var(--text); }
   :root:not([data-theme="light"]) .not-found-code { text-shadow: none; }
 
   @supports not ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
