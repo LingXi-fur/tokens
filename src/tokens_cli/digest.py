@@ -9,6 +9,7 @@ under 30 lines.
 from __future__ import annotations
 
 import collections
+from decimal import Decimal
 import os
 import platform
 import shutil
@@ -51,13 +52,14 @@ TEXT = {
         "project_line_plain": "- {name}: ${cost:,.2f}",
         "notable": "Worth noting",
         "nothing_notable": "- Nothing notable this period.",
-        "rule_tool_doubled": "- {tool} spend more than doubled vs the previous period (${cost:,.2f}).",
+        "rule_tool_doubled": "- {tool} spend doubled or more vs the previous period (${cost:,.2f}).",
         "rule_unpriced": "- Unpriced models cover {pct:.1f}% of tokens.",
         "rule_session": "- One session accounts for {pct:.1f}% of spend.",
         "rule_unassigned": "- Spend outside any project is {pct:.1f}% of the total.",
         "footnote": "> Estimated with official reference prices, not actual billing.",
         "no_project": "(no project)",
         "copy_failed": "No clipboard tool found; the digest was not copied.",
+        "invalid_range": "Start date ({since}) must not be after end date ({until}).",
     },
     "zh": {
         "weekly": "AI 编程周报",
@@ -74,13 +76,14 @@ TEXT = {
         "project_line_plain": "- {name}：${cost:,.2f}",
         "notable": "值得注意",
         "nothing_notable": "- 本期没有需要特别注意的变化。",
-        "rule_tool_doubled": "- {tool} 花费较上期翻倍以上（${cost:,.2f}）。",
+        "rule_tool_doubled": "- {tool} 花费较上期翻倍或更多（${cost:,.2f}）。",
         "rule_unpriced": "- 待定价模型占 {pct:.1f}% 的 token。",
         "rule_session": "- 有单个会话占总花费的 {pct:.1f}%。",
         "rule_unassigned": "- 未归属项目的花费占 {pct:.1f}%。",
         "footnote": "> 金额按官方参考价估算，不是实际扣费。",
         "no_project": "（未归属项目）",
         "copy_failed": "没有找到剪贴板工具，未复制。",
+        "invalid_range": "起始日期（{since}）不能晚于结束日期（{until}）。",
     },
 }
 
@@ -165,13 +168,17 @@ def _project_rows(block):
     return _sorted_rows(rows, "label")
 
 
-def _previous_dates(since, until):
-    start = date.fromisoformat(since)
-    finish = date.fromisoformat(until)
-    days = (finish - start).days + 1
-    previous_until = start - timedelta(days=1)
-    previous_since = previous_until - timedelta(days=days - 1)
-    return previous_since.isoformat(), previous_until.isoformat()
+def _previous_spend(records, rates):
+    """Compute total and per-tool spend for the previous period without git."""
+    windows = _priced_windows(records, rates)
+    total = Decimal(0)
+    by_tool = collections.defaultdict(Decimal)
+    for window in windows.values():
+        total += window["cost"]
+        for source, cost in window["source_costs"].items():
+            by_tool[source] += cost
+    return (outcomes._money(total),
+            {source: outcomes._money(cost) for source, cost in by_tool.items()})
 
 
 def _delta(current, previous):
@@ -183,20 +190,22 @@ def _delta(current, previous):
     return None, False
 
 
-def build_data(records, since, until, now=None):
+def build_data(records, since, until, now=None,
+               previous_since=None, previous_until=None):
     """Collect every number the Markdown needs (no formatting, no aliases)."""
     now = now or datetime.now(config.TZ)
     current = _window(records, since, until)
-    previous_since, previous_until = _previous_dates(since, until)
+    if previous_since is None or previous_until is None:
+        _, _, previous_since, previous_until = resolve_period(
+            since=since, until=until)
     previous = _window(records, previous_since, previous_until)
     current_block = _block(current, since, until, now)
-    previous_block = _block(previous, previous_since, previous_until, now)
 
     total_cost = float(current_block["totals"].get("cost") or 0)
-    previous_cost = float(previous_block["totals"].get("cost") or 0)
     total_tokens = _token_total(current)
 
     rates = outcomes._reference_rates()
+    previous_cost, previous_tools = _previous_spend(previous, rates)
     tools = _tool_rows(current_block)
     models = _model_rows(current_block)
     projects = _project_rows(current_block)
@@ -211,7 +220,6 @@ def build_data(records, since, until, now=None):
                      for row in current_block.get("projects") or []
                      if row.get("project") == outcomes.NO_CWD_LABEL)
 
-    previous_tools = {row["name"]: row["cost"] for row in _tool_rows(previous_block)}
     notable = _notable(tools=tools, previous_tools=previous_tools,
                        total_cost=total_cost, total_tokens=total_tokens,
                        unpriced=unpriced, session_max=session_max,
@@ -237,14 +245,18 @@ def _notable(*, tools, previous_tools, total_cost, total_tokens,
     fired = []
     doubled = [row for row in tools
                if previous_tools.get(row["name"], 0) > 0
-               and row["cost"] >= previous_tools[row["name"]] * 2]
+               and Decimal(str(row["cost"])) >= Decimal(str(previous_tools[row["name"]])) * 2]
     if doubled:
         fired.append(("tool_doubled", doubled[0]))
-    if total_tokens > 0 and unpriced / total_tokens > UNPRICED_SHARE:
+    if (total_tokens > 0
+            and Decimal(unpriced) > Decimal(total_tokens) * Decimal(str(UNPRICED_SHARE))):
         fired.append(("unpriced_tokens", unpriced / total_tokens))
-    if total_cost > 0 and session_max / total_cost > SESSION_SHARE:
+    total_cost_dec = Decimal(str(total_cost))
+    if (total_cost > 0
+            and Decimal(str(session_max)) > total_cost_dec * Decimal(str(SESSION_SHARE))):
         fired.append(("single_session", session_max / total_cost))
-    if total_cost > 0 and unassigned / total_cost > UNASSIGNED_SHARE:
+    if (total_cost > 0
+            and Decimal(str(unassigned)) > total_cost_dec * Decimal(str(UNASSIGNED_SHARE))):
         fired.append(("unassigned_cost", unassigned / total_cost))
     return fired[:2]
 
@@ -293,23 +305,32 @@ def render(data, lang="en", aliases=None):
     lines.append("")
 
     lines.append(f"### {text['tools']}")
-    lines.extend(_row_line(row, lang) for row in data["tools"][:3])
+    if data["tools"]:
+        lines.extend(_row_line(row, lang) for row in data["tools"][:3])
+    else:
+        lines.append("—")
     lines.append("")
 
     lines.append(f"### {text['models']}")
-    lines.extend(_row_line(row, lang) for row in data["models"][:3])
+    if data["models"]:
+        lines.extend(_row_line(row, lang) for row in data["models"][:3])
+    else:
+        lines.append("—")
     lines.append("")
 
     lines.append(f"### {text['projects']}")
-    for row in data["projects"][:5]:
-        name = _project_name(row["label"], aliases)
-        if row["repo"]:
-            lines.append(text["project_line"].format(
-                name=name, cost=row["cost"], commits=row["commits"],
-                surviving=row["surviving"]))
-        else:
-            lines.append(text["project_line_plain"].format(
-                name=name, cost=row["cost"]))
+    if data["projects"]:
+        for row in data["projects"][:5]:
+            name = _project_name(row["label"], aliases)
+            if row["repo"]:
+                lines.append(text["project_line"].format(
+                    name=name, cost=row["cost"], commits=row["commits"],
+                    surviving=row["surviving"]))
+            else:
+                lines.append(text["project_line_plain"].format(
+                    name=name, cost=row["cost"]))
+    else:
+        lines.append("—")
     lines.append("")
 
     lines.append(f"### {text['notable']}")
@@ -331,8 +352,11 @@ def render(data, lang="en", aliases=None):
     return "\n".join(lines)
 
 
-def build_digest(records, since, until, lang="en", anonymize=False, now=None):
-    data = build_data(records, since, until, now=now)
+def build_digest(records, since, until, lang="en", anonymize=False, now=None,
+                 previous_since=None, previous_until=None):
+    data = build_data(records, since, until, now=now,
+                      previous_since=previous_since,
+                      previous_until=previous_until)
     aliases = None
     if anonymize:
         from .dashboard_payload import _ReportAliases
@@ -365,8 +389,16 @@ def run(args, sources, lang):
     if args.day and (args.since or args.until):
         print("--day cannot be combined with --since/--until", file=sys.stderr)
         return 2
-    since, until, _previous_since, _previous_until = resolve_period(
+    since, until, previous_since, previous_until = resolve_period(
         day=args.day, since=args.since, until=args.until)
+    if since > until:
+        print(TEXT.get(lang, TEXT["en"])["invalid_range"].format(
+            since=since, until=until), file=sys.stderr)
+        return 2
+    if not sources:
+        from . import cli
+        cli._no_records_message(sources, lang=lang)
+        return 1
     try:
         records = readers.read_all(sources=sources, use_cache=not args.no_cache)
     except readers.CollectionIncompleteError:
@@ -374,10 +406,12 @@ def run(args, sources, lang):
               file=sys.stderr)
         return 1
     if not records:
-        print("No supported token logs were found.", file=sys.stderr)
+        from . import cli
+        cli._no_records_message(sources, lang=lang)
         return 1
     markdown = build_digest(
-        records, since, until, lang=lang, anonymize=args.anonymize)
+        records, since, until, lang=lang, anonymize=args.anonymize,
+        previous_since=previous_since, previous_until=previous_until)
     print(markdown)
     if args.output:
         try:

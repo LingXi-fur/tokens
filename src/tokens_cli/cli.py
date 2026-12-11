@@ -224,7 +224,22 @@ def _open_generated(path):
         print(f"Could not open the browser automatically. Open this file: {path}", file=sys.stderr)
 
 
-def _no_records_message(sources):
+def _no_records_message(sources, lang="en"):
+    if lang == "zh":
+        print("未找到受支持的 token 日志。", file=sys.stderr)
+        for source in sources:
+            registered = source_registry.BY_NAME.get(source)
+            print(f"  {source}: {registered.root() if registered else '未知来源'}",
+                  file=sys.stderr)
+        print(
+            "请运行 `tokens doctor`（源码检出可用 `./run doctor`）逐项检查来源。",
+            file=sys.stderr,
+        )
+        print(
+            "也可以运行 `tokens demo --open`（或 `./run demo --open`）体验离线合成示例。",
+            file=sys.stderr,
+        )
+        return
     print("No supported token logs were found.", file=sys.stderr)
     for source in sources:
         registered = source_registry.BY_NAME.get(source)

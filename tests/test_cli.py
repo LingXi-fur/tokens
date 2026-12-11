@@ -599,7 +599,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual([], _digest_data(base)["notable"])
 
         doubled = _build_digest(base * 2 + previous)
-        self.assertIn("spend more than doubled", doubled)
+        self.assertIn("spend doubled or more", doubled)
 
         unpriced = _digest_data(base + [_digest_record("2026-12-04", model=UNPRICED,
                                          session="u", cwd="/synthetic/u")])
@@ -659,11 +659,14 @@ class DigestTests(unittest.TestCase):
 
     def test_cli_copy_output_and_no_clipboard_tool(self):
         records = [_digest_record("2026-12-03")]
+        cli._ensure_cli_imports()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "digest.md")
             stdout, stderr = io.StringIO(), io.StringIO()
-            with mock.patch.object(digest.readers, "read_all",
-                                   return_value=records), \
+            with mock.patch.object(cli.source_registry, "resolve",
+                                   return_value=(["claude"], [], [], False)), \
+                    mock.patch.object(digest.readers, "read_all",
+                                      return_value=records), \
                     mock.patch.object(digest, "copy_to_clipboard",
                                       return_value=False), \
                     mock.patch.object(outcomes, "_git_executable",
@@ -702,6 +705,158 @@ class DigestTests(unittest.TestCase):
                            cwd=f"/synthetic/p{day}") for day in range(3, 10)]
         markdown = _build_digest(records)
         self.assertLessEqual(len(markdown.splitlines()), 30)
+
+    def test_cli_since_after_today_returns_2(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            status = cli.main(["digest", "--since", "2099-01-01", "--lang", "zh"])
+        self.assertEqual(2, status)
+        self.assertIn("2099-01-01", stderr.getvalue())
+        self.assertIn("起始日期", stderr.getvalue())
+
+        stderr_en = io.StringIO()
+        with mock.patch("sys.stderr", stderr_en):
+            status_en = cli.main(["digest", "--since", "2099-01-01", "--lang", "en"])
+        self.assertEqual(2, status_en)
+        self.assertIn("Start date (2099-01-01)", stderr_en.getvalue())
+
+    def test_cli_no_records_message_respects_language(self):
+        cli._ensure_cli_imports()
+        for lang, expected_phrase, unexpected in (
+            ("zh", "未找到受支持的 token 日志", "No supported token logs"),
+            ("en", "No supported token logs were found.", "未找到受支持的"),
+        ):
+            with self.subTest(lang=lang):
+                stderr = io.StringIO()
+                with mock.patch.object(cli.source_registry, "resolve",
+                                       return_value=(["claude"], [], [], False)), \
+                        mock.patch.object(digest.readers, "read_all",
+                                          return_value=[]), \
+                        mock.patch("sys.stderr", stderr):
+                    status = cli.main(["digest", "--lang", lang])
+                self.assertEqual(1, status)
+                self.assertIn(expected_phrase, stderr.getvalue())
+                self.assertNotIn(unexpected, stderr.getvalue())
+                self.assertIn("tokens doctor", stderr.getvalue())
+
+        stderr_empty_src = io.StringIO()
+        with mock.patch.object(cli.source_registry, "resolve",
+                               return_value=([], [], [], False)), \
+                mock.patch.object(digest.readers, "read_all") as read_all, \
+                mock.patch("sys.stderr", stderr_empty_src):
+            status = cli.main(["digest", "--lang", "zh"])
+        self.assertEqual(1, status)
+        read_all.assert_not_called()
+        self.assertIn("未找到受支持的 token 日志", stderr_empty_src.getvalue())
+
+    def test_tool_doubled_exact_2x_boundary(self):
+        # Previous period: 1 record = $1.40.
+        previous = [_digest_record("2026-11-30", session="p0", cwd="/synthetic/p0")]
+        # Current period: exactly 2x ($2.80 vs $1.40) -> fires.
+        exact_2x = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}",
+                           parts=(1_000_000, 1_000_000, 0, 0, 0))
+            for i in range(2)
+        ]
+        data_exact = _digest_data(exact_2x + previous)
+        self.assertIn("tool_doubled", [rule for rule, _ in data_exact["notable"]])
+        zh = _build_digest(exact_2x + previous, lang="zh")
+        en = _build_digest(exact_2x + previous, lang="en")
+        self.assertIn("翻倍或更多", zh)
+        self.assertIn("spend doubled or more", en)
+
+        # Just below 2x ($2.79 vs $1.40) -> does not fire.
+        below_2x = [
+            _digest_record("2026-12-03", session="s0", cwd="/synthetic/p0",
+                           parts=(1_000_000, 1_000_000, 0, 0, 0)),
+            _digest_record("2026-12-04", session="s1", cwd="/synthetic/p1",
+                           parts=(990_000, 990_000, 0, 0, 0)),
+        ]
+        data_below = _digest_data(below_2x + previous)
+        self.assertNotIn("tool_doubled", [rule for rule, _ in data_below["notable"]])
+
+    def test_threshold_rules_exact_10_20_30_boundaries(self):
+        # 1) unpriced_tokens: strictly above 10% (exact 10% does NOT fire).
+        nine_priced = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(9)
+        ]
+        one_unpriced = _digest_record("2026-12-04", model=UNPRICED, session="u",
+                                      cwd="/synthetic/u")
+        at_10 = _digest_data(nine_priced + [one_unpriced])
+        self.assertNotIn("unpriced_tokens", [rule for rule, _ in at_10["notable"]])
+        above_10 = _digest_data(nine_priced + [
+            _digest_record("2026-12-04", model=UNPRICED, session="u",
+                           parts=(1_000_001, 1_000_000, 0, 0, 0), cwd="/synthetic/u")
+        ])
+        self.assertIn("unpriced_tokens", [rule for rule, _ in above_10["notable"]])
+
+        # 2) single_session: strictly above 20% (exact 20% does NOT fire).
+        five_equal = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(5)
+        ]
+        at_20 = _digest_data(five_equal)
+        self.assertNotIn("single_session", [rule for rule, _ in at_20["notable"]])
+        above_20 = _digest_data(five_equal[:-1] + [
+            _digest_record("2026-12-03", session="s4", cwd="/synthetic/p4",
+                           parts=(1_100_000, 1_000_000, 0, 0, 0))
+        ])
+        self.assertIn("single_session", [rule for rule, _ in above_20["notable"]])
+
+        # 3) unassigned_cost: strictly above 30% (exact 30% = $4.20 / $14.00 does NOT fire).
+        seven_assigned = [
+            _digest_record("2026-12-03", session=f"a{i}", cwd=f"/synthetic/p{i}")
+            for i in range(7)
+        ]
+        three_unassigned = [
+            _digest_record("2026-12-03", session=f"n{i}", cwd="")
+            for i in range(3)
+        ]
+        at_30 = _digest_data(seven_assigned + three_unassigned)
+        self.assertNotIn("unassigned_cost", [rule for rule, _ in at_30["notable"]])
+        above_30 = _digest_data(seven_assigned + three_unassigned[:-1] + [
+            _digest_record("2026-12-03", session="n2", cwd="",
+                           parts=(1_100_000, 1_000_000, 0, 0, 0))
+        ])
+        self.assertIn("unassigned_cost", [rule for rule, _ in above_30["notable"]])
+
+    def test_empty_sections_render_em_dash(self):
+        # Outside window: tools, models, and projects are all empty.
+        en = _build_digest([_digest_record("2026-10-01")], lang="en")
+        self.assertIn("### Top 3 tools by spend\n—\n", en)
+        self.assertIn("### Top 3 models by spend\n—\n", en)
+        self.assertIn("### Top 5 projects by spend\n—\n", en)
+        self.assertLessEqual(len(en.splitlines()), 30)
+
+        zh = _build_digest([_digest_record("2026-10-01")], lang="zh")
+        self.assertIn("### 花费前 3 工具\n—\n", zh)
+        self.assertIn("### 花费前 3 模型\n—\n", zh)
+        self.assertIn("### 花费前 5 项目\n—\n", zh)
+
+        # Unassigned only: tools/models populated, projects section shows em dash.
+        unassigned_only = _build_digest(
+            [_digest_record("2026-12-03", session="n0", cwd="")], lang="en")
+        self.assertIn("### Top 3 tools by spend\n- claude:", unassigned_only)
+        self.assertIn("### Top 5 projects by spend\n—\n", unassigned_only)
+
+    def test_previous_period_skips_outcomes_and_avoids_duplicate_date_helper(self):
+        self.assertFalse(hasattr(digest, "_previous_dates"))
+        records = [
+            _digest_record("2026-12-03", source="claude", session="c1"),
+            _digest_record("2026-11-30", source="claude", session="p1"),
+            _digest_record("2026-11-29", source="codex", session="p2"),
+        ]
+        with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                mock.patch.object(outcomes, "_load_outcomes_cache",
+                                  return_value=outcomes._empty_cache()), \
+                mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                mock.patch.object(outcomes, "build_outcomes",
+                                  wraps=outcomes.build_outcomes) as build_spy:
+            data = digest.build_data(records, CURRENT[0], CURRENT[1], now=NOW)
+        self.assertEqual(1, build_spy.call_count)
+        self.assertEqual(2.80, data["previous_cost"])
+        self.assertEqual(-50.0, data["delta_pct"])
 
 
 class LineCliTests(unittest.TestCase):

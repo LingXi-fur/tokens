@@ -47,7 +47,7 @@ PYTHONPATH=/path/to/agent-taskboard/src \
   TOKENS_ATB_CMD="python3 -m agent_taskboard" \
   TOKENS_ATB_REPOS="/synthetic/quiet-api:/synthetic/tiny-compiler" \
   tokens outcomes --since 2026-10-01</code></pre>
-<h2 id="digest">可粘贴摘要（<code>digest</code>）</h2><p><code>tokens digest</code> 输出一段不超过 30 行的 Markdown，适合直接贴进周报、笔记或群聊。默认最近 7 天，支持 <code>--since</code> / <code>--until</code> 和 <code>--day</code>，并复用看板的官方参考价估算与投入产出数据。结构固定：估算花费与 token、与上一个同长度周期的涨跌；花费前 3 的工具和模型及占比；花费前 5 的项目（git 项目附提交数与留存行数）；从固定规则表里挑最多 2 条“值得注意”（某工具花费翻倍、待定价模型超过 10% token、单个会话超过 20% 花费、未归属项目超过 30% 花费）；以及估算脚注。<code>--copy</code> 会用 <code>pbcopy</code>、<code>clip</code>、<code>wl-copy</code> 或 <code>xclip</code> 复制，找不到剪贴板工具时只提示一句且退出码仍为 0；<code>--output FILE</code> 同时写入 Markdown 文件；<code>--anonymize</code> 用稳定别名替换项目名。</p><pre><code># 示例输出（纯合成名称与虚构数字，仅作格式示意）
+<h2 id="digest">可粘贴摘要（<code>digest</code>）</h2><p><code>tokens digest</code> 输出一段不超过 30 行的 Markdown，适合直接贴进周报、笔记或群聊。默认最近 7 天，支持 <code>--since</code> / <code>--until</code> 和 <code>--day</code>，并复用看板的官方参考价估算与投入产出数据。结构固定：估算花费与 token、与上一个同长度周期的涨跌；花费前 3 的工具和模型及占比；花费前 5 的项目（git 项目附提交数与留存行数）；从固定规则表里挑最多 2 条“值得注意”（某工具花费翻倍或更多、待定价模型超过 10% token、单个会话超过 20% 花费、未归属项目超过 30% 花费）；以及估算脚注。<code>--copy</code> 会用 <code>pbcopy</code>、<code>clip</code>、<code>wl-copy</code> 或 <code>xclip</code> 复制，找不到剪贴板工具时只提示一句且退出码仍为 0；<code>--output FILE</code> 同时写入 Markdown 文件；<code>--anonymize</code> 用在本次报告内一致的别名替换项目名。</p><pre><code># 示例输出（纯合成名称与虚构数字，仅作格式示意）
 tokens digest --lang zh
 ## AI 编程周报 · 2026-12-03 → 2026-12-09
 **估算花费** $12.34 · **1.2M** token · 较上期 7 天 +8.1%
@@ -66,7 +66,7 @@ tokens digest --lang zh
 - 示例笔记：$2.00
 
 ### 值得注意
-- codex 花费较上期翻倍以上（$3.00）。
+- codex 花费较上期翻倍或更多（$3.00）。
 
 &gt; 金额按官方参考价估算，不是实际扣费。</code></pre>
 <h2 id="doctor">环境与定价覆盖（<code>doctor</code>）</h2><p><code>tokens doctor</code> 检查时区、输出与缓存目录和每个已登记来源，然后报告最近 30 天（按你的时区）的<strong>定价覆盖</strong>：每个来源有多少 token 已定价、多少待定价，以及 token 最多的 10 个待定价模型。定价判断复用看板费用账本里的同一张参考价表与逐条规则，所以这里标记为待定价的模型，就是看板算不出价格的模型。只读取聚合后的来源、模型、日期和 token 字段，不读取消息正文。</p><p>每个待定价模型给出：来源、模型名、调用次数、token、首次与末次日期，以及原因 —— <code>名字不在价格表</code>；或者名字在表里但某个分量官方没价且该分量有 token 时，显示 <code>价格表缺分量：缓存写</code>。全部已定价时，这一节只打印一行 <code>全部已定价</code>。</p><pre><code>tokens doctor
