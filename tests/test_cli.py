@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, str(SRC))
 
 from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        line, readers, report_html, report_term)
+                        line, readers, report_html, report_term, top)
 
 
 class CliTests(unittest.TestCase):
@@ -837,6 +837,450 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn('"statusLine"', text)
                 self.assertIn('"command": "tokens line"', text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
+
+
+class TopCliTests(unittest.TestCase):
+    """Tests for `tokens top`: ranking, shares, limits, unpriced, midnight slicing, anonymize, JSON, i18n."""
+
+    _RATES = {
+        "model-alpha": [Decimal("10"), Decimal("30"), Decimal("1"), Decimal("12.50"), None],
+        "model-beta": [Decimal("2"), Decimal("10"), Decimal("0.20"), None, None],
+        "model-free": [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+    }
+
+    def setUp(self):
+        self._orig_tz = config.TZ
+        config.TZ = ZoneInfo("UTC")
+
+    def tearDown(self):
+        config.TZ = self._orig_tz
+
+    def _rec(
+        self,
+        *,
+        session="11111111-aaaa-bbbb-cccc-000000000001",
+        native_session=None,
+        source="claude",
+        model="model-alpha",
+        ts="2026-12-11T10:00:00+00:00",
+        date_str=None,
+        cwd="/synthetic/work/my-app",
+        inp=0,
+        outp=0,
+        cache_read=0,
+        cache_write=0,
+        thoughts=0,
+        uncertain=False,
+        extra=None,
+    ):
+        total = inp + outp + cache_read + cache_write + thoughts
+        billing = {
+            "v": 1,
+            "parts": [0, 0, 0, 0, 0] if uncertain else [inp, outp, cache_read, cache_write, thoughts],
+            "uncertain": uncertain,
+        }
+        record = {
+            "source": source,
+            "ts": ts,
+            "date": date_str if date_str is not None else ts[:10],
+            "model": model,
+            "input": inp,
+            "output": outp,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+            "total": total,
+            "session": session,
+            "cwd": cwd,
+            "billing": billing,
+        }
+        if native_session is not None:
+            record["native_session"] = native_session
+        if extra:
+            record.update(extra)
+        return record
+
+    def test_ranking_shares_and_codex_native_session(self):
+        records = [
+            # Session A: 1M input ($10) + 1M cache_read ($1) = $11.00, cache_read 50%
+            self._rec(
+                session="aaaaaaaa-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T14:02:00Z",
+                cwd="/synthetic/projects/billing-core/",
+                inp=1_000_000,
+                cache_read=1_000_000,
+            ),
+            # Session B: 2M input ($20) + 0 cache_read -> $20.00 (rank 1, low cache)
+            self._rec(
+                session="bbbbbbbb-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T09:15:00Z",
+                cwd="/synthetic/projects/quiet-api",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="bbbbbbbb-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T10:03:00Z",
+                cwd="/synthetic/projects/quiet-api",
+                inp=1_000_000,
+            ),
+            # Session C (Codex): session=None, native_session set, $9.00, no cwd
+            self._rec(
+                session=None,
+                native_session="cccccccc-rollout-9999",
+                source="codex",
+                model="model-beta",
+                ts="2026-12-11T11:20:00Z",
+                cwd=None,
+                inp=500_000,
+                outp=800_000,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+
+        self.assertEqual(top.TOP_SCHEMA, report["schema"])
+        self.assertEqual(3, report["totals"]["sessions"])
+        self.assertEqual(3, report["totals"]["shown"])
+        self.assertAlmostEqual(40.0, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.0, report["totals"]["top_share"], places=6)
+
+        rows = report["sessions"]
+        self.assertEqual(["bbbbbbbb", "aaaaaaaa", "cccccccc"], [r["session"] for r in rows])
+        self.assertEqual([1, 2, 3], [r["rank"] for r in rows])
+
+        self.assertAlmostEqual(20.0, rows[0]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.5, rows[0]["cost_share"], places=6)
+        self.assertEqual("quiet-api", rows[0]["project"])
+        self.assertEqual("09:15–10:03", rows[0]["time_span"])
+        self.assertTrue(rows[0]["low_cache_read"])
+
+        self.assertAlmostEqual(11.0, rows[1]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.275, rows[1]["cost_share"], places=6)
+        self.assertEqual("billing-core", rows[1]["project"])
+        self.assertFalse(rows[1]["low_cache_read"])
+
+        self.assertEqual("codex", rows[2]["source"])
+        self.assertEqual("Codex", rows[2]["source_label"])
+        self.assertAlmostEqual(9.0, rows[2]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.225, rows[2]["cost_share"], places=6)
+        self.assertIsNone(rows[2]["project"])
+
+    def test_uses_real_reference_rates_without_duplicating_prices(self):
+        records = [
+            self._rec(
+                session="realrate-0000-0000-0000-000000000001",
+                source="codex",
+                model="gpt-6.1-sol",
+                ts="2026-12-11T08:00:00Z",
+                inp=500_000,
+                outp=200_000,
+                cache_read=1_000_000,
+            ),
+        ]
+        report = top.build_top(records, today=date(2026, 12, 11))
+        self.assertAlmostEqual(3.10, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(3.10, report["sessions"][0]["cost_usd"], places=6)
+
+    def test_limit_controls_rows_and_top_share(self):
+        records = [
+            self._rec(session=f"sess{i:04d}-ffff", ts=f"2026-12-11T1{i}:00:00Z", inp=cost * 100_000)
+            for i, cost in enumerate((50, 25, 15, 10), 1)
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, limit=2, today=date(2026, 12, 11))
+
+        self.assertEqual(4, report["totals"]["sessions"])
+        self.assertEqual(2, report["totals"]["shown"])
+        self.assertEqual(2, len(report["sessions"]))
+        self.assertAlmostEqual(100.0, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(75.0, report["totals"]["top_cost_usd"], places=6)
+        self.assertAlmostEqual(0.75, report["totals"]["top_share"], places=6)
+
+        zh = top.format_report(report, lang="zh", color=False)
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("前 2 个会话占今日花费 75%（共 4 个会话）", zh)
+        self.assertIn("Top 2 sessions account for 75% of today's spend (4 sessions total)", en)
+
+    def test_limit_one_english_singular(self):
+        records = [
+            self._rec(session="solo0001-aaaa", ts="2026-12-11T10:00:00Z", inp=1_000_000),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, limit=1, today=date(2026, 12, 11))
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("Top 1 session accounts for 100% of today's spend (1 session total)", en)
+
+    def test_unpriced_tokens_summary_and_missing_component_rate(self):
+        records = [
+            self._rec(
+                session="priced01-aaaa",
+                model="model-alpha",
+                ts="2026-12-11T09:00:00Z",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="unprice1-aaaa",
+                model="mystery-v9-preview",
+                ts="2026-12-11T10:00:00Z",
+                inp=200_000,
+                outp=50_000,
+            ),
+            self._rec(
+                session="unprice2-aaaa",
+                model="model-beta",
+                ts="2026-12-11T11:00:00Z",
+                inp=20_000,
+                cache_write=10_000,
+            ),
+            self._rec(
+                session="priced01-aaaa",
+                model="model-alpha",
+                ts="2026-12-11T11:30:00Z",
+                inp=4_567,
+                uncertain=True,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+
+        self.assertAlmostEqual(10.0, report["totals"]["cost_usd"], places=6)
+        self.assertEqual(284_567, report["totals"]["unpriced_tokens"])
+        self.assertEqual(
+            ["model-alpha", "model-beta", "mystery-v9-preview"],
+            report["totals"]["unpriced_models"],
+        )
+
+        zh = top.format_report(report, lang="zh", color=False)
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("另有 284,567 token 未估价", zh)
+        self.assertIn("plus 284,567 unpriced tokens", en)
+        self.assertIn("unprice1", zh)
+        self.assertIn("—", zh)
+
+    def test_cross_midnight_session_sliced_to_selected_range_and_timezone(self):
+        records = [
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-10T23:40:00+08:00",
+                date_str="2026-12-10",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-11T00:05:00+08:00",
+                date_str="2026-12-11",
+                inp=400_000,
+            ),
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-11T00:35:00+08:00",
+                date_str="2026-12-11",
+                inp=200_000,
+            ),
+        ]
+
+        config.TZ = ZoneInfo("Asia/Shanghai")
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            day11 = top.build_top(records, since="2026-12-11", until="2026-12-11",
+                                  today=date(2026, 12, 11))
+            day10 = top.build_top(records, since="2026-12-10", until="2026-12-10",
+                                  today=date(2026, 12, 11))
+            both = top.build_top(records, since="2026-12-10", until="2026-12-11",
+                                 today=date(2026, 12, 11))
+
+        self.assertAlmostEqual(6.0, day11["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual(600_000, day11["sessions"][0]["tokens"])
+        self.assertEqual("00:05–00:35", day11["sessions"][0]["time_span"])
+
+        self.assertAlmostEqual(10.0, day10["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual(1_000_000, day10["sessions"][0]["tokens"])
+        self.assertEqual("23:40–23:40", day10["sessions"][0]["time_span"])
+
+        self.assertAlmostEqual(16.0, both["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual("12-10 23:40–12-11 00:35", both["sessions"][0]["time_span"])
+        zh_range = top.format_report(both, lang="zh", color=False)
+        self.assertIn("该时段花费", zh_range)
+        self.assertIn("2026-12-10 ~ 2026-12-11", zh_range)
+
+        config.TZ = ZoneInfo("UTC")
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            utc_day10 = top.build_top(records, since="2026-12-10", until="2026-12-10",
+                                      today=date(2026, 12, 11))
+            utc_day11 = top.build_top(records, since="2026-12-11", until="2026-12-11",
+                                      today=date(2026, 12, 11))
+        self.assertAlmostEqual(16.0, utc_day10["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual("15:40–16:35", utc_day10["sessions"][0]["time_span"])
+        self.assertEqual([], utc_day11["sessions"])
+
+    def test_anonymize_and_privacy_boundaries(self):
+        secret_session = "deadbeef-1234-5678-9abc-secret999999"
+        secret_project = "secret-client-repo"
+        secret_cwd = f"/Users/alice/private/{secret_project}"
+        canary = "CANARY_CONVERSATION_BODY_NEVER_SHOW"
+        records = [
+            self._rec(
+                session=secret_session,
+                ts="2026-12-11T10:00:00Z",
+                cwd=secret_cwd,
+                inp=1_000_000,
+                extra={"prompt": canary, "title": canary},
+            ),
+            self._rec(
+                session="cafebabe-0000-0000-0000-000000000002",
+                ts="2026-12-11T11:00:00Z",
+                cwd=secret_cwd + "/",
+                inp=500_000,
+            ),
+            self._rec(
+                session="01234567-0000-0000-0000-000000000003",
+                ts="2026-12-11T12:00:00Z",
+                cwd=None,
+                inp=250_000,
+            ),
+        ]
+
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            plain = top.build_top(records, anonymize=False, today=date(2026, 12, 11))
+            anon = top.build_top(records, anonymize=True, today=date(2026, 12, 11))
+
+        plain_json = json.dumps(plain, ensure_ascii=False)
+        plain_term = top.format_report(plain, lang="en", color=False)
+        for blob in (plain_json, plain_term):
+            self.assertIn("deadbeef", blob)
+            self.assertIn(secret_project, blob)
+            self.assertNotIn(secret_session, blob)
+            self.assertNotIn("/Users/alice/private", blob)
+            self.assertNotIn(canary, blob)
+
+        self.assertTrue(anon["anonymized"])
+        anon_rows = anon["sessions"]
+        self.assertTrue(anon_rows[0]["project"].startswith("Project-"))
+        self.assertEqual(anon_rows[0]["project"], anon_rows[1]["project"])
+        self.assertIsNone(anon_rows[2]["project"])
+        self.assertTrue(anon_rows[0]["session"].startswith("Session-"))
+        self.assertNotEqual(anon_rows[0]["session"], anon_rows[1]["session"])
+
+        anon_json = json.dumps(anon, ensure_ascii=False)
+        anon_term = top.format_report(anon, lang="zh", color=False)
+        for blob in (anon_json, anon_term):
+            self.assertNotIn(secret_project, blob)
+            self.assertNotIn("deadbeef", blob)
+            self.assertNotIn("cafebabe", blob)
+            self.assertNotIn("/Users/alice", blob)
+            self.assertNotIn(canary, blob)
+
+    def test_low_cache_read_color_hint_and_bilingual_empty(self):
+        records = [
+            self._rec(session="lowcache-1111", ts="2026-12-11T10:00:00Z", inp=900_000, cache_read=100_000),
+            self._rec(session="hicache1-2222", ts="2026-12-11T11:00:00Z", inp=100_000, cache_read=900_000),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+            empty = top.build_top([], today=date(2026, 12, 11))
+
+        colored = top.format_report(report, lang="zh", color=True)
+        self.assertIn(f"{top.YELLOW}", colored)
+        self.assertIn("10.0%", colored)
+        self.assertIn("90.0%", colored)
+
+        plain = top.format_report(report, lang="zh", color=False)
+        self.assertNotIn("\033[", plain)
+
+        self.assertIn("范围内无会话数据", top.format_report(empty, lang="zh", color=False))
+        self.assertIn("No sessions in range", top.format_report(empty, lang="en", color=False))
+
+    def test_json_structure_and_cli_integration(self):
+        records = [
+            self._rec(
+                session="json0001-aaaa-bbbb",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T14:02:00Z",
+                cwd="/synthetic/tokens",
+                inp=500_000,
+                cache_read=1_500_000,
+            ),
+        ]
+        cli._ensure_cli_imports()
+        stdout = io.StringIO()
+        with mock.patch.object(cli.readers, "read_all", return_value=records), \
+                mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main([
+                "top", "--source", "claude", "--since", "2026-12-11",
+                "--until", "2026-12-11", "--limit", "5", "--json",
+            ])
+        self.assertEqual(0, rc)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(1, payload["schema"])
+        self.assertEqual(5, payload["limit"])
+        self.assertFalse(payload["anonymized"])
+        self.assertEqual(
+            {"since", "until", "is_today", "timezone"},
+            set(payload["range"].keys()),
+        )
+        self.assertEqual(
+            {
+                "sessions", "shown", "cost_usd", "top_cost_usd", "top_share",
+                "tokens", "cache_read", "cache_read_share",
+                "unpriced_tokens", "unpriced_models",
+            },
+            set(payload["totals"].keys()),
+        )
+        self.assertEqual(1, len(payload["sessions"]))
+        row = payload["sessions"][0]
+        self.assertEqual(
+            {
+                "rank", "session", "source", "source_label", "model", "project",
+                "cost_usd", "cost_share", "tokens", "cache_read",
+                "cache_read_share", "low_cache_read", "unpriced_tokens",
+                "calls", "start", "last", "time_span",
+            },
+            set(row.keys()),
+        )
+        self.assertEqual("json0001", row["session"])
+        self.assertEqual("tokens", row["project"])
+
+    def test_cli_flag_validation(self):
+        for bad_args in (
+            ["top", "--limit", "0"],
+            ["top", "--limit", "-3"],
+            ["day", "--limit", "5"],
+        ):
+            with self.subTest(args=bad_args), self.assertRaises(SystemExit) as caught:
+                cli.main(bad_args)
+            self.assertEqual(2, caught.exception.code)
+
+    def test_lazy_loading_line_fast_path_does_not_import_top(self):
+        import os
+        import subprocess
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            "assert 'tokens_cli.top' not in sys.modules; "
+            "assert 'top' in cli._LAZY_MODULES"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+    def test_docs_include_top_section(self):
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="top"', text)
+                self.assertIn("<code>top</code>", text)
+                self.assertIn("<code>--limit N</code>", text)
+                self.assertIn("tokens top", text)
 
 
 if __name__ == "__main__":
