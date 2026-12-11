@@ -19,8 +19,8 @@ const COST_VERSION=1,COST_MAX_ENTRIES=4000;
 const COST_REFERENCE={
   date:'2026-11-19',currency:'USD',
   vendors:{
-    anthropic:{label:'Anthropic',date:'2026-11-06',url:'https://platform.claude.com/docs/en/about-claude/pricing'},
-    openai:{label:'OpenAI',date:'2026-11-06',url:'https://developers.openai.com/api/docs/pricing'},
+    anthropic:{label:'Anthropic',date:'2026-12-11',url:'https://platform.claude.com/docs/en/about-claude/pricing'},
+    openai:{label:'OpenAI',date:'2026-12-11',url:'https://developers.openai.com/api/docs/pricing'},
     google:{label:'Google',date:'2026-11-19',url:'https://ai.google.dev/gemini-api/docs/pricing'},
     deepseek:{label:'DeepSeek',date:'2026-11-06',url:'https://api-docs.deepseek.com/quick_start/pricing'},
     zai:{label:'Z.ai',date:'2026-11-19',url:'https://docs.z.ai/guides/overview/pricing'},
@@ -32,8 +32,8 @@ const COST_REFERENCE={
     'gpt-6.1-terra':{vendor:'openai',date:'2026-11-06',rates:['1','5','0.05','1.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6-sol':{vendor:'openai',rates:['2','10','0.20','2.50',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6-astra':{vendor:'openai',date:'2026-11-06',rates:['10','50','1.00','12.50',''],tier:'Standard 短上下文档 ≤272K'},
-    'gpt-5.5':{vendor:'openai',date:'2026-11-06',rates:['5','30','0.50','7.50',''],tier:'Standard 短上下文档 ≤272K'},
-    'gpt-5.6-sol':{vendor:'openai',rates:['4','20','0.40','5',''],tier:'Standard 短上下文档 ≤272K'},
+    'gpt-5.5':{vendor:'openai',date:'2026-12-11',rates:['5','30','0.50','',''],tier:'Standard 短上下文档 ≤272K'},
+    'gpt-5.6-sol':{vendor:'openai',date:'2026-12-11',rates:['5','30','0.50','6.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.6-luna':{vendor:'openai',rates:['0.20','1.20','0.02','0.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.6-terra':{vendor:'openai',rates:['2','12','0.20','2.50',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6-luna':{vendor:'openai',date:'2026-11-06',rates:['0.10','0.50','0.01','0.125',''],tier:'Standard 短上下文档 ≤272K'},
