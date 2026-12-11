@@ -1028,6 +1028,78 @@ class OutcomesTests(unittest.TestCase):
             Decimal(str(block["totals"]["cost"])),
             sum((Decimal(str(row["cost"])) for row in block["projects"]), Decimal(0)),
         )
+        # Spend and session totals stay conserved compared to no roll-up.
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            unrolled = self.build(records, since="2026-11-10", until="2026-11-20")
+        self.assertGreater(len(unrolled["projects"]), len(block["projects"]))
+        self.assertEqual(unrolled["totals"]["sessions"], block["totals"]["sessions"])
+        self.assertEqual(unrolled["totals"]["tokens"], block["totals"]["tokens"])
+        self.assertEqual(unrolled["totals"]["cost"], block["totals"]["cost"])
+
+    def test_sibling_projects_prefix_neighbors_and_fs_root_never_merge(self):
+        code = self.root / "code"
+        router = code / "router"
+        router2_sub = code / "router2" / "sub"
+        code_extra = self.root / "code-extra" / "app"
+        for directory in (router, router2_sub, code_extra):
+            directory.mkdir(parents=True)
+
+        records = [
+            _record("2026-11-12T09:00:00Z", "ses-r1", str(router),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-r2", str(router2_sub),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T11:00:00Z", "ses-extra", str(code_extra),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T12:00:00Z", "ses-fsroot", os.sep,
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": str(code)}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+
+        names = {row["project"] for row in block["projects"]}
+        self.assertEqual(
+            {
+                os.path.realpath(str(router)),
+                os.path.realpath(str(code / "router2")),
+                str(code_extra),
+                os.sep,
+            },
+            names,
+        )
+
+    def test_project_table_tie_break_is_deterministic_on_unsorted_input(self):
+        report = {
+            "range": {"since": "2026-11-10", "until": "2026-11-20"},
+            "status": "ok",
+            "reasons": {},
+            "totals": {
+                "sessions": 2, "tokens": 40_000, "cost": 0.24,
+                "commits": 0, "no_session_commits": 0,
+                "sessions_without_commits": 0, "no_repo_sessions": 2,
+                "added": 0, "deleted": 0, "files": 0, "surviving": 0,
+                "settled_cost": 0.0, "rework_tax": 0.0,
+                "retained_per_dollar": 0.0, "retained_per_dollar_settled": 0.0,
+                "cost_per_commit": 0.0,
+            },
+            "days": [],
+            # Deliberately reverse-alphabetical with identical spend.
+            "projects": [
+                {"project": "/synth/zeta", "repo": False, "sessions": 1,
+                 "commits": 0, "tokens": 20_000, "cost": 0.12,
+                 "added": 0, "deleted": 0, "surviving": 0, "rework_tax": 0.0},
+                {"project": "/synth/alpha", "repo": False, "sessions": 1,
+                 "commits": 0, "tokens": 20_000, "cost": 0.12,
+                 "added": 0, "deleted": 0, "surviving": 0, "rework_tax": 0.0},
+            ],
+            "models": [], "sources": [], "tasks": None,
+            "no_commit_sessions": [], "no_repo_sessions": [],
+        }
+        out = io.StringIO()
+        with redirect_stdout(out):
+            outcomes.print_report(report, lang="en")
+        section = out.getvalue().split("Project", 1)[1].split("By model", 1)[0]
+        self.assertLess(section.index("/synth/alpha"), section.index("/synth/zeta"))
 
 
 if __name__ == "__main__":
