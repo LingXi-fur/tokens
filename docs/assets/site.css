@@ -1,23 +1,27 @@
 :root {
-  --bg: #070a11;
-  --bg-elevated: #0d1220;
-  --surface: rgba(16, 23, 39, 0.86);
-  --surface-solid: #111827;
-  --surface-2: #151e31;
-  --text: #e8eefc;
-  --muted: #9ba9c4;
-  --faint: #687792;
-  --line: rgba(139, 165, 214, 0.18);
-  --line-strong: rgba(139, 165, 214, 0.34);
-  --accent: #72a7ff;
-  --accent-2: #9d86ff;
-  --accent-3: #37d6bc;
-  --danger: #ff8d9b;
-  --code: #080d18;
-  --shadow: 0 22px 70px rgba(0, 0, 0, 0.32);
-  --header: rgba(7, 10, 17, 0.78);
-  --glow-a: rgba(73, 132, 255, 0.22);
-  --glow-b: rgba(157, 134, 255, 0.16);
+  --bg: #000000;
+  --bg-elevated: #2c2c2e;
+  --surface: #1c1c1e;
+  --surface-solid: #1c1c1e;
+  --surface-2: #2c2c2e;
+  --fill-control: #3a3a3c;
+  --text: #f5f5f7;
+  --muted: #98989d;
+  --faint: #6e6e73;
+  --line: rgba(84, 84, 88, 0.60);
+  --line-strong: rgba(84, 84, 88, 0.85);
+  --accent: #0a84ff;
+  --accent-2: #0a84ff;
+  --accent-3: #30d158;
+  --accent-tint: rgba(10, 132, 255, 0.16);
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --code: #1c1c1e;
+  --shadow: none;
+  --header: rgba(28, 28, 30, 0.72);
+  --header-border: rgba(255, 255, 255, 0.12);
+  --glow-a: transparent;
+  --glow-b: transparent;
   --radius: 18px;
   color-scheme: dark;
 }
@@ -327,6 +331,180 @@ tr:last-child td { border-bottom: 0; }
   .demo-chart { gap: 5px; }
   th, td { padding: 9px 10px; }
   .mobile-panel.open { grid-template-columns: 1fr; }
+}
+
+@media screen {
+  :root[data-theme="dark"] body { background: var(--bg); }
+  :root[data-theme="dark"] a:hover { color: var(--accent); }
+  :root[data-theme="dark"] ::selection { color: #ffffff; background: var(--accent); }
+  :root[data-theme="dark"] .skip-link { color: #ffffff; background: var(--accent); }
+  :root[data-theme="dark"] .progress { background: var(--accent); }
+  :root[data-theme="dark"] .site-header {
+    border-bottom-color: var(--header-border);
+    background: var(--header);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+  }
+  :root[data-theme="dark"] .brand-mark {
+    border-color: transparent;
+    color: #ffffff;
+    background: var(--accent);
+    box-shadow: none;
+  }
+  :root[data-theme="dark"] kbd { color: var(--muted); background: var(--surface-2); }
+  :root[data-theme="dark"] .sidebar a:hover,
+  :root[data-theme="dark"] .sidebar a.active {
+    color: var(--accent);
+    border-left-color: var(--accent);
+    background: var(--accent-tint);
+  }
+  :root[data-theme="dark"] .eyebrow,
+  :root[data-theme="dark"] .card-label,
+  :root[data-theme="dark"] .feature-list li::before { color: var(--muted); }
+  :root[data-theme="dark"] .button.primary {
+    border-color: transparent;
+    color: #ffffff;
+    background: var(--accent);
+  }
+  :root[data-theme="dark"] .button:hover {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+    box-shadow: none;
+    color: var(--text);
+  }
+  :root[data-theme="dark"] .button.primary:hover {
+    background: var(--accent);
+    border-color: transparent;
+    box-shadow: none;
+    color: #ffffff;
+    opacity: 0.92;
+  }
+  :root[data-theme="dark"] .card { background: var(--surface); box-shadow: none; }
+  :root[data-theme="dark"] .callout {
+    border-color: var(--line);
+    border-left-color: var(--accent);
+    background: var(--surface);
+  }
+  :root[data-theme="dark"] .callout.warning { border-left-color: var(--warning); }
+  :root[data-theme="dark"] pre { background: var(--code); color: var(--text); }
+  :root[data-theme="dark"] :not(pre) > code {
+    color: var(--text);
+    background: var(--surface-2);
+    border-color: var(--line);
+  }
+  :root[data-theme="dark"] .copy-button { background: var(--surface-2); color: var(--muted); }
+  :root[data-theme="dark"] .copy-button:hover { background: var(--fill-control); color: var(--text); }
+  :root[data-theme="dark"] .copy-button.copied { color: var(--accent-3); }
+  :root[data-theme="dark"] .table-wrap { background: var(--surface); }
+  :root[data-theme="dark"] .demo {
+    border-color: var(--line);
+    background: var(--surface);
+    box-shadow: none;
+  }
+  :root[data-theme="dark"] .demo-button { background: var(--surface-2); color: var(--muted); }
+  :root[data-theme="dark"] .demo-button:hover { background: var(--fill-control); color: var(--text); }
+  :root[data-theme="dark"] .demo-kpi,
+  :root[data-theme="dark"] .demo-panel { background: var(--surface-2); }
+  :root[data-theme="dark"] .demo-bar { background: var(--accent); }
+  :root[data-theme="dark"] .search-modal { background: rgba(0, 0, 0, 0.72); }
+  :root[data-theme="dark"] .search-panel,
+  :root[data-theme="dark"] .theme-menu,
+  :root[data-theme="dark"] .mobile-panel { background: var(--surface-solid); box-shadow: none; }
+  :root[data-theme="dark"] .theme-option { background: transparent; color: var(--text); }
+  :root[data-theme="dark"] .theme-option:hover,
+  :root[data-theme="dark"] .theme-option.active { background: var(--surface-2); color: var(--text); }
+  :root[data-theme="dark"] .not-found-code { text-shadow: none; }
+
+  @supports not ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
+    :root[data-theme="dark"] .site-header { background: var(--bg-elevated); }
+  }
+}
+
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) body { background: var(--bg); }
+  :root:not([data-theme="light"]) a:hover { color: var(--accent); }
+  :root:not([data-theme="light"]) ::selection { color: #ffffff; background: var(--accent); }
+  :root:not([data-theme="light"]) .skip-link { color: #ffffff; background: var(--accent); }
+  :root:not([data-theme="light"]) .progress { background: var(--accent); }
+  :root:not([data-theme="light"]) .site-header {
+    border-bottom-color: var(--header-border);
+    background: var(--header);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+  }
+  :root:not([data-theme="light"]) .brand-mark {
+    border-color: transparent;
+    color: #ffffff;
+    background: var(--accent);
+    box-shadow: none;
+  }
+  :root:not([data-theme="light"]) kbd { color: var(--muted); background: var(--surface-2); }
+  :root:not([data-theme="light"]) .sidebar a:hover,
+  :root:not([data-theme="light"]) .sidebar a.active {
+    color: var(--accent);
+    border-left-color: var(--accent);
+    background: var(--accent-tint);
+  }
+  :root:not([data-theme="light"]) .eyebrow,
+  :root:not([data-theme="light"]) .card-label,
+  :root:not([data-theme="light"]) .feature-list li::before { color: var(--muted); }
+  :root:not([data-theme="light"]) .button.primary {
+    border-color: transparent;
+    color: #ffffff;
+    background: var(--accent);
+  }
+  :root:not([data-theme="light"]) .button:hover {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+    box-shadow: none;
+    color: var(--text);
+  }
+  :root:not([data-theme="light"]) .button.primary:hover {
+    background: var(--accent);
+    border-color: transparent;
+    box-shadow: none;
+    color: #ffffff;
+    opacity: 0.92;
+  }
+  :root:not([data-theme="light"]) .card { background: var(--surface); box-shadow: none; }
+  :root:not([data-theme="light"]) .callout {
+    border-color: var(--line);
+    border-left-color: var(--accent);
+    background: var(--surface);
+  }
+  :root:not([data-theme="light"]) .callout.warning { border-left-color: var(--warning); }
+  :root:not([data-theme="light"]) pre { background: var(--code); color: var(--text); }
+  :root:not([data-theme="light"]) :not(pre) > code {
+    color: var(--text);
+    background: var(--surface-2);
+    border-color: var(--line);
+  }
+  :root:not([data-theme="light"]) .copy-button { background: var(--surface-2); color: var(--muted); }
+  :root:not([data-theme="light"]) .copy-button:hover { background: var(--fill-control); color: var(--text); }
+  :root:not([data-theme="light"]) .copy-button.copied { color: var(--accent-3); }
+  :root:not([data-theme="light"]) .table-wrap { background: var(--surface); }
+  :root:not([data-theme="light"]) .demo {
+    border-color: var(--line);
+    background: var(--surface);
+    box-shadow: none;
+  }
+  :root:not([data-theme="light"]) .demo-button { background: var(--surface-2); color: var(--muted); }
+  :root:not([data-theme="light"]) .demo-button:hover { background: var(--fill-control); color: var(--text); }
+  :root:not([data-theme="light"]) .demo-kpi,
+  :root:not([data-theme="light"]) .demo-panel { background: var(--surface-2); }
+  :root:not([data-theme="light"]) .demo-bar { background: var(--accent); }
+  :root:not([data-theme="light"]) .search-modal { background: rgba(0, 0, 0, 0.72); }
+  :root:not([data-theme="light"]) .search-panel,
+  :root:not([data-theme="light"]) .theme-menu,
+  :root:not([data-theme="light"]) .mobile-panel { background: var(--surface-solid); box-shadow: none; }
+  :root:not([data-theme="light"]) .theme-option { background: transparent; color: var(--text); }
+  :root:not([data-theme="light"]) .theme-option:hover,
+  :root:not([data-theme="light"]) .theme-option.active { background: var(--surface-2); color: var(--text); }
+  :root:not([data-theme="light"]) .not-found-code { text-shadow: none; }
+
+  @supports not ((backdrop-filter: blur(20px)) or (-webkit-backdrop-filter: blur(20px))) {
+    :root:not([data-theme="light"]) .site-header { background: var(--bg-elevated); }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
