@@ -277,7 +277,7 @@ const I18N_FEATURE_EXACT = Object.freeze({
   '赛季与跨快照时间胶囊只由本地聚合数据生成；这是个人历史，不是全球排名。':'Seasons and cross-snapshot time capsules use local aggregates only; this is personal history, not a global leaderboard.',
   '使用官方参考价（USD）':'Use official reference prices (USD)',
   '官方参考为只读美元基准，不是渠道实际扣费。未改动的空输入使用参考；一旦手填，整条模型价格优先，清空并保存仍保留待定价覆盖。关闭参考可自行填写；CNY 不套 USD，不自动换算。开启参考并确认换币会移除旧手填条目和备注。':'Official references are read-only USD baselines, not actual channel charges. Untouched empty inputs use references; a custom entry takes priority as a whole, even when cleared and saved. Disable references for custom pricing; CNY never uses USD rates or auto conversion. Enabling references and confirming a currency change removes old custom entries and notes.',
-  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','设置额度':'Manage credits','额度到期追踪':'Credit expiry tracking','添加额度':'Add credit','编辑额度':'Edit credit','保存额度':'Save credit','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
+  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','设置额度':'Manage credits','额度到期追踪':'Credit expiry tracking','添加额度':'Add credit','编辑额度':'Edit credit','保存额度':'Save credit','订阅':'Subscriptions','订阅回本':'Subscription value','添加订阅':'Add subscription','管理订阅':'Manage subscriptions','编辑订阅':'Edit subscription','新建订阅':'New subscription','保存订阅':'Save subscription','未回本':'not paid back','按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。':'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits.','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
 });
 const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^([\d,]+) Token · 点击 Pin 到 Signal Dock$/,(_,v)=>`${v} Tokens · Click to Pin in Signal Dock`],
@@ -3602,6 +3602,7 @@ function renderLanguageViews(){
   renderDelta();
   renderBudget();
   renderCredits();
+  renderSubscriptions();
   syncAllToolsBadges();
   syncCsvExportTitles();
   const blockNow=document.getElementById('block-now');
@@ -6288,6 +6289,488 @@ function saveCredit(){
     }
   });
 })();
+/* ---- 订阅回本计算器（#70）：纯计算在 subscription_core.js，配置仅存本机浏览器 ---- */
+const SUBSCRIPTIONS_KEY='tk-subscriptions-v1',SUBSCRIPTIONS_MAX_JSON=16384;
+const subscriptionCore=SubscriptionCore.create({CostCore,isoDayValid,addISODays});
+const SUBSCRIPTION_COPY=Object.freeze({
+  zh:{
+    sectionTitle:'订阅回本',
+    popHeading:'订阅',
+    addBtn:'添加订阅',
+    manageBtn:'管理订阅',
+    manageCount:n=>'管理订阅（'+n+'）',
+    modalAddTitle:'添加订阅',
+    modalEditTitle:'编辑订阅',
+    modalManageTitle:'订阅设置',
+    newBtn:'新建订阅',
+    savedHeading:n=>'已保存的订阅（'+n+' / 20）',
+    nameLabel:'名称',
+    namePlaceholder:'例如：Claude Max',
+    feeLabel:'月费（USD）',
+    feePlaceholder:'200',
+    billingDayLabel:'计费日（每月 1–28 号）',
+    billingDayPlaceholder:'1',
+    sourcesLabel:'覆盖的工具（多选）',
+    prefixesLabel:'模型名前缀（可选，逗号分隔）',
+    prefixesPlaceholder:'例如：claude-opus-, claude-sonnet-（留空表示所选工具全部模型）',
+    startLabel:'开始日期',
+    endLabel:'结束日期（可选）',
+    saveBtn:'保存订阅',
+    cancelBtn:'关闭',
+    editBtn:'编辑',
+    deleteBtn:'删除',
+    cancelDeleteBtn:'取消',
+    confirmDeleteBtn:'确认删除',
+    deletePrompt:name=>'删除订阅「'+name+'」？',
+    closeAria:'关闭',
+    note:'按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。',
+    modalNote:'按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。仅保存在本机浏览器，不进入静态报告。',
+    perMonth:'/月',
+    billingDayTag:d=>'每月 '+d+' 号计费',
+    apiEquiv:v=>'本期按 API 价约 '+v,
+    endedApiEquiv:v=>'末期按 API 价约 '+v,
+    unpaid:'未回本',
+    dailyAvg:v=>'日均 '+v,
+    projected:v=>'预计 '+v,
+    daysLeft:n=>n===0?'今日结账':'还剩 '+n+' 天',
+    upcoming:d=>'尚未开始（'+d+' 生效）',
+    ended:d=>'已结束（'+d+'）',
+    unpriced:t=>'另有 '+t+(/[万亿]$/.test(t)?'':' 个')+'待定价 token 未计入',
+    savedToast:'订阅已保存。',
+    deletedToast:'订阅已删除。',
+    errName:'请输入订阅名称（不超过 80 字）。',
+    errFee:'请输入正数美元月费（最多两位小数，上限 1,000,000）。',
+    errBillingDay:'请输入 1 到 28 之间的整数计费日。',
+    errSources:'请至少选择一个覆盖的工具。',
+    errPrefixes:'每条模型前缀不超过 64 个字符，最多 32 条。',
+    errStart:'请输入有效的开始日期。',
+    errEnd:'请输入有效的结束日期，或留空。',
+    errEndOrder:'结束日期不能早于开始日期。',
+    errCap:'本地订阅已达 20 条上限或容量限制，未保存。',
+    storageCorrupt:'本地订阅配置损坏，已忽略且未覆盖；显式保存将替换不可用配置。',
+    storageUnavailable:'浏览器存储不可用，订阅仅本次页面有效。'
+  },
+  en:{
+    sectionTitle:'Subscription value',
+    popHeading:'Subscriptions',
+    addBtn:'Add subscription',
+    manageBtn:'Manage subscriptions',
+    manageCount:n=>'Manage subscriptions ('+n+')',
+    modalAddTitle:'Add subscription',
+    modalEditTitle:'Edit subscription',
+    modalManageTitle:'Subscription settings',
+    newBtn:'New subscription',
+    savedHeading:n=>'Saved subscriptions ('+n+' / 20)',
+    nameLabel:'Name',
+    namePlaceholder:'e.g. Claude Max',
+    feeLabel:'Monthly fee (USD)',
+    feePlaceholder:'200',
+    billingDayLabel:'Billing day (1–28)',
+    billingDayPlaceholder:'1',
+    sourcesLabel:'Covered tools (multi-select)',
+    prefixesLabel:'Model prefixes (optional, comma-separated)',
+    prefixesPlaceholder:'e.g. claude-opus-, claude-sonnet- (blank = all models)',
+    startLabel:'Start date',
+    endLabel:'End date (optional)',
+    saveBtn:'Save subscription',
+    cancelBtn:'Close',
+    editBtn:'Edit',
+    deleteBtn:'Delete',
+    cancelDeleteBtn:'Cancel',
+    confirmDeleteBtn:'Confirm delete',
+    deletePrompt:name=>'Delete subscription "'+name+'"?',
+    closeAria:'Close',
+    note:'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits.',
+    modalNote:'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits. Stored in this browser only; never written to static reports.',
+    perMonth:'/mo',
+    billingDayTag:d=>'Day '+d+' monthly',
+    apiEquiv:v=>'~'+v+' at API rates',
+    endedApiEquiv:v=>'~'+v+' at API rates (final cycle)',
+    unpaid:'not paid back',
+    dailyAvg:v=>v+'/day',
+    projected:v=>'est. '+v,
+    daysLeft:n=>n===0?'ends today':n+'d left',
+    upcoming:d=>'Not started (starts '+d+')',
+    ended:d=>'Ended '+d,
+    unpriced:t=>t+' unpriced tokens excluded',
+    savedToast:'Subscription saved.',
+    deletedToast:'Subscription deleted.',
+    errName:'Please enter a subscription name (max 80 characters).',
+    errFee:'Enter a positive USD monthly fee (up to 2 decimals, max 1,000,000).',
+    errBillingDay:'Enter a whole billing day between 1 and 28.',
+    errSources:'Select at least one covered tool.',
+    errPrefixes:'Each model prefix must be at most 64 characters (up to 32 prefixes).',
+    errStart:'Enter a valid start date.',
+    errEnd:'Enter a valid end date, or leave blank.',
+    errEndOrder:'End date cannot be earlier than start date.',
+    errCap:'Local subscription limit (20) or storage cap reached; not saved.',
+    storageCorrupt:'Local subscription config is corrupt and was ignored without overwriting; saving replaces the unusable config.',
+    storageUnavailable:'Browser storage unavailable; subscriptions apply to this page session only.'
+  }
+});
+let subscriptionStorageMode='ok',subscriptionConfig={v:1,subscriptions:[]},subscriptionDraft=null,subscriptionPendingDeleteId=null;
+function subCopy(){return SUBSCRIPTION_COPY[dashboardLanguage==='en'?'en':'zh'];}
+function subscriptionLoadConfig(){
+  let stored;
+  try{stored=localStorage.getItem(SUBSCRIPTIONS_KEY);}catch(e){subscriptionStorageMode='unavailable';return {v:1,subscriptions:[]};}
+  if(stored===null)return {v:1,subscriptions:[]};
+  let clean=null;
+  if(stored.length<=SUBSCRIPTIONS_MAX_JSON)try{clean=subscriptionCore.sanitizeConfig(JSON.parse(stored));}catch(e){}
+  if(!clean){subscriptionStorageMode='corrupt';return {v:1,subscriptions:[]};}
+  return clean;
+}
+subscriptionConfig=subscriptionLoadConfig();
+function subscriptionStorageNotice(){
+  const t=subCopy();
+  if(subscriptionStorageMode==='corrupt')return t.storageCorrupt;
+  if(subscriptionStorageMode==='unavailable')return t.storageUnavailable;
+  return '';
+}
+function subscriptionToday(){return creditToday();}
+function subscriptionComputedViews(){
+  if(typeof subscriptionCore==='undefined')return [];
+  const today=subscriptionToday();
+  if(!today)return [];
+  return subscriptionCore.computeAll({subscriptions:subscriptionConfig.subscriptions,today,cost:DATA.cost});
+}
+function ensureSubscriptionDOM(){
+  const costSection=document.getElementById('section-cost');
+  if(costSection&&!document.getElementById('sub-panel')){
+    const panel=document.createElement('section');
+    panel.className='sub-panel';
+    panel.id='sub-panel';
+    panel.setAttribute('data-i18n-skip','');
+    const details=document.getElementById('cost-details');
+    if(details&&details.parentNode===costSection)costSection.insertBefore(panel,details);
+    else costSection.appendChild(panel);
+  }
+  const modsPop=document.getElementById('mods-pop');
+  if(modsPop&&!document.getElementById('subs-pop-section')){
+    const sec=document.createElement('div');
+    sec.className='pop-section sub-pop-section';
+    sec.id='subs-pop-section';
+    sec.setAttribute('data-i18n-skip','');
+    sec.innerHTML='<h3 id=subs-pop-heading></h3><button class=sub-pop-btn id=subs-pop-manage type=button></button>';
+    modsPop.appendChild(sec);
+  }
+  if(!document.getElementById('sub-modal')){
+    const modal=document.createElement('div');
+    modal.className='modal cost-modal sub-modal';
+    modal.id='sub-modal';
+    modal.setAttribute('aria-hidden','true');
+    modal.innerHTML='<div class="sheet sub-sheet" role=dialog aria-modal=true aria-labelledby=sub-modal-title data-i18n-skip>'
+      +'<button class=x id=sub-x type=button aria-label=关闭>×</button>'
+      +'<h3 id=sub-modal-title></h3>'
+      +'<p id=sub-modal-note class=sub-modal-note></p>'
+      +'<div id=sub-saved-wrap class=sub-saved-wrap hidden>'
+        +'<div class=sub-saved-head><span id=sub-saved-heading class=sub-saved-heading></span><button class=sub-text-btn id=sub-new-btn type=button hidden></button></div>'
+        +'<div id=sub-saved-list class=sub-saved-list></div>'
+      +'</div>'
+      +'<div class=sub-form>'
+        +'<label class=sub-field for=sub-name><span id=sub-name-label></span><input id=sub-name type=text maxlength=80 autocomplete=off></label>'
+        +'<div class=sub-grid2>'
+          +'<label class=sub-field for=sub-fee><span id=sub-fee-label></span><input id=sub-fee type=text inputmode=decimal maxlength=32 autocomplete=off></label>'
+          +'<label class=sub-field for=sub-billing-day><span id=sub-billing-day-label></span><input id=sub-billing-day type=number min=1 max=28 step=1 inputmode=numeric autocomplete=off></label>'
+        +'</div>'
+        +'<fieldset class=sub-fieldset><legend id=sub-sources-label></legend><div class=sub-sources-box><div class=sub-sources id=sub-sources-list role=group aria-labelledby=sub-sources-label></div></div></fieldset>'
+        +'<label class=sub-field for=sub-prefixes><span id=sub-prefixes-label></span><input id=sub-prefixes type=text autocomplete=off spellcheck=false></label>'
+        +'<div class=sub-grid2>'
+          +'<label class=sub-field for=sub-start><span id=sub-start-label></span><input id=sub-start type=date></label>'
+          +'<label class=sub-field for=sub-end><span id=sub-end-label></span><input id=sub-end type=date></label>'
+        +'</div>'
+      +'</div>'
+      +'<div id=sub-editor-status class=sub-editor-status role=alert aria-live=polite></div>'
+      +'<div class=sub-modal-actions><button class=sub-btn-primary id=sub-save type=button></button><button class=sub-btn-secondary id=sub-cancel type=button></button></div>'
+    +'</div>';
+    document.body.appendChild(modal);
+  }
+}
+function subscriptionPersistConfig(next){
+  subscriptionConfig=next;
+  try{localStorage.setItem(SUBSCRIPTIONS_KEY,JSON.stringify(next));subscriptionStorageMode='ok';}
+  catch(e){subscriptionStorageMode='unavailable';}
+  renderSubscriptions();
+  renderSubscriptionModalList();
+}
+function renderSubscriptionPop(){
+  const t=subCopy();
+  const heading=document.getElementById('subs-pop-heading');
+  if(heading)heading.textContent=t.popHeading;
+  const btn=document.getElementById('subs-pop-manage');
+  if(btn){
+    const n=subscriptionConfig.subscriptions.length;
+    btn.textContent=n>0?t.manageCount(n):t.manageBtn;
+  }
+}
+function subscriptionRowHtml(r){
+  const t=subCopy(),en=dashboardLanguage==='en',s=r.subscription;
+  const feeStr=subscriptionCore.feeText(r.fee)+t.perMonth;
+  const sep='<span class=sub-sep aria-hidden=true> · </span>';
+  const unpricedHtml=r.unpricedTokens>0n
+    ?sep+'<span class=sub-meta>'+esc(t.unpriced(creditTokenText(r.unpricedTokens,en)))+'</span>'
+    :'';
+  if(r.status==='upcoming'){
+    return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=upcoming>'
+      +'<span class=sub-name>'+esc(s.name)+'</span>'
+      +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+      +sep+'<span class=sub-meta>'+esc(t.upcoming(s.startDate))+'</span>'
+      +'</div>';
+  }
+  const eqText=CostCore.moneyText(r.equivalent,'USD');
+  const multStr=subscriptionCore.multipleText(r.multiple.num,r.multiple.den);
+  const multHtml=r.paidBack
+    ?'<span class="sub-mult is-paid">'+esc(multStr)+'</span>'
+    :'<span class="sub-mult is-unpaid">'+esc(multStr+' '+t.unpaid)+'</span>';
+  const dailyStr=subscriptionCore.rationalMoneyText(r.dailyAvg.num,r.dailyAvg.den);
+  if(r.status==='ended'){
+    return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=ended data-sub-paid="'+String(r.paidBack)+'">'
+      +'<span class=sub-name>'+esc(s.name)+'</span>'
+      +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+      +sep+'<span class=sub-equiv>'+esc(t.endedApiEquiv(eqText))+'</span>'
+      +sep+multHtml
+      +sep+'<span class=sub-meta>'+esc(t.dailyAvg(dailyStr))+'</span>'
+      +sep+'<span class=sub-meta>'+esc(t.ended(s.endDate))+'</span>'
+      +unpricedHtml
+      +'</div>';
+  }
+  const projHtml=r.daysLeft>0
+    ?sep+'<span class=sub-meta>'+esc(t.projected(subscriptionCore.multipleText(r.projectedMultiple.num,r.projectedMultiple.den)))+'</span>'
+    :'';
+  return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=active data-sub-paid="'+String(r.paidBack)+'">'
+    +'<span class=sub-name>'+esc(s.name)+'</span>'
+    +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+    +sep+'<span class=sub-equiv>'+esc(t.apiEquiv(eqText))+'</span>'
+    +sep+multHtml
+    +sep+'<span class=sub-meta>'+esc(t.dailyAvg(dailyStr))+'</span>'
+    +projHtml
+    +sep+'<span class=sub-meta>'+esc(t.daysLeft(r.daysLeft))+'</span>'
+    +unpricedHtml
+    +'</div>';
+}
+function renderSubscriptions(){
+  ensureSubscriptionDOM();
+  renderSubscriptionPop();
+  const panel=document.getElementById('sub-panel');if(!panel)return;
+  const t=subCopy();
+  const views=subscriptionComputedViews();
+  const notice=subscriptionStorageNotice();
+  const noticeHtml=notice?'<p class=sub-storage id=sub-storage role=status>'+esc(notice)+'</p>':'';
+  if(!views.length){
+    panel.classList.add('is-empty');
+    panel.removeAttribute('aria-labelledby');
+    panel.innerHTML='<div class=sub-empty-bar><button class=sub-text-btn id=sub-add-btn type=button>'+esc(t.addBtn)+'</button></div>'+noticeHtml;
+  }else{
+    panel.classList.remove('is-empty');
+    panel.setAttribute('aria-labelledby','sub-title');
+    panel.innerHTML='<div class=sub-head><h3 class=sub-title id=sub-title>'+esc(t.sectionTitle)+'</h3><button class=sub-text-btn id=sub-manage-btn type=button>'+esc(t.manageBtn)+'</button></div>'
+      +'<div class=sub-list role=list>'+views.map(subscriptionRowHtml).join('')+'</div>'
+      +'<p class=sub-note>'+esc(t.note)+'</p>'
+      +noticeHtml;
+  }
+  syncSubscriptionEditorText();
+}
+function renderSubscriptionModalList(){
+  const wrap=document.getElementById('sub-saved-wrap');
+  const list=document.getElementById('sub-saved-list');
+  const heading=document.getElementById('sub-saved-heading');
+  const newBtn=document.getElementById('sub-new-btn');
+  if(!wrap||!list)return;
+  const t=subCopy(),en=dashboardLanguage==='en';
+  const items=subscriptionConfig.subscriptions;
+  wrap.hidden=!items.length;
+  if(heading)heading.textContent=t.savedHeading(items.length);
+  if(newBtn){
+    newBtn.textContent=t.newBtn;
+    newBtn.hidden=!(subscriptionDraft&&subscriptionDraft.id);
+  }
+  if(!items.length){list.innerHTML='';return;}
+  list.innerHTML=items.map(s=>{
+    const fee=subscriptionCore.feeText(subscriptionCore.parseUsdAmount(s.monthlyFee).scaled)+t.perMonth;
+    const scope=s.sources.map(sourceDisplayName).join(en?', ':'、')+(s.prefixes.length?' · '+s.prefixes.join(', '):'');
+    const isEditing=subscriptionDraft&&subscriptionDraft.id===s.id;
+    const confirmHtml=subscriptionPendingDeleteId===s.id
+      ?'<div class=sub-delete-confirm role=region aria-label="'+esc(t.confirmDeleteBtn)+'"><span>'+esc(t.deletePrompt(s.name))+'</span><div class=sub-delete-confirm-actions><button class=sub-row-btn type=button data-sub-cancel-delete>'+esc(t.cancelDeleteBtn)+'</button><button class="sub-row-btn is-accent" type=button data-sub-confirm-delete="'+esc(s.id)+'">'+esc(t.confirmDeleteBtn)+'</button></div></div>'
+      :'';
+    return '<div class="sub-saved-item'+(isEditing?' is-editing':'')+'" data-sub-saved-id="'+esc(s.id)+'">'
+      +'<div class=sub-saved-main><span class=sub-saved-name>'+esc(s.name)+'</span><span class=sub-saved-meta>'+esc(fee+' · '+t.billingDayTag(s.billingDay)+' · '+scope)+'</span></div>'
+      +'<div class=sub-saved-actions><button class=sub-row-btn type=button data-sub-edit="'+esc(s.id)+'">'+esc(t.editBtn)+'</button><button class=sub-row-btn type=button data-sub-delete="'+esc(s.id)+'">'+esc(t.deleteBtn)+'</button></div>'
+      +confirmHtml
+      +'</div>';
+  }).join('');
+}
+function syncSubscriptionEditorText(){
+  const modal=document.getElementById('sub-modal');if(!modal)return;
+  const t=subCopy(),editing=!!(subscriptionDraft&&subscriptionDraft.id);
+  const set=(id,text)=>{const el=document.getElementById(id);if(el)el.textContent=text;};
+  set('sub-modal-title',editing?t.modalEditTitle:(subscriptionConfig.subscriptions.length?t.modalManageTitle:t.modalAddTitle));
+  set('sub-modal-note',t.modalNote);
+  set('sub-name-label',t.nameLabel);
+  set('sub-fee-label',t.feeLabel);
+  set('sub-billing-day-label',t.billingDayLabel);
+  set('sub-sources-label',t.sourcesLabel);
+  set('sub-prefixes-label',t.prefixesLabel);
+  set('sub-start-label',t.startLabel);
+  set('sub-end-label',t.endLabel);
+  set('sub-save',t.saveBtn);
+  set('sub-cancel',t.cancelBtn);
+  const x=document.getElementById('sub-x');if(x)x.setAttribute('aria-label',t.closeAria);
+  const nameIn=document.getElementById('sub-name');if(nameIn)nameIn.placeholder=t.namePlaceholder;
+  const feeIn=document.getElementById('sub-fee');if(feeIn)feeIn.placeholder=t.feePlaceholder;
+  const dayIn=document.getElementById('sub-billing-day');if(dayIn)dayIn.placeholder=t.billingDayPlaceholder;
+  const prefIn=document.getElementById('sub-prefixes');if(prefIn)prefIn.placeholder=t.prefixesPlaceholder;
+  renderSubscriptionModalList();
+}
+function populateSubscriptionForm(existing){
+  const today=subscriptionToday()||'2026-01-01';
+  const defaultDay=Math.min(28,Math.max(1,Number(today.slice(8,10))||1));
+  subscriptionDraft={id:existing?existing.id:null};
+  const nameIn=document.getElementById('sub-name');
+  const feeIn=document.getElementById('sub-fee');
+  const dayIn=document.getElementById('sub-billing-day');
+  const prefIn=document.getElementById('sub-prefixes');
+  const startIn=document.getElementById('sub-start');
+  const endIn=document.getElementById('sub-end');
+  const srcHost=document.getElementById('sub-sources-list');
+  const status=document.getElementById('sub-editor-status');
+  const sources=creditAvailableSources(existing?existing.sources:[]);
+  const checkedSet=new Set(existing?existing.sources:(sources.length===1?[sources[0]]:[]));
+  if(srcHost){
+    srcHost.innerHTML=sources.map(src=>'<label class=sub-src-opt><input type=checkbox name=sub-source value="'+esc(src)+'"'+(checkedSet.has(src)?' checked':'')+'><span>'+esc(sourceDisplayName(src))+'</span></label>').join('');
+  }
+  [nameIn,feeIn,dayIn,prefIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  if(nameIn)nameIn.value=existing?existing.name:'';
+  if(feeIn)feeIn.value=existing?existing.monthlyFee:'';
+  if(dayIn)dayIn.value=String(existing?existing.billingDay:defaultDay);
+  if(prefIn)prefIn.value=existing?existing.prefixes.join(', '):'';
+  if(startIn)startIn.value=existing?existing.startDate:today;
+  if(endIn)endIn.value=existing?existing.endDate:'';
+  if(status){status.textContent=subscriptionStorageNotice();status.classList.toggle('is-error',false);}
+  syncSubscriptionEditorText();
+}
+function openSubscriptionEditor(editId){
+  ensureSubscriptionDOM();
+  if(activeModal())return;
+  subscriptionPendingDeleteId=null;
+  const existing=editId?subscriptionConfig.subscriptions.find(s=>s.id===editId)||null:null;
+  populateSubscriptionForm(existing);
+  openModal(document.getElementById('sub-modal'),document.getElementById('sub-name'));
+}
+function closeSubscriptionEditor(){
+  subscriptionDraft=null;
+  subscriptionPendingDeleteId=null;
+  closeModal(document.getElementById('sub-modal'));
+}
+function saveSubscription(){
+  if(!subscriptionDraft)return;
+  const t=subCopy();
+  const status=document.getElementById('sub-editor-status');
+  const nameIn=document.getElementById('sub-name');
+  const feeIn=document.getElementById('sub-fee');
+  const dayIn=document.getElementById('sub-billing-day');
+  const prefIn=document.getElementById('sub-prefixes');
+  const startIn=document.getElementById('sub-start');
+  const endIn=document.getElementById('sub-end');
+  [nameIn,feeIn,dayIn,prefIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  const fail=(el,msg)=>{
+    if(el){el.setAttribute('aria-invalid','true');el.focus();}
+    if(status){status.textContent=msg;status.classList.add('is-error');}
+  };
+  const rawName=(nameIn?nameIn.value:'').replace(/[\u0000-\u001f\u007f]/g,'').trim();
+  if(!rawName||rawName.length>subscriptionCore.MAX_NAME_LEN){fail(nameIn,t.errName);return;}
+  const parsedFee=subscriptionCore.parseUsdAmount((feeIn?feeIn.value:'').trim());
+  if(!parsedFee.ok){fail(feeIn,t.errFee);return;}
+  const parsedDay=subscriptionCore.parseBillingDay((dayIn?dayIn.value:'').trim());
+  if(!parsedDay.ok){fail(dayIn,t.errBillingDay);return;}
+  const selectedSources=[...document.querySelectorAll('#sub-sources-list input[name=sub-source]:checked')].map(el=>el.value);
+  if(!selectedSources.length){
+    fail(document.querySelector('#sub-sources-list input[name=sub-source]'),t.errSources);
+    return;
+  }
+  const rawPrefText=prefIn?prefIn.value:'';
+  const rawPrefParts=rawPrefText.split(/[,，;\n]+/).map(s=>s.replace(/[\u0000-\u001f\u007f]/g,'').trim()).filter(Boolean);
+  if(rawPrefParts.some(p=>p.length>subscriptionCore.MAX_PREFIX_LEN)||rawPrefParts.length>subscriptionCore.MAX_PREFIXES){
+    fail(prefIn,t.errPrefixes);return;
+  }
+  const prefixes=subscriptionCore.parsePrefixesInput(rawPrefParts);
+  const startDate=(startIn?startIn.value:'').trim();
+  const endDate=(endIn?endIn.value:'').trim();
+  if(!isoDayValid(startDate)){fail(startIn,t.errStart);return;}
+  if(endDate&&!isoDayValid(endDate)){fail(endIn,t.errEnd);return;}
+  if(endDate&&endDate<startDate){fail(endIn,t.errEndOrder);return;}
+  const id=subscriptionDraft.id||('sub-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
+  const candidate={
+    id,
+    name:rawName,
+    monthlyFee:parsedFee.text,
+    billingDay:parsedDay.value,
+    sources:selectedSources,
+    prefixes,
+    startDate,
+    endDate
+  };
+  const nextSubs=subscriptionDraft.id
+    ?subscriptionConfig.subscriptions.map(s=>s.id===subscriptionDraft.id?candidate:s)
+    :[...subscriptionConfig.subscriptions,candidate];
+  const clean=subscriptionCore.sanitizeConfig({v:1,subscriptions:nextSubs});
+  if(!clean||JSON.stringify(clean).length>SUBSCRIPTIONS_MAX_JSON){
+    fail(null,t.errCap);
+    return;
+  }
+  subscriptionPendingDeleteId=null;
+  subscriptionPersistConfig(clean);
+  closeSubscriptionEditor();
+  toast(t.savedToast);
+}
+(function bindSubscriptions(){
+  ensureSubscriptionDOM();
+  renderSubscriptionPop();
+  document.getElementById('sub-panel')?.addEventListener('click',event=>{
+    if(event.target.closest('#sub-add-btn,#sub-manage-btn'))openSubscriptionEditor(null);
+  });
+  document.getElementById('subs-pop-manage')?.addEventListener('click',()=>{
+    const pop=document.getElementById('mods-pop');
+    if(pop)pop.classList.remove('open');
+    document.getElementById('mods-btn')?.setAttribute('aria-expanded','false');
+    openSubscriptionEditor(null);
+  });
+  document.getElementById('sub-save')?.addEventListener('click',saveSubscription);
+  for(const id of ['sub-x','sub-cancel'])document.getElementById(id)?.addEventListener('click',closeSubscriptionEditor);
+  document.getElementById('sub-new-btn')?.addEventListener('click',()=>{
+    subscriptionPendingDeleteId=null;
+    populateSubscriptionForm(null);
+    document.getElementById('sub-name')?.focus();
+  });
+  const modal=document.getElementById('sub-modal');
+  modal?.addEventListener('click',event=>{
+    if(event.target===modal){closeSubscriptionEditor();return;}
+    const editBtn=event.target.closest('[data-sub-edit]');
+    if(editBtn){
+      const target=subscriptionConfig.subscriptions.find(s=>s.id===editBtn.dataset.subEdit)||null;
+      if(target){subscriptionPendingDeleteId=null;populateSubscriptionForm(target);document.getElementById('sub-name')?.focus();}
+      return;
+    }
+    const delBtn=event.target.closest('[data-sub-delete]');
+    if(delBtn){subscriptionPendingDeleteId=delBtn.dataset.subDelete;renderSubscriptionModalList();return;}
+    const cancelDel=event.target.closest('[data-sub-cancel-delete]');
+    if(cancelDel){subscriptionPendingDeleteId=null;renderSubscriptionModalList();return;}
+    const confirmDel=event.target.closest('[data-sub-confirm-delete]');
+    if(confirmDel){
+      const targetId=confirmDel.dataset.subConfirmDelete;
+      subscriptionPendingDeleteId=null;
+      const next=subscriptionCore.sanitizeConfig({v:1,subscriptions:subscriptionConfig.subscriptions.filter(s=>s.id!==targetId)});
+      if(next){
+        if(subscriptionDraft&&subscriptionDraft.id===targetId)populateSubscriptionForm(null);
+        subscriptionPersistConfig(next);
+        syncSubscriptionEditorText();
+        toast(subCopy().deletedToast);
+      }
+    }
+  });
+  modal?.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSubscriptionEditor();}
+    else trapModalFocus(event,modal);
+  });
+})();
 function costComputeView(){
   // 日期 scope 在此外壳展开（gran/focusPeriod→day 集合），核心 compute 保持纯函数
   const granRows=scopedGranRows();
@@ -6345,6 +6828,7 @@ function costCacheSavingsHtml(view){
 function renderCostLedger(){
   renderBudget();
   renderCredits();
+  renderSubscriptions();
   const host=document.getElementById('cost-body');if(!host)return;
   const button=document.getElementById('cost-price-btn'),details=document.getElementById('cost-details');
   const csvButton=document.getElementById('cost-csv-btn');
