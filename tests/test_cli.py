@@ -1016,26 +1016,63 @@ class RelativeDateTests(unittest.TestCase):
             self.assertEqual(0, cli.main(["dashboard", "--since", "today", "--timezone", "UTC"]))
             self.assertEqual("2026-07-02", write_dash.call_args.kwargs["since"])
 
+        # Month-end timezone boundary: 2026-06-30 18:00 UTC is 2026-07-01 02:00 Asia/Shanghai.
+        month_boundary = datetime(2026, 6, 30, 18, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(month_boundary)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-06-30"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("UTC")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "yesterday", "--until", "本月"]))
+            self.assertEqual("2026-06-29", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-06-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "yesterday", "--until", "yesterday"]))
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-07-31", write_dash.call_args.kwargs["until"])
+
+    def test_leap_year_relative_and_invalid_dates(self):
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("yesterday", date(2024, 3, 1)))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("yesterday", date(2026, 3, 1)))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("last-month", date(2024, 3, 15), bound="until"))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("last-month", date(2026, 3, 15), bound="until"))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("this-month", date(2024, 2, 10), bound="until"))
+        with self.assertRaises(ValueError):
+            cli.parse_relative_date("2026-02-29", date(2026, 7, 15))
+
     def test_invalid_inputs_and_error_message_list_supported_formats(self):
         today = date(2026, 7, 15)
         for bad in ("", "   ", "not-a-date", "0d", "0w", "0m", "-7d", "+7d",
-                    "2026-13", "2026-00", "2026-02-30", "999999999d", "99999m", "7x"):
+                    "2026-13", "2026-00", "2026-02-29", "2026-02-30", "999999999d", "99999m", "7x"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     cli.parse_relative_date(bad, today)
 
-        stderr = io.StringIO()
-        with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
-            cli.main(["day", "--since", "bad-value"])
-        self.assertEqual(2, caught.exception.code)
-        message = stderr.getvalue()
-        self.assertIn("--since must be", message)
-        for token in (
-            "YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "2w", "3m",
-            "this-week", "last-week", "this-month", "last-month",
-            "今天", "昨天", "本周", "上周", "本月", "上月",
-        ):
-            self.assertIn(token, message)
+        for flag in ("--since", "--until"):
+            with self.subTest(flag=flag):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                    cli.main(["day", flag, "bad-value"])
+                self.assertEqual(2, caught.exception.code)
+                message = stderr.getvalue()
+                self.assertIn(f"{flag} must be", message)
+                for token in (
+                    "YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "2w", "3m",
+                    "this-week", "last-week", "this-month", "last-month",
+                    "今天", "昨天", "本周", "上周", "本月", "上月",
+                ):
+                    self.assertIn(token, message)
 
     def test_help_and_docs_describe_relative_dates(self):
         help_text = cli.build_parser().format_help()
