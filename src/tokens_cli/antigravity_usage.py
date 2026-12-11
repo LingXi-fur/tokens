@@ -450,21 +450,7 @@ def _project_for_candidate(
     real = resolved[0]
     if real in project_cache:
         return project_cache[real]
-    project = None
-    real_key = os.path.normcase(real)
-    for root in roots:
-        prefix = root if root.endswith(os.sep) else root + os.sep
-        if not real_key.startswith(os.path.normcase(prefix)):
-            continue
-        relative = real[len(prefix):]
-        first = relative.split(os.sep, 1)[0]
-        if first:
-            child = os.path.join(root, first)
-            if child not in child_cache:
-                child_cache[child] = os.path.isdir(child)
-            if child_cache[child]:
-                project = child
-        break
+    project = config.project_child(real, roots, child_cache)
     project_cache[real] = project
     return project
 

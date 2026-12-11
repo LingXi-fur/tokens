@@ -139,6 +139,43 @@ def project_roots_signature():
     """Cache signature: the effective roots, empty when none are configured."""
     return os.pathsep.join(project_roots())
 
+
+def project_child(path, roots=None, child_cache=None):
+    """First-level project directory under a configured root, if any.
+
+    ``path`` is a resolved absolute path and ``roots`` are absolute, existing
+    directories (defaulting to :func:`project_roots`). Nested roots use the
+    most specific (longest) match. A path outside every root, equal to a root
+    itself, or directly inside a root without a first-level directory (a
+    root-level file) returns ``None``.
+    """
+    if not path:
+        return None
+    if roots is None:
+        roots = project_roots()
+    if not roots:
+        return None
+    ordered = sorted(roots, key=len, reverse=True)
+    real_key = os.path.normcase(path)
+    for root in ordered:
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if not real_key.startswith(os.path.normcase(prefix)):
+            continue
+        relative = path[len(prefix):]
+        first = relative.split(os.sep, 1)[0]
+        if first:
+            child = os.path.join(root, first)
+            if child_cache is None:
+                is_dir = os.path.isdir(child)
+            else:
+                if child not in child_cache:
+                    child_cache[child] = os.path.isdir(child)
+                is_dir = child_cache[child]
+            if is_dir:
+                return child
+        break
+    return None
+
 # Optional CCR (claude-code-router) configuration. When present, readers can
 # resolve request aliases using this user's current router. A missing router
 # never substitutes a project-maintainer-specific backend.

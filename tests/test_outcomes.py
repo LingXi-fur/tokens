@@ -7,6 +7,7 @@ author identity leaks into the payload or the blame cache.
 """
 from tests import _hermetic  # noqa: F401
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import io
 import json
 import os
@@ -786,6 +787,319 @@ class OutcomesTests(unittest.TestCase):
         self.assertEqual(1, block["totals"]["commits"])
         self.assertEqual(os.path.realpath(str(repo)),
                          block["projects"][0]["project"])
+
+    # ---- project table sorting and non-git root roll-up (#62) ---------------
+
+    def test_project_table_sorts_by_spend_shows_top_15_and_keeps_json_order(self):
+        # 18 projects: 17 alphabetically earlier (proj-01..proj-17) with smaller
+        # spend, plus zzz-top-spender (18th alphabetically) with the highest
+        # spend.  proj-04 and proj-05 tie on spend to verify alphabetical
+        # tie-breaking.  Sonnet 5.5 prices 10k in + 10k out at exactly $0.12.
+        records = []
+        unit = 10_000
+        # Multipliers for proj-01..proj-17 (lowest 3 are proj-01=$0.12,
+        # proj-02=$0.24, proj-03=$0.36; sum of remaining 3 = $0.72).
+        multipliers = {
+            1: 1, 2: 2, 3: 3,
+            4: 5, 5: 5,  # tie: proj-04 must precede proj-05
+            6: 6, 7: 7, 8: 8, 9: 9, 10: 10,
+            11: 11, 12: 12, 13: 13, 14: 14, 15: 15, 16: 16, 17: 17,
+        }
+        for idx, mult in multipliers.items():
+            cwd = str(self.root / f"proj-{idx:02d}")
+            Path(cwd).mkdir()
+            tokens = mult * unit
+            records.append(_record(
+                "2026-11-12T10:00:00Z", f"ses-{idx:02d}", cwd,
+                total=2 * tokens, parts=(tokens, tokens, 0, 0, 0),
+            ))
+        top_cwd = str(self.root / "zzz-top-spender")
+        Path(top_cwd).mkdir()
+        records.append(_record(
+            "2026-11-12T10:00:00Z", "ses-top", top_cwd,
+            total=2 * 50 * unit, parts=(50 * unit, 50 * unit, 0, 0, 0),
+        ))
+
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+
+        # JSON order stays alphabetical by project name (zzz-top-spender last).
+        json_names = [row["project"] for row in block["projects"]]
+        self.assertEqual(sorted(json_names), json_names)
+        self.assertEqual(top_cwd, json_names[-1])
+
+        # Chinese terminal table: sorted by spend desc, tie-break by name,
+        # top 15 shown, followed by the remaining-projects summary line.
+        zh_out = io.StringIO()
+        with redirect_stdout(zh_out):
+            outcomes.print_report(block, lang="zh")
+        zh_text = zh_out.getvalue()
+        proj_section = zh_text.split("项目", 1)[1].split("按模型", 1)[0]
+        lines = [line for line in proj_section.splitlines() if line.strip()]
+        # Header line + 15 project rows + 1 summary line = 17 lines.
+        self.assertEqual(17, len(lines))
+        self.assertIn("zzz-top-spender", lines[1])
+        self.assertIn("$6.00", lines[1])
+        # Tie-break: proj-04 ($0.60) before proj-05 ($0.60).
+        self.assertIn("proj-04", lines[14])
+        self.assertIn("proj-05", lines[15])
+        # Lowest 3 (proj-01=$0.12, proj-02=$0.24, proj-03=$0.36) are folded.
+        self.assertEqual("其余 3 个项目 · 花费 $0.72", lines[16])
+        for hidden in ("proj-01", "proj-02", "proj-03"):
+            self.assertNotIn(hidden, proj_section)
+
+        # English terminal summary line matches.
+        en_out = io.StringIO()
+        with redirect_stdout(en_out):
+            outcomes.print_report(block, lang="en")
+        en_section = en_out.getvalue().split("Project", 1)[1].split("By model", 1)[0]
+        self.assertIn("Other 3 projects · Spend $0.72", en_section)
+
+        # print_report must not mutate block["projects"].
+        self.assertEqual(json_names, [row["project"] for row in block["projects"]])
+
+    def test_project_table_omits_summary_line_at_or_below_15_projects(self):
+        records = []
+        for idx in range(1, 16):
+            cwd = str(self.root / f"p-{idx:02d}")
+            Path(cwd).mkdir()
+            records.append(_record(
+                "2026-11-12T10:00:00Z", f"ses-{idx:02d}", cwd,
+                total=20_000, parts=(10_000, 10_000, 0, 0, 0),
+            ))
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+        for lang, marker in (("zh", "其余 "), ("en", "Other ")):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                outcomes.print_report(block, lang=lang)
+            self.assertNotIn(marker, out.getvalue())
+
+    def test_non_git_subdirs_roll_up_under_project_roots(self):
+        code = self.root / "code"
+        router = code / "router"
+        scripts = router / "scripts"
+        deep = scripts / "nested"
+        nested_root = code / "workspace"
+        nested_app = nested_root / "app"
+        nested_sub = nested_app / "src"
+        for directory in (deep, nested_sub):
+            directory.mkdir(parents=True)
+
+        records = [
+            _record("2026-11-12T09:00:00Z", "ses-root-child", str(router),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-scripts", str(scripts),
+                    total=40_000, parts=(20_000, 20_000, 0, 0, 0)),
+            _record("2026-11-12T11:00:00Z", "ses-deep", str(deep),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T12:00:00Z", "ses-nested", str(nested_sub),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        roots_env = os.pathsep.join([str(code), str(nested_root)])
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": roots_env}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+            aliases = dashboard_payload._ReportAliases()
+            anon = self.build(records, since="2026-11-10", until="2026-11-20",
+                              anonymize=True, aliases=aliases)
+
+        rows = {row["project"]: row for row in block["projects"]}
+        expected_router = os.path.realpath(str(router))
+        expected_nested = os.path.realpath(str(nested_app))
+        self.assertEqual({expected_router, expected_nested}, set(rows))
+        self.assertEqual(3, rows[expected_router]["sessions"])
+        self.assertEqual(80_000, rows[expected_router]["tokens"])
+        self.assertAlmostEqual(0.48, rows[expected_router]["cost"], places=2)
+        self.assertFalse(rows[expected_router]["repo"])
+        self.assertEqual(1, rows[expected_nested]["sessions"])
+        # no_repo_sessions also uses the rolled-up project label.
+        self.assertEqual(
+            {expected_router, expected_nested},
+            {entry["project"] for entry in block["no_repo_sessions"]},
+        )
+
+        # Anonymized mode keeps the roll-up and never leaks real directory names.
+        self.assertEqual(2, len(anon["projects"]))
+        self.assertTrue(all(row["project"].startswith("Project-")
+                            for row in anon["projects"]))
+        serialized = json.dumps(anon, ensure_ascii=False)
+        for secret in ("router", "scripts", "nested", "workspace"):
+            self.assertNotIn(secret, serialized)
+
+    def test_project_root_itself_and_outside_paths_stay_unchanged(self):
+        code = self.root / "code"
+        code.mkdir()
+        outside = self.root / "outside" / "sub"
+        outside.mkdir(parents=True)
+        records = [
+            _record("2026-11-12T09:00:00Z", "ses-root", str(code),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-out", str(outside),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T11:00:00Z", "ses-none", None,
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": str(code)}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+        names = {row["project"] for row in block["projects"]}
+        self.assertEqual({str(code), str(outside), outcomes.NO_CWD_LABEL}, names)
+
+    def test_git_repositories_are_unaffected_by_project_roots(self):
+        code = self.root / "code"
+        # A git repository nested under a first-level non-git folder inside
+        # TOKENS_PROJECT_ROOTS must still be labelled by its repository root,
+        # never collapsed up to code/group.
+        group = code / "group"
+        inner_repo = _init_repo(group / "inner-repo")
+        inner_sub = inner_repo / "pkg"
+        inner_sub.mkdir()
+        _commit(inner_repo, {"pkg/app.py": "x = 1\n"},
+                date_epoch=NOW.timestamp() - 8 * DAY)
+
+        records = [
+            _record("2026-11-12T11:45:00Z", "ses-git", str(inner_sub),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": str(code)}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+        self.assertEqual(1, len(block["projects"]))
+        project = block["projects"][0]
+        self.assertEqual(os.path.realpath(str(inner_repo)), project["project"])
+        self.assertTrue(project["repo"])
+        self.assertEqual(1, project["commits"])
+
+    def test_unset_project_roots_keeps_exact_non_git_cwds(self):
+        code = self.root / "code"
+        router = code / "router"
+        scripts = router / "scripts"
+        scripts.mkdir(parents=True)
+        records = [
+            _record("2026-11-12T09:00:00Z", "ses-1", str(router),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-2", str(scripts),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        env = {k: v for k, v in os.environ.items() if k != "TOKENS_PROJECT_ROOTS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+        names = [row["project"] for row in block["projects"]]
+        self.assertEqual(sorted([str(router), str(scripts)]), names)
+
+    def test_projects_cost_and_sessions_invariants_match_totals(self):
+        code = self.root / "code"
+        repo = _init_repo(code / "alpha-repo")
+        _commit(repo, {"app.py": "ok = 1\n"}, date_epoch=NOW.timestamp() - 8 * DAY)
+        router = code / "router"
+        scripts = router / "scripts"
+        scripts.mkdir(parents=True)
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+
+        # Each session uses exact-cent token multiples at sonnet-5.5 rates
+        # (10k in + 10k out = $0.12 exact).
+        records = [
+            _record("2026-11-12T11:45:00Z", "ses-git-1", str(repo),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-13T11:45:00Z", "ses-git-2", str(repo),
+                    total=60_000, parts=(30_000, 30_000, 0, 0, 0)),
+            _record("2026-11-12T09:00:00Z", "ses-r1", str(router),
+                    total=40_000, parts=(20_000, 20_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-r2", str(scripts),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T11:00:00Z", "ses-root", str(code),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T12:00:00Z", "ses-out", str(outside),
+                    total=40_000, parts=(20_000, 20_000, 0, 0, 0)),
+            _record("2026-11-12T13:00:00Z", "ses-nocwd", None,
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": str(code)}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+
+        self.assertEqual(
+            block["totals"]["sessions"],
+            sum(row["sessions"] for row in block["projects"]),
+        )
+        self.assertEqual(
+            block["totals"]["tokens"],
+            sum(row["tokens"] for row in block["projects"]),
+        )
+        self.assertEqual(
+            Decimal(str(block["totals"]["cost"])),
+            sum((Decimal(str(row["cost"])) for row in block["projects"]), Decimal(0)),
+        )
+        # Spend and session totals stay conserved compared to no roll-up.
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
+            unrolled = self.build(records, since="2026-11-10", until="2026-11-20")
+        self.assertGreater(len(unrolled["projects"]), len(block["projects"]))
+        self.assertEqual(unrolled["totals"]["sessions"], block["totals"]["sessions"])
+        self.assertEqual(unrolled["totals"]["tokens"], block["totals"]["tokens"])
+        self.assertEqual(unrolled["totals"]["cost"], block["totals"]["cost"])
+
+    def test_sibling_projects_prefix_neighbors_and_fs_root_never_merge(self):
+        code = self.root / "code"
+        router = code / "router"
+        router2_sub = code / "router2" / "sub"
+        code_extra = self.root / "code-extra" / "app"
+        for directory in (router, router2_sub, code_extra):
+            directory.mkdir(parents=True)
+
+        records = [
+            _record("2026-11-12T09:00:00Z", "ses-r1", str(router),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T10:00:00Z", "ses-r2", str(router2_sub),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T11:00:00Z", "ses-extra", str(code_extra),
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+            _record("2026-11-12T12:00:00Z", "ses-fsroot", os.sep,
+                    total=20_000, parts=(10_000, 10_000, 0, 0, 0)),
+        ]
+        with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": str(code)}):
+            block = self.build(records, since="2026-11-10", until="2026-11-20")
+
+        names = {row["project"] for row in block["projects"]}
+        self.assertEqual(
+            {
+                os.path.realpath(str(router)),
+                os.path.realpath(str(code / "router2")),
+                str(code_extra),
+                os.sep,
+            },
+            names,
+        )
+
+    def test_project_table_tie_break_is_deterministic_on_unsorted_input(self):
+        report = {
+            "range": {"since": "2026-11-10", "until": "2026-11-20"},
+            "status": "ok",
+            "reasons": {},
+            "totals": {
+                "sessions": 2, "tokens": 40_000, "cost": 0.24,
+                "commits": 0, "no_session_commits": 0,
+                "sessions_without_commits": 0, "no_repo_sessions": 2,
+                "added": 0, "deleted": 0, "files": 0, "surviving": 0,
+                "settled_cost": 0.0, "rework_tax": 0.0,
+                "retained_per_dollar": 0.0, "retained_per_dollar_settled": 0.0,
+                "cost_per_commit": 0.0,
+            },
+            "days": [],
+            # Deliberately reverse-alphabetical with identical spend.
+            "projects": [
+                {"project": "/synth/zeta", "repo": False, "sessions": 1,
+                 "commits": 0, "tokens": 20_000, "cost": 0.12,
+                 "added": 0, "deleted": 0, "surviving": 0, "rework_tax": 0.0},
+                {"project": "/synth/alpha", "repo": False, "sessions": 1,
+                 "commits": 0, "tokens": 20_000, "cost": 0.12,
+                 "added": 0, "deleted": 0, "surviving": 0, "rework_tax": 0.0},
+            ],
+            "models": [], "sources": [], "tasks": None,
+            "no_commit_sessions": [], "no_repo_sessions": [],
+        }
+        out = io.StringIO()
+        with redirect_stdout(out):
+            outcomes.print_report(report, lang="en")
+        section = out.getvalue().split("Project", 1)[1].split("By model", 1)[0]
+        self.assertLess(section.index("/synth/alpha"), section.index("/synth/zeta"))
 
 
 if __name__ == "__main__":
