@@ -266,6 +266,10 @@ def main(argv=None):
         if args.lang:
             line_argv += ["--lang", args.lang]
         return line_module.run_cli(line_argv)
+    if args.range == "service":
+        # Abbreviated flags such as `--la zh service` miss the fast path above;
+        # `tokens service` must still never fall back to scanning logs.
+        return service.run_cli(raw_argv)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)

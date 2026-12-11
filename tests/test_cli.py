@@ -1457,6 +1457,15 @@ class ServiceTests(unittest.TestCase):
             self.commands,
         )
 
+    def test_cli_abbreviated_flag_before_service_never_scans_logs(self):
+        stderr = io.StringIO()
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not scan logs")), \
+                mock.patch("sys.stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--la", "zh", "service"])
+        self.assertEqual(2, ctx.exception.code)
+        self.assertIn("tokens service", stderr.getvalue())
+
     def test_docs_cover_service_autostart_and_line_prerequisite(self):
         for rel in ("docs/getting-started.html", "docs/zh/getting-started.html"):
             text = (ROOT / rel).read_text(encoding="utf-8")
