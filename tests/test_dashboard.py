@@ -666,6 +666,16 @@ class DashboardTests(unittest.TestCase):
         ):
             self.assertIn(snippet, explicit_overrides)
 
+        js_raw = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "TCOL=darkTheme?{bronze:'#AC8E68',silver:'#98989D',gold:'#FF9F0A',prismatic:'#0A84FF'}",
+            js_raw,
+        )
+        self.assertIn(
+            "['project','reuse','flow','almanac','badges','cost'].forEach",
+            js_raw,
+        )
+
     def test_template_filters_flow_and_keeps_mobile_targets_and_status_cases(self):
         template = report_dashboard._TEMPLATE
         self.assertIn("state.models.has(x[2])", template)
