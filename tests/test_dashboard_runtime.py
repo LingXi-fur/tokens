@@ -1599,7 +1599,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                             context.close()
 
     def test_destinations_svg_export_reports_theme_and_page(self):
-        for scheme, expected in (("light", "#ffffff"), ("dark", "#0f1524")):
+        for scheme, expected in (("light", "#ffffff"), ("dark", "#000000")):
             with self.subTest(scheme=scheme):
                 context, page, page_errors, console_errors = self.new_page(
                     color_scheme=scheme, path=self._volume_path

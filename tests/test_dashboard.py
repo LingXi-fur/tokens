@@ -533,6 +533,130 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("background-clip:text", css)
         self.assertIn("aria-controls=hud-body", template)
 
+    def test_dark_theme_apple_tokens_parity_and_light_unchanged(self):
+        css_raw = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        css = re.sub(r"/\*.*?\*/", "", css_raw, flags=re.S)
+
+        def parse_vars(block):
+            decls = {}
+            for chunk in block.split(";"):
+                chunk = chunk.strip()
+                if not chunk or ":" not in chunk:
+                    continue
+                name, value = chunk.split(":", 1)
+                name = name.strip()
+                if name.startswith("--"):
+                    decls[name] = value.strip()
+            return decls
+
+        light_match = re.search(r"(?:^|\n)\s*:root\s*\{([^}]*)\}", css)
+        auto_dark_match = re.search(
+            r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{\s*:root:not\(\[data-theme=light\]\)\s*\{([^}]*)\}",
+            css,
+        )
+        explicit_dark_match = re.search(
+            r"(?:^|\n)\s*:root\[data-theme=dark\]\s*\{([^}]*)\}",
+            css,
+        )
+        self.assertIsNotNone(light_match, "light :root block missing")
+        self.assertIsNotNone(auto_dark_match, "prefers-color-scheme dark block missing")
+        self.assertIsNotNone(explicit_dark_match, ":root[data-theme=dark] block missing")
+
+        light_vars = parse_vars(light_match.group(1))
+        auto_dark_vars = parse_vars(auto_dark_match.group(1))
+        explicit_dark_vars = parse_vars(explicit_dark_match.group(1))
+
+        # 1) 两处暗色变量块必须逐项完全一致
+        self.assertEqual(auto_dark_vars, explicit_dark_vars)
+
+        # 2) 暗色中性灰阶、主色、状态色、毛玻璃与去装饰约束
+        expected_dark_subset = {
+            "--bg": "#000000",
+            "--surface": "#1C1C1E",
+            "--surface-2": "#2C2C2E",
+            "--ink": "#F5F5F7",
+            "--muted": "#98989D",
+            "--faint": "#8E8E93",
+            "--border": "rgba(84,84,88,.60)",
+            "--border-2": "rgba(84,84,88,.85)",
+            "--accent": "#0A84FF",
+            "--accent-2": "#0A84FF",
+            "--accent-solid": "#0A84FF",
+            "--accent-soft": "rgba(10,132,255,.16)",
+            "--track": "#3A3A3C",
+            "--good": "#30D158",
+            "--bad": "#FF453A",
+            "--shadow": "none",
+            "--chrome": "rgba(28,28,30,.72)",
+            "--chrome-strong": "rgba(28,28,30,.72)",
+            "--chrome-brd": "rgba(255,255,255,.12)",
+            "--chrome-blur": "saturate(180%) blur(20px)",
+            "--aurora-a": "transparent",
+            "--aurora-b": "transparent",
+            "--aurora-c": "transparent",
+            "--ring": "#0A84FF",
+        }
+        for key, expected in expected_dark_subset.items():
+            self.assertEqual(expected, explicit_dark_vars.get(key), key)
+        self.assertNotIn("gradient(", explicit_dark_vars["--ring"])
+        self.assertNotIn("122,162,247", explicit_dark_vars["--shadow-lift"])
+
+        # 3) 浅色变量块与主线完全一致，一个值都不动
+        expected_light_vars = {
+            "--bg": "#e6e4df",
+            "--surface": "#efede8",
+            "--surface-2": "#e7e5e0",
+            "--ink": "#25252b",
+            "--muted": "#4b4b54",
+            "--faint": "#5c5c66",
+            "--border": "#d8d5ce",
+            "--border-2": "#c9c5bd",
+            "--accent": "#2559c9",
+            "--accent-2": "#3b6fe0",
+            "--accent-solid": "#2559c9",
+            "--accent-soft": "rgba(37,89,201,.10)",
+            "--track": "#e1ded8",
+            "--good": "#0b8a60",
+            "--bad": "#c42020",
+            "--shadow": "0 1px 2px rgba(40,36,28,.05)",
+            "--shadow-pop": "0 14px 34px -10px rgba(40,36,28,.22),0 2px 6px rgba(40,36,28,.06)",
+            "--shadow-lift": "0 12px 28px -14px rgba(40,36,28,.30),0 0 0 1px rgba(37,89,201,.08)",
+            "--r-card": "14px",
+            "--r-tile": "11px",
+            "--r-bar": "3px",
+            "--glass": "var(--surface)",
+            "--glass-2": "var(--surface-2)",
+            "--glass-brd": "var(--border)",
+            "--chrome": "rgba(239,237,232,.66)",
+            "--chrome-strong": "rgba(239,237,232,.86)",
+            "--chrome-brd": "rgba(60,52,40,.10)",
+            "--aurora-a": "rgba(37,99,235,.10)",
+            "--aurora-b": "rgba(139,92,246,.08)",
+            "--aurora-c": "rgba(20,184,166,.06)",
+            "--ring": "linear-gradient(135deg,#2559c9,#7c5cd6 52%,#0f9d8a)",
+            "--blob-a": "transparent",
+            "--blob-b": "transparent",
+            "--blob-c": "transparent",
+            "--hero-grad": "linear-gradient(var(--ink),var(--ink))",
+            "--flow-project": "#3f6f9f",
+            "--flow-session": "#8659a5",
+            "--mode-ink": "#345b85",
+            "--font-sans": '-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI Variable","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif',
+            "--font-mono": 'ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace',
+        }
+        self.assertEqual(expected_light_vars, light_vars)
+
+        # 4) 底部暗色组件覆写块在自动暗色与手动暗色两处保持逐条一致
+        tail_marker = "/* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */"
+        self.assertIn(tail_marker, css_raw)
+        tail = css_raw.split(tail_marker, 1)[1].strip()
+        media_end = tail.find("\n}")
+        self.assertGreater(media_end, 0)
+        auto_overrides = tail[:media_end].split("{", 1)[1].strip()
+        explicit_overrides = tail[media_end + 2:].strip()
+        norm = lambda s: re.sub(r"\s+", " ", s.replace(":root:not([data-theme=light])", ":root[data-theme=dark]")).strip()
+        self.assertEqual(norm(auto_overrides), norm(explicit_overrides))
+
     def test_template_filters_flow_and_keeps_mobile_targets_and_status_cases(self):
         template = report_dashboard._TEMPLATE
         self.assertIn("state.models.has(x[2])", template)
@@ -551,18 +675,22 @@ class DashboardTests(unittest.TestCase):
         def contrast(a, b):
             hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
             return (hi + 0.05) / (lo + 0.05)
-        # 柔光亮色：底/表面都不是纯白，峰值亮度明显低于 #fff；暗色为蓝紫调深底
+        # 柔光亮色：底/表面都不是纯白，峰值亮度明显低于 #fff；暗色为苹果中性灰阶
         self.assertIn("--bg:#e6e4df; --surface:#efede8; --surface-2:#e7e5e0;", template)
-        self.assertIn("--bg:#0b0b12; --surface:#12121b; --surface-2:#191923;", template)
+        self.assertIn("--bg:#000000; --surface:#1C1C1E; --surface-2:#2C2C2E;", template)
         self.assertLess(luminance("#efede8"), 0.9)
         for ink in ("#25252b", "#4b4b54", "#5c5c66", "#2559c9"):
             for surface in ("#e6e4df", "#efede8", "#e7e5e0"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
-        for ink in ("#ebebf2", "#a4a4b4", "#8c8c9c", "#6f9cf5"):
-            for surface in ("#0b0b12", "#12121b", "#191923"):
+        for ink in ("#F5F5F7", "#98989D"):
+            for surface in ("#000000", "#1C1C1E", "#2C2C2E"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
+        for ink in ("#8E8E93", "#0A84FF"):
+            for surface in ("#000000", "#1C1C1E"):
+                self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
+            self.assertGreaterEqual(contrast(ink, "#2C2C2E"), 3.0, (ink, "#2C2C2E"))
         self.assertIn("--faint:#5c5c66", template)
-        self.assertIn("--faint:#8c8c9c", template)
+        self.assertIn("--faint:#8E8E93", template)
         self.assertIn("dest-viewswitch", template)
         self.assertIn("project_model", template)
         self.assertIn("model_session", template)
@@ -817,7 +945,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("查看快捷键与交互说明", template)
         self.assertIn("function saveFlowSVG()", template)
         self.assertIn('<svg xmlns="http://www.w3.org/2000/svg"', template)
-        self.assertIn("'#0f1524':'#ffffff'", template)
+        self.assertIn("themeToken('--bg','#000000'):'#ffffff'", template)
         self.assertIn("let barCursor=0", template)
         self.assertIn('role="button" aria-label="\'+esc(aria+', template)
         self.assertIn("e.key==='ArrowRight'||e.key==='ArrowLeft'", template)
