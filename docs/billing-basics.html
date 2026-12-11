@@ -37,7 +37,7 @@
 
     <h2 id="five-tokens">The five token types</h2>
     <p>Every billable record in <code>tokens</code> maps into five components: <code>input</code> (new prompt tokens), <code>output</code> (generated reply tokens), <code>cache_read</code> (reused cached prefix), <code>cache_write</code> (prefix written into cache), and <code>thoughts</code> (separate reasoning tokens).</p>
-    <p>Each CLI names these fields differently. Only Codex logs <code>input_tokens</code> with cached tokens still inside; <code>tokens</code> subtracts <code>cached_input_tokens</code> during billing and context breakdowns so nothing is counted twice.</p>
+    <p>Each CLI names these fields differently. Among verified sources, Claude Code excludes cached tokens, Gemini CLI enforces a total-conservation check, and Codex includes cached tokens inside <code>input_tokens</code> so <code>tokens</code> subtracts <code>cached_input_tokens</code> during billing. OpenCode and Antigravity have not yet been independently verified and are currently treated as excluding cache.</p>
     <div class="table-wrap">
       <table>
         <thead>
@@ -77,7 +77,7 @@
             <td><code>cached</code></td>
             <td>Not separated</td>
             <td><code>thoughts</code> (separate billing component)</td>
-            <td>No</td>
+            <td>No (total-conservation check)</td>
           </tr>
           <tr>
             <td>OpenCode</td>
@@ -86,7 +86,7 @@
             <td><code>cache.read</code></td>
             <td><code>cache.write</code></td>
             <td><code>reasoning</code> (separate billing component)</td>
-            <td>No</td>
+            <td>Not yet verified (treated as no)</td>
           </tr>
           <tr>
             <td>Antigravity</td>
@@ -95,7 +95,7 @@
             <td><code>1.4.5</code></td>
             <td>Not separated</td>
             <td>Not separated (in <code>1.4.3</code>)</td>
-            <td>No</td>
+            <td>Not yet verified (reverse-engineered; treated as no)</td>
           </tr>
         </tbody>
       </table>
