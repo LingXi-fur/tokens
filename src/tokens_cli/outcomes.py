@@ -324,6 +324,11 @@ def _repo_root(cwd, session=None, _tool_lookup=True):
     return root
 
 
+def repo_root(cwd, session=None, _tool_lookup=True):
+    """Public entry point for repository resolution (reuses outcomes' cache)."""
+    return _repo_root(cwd, session=session, _tool_lookup=_tool_lookup)
+
+
 def _repo_identity(repo):
     """Stable cache key for a repository (its resolved root)."""
     return os.path.realpath(repo)
@@ -756,6 +761,15 @@ def _session_windows(records, rates_table, reasons, model_of=None):
         window["cost"] = sum(model_costs.values(), Decimal(0))
         del window["priced"]
     return sessions
+
+
+def session_windows(records, rates_table=None, reasons=None, model_of=None):
+    """Public entry point for grouping records into session windows."""
+    if rates_table is None:
+        rates_table = _reference_rates()
+    if reasons is None:
+        reasons = {key: 0 for key in _STATUS_REASONS + _INFO_REASONS}
+    return _session_windows(records, rates_table, reasons, model_of=model_of)
 
 
 # ---------- main builder -------------------------------------------------------

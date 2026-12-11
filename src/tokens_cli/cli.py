@@ -270,9 +270,21 @@ def main(argv=None):
                 doctor.print_report(env_report, lang=args.lang)
                 print(flush=True)
             try:
+                records = (readers.read_all(sources=selected_sources,
+                                            use_cache=not args.no_cache)
+                           if selected_sources else [])
+                now = datetime.now(config.TZ)
                 coverage = doctor.collect_pricing_coverage(
                     sources=selected_sources,
                     use_cache=not args.no_cache,
+                    now=now,
+                    records=records,
+                )
+                attribution = doctor.collect_attribution_coverage(
+                    sources=selected_sources,
+                    use_cache=not args.no_cache,
+                    now=now,
+                    records=records,
                 )
             except readers.CollectionIncompleteError:
                 print(
@@ -284,6 +296,8 @@ def main(argv=None):
                     payload = dict(env_report)
                     payload["pricing_coverage"] = None
                     payload["pricing_coverage_error"] = "incomplete_collection"
+                    payload["attribution_coverage"] = None
+                    payload["attribution_coverage_error"] = "incomplete_collection"
                     if auto_used:
                         payload["sources_detected"] = [source.name for source in detected]
                         payload["sources_skipped"] = skipped
@@ -292,12 +306,14 @@ def main(argv=None):
             if args.json:
                 payload = dict(env_report)
                 payload["pricing_coverage"] = coverage
+                payload["attribution_coverage"] = attribution
                 if auto_used:
                     payload["sources_detected"] = [source.name for source in detected]
                     payload["sources_skipped"] = skipped
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
                 doctor.print_pricing_coverage(coverage, lang=args.lang)
+                doctor.print_attribution_coverage(attribution, lang=args.lang)
             return 0
         try:
             report = doctor.collect_models(

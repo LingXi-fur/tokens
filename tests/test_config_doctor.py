@@ -1,12 +1,16 @@
 from tests import _hermetic  # noqa: F401
+import contextlib
 import io
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -17,7 +21,7 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import __version__, cli, config, doctor, readers
+from tokens_cli import __version__, cli, config, doctor, outcomes, readers
 
 
 class ConfigDoctorTests(unittest.TestCase):
@@ -360,12 +364,15 @@ class DoctorModelsTests(unittest.TestCase):
     def test_doctor_json_without_models_is_allowed(self):
         stdout = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value={"totals": {"tokens": 0}}), \
                 mock.patch("sys.stdout", stdout):
             result = cli.main(["doctor", "--json", "--source", "claude"])
         self.assertEqual(0, result)
-        self.assertIn("pricing_coverage", json.loads(stdout.getvalue()))
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("pricing_coverage", payload)
+        self.assertIn("attribution_coverage", payload)
 
     def test_json_still_requires_a_supporting_mode(self):
         with mock.patch("sys.stderr", io.StringIO()):
@@ -430,6 +437,407 @@ class DoctorProjectRootsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
             text = self._doctor_text()
         self.assertIn("Project roots: (none)", text)
+
+
+ATTR_NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+ATTR_PRICED_MODEL = "claude-sonnet-5.5"
+ATTR_SYNTH_RATES = {
+    "model-a": [Decimal("1"), Decimal("2"), Decimal("0"), Decimal("0"), Decimal("0")],
+    "model-b": [Decimal("10"), Decimal("20"), Decimal("0"), Decimal("0"), Decimal("0")],
+    "model-c": [Decimal("5"), Decimal("10"), Decimal("0"), Decimal("0"), Decimal("0")],
+    "model-d": [Decimal("0.5"), Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0")],
+}
+
+
+def _attr_git(repo, *args):
+    env = dict(os.environ)
+    env.setdefault("GIT_AUTHOR_EMAIL", "synthetic@example.com")
+    env.setdefault("GIT_AUTHOR_NAME", "Synthetic")
+    env.setdefault("GIT_COMMITTER_EMAIL", "synthetic@example.com")
+    env.setdefault("GIT_COMMITTER_NAME", "Synthetic")
+    subprocess.run(["git", "-C", str(repo), *args], env=env,
+                   capture_output=True, check=True)
+
+
+def _attr_init_repo(path):
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    _attr_git(path, "init", "-q")
+    _attr_git(path, "config", "user.email", "synthetic@example.com")
+    _attr_git(path, "config", "user.name", "Synthetic")
+    (path / "README.md").write_text("synthetic\n", encoding="utf-8")
+    _attr_git(path, "add", "-A")
+    _attr_git(path, "commit", "-q", "-m", "init")
+    return path
+
+
+def _attr_record(source, sid, cwd, model="model-a", day="2026-12-05",
+                 parts=(1_000_000, 0, 0, 0, 0), native_session=None):
+    total = sum(parts)
+    rec = {
+        "source": source,
+        "ts": f"{day}T10:00:00Z",
+        "date": day,
+        "model": model,
+        "input": parts[0],
+        "output": parts[1],
+        "cache_read": parts[2],
+        "cache_write": parts[3],
+        "total": total,
+        "session": sid,
+        "cwd": cwd,
+        "billing": {
+            "v": 1,
+            "uncertain": False,
+            "parts": list(parts),
+        },
+    }
+    if native_session is not None:
+        rec["native_session"] = native_session
+    return rec
+
+
+class DoctorAttributionCoverageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for patch in (
+            mock.patch.object(config, "TZ", ZoneInfo("UTC")),
+            mock.patch.object(outcomes, "_REPO_CACHE", {}),
+            mock.patch.object(outcomes, "_OPENCODE_REPO_CACHE", {}),
+            mock.patch.object(config, "OPENCODE_DB", str(self.root / "no-opencode.db")),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _collect(self, records, rates=None, **kwargs):
+        rates = ATTR_SYNTH_RATES if rates is None else rates
+        with mock.patch.object(doctor.outcomes, "_reference_rates", return_value=rates):
+            return doctor.collect_attribution_coverage(
+                records=records, now=ATTR_NOW, use_cache=False, **kwargs,
+            )
+
+    def test_three_categories_and_ratios_are_exact(self):
+        repo = _attr_init_repo(self.root / "git-proj")
+        plain = self.root / "plain-proj"
+        plain.mkdir()
+        records = [
+            _attr_record("claude", "c1", str(repo), model="model-a", parts=(300_000, 0, 0, 0, 0)),
+            _attr_record("claude", "c2", str(plain), model="model-a", parts=(100_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "a1", str(repo), model="model-a", parts=(200_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "a2", str(plain), model="model-a", parts=(300_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "a3", None, model="model-b", parts=(250_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "a4", None, model="model-c", parts=(250_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "a-old", None, model="model-b", day="2026-11-10",
+                         parts=(999_000, 0, 0, 0, 0)),
+        ]
+        report = self._collect(records, sources=["claude", "antigravity"])
+        self.assertEqual(("2026-11-11", "2026-12-10"), (report["since"], report["until"]))
+        by_src = {row["source"]: row for row in report["sources"]}
+
+        claude = by_src["claude"]
+        self.assertEqual(2, claude["sessions"])
+        self.assertEqual(400_000, claude["tokens"])
+        self.assertAlmostEqual(0.40, claude["cost"], places=2)
+        self.assertEqual({"sessions": 1, "tokens": 300_000, "cost": 0.3}, claude["in_repo"])
+        self.assertEqual({"sessions": 1, "tokens": 100_000, "cost": 0.1}, claude["cwd_only"])
+        self.assertEqual({"sessions": 0, "tokens": 0, "cost": 0.0}, claude["no_cwd"])
+        self.assertEqual({"sessions": 0, "tokens": 0, "cost": 0.0}, claude["undetermined"])
+        self.assertAlmostEqual(1.0, claude["attributed_ratio"], places=6)
+        self.assertAlmostEqual(1.0, claude["attributed_session_ratio"], places=6)
+        self.assertAlmostEqual(1.0, claude["attributed_cost_ratio"], places=6)
+
+        ag = by_src["antigravity"]
+        self.assertEqual(4, ag["sessions"])
+        self.assertEqual(1_000_000, ag["tokens"])
+        self.assertEqual(1, ag["in_repo"]["sessions"])
+        self.assertEqual(1, ag["cwd_only"]["sessions"])
+        self.assertEqual(2, ag["no_cwd"]["sessions"])
+        self.assertEqual(500_000, ag["attributed"]["tokens"])
+        self.assertAlmostEqual(0.5, ag["attributed_ratio"], places=6)
+        self.assertAlmostEqual(0.5, ag["attributed_session_ratio"], places=6)
+        self.assertAlmostEqual(0.50 / 4.25, ag["attributed_cost_ratio"], places=6)
+
+        self.assertEqual({}, report["undetermined_reasons"])
+        self.assertEqual(["model-b", "model-c"], [m["model"] for m in report["no_cwd_models"]])
+
+    def test_top_three_no_cwd_models_ranked_by_spend(self):
+        records = [
+            _attr_record("antigravity", "s1", None, model="model-d", parts=(1_000_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "s2", None, model="model-a", parts=(1_000_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "s3", None, model="model-c", parts=(1_000_000, 0, 0, 0, 0)),
+            _attr_record("antigravity", "s4", None, model="model-b", parts=(1_000_000, 0, 0, 0, 0)),
+        ]
+        report = self._collect(records, sources=["antigravity"])
+        self.assertEqual(4, report["no_cwd_model_count"])
+        self.assertEqual(3, len(report["no_cwd_models"]))
+        self.assertEqual(["model-b", "model-c", "model-a"],
+                         [row["model"] for row in report["no_cwd_models"]])
+        self.assertEqual([10.0, 5.0, 1.0],
+                         [row["cost"] for row in report["no_cwd_models"]])
+
+    def test_sessionless_codex_records_are_counted_under_no_cwd(self):
+        records = [
+            _attr_record("codex", None, None, model="model-b", parts=(500_000, 0, 0, 0, 0),
+                         native_session="codex-ses-1"),
+            _attr_record("codex", None, None, model="model-b", parts=(500_000, 0, 0, 0, 0),
+                         native_session="codex-ses-1"),
+            _attr_record("codex", None, None, model="model-a", parts=(1_000_000, 0, 0, 0, 0),
+                         native_session="codex-ses-2"),
+        ]
+        report = self._collect(records, sources=["codex"])
+        self.assertEqual(1, len(report["sources"]))
+        row = report["sources"][0]
+        self.assertEqual("codex", row["source"])
+        self.assertEqual(2, row["sessions"])
+        self.assertEqual(2_000_000, row["tokens"])
+        self.assertEqual(2, row["no_cwd"]["sessions"])
+        self.assertAlmostEqual(0.0, row["attributed_ratio"], places=6)
+        self.assertEqual(["model-b", "model-a"], [m["model"] for m in report["no_cwd_models"]])
+
+    def test_matches_outcomes_repo_resolution_including_worktree_and_opencode_db(self):
+        repo = _attr_init_repo(self.root / "main-repo")
+        worktree = self.root / "wt-branch"
+        _attr_git(repo, "worktree", "add", "-q", str(worktree))
+        plain = self.root / "non-git"
+        plain.mkdir()
+        deleted_wt = self.root / "deleted-wt"
+
+        db = self.root / "opencode.db"
+        con = sqlite3.connect(db)
+        try:
+            con.executescript("""
+                CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL);
+                CREATE TABLE worktree (project_id TEXT NOT NULL, directory TEXT NOT NULL,
+                                       strategy TEXT, time_created INTEGER NOT NULL);
+                CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                                         directory TEXT NOT NULL);
+            """)
+            con.execute("INSERT INTO project VALUES ('p1', ?)", (str(repo),))
+            con.execute("INSERT INTO worktree VALUES ('p1', ?, 'git', 1)", (str(deleted_wt),))
+            con.execute("INSERT INTO session_v2 VALUES ('oc-gone', 'p1', ?)", (str(deleted_wt),))
+            con.execute("INSERT INTO session_v2 VALUES ('oc-nocwd', 'p1', ?)", (str(deleted_wt),))
+            con.commit()
+        finally:
+            con.close()
+
+        records = [
+            _attr_record("claude", "s-main", str(repo), model=ATTR_PRICED_MODEL),
+            _attr_record("claude", "s-wt", str(worktree), model=ATTR_PRICED_MODEL),
+            _attr_record("claude", "s-plain", str(plain), model=ATTR_PRICED_MODEL),
+            _attr_record("claude", "s-none", None, model=ATTR_PRICED_MODEL),
+            _attr_record("opencode", "oc-gone", str(deleted_wt), model=ATTR_PRICED_MODEL),
+            _attr_record("opencode", "oc-nocwd", None, model=ATTR_PRICED_MODEL),
+        ]
+        with mock.patch.object(config, "OPENCODE_DB", str(db)):
+            outcomes_block = outcomes.build_outcomes(
+                records, since="2026-11-11", until="2026-12-10", now=ATTR_NOW,
+            )
+            outcomes._REPO_CACHE.clear()
+            outcomes._OPENCODE_REPO_CACHE.clear()
+            attr = doctor.collect_attribution_coverage(
+                records=records, sources=["claude", "opencode"], now=ATTR_NOW, use_cache=False,
+            )
+
+        outcomes_in_repo = sum(p["sessions"] for p in outcomes_block["projects"] if p["repo"])
+        outcomes_cwd_only = sum(
+            p["sessions"] for p in outcomes_block["projects"]
+            if not p["repo"] and p["project"] != outcomes.NO_CWD_LABEL
+        )
+        outcomes_no_cwd = sum(
+            p["sessions"] for p in outcomes_block["projects"]
+            if p["project"] == outcomes.NO_CWD_LABEL
+        )
+        self.assertEqual(4, outcomes_in_repo)
+        self.assertEqual(1, outcomes_cwd_only)
+        self.assertEqual(1, outcomes_no_cwd)
+        self.assertEqual(outcomes_in_repo, attr["totals"]["in_repo"]["sessions"])
+        self.assertEqual(outcomes_cwd_only, attr["totals"]["cwd_only"]["sessions"])
+        self.assertEqual(outcomes_no_cwd, attr["totals"]["no_cwd"]["sessions"])
+        self.assertEqual(0, attr["totals"]["undetermined"]["sessions"])
+
+    def test_repo_timeout_marks_undetermined_without_hanging(self):
+        dir_ok = _attr_init_repo(self.root / "ok-dir")
+        dir_slow = self.root / "slow-dir"
+        dir_slow.mkdir()
+        records = [
+            _attr_record("claude", "s-ok", str(dir_ok), parts=(500_000, 0, 0, 0, 0)),
+            _attr_record("claude", "s-slow", str(dir_slow), parts=(500_000, 0, 0, 0, 0)),
+        ]
+        real_repo_root = outcomes._repo_root
+
+        def flaky(cwd, session=None, _tool_lookup=True):
+            if cwd == str(dir_slow):
+                raise subprocess.TimeoutExpired(cmd=["git"], timeout=15)
+            return real_repo_root(cwd, session=session, _tool_lookup=_tool_lookup)
+
+        with mock.patch.object(outcomes, "repo_root", side_effect=flaky):
+            report = self._collect(records, sources=["claude"])
+        claude = report["sources"][0]
+        self.assertEqual(1, claude["in_repo"]["sessions"])
+        self.assertEqual(1, claude["undetermined"]["sessions"])
+        self.assertEqual(500_000, claude["undetermined"]["tokens"])
+        self.assertAlmostEqual(0.5, claude["attributed_ratio"], places=6)
+        self.assertEqual({"repo_timeout": 1}, report["undetermined_reasons"])
+
+        outcomes._REPO_CACHE.clear()
+        with mock.patch.object(outcomes, "repo_root",
+                               side_effect=AssertionError("must not call past deadline")):
+            expired = self._collect(records, sources=["claude"], repo_timeout=0.0)
+        self.assertEqual(2, expired["totals"]["undetermined"]["sessions"])
+        self.assertEqual({"repo_timeout": 2}, expired["undetermined_reasons"])
+
+    def test_repo_budget_cap_marks_excess_undetermined_and_reuses_cache(self):
+        dirs = [_attr_init_repo(self.root / f"repo-{idx}") for idx in range(4)]
+        records = [
+            _attr_record("claude", f"s-{idx}", str(d), parts=((4 - idx) * 100_000, 0, 0, 0, 0))
+            for idx, d in enumerate(dirs)
+        ]
+        calls = []
+        real_repo_root = outcomes._repo_root
+
+        def counting(cwd, session=None, _tool_lookup=True):
+            calls.append(cwd)
+            return real_repo_root(cwd, session=session, _tool_lookup=_tool_lookup)
+
+        with mock.patch.object(outcomes, "repo_root", side_effect=counting):
+            report = self._collect(records, sources=["claude"], repo_budget=2)
+
+        self.assertEqual(2, len(calls))
+        self.assertEqual(2, report["totals"]["in_repo"]["sessions"])
+        self.assertEqual(2, report["totals"]["undetermined"]["sessions"])
+        self.assertEqual({"repo_budget_exceeded": 2}, report["undetermined_reasons"])
+
+        report_cached = self._collect(records, sources=["claude"], repo_budget=0)
+        self.assertEqual(2, report_cached["totals"]["in_repo"]["sessions"])
+        self.assertEqual(2, report_cached["totals"]["undetermined"]["sessions"])
+
+    def test_empty_records_do_not_error_and_print_cleanly(self):
+        report = self._collect([], sources=["claude", "antigravity"])
+        self.assertEqual(0, report["totals"]["sessions"])
+        self.assertEqual(0, report["totals"]["tokens"])
+        self.assertEqual(0.0, report["totals"]["cost"])
+        self.assertEqual(1.0, report["totals"]["attributed_ratio"])
+        self.assertIsNone(report["totals"]["attributed_cost_ratio"])
+        self.assertEqual([], report["sources"])
+        self.assertEqual([], report["no_cwd_models"])
+        self.assertEqual({}, report["undetermined_reasons"])
+
+        for lang, marker in (("en", "no usage in this window"), ("zh", "该窗口内没有用量")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                doctor.print_attribution_coverage(report, lang=lang)
+            self.assertIn(marker, buf.getvalue())
+
+    def test_text_output_bilingual_and_privacy_safe(self):
+        repo = _attr_init_repo(self.root / "secret-repo-name")
+        plain = self.root / "secret-plain-dir"
+        plain.mkdir()
+        records = [
+            _attr_record("antigravity", "secret-sid-1", str(repo), model="model-a"),
+            _attr_record("antigravity", "secret-sid-2", str(plain), model="model-a"),
+            _attr_record("antigravity", "secret-sid-3", None, model="model-b"),
+        ]
+        report = self._collect(records, sources=["antigravity"])
+
+        en_buf, zh_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(en_buf):
+            doctor.print_attribution_coverage(report, lang="en")
+        with contextlib.redirect_stdout(zh_buf):
+            doctor.print_attribution_coverage(report, lang="zh")
+
+        en_text, zh_text = en_buf.getvalue(), zh_buf.getvalue()
+        for expected in ("Attribution coverage", "in git repo", "cwd only", "no cwd",
+                         "Top no-cwd models", "model-b", "TOKENS_PROJECT_ROOTS"):
+            self.assertIn(expected, en_text)
+        for expected in ("归属覆盖", "git 仓库", "非仓库有 cwd", "无 cwd",
+                         "无 cwd 花费最多的模型", "model-b", "TOKENS_PROJECT_ROOTS"):
+            self.assertIn(expected, zh_text)
+
+        raw_json = json.dumps(report, ensure_ascii=False)
+        for private in ("secret-repo-name", "secret-plain-dir", "secret-sid-1",
+                        "secret-sid-2", "secret-sid-3"):
+            self.assertNotIn(private, en_text)
+            self.assertNotIn(private, zh_text)
+            self.assertNotIn(private, raw_json)
+
+    def test_cli_doctor_json_adds_attribution_coverage_without_altering_existing_keys(self):
+        repo = _attr_init_repo(self.root / "proj")
+        records = [
+            _attr_record("claude", "s1", str(repo), model=ATTR_PRICED_MODEL),
+            _attr_record("claude", "s2", None, model=ATTR_PRICED_MODEL),
+        ]
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": [], "timezone": "UTC"}), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=records) as read_all, \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["doctor", "--json", "--source", "claude"])
+        self.assertEqual(0, rc)
+        read_all.assert_called_once()
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("sources", payload)
+        self.assertIn("timezone", payload)
+        self.assertIn("pricing_coverage", payload)
+        self.assertIn("attribution_coverage", payload)
+        self.assertEqual(
+            {"days", "since", "until", "timezone", "totals", "sources",
+             "unpriced_model_count", "unpriced_models"},
+            set(payload["pricing_coverage"]),
+        )
+        attr = payload["attribution_coverage"]
+        self.assertEqual(
+            {"days", "since", "until", "timezone", "totals", "sources",
+             "no_cwd_model_count", "no_cwd_models", "undetermined_reasons"},
+            set(attr),
+        )
+        self.assertEqual(
+            (payload["pricing_coverage"]["since"], payload["pricing_coverage"]["until"]),
+            (attr["since"], attr["until"]),
+        )
+
+    def test_cli_doctor_text_prints_attribution_after_pricing(self):
+        repo = _attr_init_repo(self.root / "proj")
+        records = [_attr_record("claude", "s1", str(repo), model=ATTR_PRICED_MODEL)]
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect",
+                        return_value={"timezone": "UTC", "output": "/tmp/out",
+                                      "output_parent_writable": True,
+                                      "cache": "/tmp/cache", "cache_parent_writable": True,
+                                      "sources": [], "discovery": []}), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=records), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["doctor", "--source", "claude", "--lang", "en"])
+        self.assertEqual(0, rc)
+        text = stdout.getvalue()
+        self.assertIn("Pricing coverage", text)
+        self.assertIn("Attribution coverage", text)
+        self.assertLess(text.index("Pricing coverage"), text.index("Attribution coverage"))
+
+    def test_cli_doctor_incomplete_collection_sets_both_coverage_errors(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.readers.read_all",
+                           side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
+                mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            rc = cli.main(["doctor", "--json", "--source", "claude"])
+        self.assertEqual(1, rc)
+        payload = json.loads(stdout.getvalue())
+        self.assertIsNone(payload["pricing_coverage"])
+        self.assertEqual("incomplete_collection", payload["pricing_coverage_error"])
+        self.assertIsNone(payload["attribution_coverage"])
+        self.assertEqual("incomplete_collection", payload["attribution_coverage_error"])
+
+    def test_docs_document_attribution_coverage_and_project_roots(self):
+        en_cli = (ROOT / "docs" / "cli.html").read_text(encoding="utf-8")
+        zh_cli = (ROOT / "docs" / "zh" / "cli.html").read_text(encoding="utf-8")
+        for needle in ("attribution coverage", "in git repo", "cwd only", "no cwd",
+                       "undetermined", "attribution_coverage", "TOKENS_PROJECT_ROOTS"):
+            self.assertIn(needle, en_cli)
+        for needle in ("归属覆盖", "git 仓库", "非仓库有 cwd", "无 cwd",
+                       "未判定", "attribution_coverage", "TOKENS_PROJECT_ROOTS"):
+            self.assertIn(needle, zh_cli)
+
 
 if __name__ == "__main__":
     unittest.main()
