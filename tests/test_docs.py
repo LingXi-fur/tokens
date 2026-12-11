@@ -118,10 +118,15 @@ class DocsTests(unittest.TestCase):
         for path, parser in self.parsers.items():
             with self.subTest(page=path.name):
                 self.assertTrue(parser.title, "缺少非空 title")
-                expected = "zh" if path.parent == DOCS / "zh" else "en"
+                if path.parent == DOCS / "design":
+                    # Internal design artifacts (spec prototypes) are single-language
+                    # and not part of the bilingual site; any declared en/zh lang is fine.
+                    expected = ("en", "zh")
+                else:
+                    expected = ("zh",) if path.parent == DOCS / "zh" else ("en",)
                 self.assertTrue(
                     parser.lang and parser.lang.lower().startswith(expected),
-                    f"lang should start with {expected}",
+                    f"lang should start with {' or '.join(expected)}",
                 )
                 self.assertTrue(parser.has_viewport, "缺少 viewport meta")
 
