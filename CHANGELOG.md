@@ -39,6 +39,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `tokens serve` no longer prints a traceback when a client disconnects mid-response on macOS, where the torn-down socket can surface as a plain `OSError` (`EPROTOTYPE`, `ENOTCONN`, `ESHUTDOWN`) instead of a `ConnectionError`; other `OSError`s still reach the error handler. / macOS 上客户端在响应中途断开时，套接字可能抛出普通 `OSError`（`EPROTOTYPE`、`ENOTCONN`、`ESHUTDOWN`）而不是 `ConnectionError`；`tokens serve` 现在不再为此打印 Traceback，其他 `OSError` 仍照常报错。
 - `TOKENS_ATB_CMD` keeps Windows path backslashes; it was split with POSIX shell rules, so the atb export never ran on Windows. (#40)
 - `tokens serve` rebuilds the dashboard as soon as a background atb export finishes, and also when a `.taskboard/` changes, even if no usage log changed; the task-cost card no longer stays on "refreshing atb in the background" or shows old tasks until some log moves. (#40)
 - `tokens serve` checks `.taskboard/` every 15 seconds while it waits between scans (a few `stat` calls, no log scan), so creating, starting or merging an atb task shows up in the task-cost card within about 15 seconds instead of at the next scan (up to `--interval`). A rescan that fails is not retried on every check. (#48)

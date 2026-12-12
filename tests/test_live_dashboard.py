@@ -1,5 +1,6 @@
 from tests import _hermetic  # noqa: F401
 import http.client
+import errno
 import io
 import json
 import socket
@@ -567,6 +568,52 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertLessEqual(build_payload.call_count, 1)
         print(f"serve concurrency: read_all={read_all.call_count} "
               f"build_payload={build_payload.call_count} elapsed={elapsed:.2f}s")
+
+    def _serve_with_failing_get(self, exc):
+        dashboard = _FakeDashboard()
+        server = live_dashboard.LiveDashboardServer(0, dashboard, 300)
+        thread = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        stderr = io.StringIO()
+
+        def fail(handler):
+            raise exc
+
+        with mock.patch.object(live_dashboard.LiveDashboardHandler, "_handle_get", fail), \
+                mock.patch("sys.stderr", stderr):
+            connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=2)
+            connection.sendall(
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n\r\n".encode())
+            connection.settimeout(2)
+            try:
+                connection.recv(1)
+            except OSError:
+                pass
+            connection.close()
+            time.sleep(0.2)
+        return stderr.getvalue()
+
+    def test_macos_plain_oserror_disconnects_are_quiet(self):
+        # macOS reports some torn-down sockets as plain OSError (EPROTOTYPE,
+        # ENOTCONN) rather than ConnectionError subclasses.
+        codes = [errno.ENOTCONN, errno.ESHUTDOWN]
+        if hasattr(errno, "EPROTOTYPE"):
+            codes.append(errno.EPROTOTYPE)
+        for code in codes:
+            with self.subTest(errno=errno.errorcode[code]):
+                with self.assertLogs("tokens.live", level="DEBUG") as logs:
+                    stderr = self._serve_with_failing_get(OSError(code, "teardown"))
+                self.assertNotIn("Traceback", stderr)
+                self.assertTrue(any("client disconnected" in line for line in logs.output))
+
+    def test_other_oserrors_still_reach_handle_error(self):
+        stderr = self._serve_with_failing_get(OSError(errno.EACCES, "real failure"))
+        self.assertIn("Traceback", stderr)
+        self.assertIn("real failure", stderr)
 
     def test_client_disconnect_mid_response_has_no_traceback(self):
         dashboard = _FakeDashboard()
