@@ -1259,6 +1259,8 @@ section.dig.dig-collapsed .dig-chev{color:var(--faint)}
   :root:not([data-theme=light]) .badge.tier-prismatic.on .ring{background:var(--surface-2);border-color:var(--accent)}
   :root:not([data-theme=light]) .barstack.focused,
   :root:not([data-theme=light]) .barstack.scrub-preview{filter:none}
+  :root:not([data-theme=light]) .signal-hot{filter:brightness(1.12)!important}
+  :root:not([data-theme=light]) .signal-related{filter:brightness(1.08)!important}
   :root:not([data-theme=light]) .lb-row:first-child .rk{text-shadow:none}
   :root:not([data-theme=light]) .probe{background:var(--chrome-strong);color:var(--ink);border-color:var(--border-2);box-shadow:var(--shadow-pop)}
   :root:not([data-theme=light]) .probe.scrubbing{background:var(--surface-2);border-color:var(--accent)}
@@ -1392,6 +1394,8 @@ section.dig.dig-collapsed .dig-chev{color:var(--faint)}
 :root[data-theme=dark] .badge.tier-prismatic.on .ring{background:var(--surface-2);border-color:var(--accent)}
 :root[data-theme=dark] .barstack.focused,
 :root[data-theme=dark] .barstack.scrub-preview{filter:none}
+:root[data-theme=dark] .signal-hot{filter:brightness(1.12)!important}
+:root[data-theme=dark] .signal-related{filter:brightness(1.08)!important}
 :root[data-theme=dark] .lb-row:first-child .rk{text-shadow:none}
 :root[data-theme=dark] .probe{background:var(--chrome-strong);color:var(--ink);border-color:var(--border-2);box-shadow:var(--shadow-pop)}
 :root[data-theme=dark] .probe.scrubbing{background:var(--surface-2);border-color:var(--accent)}

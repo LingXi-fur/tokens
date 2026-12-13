@@ -663,6 +663,8 @@ class DashboardTests(unittest.TestCase):
             ":root[data-theme=dark] .badge.tier-prismatic.on .ring{background:var(--surface-2);border-color:var(--accent)}",
             ":root[data-theme=dark] .almanac-modal{background:rgba(0,0,0,.72)}",
             ":root[data-theme=dark] .mode-explore{--mode-color:#BF5AF2}",
+            ":root[data-theme=dark] .signal-hot{filter:brightness(1.12)!important}",
+            ":root[data-theme=dark] .signal-related{filter:brightness(1.08)!important}",
         ):
             self.assertIn(snippet, explicit_overrides)
 
