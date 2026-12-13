@@ -52,11 +52,13 @@ def collect(sources=None):
         except OSError:
             files, error = [], "discovery_failed"
         readable = sum(os.path.isfile(path) and os.access(path, os.R_OK) for path in files)
+        exists, _source_readable, source_roots = source_registry.source_presence(
+            source_registry.BY_NAME[source])
         source_rows.append({
             "source": source,
             "root": root,
-            "exists": os.path.isfile(root) if source_registry.BY_NAME[source].root_kind == "file"
-            else os.path.isdir(root),
+            "roots": list(source_roots),
+            "exists": exists,
             "files": len(files),
             "readable": readable,
             **({"error": error} if error else {}),
@@ -80,9 +82,7 @@ def _discovery_rows():
     rows = []
     for source in source_registry.SOURCES:
         root = source.root()
-        exists = (os.path.isfile(root) if source.root_kind == "file"
-                  else os.path.isdir(root))
-        readable = exists and os.access(root, os.R_OK)
+        exists, readable, roots = source_registry.source_presence(source)
         files = 0
         if exists:
             try:
@@ -93,6 +93,7 @@ def _discovery_rows():
             "source": source.name,
             "label": source.label,
             "root": root,
+            "roots": list(roots),
             "exists": exists,
             "readable": readable,
             "files": files,

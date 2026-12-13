@@ -7,15 +7,61 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HOME = os.path.expanduser("~")
 
-CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
-GEMINI_TMP = os.path.join(HOME, ".gemini", "tmp")
-CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
-CODEX_ARCHIVED_SESSIONS = os.path.join(HOME, ".codex", "archived_sessions")
+
+def _env(env):
+    return os.environ if env is None else env
+
+
+def _home(home):
+    return os.path.expanduser("~") if home is None else home
+
+
+def resolve_claude_projects(env=None, home=None):
+    """Official Claude Code transcript root: $CLAUDE_CONFIG_DIR/projects."""
+    value = _env(env).get("CLAUDE_CONFIG_DIR")
+    base = value if value else _home(home)
+    return os.path.join(base, "projects") if value else os.path.join(base, ".claude", "projects")
+
+
+def _codex_home(env, home):
+    value = _env(env).get("CODEX_HOME")
+    return value if value else os.path.join(_home(home), ".codex")
+
+
+def resolve_codex_sessions(env=None, home=None):
+    return os.path.join(_codex_home(env, home), "sessions")
+
+
+def resolve_codex_archived_sessions(env=None, home=None):
+    return os.path.join(_codex_home(env, home), "archived_sessions")
+
+
+def resolve_gemini_tmp(env=None, home=None):
+    """$GEMINI_CLI_HOME is a home-like root, so keep the extra .gemini layer."""
+    value = _env(env).get("GEMINI_CLI_HOME")
+    base = value if value else _home(home)
+    return os.path.join(base, ".gemini", "tmp")
+
+
+def resolve_opencode_db(env=None, home=None):
+    """OpenCode data dir plus optional OPENCODE_DB (absolute or file name)."""
+    env = _env(env)
+    data_root = env.get("XDG_DATA_HOME") or os.path.join(
+        _home(home), ".local", "share")
+    value = env.get("OPENCODE_DB")
+    if value and value != ":memory:":
+        if os.path.isabs(value):
+            return value
+        return os.path.join(data_root, "opencode", value)
+    return os.path.join(data_root, "opencode", "opencode.db")
+
+
+CLAUDE_PROJECTS = resolve_claude_projects(home=HOME)
+GEMINI_TMP = resolve_gemini_tmp(home=HOME)
+CODEX_SESSIONS = resolve_codex_sessions(home=HOME)
+CODEX_ARCHIVED_SESSIONS = resolve_codex_archived_sessions(home=HOME)
 # OpenCode（sst/opencode）把会话与逐条助手消息用量存进 XDG 数据目录下的 SQLite。
-OPENCODE_DB = os.path.join(
-    os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
-    "opencode", "opencode.db",
-)
+OPENCODE_DB = resolve_opencode_db(home=HOME)
 
 
 def _cache_root():
