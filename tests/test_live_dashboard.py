@@ -405,6 +405,85 @@ class LiveDashboardTests(unittest.TestCase):
         return response, body
 
     # -- HTTP surface and security -------------------------------------------
+    def test_slow_request_connection_times_out(self):
+        server, _ = self.start_server()
+        try:
+            with mock.patch.object(live_dashboard, "REQUEST_TIMEOUT_SECONDS", 0.1):
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_port), timeout=1)
+                sock.sendall(
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n".encode())
+                time.sleep(0.25)
+                sock.settimeout(1)
+                try:
+                    data = sock.recv(1024)
+                except ConnectionResetError:
+                    data = b""
+            self.assertEqual(b"", data)
+        finally:
+            try:
+                sock.close()
+            except UnboundLocalError:
+                pass
+
+    def test_oversized_headers_are_rejected(self):
+        server, _ = self.start_server()
+        with mock.patch.object(live_dashboard, "MAX_HEADER_BYTES", 512):
+            response, body = self.request(
+                server, "/api/status", headers={"X-Big": "a" * 2048})
+        self.assertEqual(431, response.status)
+        self.assertEqual(b"", body)
+        self.assertIn("nosniff", response.getheader("X-Content-Type-Options"))
+
+    def test_cross_site_fetch_is_forbidden(self):
+        server, _ = self.start_server()
+        response, _ = self.request(
+            server, "/api/status", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(403, response.status)
+
+    def test_invalid_host_on_head_and_post_is_403_with_security_headers(self):
+        server, _ = self.start_server()
+        for method in ("HEAD", "POST", "OPTIONS"):
+            with self.subTest(method=method):
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_port, timeout=2)
+                connection.request(method, "/", headers={"Host": "evil.example"})
+                response = connection.getresponse()
+                body = response.read()
+                connection.close()
+                self.assertEqual(403, response.status)
+                self.assertEqual(b"", body)
+                self.assertEqual("no-store", response.getheader("Cache-Control"))
+                self.assertIn("frame-ancestors", response.getheader("Content-Security-Policy"))
+                self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
+
+    def test_connection_limit_returns_503(self):
+        with mock.patch.object(live_dashboard, "MAX_CONCURRENT_CONNECTIONS", 1):
+            server, _ = self.start_server()
+            held = socket.create_connection(("127.0.0.1", server.server_port), timeout=1)
+            try:
+                held.sendall(
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n".encode())
+                time.sleep(0.1)
+                response, body = self.request(server, "/api/status")
+                self.assertEqual(503, response.status)
+                self.assertEqual(b"", body)
+                self.assertEqual("0", response.getheader("Content-Length"))
+            finally:
+                held.close()
+
+    def test_slow_server_render_is_not_cut_by_request_timeout(self):
+        class SlowDashboard(_FakeDashboard):
+            def page(self, interval):
+                time.sleep(0.2)
+                return "<html>slow but complete</html>"
+
+        with mock.patch.object(live_dashboard, "REQUEST_TIMEOUT_SECONDS", 0.05):
+            server, _ = self.start_server(SlowDashboard())
+            response, body = self.request(server, "/")
+        self.assertEqual(200, response.status)
+        self.assertIn(b"slow but complete", body)
+
     def test_server_is_loopback_only_and_has_private_headers(self):
         server, dashboard = self.start_server()
         self.assertEqual("127.0.0.1", server.server_address[0])
