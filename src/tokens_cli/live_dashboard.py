@@ -5,6 +5,7 @@ daemon thread owns the periodic scan; the HTTP handlers only read the most
 recently published in-memory snapshot under a short state lock, so ``/`` and
 ``/api/snapshot`` stay fast even while a scan is running or blocked.
 """
+import errno
 import json
 import logging
 import os
@@ -31,6 +32,20 @@ _PROGRESS_PUBLISH_SECONDS = 0.25
 _PROGRESS_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
 _LOGGER = logging.getLogger("tokens.live")
 _CLIENT_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+# macOS can also surface a torn-down client socket as a plain OSError
+# (EPROTOTYPE from send() during teardown, ENOTCONN/ESHUTDOWN on flush), not
+# as a ConnectionError subclass; those are disconnects too, not server bugs.
+_DISCONNECT_ERRNOS = frozenset(
+    code for code in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED,
+                      errno.ENOTCONN, errno.ESHUTDOWN,
+                      getattr(errno, "EPROTOTYPE", None))
+    if code is not None
+)
+
+
+def _is_client_disconnect(exc):
+    return isinstance(exc, _CLIENT_DISCONNECTS) or (
+        isinstance(exc, OSError) and exc.errno in _DISCONNECT_ERRNOS)
 
 
 class _ScanProgress:
@@ -522,7 +537,7 @@ class LiveDashboardServer(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, _CLIENT_DISCONNECTS):
+        if _is_client_disconnect(exc):
             _LOGGER.debug("client disconnected: %s", type(exc).__name__)
             return
         super().handle_error(request, client_address)
@@ -563,14 +578,18 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
         # this boundary without masking any other error.
         try:
             self._handle_get()
-        except _CLIENT_DISCONNECTS as exc:
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
             _LOGGER.debug("client disconnected during request: %s", type(exc).__name__)
             return
 
     def finish(self):
         try:
             super().finish()
-        except _CLIENT_DISCONNECTS as exc:
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
             _LOGGER.debug("client disconnected during flush: %s", type(exc).__name__)
 
     def _handle_get(self):
