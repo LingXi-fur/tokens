@@ -1028,23 +1028,47 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
             return {key: tokens.get(key, 0) / total_tokens for key in keys}
         return {}
 
+    project_roots = sorted(config.project_roots(), key=len, reverse=True)
+    project_child_cache = {}
+    project_cwd_cache = {}
+
+    def _non_git_project(cwd):
+        if not cwd or not project_roots:
+            return cwd
+        if cwd in project_cwd_cache:
+            return project_cwd_cache[cwd]
+        grouped = cwd
+        if isinstance(cwd, str) and "\x00" not in cwd and os.path.isabs(cwd):
+            try:
+                real = os.path.realpath(cwd)
+            except (OSError, ValueError):
+                real = None
+            if real:
+                child = config.project_child(
+                    real, project_roots, project_child_cache)
+                if child is not None:
+                    grouped = child
+        project_cwd_cache[cwd] = grouped
+        return grouped
+
     def _project_label(window):
         cwd = window.get("cwd")
         repo = window.get("repo")
         # Sessions inside a worktree roll up to their repository; the worktree
         # itself is an implementation detail of one project and never becomes
         # its own project row.  A recovered repo also labels sessions whose
-        # working directory was deleted or never recorded.
+        # working directory was deleted or never recorded.  Sessions outside
+        # any git repository roll up to the first-level subdirectory under a
+        # configured TOKENS_PROJECT_ROOTS directory (same rule as Antigravity).
+        raw = repo or _non_git_project(cwd) or NO_CWD_LABEL
         if aliases is not None:
-            return aliases.get("project", repo or cwd or NO_CWD_LABEL)
-        if repo:
-            return repo
-        return cwd or NO_CWD_LABEL
+            return aliases.get("project", raw)
+        return raw
 
     for sid, window in sessions.items():
         label = _project_label(window)
         project = per_project.setdefault(label, _empty_project())
-        project["repo"] = bool(window.get("repo"))
+        project["repo"] = project["repo"] or bool(window.get("repo"))
         project["sessions"] += 1
         project["tokens"] += window["tokens"]
         project["cost"] += window["cost"]
@@ -1289,6 +1313,7 @@ _STATUS_TEXT = {
         "project_surviving": "留存",
         "project_cost": "花费",
         "project_tax": "返工税",
+        "projects_more": "其余 {count} 个项目 · 花费 {spend}",
         "value_by_model": "按模型",
         "value_by_source": "按工具",
         "value_name": "名称",
@@ -1346,6 +1371,7 @@ _STATUS_TEXT = {
         "project_surviving": "Surviving",
         "project_cost": "Spend",
         "project_tax": "Rework",
+        "projects_more": "Other {count} projects · Spend {spend}",
         "value_by_model": "By model",
         "value_by_source": "By tool",
         "value_name": "Name",
@@ -1501,7 +1527,11 @@ def print_report(report, lang="zh"):
           f"{text['project_commits']:>8} "
           f"{text['project_surviving']:>10} {text['project_cost']:>12} "
           f"{text['project_tax']:>10}")
-    for row in report["projects"][:15]:
+    ordered_projects = sorted(
+        report["projects"],
+        key=lambda row: (-row["cost"], row["project"]),
+    )
+    for row in ordered_projects[:15]:
         name = row["project"]
         if name == NO_CWD_LABEL:
             name = text["no_cwd_label"]
@@ -1510,6 +1540,16 @@ def print_report(report, lang="zh"):
         print(f"{name:38} {(text['yes'] if row['repo'] else text['no']):>4} "
               f"{row['commits']:>8} {row['surviving']:>10,} "
               f"{_fmt_money(row['cost']):>12} {_fmt_money(row['rework_tax']):>10}")
+    rest_projects = ordered_projects[15:]
+    if rest_projects:
+        rest_spend = sum(
+            (Decimal(str(row["cost"])) for row in rest_projects),
+            Decimal(0),
+        )
+        print(text["projects_more"].format(
+            count=len(rest_projects),
+            spend=_fmt_money(rest_spend),
+        ))
     _print_value_table(report.get("models", []), text["value_by_model"],
                        text, "model")
     _print_value_table(report.get("sources", []), text["value_by_source"],

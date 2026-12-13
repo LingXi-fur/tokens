@@ -40,6 +40,35 @@ ROOT = Path(__file__).resolve().parents[1]
 _RAN_RE = re.compile(r"^Ran (\d+) tests?", re.MULTILINE)
 _RESULT_RE = re.compile(r"^(OK|FAILED)(?: \(.*\))?$", re.MULTILINE)
 
+# Measured module seconds from ``scripts/test_durations.py`` (serial run).
+# Without these the sharder sees every module as equal and can put all browser
+# suites in one worker; the queue script does not pass --durations-json, so a
+# built-in table keeps ``--workers 3`` balanced by default.
+DEFAULT_MODULE_WEIGHTS = {
+    "tests.test_dashboard_runtime": 57.4,
+    "tests.test_dashboard_live_runtime": 42.5,
+    "tests.test_dashboard_cost_actions": 20.5,
+    "tests.test_dashboard_cost": 17.8,
+    "tests.test_dashboard_crossbrowser": 15.7,
+    "tests.test_dashboard_insights_runtime": 13.9,
+    "tests.test_dashboard_budget": 13.9,
+    "tests.test_live_dashboard": 7.8,
+    "tests.test_dashboard_source_visibility": 4.4,
+    "tests.test_outcomes": 3.6,
+    "tests.test_dashboard_credits": 3.0,
+    "tests.test_cost_end_to_end": 1.8,
+    "tests.test_live_snapshot": 1.0,
+    "tests.test_collection_integrity": 0.9,
+    "tests.test_tasks": 0.9,
+    "tests.test_dashboard": 0.9,
+    "tests.test_maintenance_runner": 0.8,
+    "tests.test_dashboard_range": 0.7,
+    "tests.test_cli": 0.6,
+    "tests.test_large_claude_logs": 0.6,
+    "tests.test_world_terrain": 0.5,
+    "tests.test_claude_json": 0.5,
+}
+
 
 def discover_modules():
     modules = []
@@ -49,10 +78,13 @@ def discover_modules():
 
 
 def module_weights(durations_json, modules):
-    """Aggregate measured class seconds per module; 0.0 when unknown."""
-    weights = {module: 0.0 for module in modules}
+    """Aggregate measured class seconds per module; built-in fallback."""
     if not durations_json:
-        return weights
+        return {
+            module: DEFAULT_MODULE_WEIGHTS.get(module, 0.1)
+            for module in modules
+        }
+    weights = {module: 0.0 for module in modules}
     data = json.loads(Path(durations_json).read_text(encoding="utf-8"))
     for cls, secs in data.get("all_class_seconds", {}).items():
         name = cls.rsplit(".", 1)[0]
