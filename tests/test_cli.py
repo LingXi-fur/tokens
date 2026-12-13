@@ -573,6 +573,46 @@ class LineCliTests(unittest.TestCase):
             "— 850 — — — —",
             line.format_line(missing, fmt="{cost} {tokens} {top} {top_share} {delta} {age}", warn_usd=""),
         )
+        self.assertEqual(
+            "$3.21 23%",
+            line.format_line(
+                self._sample_data(unpriced_share=0.23), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "$3.21 0%",
+            line.format_line(
+                self._sample_data(unpriced_share=0.0), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "— 100%",
+            line.format_line(
+                self._sample_data(cost_usd=None, unpriced_share=1.0),
+                fmt="{cost} {unpriced}",
+                now=now,
+                warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "$3.21 —",
+            line.format_line(
+                self._sample_data(unpriced_share=None), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        # Old server JSON without unpriced_share key renders "—" for {unpriced}.
+        old_json = self._sample_data()
+        self.assertNotIn("unpriced_share", old_json)
+        self.assertEqual(
+            "$3.21 —",
+            line.format_line(old_json, fmt="{cost} {unpriced}", now=now, warn_usd=""),
+        )
+
+        help_out = io.StringIO()
+        with mock.patch("sys.stdout", help_out), self.assertRaises(SystemExit) as caught:
+            cli.main(["line", "--help"])
+        self.assertEqual(0, caught.exception.code)
+        self.assertIn("{unpriced}", help_out.getvalue())
 
         for bad in ("{unknown}", "{cost.__class__}", "{unclosed", "extra}"):
             with self.subTest(bad=bad):
@@ -827,6 +867,108 @@ class LineCliTests(unittest.TestCase):
         self.assertEqual(0, rc)
         self.assertEqual("tokens: —", stdout.getvalue().strip())
 
+    def test_unpriced_share_display_thresholds_and_languages(self):
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=tz)
+        stale_now = datetime(2026, 12, 9, 19, 31, tzinfo=tz)
+
+        self.assertEqual(0.05, line.UNPRICED_MIN_SHARE)
+
+        # All priced (0% unpriced): not shown.
+        all_priced = self._sample_data(unpriced_share=0.0)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(all_priced, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(all_priced, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at 4.99%: below 5% threshold, not shown (even though round(4.99) == 5).
+        below = self._sample_data(unpriced_share=0.0499)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(below, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(below, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at exactly 5%: shown in both languages.
+        at_threshold = self._sample_data(unpriced_share=0.05)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 5% unpriced",
+            line.format_line(at_threshold, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 5% 待定价",
+            line.format_line(at_threshold, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at 23%, including combined with stale suffix.
+        partial = self._sample_data(unpriced_share=0.23)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 23% unpriced",
+            line.format_line(partial, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 23% 待定价",
+            line.format_line(partial, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 23% unpriced ·stale",
+            line.format_line(partial, lang="en", now=stale_now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 23% 待定价 ·旧",
+            line.format_line(partial, lang="zh", now=stale_now, warn_usd=""),
+        )
+
+        # All unpriced (cost_usd=None, unpriced_share=1.0): keep existing behavior ("— today · ...").
+        all_unpriced = self._sample_data(
+            cost_usd=None,
+            top_source="antigravity",
+            top_source_label="Antigravity",
+            top_share=1.0,
+            unpriced_share=1.0,
+            delta_pct=None,
+        )
+        self.assertEqual(
+            "— today · Antigravity 100%",
+            line.format_line(all_unpriced, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "— 今日 · Antigravity 100%",
+            line.format_line(all_unpriced, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Old server JSON without unpriced_share key: behaves normally without error or suffix.
+        old_json = self._sample_data()
+        self.assertNotIn("unpriced_share", old_json)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(old_json, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(old_json, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Malformed or out-of-range unpriced_share values are ignored gracefully.
+        for bad in ("0.23", -0.1, 1.5, True, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                bad_data = self._sample_data(unpriced_share=bad)
+                self.assertEqual(
+                    "$3.21 today · Claude 62% · ↑12%",
+                    line.format_line(bad_data, lang="en", now=now, warn_usd=""),
+                )
+                self.assertEqual(
+                    "—",
+                    line.format_line(bad_data, fmt="{unpriced}", now=now, warn_usd=""),
+                )
+
     def test_docs_include_line_section_and_three_snippets(self):
         for rel in ("docs/cli.html", "docs/zh/cli.html"):
             text = (ROOT / rel).read_text(encoding="utf-8")
@@ -837,6 +979,9 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn('"statusLine"', text)
                 self.assertIn('"command": "tokens line"', text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
+                self.assertIn("{unpriced}", text)
+                self.assertIn("unpriced", text)
+                self.assertIn("待定价", text)
 
 
 class RelativeDateTests(unittest.TestCase):

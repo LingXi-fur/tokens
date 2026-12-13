@@ -1482,6 +1482,7 @@ class LineEndpointTests(unittest.TestCase):
                 self.assertEqual("claude", data["top_source"])
                 self.assertEqual("Claude", data["top_source_label"])
                 self.assertAlmostEqual(0.641, data["top_share"], places=3)
+                self.assertEqual(0.0, data["unpriced_share"])
                 self.assertAlmostEqual(12.0, data["delta_pct"], places=1)
                 self.assertEqual(5, data["baseline_days"])
                 self.assertEqual(now.isoformat(timespec="seconds"), data["generated_at"])
@@ -1558,6 +1559,7 @@ class LineEndpointTests(unittest.TestCase):
         self.assertFalse(data["has_snapshot"])
         self.assertIsNone(data["cost_usd"])
         self.assertEqual(0, data["tokens"])
+        self.assertIsNone(data["unpriced_share"])
         self.assertIsNone(data["delta_pct"])
 
     def test_insufficient_baseline_history_yields_null_delta(self):
@@ -1582,6 +1584,7 @@ class LineEndpointTests(unittest.TestCase):
         self.assertEqual("claude", summary["top_source"])
         self.assertEqual("Claude", summary["top_source_label"])
         self.assertAlmostEqual(1.0, summary["top_share"], places=4)
+        self.assertAlmostEqual(1.0, summary["unpriced_share"], places=4)
 
     def test_zero_usage_today_reports_zero_cost_and_no_top_source(self):
         dashboard, _ = self._build_synthetic_dashboard(prior_days=4, today_records=[])
@@ -1590,7 +1593,66 @@ class LineEndpointTests(unittest.TestCase):
         self.assertEqual(0, summary["tokens"])
         self.assertIsNone(summary["top_source"])
         self.assertIsNone(summary["top_share"])
+        self.assertIsNone(summary["unpriced_share"])
         self.assertAlmostEqual(-100.0, summary["delta_pct"], places=1)
+
+    def test_partial_unpriced_share_exact_and_rounding(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("UTC")
+        cases = [
+            ("23pct", 770_000, 230_000, 0.23),
+            ("exact_5pct", 950_000, 50_000, 0.05),
+            ("below_5pct", 950_100, 49_900, 0.0499),
+            ("four_decimals", 200_000, 100_000, 0.3333),
+        ]
+        for label, priced_tok, unpriced_tok, expected_share in cases:
+            with self.subTest(case=label):
+                today_records = [
+                    _line_record("2026-12-09", datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                                 "claude", "claude-sonnet-5.5", priced_tok, 0),
+                    _line_record("2026-12-09", datetime(2026, 12, 9, 11, 0, tzinfo=tz).isoformat(),
+                                 "codex", "gemini-4-argon-trial", unpriced_tok, 0),
+                ]
+                dashboard, _ = self._build_synthetic_dashboard(prior_days=0, today_records=today_records)
+                summary = dashboard.line()
+                self.assertIsNotNone(summary["cost_usd"])
+                self.assertGreater(summary["cost_usd"], 0.0)
+                self.assertEqual(priced_tok + unpriced_tok, summary["tokens"])
+                self.assertEqual(expected_share, summary["unpriced_share"])
+
+    def test_unpriced_share_reuses_unpriced_rows_criteria(self):
+        from tokens_cli import line
+
+        # A single known model (claude-sonnet-5.5) with:
+        # - 500k tokens normal priced row
+        # - 200k tokens uncertain=True row (unpriced)
+        # - 150k tokens hidden=True row (unpriced)
+        # - 150k tokens with active component whose rate is None (thoughts for claude-sonnet-5.5 -> None)
+        payload = {
+            "calendar_day": "2026-12-09",
+            "generated": "2026-12-09T14:30:00+00:00",
+            "snapshot": {"timezone": "UTC"},
+            "day": [{"period": "2026-12-09", "total": 1_000_000}],
+            "cost": {
+                "schema": 1,
+                "components": ["input", "output", "cache_read", "cache_write", "thoughts"],
+                "models": [
+                    {"source": "claude", "model": "claude-sonnet-5.5", "hidden": False},
+                    {"source": "claude", "model": "claude-sonnet-5.5", "hidden": True},
+                ],
+                "rows": [
+                    ["2026-12-09", 0, [500_000, 0, 0, 0, 0], 500_000, 1, False],
+                    ["2026-12-09", 0, [200_000, 0, 0, 0, 0], 200_000, 1, True],
+                    ["2026-12-09", 1, [150_000, 0, 0, 0, 0], 150_000, 1, False],
+                    ["2026-12-09", 0, [0, 0, 0, 0, 150_000], 150_000, 1, False],
+                ],
+            },
+        }
+        summary = line.summarize_snapshot(payload)
+        self.assertAlmostEqual(1.0, summary["cost_usd"], places=6)
+        self.assertEqual(0.5, summary["unpriced_share"])
 
 
 if __name__ == "__main__":
