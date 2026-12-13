@@ -1654,6 +1654,32 @@ class LineEndpointTests(unittest.TestCase):
         self.assertAlmostEqual(1.0, summary["cost_usd"], places=6)
         self.assertEqual(0.5, summary["unpriced_share"])
 
+    def test_endpoint_reports_partial_unpriced_share_over_http(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("UTC")
+        today = "2026-12-09"
+        records = [
+            _line_record(today, datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                         "claude", "claude-sonnet-5.5", 250_000, 150_000),
+            _line_record(today, datetime(2026, 12, 9, 11, 0, tzinfo=tz).isoformat(),
+                         "codex", "mystery-model", 100_000, 0),
+        ]
+        dashboard, _now = self._build_synthetic_dashboard(
+            tz_name="UTC", prior_days=1, today_records=records)
+        server, thread = self._start_server(dashboard)
+        try:
+            status, _headers, raw = self._get(server.server_port, "/api/line")
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(200, status)
+        data = json.loads(raw.decode("utf-8"))
+        # Priced 400k of 500k tokens -> $2.00; 100k unpriced -> 0.2 share.
+        self.assertAlmostEqual(2.0, data["cost_usd"], places=4)
+        self.assertEqual(500_000, data["tokens"])
+        self.assertAlmostEqual(0.2, data["unpriced_share"], places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
