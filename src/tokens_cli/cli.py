@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Command-line interface for local AI CLI token analytics."""
+import calendar
 import importlib
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta
 
@@ -114,8 +116,23 @@ def build_parser():
     )
     parser.add_argument("range", nargs="?", default="day", choices=RANGES,
                         help="report range or command (default: day)")
-    parser.add_argument("--since", help="start date in YYYY-MM-DD")
-    parser.add_argument("--until", help="end date in YYYY-MM-DD")
+    parser.add_argument(
+        "--since",
+        metavar="DATE",
+        help=(
+            "inclusive start date (YYYY-MM-DD, YYYY-MM, today, yesterday, "
+            "Nd/Nw/Nm such as 7d/2w/3m, this-week, last-week, this-month, "
+            "last-month, or 今天/昨天/本周/上周/本月/上月)"
+        ),
+    )
+    parser.add_argument(
+        "--until",
+        metavar="DATE",
+        help=(
+            "inclusive end date (same formats as --since; period names and "
+            "YYYY-MM resolve to the period's last day)"
+        ),
+    )
     parser.add_argument("--days", type=_positive_int, default=14, help="days shown in day mode")
     parser.add_argument("--weeks", type=_positive_int, default=8, help="weeks shown in week mode")
     parser.add_argument("--months", type=_positive_int, default=6, help="months shown in month mode")
@@ -167,13 +184,130 @@ def _port(value):
     return number
 
 
-def _date(value, flag, parser):
+_DATE_FORMATS_HELP = (
+    "YYYY-MM-DD, YYYY-MM, today, yesterday, Nd/Nw/Nm (e.g. 7d, 2w, 3m), "
+    "this-week, last-week, this-month, last-month, "
+    "or Chinese aliases 今天/昨天/本周/上周/本月/上月"
+)
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_ISO_MONTH_RE = re.compile(r"(\d{4})-(\d{2})", re.ASCII)
+_RELATIVE_OFFSET_RE = re.compile(r"([1-9]\d*)([dwm])", re.ASCII)
+_RELATIVE_ALIASES = {
+    "today": "today",
+    "今天": "today",
+    "yesterday": "yesterday",
+    "昨天": "yesterday",
+    "this-week": "this-week",
+    "本周": "this-week",
+    "last-week": "last-week",
+    "上周": "last-week",
+    "this-month": "this-month",
+    "本月": "this-month",
+    "last-month": "last-month",
+    "上月": "last-month",
+}
+
+
+def _month_bounds(year, month):
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def _subtract_months(anchor, months):
+    month_index = anchor.year * 12 + (anchor.month - 1) - months
+    year, month0 = divmod(month_index, 12)
+    month = month0 + 1
+    if year < 1:
+        raise ValueError("date out of range")
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def parse_relative_date(text, today, *, bound="since"):
+    """Parse an absolute or relative date string relative to ``today``.
+
+    ``bound`` selects the interval endpoint for period expressions
+    (``YYYY-MM``, ``this-week``, ``last-week``, ``this-month``, ``last-month``
+    and their Chinese aliases): ``"since"`` returns the start date and
+    ``"until"`` returns the inclusive end date.
+    """
+    if bound not in ("since", "until"):
+        raise ValueError(f"unsupported bound: {bound!r}")
+    if not isinstance(text, str):
+        raise ValueError("date must be a string")
+    if isinstance(today, datetime):
+        today = today.date()
+
+    raw = text.strip()
+    if not raw:
+        raise ValueError("empty date")
+
+    if _ISO_DATE_RE.fullmatch(raw):
+        return date.fromisoformat(raw)
+
+    month_match = _ISO_MONTH_RE.fullmatch(raw)
+    if month_match:
+        year = int(month_match.group(1))
+        month = int(month_match.group(2))
+        if year < 1 or not (1 <= month <= 12):
+            raise ValueError(f"invalid month: {raw}")
+        start, end = _month_bounds(year, month)
+        return start if bound == "since" else end
+
+    key = raw.lower()
+    canonical = _RELATIVE_ALIASES.get(key)
+    if canonical is not None:
+        try:
+            if canonical == "today":
+                return today
+            if canonical == "yesterday":
+                return today - timedelta(days=1)
+            if canonical == "this-week":
+                start = today - timedelta(days=today.weekday())
+                return start if bound == "since" else start + timedelta(days=6)
+            if canonical == "last-week":
+                start = today - timedelta(days=today.weekday() + 7)
+                return start if bound == "since" else start + timedelta(days=6)
+            if canonical == "this-month":
+                start, end = _month_bounds(today.year, today.month)
+                return start if bound == "since" else end
+            if canonical == "last-month":
+                if today.month == 1:
+                    year, month = today.year - 1, 12
+                else:
+                    year, month = today.year, today.month - 1
+                start, end = _month_bounds(year, month)
+                return start if bound == "since" else end
+        except OverflowError as exc:
+            raise ValueError(f"date out of range: {raw}") from exc
+
+    offset_match = _RELATIVE_OFFSET_RE.fullmatch(key)
+    if offset_match:
+        amount = int(offset_match.group(1))
+        unit = offset_match.group(2)
+        try:
+            if unit == "d":
+                return today - timedelta(days=amount - 1)
+            if unit == "w":
+                return today - timedelta(days=amount * 7 - 1)
+            return _subtract_months(today, amount)
+        except OverflowError as exc:
+            raise ValueError(f"date offset out of range: {raw}") from exc
+
+    raise ValueError(f"unsupported date: {raw}")
+
+
+def _date(value, flag, parser, today=None):
     if value is None:
         return None
+    if today is None:
+        _ensure_cli_imports()
+        today = datetime.now(config.TZ).date()
+    bound = "until" if flag == "--until" else "since"
     try:
-        return date.fromisoformat(value).isoformat()
+        return parse_relative_date(value, today, bound=bound).isoformat()
     except ValueError:
-        parser.error(f"{flag} must use YYYY-MM-DD")
+        parser.error(f"{flag} must be {_DATE_FORMATS_HELP}")
 
 
 def _configure(args, parser):
@@ -184,8 +318,13 @@ def _configure(args, parser):
             config.set_timezone(args.timezone)
         except ValueError as exc:
             parser.error(str(exc))
-    args.since = _date(args.since, "--since", parser)
-    args.until = _date(args.until, "--until", parser)
+    today = (
+        datetime.now(config.TZ).date()
+        if (args.since is not None or args.until is not None)
+        else None
+    )
+    args.since = _date(args.since, "--since", parser, today=today)
+    args.until = _date(args.until, "--until", parser, today=today)
     try:
         args.lang = lang_module.resolve_lang(args.lang)
     except ValueError as exc:
