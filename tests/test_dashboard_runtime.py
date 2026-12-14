@@ -947,25 +947,35 @@ class DashboardRuntimeTests(unittest.TestCase):
         try:
             # Start collapsed (the test helper opened everything up front).
             page.evaluate("setDigAll(false)")
-            page.wait_for_timeout(120)
+            page.wait_for_function(
+                "() => document.querySelectorAll('section.dig.dig-collapsed').length > 5"
+            )
             self.assertGreater(page.locator("section.dig.dig-collapsed").count(), 5)
             self.assertEqual(0, page.locator("#section-trend:not(.dig-collapsed)").count())
             self.assertTrue(page.locator("#section-trend .dig-chev").inner_text() in ("▸", "▾"))
             # Clicking the heading expands it and flips aria-expanded.
             page.locator("#section-trend .dig-h2").click()
-            page.wait_for_timeout(150)
+            page.wait_for_function(
+                "() => !document.getElementById('section-trend').classList.contains('dig-collapsed')"
+            )
             self.assertEqual(0, page.locator("#section-trend.dig-collapsed").count())
             self.assertEqual("true", page.locator("#section-trend .dig-h2")
                              .get_attribute("aria-expanded"))
             # The dock opens a collapsed section before scrolling to it.
             page.locator('#section-dock button[data-target="section-cost"]').click()
-            page.wait_for_timeout(150)
+            page.wait_for_function(
+                "() => !document.getElementById('section-cost').classList.contains('dig-collapsed')"
+            )
             self.assertEqual(0, page.locator("#section-cost.dig-collapsed").count())
             # Collapse again, reload the same page, and the state is remembered.
             page.evaluate("setDigAll(false)")
-            page.wait_for_timeout(100)
+            page.wait_for_function(
+                "() => document.querySelectorAll('section.dig.dig-collapsed').length > 5"
+            )
             page.reload(wait_until="load")
-            page.wait_for_timeout(300)
+            page.wait_for_function(
+                "() => document.querySelectorAll('section.dig.dig-collapsed').length > 5"
+            )
             self.assertGreater(page.locator("section.dig.dig-collapsed").count(), 5)
             self.assertEqual([], page_errors)
             self.assertEqual([], console_errors)
@@ -4540,7 +4550,10 @@ class DashboardRuntimeTests(unittest.TestCase):
             try:
                 for gran, expected_prefix in (("month", "Month · All models"), ("week", "Week · All models"), ("day", "Day · All models")):
                     page.evaluate("g => setGran(g)", gran)
-                    page.wait_for_timeout(150)
+                    page.wait_for_function(
+                        "([g, prefix]) => state.gran === g && (document.getElementById('view-label')?.textContent || '').includes(prefix)",
+                        arg=[gran, expected_prefix],
+                    )
                     view_label = page.locator("#view-label").inner_text()
                     self.assertIn(expected_prefix, view_label)
                     visible_text = page.evaluate("""() => {
@@ -4563,7 +4576,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertFalse(any("万" in t or "亿" in t for t in bar_texts), bar_texts)
                 # Switching back to Chinese preserves 万/亿 units.
                 page.click("#lang-btn")
-                page.wait_for_timeout(150)
+                page.wait_for_function("() => document.documentElement.lang === 'zh-CN'")
                 zh_bar_texts = page.evaluate("""() => [...document.querySelectorAll('#bar text.peak-flag, #bar text.mean-lab, #bar text.tick')].map(el => el.textContent)""")
                 self.assertTrue(any("万" in t for t in zh_bar_texts), zh_bar_texts)
                 self.assertEqual([], page_errors)
@@ -4873,7 +4886,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 page.evaluate("() => { if (typeof setDigAll === 'function') setDigAll(true); }")
                 # Switch to English via UI toggle button
                 page.click("#lang-btn")
-                page.wait_for_timeout(150)
+                page.wait_for_function("() => document.documentElement.lang === 'en'")
 
                 # Scroll every lazy section into view so all lazy panels render in English
                 for sel in (
@@ -5010,7 +5023,7 @@ class DashboardRuntimeTests(unittest.TestCase):
 
                 # Switch back to Chinese and confirm previously English-leaking items restore to Chinese
                 page.click("#lang-btn")
-                page.wait_for_timeout(150)
+                page.wait_for_function("() => document.documentElement.lang === 'zh-CN'")
                 zh_check = page.evaluate("""() => ({
                     snap: document.querySelector('.snapshot-details summary')?.textContent || '',
                     overview: document.querySelector('#section-overview h2')?.textContent || '',
