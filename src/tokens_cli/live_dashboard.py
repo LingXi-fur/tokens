@@ -597,6 +597,7 @@ class LiveDashboardServer(ThreadingHTTPServer):
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         try:
+            request.settimeout(REQUEST_TIMEOUT_SECONDS)
             request.sendall(body)
         except OSError:
             pass
@@ -631,6 +632,12 @@ class _HeaderBudget:
         self.used = 0
 
     def readline(self, size=-1):
+        if self.limit is not None:
+            remaining = self.limit - self.used
+            if remaining < 0:
+                raise _HeaderTooLarge
+            cap = remaining + 1
+            size = cap if size < 0 else min(size, cap)
         line = self.raw.readline(size)
         self.used += len(line)
         if self.limit is not None and self.used > self.limit:
@@ -662,8 +669,17 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             self._send_empty(431)
 
     def _send_empty(self, status):
-        self._headers(status, "text/plain; charset=utf-8")
+        if not hasattr(self, "requestline"):
+            self.requestline = ""
+        if not hasattr(self, "request_version"):
+            self.request_version = self.protocol_version
         self.close_connection = True
+        try:
+            self._headers(status, "text/plain; charset=utf-8")
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+            _LOGGER.debug("client disconnected during empty response: %s", type(exc).__name__)
 
     def send_error(self, code, message=None, explain=None):
         headers = getattr(self, "headers", None)
