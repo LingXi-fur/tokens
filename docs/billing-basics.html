@@ -37,7 +37,7 @@
 
     <h2 id="five-tokens">The five token types</h2>
     <p>Every billable record in <code>tokens</code> maps into five components: <code>input</code> (new prompt tokens), <code>output</code> (generated reply tokens), <code>cache_read</code> (reused cached prefix), <code>cache_write</code> (prefix written into cache), and <code>thoughts</code> (separate reasoning tokens).</p>
-    <p>Each CLI names these fields differently. Among verified sources, Claude Code excludes cached tokens, Gemini CLI enforces a total-conservation check, and Codex includes cached tokens inside <code>input_tokens</code> so <code>tokens</code> subtracts <code>cached_input_tokens</code> during billing. OpenCode and Antigravity have not yet been independently verified and are currently treated as excluding cache.</p>
+    <p>Each CLI names these fields differently. Among verified sources, Claude Code excludes cached tokens, Gemini CLI enforces a total-conservation check, and Codex includes cached tokens inside <code>input_tokens</code> so <code>tokens</code> subtracts <code>cached_input_tokens</code> during billing. OpenCode and Antigravity were verified against local records and upstream source (December 2026, high confidence): their input already excludes cached tokens, so cache reads are not billed twice.</p>
     <div class="table-wrap">
       <table>
         <thead>
@@ -86,7 +86,7 @@
             <td><code>cache.read</code></td>
             <td><code>cache.write</code></td>
             <td><code>reasoning</code> (separate billing component)</td>
-            <td>Not yet verified (treated as no)</td>
+            <td>No (verified: <code>input</code> comes from non-cached input tokens)</td>
           </tr>
           <tr>
             <td>Antigravity</td>
@@ -95,7 +95,7 @@
             <td><code>1.4.5</code></td>
             <td>Not separated</td>
             <td>Not separated (in <code>1.4.3</code>)</td>
-            <td>Not yet verified (reverse-engineered; treated as no)</td>
+            <td>No (verified: <code>1.4.2</code> excludes <code>1.4.5</code> cache reads)</td>
           </tr>
         </tbody>
       </table>
