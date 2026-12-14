@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Read your token bill: the five token types, why cache reads cost less, reference cost versus real billing, pending prices, and how to act on the numbers.">
+  <title>Billing basics | tokens</title>
+  <link rel="canonical" href="https://lingxi-fur.github.io/tokens/billing-basics.html">
+  <link rel="alternate" hreflang="zh-CN" href="https://lingxi-fur.github.io/tokens/zh/billing-basics.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+  <script>try{var t=localStorage.getItem('tokens-docs-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a><div class="progress" data-progress></div>
+<header class="site-header"><div class="header-inner"><a class="brand" href="index.html"><span class="brand-mark">Tk</span><span>tokens <small>DOCS</small></span></a><nav class="desktop-nav" aria-label="Main navigation"><a href="getting-started.html">Get started</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="faq.html">FAQ</a></nav><div class="header-actions"><a class="language-link" href="zh/billing-basics.html" lang="zh-CN">中文</a><button class="search-button" type="button" data-search-trigger aria-label="Search documentation" aria-controls="search-modal">⌕ <span>Search</span><kbd>⌘ K</kbd></button><button class="icon-button" type="button" data-theme-trigger aria-label="Change theme" aria-controls="theme-menu">◐</button><button class="icon-button menu-button" type="button" data-mobile-trigger aria-label="Open navigation" aria-controls="mobile-panel" aria-expanded="false">☰</button></div></div></header>
+<nav id="mobile-panel" class="mobile-panel" data-mobile-panel aria-label="Mobile navigation"><a href="getting-started.html">Get started</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="faq.html">FAQ</a><a href="zh/billing-basics.html" lang="zh-CN">中文文档</a></nav>
+<div id="theme-menu" class="theme-menu" data-theme-menu aria-label="Theme"><button class="theme-option" data-theme-choice="auto" aria-label="Use system theme">◐ System</button><button class="theme-option" data-theme-choice="light" aria-label="Use light theme">☀ Light</button><button class="theme-option" data-theme-choice="dark" aria-label="Use dark theme">☾ Dark</button></div>
+
+<div class="page-shell">
+  <aside class="sidebar" aria-label="On this page">
+    <div class="sidebar-group">
+      <p class="sidebar-title">Billing basics</p>
+      <a href="#five-tokens">Five token types</a>
+      <a href="#cache-pricing">Cache pricing</a>
+      <a href="#reference-vs-bill">Reference vs. bill</a>
+      <a href="#pending-pricing">Pending &amp; unestimated</a>
+      <a href="#decisions">Using the numbers</a>
+    </div>
+  </aside>
+  <main id="main">
+    <section class="hero">
+      <div class="eyebrow">BILLING BASICS</div>
+      <h1 class="doc-title">Read your token bill</h1>
+      <p class="lead">Five token buckets, one reference price sheet, and clear lines between an API estimate and what you actually pay.</p>
+    </section>
+
+    <h2 id="five-tokens">The five token types</h2>
+    <p>Every billable record in <code>tokens</code> maps into five components: <code>input</code> (new prompt tokens), <code>output</code> (generated reply tokens), <code>cache_read</code> (reused cached prefix), <code>cache_write</code> (prefix written into cache), and <code>thoughts</code> (separate reasoning tokens).</p>
+    <p>Each CLI names these fields differently. Among verified sources, Claude Code excludes cached tokens, Gemini CLI enforces a total-conservation check, and Codex includes cached tokens inside <code>input_tokens</code> so <code>tokens</code> subtracts <code>cached_input_tokens</code> during billing. OpenCode and Antigravity have not yet been independently verified and are currently treated as excluding cache.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Source</th>
+            <th>input</th>
+            <th>output</th>
+            <th>cache_read</th>
+            <th>cache_write</th>
+            <th>thoughts</th>
+            <th>Raw input includes cache?</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Claude Code</td>
+            <td><code>input_tokens</code></td>
+            <td><code>output_tokens</code></td>
+            <td><code>cache_read_input_tokens</code></td>
+            <td><code>cache_creation_input_tokens</code></td>
+            <td>Not separated (in <code>output_tokens</code>)</td>
+            <td>No</td>
+          </tr>
+          <tr>
+            <td>Codex</td>
+            <td><code>input_tokens</code></td>
+            <td><code>output_tokens</code></td>
+            <td><code>cached_input_tokens</code></td>
+            <td><code>cache_write_input_tokens</code> (optional; non-zero marks unverified)</td>
+            <td><code>reasoning_output_tokens</code> (subset of <code>output_tokens</code>; not billed extra)</td>
+            <td>Yes; subtracted in billing</td>
+          </tr>
+          <tr>
+            <td>Gemini CLI</td>
+            <td><code>input</code></td>
+            <td><code>output</code></td>
+            <td><code>cached</code></td>
+            <td>Not separated</td>
+            <td><code>thoughts</code> (separate billing component)</td>
+            <td>No (total-conservation check)</td>
+          </tr>
+          <tr>
+            <td>OpenCode</td>
+            <td><code>input</code></td>
+            <td><code>output</code></td>
+            <td><code>cache.read</code></td>
+            <td><code>cache.write</code></td>
+            <td><code>reasoning</code> (separate billing component)</td>
+            <td>Not yet verified (treated as no)</td>
+          </tr>
+          <tr>
+            <td>Antigravity</td>
+            <td><code>1.4.2</code></td>
+            <td><code>1.4.3</code></td>
+            <td><code>1.4.5</code></td>
+            <td>Not separated</td>
+            <td>Not separated (in <code>1.4.3</code>)</td>
+            <td>Not yet verified (reverse-engineered; treated as no)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>In Gemini CLI, if a record reports non-zero <code>tool</code> tokens, <code>tokens</code> leaves that row unverified instead of assigning those tokens to output.</p>
+
+    <h2 id="cache-pricing">Why cache reads cost less</h2>
+    <p>Reusing a cached prompt prefix skips re-encoding the same files and history on every turn. Providers price <code>cache_read</code> at a small fraction of fresh <code>input</code>, so millions of cached tokens can still add up to cents.</p>
+    <p>Take <code>claude-sonnet-5.5</code> from the built-in official USD table: fresh input is <code>$2.00 / 1M</code>, 5-minute cache write is <code>$2.50 / 1M</code>, and cache read is <code>$0.10 / 1M</code> (5% of fresh input). Across <code>1,000,000</code> input tokens in a 10-turn session:</p>
+    <pre><code>No cache:     1,000,000 input       × $2.00 / 1M = $2.00
+
+With cache:     100,000 cache_write × $2.50 / 1M = $0.25
+              + 900,000 cache_read  × $0.10 / 1M = $0.09
+              ------------------------------------------
+              Total                               = $0.34</code></pre>
+    <p>Cache read reflects a lower per-token API rate, not guaranteed cash savings on a flat-rate subscription.</p>
+
+    <h2 id="reference-vs-bill">Reference cost is not your bill</h2>
+    <p><strong>Subscriptions:</strong> plans such as Claude Pro/Max or ChatGPT Plus charge a fixed monthly fee. The dollar amount in the dashboard only shows what those tokens would cost at public API rates. Use <strong>Subscription payback</strong> in <a href="dashboard.html#brief">Today's brief</a> to compare that estimate against your monthly fee.</p>
+    <p><strong>Proxies and third-party channels:</strong> regional endpoints, reseller discounts, and custom relays do not always match vendor USD tables. Enter your own rates under <strong>Set unit prices</strong> in the <a href="dashboard.html#core">Cost Ledger</a>; custom rates stay in your browser (<code>tk-cost-v1</code>) and are never written into exported files.</p>
+    <p><strong>Same model, different tools:</strong> one tool may log <code>cache_write</code> or separate <code>thoughts</code> while another omits them, or record a different model name. Check the component columns in the Cost Ledger before comparing two tools side by side.</p>
+
+    <h2 id="pending-pricing">Pending price and unestimated cost</h2>
+    <p>Built-in USD reference rates match only exact model names listed on vendor pricing pages, plus explicit Antigravity aliases for Claude thinking tiers. Unlisted variants (such as <code>gemini-4-argon-trial</code>, <code>gemini-3.8-flash-n</code>, or <code>gemini-4-hydrogen-tiered-high</code>), unpublished components (such as Gemini cache writes), hidden models in anonymized reports, and CNY mode stay <strong>pending</strong> instead of guessing.</p>
+    <p>Pending and unverified records still count toward total tokens, calls, and session stats, but they are not converted into dollars. When any row is pending or unverified, the Cost Ledger displays a priced subtotal instead of a full total, and <code>tokens outcomes</code> marks the gap as <code>unestimated_cost</code>.</p>
+    <p>Run <code>tokens doctor</code> to inspect 30-day pricing coverage per tool, or read the <a href="faq.html#model-pricing">$0 and pending price FAQ</a>.</p>
+
+    <h2 id="decisions">Using these numbers</h2>
+    <p>Token structure points to two simple habits and four places to check in the dashboard.</p>
+    <ul class="feature-list">
+      <li><strong>Keep long sessions warm:</strong> clearing or restarting context too often drops the cached prefix and sends the same files as fresh input or cache writes again.</li>
+      <li><strong>Watch thinking effort:</strong> thinking tokens are billed at the output rate. On <code>gemini-4-neon</code>, both <code>output</code> and <code>thoughts</code> are <code>$15.00 / 1M</code> while <code>input</code> is <code>$3.00 / 1M</code>, so <code>200,000</code> thinking tokens cost <code>$3.00</code>—the same as <code>1,000,000</code> fresh input tokens. Lowering thinking effort on routine edits cuts output-rate spend directly.</li>
+      <li><strong>Check cache and payback:</strong> open <a href="dashboard.html#brief">Today's brief</a> for cache hit share, subscription payback, and retained lines per <code>$1</code>.</li>
+      <li><strong>Inspect components and rates:</strong> open <a href="dashboard.html#core">Core analysis</a> for Context composition and the local Cost Ledger, <a href="dashboard.html#value">Model comparison</a> for retained lines per <code>$1</code> across models, and <a href="dashboard.html#credits">Credit expiry tracking</a> for prepaid USD or token allowances.</li>
+    </ul>
+  </main>
+</div>
+
+<footer class="site-footer"><nav aria-label="Footer navigation"><a href="dashboard.html">Dashboard</a><a href="faq.html">FAQ</a><a href="index.html">Home</a></nav><div>Reference rates come from built-in vendor pricing tables and never represent actual invoices.</div></footer>
+<div id="search-modal" class="search-modal" data-search-modal aria-hidden="true"><div class="search-panel" role="dialog" aria-modal="true" aria-label="Search documentation"><div class="search-input-wrap">⌕ <input class="search-input" data-search-input aria-label="Search documentation" aria-controls="search-results" placeholder="Search pages and topics…"></div><div id="search-results" class="search-results" data-search-results></div><div class="search-help">↑↓ select · Enter open · Esc close</div></div></div>
+<script src="assets/site.js" defer></script>
+</body>
+</html>

@@ -19,6 +19,7 @@ ENGLISH_PAGES = {
     "data-and-privacy.html",
     "architecture.html",
     "faq.html",
+    "billing-basics.html",
 }
 REQUIRED_PAGES = ENGLISH_PAGES | {"404.html"}
 CHINESE_PAGES = {f"zh/{name}" for name in ENGLISH_PAGES}
@@ -848,6 +849,86 @@ class DocsTests(unittest.TestCase):
         }
         self.assertEqual(expected_light, parse_declarations(explicit_light_blocks[0]))
         self.assertEqual(expected_light, parse_declarations(media_light_inner[0][1]))
+
+    def test_billing_basics_pages_parity_links_and_sitemap(self):
+        en_path = DOCS / "billing-basics.html"
+        zh_path = DOCS / "zh" / "billing-basics.html"
+        self.assertTrue(en_path.is_file(), "缺少英文 billing-basics.html")
+        self.assertTrue(zh_path.is_file(), "缺少中文 zh/billing-basics.html")
+
+        h2_id_re = re.compile(r'<h2\b[^>]*\bid="([^"]+)"')
+        en_h2_ids = h2_id_re.findall(en_path.read_text(encoding="utf-8"))
+        zh_h2_ids = h2_id_re.findall(zh_path.read_text(encoding="utf-8"))
+        self.assertTrue(en_h2_ids, "billing-basics.html 缺少带 id 的 h2 标题")
+        self.assertEqual(
+            en_h2_ids,
+            zh_h2_ids,
+            "中英 billing-basics.html 的 <h2 id> 必须一一对应",
+        )
+
+        # Verify every internal link and target anchor (in-page and cross-page).
+        broken = []
+        for page_path in (en_path, zh_path):
+            parser = self.parsers[page_path]
+            for raw_href in parser.links:
+                parts = urlsplit(raw_href)
+                if parts.scheme or parts.netloc or raw_href.startswith(("mailto:", "tel:", "javascript:")):
+                    continue
+                target_path = unquote(parts.path)
+                fragment = unquote(parts.fragment)
+                if target_path:
+                    target = (page_path.parent / target_path).resolve()
+                    try:
+                        target.relative_to(DOCS.resolve())
+                    except ValueError:
+                        broken.append(f"{page_path.relative_to(DOCS)}: 链接越出 docs: {raw_href}")
+                        continue
+                    if target_path.endswith("/"):
+                        target = target / "index.html"
+                    if not target.is_file():
+                        broken.append(f"{page_path.relative_to(DOCS)}: 目标不存在: {raw_href}")
+                        continue
+                else:
+                    target = page_path
+                if fragment:
+                    target_parser = self.parsers.get(target)
+                    if target_parser is None or fragment not in set(target_parser.ids):
+                        broken.append(f"{page_path.relative_to(DOCS)}: 锚点不存在: {raw_href}")
+        self.assertEqual([], broken, "billing-basics 存在无效链接或锚点:\n" + "\n".join(broken))
+
+        # Entry links from FAQ and homepages.
+        for entry_page in (
+            DOCS / "faq.html",
+            DOCS / "zh" / "faq.html",
+            DOCS / "index.html",
+            DOCS / "zh" / "index.html",
+        ):
+            self.assertIn(
+                "billing-basics.html",
+                self.parsers[entry_page].links,
+                f"{entry_page.relative_to(DOCS)} 缺少 billing-basics.html 入口链接",
+            )
+
+        # Sitemap includes both English and Chinese billing-basics pages.
+        sitemap = ET.parse(DOCS / "sitemap.xml")
+        namespace = {
+            "sm": "http://www.sitemaps.org/schemas/sitemap/0.9",
+            "xhtml": "http://www.w3.org/1999/xhtml",
+        }
+        locations = [
+            element.text
+            for element in sitemap.findall("sm:url/sm:loc", namespace)
+        ]
+        alternates = [
+            element.attrib.get("href")
+            for element in sitemap.findall("sm:url/xhtml:link", namespace)
+        ]
+        en_url = "https://lingxi-fur.github.io/tokens/billing-basics.html"
+        zh_url = "https://lingxi-fur.github.io/tokens/zh/billing-basics.html"
+        self.assertIn(en_url, locations)
+        self.assertIn(zh_url, locations)
+        self.assertIn(en_url, alternates)
+        self.assertIn(zh_url, alternates)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="看懂你的 token 账单：五种 token、为什么缓存读取便宜、参考价与实际账单的区别、待定价与未估价，以及如何用数字做决定。">
+  <title>看懂你的 token 账单｜tokens 文档</title>
+  <link rel="canonical" href="https://lingxi-fur.github.io/tokens/zh/billing-basics.html">
+  <link rel="alternate" hreflang="en" href="https://lingxi-fur.github.io/tokens/billing-basics.html">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script>try{var t=localStorage.getItem('tokens-docs-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到正文</a><div class="progress" data-progress></div>
+<header class="site-header"><div class="header-inner"><a class="brand" href="index.html"><span class="brand-mark">Tk</span><span>tokens <small>DOCS</small></span></a><nav class="desktop-nav" aria-label="主导航"><a href="getting-started.html">快速开始</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">数据与隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a></nav><div class="header-actions"><a class="language-link" href="../billing-basics.html" lang="en">English</a><button class="search-button" type="button" data-search-trigger aria-label="搜索文档" aria-controls="search-modal">⌕ <span>搜索文档</span><kbd>⌘ K</kbd></button><button class="icon-button" type="button" data-theme-trigger aria-label="切换主题" aria-controls="theme-menu">◐</button><button class="icon-button menu-button" type="button" data-mobile-trigger aria-label="打开导航" aria-controls="mobile-panel" aria-expanded="false">☰</button></div></div></header>
+<nav id="mobile-panel" class="mobile-panel" data-mobile-panel aria-label="移动导航"><a href="getting-started.html">快速开始</a><a href="cli.html">CLI 参考</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">数据与隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a><a class="language-link" href="../billing-basics.html" lang="en">English</a></nav>
+<div id="theme-menu" class="theme-menu" data-theme-menu aria-label="主题选择"><button class="theme-option" data-theme-choice="auto" aria-label="使用自动主题">◐ 自动</button><button class="theme-option" data-theme-choice="light" aria-label="使用亮色主题">☀ 亮色</button><button class="theme-option" data-theme-choice="dark" aria-label="使用暗色主题">☾ 暗色</button></div>
+
+<div class="page-shell">
+  <aside class="sidebar" aria-label="页内导航">
+    <div class="sidebar-group">
+      <p class="sidebar-title">账单基础</p>
+      <a href="#five-tokens">五种 token</a>
+      <a href="#cache-pricing">缓存为什么便宜</a>
+      <a href="#reference-vs-bill">参考价与账单</a>
+      <a href="#pending-pricing">待定价与未估价</a>
+      <a href="#decisions">用数字做决定</a>
+    </div>
+  </aside>
+  <main id="main">
+    <section class="hero">
+      <div class="eyebrow">BILLING BASICS</div>
+      <h1 class="doc-title">看懂你的 token 账单</h1>
+      <p class="lead">五种 token 分量，一份参考单价表，以及参考估算与实际扣费之间的清晰边界。</p>
+    </section>
+
+    <h2 id="five-tokens">五种 token 各是什么</h2>
+    <p><code>tokens</code> 把每条可计费记录归到五个分量：<code>input</code>（新发出的输入）、<code>output</code>（模型生成的回复）、<code>cache_read</code>（命中的缓存前缀）、<code>cache_write</code>（写入缓存的前缀）、<code>thoughts</code>（单列计费的思考 token）。</p>
+    <p>五个来源日志里的字段叫法不同。在已核实的来源中，Claude Code 的输入不含缓存，Gemini CLI 有总量守恒校验，Codex 的原始 <code>input_tokens</code> 包含缓存部分并在计费时扣除 <code>cached_input_tokens</code>；OpenCode 与 Antigravity 的 input 是否含缓存尚未核实，目前按不含处理。</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>来源</th>
+            <th>input</th>
+            <th>output</th>
+            <th>cache_read</th>
+            <th>cache_write</th>
+            <th>thoughts</th>
+            <th>原始 input 是否含缓存</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Claude Code</td>
+            <td><code>input_tokens</code></td>
+            <td><code>output_tokens</code></td>
+            <td><code>cache_read_input_tokens</code></td>
+            <td><code>cache_creation_input_tokens</code></td>
+            <td>该来源未区分（已含于 <code>output_tokens</code>）</td>
+            <td>否（已扣除）</td>
+          </tr>
+          <tr>
+            <td>Codex</td>
+            <td><code>input_tokens</code></td>
+            <td><code>output_tokens</code></td>
+            <td><code>cached_input_tokens</code></td>
+            <td><code>cache_write_input_tokens</code>（可选；非 0 记口径未确认）</td>
+            <td><code>reasoning_output_tokens</code>（已含于 <code>output_tokens</code>，不额外加）</td>
+            <td>是；计费时自动扣除</td>
+          </tr>
+          <tr>
+            <td>Gemini CLI</td>
+            <td><code>input</code></td>
+            <td><code>output</code></td>
+            <td><code>cached</code></td>
+            <td>该来源未区分</td>
+            <td><code>thoughts</code>（独立计费分量）</td>
+            <td>否（有总量守恒校验）</td>
+          </tr>
+          <tr>
+            <td>OpenCode</td>
+            <td><code>input</code></td>
+            <td><code>output</code></td>
+            <td><code>cache.read</code></td>
+            <td><code>cache.write</code></td>
+            <td><code>reasoning</code>（独立计费分量）</td>
+            <td>尚未核实（按不含处理）</td>
+          </tr>
+          <tr>
+            <td>Antigravity</td>
+            <td><code>1.4.2</code></td>
+            <td><code>1.4.3</code></td>
+            <td><code>1.4.5</code></td>
+            <td>该来源未区分</td>
+            <td>该来源未区分（已含于 <code>1.4.3</code>）</td>
+            <td>尚未核实（逆向字段，按不含处理）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>在 Gemini CLI 中，如果日志带非零的 <code>tool</code> token，<code>tokens</code> 会把该条记为口径未确认，不硬摊到输出里。</p>
+
+    <h2 id="cache-pricing">为什么缓存读取便宜</h2>
+    <p>命中缓存时，服务端直接复用之前算好的前缀，不用每轮重新编码整份代码和对话。各家给 <code>cache_read</code> 的单价通常只有新输入的几分之一到二十分之一，所以缓存读动辄上百万，金额却不高。</p>
+    <p>以内置官方美元表中的 <code>claude-sonnet-5.5</code> 为例：新输入 <code>$2.00 / 1M</code>，5 分钟缓存写 <code>$2.50 / 1M</code>，缓存读 <code>$0.10 / 1M</code>（新输入的 5%）。一次 10 轮、共 <code>1,000,000</code> 输入 token 的会话：</p>
+    <pre><code>无缓存：  1,000,000 input       × $2.00 / 1M = $2.00
+
+有缓存：    100,000 cache_write × $2.50 / 1M = $0.25
+        +   900,000 cache_read  × $0.10 / 1M = $0.09
+        --------------------------------------------
+        合计                                 = $0.34</code></pre>
+    <p>缓存读反映的是更低的按量 API 单价，不代表包月订阅下真省出了一笔现金。</p>
+
+    <h2 id="reference-vs-bill">参考价不等于实际账单</h2>
+    <p><strong>订阅用户：</strong>Claude Pro/Max、ChatGPT Plus 等按月付费。看板里的美元只是“如果按官网 API 单价算，这些用量大概值多少”，可在<a href="dashboard.html#brief">今日简报</a>的<strong>订阅回本</strong>里填入月费对比。</p>
+    <p><strong>代理与第三方渠道：</strong>中转、区域端点或活动折扣的单价可能与官网美元表不同。你可以在<a href="dashboard.html#core">费用账本</a>点<strong>设置单价</strong>录入自己的单价；手填价只保存在当前浏览器（<code>tk-cost-v1</code>），不会写进导出文件。</p>
+    <p><strong>同一模型在两个工具里价格不同：</strong>有的工具会单独记录 <code>cache_write</code> 或 <code>thoughts</code>，有的工具不区分，或写入了带前缀的模型名。对比两个工具前，先看费用账本里的各分量明细。</p>
+
+    <h2 id="pending-pricing">待定价与未估价</h2>
+    <p>内置官方美元参考价只匹配各家官网明确列出的精确模型名，以及 Antigravity 的 Claude 思考档位显式别名。官网没列出的变体（如 <code>gemini-4-argon-trial</code>、<code>gemini-3.8-flash-n</code>、<code>gemini-4-hydrogen-tiered-high</code>）、未公布单价的分量（如 Gemini 缓存写）、匿名报告中隐藏的模型，以及切换为 CNY 币种时，都保持<strong>待定价</strong>，绝不猜价。</p>
+    <p>待定价和口径未确认的记录照常计入总 token、调用次数与会话统计，但不折算成美元。只要范围内存在这类记录，费用账本只显示已定价小计而不给完整总额，<code>tokens outcomes</code> 也会标出 <code>unestimated_cost</code>。</p>
+    <p>运行 <code>tokens doctor</code> 可查看各工具近 30 天定价覆盖率，详见 <a href="faq.html#model-pricing">FAQ：$0 与待定价</a>。</p>
+
+    <h2 id="decisions">用这些数字做决定</h2>
+    <p>看懂构成之后，日常只需注意两件事，并在看板的四个位置核对结果。</p>
+    <ul class="feature-list">
+      <li><strong>长会话别频繁清上下文：</strong>上下文一清，缓存前缀立刻失效，后续轮次会重新按新输入和缓存写计费。</li>
+      <li><strong>关注思考档位：</strong>思考 token 按输出单价计费。以内置表中的 <code>gemini-4-neon</code> 为例，<code>output</code> 与 <code>thoughts</code> 都是 <code>$15.00 / 1M</code>，<code>input</code> 是 <code>$3.00 / 1M</code>；<code>200,000</code> 思考 token 就要 <code>$3.00</code>，相当于 <code>1,000,000</code> 新输入。简单改动换成低思考档位，能直接压低这部分支出。</li>
+      <li><strong>看命中率与回本倍数：</strong>在<a href="dashboard.html#brief">今日简报</a>查看缓存命中率、订阅回本和每 <code>$1</code> 留存行。</li>
+      <li><strong>看明细、比模型、盯额度：</strong>在<a href="dashboard.html#core">核心分析</a>查看上下文构成与费用账本，在<a href="dashboard.html#value">模型对比</a>看各模型每 <code>$1</code> 留存行，在<a href="dashboard.html#credits">额度到期追踪</a>跟踪预付美元或 token 额度。</li>
+    </ul>
+  </main>
+</div>
+
+<footer class="site-footer"><nav aria-label="页脚导航"><a href="dashboard.html">Dashboard</a><a href="faq.html">FAQ</a><a href="index.html">首页</a></nav><div>参考价取自内置官网价目表，不代表渠道实际扣费。</div></footer>
+<div id="search-modal" class="search-modal" data-search-modal aria-hidden="true"><div class="search-panel" role="dialog" aria-modal="true" aria-label="搜索文档"><div class="search-input-wrap">⌕ <input class="search-input" data-search-input aria-label="搜索文档" aria-controls="search-results" placeholder="搜索页面与主题…"></div><div id="search-results" class="search-results" data-search-results></div><div class="search-help">↑↓ 选择 · Enter 打开 · Esc 关闭</div></div></div>
+<script src="../assets/site.js" defer></script>
+</body>
+</html>
