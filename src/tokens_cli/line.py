@@ -31,8 +31,9 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 PLACEHOLDER = "tokens: —"
 WARN_ENV = "TOKENS_LINE_WARN_USD"
 FORMAT_FIELDS = frozenset({
-    "cost", "session_cost", "tokens", "top", "top_share", "delta", "age",
+    "cost", "session_cost", "tokens", "top", "top_share", "delta", "age", "unpriced",
 })
+UNPRICED_MIN_SHARE = 0.05
 SHORT_SOURCE_LABELS = {
     "claude": "Claude",
     "gemini": "Gemini",
@@ -60,6 +61,7 @@ def empty_summary():
         "top_source": None,
         "top_source_label": None,
         "top_share": None,
+        "unpriced_share": None,
         "delta_pct": None,
         "baseline_days": 0,
         "generated_at": None,
@@ -165,6 +167,28 @@ def _valid_hourly(values):
     return out
 
 
+def _price_cost_row(model_entry, parts, uncertain, part_indices, rates_table, decimal_cls):
+    """Return Decimal USD for one cost row, or None when the row is unpriced."""
+    if uncertain is True or model_entry.get("hidden"):
+        return None
+    if not isinstance(parts, list):
+        return None
+    rates = rates_table.get(model_entry.get("model"))
+    if rates is None or len(rates) != len(_COST_COMPONENTS):
+        return None
+    row_cost = decimal_cls(0)
+    for comp_idx, pos in enumerate(part_indices):
+        val = parts[pos] if 0 <= pos < len(parts) else 0
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        if val > 0:
+            rate = rates[comp_idx]
+            if rate is None:
+                return None
+            row_cost += decimal_cls(val) * rate
+    return row_cost / decimal_cls(1_000_000)
+
+
 def _compute_today_cost_and_sources(payload, today):
     from decimal import Decimal
     from . import outcomes
@@ -175,6 +199,8 @@ def _compute_today_cost_and_sources(payload, today):
     total_cost = Decimal(0)
     priced_rows = 0
     unpriced_rows = 0
+    priced_tokens = 0
+    unpriced_tokens = 0
 
     if (isinstance(cost, dict) and cost.get("schema") == 1
             and isinstance(cost.get("components"), list)
@@ -204,38 +230,24 @@ def _compute_today_cost_and_sources(payload, today):
             model_name = model_entry.get("model")
             if not isinstance(source, str) or not source or not isinstance(model_name, str):
                 continue
-            if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0:
-                source_tokens[source] = source_tokens.get(source, 0) + reported
-            if uncertain is True or model_entry.get("hidden"):
+            row_tokens = (
+                reported
+                if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0
+                else 0
+            )
+            if row_tokens > 0:
+                source_tokens[source] = source_tokens.get(source, 0) + row_tokens
+            row_usd = _price_cost_row(
+                model_entry, parts, uncertain, part_indices, rates_table, Decimal,
+            )
+            if row_usd is None:
                 unpriced_rows += 1
+                unpriced_tokens += row_tokens
                 continue
-            if not isinstance(parts, list):
-                unpriced_rows += 1
-                continue
-            rates = rates_table.get(model_name)
-            if rates is None or len(rates) != len(_COST_COMPONENTS):
-                unpriced_rows += 1
-                continue
-            row_cost = Decimal(0)
-            priceable = True
-            for comp_idx, pos in enumerate(part_indices):
-                val = parts[pos] if 0 <= pos < len(parts) else 0
-                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                    priceable = False
-                    break
-                if val > 0:
-                    rate = rates[comp_idx]
-                    if rate is None:
-                        priceable = False
-                        break
-                    row_cost += Decimal(val) * rate
-            if not priceable:
-                unpriced_rows += 1
-                continue
-            row_usd = row_cost / Decimal(1_000_000)
             total_cost += row_usd
             source_costs[source] = source_costs.get(source, Decimal(0)) + row_usd
             priced_rows += 1
+            priced_tokens += row_tokens
 
     if not source_tokens:
         for entry in payload.get("achievement_daily") or ():
@@ -254,6 +266,12 @@ def _compute_today_cost_and_sources(payload, today):
     else:
         cost_usd = 0.0
 
+    total_cost_tokens = priced_tokens + unpriced_tokens
+    unpriced_share = (
+        round(unpriced_tokens / total_cost_tokens, 4)
+        if total_cost_tokens > 0 else None
+    )
+
     top_source = None
     top_share = None
     priced_sources = [(src, val) for src, val in source_costs.items() if val > 0]
@@ -269,7 +287,7 @@ def _compute_today_cost_and_sources(payload, today):
             top_source = tok_sources[0][0]
             top_share = round(tok_sources[0][1] / tok_total, 4)
 
-    return cost_usd, top_source, top_share
+    return cost_usd, top_source, top_share, unpriced_share
 
 
 def _compute_baseline_delta(payload, today, today_tokens, clock):
@@ -367,9 +385,9 @@ def summarize_snapshot(payload, checked_at=None):
                     today_tokens = val
                 break
 
-    cost_usd, top_source, top_share = (
+    cost_usd, top_source, top_share, unpriced_share = (
         _compute_today_cost_and_sources(payload, raw_day)
-        if raw_day else (0.0, None, None)
+        if raw_day else (0.0, None, None, None)
     )
     top_source_label = _short_source_label(top_source, payload.get("source_labels"))
     clock = _parse_generated_clock(payload.get("generated"))
@@ -385,6 +403,7 @@ def summarize_snapshot(payload, checked_at=None):
         "top_source": top_source,
         "top_source_label": top_source_label,
         "top_share": top_share,
+        "unpriced_share": unpriced_share,
         "delta_pct": delta_pct,
         "baseline_days": baseline_days,
         "generated_at": generated_at,
@@ -823,6 +842,9 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
         or _short_source_label(data.get("top_source"))
     )
     top_share_val = _finite_number(data.get("top_share"))
+    unpriced_share_val = _finite_number(data.get("unpriced_share"))
+    if unpriced_share_val is not None and unpriced_share_val > 1.0:
+        unpriced_share_val = None
     delta_val = _finite_number(data.get("delta_pct"), allow_negative=True)
 
     gen_dt = _parse_iso_dt(data.get("generated_at"))
@@ -843,6 +865,7 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
         "top_share": f"{round(top_share_val * 100)}%" if top_share_val is not None else "—",
         "delta": _format_delta(delta_val),
         "age": _format_age(age_seconds),
+        "unpriced": f"{round(unpriced_share_val * 100)}%" if unpriced_share_val is not None else "—",
     }
 
     if fmt is not None:
@@ -869,6 +892,11 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
                 segments.append(values["top"])
         if delta_val is not None:
             segments.append(values["delta"])
+        if (cost_usd is not None
+                and unpriced_share_val is not None
+                and unpriced_share_val >= UNPRICED_MIN_SHARE):
+            unpriced_word = "待定价" if lang == "zh" else "unpriced"
+            segments.append(f"{values['unpriced']} {unpriced_word}")
         body = " · ".join(segments)
 
     if stale:
@@ -902,7 +930,7 @@ def _line_help_text():
         "  -h, --help         show this help message and exit\n"
         "  --port PORT        live Dashboard loopback port (default: 8765)\n"
         "  --format TEMPLATE  custom template using {cost} {session_cost} {tokens} "
-        "{top} {top_share} {delta} {age}\n"
+        "{top} {top_share} {delta} {age} {unpriced}\n"
         "  --lang {en,zh}     output language (default: TOKENS_LANG or system locale)\n"
         "  --stdin-session    read Claude Code statusLine JSON from stdin (50ms timeout)\n"
         "  --json             print raw JSON from /api/line\n"
