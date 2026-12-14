@@ -10,12 +10,13 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service"]
+            "outcomes", "line", "service", "digest"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
     "config": ".config",
     "demo": ".demo",
+    "digest": ".digest",
     "doctor": ".doctor",
     "live_dashboard": ".live_dashboard",
     "outcomes": ".outcomes",
@@ -154,7 +155,8 @@ def build_parser():
     parser.add_argument("--anonymize", action="store_true",
                         help="pseudonymize identifiers in an offline or live dashboard")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
-    parser.add_argument("--output", metavar="DIR", help="output directory (default: ./out)")
+    parser.add_argument("--output", metavar="PATH",
+                        help="output directory (default: ./out); with digest, a Markdown file")
     parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
     parser.add_argument("--lang", choices=lang_module.SUPPORTED,
                         help="terminal and static HTML language (en or zh; default: system locale)")
@@ -165,6 +167,10 @@ def build_parser():
                         help="with doctor, quota, outcomes, or line, print machine-readable JSON")
     parser.add_argument("--format", metavar="TEMPLATE",
                         help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
+    parser.add_argument("--day", action="store_true",
+                        help="with digest, report only today")
+    parser.add_argument("--copy", action="store_true",
+                        help="with digest, copy the Markdown to the clipboard")
     parser.add_argument("--interval", type=_positive_float, default=300.0,
                         help="live Dashboard check interval in seconds (default: 300)")
     parser.add_argument("--port", type=_port, default=8765,
@@ -321,7 +327,7 @@ def _date(value, flag, parser, today=None):
 
 
 def _configure(args, parser):
-    if args.output:
+    if args.output and args.range != "digest":
         config.set_output_dir(args.output)
     if args.timezone:
         try:
@@ -342,15 +348,19 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest")
     ):
-        parser.error("--anonymize requires dashboard, demo, or serve mode")
+        parser.error("--anonymize requires dashboard, demo, serve, or digest mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.format is not None and args.range != "line":
         parser.error("--format requires line mode")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line")):
         parser.error("--json requires doctor, quota, outcomes, or line")
+    if args.day and args.range != "digest":
+        parser.error("--day requires digest mode")
+    if args.copy and args.range != "digest":
+        parser.error("--copy requires digest mode")
 
 
 def _open_generated(path):
@@ -363,7 +373,22 @@ def _open_generated(path):
         print(f"Could not open the browser automatically. Open this file: {path}", file=sys.stderr)
 
 
-def _no_records_message(sources):
+def _no_records_message(sources, lang="en"):
+    if lang == "zh":
+        print("未找到受支持的 token 日志。", file=sys.stderr)
+        for source in sources:
+            registered = source_registry.BY_NAME.get(source)
+            print(f"  {source}: {registered.root() if registered else '未知来源'}",
+                  file=sys.stderr)
+        print(
+            "请运行 `tokens doctor`（源码检出可用 `./run doctor`）逐项检查来源。",
+            file=sys.stderr,
+        )
+        print(
+            "也可以运行 `tokens demo --open`（或 `./run demo --open`）体验离线合成示例。",
+            file=sys.stderr,
+        )
+        return
     print("No supported token logs were found.", file=sys.stderr)
     for source in sources:
         registered = source_registry.BY_NAME.get(source)
@@ -413,7 +438,7 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range != "demo":
+    if discovery_text and not args.json and args.range not in ("demo", "digest"):
         print(discovery_text, flush=True)
 
     if args.range == "doctor":
@@ -540,6 +565,9 @@ def main(argv=None):
         finally:
             server.server_close()
         return 0
+
+    if args.range == "digest":
+        return digest.run(args, selected_sources, args.lang)
 
     if args.range == "outcomes":
         if not selected_sources:
