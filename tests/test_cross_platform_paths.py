@@ -6,57 +6,67 @@ archive-only discovery rule.
 """
 from tests import _hermetic  # noqa: F401
 
+import io
 import ntpath
 import os
 from contextlib import ExitStack
 import posixpath
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from tokens_cli import config, doctor, sources
+from tokens_cli import config, doctor, readers, sources
 
 
 class _PathCase(unittest.TestCase):
-    def resolve(self, func, pathmod, home, env=None):
-        with mock.patch.object(config.os, "path", pathmod):
-            return func(env=env or {}, home=home)
+    def resolve(self, func, pathmod, home, env=None, platform=None):
+        with ExitStack() as stack:
+            if platform is not None:
+                stack.enter_context(mock.patch.object(sys, "platform", platform))
+            stack.enter_context(mock.patch.object(config.os, "path", pathmod))
+            if env is None:
+                stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+                stack.enter_context(
+                    mock.patch.object(pathmod, "expanduser", return_value=home))
+                return func()
+            return func(env=env, home=home)
 
 
 class ResolverTests(_PathCase):
     def test_defaults_on_three_platforms(self):
         cases = (
-            (posixpath, "/Users/tester",
-             "/Users/tester/.claude/projects",
-             "/Users/tester/.codex/sessions",
-             "/Users/tester/.codex/archived_sessions",
-             "/Users/tester/.gemini/tmp",
-             "/Users/tester/.local/share/opencode/opencode.db"),
-            (posixpath, "/home/tester",
+            ("darwin", posixpath, "/mac-home/tester",
+             "/mac-home/tester/.claude/projects",
+             "/mac-home/tester/.codex/sessions",
+             "/mac-home/tester/.codex/archived_sessions",
+             "/mac-home/tester/.gemini/tmp",
+             "/mac-home/tester/.local/share/opencode/opencode.db"),
+            ("linux", posixpath, "/home/tester",
              "/home/tester/.claude/projects",
              "/home/tester/.codex/sessions",
              "/home/tester/.codex/archived_sessions",
              "/home/tester/.gemini/tmp",
              "/home/tester/.local/share/opencode/opencode.db"),
-            (ntpath, "C:\\Users\\tester",
+            ("win32", ntpath, "C:\\Users\\tester",
              "C:\\Users\\tester\\.claude\\projects",
              "C:\\Users\\tester\\.codex\\sessions",
              "C:\\Users\\tester\\.codex\\archived_sessions",
              "C:\\Users\\tester\\.gemini\\tmp",
              "C:\\Users\\tester\\.local\\share\\opencode\\opencode.db"),
         )
-        for pathmod, home, claude, sessions, archived, gemini, opencode in cases:
-            with self.subTest(home=home):
+        for platform, pathmod, home, claude, sessions, archived, gemini, opencode in cases:
+            with self.subTest(platform=platform, home=home):
                 self.assertEqual(claude, self.resolve(
-                    config.resolve_claude_projects, pathmod, home))
+                    config.resolve_claude_projects, pathmod, home, platform=platform))
                 self.assertEqual(sessions, self.resolve(
-                    config.resolve_codex_sessions, pathmod, home))
+                    config.resolve_codex_sessions, pathmod, home, platform=platform))
                 self.assertEqual(archived, self.resolve(
-                    config.resolve_codex_archived_sessions, pathmod, home))
+                    config.resolve_codex_archived_sessions, pathmod, home, platform=platform))
                 self.assertEqual(gemini, self.resolve(
-                    config.resolve_gemini_tmp, pathmod, home))
+                    config.resolve_gemini_tmp, pathmod, home, platform=platform))
                 self.assertEqual(opencode, self.resolve(
-                    config.resolve_opencode_db, pathmod, home))
+                    config.resolve_opencode_db, pathmod, home, platform=platform))
 
     def test_official_environment_variables(self):
         env = {
@@ -88,11 +98,71 @@ class ResolverTests(_PathCase):
             "/home/u/.codex/sessions",
             self.resolve(config.resolve_codex_sessions, posixpath, "/home/u", env))
         self.assertEqual(
+            "/home/u/.codex/archived_sessions",
+            self.resolve(config.resolve_codex_archived_sessions, posixpath, "/home/u", env))
+        self.assertEqual(
             "/home/u/.gemini/tmp",
             self.resolve(config.resolve_gemini_tmp, posixpath, "/home/u", env))
         self.assertEqual(
             "/home/u/.local/share/opencode/opencode.db",
             self.resolve(config.resolve_opencode_db, posixpath, "/home/u", env))
+
+    def test_missing_and_relative_env_paths_do_not_error_or_scan_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Populate a fake default home to ensure env overrides never fall
+            # back to scanning default directories when their target is absent.
+            default_home = os.path.join(tmp, "default-home")
+            os.makedirs(os.path.join(default_home, ".claude", "projects"))
+            os.makedirs(os.path.join(default_home, ".codex", "sessions"))
+            os.makedirs(os.path.join(default_home, ".gemini", "tmp"))
+            opencode_dir = os.path.join(default_home, ".local", "share", "opencode")
+            os.makedirs(opencode_dir)
+            with open(os.path.join(opencode_dir, "opencode.db"), "wb") as fh:
+                fh.write(b"")
+
+            for label, env in (
+                ("missing", {
+                    "CLAUDE_CONFIG_DIR": os.path.join(tmp, "no-claude"),
+                    "CODEX_HOME": os.path.join(tmp, "no-codex"),
+                    "GEMINI_CLI_HOME": os.path.join(tmp, "no-gemini"),
+                    "OPENCODE_DB": os.path.join(tmp, "no-opencode.db"),
+                }),
+                ("relative", {
+                    "CLAUDE_CONFIG_DIR": "rel-missing-claude",
+                    "CODEX_HOME": "rel-missing-codex",
+                    "GEMINI_CLI_HOME": "rel-missing-gemini",
+                    "OPENCODE_DB": "rel-missing-opencode.db",
+                }),
+            ):
+                with self.subTest(case=label):
+                    claude = config.resolve_claude_projects(env=env, home=default_home)
+                    codex = config.resolve_codex_sessions(env=env, home=default_home)
+                    archived = config.resolve_codex_archived_sessions(env=env, home=default_home)
+                    gemini = config.resolve_gemini_tmp(env=env, home=default_home)
+                    opencode = config.resolve_opencode_db(env=env, home=default_home)
+                    with mock.patch.multiple(
+                        config,
+                        CLAUDE_PROJECTS=claude,
+                        CODEX_SESSIONS=codex,
+                        CODEX_ARCHIVED_SESSIONS=archived,
+                        GEMINI_TMP=gemini,
+                        OPENCODE_DB=opencode,
+                    ), mock.patch.dict(
+                        os.environ, {"TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag")}
+                    ):
+                        detected, skipped = sources.detect()
+                        self.assertEqual([], detected)
+                        self.assertEqual(
+                            {"claude", "gemini", "codex", "opencode", "antigravity"},
+                            {row["name"] for row in skipped},
+                        )
+                        self.assertEqual([], readers.claude_files())
+                        self.assertEqual([], readers.codex_files())
+                        self.assertEqual([], readers.gemini_files())
+                        self.assertEqual([], readers.opencode_files())
+                        report = doctor.collect(["claude", "codex", "gemini", "opencode"])
+                        self.assertTrue(all(not row["exists"] for row in report["sources"]))
+                        self.assertTrue(all(row["files"] == 0 for row in report["sources"]))
 
     def test_xdg_and_opencode_db_rules(self):
         home = "/home/u"
@@ -159,6 +229,9 @@ class CodexArchiveDiscoveryTests(unittest.TestCase):
             missing = os.path.join(tmp, "missing-sessions")
             archived = os.path.join(tmp, "archived_sessions")
             os.makedirs(archived)
+            rollout = os.path.join(archived, "rollout-archived.jsonl")
+            with open(rollout, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
             with mock.patch.object(config, "CODEX_SESSIONS", missing), \
                     mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", archived), \
                     self._isolate_other_sources(tmp):
@@ -170,11 +243,21 @@ class CodexArchiveDiscoveryTests(unittest.TestCase):
                 report = doctor.collect(["codex"])
                 row = report["sources"][0]
                 self.assertTrue(row["exists"])
+                self.assertEqual(archived, row["root"])
                 self.assertIn(archived, row["roots"])
+                self.assertEqual(1, row["files"])
+                self.assertEqual(1, row["readable"])
                 discovery = {item["source"]: item
                              for item in report["discovery"]}
                 self.assertTrue(discovery["codex"]["exists"])
                 self.assertTrue(discovery["codex"]["readable"])
+                self.assertEqual(archived, discovery["codex"]["root"])
+                self.assertEqual(1, discovery["codex"]["files"])
+
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out):
+                    doctor.print_report(report)
+                self.assertIn(archived, out.getvalue())
 
     def test_unreadable_archive_is_reported_unreadable(self):
         with tempfile.TemporaryDirectory() as tmp:
