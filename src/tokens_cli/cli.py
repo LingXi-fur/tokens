@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line"]
+            "outcomes", "line", "service"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -24,6 +24,7 @@ _LAZY_MODULES = {
     "report_dashboard": ".report_dashboard",
     "report_html": ".report_html",
     "report_term": ".report_term",
+    "service": ".service",
     "source_registry": ".sources",
 }
 
@@ -60,15 +61,14 @@ def _ensure_cli_imports():
         __getattr__("open_url")
 
 
-def _is_line_argv(raw_argv):
-    """Return True when argv invokes the fast-path `tokens line` command."""
+def _first_positional(raw_argv):
     i = 0
     n = len(raw_argv)
     first_positional = None
     while i < n:
         tok = raw_argv[i]
         if tok == "--version":
-            return False
+            return None
         if tok == "--":
             if i + 1 < n and first_positional is None:
                 first_positional = raw_argv[i + 1]
@@ -82,7 +82,17 @@ def _is_line_argv(raw_argv):
         if first_positional is None:
             first_positional = tok
         i += 1
-    return first_positional == "line"
+    return first_positional
+
+
+def _is_line_argv(raw_argv):
+    """Return True when argv invokes the fast-path `tokens line` command."""
+    return _first_positional(raw_argv) == "line"
+
+
+def _is_service_argv(raw_argv):
+    """Return True when argv invokes the `tokens service` subcommand."""
+    return _first_positional(raw_argv) == "service"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -376,6 +386,9 @@ def main(argv=None):
     if _is_line_argv(raw_argv):
         from . import line as line_module
         return line_module.run_cli(raw_argv)
+    if _is_service_argv(raw_argv):
+        service_module = globals().get("service") or __getattr__("service")
+        return service_module.run_cli(raw_argv)
     _ensure_cli_imports()
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -392,6 +405,10 @@ def main(argv=None):
         if args.lang:
             line_argv += ["--lang", args.lang]
         return line_module.run_cli(line_argv)
+    if args.range == "service":
+        # Abbreviated flags such as `--la zh service` miss the fast path above;
+        # `tokens service` must still never fall back to scanning logs.
+        return service.run_cli(raw_argv)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
