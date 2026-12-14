@@ -38,12 +38,26 @@ REASON_MISSING_RATE = "missing_component"
 REASON_UNVERIFIABLE = "unverifiable_billing"
 
 
+def _active_root(source, roots):
+    """Primary root to display: prefer an existing readable root, then existing."""
+    check = os.path.isfile if source.root_kind == "file" else os.path.isdir
+    first_existing = None
+    for candidate in roots:
+        if not check(candidate):
+            continue
+        if os.access(candidate, os.R_OK):
+            return candidate
+        if first_existing is None:
+            first_existing = candidate
+    return first_existing if first_existing is not None else source.root()
+
+
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
     for source in selected:
         files_fn, _ = readers.SOURCES[source]
-        root = source_registry.BY_NAME[source].root()
+        entry = source_registry.BY_NAME[source]
         error = None
         try:
             files = files_fn()
@@ -52,8 +66,8 @@ def collect(sources=None):
         except OSError:
             files, error = [], "discovery_failed"
         readable = sum(os.path.isfile(path) and os.access(path, os.R_OK) for path in files)
-        exists, _source_readable, source_roots = source_registry.source_presence(
-            source_registry.BY_NAME[source])
+        exists, _source_readable, source_roots = source_registry.source_presence(entry)
+        root = _active_root(entry, source_roots)
         source_rows.append({
             "source": source,
             "root": root,
@@ -81,8 +95,8 @@ def collect(sources=None):
 def _discovery_rows():
     rows = []
     for source in source_registry.SOURCES:
-        root = source.root()
         exists, readable, roots = source_registry.source_presence(source)
+        root = _active_root(source, roots)
         files = 0
         if exists:
             try:
