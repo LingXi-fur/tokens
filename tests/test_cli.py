@@ -835,8 +835,287 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn("RPROMPT", text)
                 self.assertIn("status-right", text)
                 self.assertIn('"statusLine"', text)
-                self.assertIn('"command": "tokens line"', text)
+                self.assertIn('"command": "tokens line --stdin-session"', text)
+                self.assertIn("--stdin-session", text)
+                self.assertIn("{session_cost}", text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
+
+    def test_stdin_session_tty_empty_timeout_bad_json_never_block_or_error(self):
+        import os
+        import time
+
+        class FakeTTY:
+            def isatty(self):
+                return True
+
+            def read(self, *args):
+                raise AssertionError("must not read from a TTY")
+
+        # 1. TTY: immediately returns None without reading.
+        t0 = time.monotonic()
+        self.assertIsNone(line.read_stdin_session(FakeTTY()))
+        self.assertLess(time.monotonic() - t0, 0.05)
+
+        # 2. Empty stream & invalid JSON shapes: immediately returns None.
+        for raw in ("", "   \n", "{bad json", "[1,2,3]", "null", "42", "{}"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(line.read_stdin_session(io.StringIO(raw)))
+
+        # 3. Stalled real OS pipe with no data: gives up within ~50ms.
+        r_fd, w_fd = os.pipe()
+        try:
+            with os.fdopen(r_fd, "rb", buffering=0) as reader:
+                t0 = time.monotonic()
+                result = line.read_stdin_session(reader, timeout=0.05)
+                elapsed = time.monotonic() - t0
+            self.assertIsNone(result)
+            self.assertGreaterEqual(elapsed, 0.03)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            os.close(w_fd)
+
+        # 4. Partial JSON on an open pipe that never closes: gives up within ~50ms.
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, b'{"session_id": "abc"')
+            with os.fdopen(r_fd, "rb", buffering=0) as reader:
+                t0 = time.monotonic()
+                result = line.read_stdin_session(reader, timeout=0.05)
+                elapsed = time.monotonic() - t0
+            self.assertIsNone(result)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            os.close(w_fd)
+
+    def test_session_format_chinese_english_and_custom_placeholder(self):
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with_session = self._sample_data(
+            cost_usd=63.57,
+            top_share=0.70,
+            delta_pct=None,
+            session_cost_usd=1.20,
+            session_cost_source="claude_code",
+        )
+        self.assertEqual(
+            "本会话 $1.20 · 今日 $63.57 · Claude 70%",
+            line.format_line(with_session, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "session $1.20 · today $63.57 · Claude 70%",
+            line.format_line(with_session, lang="en", now=now, warn_usd=""),
+        )
+
+        with_delta = dict(with_session, delta_pct=-13.0)
+        self.assertEqual(
+            "本会话 $1.20 · 今日 $63.57 · Claude 70% · ↓13%",
+            line.format_line(with_delta, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "session $1.20 · today $63.57 · Claude 70% · ↓13%",
+            line.format_line(with_delta, lang="en", now=now, warn_usd=""),
+        )
+
+        # Custom --format {session_cost}
+        self.assertEqual(
+            "$1.20 / $63.57",
+            line.format_line(with_session, fmt="{session_cost} / {cost}", now=now, warn_usd=""),
+        )
+        tiny = dict(with_session, session_cost_usd=0.004)
+        self.assertEqual(
+            "<$0.01",
+            line.format_line(tiny, fmt="{session_cost}", now=now, warn_usd=""),
+        )
+        no_session = self._sample_data(cost_usd=63.57, top_share=0.70, delta_pct=-13.0)
+        self.assertEqual(
+            "—",
+            line.format_line(no_session, fmt="{session_cost}", now=now, warn_usd=""),
+        )
+        # Without session data, default output is completely unchanged.
+        self.assertEqual(
+            "$63.57 今日 · Claude 70% · ↓13%",
+            line.format_line(no_session, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$63.57 today · Claude 70% · ↓13%",
+            line.format_line(no_session, lang="en", now=now, warn_usd=""),
+        )
+
+    def test_stdin_session_prefers_claude_cost_and_never_reads_transcript_path(self):
+        import os
+        import threading
+        from datetime import timezone
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        fresh_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sample = self._sample_data(
+            cost_usd=63.57, top_share=0.70, delta_pct=None, generated_at=fresh_ts,
+        )
+        encoded = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        seen_paths = []
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        stdin_payload = json.dumps({
+            "session_id": "420c9207-5fd1-4456-abd0-e14456ee16ba",
+            "transcript_path": "/definitely/must/not/be/opened.jsonl",
+            "cost": {"total_cost_usd": 1.20},
+        })
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}), \
+                    mock.patch("builtins.open", side_effect=AssertionError("must never open transcript_path")):
+                stdout_zh = io.StringIO()
+                with mock.patch("sys.stdout", stdout_zh), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("本会话 $1.20 · 今日 $63.57 · Claude 70%", stdout_zh.getvalue().strip())
+
+                stdout_en = io.StringIO()
+                with mock.patch("sys.stdout", stdout_en), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "en", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("session $1.20 · today $63.57 · Claude 70%", stdout_en.getvalue().strip())
+
+                stdout_json = io.StringIO()
+                with mock.patch("sys.stdout", stdout_json), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--stdin-session", "--json"])
+                self.assertEqual(0, rc)
+                parsed = json.loads(stdout_json.getvalue())
+                self.assertAlmostEqual(1.20, parsed["session_cost_usd"], places=4)
+                self.assertEqual("claude_code", parsed["session_cost_source"])
+
+                stdout_fmt = io.StringIO()
+                with mock.patch("sys.stdout", stdout_fmt), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main([
+                        "line", "--port", str(server.server_port),
+                        "--stdin-session", "--format", "{session_cost}",
+                    ])
+                self.assertEqual(0, rc)
+                self.assertEqual("$1.20", stdout_fmt.getvalue().strip())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        # Since Claude Code already reported total_cost_usd, no ?session= query was needed.
+        self.assertTrue(all(p == "/api/line" for p in seen_paths), seen_paths)
+
+    def test_stdin_session_id_only_queries_endpoint_and_ignores_invalid_ids(self):
+        import os
+        import threading
+        from datetime import timezone
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen_paths = []
+        fresh_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        base = self._sample_data(
+            cost_usd=10.0, top_share=0.5, delta_pct=None, generated_at=fresh_ts,
+        )
+
+        class SessionHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_paths.append(self.path)
+                payload = dict(base)
+                if self.path == "/api/line?session=sess_ok-1.0":
+                    payload["session_cost_usd"] = 2.50
+                    payload["session_cost_source"] = "tokens"
+                elif self.path.startswith("/api/line?session="):
+                    payload["session_cost_usd"] = None
+                    payload["session_cost_source"] = None
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SessionHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}):
+                # Valid session_id without cost -> queries /api/line?session=sess_ok-1.0
+                stdout = io.StringIO()
+                stdin_data = json.dumps({"session_id": "sess_ok-1.0"})
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(stdin_data)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("本会话 $2.50 · 今日 $10.00 · Claude 50%", stdout.getvalue().strip())
+                self.assertEqual("/api/line?session=sess_ok-1.0", seen_paths[-1])
+
+                # Unknown session_id -> server returns null -> omits session segment
+                stdout = io.StringIO()
+                stdin_unknown = json.dumps({"session_id": "sess-missing"})
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(stdin_unknown)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("$10.00 今日 · Claude 50%", stdout.getvalue().strip())
+                self.assertEqual("/api/line?session=sess-missing", seen_paths[-1])
+
+                # Invalid session IDs are ignored client-side (no ?session= sent at all)
+                invalid_ids = [
+                    "",
+                    "..",
+                    ".",
+                    "../etc/passwd",
+                    "bad/slash",
+                    "bad space",
+                    "bad?query=1",
+                    "bad\nnewline",
+                    "x" * 129,
+                    12345,
+                ]
+                for bad_id in invalid_ids:
+                    with self.subTest(bad_id=bad_id):
+                        stdout = io.StringIO()
+                        raw = json.dumps({"session_id": bad_id})
+                        with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(raw)):
+                            rc = cli.main(["line", "--port", str(server.server_port), "--lang", "en", "--stdin-session"])
+                        self.assertEqual(0, rc)
+                        self.assertEqual("$10.00 today · Claude 50%", stdout.getvalue().strip())
+                        self.assertEqual("/api/line", seen_paths[-1])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_stdin_session_fast_path_never_imports_heavy_modules(self):
+        import os
+        import subprocess
+
+        port = self._closed_port()
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            f"rc = cli.main(['line', '--port', '{port}', '--lang', 'en', '--stdin-session']); "
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.live_dashboard', 'tokens_cli.doctor', 'tokens_cli.quota') "
+            "if m in sys.modules]; "
+            "assert rc == 0 and not heavy, (rc, heavy)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            input='{"session_id":"sess-1","cost":{"total_cost_usd":1.5}}',
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual("tokens: —", proc.stdout.strip())
 
 
 class RelativeDateTests(unittest.TestCase):
