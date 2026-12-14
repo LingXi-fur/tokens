@@ -1,0 +1,878 @@
+"""Bilingual i18n parity gate for Python text tables and the offline Dashboard."""
+from tests import _hermetic  # noqa: F401
+
+import importlib
+import pkgutil
+import re
+import string
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest import mock
+
+import tokens_cli
+from tokens_cli import dashboard_wire, demo, report_dashboard
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover
+    sync_playwright = None
+
+
+CJK_RE = re.compile(r"[\u3400-\u9fff]")
+EN_PROSE_WORD_RE = re.compile(r"(?<![A-Za-z0-9_/-])[A-Za-z]{2,}(?![A-Za-z0-9_/-])")
+_FORMATTER = string.Formatter()
+
+# Synthetic Chinese project name injected into the Dashboard test fixture so
+# user-owned Chinese identifiers are exercised against the whitelist without
+# masking untranslated Chinese UI labels around them.
+SYNTHETIC_ZH_PROJECT = "中文演示项目"
+
+# Whitelist for English values inside Python language tables (qualified_key -> reason).
+PYTHON_EN_CJK_WHITELIST: dict[str, str] = {}
+
+# Whitelist for exact UI controls that intentionally display Chinese text in English mode.
+DASHBOARD_EN_CONTROL_WHITELIST: dict[tuple[str, str, str], str] = {
+    ("text", "button#lang-btn", "中文"): (
+        "Language toggle button intentionally shows '中文' in English mode so "
+        "Chinese-speaking users can switch back."
+    ),
+}
+
+# Whitelist for synthetic fixture data tokens (stripped before checking residual CJK,
+# so surrounding UI text like '项目 · synthetic/中文演示项目' still fails on '项目').
+DASHBOARD_EN_DATA_WHITELIST: dict[str, str] = {
+    SYNTHETIC_ZH_PROJECT: (
+        "Synthetic fixture project name in Chinese; represents user-owned cwd "
+        "data that the dashboard must preserve verbatim."
+    ),
+}
+
+# Whitelist for intentional English-only product/technical terms in Chinese mode
+# (coarse reverse check for >= 3-word pure-English UI sentences).
+DASHBOARD_ZH_ENGLISH_WHITELIST: dict[str, str] = {
+    "antigravity · claude · codex · gemini · opencode": (
+        "Tool source identifiers joined by middle dots."
+    ),
+}
+
+
+def discover_python_i18n_tables():
+    """Auto-discover language-grouped dicts across all tokens_cli modules."""
+    discovered = []
+    seen_ids = set()
+    package_modules = sorted(
+        pkgutil.walk_packages(tokens_cli.__path__, tokens_cli.__name__ + "."),
+        key=lambda info: info.name,
+    )
+    for mod_info in package_modules:
+        module = importlib.import_module(mod_info.name)
+        for attr_name, value in sorted(vars(module).items()):
+            if not isinstance(value, dict) or not value:
+                continue
+            keys = set(value.keys())
+            if not (keys <= {"zh", "en"}):
+                continue
+            if id(value) in seen_ids:
+                continue
+            seen_ids.add(id(value))
+            discovered.append((f"{mod_info.name}.{attr_name}", value))
+    return discovered
+
+
+def extract_placeholders(template: str):
+    """Return a normalized multiset/set signature of format placeholders."""
+    named = set()
+    positional = 0
+    for _literal, field_name, _format_spec, _conversion in _FORMATTER.parse(template):
+        if field_name is None:
+            continue
+        if field_name == "":
+            positional += 1
+        else:
+            root = field_name.split(".", 1)[0].split("[", 1)[0]
+            named.add(root)
+    return named, positional
+
+
+def iter_en_strings(value, path: str):
+    """Yield (path, text) for every string nested inside an English table value."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for key, item in sorted(value.items(), key=lambda kv: str(kv[0])):
+            yield from iter_en_strings(item, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            yield from iter_en_strings(item, f"{path}[{idx}]")
+
+
+class PythonI18nParityTests(unittest.TestCase):
+    """Static parity checks across all auto-discovered Python zh/en tables."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tables = discover_python_i18n_tables()
+
+    def test_discovers_language_tables(self):
+        names = {name for name, _ in self.tables}
+        self.assertGreaterEqual(len(names), 5, f"Expected >=5 language tables, found: {sorted(names)}")
+        for expected_module in (
+            "tokens_cli.doctor.",
+            "tokens_cli.outcomes.",
+            "tokens_cli.quota.",
+            "tokens_cli.report_html.",
+            "tokens_cli.report_term.",
+        ):
+            self.assertTrue(
+                any(name.startswith(expected_module) for name in names),
+                f"Expected at least one language table in {expected_module[:-1]}",
+            )
+
+    def _assert_dict_parity(self, table_name: str, zh_val, en_val):
+        self.assertEqual(
+            isinstance(zh_val, dict),
+            isinstance(en_val, dict),
+            f"{table_name}: structural mismatch between zh ({type(zh_val).__name__}) and en ({type(en_val).__name__})",
+        )
+        if not isinstance(zh_val, dict):
+            return
+        zh_keys = set(zh_val.keys())
+        en_keys = set(en_val.keys())
+        missing_in_en = sorted(zh_keys - en_keys)
+        missing_in_zh = sorted(en_keys - zh_keys)
+        self.assertEqual(
+            zh_keys,
+            en_keys,
+            f"{table_name}: zh/en key mismatch (missing_in_en={missing_in_en}, missing_in_zh={missing_in_zh})",
+        )
+        for key in sorted(zh_keys):
+            self._assert_dict_parity(f"{table_name}.{key}", zh_val[key], en_val[key])
+
+    def test_zh_and_en_keys_match(self):
+        for table_name, table in self.tables:
+            with self.subTest(table=table_name):
+                self.assertEqual(
+                    {"zh", "en"},
+                    set(table.keys()),
+                    f"{table_name}: must define both 'zh' and 'en' groups",
+                )
+                self._assert_dict_parity(table_name, table["zh"], table["en"])
+
+    def _assert_placeholders(self, table_name: str, zh_val, en_val):
+        if isinstance(zh_val, dict) and isinstance(en_val, dict):
+            for key in sorted(set(zh_val.keys()) & set(en_val.keys())):
+                self._assert_placeholders(f"{table_name}.{key}", zh_val[key], en_val[key])
+            return
+        if isinstance(zh_val, str) and isinstance(en_val, str):
+            zh_ph = extract_placeholders(zh_val)
+            en_ph = extract_placeholders(en_val)
+            self.assertEqual(
+                zh_ph,
+                en_ph,
+                f"{table_name}: placeholder mismatch zh={zh_ph} vs en={en_ph} "
+                f"(zh={zh_val!r}, en={en_val!r})",
+            )
+
+    def test_format_placeholders_match(self):
+        for table_name, table in self.tables:
+            if "zh" not in table or "en" not in table:
+                continue
+            with self.subTest(table=table_name):
+                self._assert_placeholders(table_name, table["zh"], table["en"])
+
+    def test_english_values_have_no_cjk(self):
+        leaks = []
+        for table_name, table in self.tables:
+            if "en" not in table:
+                continue
+            for path, text in iter_en_strings(table["en"], f"{table_name}.en"):
+                if path in PYTHON_EN_CJK_WHITELIST:
+                    continue
+                if CJK_RE.search(text):
+                    leaks.append((path, text))
+        self.assertEqual([], leaks, f"CJK characters found in Python 'en' text tables: {leaks}")
+
+
+def _build_synthetic_dashboard_payload():
+    """Build a deterministic synthetic payload that activates every major dashboard panel."""
+    today = date(2026, 7, 2)
+    bundle = demo.build_demo(today=today, sources=list(demo.DEMO_SOURCES))
+    records = list(bundle["records"])
+    # Include one record whose cwd carries a Chinese project name to exercise
+    # the synthetic-data whitelist.
+    sample = dict(records[-1])
+    sample["cwd"] = f"/synthetic/{SYNTHETIC_ZH_PROJECT}"
+    records.append(sample)
+
+    with mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}), \
+         mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value=""), \
+         mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}):
+        payload = report_dashboard.build_payload(
+            records,
+            since=bundle["since"],
+            until=bundle["until"],
+            sources=bundle["sources"],
+            generated_at=bundle["generated_at"],
+            session_titles=bundle["session_titles"],
+            include_quota=False,
+        )
+
+    payload["request_models"] = [
+        {
+            "source": "claude",
+            "request": "claude-sonnet-4-5-req",
+            "model": "claude-sonnet-4-5",
+            "calls": 12,
+            "total": 120000,
+        },
+        {
+            "source": "codex",
+            "request": "gpt-5-codex-req",
+            "model": "gpt-5-codex",
+            "calls": 8,
+            "total": 80000,
+        },
+    ]
+    payload["outcomes"] = {
+        "schema": 3,
+        "status": "ok",
+        "reasons": {},
+        "range": {"since": bundle["since"], "until": bundle["until"]},
+        "totals": {
+            "sessions": 18,
+            "tokens": 5000000,
+            "cost": 24.5,
+            "commits": 14,
+            "no_session_commits": 1,
+            "sessions_without_commits": 3,
+            "no_repo_sessions": 2,
+            "added": 1200,
+            "deleted": 300,
+            "files": 25,
+            "surviving": 980,
+            "settled_cost": 20.0,
+            "rework_tax": 2.4,
+            "retained_per_dollar": 49.0,
+            "retained_per_dollar_settled": 49.0,
+            "cost_per_commit": 1.75,
+        },
+        "days": [
+            {"day": "2026-07-01", "commits": 4, "added": 300, "surviving": 260},
+            {"day": "2026-07-02", "commits": 3, "added": 200, "surviving": 0},
+        ],
+        "projects": [],
+        "models": [
+            {
+                "model": "claude-sonnet-4-5",
+                "sessions": 8,
+                "cost": 12.0,
+                "settled_cost": 10.0,
+                "commits": 6.0,
+                "added": 500.0,
+                "surviving": 420.0,
+                "pending_added": 50.0,
+                "retained_per_dollar": 42.0,
+                "rework_tax": 0.9,
+                "low_sample": False,
+                "aliases": ["claude-sonnet-4.5"],
+            },
+            {
+                "model": "gpt-5-codex",
+                "sessions": 6,
+                "cost": 8.0,
+                "settled_cost": 7.0,
+                "commits": 5.0,
+                "added": 400.0,
+                "surviving": 330.0,
+                "pending_added": 30.0,
+                "retained_per_dollar": 47.1,
+                "rework_tax": 0.7,
+                "low_sample": False,
+                "aliases": [],
+            },
+            {
+                "model": "gemini-2.5-pro",
+                "sessions": 2,
+                "cost": 2.0,
+                "settled_cost": 1.5,
+                "commits": 1.0,
+                "added": 100.0,
+                "surviving": 80.0,
+                "pending_added": 10.0,
+                "retained_per_dollar": 53.3,
+                "rework_tax": 0.2,
+                "low_sample": True,
+                "aliases": [],
+            },
+        ],
+        "sources": [
+            {
+                "source": "claude",
+                "sessions": 8,
+                "cost": 12.0,
+                "settled_cost": 10.0,
+                "commits": 6.0,
+                "added": 500.0,
+                "surviving": 420.0,
+                "pending_added": 50.0,
+                "retained_per_dollar": 42.0,
+                "rework_tax": 0.9,
+                "low_sample": False,
+            },
+            {
+                "source": "codex",
+                "sessions": 6,
+                "cost": 8.0,
+                "settled_cost": 7.0,
+                "commits": 5.0,
+                "added": 400.0,
+                "surviving": 330.0,
+                "pending_added": 30.0,
+                "retained_per_dollar": 47.1,
+                "rework_tax": 0.7,
+                "low_sample": False,
+            },
+        ],
+        "tasks": {
+            "available": True,
+            "loading": False,
+            "agents": [
+                {
+                    "agent": "claude-code",
+                    "tasks": 5,
+                    "merged_tasks": 5,
+                    "avg_cost_merged": 1.2,
+                    "median_cost_merged": 1.1,
+                    "rework_rate": 0.2,
+                    "avg_rework": 0.4,
+                    "avg_tokens": 20000,
+                    "unmatched_tasks": 0,
+                },
+                {
+                    "agent": "codex",
+                    "tasks": 4,
+                    "merged_tasks": 3,
+                    "avg_cost_merged": 2.4,
+                    "median_cost_merged": 2.0,
+                    "rework_rate": 0.5,
+                    "avg_rework": 1.2,
+                    "avg_tokens": 30000,
+                    "unmatched_tasks": 1,
+                },
+            ],
+            "top_tasks": [
+                {
+                    "id": "t-1",
+                    "title": "Refactor parser pipeline",
+                    "agent": "claude-code",
+                    "cost": 1.8,
+                    "tokens": 25000,
+                    "merged": True,
+                    "rework_count": 0,
+                },
+                {
+                    "id": "t-2",
+                    "title": "Audit attribution flow",
+                    "agent": "codex",
+                    "cost": 3.5,
+                    "tokens": 42000,
+                    "merged": True,
+                    "rework_count": 2,
+                },
+            ],
+            "evidence": {"worktree": 6, "command": 2, "time_window": 1},
+        },
+        "no_commit_sessions": [],
+        "no_repo_sessions": [],
+    }
+    payload["quota"] = {
+        "generated_at": "2026-07-02T12:00:00+08:00",
+        "codex": [
+            {
+                "plan": "plus",
+                "limit": "codex",
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 42,
+                "observed_at": "2026-07-02T11:50:00+08:00",
+                "resets_at": "2026-07-02T15:00:00+08:00",
+                "projection": {"status": "safe"},
+            },
+            {
+                "plan": "plus",
+                "limit": "codex-week",
+                "window": "week",
+                "window_minutes": 10080,
+                "used_percent": 82,
+                "observed_at": "2026-07-02T11:50:00+08:00",
+                "resets_at": "2026-07-05T15:00:00+08:00",
+                "projection": {"status": "hit", "projected_at": "2026-07-03T18:00:00+08:00"},
+            },
+        ],
+        "claude": {
+            "used_percent": 35,
+            "window_minutes": 300,
+            "observed_at": "2026-07-02T11:55:00+08:00",
+            "window_start": "2026-07-02T08:00:00+08:00",
+            "window_end": "2026-07-02T13:00:00+08:00",
+            "safe_windows": 8,
+            "projection": {"status": "past_floor", "projected_at": "2026-07-02T12:40:00+08:00"},
+        },
+    }
+    return payload, bundle
+
+
+_COLLECT_VISIBLE_CJK_JS = """(stage) => {
+  const CJK = /[\\u3400-\\u9fff]/;
+  const ATTRS = ['title', 'aria-label', 'placeholder'];
+  const hits = [];
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('script,style,template,[hidden],[aria-hidden="true"]')) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+      cur = cur.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  }
+  function pathOf(el) {
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let s = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift(s + '#' + cur.id); break; }
+      if (cur.className && typeof cur.className === 'string') {
+        const cls = cur.className.trim().split(/\\s+/)[0];
+        if (cls) s += '.' + cls;
+      }
+      parts.unshift(s);
+      cur = cur.parentElement;
+    }
+    return parts.join('>');
+  }
+  const walker = document.createTreeWalker(
+    document.body,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT
+  );
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.nodeType === 3) {
+      const txt = node.nodeValue.trim();
+      if (txt && CJK.test(txt) && isVisible(node.parentElement)) {
+        hits.push({stage, kind: 'text', path: pathOf(node.parentElement), value: txt});
+      }
+    } else if (node.nodeType === 1) {
+      let vis = null;
+      for (const attr of ATTRS) {
+        const val = node.getAttribute(attr);
+        if (val && CJK.test(val)) {
+          if (vis === null) vis = isVisible(node);
+          if (vis) hits.push({stage, kind: 'attr:' + attr, path: pathOf(node), value: val});
+        }
+      }
+    }
+  }
+  return hits;
+}"""
+
+
+_COLLECT_VISIBLE_EN_IN_ZH_JS = """(stage) => {
+  const CJK = /[\\u3400-\\u9fff]/;
+  const hits = [];
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.closest('script,style,template,code,kbd,pre,[hidden],[aria-hidden="true"]')) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+      cur = cur.parentElement;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  }
+  function pathOf(el) {
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 4) {
+      let s = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift(s + '#' + cur.id); break; }
+      parts.unshift(s);
+      cur = cur.parentElement;
+    }
+    return parts.join('>');
+  }
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const txt = node.nodeValue.trim();
+    if (!txt || CJK.test(txt)) continue;
+    const m = txt.match(/[A-Za-z]{2,}/g);
+    if (!m || m.length < 3) continue;
+    if (!isVisible(node.parentElement)) continue;
+    hits.push({stage, path: pathOf(node.parentElement), value: txt});
+  }
+  return hits;
+}"""
+
+
+def _is_whitelisted_en_cjk_hit(hit: dict) -> bool:
+    """Return True if a CJK hit in English mode is covered by explicit whitelists."""
+    if (hit["kind"], hit["path"], hit["value"]) in DASHBOARD_EN_CONTROL_WHITELIST:
+        return True
+    stripped = hit["value"]
+    for token in DASHBOARD_EN_DATA_WHITELIST:
+        if token in stripped:
+            stripped = stripped.replace(token, "")
+    return not CJK_RE.search(stripped)
+
+
+@unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+class DashboardI18nParityTests(unittest.TestCase):
+    """Browser runtime checks for English CJK leaks and coarse Chinese reverse leaks."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.payload, cls.bundle = _build_synthetic_dashboard_payload()
+        cls.html_path = Path(cls._tmp.name) / "i18n-parity-demo.html"
+        cls.html_path.write_text(
+            report_dashboard.render_dashboard(
+                dashboard_wire.encode_payload(cls.payload),
+                demo=True,
+                language="zh",
+            ),
+            encoding="utf-8",
+        )
+        cls._playwright = sync_playwright().start()
+        try:
+            cls._browser = cls._playwright.chromium.launch(headless=True)
+        except Exception as exc:  # pragma: no cover
+            cls._playwright.stop()
+            cls._tmp.cleanup()
+            raise unittest.SkipTest(f"Chromium is unavailable: {exc}")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._browser.close()
+        cls._playwright.stop()
+        cls._tmp.cleanup()
+
+    def _open_page(self):
+        context = self._browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            reduced_motion="reduce",
+        )
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        page_errors = []
+        console_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.route("http://**/*", lambda route: route.abort())
+        page.route("https://**/*", lambda route: route.abort())
+        self.addCleanup(context.close)
+        page.goto(self.html_path.as_uri(), wait_until="load")
+        page.wait_for_function("() => document.getElementById('k-total')?.textContent.length > 0")
+        return page, page_errors, console_errors
+
+    def _expand_all_sections_and_details(self, page):
+        page.evaluate("""() => {
+          if (typeof setDigAll === 'function') setDigAll(true);
+          document.querySelectorAll('[data-lazy]').forEach(el => {
+            if (typeof renderLazy === 'function' && el.dataset.lazy) {
+              if (lazyState[el.dataset.lazy]) lazyState[el.dataset.lazy].visible = true;
+              renderLazy(el.dataset.lazy, true);
+            }
+          });
+          document.querySelectorAll('details').forEach(d => { if (!d.hidden) d.open = true; });
+        }""")
+        page.wait_for_timeout(120)
+
+    def test_english_mode_has_no_residual_cjk(self):
+        page, page_errors, console_errors = self._open_page()
+
+        # Switch to English via the UI language toggle.
+        page.click("#lang-btn")
+        page.wait_for_function("() => document.documentElement.lang === 'en'")
+        self._expand_all_sections_and_details(page)
+
+        # Ensure the Today HUD is expanded and visible (includes quota rows).
+        hud_toggle = page.locator("#hud-toggle")
+        if hud_toggle.count() and hud_toggle.get_attribute("aria-expanded") == "false":
+            hud_toggle.dispatch_event("click")
+            page.wait_for_timeout(50)
+
+        raw_hits = []
+
+        def collect(stage: str):
+            raw_hits.extend(page.evaluate(_COLLECT_VISIBLE_CJK_JS, stage))
+
+        collect("all_expanded")
+
+        # 1. Settings popover (#mods-pop) + toggle one tool off/on to exercise
+        #    #hidden-sources-pill and [data-all-tools-badge].
+        page.locator("#mods-btn").dispatch_event("click")
+        page.wait_for_timeout(60)
+        collect("mods_pop")
+        src_cb = page.locator("#sources-list input[type=checkbox]").first
+        if src_cb.count():
+            src_cb.dispatch_event("click")
+            page.wait_for_timeout(60)
+            collect("source_hidden")
+            if page.locator("#hidden-sources-pill").is_visible():
+                page.locator("#hidden-sources-pill").dispatch_event("click")
+                page.wait_for_timeout(60)
+        page.locator("#mods-btn").dispatch_event("click")
+
+        # 2. Signal Dock Peek across all 4 signal types (default + exact layer).
+        for exact_on in (False, True):
+            if exact_on:
+                page.locator("#exact-btn").dispatch_event("click")
+            for stype in ("model", "period", "project", "session"):
+                el = page.locator(f'[data-signal-type="{stype}"]').first
+                if el.count():
+                    el.dispatch_event("focusin")
+                    page.locator("#signal-main").dispatch_event("click")
+                    page.wait_for_timeout(40)
+                    collect(f"signal_{'exact_' if exact_on else ''}{stype}")
+                    page.locator("#signal-main").dispatch_event("click")
+                    el.dispatch_event("focusout")
+        page.locator("#exact-btn").dispatch_event("click")
+
+        # 3. Time Probe active + peeking a model while pinned to a period.
+        bar = page.locator('[data-signal-type="period"]').first
+        if bar.count():
+            bar.dispatch_event("click")
+            page.wait_for_timeout(60)
+            collect("time_probe_active")
+            mel = page.locator('[data-signal-type="model"]').first
+            if mel.count():
+                mel.dispatch_event("focusin")
+                page.locator("#signal-main").dispatch_event("click")
+                page.wait_for_timeout(40)
+                collect("time_probe_peek_model")
+                page.locator("#signal-main").dispatch_event("click")
+                mel.dispatch_event("focusout")
+            page.locator("#probe-close").dispatch_event("click")
+            page.wait_for_timeout(50)
+
+        # 4. Interactive panels: View pop, Peak profile, Interval lens, GLM compare,
+        #    Destinations table view, Value comparison By tool.
+        for name, sel in (
+            ("view_pop", "#view-capsule"),
+            ("peak_profile", "#peak-btn"),
+            ("interval_lens", "#interval-btn"),
+            ("glm_compare", "#glm-compare-btn"),
+            ("flow_table", '[data-dest-view="table"]'),
+            ("value_by_tool", 'button[data-value-mode="source"]'),
+        ):
+            loc = page.locator(sel).first
+            if loc.count():
+                loc.dispatch_event("click")
+                page.wait_for_timeout(60)
+                collect(name)
+        for sel in ("#view-capsule", "#peak-close", "#interval-btn"):
+            loc = page.locator(sel).first
+            if loc.count():
+                loc.dispatch_event("click")
+                page.wait_for_timeout(40)
+
+        # 5. Data Trail across all 4 steps.
+        page.keyboard.press("i")
+        page.wait_for_timeout(60)
+        collect("trail_scope")
+        for step_name, sel in (
+            ("trail_models", '[data-trail-action="models"]'),
+            ("trail_model_pick", '[data-trail-model]'),
+            ("trail_evidence", '[data-trail-action="evidence"]'),
+            ("trail_branch", '[data-trail-branch]'),
+        ):
+            loc = page.locator(sel).first
+            if loc.count():
+                loc.dispatch_event("click")
+                page.wait_for_timeout(50)
+                collect(step_name)
+        if page.locator("#trail-close").count():
+            page.locator("#trail-close").dispatch_event("click")
+
+        # 6. Budget editor + Credit editor (populate Saved Budgets, Credit panel, HUD credits).
+        page.locator("#budget-edit").dispatch_event("click")
+        page.wait_for_timeout(50)
+        collect("budget_modal")
+        page.fill("#budget-amount", "100")
+        page.locator("#budget-save").dispatch_event("click")
+        page.wait_for_timeout(50)
+        collect("budget_saved")
+
+        page.locator("#cost-credit-btn").dispatch_event("click")
+        page.wait_for_timeout(50)
+        collect("credit_modal")
+        page.fill("#credit-name", "Demo Pack")
+        cb = page.locator("#credit-sources-list input[type=checkbox]").first
+        if cb.count():
+            cb.check()
+        page.fill("#credit-amount", "50")
+        page.fill("#credit-start", "2026-06-01")
+        page.fill("#credit-end", "2026-07-15")
+        page.locator("#credit-save").dispatch_event("click")
+        page.wait_for_timeout(60)
+        collect("credit_saved")
+
+        # 7. Modals: Cost price editor (with currency switch confirm), Budget manager
+        #    (with delete confirm), Almanac, Achievements (with badge & categories),
+        #    Help, Passport, Receipt, Session Replay.
+        modals = (
+            ("cost_modal", "#cost-price-btn", "#cost-x"),
+            ("budget_manager", "#budget-manage", "#budget-manager-x"),
+            ("almanac_modal", "#almanac-open", "#almanac-x"),
+            ("ach_modal", "#ach-open", "#ach-x"),
+            ("help_modal", "key:?", "#help-close"),
+            ("passport_modal", "#passport-btn", "#share-close"),
+            ("receipt_modal", "#receipt-btn", "#share-close"),
+            ("replay_modal", "[data-dest-replay]", "#replay-x"),
+        )
+        for name, opener, closer in modals:
+            if opener.startswith("key:"):
+                page.keyboard.press(opener.split(":", 1)[1])
+            else:
+                loc = page.locator(opener).first
+                self.assertGreater(loc.count(), 0, f"Expected opener {opener} for {name}")
+                loc.dispatch_event("click")
+            page.wait_for_timeout(70)
+            if opener == "#cost-price-btn":
+                inp = page.locator("#cost-editor-list input.cost-rate").first
+                if inp.count():
+                    inp.fill("2.5")
+                    inp.dispatch_event("input")
+                page.select_option("#cost-currency", "CNY")
+                page.wait_for_timeout(40)
+            elif opener == "#budget-manage":
+                if page.locator("[data-budget-delete]").count():
+                    page.locator("[data-budget-delete]").first.dispatch_event("click")
+                    page.wait_for_timeout(40)
+            elif opener == "#ach-open":
+                if page.locator("#ach-earned-grid .badge").count():
+                    page.locator("#ach-earned-grid .badge").first.dispatch_event("click")
+                cats = page.locator("#ach-body .cat-h")
+                for idx in range(min(3, cats.count())):
+                    cats.nth(idx).dispatch_event("click")
+                page.wait_for_timeout(50)
+            collect(name)
+            page.locator(closer).dispatch_event("click")
+            page.wait_for_timeout(40)
+
+        # 8. Command palette.
+        page.evaluate("openPalette()")
+        page.wait_for_timeout(50)
+        collect("cmd_palette")
+        page.evaluate("closePalette()")
+
+        # 9. Granularities (day, week), range presets, and theme cycling.
+        for gran in ("day", "week"):
+            page.locator(f'#tabs button[data-gran="{gran}"]').dispatch_event("click")
+            page.wait_for_timeout(60)
+            collect(f"gran_{gran}")
+        for btn in page.locator("#range-presets button").all():
+            btn.dispatch_event("click")
+            page.wait_for_timeout(40)
+            collect("range_preset")
+        page.locator("#theme-btn").dispatch_event("click")
+        page.wait_for_timeout(40)
+        collect("theme_cycle")
+
+        # Sanity check: the synthetic Chinese project name actually rendered and hit the whitelist.
+        self.assertTrue(
+            any(SYNTHETIC_ZH_PROJECT in h["value"] for h in raw_hits),
+            f"Expected synthetic Chinese project '{SYNTHETIC_ZH_PROJECT}' to appear in DOM",
+        )
+
+        # Deduplicate unwhitelisted CJK leaks for clear diagnostics.
+        leaks = {}
+        for hit in raw_hits:
+            if _is_whitelisted_en_cjk_hit(hit):
+                continue
+            key = (hit["kind"], hit["path"], hit["value"])
+            leaks.setdefault(key, hit["stage"])
+
+        formatted = [
+            f"[{kind}] ({stage}) {path}: {value!r}"
+            for (kind, path, value), stage in sorted(leaks.items())
+        ]
+        self.assertEqual(
+            [],
+            formatted,
+            "Residual CJK text/attributes found in English Dashboard:\n" + "\n".join(formatted[:25]),
+        )
+        self.assertEqual([], page_errors, f"Unexpected page errors: {page_errors}")
+        self.assertEqual([], console_errors, f"Unexpected console errors: {console_errors}")
+
+    def test_chinese_mode_has_no_untranslated_english_ui_sentences(self):
+        """Coarse reverse check: visible >=3-word pure-English UI text in Chinese mode."""
+        page, page_errors, console_errors = self._open_page()
+        self.assertEqual("zh-CN", page.evaluate("() => document.documentElement.lang"))
+        self._expand_all_sections_and_details(page)
+
+        raw_nodes = []
+        raw_nodes.extend(page.evaluate(_COLLECT_VISIBLE_EN_IN_ZH_JS, "zh_expanded"))
+
+        page.locator("#mods-btn").dispatch_event("click")
+        page.wait_for_timeout(50)
+        raw_nodes.extend(page.evaluate(_COLLECT_VISIBLE_EN_IN_ZH_JS, "zh_mods_pop"))
+        page.locator("#mods-btn").dispatch_event("click")
+
+        for name, opener, closer in (
+            ("zh_cost_modal", "#cost-price-btn", "#cost-x"),
+            ("zh_budget_modal", "#budget-edit", "#budget-x"),
+            ("zh_credit_modal", "#cost-credit-btn", "#credit-x"),
+        ):
+            page.locator(opener).first.dispatch_event("click")
+            page.wait_for_timeout(50)
+            raw_nodes.extend(page.evaluate(_COLLECT_VISIBLE_EN_IN_ZH_JS, name))
+            page.locator(closer).dispatch_event("click")
+            page.wait_for_timeout(40)
+
+        # Fixture-provided strings (session titles, task titles, synthetic paths, model/source names).
+        fixture_strings = set(self.bundle["session_titles"].values())
+        fixture_strings.update(
+            task["title"] for task in self.payload["outcomes"]["tasks"]["top_tasks"]
+        )
+
+        suspects = {}
+        for item in raw_nodes:
+            text = item["value"]
+            words = EN_PROSE_WORD_RE.findall(text)
+            if len(words) < 3:
+                continue
+            if text in fixture_strings or text in DASHBOARD_ZH_ENGLISH_WHITELIST:
+                continue
+            # Exclude synthetic paths / command-like fragments containing slashes or flags.
+            if "/" in text or "--" in text:
+                continue
+            # Exclude intentional ALL-CAPS decorative section eyebrows (e.g. 'WORK MODE ATLAS · LOCAL PATTERNS').
+            letters = [ch for ch in text if ch.isalpha()]
+            if letters and all(ch.isupper() for ch in letters):
+                continue
+            suspects.setdefault((item["path"], text), item["stage"])
+
+        formatted = [
+            f"({stage}) {path}: {text!r}"
+            for (path, text), stage in sorted(suspects.items())
+        ]
+        self.assertEqual(
+            [],
+            formatted,
+            "Unexpected >=3-word pure-English UI text in Chinese Dashboard:\n"
+            + "\n".join(formatted[:20]),
+        )
+        self.assertEqual([], page_errors, f"Unexpected page errors: {page_errors}")
+        self.assertEqual([], console_errors, f"Unexpected console errors: {console_errors}")
+
+
+if __name__ == "__main__":
+    unittest.main()

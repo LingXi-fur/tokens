@@ -278,6 +278,10 @@ const I18N_FEATURE_EXACT = Object.freeze({
   '使用官方参考价（USD）':'Use official reference prices (USD)',
   '官方参考为只读美元基准，不是渠道实际扣费。未改动的空输入使用参考；一旦手填，整条模型价格优先，清空并保存仍保留待定价覆盖。关闭参考可自行填写；CNY 不套 USD，不自动换算。开启参考并确认换币会移除旧手填条目和备注。':'Official references are read-only USD baselines, not actual channel charges. Untouched empty inputs use references; a custom entry takes priority as a whole, even when cleared and saved. Disable references for custom pricing; CNY never uses USD rates or auto conversion. Enabling references and confirming a currency change removes old custom entries and notes.',
   '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','设置额度':'Manage credits','额度到期追踪':'Credit expiry tracking','添加额度':'Add credit','编辑额度':'Edit credit','保存额度':'Save credit','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
+  '进入时光探针':'Enter time probe','报告范围':'Report scope','已返回当前粒度全景':'Returned to current granularity overview','⌁ 返回寻迹':'⌁ Return to Trail',
+  '周期 Pin 继续使用 state.focusPeriod；上一期是同粒度中紧邻的上一条聚合记录。':'Period Pin continues to use state.focusPeriod; the prior period is the immediately preceding aggregate record at the same granularity.',
+  '项目信号来自完整筛选项目聚合及真实项目→模型流向，不会推断项目与会话的配对关系。':'Project signals come from full filtered project aggregates and actual project → model flow; no project-to-session pairing is inferred.',
+  '会话信号来自完整筛选会话聚合及真实模型→会话流向；它与项目证据保持平行，不构造配对关系。':'Session signals come from full filtered session aggregates and actual model → session flow; they stay parallel to project evidence without inferring a pairing.',
 });
 const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^([\d,]+) Token · 点击 Pin 到 Signal Dock$/,(_,v)=>`${v} Tokens · Click to Pin in Signal Dock`],
@@ -294,6 +298,16 @@ const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^峰值剖面 · (.+)$/,(_,period)=>`Peak profile · ${period}`],
   [/^报告范围最近记录后端：(.+)$/,(_,backend)=>`Latest recorded backend in report range: ${backend}`],
   [/^日内最高小时 (\d\d:\d\d) · ([\d,.]+) Token（按日期聚合）$/,(_,hour,total)=>`Busiest recorded hour ${hour} · ${total} Tokens (aggregated by date)`],
+  [/^(\d{2}-\d{2}|\d{4}-\d{2}-\d{2}) Token 构成$/,(_,period)=>`${period} Token composition`],
+  [/^(模型|周期|项目|会话|信号) · (.+)$/,(_,type,rest)=>`${{'模型':'Model','周期':'Period','项目':'Project','会话':'Session','信号':'Signal'}[type]||type} · ${englishText(rest)}`],
+  [/^([\d,]+) 个模型分量$/,(_,count)=>`${count} model components`],
+  [/^分子 ([\d,]+) \/ 当前范围 ([\d,]+)$/,(_,num,den)=>`Numerator ${num} / current scope ${den}`],
+  [/^周期 (.+)$/,(_,period)=>`Period ${period}`],
+  [/^时光探针 (.+)$/,(_,period)=>`Time probe ${period}`],
+  [/^正在回看 (.+)$/,(_,period)=>`Inspecting ${period}`],
+  [/^日期范围已更新 · (.+)$/,(_,range)=>`Date range updated · ${range}`],
+  [/^时光探针已锁定 (.+)$/,(_,period)=>`Time probe pinned to ${period}`],
+  [/^只看 (.+)$/,(_,label)=>`Showing only ${label}`],
 ]);
 const I18N_FEATURE_REPLACEMENTS = Object.freeze([
   ['已聚焦','Focused '],
@@ -308,6 +322,7 @@ const I18N_FEATURE_REPLACEMENTS = Object.freeze([
   ['状态 ','Status '],['升温','Rising'],['平稳','Steady'],['降温','Cooling'],['按日','Daily'],['按周','Weekly'],['按月','Monthly'],['；变化 ','; change '],['变化 ','Change '],[' · 全景',' · Overview'],[' · 全部模型',' · All models'],
   [' · 本页装载了',' · This page holds'],['· 本页装载了','· This page holds'],['时区 ','Time zone '],['报告范围最近记录后端：','Latest recorded backend in report range: '],
   ['你的缓存替你记住了','Your cache remembered it for you'],['按模型拆解的 Token 变化','Token change by model'],[' · 聚焦该期 →',' · Focus this period →'],[' · 查看项目证据',' · View project evidence'],[' Token 模型总量',' Tokens model total'],['打开项目透镜 →','Open project lens →'],['调用','Calls'],['总 token','Total tokens'],['缓存占比','Cache share'],['输出占比','Output share'],['未命名会话','Untitled session'],
+  [' · Esc 返回全景',' · Esc to exit'],[' · 点击或按 Enter 提交',' · Click or press Enter to commit'],
 ]);
 const I18N_LIVE_EXACT = Object.freeze({
   '静态快照':'Static snapshot',
