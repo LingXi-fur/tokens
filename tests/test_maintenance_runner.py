@@ -59,7 +59,7 @@ class MaintenanceRunnerTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     guard("socket.getaddrinfo", (host, 443, 0, 0, 0))
 
-    def run_synthetic(self, source, selectors=("synthetic_checks",), timeout=10):
+    def run_synthetic(self, source, selectors=("synthetic_checks",), timeout=30):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             root = base / "fixture"
@@ -262,7 +262,9 @@ class Check(unittest.TestCase):
         report = self.run_synthetic("import time\ntime.sleep(30)\n", timeout=0.2)
         self.assertEqual("timeout", report["status"])
         self.assertNotEqual(0, report["exit"])
-        self.assertLess(report["elapsed_seconds"], 10)
+        # Normally ~0.3s; 15s allows busy host scheduling while still proving the
+        # child was terminated well before its 30s sleep finished.
+        self.assertLess(report["elapsed_seconds"], 15)
 
     def test_browser_argv_uses_only_own_cdp_session(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
 from . import tasks as tasks_module
@@ -142,6 +142,7 @@ class LiveDashboard:
         self._aliases = dashboard_payload._ReportAliases() if anonymize else None
         self._signature = None
         self._wire = None
+        self._session_costs = None
         self._snapshot_id = None
         self._error = None
         self._error_details = None
@@ -392,6 +393,13 @@ class LiveDashboard:
                 progress.transition(stage)
                 wire = dashboard_wire.encode_payload(payload)
                 snapshot_id = payload["snapshot"]["id"]
+                from . import line as line_module
+                session_costs = line_module.summarize_session_costs(
+                    records,
+                    since=self.since,
+                    until=self.until,
+                    anonymize=self.anonymize,
+                )
             except Exception as exc:
                 # Only fixed stage names and validated collection codes cross
                 # the HTTP boundary; exception text may contain private data.
@@ -439,6 +447,7 @@ class LiveDashboard:
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
+                self._session_costs = session_costs
                 published_wire = self._wire
                 self._refreshing = False
                 self._revision += 1
@@ -511,7 +520,7 @@ class LiveDashboard:
                 "scan": self._scan_state_locked(),
             }
 
-    def line(self):
+    def line(self, session_id=None):
         """Tiny today summary derived solely from the published in-memory snapshot."""
         from . import line as line_module
         with self._lock:
@@ -519,15 +528,36 @@ class LiveDashboard:
             has_snapshot = self._has_snapshot
             checked_at = self._checked_at
             cached = getattr(self, "_line_cache", None)
+            session_costs = getattr(self, "_session_costs", None)
         if not has_snapshot or wire is None:
-            return line_module.empty_summary()
+            result = line_module.empty_summary()
+            if session_id is not None:
+                result["session_cost_usd"] = None
+                result["session_cost_source"] = None
+            return result
         if cached is not None and cached[0] is wire:
-            return line_module.with_checked_at(cached[1], checked_at)
-        summary = line_module.summarize_wire(wire, checked_at=checked_at)
-        with self._lock:
-            if self._wire is wire:
-                self._line_cache = (wire, summary)
-        return dict(summary)
+            result = line_module.with_checked_at(cached[1], checked_at)
+        else:
+            summary = line_module.summarize_wire(wire, checked_at=checked_at)
+            with self._lock:
+                if self._wire is wire:
+                    self._line_cache = (wire, summary)
+            result = dict(summary)
+        if session_id is not None:
+            valid_sid = line_module.validate_session_id(session_id)
+            entry = (
+                session_costs.get(valid_sid)
+                if valid_sid is not None and isinstance(session_costs, dict)
+                else None
+            )
+            cost_usd = entry.get("cost_usd") if isinstance(entry, dict) else None
+            if cost_usd is not None:
+                result["session_cost_usd"] = cost_usd
+                result["session_cost_source"] = "tokens"
+            else:
+                result["session_cost_usd"] = None
+                result["session_cost_source"] = None
+        return result
 
 
 class LiveDashboardServer(ThreadingHTTPServer):
@@ -690,7 +720,8 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
         if not self._allowed_request():
             self._headers(403, "text/plain; charset=utf-8")
             return
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == "/":
             body = self.server.dashboard.page(self.server.interval).encode("utf-8")
             self._headers(200, "text/html; charset=utf-8", len(body))
@@ -703,8 +734,16 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/api/line":
-            body = json.dumps(self.server.dashboard.line(), ensure_ascii=False,
-                              separators=(",", ":")).encode("utf-8")
+            session_id = None
+            if parsed.query:
+                params = parse_qs(parsed.query, keep_blank_values=True)
+                if "session" in params:
+                    session_id = params["session"][0]
+            body = json.dumps(
+                self.server.dashboard.line(session_id=session_id),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
             self._headers(200, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
             return
