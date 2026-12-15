@@ -413,6 +413,130 @@ class LiveDashboardTests(unittest.TestCase):
         return response, body
 
     # -- HTTP surface and security -------------------------------------------
+    def test_slow_request_connection_times_out(self):
+        server, _ = self.start_server()
+        sock = None
+        try:
+            with mock.patch.object(live_dashboard, "REQUEST_TIMEOUT_SECONDS", 0.1):
+                sock = socket.create_connection(
+                    ("127.0.0.1", server.server_port), timeout=_WAIT_TIMEOUT)
+                sock.settimeout(_WAIT_TIMEOUT)
+                sock.sendall(
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n".encode())
+                try:
+                    data = sock.recv(1024)
+                except ConnectionResetError:
+                    data = b""
+            self.assertEqual(b"", data)
+        finally:
+            if sock is not None:
+                sock.close()
+
+    def test_oversized_headers_are_rejected(self):
+        server, _ = self.start_server()
+        errors = []
+        original_handle_error = server.handle_error
+        server.handle_error = lambda *args: (errors.append(args), original_handle_error(*args))
+        with mock.patch.object(live_dashboard, "MAX_HEADER_BYTES", 512):
+            for label, path, headers in (
+                ("header", "/api/status", {"X-Big": "a" * 2048}),
+                ("request_line", "/" + "a" * 600, {}),
+            ):
+                with self.subTest(case=label):
+                    response, body = self.request(server, path, headers=headers)
+                    self.assertEqual(431, response.status)
+                    self.assertEqual(b"", body)
+                    self.assertIn("nosniff", response.getheader("X-Content-Type-Options"))
+                    self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
+        self.assertEqual([], errors)
+
+    def test_cross_site_fetch_is_forbidden(self):
+        class SurfaceDashboard(_FakeDashboard):
+            def status(self):
+                return {"ready": True}
+
+            def line(self, session_id=None):
+                return {"total": 0}
+
+        server, _ = self.start_server(SurfaceDashboard())
+        response, body = self.request(
+            server, "/api/status", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(403, response.status)
+        self.assertEqual(b"", body)
+
+        same_origin = f"http://127.0.0.1:{server.server_port}"
+        for path, headers in (
+            ("/api/status", {"Sec-Fetch-Site": "same-origin", "Origin": same_origin}),
+            ("/", {"Sec-Fetch-Site": "none"}),
+            ("/api/snapshot", {"Sec-Fetch-Site": "same-origin", "Origin": same_origin}),
+            ("/api/line", {}),
+        ):
+            with self.subTest(path=path, headers=headers):
+                ok_response, _ = self.request(server, path, headers=headers)
+                self.assertEqual(200, ok_response.status)
+
+    def test_invalid_host_on_head_and_post_is_403_with_security_headers(self):
+        server, _ = self.start_server()
+        for method in ("HEAD", "POST", "OPTIONS"):
+            with self.subTest(method=method):
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_port, timeout=_WAIT_TIMEOUT)
+                connection.request(method, "/", headers={"Host": "evil.example"})
+                response = connection.getresponse()
+                body = response.read()
+                connection.close()
+                self.assertEqual(403, response.status)
+                self.assertEqual(b"", body)
+                self.assertEqual("no-store", response.getheader("Cache-Control"))
+                self.assertIn("frame-ancestors", response.getheader("Content-Security-Policy"))
+                self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
+
+    def test_connection_limit_returns_503(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingDashboard(_FakeDashboard):
+            def page(self, interval):
+                entered.set()
+                release.wait(_WAIT_TIMEOUT)
+                return super().page(interval)
+
+        with mock.patch.object(live_dashboard, "MAX_CONCURRENT_CONNECTIONS", 1):
+            server, _ = self.start_server(BlockingDashboard())
+            first_result = []
+
+            def hold_slot():
+                resp, _ = self.request(server, "/")
+                first_result.append(resp.status)
+
+            holder = threading.Thread(target=hold_slot, daemon=True)
+            holder.start()
+            try:
+                self.assertTrue(entered.wait(_WAIT_TIMEOUT),
+                                "first request should occupy the single slot")
+                response, body = self.request(server, "/")
+                self.assertEqual(503, response.status)
+                self.assertEqual(b"", body)
+                self.assertEqual("0", response.getheader("Content-Length"))
+                self.assertEqual("no-store", response.getheader("Cache-Control"))
+                self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
+            finally:
+                release.set()
+                holder.join(_WAIT_TIMEOUT)
+            self.assertEqual([200], first_result)
+
+    def test_slow_server_render_is_not_cut_by_request_timeout(self):
+        class SlowDashboard(_FakeDashboard):
+            def page(self, interval):
+                threading.Event().wait(0.3)
+                return "<html>slow but complete</html>"
+
+        with mock.patch.object(live_dashboard, "REQUEST_TIMEOUT_SECONDS", 0.15):
+            server, _ = self.start_server(SlowDashboard())
+            response, body = self.request(server, "/")
+        self.assertEqual(200, response.status)
+        self.assertIn(b"slow but complete", body)
+
     def test_server_is_loopback_only_and_has_private_headers(self):
         server, dashboard = self.start_server()
         self.assertEqual("127.0.0.1", server.server_address[0])
