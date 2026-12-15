@@ -1335,11 +1335,12 @@ def gemini_files():
     """
     if not os.path.isdir(config.GEMINI_TMP):
         return []
+    base = glob.escape(config.GEMINI_TMP)
     patterns = (
-        os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.jsonl"),
-        os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.json"),
-        os.path.join(config.GEMINI_TMP, "*", "chats", "*", "*.jsonl"),
-        os.path.join(config.GEMINI_TMP, "*", "chats", "*", "*.json"),
+        os.path.join(base, "*", "chats", "session-*.jsonl"),
+        os.path.join(base, "*", "chats", "session-*.json"),
+        os.path.join(base, "*", "chats", "*", "*.jsonl"),
+        os.path.join(base, "*", "chats", "*", "*.json"),
     )
     jsonl_paths = []
     json_paths = []
@@ -1348,7 +1349,10 @@ def gemini_files():
         for path in glob.glob(pattern):
             if not os.path.isfile(path):
                 continue
-            key = os.path.normcase(os.path.abspath(path))
+            try:
+                key = os.path.normcase(os.path.realpath(path))
+            except OSError:
+                key = os.path.normcase(os.path.abspath(path))
             if key in seen:
                 continue
             seen.add(key)
@@ -1357,10 +1361,14 @@ def gemini_files():
             else:
                 json_paths.append(path)
     jsonl_keys = {os.path.normcase(os.path.abspath(path)) for path in jsonl_paths}
+    jsonl_keys.update(
+        os.path.normcase(os.path.realpath(path)) for path in jsonl_paths
+    )
     deduped = list(jsonl_paths)
     for path in json_paths:
         sibling_jsonl = os.path.splitext(path)[0] + ".jsonl"
-        if os.path.normcase(os.path.abspath(sibling_jsonl)) not in jsonl_keys:
+        if (os.path.normcase(os.path.abspath(sibling_jsonl)) not in jsonl_keys
+                and os.path.normcase(os.path.realpath(sibling_jsonl)) not in jsonl_keys):
             deduped.append(path)
     return sorted(deduped)
 

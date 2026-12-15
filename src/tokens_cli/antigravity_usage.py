@@ -730,10 +730,28 @@ def _get_root() -> str:
     return roots[0] if roots else ROOT
 
 
+def _db_freshness(path: str, st: os.stat_result) -> tuple[int, int]:
+    """Return (latest_mtime_ns, total_bytes) including any sibling SQLite WAL."""
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    try:
+        wal = os.stat(path + "-wal")
+    except OSError:
+        return mtime_ns, size
+    return max(mtime_ns, wal.st_mtime_ns), size + wal.st_size
+
+
 def discover() -> list[str]:
-    """List *.db files across Antigravity conversation directories without opening them."""
+    """List *.db files across Antigravity conversation directories without opening them.
+
+    Deduplicates symlinks, hardlinks, and same-named conversation DB copies
+    appearing across App/IDE and CLI roots (keeping the fresher copy when
+    distinct files share a conversation filename).
+    """
     paths: list[str] = []
-    seen_files: set[str] = set()
+    seen_real: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
+    by_name: dict[str, tuple[int, tuple[int, int]]] = {}
     for root in _get_roots():
         try:
             names = sorted(os.listdir(root))
@@ -743,15 +761,34 @@ def discover() -> list[str]:
             if not name.endswith(".db") or name == "conversation_summaries.db":
                 continue
             full = os.path.join(root, name)
-            if not os.path.isfile(full):
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
                 continue
             try:
                 real = os.path.normcase(os.path.realpath(full))
             except OSError:
                 real = os.path.normcase(os.path.abspath(full))
-            if real in seen_files:
+            if real in seen_real:
                 continue
-            seen_files.add(real)
+            inode = (st.st_dev, st.st_ino) if st.st_ino else None
+            if inode is not None and inode in seen_inodes:
+                continue
+            seen_real.add(real)
+            if inode is not None:
+                seen_inodes.add(inode)
+            name_key = os.path.normcase(name)
+            freshness = _db_freshness(full, st)
+            prev = by_name.get(name_key)
+            if prev is not None:
+                prev_idx, prev_freshness = prev
+                if freshness > prev_freshness:
+                    paths[prev_idx] = full
+                    by_name[name_key] = (prev_idx, freshness)
+                continue
+            by_name[name_key] = (len(paths), freshness)
             paths.append(full)
     return paths
 

@@ -731,9 +731,19 @@ if (model.includes('opus')) { return 'provider-b,backend-large'; }
                 }],
             }), encoding="utf-8")
 
-            # 3. Subagent session nested at chats/<parentId>/<subId>.jsonl.
+            # 3. Subagent session nested at chats/<parentId>/<subId>.jsonl
+            #    plus a legacy sibling .json that must be deduplicated away.
             sub_dir = chats / "sess-1"
             sub_dir.mkdir()
+            sub_legacy = sub_dir / "subagent-abc.json"
+            sub_legacy.write_text(json.dumps({
+                "sessionId": "subagent-abc",
+                "messages": [{
+                    "id": "sm1", "type": "gemini", "model": "gemini-2.5-flash",
+                    "timestamp": "2026-07-01T02:00:00Z",
+                    "tokens": {"input": 30, "output": 12, "cached": 8, "total": 50},
+                }],
+            }), encoding="utf-8")
             sub_jsonl = sub_dir / "subagent-abc.jsonl"
             sub_jsonl.write_text("\n".join([
                 json.dumps({"sessionId": "subagent-abc", "projectHash": "h1",
@@ -743,6 +753,13 @@ if (model.includes('opus')) { return 'provider-b,backend-large'; }
                             "timestamp": "2026-07-01T02:00:00Z",
                             "tokens": {"input": 30, "output": 12, "cached": 8, "total": 50}}),
             ]) + "\n", encoding="utf-8")
+
+            # Symlinked project alias must not double-count sessions either.
+            alias_proj = tmpdir / "myproj-alias"
+            try:
+                os.symlink(tmpdir / "myproj", alias_proj, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
 
             # Unrelated temp/backup files must be ignored.
             (chats / "session-migrated.jsonl.tmp-123").write_text("{}\n", encoding="utf-8")
