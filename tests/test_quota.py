@@ -902,6 +902,103 @@ class ClaudeOfficialQuotaTests(unittest.TestCase):
                 quota.print_report(report, lang=lang)
             self.assertIn(marker, stdout.getvalue())
 
+    def test_malformed_and_out_of_range_rate_limits_never_write_dirty_cache(self):
+        from tokens_cli import line
+
+        cache_file = self.cache_root / line.CLAUDE_QUOTA_CACHE_NAME
+        bad_inputs = [
+            "{not-json",
+            "[]",
+            json.dumps({"rate_limits": "bad"}),
+            json.dumps({"rate_limits": {"five_hour": "bad"}}),
+            json.dumps({"rate_limits": {"five_hour": {"used_percentage": 100.1}}}),
+            json.dumps({"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": "not-a-date"}}}),
+            json.dumps({"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": True}}}),
+            json.dumps({"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": -10}}}),
+            json.dumps({"rate_limits": {"five_hour": {"used_percentage": 50, "resets_at": "1960-01-01T00:00:00Z"}}}),
+        ]
+        for raw in bad_inputs:
+            parsed = line.parse_stdin_session(raw)
+            if isinstance(parsed, dict) and parsed.get("rate_limits"):
+                self.fail(f"expected malformed rate_limits to be rejected: {raw}")
+            self.assertFalse(cache_file.exists())
+
+        # Direct call with malformed resets_at or >100% also refuses to write.
+        self.assertFalse(line.save_claude_quota_cache({"five_hour": {"used_percentage": 150}}))
+        self.assertFalse(line.save_claude_quota_cache({"five_hour": {"used_percentage": 50, "resets_at": "bad"}}))
+        self.assertFalse(cache_file.exists())
+
+        # Undated corrupt cache file on disk (no resets_at and no observed_at) is rejected.
+        cache_file.write_text(json.dumps({
+            "v": 1,
+            "windows": {"five_hour": {"used_percentage": 20.0}},
+        }), encoding="utf-8")
+        self.assertIsNone(quota.load_claude_official_cache())
+
+        # Undated in-memory official_cache is treated as expired, never permanently current.
+        undated = quota.summarize_claude_official(
+            {"windows": {"five_hour": {"used_percentage": 20.0}}},
+            NOW,
+        )
+        self.assertEqual(1, len(undated))
+        self.assertEqual("expired", undated[0]["status"])
+        self.assertIsNone(undated[0]["used_percent"])
+
+    def test_expiry_across_dst_transitions_and_seven_day_staleness(self):
+        from tokens_cli import line
+
+        ny = ZoneInfo("America/New_York")
+        with mock.patch.object(quota.config, "TZ", ny):
+            # Spring-forward DST: 2026-03-08 02:00 EST jumps to 03:00 EDT.
+            # Sampled at 00:30 EST (UTC 05:30). 5 physical hours later is 06:30 EDT (UTC 10:30).
+            sampled_spring = datetime(2026, 3, 8, 0, 30, tzinfo=ny)
+            reset_spring = datetime(2026, 3, 8, 6, 30, tzinfo=ny)
+            self.assertEqual(5 * 3600, int(reset_spring.timestamp() - sampled_spring.timestamp()))
+            line.save_claude_quota_cache(
+                {"five_hour": {"used_percentage": 40.0, "resets_at": reset_spring.isoformat()}},
+                observed_at=sampled_spring.timestamp(),
+            )
+            loaded = quota.load_claude_official_cache()
+            # 1 second before reset (06:29:59 EDT): still current.
+            before = quota.summarize_claude_official(loaded, reset_spring - timedelta(seconds=1))
+            self.assertEqual("current", before[0]["status"])
+            self.assertEqual(40.0, before[0]["used_percent"])
+            # Exactly at reset (06:30:00 EDT): expired.
+            at_reset = quota.summarize_claude_official(loaded, reset_spring)
+            self.assertEqual("expired", at_reset[0]["status"])
+            self.assertEqual("past_reset", at_reset[0]["expired_reason"])
+            self.assertIsNone(at_reset[0]["used_percent"])
+
+            # Fall-back DST: 2026-11-01 02:00 EDT falls back to 01:00 EST (25-hour day).
+            # Sampled at 00:30 EDT (UTC 04:30) with no resets_at: 5 physical hours later is 04:30 EST (UTC 09:30).
+            sampled_fall = datetime(2026, 11, 1, 0, 30, tzinfo=ny)
+            line.save_claude_quota_cache(
+                {
+                    "five_hour": {"used_percentage": 30.0, "resets_at": None},
+                    "seven_day": {"used_percentage": 15.0, "resets_at": None},
+                },
+                observed_at=sampled_fall.timestamp(),
+            )
+            loaded_fall = quota.load_claude_official_cache()
+            # 4h59m elapsed (04:29 EST): five_hour still current despite wall-clock 00:30->04:29.
+            at_4h59 = datetime(2026, 11, 1, 4, 29, tzinfo=ny)
+            res_4h59 = quota.summarize_claude_official(loaded_fall, at_4h59)
+            self.assertEqual("current", res_4h59[0]["status"])
+            # 5h01m elapsed (04:31 EST): five_hour stale expired, seven_day still current.
+            at_5h01 = datetime(2026, 11, 1, 4, 31, tzinfo=ny)
+            res_5h01 = quota.summarize_claude_official(loaded_fall, at_5h01)
+            self.assertEqual("expired", res_5h01[0]["status"])
+            self.assertEqual("stale", res_5h01[0]["expired_reason"])
+            self.assertIsNone(res_5h01[0]["used_percent"])
+            self.assertEqual("current", res_5h01[1]["status"])
+            self.assertEqual(15.0, res_5h01[1]["used_percent"])
+            # 7 days + 1 second physical elapsed: seven_day also stale expired.
+            at_7d01 = datetime.fromtimestamp(sampled_fall.timestamp() + 7 * 86400 + 1, ny)
+            res_7d01 = quota.summarize_claude_official(loaded_fall, at_7d01)
+            self.assertEqual("expired", res_7d01[1]["status"])
+            self.assertEqual("stale", res_7d01[1]["expired_reason"])
+            self.assertIsNone(res_7d01[1]["used_percent"])
+
 
 class AntigravityQuotaTests(unittest.TestCase):
     """Mocked tests for optional `agy usage` CLI integration (never calls real agy)."""
@@ -1032,6 +1129,34 @@ class AntigravityQuotaTests(unittest.TestCase):
         self.assertEqual("none", timed_out["kind"])
         self.assertEqual("agy_cli_timeout", timed_out["reason"])
 
+        # 4. Non-zero exit code with "%" in stdout must never be parsed as official quota.
+        err_proc = subprocess.CompletedProcess(
+            args=["/synthetic/bin/agy", "usage", "--json"],
+            returncode=1, stdout="Error: auth 100% failed", stderr="not logged in",
+        )
+        with mock.patch.object(quota.shutil, "which", return_value="/synthetic/bin/agy"), \
+                mock.patch.object(quota.subprocess, "run", return_value=err_proc):
+            failed = quota.collect_antigravity_quota(NOW, use_cache=False)
+        self.assertEqual("none", failed["kind"])
+        self.assertEqual("agy_cli_unavailable", failed["reason"])
+
+        # 5. Corrupt cached antigravity windows (bool window_minutes / >100%) are filtered.
+        cache_file = self.cache_root / quota.ANTIGRAVITY_CACHE_NAME
+        cache_file.write_text(json.dumps({
+            "v": 1,
+            "observed_at": NOW.timestamp() - 10,
+            "windows": [
+                {"group": "Bad", "window": "5h", "window_minutes": True, "used_percent": 150, "resets_at": None},
+                {"group": "Good", "window": "5h", "window_minutes": True, "used_percent": 25,
+                 "resets_at": (NOW + timedelta(hours=1)).timestamp()},
+            ],
+        }), encoding="utf-8")
+        cached = quota._load_antigravity_cache(NOW)
+        self.assertIsNotNone(cached)
+        self.assertEqual(1, len(cached["windows"]))
+        self.assertEqual("Good", cached["windows"][0]["group"])
+        self.assertIsNone(cached["windows"][0]["window_minutes"])
+
 
 class OpenCodeQuotaTests(unittest.TestCase):
     """Synthetic SQLite tests for OpenCode local limit-hit event detection."""
@@ -1118,6 +1243,15 @@ class OpenCodeQuotaTests(unittest.TestCase):
         self.assertEqual("none", report["opencode"]["kind"])
         self.assertFalse(report["opencode"]["available"])
         self.assertEqual("provider_dependent_no_local_quota", report["opencode"]["reason"])
+
+    def test_opencode_distinct_providers_within_60s_do_not_merge(self):
+        t = (NOW - timedelta(minutes=10)).timestamp()
+        deduped = quota._dedupe_opencode_events([
+            {"at": t, "type": "rate_limit", "provider": "deepseek", "resets_at": None},
+            {"at": t + 10, "type": "rate_limit", "provider": "glm", "resets_at": None},
+        ])
+        self.assertEqual(2, len(deduped))
+        self.assertEqual(["deepseek", "glm"], [ev["provider"] for ev in deduped])
 
 
 class GeminiAndUnifiedQuotaTests(unittest.TestCase):

@@ -337,12 +337,14 @@ def load_claude_official_cache(cache_dir=None):
         if not isinstance(raw_win, dict):
             continue
         used = _number(raw_win.get("used_percentage"))
-        if used is None or used < 0:
+        if used is None or used < 0 or used > 100.0:
             continue
         resets_at = _epoch(raw_win.get("resets_at"))
         observed_at = _epoch(raw_win.get("observed_at"))
         if observed_at is None:
             observed_at = top_observed
+        if resets_at is None and observed_at is None:
+            continue
         windows[key] = {
             "used_percentage": used,
             "resets_at": resets_at,
@@ -544,10 +546,18 @@ def _load_antigravity_cache(now):
         used = _number(row.get("used_percent"))
         resets_at = _epoch(row.get("resets_at"))
         expired = resets_at is not None and resets_at <= now_ts
+        if not expired and (used is None or used < 0 or used > 100.0):
+            continue
+        raw_minutes = row.get("window_minutes")
+        win_minutes = (raw_minutes
+                       if (not isinstance(raw_minutes, bool)
+                           and isinstance(raw_minutes, int)
+                           and raw_minutes > 0)
+                       else None)
         windows.append({
             "group": _text(row.get("group")),
             "window": _text(row.get("window")),
-            "window_minutes": row.get("window_minutes") if isinstance(row.get("window_minutes"), int) else None,
+            "window_minutes": win_minutes,
             "status": "expired" if expired else "current",
             "used_percent": None if expired else used,
             "resets_at": _iso(resets_at),
@@ -634,7 +644,7 @@ def collect_antigravity_quota(now, use_cache=True):
             "cached": False,
         }
 
-    windows = parse_agy_usage(proc.stdout or "", now)
+    windows = parse_agy_usage(proc.stdout or "", now) if proc.returncode == 0 else []
     if not windows and proc.returncode != 0:
         err_low = (proc.stderr or "").lower()
         remaining = deadline - time.monotonic()
@@ -665,7 +675,7 @@ def collect_antigravity_quota(now, use_cache=True):
                     "observed_at": None,
                     "cached": False,
                 }
-            windows = parse_agy_usage(proc2.stdout or "", now)
+            windows = parse_agy_usage(proc2.stdout or "", now) if proc2.returncode == 0 else []
 
     if not windows:
         return {
@@ -1010,7 +1020,12 @@ def _dedupe_opencode_events(events):
         resets_at = _epoch(ev.get("resets_at"))
         if merged:
             prev = merged[-1]
-            if prev["type"] == kind and at - prev["at"] < 60:
+            same_provider = (
+                not provider
+                or not prev.get("provider")
+                or prev.get("provider") == provider
+            )
+            if prev["type"] == kind and same_provider and at - prev["at"] < 60:
                 prev["at"] = at
                 if provider and not prev.get("provider"):
                     prev["provider"] = provider
@@ -1180,14 +1195,17 @@ def summarize_claude_official(official_cache, now):
         if not isinstance(raw, dict):
             continue
         used = _number(raw.get("used_percentage"))
-        if used is None or used < 0:
+        if used is None or used < 0 or used > 100.0:
             continue
         resets_at = _epoch(raw.get("resets_at"))
         observed_at = _epoch(raw.get("observed_at"))
         if observed_at is None:
             observed_at = top_obs
         past_reset = resets_at is not None and resets_at <= now_ts
-        too_old = observed_at is not None and (now_ts - observed_at) > max_age
+        too_old = (
+            (observed_at is None and resets_at is None)
+            or (observed_at is not None and (now_ts - observed_at) > max_age)
+        )
         expired = past_reset or too_old
         windows.append({
             "window_key": key,

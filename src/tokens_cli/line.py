@@ -95,7 +95,7 @@ def _parse_iso_dt(value):
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
@@ -522,7 +522,10 @@ def _parse_reset_epoch(value):
         parsed = _parse_iso_dt(value)
         if parsed is None:
             return None
-        return parsed.timestamp()
+        ts = parsed.timestamp()
+        if not math.isfinite(ts) or ts < 0:
+            return None
+        return ts
     return None
 
 
@@ -536,9 +539,15 @@ def _parse_rate_limits(raw_limits):
         if not isinstance(block, dict):
             continue
         used = _finite_number(block.get("used_percentage"))
-        if used is None:
+        if used is None or used > 100.0:
             continue
-        resets_at = _parse_reset_epoch(block.get("resets_at"))
+        raw_reset = block.get("resets_at")
+        if raw_reset is None:
+            resets_at = None
+        else:
+            resets_at = _parse_reset_epoch(raw_reset)
+            if resets_at is None:
+                continue
         windows[name] = {
             "used_percentage": used,
             "resets_at": resets_at,
@@ -555,11 +564,11 @@ def _default_cache_dir():
             return configured
     home = os.path.expanduser("~")
     if sys.platform == "win32":
-        root = os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+        root = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     elif sys.platform == "darwin":
         root = os.path.join(home, "Library", "Caches")
     else:
-        root = os.environ.get("XDG_CACHE_HOME", os.path.join(home, ".cache"))
+        root = os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
     return os.path.join(root, "ai-cli-tokens")
 
 
