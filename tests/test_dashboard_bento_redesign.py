@@ -1,0 +1,428 @@
+"""Tests for Dashboard Formal Redesign Phase 1 (Direction A Bento main view, #107)."""
+
+import tempfile
+import unittest
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+from tokens_cli import dashboard_wire, report_dashboard
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+def _build_bento_test_html(language="zh"):
+    today = date(2026, 12, 15)
+    tz = timezone(timedelta(hours=8))
+    first_day = today - timedelta(days=20)
+    specs = [
+        ("claude", "claude-opus-5.5", 120000),
+        ("antigravity", "gemini-4-neon", 90000),
+        ("gemini", "gemini-4-hydrogen", 70000),
+        ("opencode", "kimi-k3", 60000),
+        ("codex", "gpt-6.2-sol", 50000),
+    ]
+    records = []
+    for offset in range(21):
+        d = first_day + timedelta(days=offset)
+        for idx, (src, mdl, base) in enumerate(specs):
+            # Codex inactive for the last 10 days (tests 7d inactive folding)
+            if src == "codex" and offset >= 11:
+                continue
+            out = base // 5
+            cr = base // 2
+            no_cw = mdl.startswith("gemini-")
+            cw = 0 if no_cw else base // 12
+            th = base // 20 if no_cw else 0
+            inp = base - out - cr - cw - th
+            ts = datetime.combine(d, time(10 + idx, 15), tzinfo=tz)
+            records.append(
+                {
+                    "source": src,
+                    "ts": ts.isoformat(),
+                    "date": d.isoformat(),
+                    "model": mdl,
+                    "input": inp,
+                    "output": out,
+                    "cache_read": cr,
+                    "cache_write": cw,
+                    "thoughts": th,
+                    "total": inp + out + cr + cw + th,
+                    "billing": {
+                        "v": 1,
+                        "uncertain": False,
+                        "parts": [inp, out, cr, cw, th],
+                    },
+                    "session": f"sess-{idx + 1}",
+                    "cwd": f"/proj/{src}",
+                }
+            )
+
+    payload = report_dashboard.build_payload(
+        records,
+        since=first_day.isoformat(),
+        until=today.isoformat(),
+        sources=["claude", "antigravity", "gemini", "opencode", "codex"],
+        generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
+        session_titles={},
+        include_quota=False,
+    )
+    payload["quota"] = {
+        "generated_at": "2026-12-15T12:00:00+08:00",
+        "timezone": "Asia/Shanghai",
+        "codex": [],
+        "claude": None,
+        "entries": [
+            {
+                "source": "claude",
+                "group": None,
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 82.0,
+                "resets_at": "2026-12-15T14:00:00+08:00",
+                "signal": "estimate",
+                "status": "current",
+                "observed_at": "2026-12-15T11:54:00+08:00",
+                "reason": "limit_hits",
+            },
+            {
+                "source": "claude",
+                "group": None,
+                "window": "week",
+                "window_minutes": 10080,
+                "used_percent": 61.0,
+                "resets_at": "2026-12-18T00:00:00+08:00",
+                "signal": "estimate",
+                "status": "current",
+                "observed_at": "2026-12-15T11:54:00+08:00",
+                "reason": "limit_hits",
+            },
+            {
+                "source": "antigravity",
+                "group": None,
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 38.0,
+                "resets_at": "2026-12-15T15:00:00+08:00",
+                "signal": "official",
+                "status": "current",
+                "observed_at": "2026-12-15T11:58:00+08:00",
+                "reason": None,
+            },
+            {
+                "source": "antigravity",
+                "group": None,
+                "window": "week",
+                "window_minutes": 10080,
+                "used_percent": 49.0,
+                "resets_at": "2026-12-20T00:00:00+08:00",
+                "signal": "official",
+                "status": "current",
+                "observed_at": "2026-12-15T11:58:00+08:00",
+                "reason": None,
+            },
+            {
+                "source": "gemini",
+                "group": None,
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 24.0,
+                "resets_at": "2026-12-13T23:20:00+08:00",
+                "signal": "official",
+                "status": "expired",
+                "observed_at": "2026-12-13T18:20:00+08:00",
+                "reason": "window_reset",
+            },
+            {
+                "source": "opencode",
+                "group": None,
+                "window": None,
+                "window_minutes": None,
+                "used_percent": None,
+                "resets_at": None,
+                "signal": "none",
+                "status": "unavailable",
+                "observed_at": None,
+                "reason": "provider_dependent_no_local_quota",
+            },
+            {
+                "source": "codex",
+                "group": "plus",
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 12.0,
+                "resets_at": "2026-11-30T23:00:00+08:00",
+                "signal": "official",
+                "status": "expired",
+                "observed_at": "2026-11-30T21:05:00+08:00",
+                "reason": "window_reset",
+            },
+        ],
+    }
+    wire = dashboard_wire.encode_payload(payload)
+    return report_dashboard.render_dashboard(wire, demo=True, language=language)
+
+
+@unittest.skipIf(sync_playwright is None, "playwright not installed")
+class DashboardBentoRedesignTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.html_path = Path(cls._tmp.name) / "bento_test.html"
+        cls.html_path.write_text(_build_bento_test_html("zh"), encoding="utf-8")
+        cls._pw = sync_playwright().start()
+        cls.browser = cls._pw.chromium.launch()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls._pw.stop()
+        cls._tmp.cleanup()
+
+    def _open_page(self, width=1440, height=900):
+        ctx = self.browser.new_context(viewport={"width": width, "height": height})
+        page = ctx.new_page()
+        external_reqs = []
+        errors = []
+        page.on(
+            "request",
+            lambda r: external_reqs.append(r.url)
+            if not (r.url.startswith("file://") or r.url.startswith("data:"))
+            else None,
+        )
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(self.html_path.as_uri(), wait_until="load")
+        page.wait_for_timeout(120)
+        return ctx, page, external_reqs, errors
+
+    def test_first_screen_bento_theme_topbar_and_lazy_deep_analysis(self):
+        ctx, page, external_reqs, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(external_reqs, [])
+            self.assertEqual(errors, [])
+
+            info = page.evaluate(
+                """() => {
+                    const body = document.body;
+                    const gs = sel => getComputedStyle(document.querySelector(sel));
+                    return {
+                        bentoVisible: !document.getElementById('bento-view').hidden,
+                        deepHidden: document.getElementById('deep-analysis-view').hidden,
+                        topbarControls: document.querySelectorAll('.topbar-controls > *').length,
+                        themeInit: document.documentElement.dataset.theme || 'dark',
+                        bgPage: gs('body').backgroundColor,
+                        bgCard: gs('.bento-hero-card').backgroundColor,
+                        fontFamily: gs('body').fontFamily,
+                        badgesRendered: !!(window.lazyState && window.lazyState.badges && window.lazyState.badges.rendered),
+                        costRendered: !!(window.lazyState && window.lazyState.cost && window.lazyState.cost.rendered),
+                        overflow: document.documentElement.scrollWidth > window.innerWidth,
+                    };
+                }"""
+            )
+            self.assertTrue(info["bentoVisible"])
+            self.assertTrue(info["deepHidden"])
+            self.assertEqual(info["topbarControls"], 3)
+            self.assertEqual(info["bgPage"], "rgb(0, 0, 0)")
+            self.assertEqual(info["bgCard"], "rgb(28, 28, 30)")
+            self.assertNotIn("monospace", info["fontFamily"].lower())
+            self.assertFalse(info["badgesRendered"])
+            self.assertFalse(info["costRendered"])
+            self.assertFalse(info["overflow"])
+
+            # 3-state theme cycle: dark -> light -> auto
+            page.click("#theme-btn")
+            light_info = page.evaluate(
+                """() => ({
+                    saved: localStorage.getItem('tk-theme'),
+                    bgPage: getComputedStyle(document.body).backgroundColor,
+                    bgCard: getComputedStyle(document.querySelector('.bento-hero-card')).backgroundColor,
+                })"""
+            )
+            self.assertEqual(light_info["saved"], "light")
+            self.assertEqual(light_info["bgPage"], "rgb(232, 232, 237)")
+            self.assertEqual(light_info["bgCard"], "rgb(246, 246, 248)")
+            self.assertNotEqual(light_info["bgCard"], "rgb(255, 255, 255)")
+
+            page.click("#theme-btn")
+            self.assertEqual(
+                page.evaluate("() => localStorage.getItem('tk-theme')"), "auto"
+            )
+            page.click("#theme-btn")
+            self.assertEqual(
+                page.evaluate("() => localStorage.getItem('tk-theme')"), "dark"
+            )
+        finally:
+            ctx.close()
+
+    def test_storage_bar_filter_quota_four_states_and_model_expand(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+
+            # Quota 4 states directly from DATA.quota.entries + inactive Codex folded
+            quota_info = page.evaluate(
+                """() => {
+                    const tiles = [...document.querySelectorAll('#bento-ring-grid .ring-tile')];
+                    const states = tiles.map(t => ({
+                        tool: t.dataset.quotaTool,
+                        state: t.dataset.quotaState,
+                        cls: t.className,
+                        hasDashed: !!t.querySelector('.ring-arc.is-estimated'),
+                        hasStale: !!t.querySelector('.ring-arc.is-stale'),
+                        hasArc: !!t.querySelector('.ring-arc'),
+                        text: (t.textContent || '').trim(),
+                    }));
+                    const inactiveBtn = document.getElementById('bento-toggle-inactive-btn');
+                    return {
+                        count: tiles.length,
+                        states,
+                        inactiveHidden: inactiveBtn ? inactiveBtn.hidden : true,
+                        inactiveText: inactiveBtn ? inactiveBtn.textContent : '',
+                    };
+                }"""
+            )
+            self.assertEqual(quota_info["count"], 4)
+            by_tool = {s["tool"]: s for s in quota_info["states"]}
+            self.assertEqual(by_tool["claude"]["state"], "estimated")
+            self.assertTrue(by_tool["claude"]["hasDashed"])
+            self.assertIn("估", by_tool["claude"]["text"])
+            self.assertEqual(by_tool["antigravity"]["state"], "official")
+            self.assertTrue(by_tool["antigravity"]["hasArc"])
+            self.assertFalse(by_tool["antigravity"]["hasDashed"])
+            self.assertFalse(by_tool["antigravity"]["hasStale"])
+            self.assertEqual(by_tool["gemini"]["state"], "stale")
+            self.assertTrue(by_tool["gemini"]["hasStale"])
+            self.assertEqual(by_tool["opencode"]["state"], "no_signal")
+            self.assertFalse(by_tool["opencode"]["hasArc"])
+            self.assertIn("无百分比信号", by_tool["opencode"]["text"])
+            self.assertFalse(quota_info["inactiveHidden"])
+            self.assertIn("Codex", quota_info["inactiveText"])
+
+            # Expand inactive Codex
+            page.click("#bento-toggle-inactive-btn")
+            self.assertEqual(
+                page.locator("#bento-ring-grid .ring-tile").count(), 5
+            )
+            page.click("#bento-toggle-inactive-btn")
+            self.assertEqual(
+                page.locator("#bento-ring-grid .ring-tile").count(), 4
+            )
+
+            # Storage bar segment click filters hero & model rows; click again clears
+            hero_all = page.locator("#bento-hero-value").inner_text().strip()
+            models_all = page.locator("#bento-model-rows .model-trigger").count()
+            page.locator("#bento-storage-bar .storage-seg").first.click()
+            hero_filtered = page.locator("#bento-hero-value").inner_text().strip()
+            models_filtered = page.locator("#bento-model-rows .model-trigger").count()
+            self.assertNotEqual(hero_filtered, hero_all)
+            self.assertLess(models_filtered, models_all)
+
+            page.locator("#bento-storage-bar .storage-seg").first.click()
+            self.assertEqual(
+                page.locator("#bento-hero-value").inner_text().strip(), hero_all
+            )
+            self.assertEqual(
+                page.locator("#bento-model-rows .model-trigger").count(),
+                models_all,
+            )
+
+            # Model row inline expansion
+            first_trigger = page.locator("#bento-model-rows .model-trigger").first
+            self.assertEqual(first_trigger.get_attribute("aria-expanded"), "false")
+            first_trigger.click()
+            self.assertEqual(first_trigger.get_attribute("aria-expanded"), "true")
+            first_detail = page.locator("#bento-model-rows .model-detail").first
+            self.assertTrue(first_detail.is_visible())
+        finally:
+            ctx.close()
+
+    def test_mobile_390_order_touch_targets_and_no_overflow(self):
+        ctx, page, _, errors = self._open_page(390, 844)
+        try:
+            self.assertEqual(errors, [])
+            m = page.evaluate(
+                """() => {
+                    const y = sel => Math.round(document.querySelector(sel).getBoundingClientRect().top + window.scrollY);
+                    const h = sel => Math.round(document.querySelector(sel).getBoundingClientRect().height);
+                    return {
+                        overflow: document.documentElement.scrollWidth > window.innerWidth,
+                        order: [
+                            y('.hero-summary-pane'),
+                            y('#bento-section-quota'),
+                            y('.hero-chart-pane'),
+                            y('.bento-tools-card'),
+                            y('#bento-section-models'),
+                        ],
+                        heights: {
+                            seg: h('#bento-range-seg'),
+                            theme: h('#theme-btn'),
+                            mods: h('#mods-btn'),
+                            tool: h('.tool-row'),
+                            model: h('.model-trigger'),
+                            deep: h('#open-deep-analysis-btn'),
+                        },
+                    };
+                }"""
+            )
+            self.assertFalse(m["overflow"])
+            self.assertEqual(m["order"], sorted(m["order"]))
+            for name, val in m["heights"].items():
+                self.assertGreaterEqual(val, 44, f"{name} touch height {val} < 44")
+        finally:
+            ctx.close()
+
+    def test_a11y_77_keyboard_scrub_esc_popover_and_deep_analysis(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+
+            # Escape closes #mods-pop and restores focus to #mods-btn
+            page.click("#mods-btn")
+            self.assertTrue(
+                page.evaluate("() => document.getElementById('mods-pop').classList.contains('open')")
+            )
+            page.keyboard.press("Escape")
+            closed_ok = page.evaluate(
+                """() => !document.getElementById('mods-pop').classList.contains('open') && document.activeElement && document.activeElement.id === 'mods-btn'"""
+            )
+            self.assertTrue(closed_ok)
+
+            # Keyboard ArrowRight scrubs chart, Escape restores range summary; sr-only table populated
+            sr_rows = page.locator("#bento-trend-a11y-tbody tr").count()
+            self.assertEqual(sr_rows, 7)
+            hero_before = page.locator("#bento-hero-value").inner_text().strip()
+            page.locator("#bento-chart-stage").focus()
+            page.keyboard.press("ArrowRight")
+            scrub_visible = page.evaluate("() => !document.getElementById('bento-scrub-chip').hidden")
+            self.assertTrue(scrub_visible)
+            page.keyboard.press("Escape")
+            self.assertTrue(page.evaluate("() => document.getElementById('bento-scrub-chip').hidden"))
+            self.assertEqual(
+                page.locator("#bento-hero-value").inner_text().strip(), hero_before
+            )
+
+            # Enter Deep Analysis and verify h2 > button.dig-toggle (#77 #6) and back button
+            page.click("#open-deep-analysis-btn")
+            deep_state = page.evaluate(
+                """() => ({
+                    bentoHidden: document.getElementById('bento-view').hidden,
+                    deepVisible: !document.getElementById('deep-analysis-view').hidden,
+                    digBtnInsideH2: !!document.querySelector('#section-trend h2 > button.dig-toggle'),
+                })"""
+            )
+            self.assertTrue(deep_state["bentoHidden"])
+            self.assertTrue(deep_state["deepVisible"])
+            self.assertTrue(deep_state["digBtnInsideH2"])
+
+            page.click("#close-deep-analysis-btn")
+            self.assertFalse(
+                page.evaluate("() => document.getElementById('bento-view').hidden")
+            )
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
