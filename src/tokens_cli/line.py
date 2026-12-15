@@ -6,12 +6,15 @@ Server-side snapshot summarization lazy-imports ``dashboard_wire``, ``decimal``,
 ``outcomes``, and ``zoneinfo`` only when ``tokens serve`` handles ``/api/line``.
 """
 import http.client
+import io
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -19,11 +22,18 @@ from . import lang as lang_module
 
 DEFAULT_PORT = 8765
 DEFAULT_TIMEOUT = 0.3
+STDIN_TIMEOUT = 0.05
 STALE_SECONDS = 30 * 60
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_STDIN_BYTES = 64 * 1024
+SESSION_ID_MAX_LEN = 128
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 PLACEHOLDER = "tokens: —"
 WARN_ENV = "TOKENS_LINE_WARN_USD"
-FORMAT_FIELDS = frozenset({"cost", "tokens", "top", "top_share", "delta", "age"})
+FORMAT_FIELDS = frozenset({
+    "cost", "session_cost", "tokens", "top", "top_share", "delta", "age", "unpriced",
+})
+UNPRICED_MIN_SHARE = 0.05
 SHORT_SOURCE_LABELS = {
     "claude": "Claude",
     "gemini": "Gemini",
@@ -51,6 +61,7 @@ def empty_summary():
         "top_source": None,
         "top_source_label": None,
         "top_share": None,
+        "unpriced_share": None,
         "delta_pct": None,
         "baseline_days": 0,
         "generated_at": None,
@@ -156,6 +167,28 @@ def _valid_hourly(values):
     return out
 
 
+def _price_cost_row(model_entry, parts, uncertain, part_indices, rates_table, decimal_cls):
+    """Return Decimal USD for one cost row, or None when the row is unpriced."""
+    if uncertain is True or model_entry.get("hidden"):
+        return None
+    if not isinstance(parts, list):
+        return None
+    rates = rates_table.get(model_entry.get("model"))
+    if rates is None or len(rates) != len(_COST_COMPONENTS):
+        return None
+    row_cost = decimal_cls(0)
+    for comp_idx, pos in enumerate(part_indices):
+        val = parts[pos] if 0 <= pos < len(parts) else 0
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        if val > 0:
+            rate = rates[comp_idx]
+            if rate is None:
+                return None
+            row_cost += decimal_cls(val) * rate
+    return row_cost / decimal_cls(1_000_000)
+
+
 def _compute_today_cost_and_sources(payload, today):
     from decimal import Decimal
     from . import outcomes
@@ -166,6 +199,8 @@ def _compute_today_cost_and_sources(payload, today):
     total_cost = Decimal(0)
     priced_rows = 0
     unpriced_rows = 0
+    priced_tokens = 0
+    unpriced_tokens = 0
 
     if (isinstance(cost, dict) and cost.get("schema") == 1
             and isinstance(cost.get("components"), list)
@@ -195,38 +230,24 @@ def _compute_today_cost_and_sources(payload, today):
             model_name = model_entry.get("model")
             if not isinstance(source, str) or not source or not isinstance(model_name, str):
                 continue
-            if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0:
-                source_tokens[source] = source_tokens.get(source, 0) + reported
-            if uncertain is True or model_entry.get("hidden"):
+            row_tokens = (
+                reported
+                if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0
+                else 0
+            )
+            if row_tokens > 0:
+                source_tokens[source] = source_tokens.get(source, 0) + row_tokens
+            row_usd = _price_cost_row(
+                model_entry, parts, uncertain, part_indices, rates_table, Decimal,
+            )
+            if row_usd is None:
                 unpriced_rows += 1
+                unpriced_tokens += row_tokens
                 continue
-            if not isinstance(parts, list):
-                unpriced_rows += 1
-                continue
-            rates = rates_table.get(model_name)
-            if rates is None or len(rates) != len(_COST_COMPONENTS):
-                unpriced_rows += 1
-                continue
-            row_cost = Decimal(0)
-            priceable = True
-            for comp_idx, pos in enumerate(part_indices):
-                val = parts[pos] if 0 <= pos < len(parts) else 0
-                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-                    priceable = False
-                    break
-                if val > 0:
-                    rate = rates[comp_idx]
-                    if rate is None:
-                        priceable = False
-                        break
-                    row_cost += Decimal(val) * rate
-            if not priceable:
-                unpriced_rows += 1
-                continue
-            row_usd = row_cost / Decimal(1_000_000)
             total_cost += row_usd
             source_costs[source] = source_costs.get(source, Decimal(0)) + row_usd
             priced_rows += 1
+            priced_tokens += row_tokens
 
     if not source_tokens:
         for entry in payload.get("achievement_daily") or ():
@@ -245,6 +266,12 @@ def _compute_today_cost_and_sources(payload, today):
     else:
         cost_usd = 0.0
 
+    total_cost_tokens = priced_tokens + unpriced_tokens
+    unpriced_share = (
+        round(unpriced_tokens / total_cost_tokens, 4)
+        if total_cost_tokens > 0 else None
+    )
+
     top_source = None
     top_share = None
     priced_sources = [(src, val) for src, val in source_costs.items() if val > 0]
@@ -260,7 +287,7 @@ def _compute_today_cost_and_sources(payload, today):
             top_source = tok_sources[0][0]
             top_share = round(tok_sources[0][1] / tok_total, 4)
 
-    return cost_usd, top_source, top_share
+    return cost_usd, top_source, top_share, unpriced_share
 
 
 def _compute_baseline_delta(payload, today, today_tokens, clock):
@@ -358,9 +385,9 @@ def summarize_snapshot(payload, checked_at=None):
                     today_tokens = val
                 break
 
-    cost_usd, top_source, top_share = (
+    cost_usd, top_source, top_share, unpriced_share = (
         _compute_today_cost_and_sources(payload, raw_day)
-        if raw_day else (0.0, None, None)
+        if raw_day else (0.0, None, None, None)
     )
     top_source_label = _short_source_label(top_source, payload.get("source_labels"))
     clock = _parse_generated_clock(payload.get("generated"))
@@ -376,6 +403,7 @@ def summarize_snapshot(payload, checked_at=None):
         "top_source": top_source,
         "top_source_label": top_source_label,
         "top_share": top_share,
+        "unpriced_share": unpriced_share,
         "delta_pct": delta_pct,
         "baseline_days": baseline_days,
         "generated_at": generated_at,
@@ -389,6 +417,82 @@ def summarize_wire(wire, checked_at=None):
     return summarize_snapshot(payload, checked_at=checked_at)
 
 
+def validate_session_id(value):
+    """Allow only [A-Za-z0-9._-] up to 128 chars; reject dot-only and all else."""
+    if not isinstance(value, str) or value in (".", ".."):
+        return None
+    if _SESSION_ID_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def summarize_session_costs(records, *, since=None, until=None, anonymize=False):
+    """Build an in-memory session_id -> {cost_usd, tokens} index from scan records.
+
+    Runs inside ``LiveDashboard.refresh()`` on records already in memory; never
+    persisted to ``live_snapshot`` and disabled when ``anonymize=True``.
+    """
+    if anonymize or not records:
+        return {}
+    from decimal import Decimal
+    from . import outcomes, readers
+
+    rates_table = outcomes._reference_rates()
+    acc = {}  # sid -> [Decimal_cost, priced_rows, unpriced_rows, tokens]
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        day = record.get("date")
+        if since and (not isinstance(day, str) or day < since):
+            continue
+        if until and (not isinstance(day, str) or day > until):
+            continue
+        sid = validate_session_id(record.get("session"))
+        if sid is None:
+            continue
+        entry = acc.get(sid)
+        if entry is None:
+            entry = [Decimal(0), 0, 0, 0]
+            acc[sid] = entry
+        raw_total = record.get("total")
+        if not isinstance(raw_total, bool) and isinstance(raw_total, int) and raw_total > 0:
+            entry[3] += raw_total
+
+        parts, uncertain = readers.billing_view(record)
+        model_name = record.get("model")
+        rates = rates_table.get(model_name) if isinstance(model_name, str) else None
+        if uncertain or rates is None or len(rates) != len(_COST_COMPONENTS):
+            entry[2] += 1
+            continue
+        row_cost = Decimal(0)
+        priceable = True
+        for val, rate in zip(parts, rates):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                priceable = False
+                break
+            if val > 0:
+                if rate is None:
+                    priceable = False
+                    break
+                row_cost += Decimal(val) * rate
+        if not priceable:
+            entry[2] += 1
+            continue
+        entry[0] += row_cost / Decimal(1_000_000)
+        entry[1] += 1
+
+    result = {}
+    for sid, (total_cost, priced_rows, unpriced_rows, tokens) in acc.items():
+        if priced_rows > 0:
+            cost_usd = round(float(total_cost), 6)
+        elif unpriced_rows > 0:
+            cost_usd = None
+        else:
+            cost_usd = 0.0
+        result[sid] = {"cost_usd": cost_usd, "tokens": tokens}
+    return result
+
+
 def with_checked_at(summary, checked_at):
     """Return a shallow copy of a cached summary updated with checked_at."""
     result = dict(summary)
@@ -400,8 +504,132 @@ def with_checked_at(summary, checked_at):
 
 
 # ---------------------------------------------------------------------------
-# Client-side HTTP fetch & formatting (stdlib urllib only, 300ms total budget)
+# Client-side stdin session reader, HTTP fetch & formatting (stdlib only)
 # ---------------------------------------------------------------------------
+
+def parse_stdin_session(raw):
+    """Extract only validated ``session_id`` and ``cost.total_cost_usd`` from stdin JSON.
+
+    Follows Claude Code's official statusLine stdin schema:
+    https://code.claude.com/docs/en/statusline
+    Never reads or retains ``transcript_path`` or any filesystem path.
+    """
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        return None
+    if not text or not text.strip():
+        return None
+    try:
+        obj = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    session_id = validate_session_id(obj.get("session_id"))
+    cost_usd = None
+    cost_block = obj.get("cost")
+    if isinstance(cost_block, dict):
+        cost_usd = _finite_number(cost_block.get("total_cost_usd"))
+
+    if session_id is None and cost_usd is None:
+        return None
+    return {"session_id": session_id, "cost_usd": cost_usd}
+
+
+def read_stdin_session(stream=None, *, timeout=STDIN_TIMEOUT):
+    """Read Claude Code statusLine JSON from stdin within a strict timeout.
+
+    Gives up immediately if stdin is a TTY, empty, exceeds ``MAX_STDIN_BYTES``,
+    returns invalid JSON, or delivers no data within ``timeout`` (default 50ms).
+    Never raises and never blocks a shell prompt or status bar.
+    """
+    stream = sys.stdin if stream is None else stream
+    if stream is None:
+        return None
+    try:
+        if stream.isatty():
+            return None
+    except (AttributeError, OSError, ValueError):
+        pass
+
+    fd = None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+        fd = None
+
+    if fd is None:
+        try:
+            raw = stream.read(MAX_STDIN_BYTES + 1)
+        except (OSError, ValueError):
+            return None
+        if not raw:
+            return None
+        if isinstance(raw, str):
+            raw_bytes = raw.encode("utf-8", errors="ignore")
+        elif isinstance(raw, bytes):
+            raw_bytes = raw
+        else:
+            return None
+        if len(raw_bytes) > MAX_STDIN_BYTES:
+            return None
+        return parse_stdin_session(raw_bytes)
+
+    if os.name != "posix":
+        try:
+            raw = stream.read(MAX_STDIN_BYTES + 1)
+        except (OSError, ValueError):
+            return None
+        if not raw:
+            return None
+        raw_bytes = raw.encode("utf-8", errors="ignore") if isinstance(raw, str) else raw
+        if not isinstance(raw_bytes, bytes) or len(raw_bytes) > MAX_STDIN_BYTES:
+            return None
+        return parse_stdin_session(raw_bytes)
+
+    import select
+
+    deadline = time.monotonic() + max(0.001, float(timeout))
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            break
+        try:
+            chunk = os.read(fd, min(8192, MAX_STDIN_BYTES - total + 1))
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_STDIN_BYTES:
+            return None
+        chunks.append(chunk)
+
+    if not chunks:
+        return None
+    return parse_stdin_session(b"".join(chunks))
+
 
 def _set_response_timeout(response, remaining):
     fp = getattr(response, "fp", None)
@@ -411,7 +639,8 @@ def _set_response_timeout(response, remaining):
         sock.settimeout(max(0.001, remaining))
 
 
-def fetch_line(port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT, host="127.0.0.1"):
+def fetch_line(port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT, host="127.0.0.1",
+               session_id=None):
     """Fetch /api/line from loopback tokens serve within a strict total timeout.
 
     Never raises and never falls back to scanning local logs.
@@ -419,6 +648,9 @@ def fetch_line(port=DEFAULT_PORT, timeout=DEFAULT_TIMEOUT, host="127.0.0.1"):
     """
     deadline = time.monotonic() + max(0.001, float(timeout))
     url = f"http://{host}:{port}/api/line"
+    valid_sid = validate_session_id(session_id) if session_id is not None else None
+    if valid_sid is not None:
+        url = f"{url}?session={urllib.parse.quote(valid_sid, safe='')}"
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     # Bypass system and environment HTTP proxies for loopback.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -603,12 +835,16 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
         return PLACEHOLDER
 
     cost_usd = _finite_number(data.get("cost_usd"))
+    session_cost_usd = _finite_number(data.get("session_cost_usd"))
     tokens_val = _nonneg_int(data.get("tokens"))
     top_label = (
         data.get("top_source_label")
         or _short_source_label(data.get("top_source"))
     )
     top_share_val = _finite_number(data.get("top_share"))
+    unpriced_share_val = _finite_number(data.get("unpriced_share"))
+    if unpriced_share_val is not None and unpriced_share_val > 1.0:
+        unpriced_share_val = None
     delta_val = _finite_number(data.get("delta_pct"), allow_negative=True)
 
     gen_dt = _parse_iso_dt(data.get("generated_at"))
@@ -623,18 +859,32 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
 
     values = {
         "cost": _format_cost(cost_usd),
+        "session_cost": _format_cost(session_cost_usd),
         "tokens": _format_tokens(tokens_val),
         "top": str(top_label) if top_label else "—",
         "top_share": f"{round(top_share_val * 100)}%" if top_share_val is not None else "—",
         "delta": _format_delta(delta_val),
         "age": _format_age(age_seconds),
+        "unpriced": f"{round(unpriced_share_val * 100)}%" if unpriced_share_val is not None else "—",
     }
 
     if fmt is not None:
         body = _render_template(fmt, values)
     else:
-        today_word = "今日" if lang == "zh" else "today"
-        segments = [f"{values['cost']} {today_word}"]
+        if session_cost_usd is not None:
+            if lang == "zh":
+                segments = [
+                    f"本会话 {values['session_cost']}",
+                    f"今日 {values['cost']}",
+                ]
+            else:
+                segments = [
+                    f"session {values['session_cost']}",
+                    f"today {values['cost']}",
+                ]
+        else:
+            today_word = "今日" if lang == "zh" else "today"
+            segments = [f"{values['cost']} {today_word}"]
         if top_label:
             if top_share_val is not None:
                 segments.append(f"{values['top']} {values['top_share']}")
@@ -642,6 +892,11 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
                 segments.append(values["top"])
         if delta_val is not None:
             segments.append(values["delta"])
+        if (cost_usd is not None
+                and unpriced_share_val is not None
+                and unpriced_share_val >= UNPRICED_MIN_SHARE):
+            unpriced_word = "待定价" if lang == "zh" else "unpriced"
+            segments.append(f"{values['unpriced']} {unpriced_word}")
         body = " · ".join(segments)
 
     if stale:
@@ -667,14 +922,17 @@ def _parse_port_arg(raw):
 
 def _line_help_text():
     return (
-        "usage: tokens line [--port PORT] [--format TEMPLATE] [--lang {en,zh}] [--json]\n\n"
+        "usage: tokens line [--port PORT] [--format TEMPLATE] [--lang {en,zh}] "
+        "[--stdin-session] [--json]\n\n"
         "Print a fast one-line today spend summary from the running `tokens serve` snapshot.\n"
         "Times out after 300ms and outputs a placeholder (`tokens: —`) without scanning logs.\n\n"
         "options:\n"
         "  -h, --help         show this help message and exit\n"
         "  --port PORT        live Dashboard loopback port (default: 8765)\n"
-        "  --format TEMPLATE  custom template using {cost} {tokens} {top} {top_share} {delta} {age}\n"
+        "  --format TEMPLATE  custom template using {cost} {session_cost} {tokens} "
+        "{top} {top_share} {delta} {age} {unpriced}\n"
         "  --lang {en,zh}     output language (default: TOKENS_LANG or system locale)\n"
+        "  --stdin-session    read Claude Code statusLine JSON from stdin (50ms timeout)\n"
         "  --json             print raw JSON from /api/line\n"
     )
 
@@ -685,6 +943,7 @@ def _parse_line_argv(argv):
     fmt = None
     lang_arg = None
     as_json = False
+    stdin_session = False
     saw_line = False
     i = 0
     n = len(argv)
@@ -695,6 +954,9 @@ def _parse_line_argv(argv):
             raise SystemExit(0)
         if tok == "--json":
             as_json = True
+            i += 1
+        elif tok == "--stdin-session":
+            stdin_session = True
             i += 1
         elif tok == "--port":
             if i + 1 >= n:
@@ -728,27 +990,53 @@ def _parse_line_argv(argv):
     if fmt is not None:
         validate_format_template(fmt)
     resolved_lang = lang_module.resolve_lang(lang_arg)
-    return port, fmt, resolved_lang, as_json
+    return port, fmt, resolved_lang, as_json, stdin_session
 
 
-def run_cli(argv, *, timeout=DEFAULT_TIMEOUT):
+def run_cli(argv, *, timeout=DEFAULT_TIMEOUT, stdin=None):
     """Entry point for `tokens line`."""
     try:
-        port, fmt, resolved_lang, as_json = _parse_line_argv(argv)
+        port, fmt, resolved_lang, as_json, stdin_session = _parse_line_argv(argv)
     except ValueError as exc:
         print(f"tokens line: error: {exc}", file=sys.stderr)
         raise SystemExit(2)
 
+    session_info = None
+    if stdin_session:
+        try:
+            session_info = read_stdin_session(stdin, timeout=STDIN_TIMEOUT)
+        except Exception:  # never crash or block status bar on stdin failures
+            session_info = None
+
+    claude_cost = (
+        session_info.get("cost_usd")
+        if isinstance(session_info, dict) else None
+    )
+    query_sid = (
+        session_info.get("session_id")
+        if isinstance(session_info, dict) and claude_cost is None
+        else None
+    )
+
     try:
-        data, error = fetch_line(port=port, timeout=timeout)
+        data, error = fetch_line(port=port, timeout=timeout, session_id=query_sid)
     except Exception:  # a status-bar command must never print a traceback
         data, error = None, "unavailable"
+
+    if data is not None and claude_cost is not None:
+        data = dict(data)
+        data["session_cost_usd"] = claude_cost
+        data["session_cost_source"] = "claude_code"
+
     if as_json:
         if data is not None:
             print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         else:
-            print(json.dumps({"has_snapshot": False, "error": error},
-                             ensure_ascii=False, separators=(",", ":")))
+            err_payload = {"has_snapshot": False, "error": error}
+            if claude_cost is not None:
+                err_payload["session_cost_usd"] = claude_cost
+                err_payload["session_cost_source"] = "claude_code"
+            print(json.dumps(err_payload, ensure_ascii=False, separators=(",", ":")))
         return 0
 
     if data is None:
