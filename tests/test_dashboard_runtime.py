@@ -5224,6 +5224,238 @@ class DashboardRuntimeTests(unittest.TestCase):
                 context.close()
 
 
+@unittest.skipIf(sync_playwright is None, "Playwright is required")
+class DashboardPerfMemoBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        records = [
+            {
+                "source": "claude",
+                "model": "claude-sonnet-4-6",
+                "date": "2026-10-18",
+                "ts": "2026-10-18T10:00:00+00:00",
+                "input": 1_000_000,
+                "output": 200_000,
+                "cache_read": 500_000,
+                "cache_write": 0,
+                "total": 1_700_000,
+                "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 200_000, 500_000, 0, 0]},
+                "cwd": "/synthetic/repo-a",
+                "session": "sess-1",
+            },
+            {
+                "source": "codex",
+                "model": "gpt-5.4",
+                "date": "2026-10-19",
+                "ts": "2026-10-19T11:00:00+00:00",
+                "input": 800_000,
+                "output": 100_000,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 900_000,
+                "billing": {"v": 1, "uncertain": False, "parts": [800_000, 100_000, 0, 0, 0]},
+                "cwd": "/synthetic/repo-b",
+                "session": "sess-2",
+            },
+        ]
+        for i in range(1, 10):
+            records.append({
+                "source": "opencode",
+                "model": f"extra-model-{i:02d}",
+                "date": "2026-10-19",
+                "ts": f"2026-10-19T12:{i:02d}:00+00:00",
+                "input": 1000 * i,
+                "output": 500 * i,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 1500 * i,
+                "billing": {"v": 1, "uncertain": False, "parts": [1000 * i, 500 * i, 0, 0, 0]},
+                "cwd": "/synthetic/repo-b",
+                "session": "sess-2",
+            })
+
+        payload = dashboard_payload.build_payload(
+            records,
+            sources=["claude", "codex", "opencode"],
+            generated_at=datetime(2026, 10, 19, 12, 30, 0, tzinfo=timezone.utc),
+            include_quota=False,
+        )
+        payload.setdefault("snapshot", {})["timezone"] = "UTC"
+        wire = dashboard_wire.encode_payload(payload)
+        html = report_dashboard.render_dashboard(wire, language="zh")
+        cls.html_path = Path(cls._tmp.name) / "dashboard.html"
+        cls.html_path.write_text(html, encoding="utf-8")
+
+        cls._pw = sync_playwright().start()
+        cls.browser = cls._pw.chromium.launch(headless=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.browser.close()
+        finally:
+            cls._pw.stop()
+            cls._tmp.cleanup()
+
+    def _open_page(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 820})
+        ctx.add_init_script("""
+          try {
+            localStorage.setItem('tk-theme', 'dark');
+            localStorage.setItem('tk-motion', 'off');
+          } catch (e) {}
+        """)
+        page = ctx.new_page()
+        page.goto(self.html_path.as_uri(), wait_until="load")
+        page.wait_for_function("() => typeof themeVisualsReady !== 'undefined' && themeVisualsReady")
+        return ctx, page
+
+    def test_invalidation_theme_switch_refreshes_derived_and_svg_palette(self):
+        ctx, page = self._open_page()
+        try:
+            before = page.evaluate("""() => ({
+                theme: document.documentElement.getAttribute('data-theme'),
+                rev: stateRevision,
+                barFills: Array.from(document.querySelectorAll('#bar rect.seg')).map(r => r.getAttribute('fill')),
+                donutFills: Array.from(document.querySelectorAll('#donut path.slice')).map(p => p.getAttribute('fill')),
+                darkColor: DATA.colors.dark['claude-sonnet-4-6'],
+                lightColor: DATA.colors.light['claude-sonnet-4-6'],
+            })""")
+            self.assertEqual(before["theme"], "dark")
+            self.assertNotEqual(before["darkColor"], before["lightColor"])
+            self.assertIn(before["darkColor"], before["barFills"])
+            self.assertIn(before["darkColor"], before["donutFills"])
+
+            page.evaluate("() => applyTheme('light')")
+            after = page.evaluate("""() => ({
+                theme: document.documentElement.getAttribute('data-theme'),
+                rev: stateRevision,
+                barFills: Array.from(document.querySelectorAll('#bar rect.seg')).map(r => r.getAttribute('fill')),
+                donutFills: Array.from(document.querySelectorAll('#donut path.slice')).map(p => p.getAttribute('fill')),
+            })""")
+            self.assertEqual(after["theme"], "light")
+            self.assertGreater(after["rev"], before["rev"], "theme switch must invalidate derived cache")
+            self.assertIn(before["lightColor"], after["barFills"])
+            self.assertIn(before["lightColor"], after["donutFills"])
+            self.assertNotIn(before["darkColor"], after["barFills"])
+        finally:
+            ctx.close()
+
+    def test_invalidation_unit_price_save_updates_rendered_cost(self):
+        ctx, page = self._open_page()
+        try:
+            cost_before = page.locator("#cost-body").inner_text()
+            page.locator("#cost-price-btn").click()
+            page.wait_for_selector("#cost-modal.open")
+            first_row = page.locator("#cost-editor-list .cost-ed-row").first
+            for part_idx, val in ((0, "10"), (1, "20"), (2, "2")):
+                inp = first_row.locator(f"input.cost-rate[data-cost-part='{part_idx}']")
+                if inp.count():
+                    inp.fill(val)
+            page.locator("#cost-save").click()
+            page.wait_for_function("() => !document.getElementById('cost-modal').classList.contains('open')")
+            cost_after = page.locator("#cost-body").inner_text()
+            self.assertNotEqual(cost_before, cost_after, "saving unit price must refresh rendered cost")
+            self.assertIn("15.00", cost_after)
+        finally:
+            ctx.close()
+
+    def test_invalidation_live_push_language_and_source_filter(self):
+        ctx, page = self._open_page()
+        try:
+            res = page.evaluate("""() => {
+                const initSubs = allOtherSubModels().slice();
+                const initMomentsZh = buildMomentEvents().map(e => e.label);
+
+                // 1. Tool/source filter invalidates allOtherSubModels
+                setSourceHidden('opencode', true);
+                const hiddenSubs = allOtherSubModels().slice();
+                restoreAllSources();
+                const restoredSubs = allOtherSubModels().slice();
+
+                // 2. Language switch invalidates buildMomentEvents
+                toggleLanguage();
+                const langAfterToggle = dashboardLanguage;
+                const momentsEn = buildMomentEvents().map(e => e.label);
+                toggleLanguage();
+                const momentsZhBack = buildMomentEvents().map(e => e.label);
+
+                // 3. tokens serve live push (reconcileLiveData) invalidates all caches
+                const revBefore = dataRevision;
+                const next = JSON.parse(JSON.stringify(DATA));
+                next.calendar_day = '2026-10-20';
+                next.generated = '2026-10-20T12:30:00+00:00';
+                next.snapshot = Object.assign({}, next.snapshot, {
+                    id: 'snap-live-2',
+                    timezone: 'system local time',
+                });
+                next.other_models = (next.other_models || []).concat([
+                    { day: '2026-10-20', models: { 'extra-model-live': 7777 } },
+                ]);
+                next.day = (next.day || []).concat([
+                    {
+                        period: '2026-10-20',
+                        total: 500000,
+                        calls: 2,
+                        models: { 'claude-sonnet-4-6': 492223, other: 7777 },
+                        model_calls: { 'claude-sonnet-4-6': 1, other: 1 },
+                    },
+                ]);
+                next.day_details = Object.assign({}, next.day_details, {
+                    '2026-10-20': {
+                        cwds: [['repo-live', 500000, '/synthetic/repo-live', { 'claude-sonnet-4-6': 500000 }]],
+                    },
+                });
+                reconcileLiveData(next);
+                const revAfter = dataRevision;
+                const liveSubs = allOtherSubModels().slice();
+                const liveAllOtherSel = allOtherModelsSelected();
+                applyRange('today');
+                const liveTodayInfo = Object.assign({}, rangeInfo());
+                applyRange('all');
+                const liveMoments = buildMomentEvents().map(e => ({ kind: e.kind, day: e.day, label: e.label }));
+
+                return {
+                    initSubs,
+                    hiddenSubs,
+                    restoredSubs,
+                    initMomentsZh,
+                    langAfterToggle,
+                    momentsEn,
+                    momentsZhBack,
+                    revBefore,
+                    revAfter,
+                    liveSubs,
+                    liveAllOtherSel,
+                    liveTodayInfo,
+                    liveMoments,
+                };
+            }""")
+            self.assertTrue(res["initSubs"], "initial other sub-models should be non-empty")
+            self.assertEqual(res["hiddenSubs"], [], "hiding opencode must invalidate allOtherSubModels")
+            self.assertEqual(res["restoredSubs"], res["initSubs"], "restoring sources must restore allOtherSubModels")
+            self.assertEqual(res["langAfterToggle"], "en")
+            self.assertNotEqual(res["initMomentsZh"], res["momentsEn"], "language switch must invalidate buildMomentEvents")
+            self.assertTrue(
+                any("Reached " in lbl or "Newly observed project " in lbl for lbl in res["momentsEn"]),
+                f"expected English moment labels, got {res['momentsEn']}",
+            )
+            self.assertEqual(res["momentsZhBack"], res["initMomentsZh"])
+            self.assertGreater(res["revAfter"], res["revBefore"], "reconcileLiveData must increment dataRevision")
+            self.assertIn("extra-model-live", res["liveSubs"], "live push must invalidate allOtherSubModels")
+            self.assertFalse(res["liveAllOtherSel"], "new live sub-model must invalidate allOtherModelsSelected")
+            self.assertEqual(res["liveTodayInfo"]["since"], "2026-10-20")
+            self.assertEqual(res["liveTodayInfo"]["timeZone"], "system local time")
+            self.assertTrue(res["liveTodayInfo"]["anchored"])
+            self.assertTrue(
+                any(m["kind"] == "project" and m["day"] == "2026-10-20" and "repo-live" in m["label"] for m in res["liveMoments"]),
+                f"live push must invalidate buildMomentEvents, got {res['liveMoments']}",
+            )
+        finally:
+            ctx.close()
+
+
 @unittest.skipIf(sync_playwright is None, "Playwright is not installed")
 class DashboardPerfLazyBrowserTests(unittest.TestCase):
     """Browser tests for #99 perf optimizations (lazy daily table, cache invalidation,
