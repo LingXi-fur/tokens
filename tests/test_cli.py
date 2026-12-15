@@ -2790,7 +2790,7 @@ class TopCliTests(unittest.TestCase):
     def test_anonymize_and_privacy_boundaries(self):
         secret_session = "deadbeef-1234-5678-9abc-secret999999"
         secret_project = "secret-client-repo"
-        secret_cwd = f"/Users/alice/private/{secret_project}"
+        secret_cwd = f"/synthetic/alice/private/{secret_project}"
         canary = "CANARY_CONVERSATION_BODY_NEVER_SHOW"
         records = [
             self._rec(
@@ -2824,7 +2824,7 @@ class TopCliTests(unittest.TestCase):
             self.assertIn("deadbeef", blob)
             self.assertIn(secret_project, blob)
             self.assertNotIn(secret_session, blob)
-            self.assertNotIn("/Users/alice/private", blob)
+            self.assertNotIn("/synthetic/alice/private", blob)
             self.assertNotIn(canary, blob)
 
         self.assertTrue(anon["anonymized"])
@@ -2841,7 +2841,7 @@ class TopCliTests(unittest.TestCase):
             self.assertNotIn(secret_project, blob)
             self.assertNotIn("deadbeef", blob)
             self.assertNotIn("cafebabe", blob)
-            self.assertNotIn("/Users/alice", blob)
+            self.assertNotIn("/synthetic/alice", blob)
             self.assertNotIn(canary, blob)
 
     def test_low_cache_read_color_hint_and_bilingual_empty(self):
@@ -2915,6 +2915,54 @@ class TopCliTests(unittest.TestCase):
         )
         self.assertEqual("json0001", row["session"])
         self.assertEqual("tokens", row["project"])
+
+    def test_top_supports_relative_dates(self):
+        fixed_now = datetime(2026, 12, 15, 10, 0, 0, tzinfo=ZoneInfo("UTC"))
+        records = [
+            # 2026-12-08: outside --since 7d (2026-12-09..2026-12-15)
+            self._rec(session="tooold01-aaaa", ts="2026-12-08T12:00:00Z", inp=5_000_000),
+            # 2026-12-09: inclusive boundary of --since 7d
+            self._rec(session="inweek01-aaaa", ts="2026-12-09T12:00:00Z", inp=1_000_000),
+            # 2026-12-14: yesterday
+            self._rec(session="yest0001-aaaa", ts="2026-12-14T15:00:00Z", inp=2_000_000),
+            # 2026-12-15: today
+            self._rec(session="today001-aaaa", ts="2026-12-15T08:00:00Z", inp=500_000),
+        ]
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+        cli._ensure_cli_imports()
+        with mock.patch.object(cli, "datetime", _FrozenDatetime), \
+                mock.patch.object(top, "datetime", _FrozenDatetime), \
+                mock.patch.object(cli.readers, "read_all", return_value=records), \
+                mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            out_7d = io.StringIO()
+            with mock.patch("sys.stdout", out_7d):
+                rc = cli.main(["top", "--source", "claude", "--since", "7d", "--json"])
+            self.assertEqual(0, rc)
+            payload_7d = json.loads(out_7d.getvalue())
+            self.assertEqual("2026-12-09", payload_7d["range"]["since"])
+            self.assertEqual("2026-12-15", payload_7d["range"]["until"])
+            self.assertFalse(payload_7d["range"]["is_today"])
+            self.assertEqual(
+                ["yest0001", "inweek01", "today001"],
+                [row["session"] for row in payload_7d["sessions"]],
+            )
+
+            out_yest = io.StringIO()
+            with mock.patch("sys.stdout", out_yest):
+                rc = cli.main([
+                    "top", "--source", "claude",
+                    "--since", "yesterday", "--until", "yesterday", "--json",
+                ])
+            self.assertEqual(0, rc)
+            payload_yest = json.loads(out_yest.getvalue())
+            self.assertEqual("2026-12-14", payload_yest["range"]["since"])
+            self.assertEqual("2026-12-14", payload_yest["range"]["until"])
+            self.assertEqual(["yest0001"], [row["session"] for row in payload_yest["sessions"]])
 
     def test_cli_flag_validation(self):
         for bad_args in (
