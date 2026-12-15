@@ -63,12 +63,12 @@ cd tokens
 
 ### 订阅额度
 
-`./run quota` 回答“这个窗口还剩多少、照现在速度几点会撞线”。它读取 Codex 官方 `rate_limits` 快照和 Claude 撞线事件。Codex 窗口按 `window_minutes` 识别（例如 300 或 10080），不按 `primary`/`secondary` 标签；不同 `limit_id`/`limit_name` 的额度分开计算。每个窗口显示最新使用百分比、按报告时区换算的重置时间、最近 60 分钟快照得到的速度，以及外推撞线时间；快照少于两个或跨度不足五分钟时明确显示“数据不足”。已经重置的窗口会标记为已重置，不再展示旧百分比。
+`./run quota` 以统一视图回答“这个窗口还剩多少、照现在速度几点会撞线”，`tokens` 自身不发网络请求。Codex 读取本地会话 JSONL 日志中的官方 `rate_limits` 快照（按 `window_minutes` 如 300 / 10080 识别窗口，不同 `limit_id`/`limit_name` 分开计算，显示已用百分比、按报告时区换算的重置时间、近 60 分钟速度与外推撞线时间；已重置窗口不再展示旧百分比）。
 
-Claude 没有官方百分比，因此该区块明确标注为估算。对每个带重置时间的撞线事件，把 `[重置 − 5h, 撞线时刻]` 内的直连 token 作为一个容量样本；只统计 Anthropic 直连记录（模型以 `claude-` 开头，且请求名归一后等于该模型），经 CCR 路由到 GLM/DeepSeek 等后端的 token 不计入。已经结束且没有撞线事件的 5 小时窗口还会提供容量下限：容量取 `max(撞线样本中位数, 最高安全窗口)`；若安全窗口高于所有撞线样本，报告会说明撞线样本已过时。报告输出中位数、最小/最大值和样本数，再用最新 5 小时分段中的第一条直连记录推断当前窗口。窗口边界是近似值，且不按模型消耗权重加权。OpenCode 没有额度信号，会明确显示无官方额度数据。
+Claude Code 在 `~/.claude/settings.json` 的 `statusLine` 中配置 `tokens line --stdin-session` 后，优先读取缓存在 `claude-quota-v1.json`（权限 `0600`）中的官方 5 小时与 7 天 `rate_limits`（订阅用户首次回复后可用；API key 用户不含该字段）。仅在没有官方缓存时，才回退为明确标注“估算”的 5 小时方案——用历史 429 撞线窗口（`hits`）与已结束未撞线安全窗口下限（`safe_floor`）中的 Anthropic 直连用量推算（排除 CCR 路由后端）。Antigravity 桌面版不落盘额度文件，但若 `PATH` 上有官方 `agy` CLI，`tokens quota` 会可选调用 `agy usage --json`（≤3 秒超时，在 `antigravity-quota-v1.json` 缓存 5 分钟，可设 `TOKENS_QUOTA_DISABLE_CLI=1` 关闭；绝不在 `tokens line` 快速路径调用）。OpenCode 只读展示 `opencode.db` 中的结构化 429 / 服务商限额事件（不编造百分比），Gemini CLI 如实标注无本地额度信号。
 
-`--source codex`（可重复）限定来源，`--json` 输出机器可读结果，`--no-cache` 忽略本地缓存目录下独立的 `quota-v1.json` 扫描缓存。只使用时间戳、额度字段、模型名和 token 合计；不打印消息正文、cwd、会话 ID 或项目名。首次运行需要扫描全部本地日志，可能较慢；后续运行会复用额度扫描缓存与读取器缓存。
-看板右下角的“今日”浮窗会显示同样的窗口——Codex 官方快照与 Claude 估算——包括已用百分比细条、重置时间和预计用完时间，时间按报告时区显示；`tokens serve` 每次实时快照都会刷新，静态看板则保留生成时的快照。
+`--source codex`（可重复）限定来源，`--json` 输出机器可读结果（含统一 `entries` 数组），`--no-cache` 忽略本地缓存目录下的额度缓存（`quota-v1.json`、`claude-quota-v1.json`、`antigravity-quota-v1.json`）。只使用时间戳、额度字段、分组/服务商标签、模型名和 token 合计；不打印消息正文、cwd、会话 ID 或项目名。首次运行需要扫描全部本地日志，可能较慢；后续运行会复用额度缓存与读取器缓存。
+看板右下角的“今日”浮窗会显示同样的窗口——有官方信号时展示官方快照，缺失时回退 Claude 估算——包括已用百分比细条、重置时间和预计用完时间，时间按报告时区显示；`tokens serve` 每次实时快照都会刷新，静态看板则保留生成时的快照。
 
 ### Token 投入产出
 
@@ -340,7 +340,7 @@ tokens [day|week|month|all|dashboard|demo|serve|doctor|quota|outcomes] [options]
 - **大日志读取：**Claude 和 Codex JSONL 文件不再仅因超过 64 MiB 被整份跳过。超长物理行（包括超过 4 MiB 的行）使用有界流式 JSON 校验与用量投影；仍有深度、词法 token、保留数据及数值词元等工程限制，不代表内存无限或历史日志绝对完整。
 - **采集不完整与缓存：**Claude 和 Codex 采集不完整时，不把部分报告发布为成功结果；实时扫描保留最近成功快照，首次扫描失败则没有快照。Gemini、OpenCode 或 Antigravity 的单个文件读取或解析失败时，数据健康区会按来源显示跳过的文件数和原因，并在下次扫描时重试而不缓存失败结果。记录缓存 v8（`records-v8.json`）会重建不兼容的旧条目，不删除旧缓存文件。
 - **跨平台支持：**Windows 缓存设置会处理 `os.fchmod` 缺失，跨 API 安全读取在平台支持时比较创建时间（birth time），macOS 与 Linux 保持完整 `ctime` 校验，`TOKENS_ATB_CMD` 保留 Windows 路径反斜杠，Windows 上 Codex 的 `.zst` 归档通过写线程流式解压。跨平台 CI（Windows、macOS、Linux）与跨浏览器运行时测试（Chromium、Firefox、WebKit）均通过。
-- **项目归属与来源能力：**Antigravity 会话会依据工具调用的文件路径证据（命令工具的 `Cwd` 也算）推断工作目录：当所有有效路径都在同一个本机 git 仓库（含 worktree）时，归属到该仓库；当 git 规则未命中且配置了 `TOKENS_PROJECT_ROOTS`（按与 `PATH` 相同的分隔符列出绝对路径根目录，每个一级子目录算一个项目，嵌套根目录取最具体的一个）时，非 git 项目也能获得工作目录并在看板的项目透镜中显示。OpenCode 已删除的 worktree 与 `~/.gemini/projects.json` 登记项目也能找回。但在 `tokens outcomes` 里，非 git 工作目录仍然算“不在 git 仓库”（`no_repo`），因为没有提交可以对照。未落在 `TOKENS_PROJECT_ROOTS` 下的普通/临时目录、直接放在根目录下的散文件、跨多仓库/多项目、`Cwd` 互相冲突或缺少有效路径证据的 Antigravity 对话仍无工作目录（Antigravity 自己的 `~/.gemini` 数据目录不算证据），且 Antigravity 不支持额度；OpenCode 没有官方额度数据；厂商定价页未精确列出的模型名（如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价不猜价（可用 `tokens doctor` 查看最近 30 天定价覆盖率与待定价模型）。如需独立核对 `opencode.db` 与读取结果，可运行只读脚本 `scripts/audit_opencode.py`。
+- **项目归属与来源能力：**Antigravity 会话会依据工具调用的文件路径证据（命令工具的 `Cwd` 也算）推断工作目录：当所有有效路径都在同一个本机 git 仓库（含 worktree）时，归属到该仓库；当 git 规则未命中且配置了 `TOKENS_PROJECT_ROOTS`（按与 `PATH` 相同的分隔符列出绝对路径根目录，每个一级子目录算一个项目，嵌套根目录取最具体的一个）时，非 git 项目也能获得工作目录并在看板的项目透镜中显示。OpenCode 已删除的 worktree 与 `~/.gemini/projects.json` 登记项目也能找回。但在 `tokens outcomes` 里，非 git 工作目录仍然算“不在 git 仓库”（`no_repo`），因为没有提交可以对照。未落在 `TOKENS_PROJECT_ROOTS` 下的普通/临时目录、直接放在根目录下的散文件、跨多仓库/多项目、`Cwd` 互相冲突或缺少有效路径证据的 Antigravity 对话仍无工作目录（Antigravity 自己的 `~/.gemini` 数据目录不算证据），且 Antigravity 桌面版不落盘额度文件（`tokens quota` 在装有 `agy` 时可选读取 `agy usage --json`）；OpenCode 仅提供本地 429 撞限事件（无百分比）；厂商定价页未精确列出的模型名（如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价不猜价（可用 `tokens doctor` 查看最近 30 天定价覆盖率与待定价模型）。如需独立核对 `opencode.db` 与读取结果，可运行只读脚本 `scripts/audit_opencode.py`。
 - **看板预聚合区块：**在看板**显示的工具**面板隐藏某个工具时，服务端预聚合、无法按来源拆分的区块仍标记为 `含全部工具`，且 CSV 导出始终包含全部工具。
 - **语言与快照：**终端和静态报告支持 `--lang en|zh`，默认跟随系统 locale；交互式 Dashboard 可在页面内切换语言。离线 Dashboard 是生成时快照，需要持续更新（包括约 15 秒检查一次 `.taskboard/` 刷新任务成本）请使用 `./run serve --open`。
 
