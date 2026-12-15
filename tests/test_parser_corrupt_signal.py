@@ -181,7 +181,8 @@ class ParserCorruptSignalTests(unittest.TestCase):
         self.assertEqual({"skipped": {}}, collection)
         self.assertIn("gemini::" + str(path), self.cache_entries())
 
-        # (c) Usable JSONL with a truncated line and a damaged message keeps good records.
+        # (c) Usable JSONL with a truncated/half-written line in the middle AND at
+        #     the end, plus a damaged message, keeps both earlier and later good lines.
         self.cache.unlink(missing_ok=True)
         partial_body = "\n".join([
             json.dumps({"sessionId": "s", "projectHash": "h"}),
@@ -190,10 +191,16 @@ class ParserCorruptSignalTests(unittest.TestCase):
                 "timestamp": "2026-11-01T00:00:00Z",
                 "tokens": {"input": 3, "output": 4, "cached": 0, "total": 7},
             }),
+            '{"id": "m_mid_broken", "type": "gemini", "tokens": {"inpu',
             json.dumps({
                 "id": "m2", "type": "gemini", "model": "synthetic-model",
                 "timestamp": "2026-11-01T01:00:00Z",
                 "tokens": [1],
+            }),
+            json.dumps({
+                "id": "m4", "type": "gemini", "model": "synthetic-model",
+                "timestamp": "2026-11-01T02:00:00Z",
+                "tokens": {"input": 10, "output": 5, "cached": 0, "total": 15},
             }),
             '{"id": "m3", "truncated',
         ]).encode()
@@ -202,8 +209,9 @@ class ParserCorruptSignalTests(unittest.TestCase):
             collection = {}
             records = readers.read_all(sources=["gemini"], use_cache=True,
                                        collection_report=collection)
-        self.assertEqual(1, len(records))
-        self.assertEqual({"skipped": {"gemini": {"partial_records": 2}}}, collection)
+        self.assertEqual(2, len(records))
+        self.assertEqual([7, 15], [r["total"] for r in records])
+        self.assertEqual({"skipped": {"gemini": {"partial_records": 3}}}, collection)
 
     # ---------- OpenCode ----------
 

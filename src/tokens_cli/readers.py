@@ -1438,6 +1438,8 @@ def _gemini_merge_message(messages_by_id, extra_messages, message):
                 merged["tokens"] = prev["tokens"]
             if not merged.get("model") and prev.get("model"):
                 merged["model"] = prev["model"]
+            if not merged.get("timestamp") and prev.get("timestamp"):
+                merged["timestamp"] = prev["timestamp"]
             messages_by_id[msg_id] = merged
         else:
             messages_by_id[msg_id] = message
