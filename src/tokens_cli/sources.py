@@ -56,7 +56,7 @@ SOURCES = (
         root=lambda: config.GEMINI_TMP, root_kind="dir",
         files_name="gemini_files", parse_name="gemini_parse",
         billing_keys_name="_GEMINI_BILLING_KEYS", billing_name="_gemini_billing",
-        docs_path="~/.gemini", quota_supported=False, size_exempt=False,
+        docs_path="~/.gemini", size_exempt=False,
         strict_discovery=False,
     ),
     Source(
@@ -78,7 +78,7 @@ SOURCES = (
         root=lambda: _antigravity_root(), root_kind="dir",
         files_name="antigravity_files", parse_name="antigravity_parse",
         billing_keys_name="_ANTIGRAVITY_BILLING_KEYS", billing_name="_antigravity_billing",
-        docs_path="~/.gemini/antigravity", quota_supported=False,
+        docs_path="~/.gemini/antigravity",
         size_exempt=True, strict_discovery=False, sqlite_wal=True,
     ),
 )

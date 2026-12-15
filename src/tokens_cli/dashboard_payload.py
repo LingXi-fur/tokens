@@ -861,8 +861,8 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
     # 与 payload.source 保持一致：来源未声明时不做额度扫描，避免出现
     # source=[] 却带 Codex 数据的矛盾快照。
     quota_selected = set(sources or ())
-    if include_quota and quota_selected & {"claude", "codex"}:
-        quota_scan = quota.scan_rate_limits(quota_selected, use_cache=True)
+    if include_quota and quota_selected & set(quota.DEFAULT_SOURCES):
+        quota_scan = quota.scan_rate_limits(quota_selected, use_cache=True, now=generated_at)
         quota_block = quota.dashboard_snapshot(quota_selected, quota_scan,
                                                records, generated_at)
     else:
