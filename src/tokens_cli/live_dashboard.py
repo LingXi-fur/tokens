@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
+from . import alerts, dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
 from . import tasks as tasks_module
 
 
@@ -155,6 +155,7 @@ class LiveDashboard:
         self._scan_sampled_at = None
         self._restored = False
         self._storage_warning = None
+        self._alerts = []
         self._snapshot_store = snapshot_store if use_cache and not anonymize else None
         # ``_lock`` only guards the atomic publish/read of the small state above.
         # ``_work_lock`` serializes the heavy scan and is taken non-blocking so a
@@ -375,6 +376,13 @@ class LiveDashboard:
                 records = readers.read_all(sources=self.sources, use_cache=self.use_cache,
                                            observer=progress.observe,
                                            collection_report=collection_report)
+                # Opt-in spend alerts (#67).  A failure here must never fail the
+                # scan itself; only aggregate cost fields are used.
+                try:
+                    recent_alerts = alerts.process_scan(
+                        records, datetime.now(timezone.utc))
+                except Exception:
+                    recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
                 payload = dashboard_payload.build_payload(
@@ -444,6 +452,7 @@ class LiveDashboard:
                 self._has_snapshot = True
                 self._restored = False
                 self._storage_warning = None
+                self._alerts = recent_alerts
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
@@ -517,6 +526,7 @@ class LiveDashboard:
                 "revision": self._revision,
                 "restored": self._restored,
                 "storage_warning": self._storage_warning,
+                "alerts": [dict(item) for item in self._alerts],
                 "scan": self._scan_state_locked(),
             }
 

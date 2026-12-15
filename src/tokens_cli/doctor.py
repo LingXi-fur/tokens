@@ -17,7 +17,7 @@ import sqlite3
 import unicodedata
 from datetime import datetime, timedelta
 
-from . import aggregate, config, outcomes, readers, sources as source_registry
+from . import alerts, aggregate, config, outcomes, readers, sources as source_registry
 
 BASIS_HEX_ALIAS = "hex_alias"
 BASIS_LOGGED = "logged"
@@ -87,6 +87,7 @@ def collect(sources=None):
         "output_parent_writable": _parent_writable(config.OUT_DIR),
         "cache": config.CACHE_FILE,
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
+        "alerts": alerts.doctor_status(),
         "sources": source_rows,
         "discovery": _discovery_rows(),
     }
@@ -686,6 +687,15 @@ def print_report(report, coverage=None, lang="en"):
     print(f"  Cache:    {report['cache']} ({_status(report['cache_parent_writable'])})")
     roots = config.project_roots()
     print(f"  Project roots: {os.pathsep.join(roots) if roots else '(none)'}")
+    alert_state = report.get("alerts") or alerts.doctor_status()
+    if alert_state.get("enabled"):
+        threshold = (f"${alert_state['absolute_usd']:,.2f}"
+                     if alert_state.get("absolute_usd") is not None else "off")
+        print(f"  Alerts:   on (absolute {threshold}; "
+              f"P99 x{alert_state['p99_multiplier']} over {alert_state['baseline_days']}d, "
+              f"minimum ${alert_state['minimum_usd']:,.2f})")
+    else:
+        print("  Alerts:   off (set TOKENS_ALERTS=1 to enable)")
     print("  Sources:")
     for row in report["sources"]:
         if row.get("error"):

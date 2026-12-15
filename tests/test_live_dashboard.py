@@ -17,7 +17,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from tokens_cli import config, dashboard_payload, dashboard_wire, line, live_dashboard
+from tokens_cli import alerts, config, dashboard_payload, dashboard_wire, line, live_dashboard
 
 # Generous upper bounds for synchronization waits so busy CI/host scheduling
 # never causes false failures while real deadlocks or regressions still fail.
@@ -2059,6 +2059,445 @@ class LineEndpointTests(unittest.TestCase):
         self.assertAlmostEqual(0.2, data["unpriced_share"], places=4)
 
 
+
+
+# ---------- Spend alerts (#67) ----------------------------------------------
+
+# Synthetic rate table: $1.00 per 1M input tokens -> 1_000_000 input tokens == $1.00.
+def _alert_test_rates():
+    from decimal import Decimal
+    return {
+        "test-model": [Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+    }
+
+
+def _alert_record(
+    ts,
+    usd,
+    *,
+    source="opencode",
+    session="sess-1",
+    model="test-model",
+    extra=None,
+):
+    """Build a synthetic usage record priced at ``usd`` under ``_alert_test_rates()``."""
+    from decimal import Decimal
+    tokens = int(Decimal(str(usd)) * Decimal(1_000_000))
+    row = {
+        "source": source,
+        "session": session,
+        "model": model,
+        "ts": ts.isoformat(),
+        "input": tokens,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "thoughts": 0,
+        "total": tokens,
+        "billing": {
+            "v": 1,
+            "parts": [tokens, 0, 0, 0, 0],
+            "uncertain": False,
+        },
+    }
+    if extra:
+        row.update(extra)
+    return row
+
+
+class AlertRuleEvaluationTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        self.rates = _alert_test_rates()
+
+    def test_absolute_threshold_triggers_when_exceeded_and_respects_boundary(self):
+        from datetime import timedelta
+        from decimal import Decimal
+        records = [
+            _alert_record(self.now - timedelta(minutes=10), "5.01", session="s-over"),
+            _alert_record(self.now - timedelta(minutes=10), "5.00", session="s-equal"),
+            _alert_record(self.now - timedelta(minutes=10), "4.99", session="s-under"),
+        ]
+        found = alerts.evaluate(records, self.now, rates=self.rates, absolute=Decimal("5"))
+        self.assertEqual(1, len(found))
+        key, cost, baseline, reason = found[0]
+        self.assertEqual(("opencode", "s-over"), key)
+        self.assertEqual(Decimal("5.01"), cost)
+        self.assertEqual(Decimal(0), baseline)
+        self.assertEqual("absolute", reason)
+
+    def test_absolute_threshold_sums_records_within_last_60_minutes_only(self):
+        from datetime import timedelta
+        from decimal import Decimal
+        records = [
+            # Inside last 60m: $3.00 + $3.00 = $6.00 (exceeds $5.00)
+            _alert_record(self.now - timedelta(minutes=59), "3.00", session="s-split"),
+            _alert_record(self.now, "3.00", session="s-split"),
+            # Outside last 60m: $4.00 at -61m + $2.00 at -5m -> only $2.00 in current hour
+            _alert_record(self.now - timedelta(minutes=61), "4.00", session="s-old"),
+            _alert_record(self.now - timedelta(minutes=5), "2.00", session="s-old"),
+            # Future record ignored
+            _alert_record(self.now + timedelta(minutes=5), "10.00", session="s-future"),
+        ]
+        found = alerts.evaluate(records, self.now, rates=self.rates, absolute=Decimal("5"))
+        self.assertEqual([("opencode", "s-split")], [item[0] for item in found])
+        self.assertEqual(Decimal("6.00"), found[0][1])
+
+    def test_p99_rule_uses_14d_baseline_and_excludes_current_hour(self):
+        from datetime import timedelta
+        from decimal import Decimal
+        # 99 baseline sessions at $1.10 and 1 outlier at $50.00 -> nearest-rank P99 is $1.10.
+        records = []
+        for idx in range(99):
+            ts = self.now - timedelta(days=1) - timedelta(hours=idx % 200)
+            records.append(_alert_record(ts, "1.10", session=f"base-{idx}"))
+        records.append(_alert_record(self.now - timedelta(days=2), "50.00", session="base-outlier"))
+        # Record older than 14 days must be ignored.
+        records.append(_alert_record(self.now - timedelta(days=15), "999.00", session="too-old"))
+
+        # Current hour: $3.30 == 3 * $1.10 (not exceeding) vs $8.40 (exceeds 3 * $1.10 and >= $2).
+        records.append(_alert_record(self.now - timedelta(minutes=15), "3.30", session="curr-equal"))
+        records.append(_alert_record(self.now - timedelta(minutes=15), "8.40", session="curr-spike"))
+
+        found = alerts.evaluate(records, self.now, rates=self.rates, absolute=None)
+        self.assertEqual(1, len(found))
+        key, cost, baseline, reason = found[0]
+        self.assertEqual(("opencode", "curr-spike"), key)
+        self.assertEqual(Decimal("8.40"), cost)
+        self.assertEqual(Decimal("1.10"), baseline)
+        self.assertEqual("p99", reason)
+
+    def test_p99_rule_enforces_two_dollar_floor(self):
+        from datetime import timedelta
+        # Baseline P99 = $0.50 -> 3x P99 = $1.50.
+        records = [
+            _alert_record(self.now - timedelta(days=2), "0.50", session="base-1"),
+            _alert_record(self.now - timedelta(days=3), "0.50", session="base-2"),
+            # $1.80 exceeds 3 * $0.50 ($1.50), but is below the $2.00 floor -> must NOT alert.
+            _alert_record(self.now - timedelta(minutes=20), "1.80", session="below-floor"),
+            # $2.00 exceeds $1.50 AND meets the $2.00 floor -> MUST alert.
+            _alert_record(self.now - timedelta(minutes=20), "2.00", session="at-floor"),
+        ]
+        found = alerts.evaluate(records, self.now, rates=self.rates, absolute=None)
+        self.assertEqual([("opencode", "at-floor")], [item[0] for item in found])
+        self.assertEqual("p99", found[0][3])
+
+    def test_p99_rule_ignores_unpriced_zero_cost_sessions_and_empty_baseline(self):
+        from datetime import timedelta
+        no_base = [
+            _alert_record(self.now - timedelta(days=1), "10.00", model="unknown-model", session="unpriced"),
+            _alert_record(self.now - timedelta(minutes=5), "50.00", session="curr"),
+        ]
+        self.assertEqual([], alerts.evaluate(no_base, self.now, rates=self.rates, absolute=None))
+
+    def test_baseline_uses_peak_60m_window_not_total_multi_hour_session_spend(self):
+        from datetime import timedelta
+        from decimal import Decimal
+        records = [
+            _alert_record(self.now - timedelta(days=2) + timedelta(hours=h), "1.00", session="long-base")
+            for h in range(5)
+        ]
+        records.append(_alert_record(self.now - timedelta(minutes=10), "4.00", session="curr"))
+        found = alerts.evaluate(records, self.now, rates=self.rates, absolute=None)
+        self.assertEqual(1, len(found))
+        self.assertEqual(Decimal("1.00"), found[0][2])
+        self.assertEqual("p99", found[0][3])
+
+    def test_absolute_threshold_env_parsing_rejects_invalid_values(self):
+        from decimal import Decimal
+        import os
+        for raw in ("", "   ", "0", "-3", "abc", "nan", "inf", "-inf"):
+            with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: raw}):
+                self.assertIsNone(alerts.absolute_threshold(), f"raw={raw!r}")
+        with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: "12.50"}):
+            self.assertEqual(Decimal("12.50"), alerts.absolute_threshold())
+
+
+class AlertLifecycleAndPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        self.rates = _alert_test_rates()
+
+    def test_disabled_by_default_is_strict_noop(self):
+        from datetime import timedelta
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            records = [_alert_record(self.now - timedelta(minutes=5), "25.00", session="s1")]
+            notifier = mock.Mock()
+            for env_val in (None, "", "0", "true", "yes"):
+                env = {alerts.ABSOLUTE_ENV: "5"}
+                if env_val is not None:
+                    env[alerts.ALERTS_ENV] = env_val
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertFalse(alerts.enabled())
+                    recent = alerts.process_scan(
+                        records, self.now, state_path=state_path,
+                        notifier=notifier, rates=self.rates,
+                    )
+                self.assertEqual([], recent)
+                notifier.assert_not_called()
+                self.assertFalse(state_path.exists())
+
+    def test_deduplicates_within_24h_across_restarts_and_allows_after_24h(self):
+        from datetime import timedelta
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            sent = []
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                # Scan 1: notifies once and writes state file.
+                records_1 = [_alert_record(self.now - timedelta(minutes=5), "8.40", session="sess-alpha")]
+                recent_1 = alerts.process_scan(
+                    records_1, self.now, state_path=state_path,
+                    notifier=sent.append, rates=self.rates,
+                )
+                self.assertEqual(1, len(sent))
+                self.assertEqual(1, len(recent_1))
+                self.assertTrue(state_path.is_file())
+
+                # Scan 2 (simulated restart, 2 hours later, same session still spending): no repeat.
+                later = self.now + timedelta(hours=2)
+                records_2 = [_alert_record(later - timedelta(minutes=5), "9.20", session="sess-alpha")]
+                recent_2 = alerts.process_scan(
+                    records_2, later, state_path=state_path,
+                    notifier=sent.append, rates=self.rates,
+                )
+                self.assertEqual(1, len(sent))
+                self.assertEqual(1, len(recent_2))
+
+                # Scan 3 (23h59m later): still suppressed.
+                almost_day = self.now + timedelta(hours=23, minutes=59)
+                records_3 = [_alert_record(almost_day - timedelta(minutes=5), "9.50", session="sess-alpha")]
+                alerts.process_scan(
+                    records_3, almost_day, state_path=state_path,
+                    notifier=sent.append, rates=self.rates,
+                )
+                self.assertEqual(1, len(sent))
+
+                # Scan 4 (24h01m later): cooldown expired, may notify again.
+                next_day = self.now + timedelta(hours=24, minutes=1)
+                records_4 = [_alert_record(next_day - timedelta(minutes=5), "10.00", session="sess-alpha")]
+                recent_4 = alerts.process_scan(
+                    records_4, next_day, state_path=state_path,
+                    notifier=sent.append, rates=self.rates,
+                )
+                self.assertEqual(2, len(sent))
+                self.assertEqual(1, len(recent_4))
+
+    def test_message_and_state_never_contain_paths_prompts_or_session_ids(self):
+        from datetime import timedelta
+        from decimal import Decimal
+        import os
+        secret_path = "/synthetic/alice/private-repo/secret.py"
+        secret_cwd = "/synthetic/alice/private-repo"
+        secret_session = "/synthetic/alice/private-repo/session-deadbeef.jsonl"
+        secret_prompt = "TOP_SECRET_PROMPT_CONTENT_12345"
+
+        formatted = alerts.message("opencode", Decimal("8.40"), Decimal("1.10"), "p99")
+        self.assertEqual("OpenCode 会话 1 小时花了 $8.40（平时最多 $1.10）", formatted)
+
+        sanitized = alerts.message(secret_path, Decimal("8.40"), Decimal("1.10"), "p99")
+        self.assertNotIn("/synthetic/", sanitized)
+        self.assertNotIn("alice", sanitized)
+        self.assertNotIn("private-repo", sanitized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            sent = []
+            records = [
+                _alert_record(self.now - timedelta(days=2), "1.10", session="base-1"),
+                _alert_record(
+                    self.now - timedelta(minutes=10),
+                    "8.40",
+                    source="opencode",
+                    session=secret_session,
+                    extra={
+                        "cwd": secret_cwd,
+                        "project": secret_cwd,
+                        "path": secret_path,
+                        "title": secret_prompt,
+                        "prompt": secret_prompt,
+                    },
+                ),
+            ]
+            with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1"}, clear=True):
+                recent = alerts.process_scan(
+                    records, self.now, state_path=state_path,
+                    notifier=sent.append, rates=self.rates,
+                )
+            self.assertEqual(1, len(sent))
+            self.assertEqual("OpenCode 会话 1 小时花了 $8.40（平时最多 $1.10）", sent[0])
+
+            raw_disk = state_path.read_text(encoding="utf-8")
+            serialized_recent = json.dumps(recent, ensure_ascii=False)
+            for blob in (sent[0], serialized_recent, raw_disk):
+                for needle in (secret_path, secret_cwd, secret_session, "deadbeef", secret_prompt, "/synthetic/"):
+                    self.assertNotIn(needle, blob)
+
+
+class AlertDeliveryAndStatusTests(unittest.TestCase):
+    def test_osascript_safely_escapes_quotes_backslashes_and_control_chars(self):
+        import subprocess
+        payload = 'bad "quote" \\ backslash \\" & do shell script "id"\nline2\r\t\x00'
+        captured = []
+
+        def fake_run(argv, **kwargs):
+            captured.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        ok = alerts.notify_macos(payload, runner=fake_run)
+        self.assertTrue(ok)
+        self.assertEqual(1, len(captured))
+        argv, kwargs = captured[0]
+        self.assertEqual(["osascript", "-e"], argv[:2])
+        self.assertNotIn("shell", kwargs)
+        script = argv[2]
+        expected_body = (
+            'bad \\"quote\\" \\\\ backslash \\\\\\" & do shell script \\"id\\"\\nline2\\r\\t'
+        )
+        self.assertEqual(f'display notification "{expected_body}" with title "tokens"', script)
+        self.assertNotIn("\n", script)
+        self.assertNotIn("\r", script)
+        self.assertNotIn("\x00", script)
+
+    def test_notify_macos_handles_failure_and_launch_error(self):
+        import subprocess
+        fail_run = mock.Mock(return_value=subprocess.CompletedProcess(["osascript"], 1, b"", b"err"))
+        with self.assertLogs("tokens.alerts", level="WARNING"):
+            self.assertFalse(alerts.notify_macos("hello", runner=fail_run))
+
+        err_run = mock.Mock(side_effect=OSError("missing osascript"))
+        with self.assertLogs("tokens.alerts", level="WARNING"):
+            self.assertFalse(alerts.notify_macos("hello", runner=err_run))
+
+    def test_non_macos_logs_only_and_never_calls_osascript(self):
+        for system_name in ("Linux", "Windows"):
+            with mock.patch("tokens_cli.alerts.platform.system", return_value=system_name), \
+                    mock.patch("tokens_cli.alerts.notify_macos") as mac_mock:
+                with self.assertLogs("tokens.alerts", level="WARNING") as logs:
+                    result = alerts.default_notifier("OpenCode 会话 1 小时花了 $8.40（平时最多 $1.10）")
+                self.assertFalse(result)
+                mac_mock.assert_not_called()
+                self.assertTrue(any("$8.40" in line for line in logs.output))
+
+    def test_non_macos_process_scan_logs_records_recent_and_deduplicates(self):
+        from datetime import datetime, timedelta, timezone
+        import os
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        rates = _alert_test_rates()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            records = [_alert_record(now - timedelta(minutes=5), "12.00", session="linux-s1")]
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch("tokens_cli.alerts.platform.system", return_value="Linux"), \
+                    mock.patch("tokens_cli.alerts.notify_macos") as mac_mock:
+                with self.assertLogs("tokens.alerts", level="WARNING") as logs:
+                    recent = alerts.process_scan(
+                        records, now, state_path=state_path, rates=rates,
+                    )
+                mac_mock.assert_not_called()
+                self.assertEqual(1, len(recent))
+                self.assertEqual("opencode", recent[0]["source"])
+                self.assertIn("$12.00", recent[0]["message"])
+                self.assertTrue(any("$12.00" in line for line in logs.output))
+
+                with mock.patch.object(alerts.LOGGER, "warning") as warn_mock:
+                    recent_2 = alerts.process_scan(
+                        records, now + timedelta(minutes=10),
+                        state_path=state_path, rates=rates,
+                    )
+                warn_mock.assert_not_called()
+                self.assertEqual(1, len(recent_2))
+
+    def test_corrupt_state_file_recovers_gracefully(self):
+        from datetime import datetime, timedelta, timezone
+        import os
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        rates = _alert_test_rates()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            state_path.write_text("{corrupt json", encoding="utf-8")
+            sent = []
+            records = [_alert_record(now - timedelta(minutes=5), "9.00", session="s-recover")]
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                recent = alerts.process_scan(
+                    records, now, state_path=state_path,
+                    notifier=sent.append, rates=rates,
+                )
+            self.assertEqual(1, len(sent))
+            self.assertEqual(1, len(recent))
+            reloaded = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(alerts.STATE_VERSION, reloaded["v"])
+
+    def test_live_dashboard_status_exposes_recent_alerts_without_failing_scan(self):
+        dashboard = live_dashboard.LiveDashboard(["opencode"], use_cache=False)
+        sample_alert = [{
+            "source": "opencode",
+            "label": "OpenCode",
+            "cost": 8.4,
+            "baseline": 1.1,
+            "reason": "p99",
+            "message": "OpenCode 会话 1 小时花了 $8.40（平时最多 $1.10）",
+            "at": "2026-12-11T12:00:00+00:00",
+        }]
+        with mock.patch.object(dashboard, "_file_signature", return_value=(("f", 1, 1),)), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=()), \
+                mock.patch.object(live_dashboard.readers, "read_all", return_value=[]), \
+                mock.patch.object(live_dashboard.alerts, "process_scan", return_value=sample_alert) as proc:
+            dashboard.refresh(force=True)
+            proc.assert_called_once()
+        status = dashboard.status()
+        self.assertEqual(sample_alert, status["alerts"])
+        self.assertIsNone(status["error"])
+
+        # Alert processing failure must never fail the scan itself.
+        with mock.patch.object(dashboard, "_file_signature", return_value=(("f", 2, 2),)), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=()), \
+                mock.patch.object(live_dashboard.readers, "read_all", return_value=[]), \
+                mock.patch.object(live_dashboard.alerts, "process_scan", side_effect=RuntimeError("boom")):
+            dashboard.refresh(force=True)
+        status_after = dashboard.status()
+        self.assertEqual([], status_after["alerts"])
+        self.assertIsNone(status_after["error"])
+
+    def test_http_api_status_includes_alerts_field(self):
+        sample_alert = [{
+            "source": "claude",
+            "label": "Claude Code",
+            "cost": 6.25,
+            "baseline": 1.2,
+            "reason": "p99",
+            "message": "Claude Code 会话 1 小时花了 $6.25（平时最多 $1.20）",
+            "at": "2026-12-11T12:00:00+00:00",
+        }]
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        with dashboard._lock:
+            dashboard._alerts = list(sample_alert)
+        with mock.patch.object(dashboard, "start"), mock.patch.object(dashboard, "stop"):
+            server = live_dashboard.LiveDashboardServer(0, dashboard, 300.0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                host, port = server.server_address
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request("GET", "/api/status", headers={"Host": f"{host}:{port}"})
+                    resp = conn.getresponse()
+                    self.assertEqual(200, resp.status)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(sample_alert, body["alerts"])
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
 
 
 if __name__ == "__main__":

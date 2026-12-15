@@ -17,7 +17,7 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import __version__, cli, config, doctor, readers
+from tokens_cli import __version__, alerts, cli, config, doctor, readers
 
 
 class ConfigDoctorTests(unittest.TestCase):
@@ -430,6 +430,34 @@ class DoctorProjectRootsTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TOKENS_PROJECT_ROOTS": ""}):
             text = self._doctor_text()
         self.assertIn("Project roots: (none)", text)
+
+    def test_print_report_shows_spend_alerts_status_and_thresholds(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            report_off = doctor.collect(sources=[])
+            self.assertFalse(report_off["alerts"]["enabled"])
+            json.dumps(report_off)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report_off)
+            self.assertIn("Alerts:   off (set TOKENS_ALERTS=1 to enable)", out.getvalue())
+
+        with mock.patch.dict(os.environ, {
+            alerts.ALERTS_ENV: "1",
+            alerts.ABSOLUTE_ENV: "12.5",
+        }, clear=True):
+            report_on = doctor.collect(sources=[])
+            self.assertTrue(report_on["alerts"]["enabled"])
+            self.assertEqual(12.5, report_on["alerts"]["absolute_usd"])
+            json.dumps(report_on)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report_on)
+            text = out.getvalue()
+            self.assertIn("Alerts:   on", text)
+            self.assertIn("absolute $12.50", text)
+            self.assertIn("P99 x3 over 14d", text)
+            self.assertIn("minimum $2.00", text)
+
 
 if __name__ == "__main__":
     unittest.main()
