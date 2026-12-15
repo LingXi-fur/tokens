@@ -5223,5 +5223,143 @@ class DashboardRuntimeTests(unittest.TestCase):
                 context.close()
 
 
+@unittest.skipIf(sync_playwright is None, "Playwright is required")
+class DashboardPerfMemoBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        records = [
+            {
+                "source": "claude",
+                "model": "claude-sonnet-4-6",
+                "date": "2026-10-18",
+                "ts": "2026-10-18T10:00:00+00:00",
+                "input": 1_000_000,
+                "output": 200_000,
+                "cache_read": 500_000,
+                "cache_write": 0,
+                "total": 1_700_000,
+                "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 200_000, 500_000, 0, 0]},
+                "cwd": "/synthetic/repo-a",
+                "session": "sess-1",
+            },
+            {
+                "source": "codex",
+                "model": "gpt-5.4",
+                "date": "2026-10-19",
+                "ts": "2026-10-19T11:00:00+00:00",
+                "input": 800_000,
+                "output": 100_000,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 900_000,
+                "billing": {"v": 1, "uncertain": False, "parts": [800_000, 100_000, 0, 0, 0]},
+                "cwd": "/synthetic/repo-b",
+                "session": "sess-2",
+            },
+        ]
+        for i in range(1, 10):
+            records.append({
+                "source": "opencode",
+                "model": f"extra-model-{i:02d}",
+                "date": "2026-10-19",
+                "ts": f"2026-10-19T12:{i:02d}:00+00:00",
+                "input": 1000 * i,
+                "output": 500 * i,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 1500 * i,
+                "billing": {"v": 1, "uncertain": False, "parts": [1000 * i, 500 * i, 0, 0, 0]},
+                "cwd": "/synthetic/repo-b",
+                "session": "sess-2",
+            })
+
+        payload = dashboard_payload.build_payload(
+            records,
+            sources=["claude", "codex", "opencode"],
+            generated_at=datetime(2026, 10, 19, 12, 30, 0, tzinfo=timezone.utc),
+            include_quota=False,
+        )
+        payload.setdefault("snapshot", {})["timezone"] = "UTC"
+        wire = dashboard_wire.encode_payload(payload)
+        html = report_dashboard.render_dashboard(wire, language="zh")
+        cls.html_path = Path(cls._tmp.name) / "dashboard.html"
+        cls.html_path.write_text(html, encoding="utf-8")
+
+        cls._pw = sync_playwright().start()
+        cls.browser = cls._pw.chromium.launch(headless=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.browser.close()
+        finally:
+            cls._pw.stop()
+            cls._tmp.cleanup()
+
+    def _open_page(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 820})
+        ctx.add_init_script("""
+          try {
+            localStorage.setItem('tk-theme', 'dark');
+            localStorage.setItem('tk-motion', 'off');
+          } catch (e) {}
+        """)
+        page = ctx.new_page()
+        page.goto(self.html_path.as_uri(), wait_until="load")
+        page.wait_for_function("() => typeof themeVisualsReady !== 'undefined' && themeVisualsReady")
+        return ctx, page
+
+    def test_invalidation_theme_switch_refreshes_derived_and_svg_palette(self):
+        ctx, page = self._open_page()
+        try:
+            before = page.evaluate("""() => ({
+                theme: document.documentElement.getAttribute('data-theme'),
+                rev: stateRevision,
+                barFills: Array.from(document.querySelectorAll('#bar rect.seg')).map(r => r.getAttribute('fill')),
+                donutFills: Array.from(document.querySelectorAll('#donut path.slice')).map(p => p.getAttribute('fill')),
+                darkColor: DATA.colors.dark['claude-sonnet-4-6'],
+                lightColor: DATA.colors.light['claude-sonnet-4-6'],
+            })""")
+            self.assertEqual(before["theme"], "dark")
+            self.assertNotEqual(before["darkColor"], before["lightColor"])
+            self.assertIn(before["darkColor"], before["barFills"])
+            self.assertIn(before["darkColor"], before["donutFills"])
+
+            page.evaluate("() => applyTheme('light')")
+            after = page.evaluate("""() => ({
+                theme: document.documentElement.getAttribute('data-theme'),
+                rev: stateRevision,
+                barFills: Array.from(document.querySelectorAll('#bar rect.seg')).map(r => r.getAttribute('fill')),
+                donutFills: Array.from(document.querySelectorAll('#donut path.slice')).map(p => p.getAttribute('fill')),
+            })""")
+            self.assertEqual(after["theme"], "light")
+            self.assertGreater(after["rev"], before["rev"], "theme switch must invalidate derived cache")
+            self.assertIn(before["lightColor"], after["barFills"])
+            self.assertIn(before["lightColor"], after["donutFills"])
+            self.assertNotIn(before["darkColor"], after["barFills"])
+        finally:
+            ctx.close()
+
+    def test_invalidation_unit_price_save_updates_rendered_cost(self):
+        ctx, page = self._open_page()
+        try:
+            cost_before = page.locator("#cost-body").inner_text()
+            page.locator("#cost-price-btn").click()
+            page.wait_for_selector("#cost-modal.open")
+            first_row = page.locator("#cost-editor-list .cost-ed-row").first
+            for part_idx, val in ((0, "10"), (1, "20"), (2, "2")):
+                inp = first_row.locator(f"input.cost-rate[data-cost-part='{part_idx}']")
+                if inp.count():
+                    inp.fill(val)
+            page.locator("#cost-save").click()
+            page.wait_for_function("() => !document.getElementById('cost-modal').classList.contains('open')")
+            cost_after = page.locator("#cost-body").inner_text()
+            self.assertNotEqual(cost_before, cost_after, "saving unit price must refresh rendered cost")
+            self.assertIn("15.00", cost_after)
+        finally:
+            ctx.close()
+
+
 if __name__ == "__main__":
     unittest.main()
