@@ -10,10 +10,6 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 PUBLIC_DEMO = DOCS / "demo" / "index.html"
-# Design prototypes under docs/design are internal artifacts, not published
-# documentation pages: they are Chinese-only and use demo controls without the
-# docs site's language switch / aria-label contract.
-DESIGN_PROTOTYPES = {DOCS / "design" / "apple-prototype.html"}
 DASHBOARD_ASSETS = ROOT / "src" / "tokens_cli" / "dashboard_assets"
 ENGLISH_PAGES = {
     "index.html",
@@ -121,8 +117,6 @@ class DocsTests(unittest.TestCase):
     def test_pages_have_metadata(self):
         self.assertTrue(self.html_files, "docs 中没有 HTML 页面")
         for path, parser in self.parsers.items():
-            if path in DESIGN_PROTOTYPES:
-                continue
             with self.subTest(page=path.name):
                 self.assertTrue(parser.title, "缺少非空 title")
                 if path.parent == DOCS / "design":
@@ -221,11 +215,11 @@ class DocsTests(unittest.TestCase):
     def test_interactive_controls_are_accessible(self):
         # The public demo is a full application dashboard, not a docs page;
         # its control labeling is covered by the dashboard asset test suite.
-        allowed_skips = {PUBLIC_DEMO} | DESIGN_PROTOTYPES
+        allowed_skips = {PUBLIC_DEMO}
         skipped = []
         violations = []
         for path, parser in self.parsers.items():
-            if path in allowed_skips:
+            if path == PUBLIC_DEMO:
                 skipped.append(path)
                 continue
             for tag, css_class in parser.missing_labels:
