@@ -5294,10 +5294,11 @@ class DashboardPerfLazyBrowserTests(unittest.TestCase):
             cls._pw.stop()
             cls._tmp.cleanup()
 
-    def _new_page(self, fixed_time=None, viewport=None):
+    def _new_page(self, fixed_time=None, viewport=None, accept_downloads=False):
         ctx = self._browser.new_context(
             viewport=viewport or {"width": 1280, "height": 820},
             reduced_motion="reduce",
+            accept_downloads=accept_downloads,
         )
         page = ctx.new_page()
         errors, console = [], []
@@ -5538,6 +5539,171 @@ class DashboardPerfLazyBrowserTests(unittest.TestCase):
             self.assertIn(expected_label, tip_en)
             self.assertIn("Tokens", tip_en)
             self.assertNotIn("主力", tip_en)
+
+            # Moving pointer to non-bar SVG element clears shared tooltip
+            page.locator("#bar line.axis").first.dispatch_event("pointerover")
+            self.assertEqual("", page.locator("#bar-shared-title").text_content())
+
+            # Keyboard navigation & screen-reader attributes stay intact on >180 bars
+            page.evaluate("digOpen('section-trend')")
+            bar0 = page.locator('#bar .barstack[tabindex="0"]')
+            self.assertEqual(1, bar0.count())
+            self.assertEqual("button", bar0.get_attribute("role"))
+            bar0.focus()
+            page.keyboard.press("Home")
+            self.assertEqual("0", page.evaluate("() => document.activeElement?.dataset?.index"))
+            self.assertEqual("true", page.evaluate("() => document.activeElement?.getAttribute('aria-current')"))
+            page.keyboard.press("ArrowRight")
+            self.assertEqual("1", page.evaluate("() => document.activeElement?.dataset?.index"))
+            page.keyboard.press("End")
+            self.assertEqual("199", page.evaluate("() => document.activeElement?.dataset?.index"))
+            self.assertNotEqual("", page.locator("#scrub-status").inner_text())
+            page.keyboard.press("Enter")
+            self.assertEqual(self._base_day, page.evaluate("() => state.focusPeriod"))
+
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_daily_table_collapsed_csv_source_calendar_lang_live_and_price_caliber(self):
+        ctx, page, errors, console = self._new_page(accept_downloads=True)
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+
+            # 1. CSV export while collapsed must match expanded CSV verbatim
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            with page.expect_download() as dl_collapsed:
+                page.locator("#daily-csv-btn").click()
+            csv_collapsed = Path(dl_collapsed.value.path()).read_text(encoding="utf-8")
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+            with page.expect_download() as dl_expanded:
+                page.locator("#daily-csv-btn").click()
+            csv_expanded = Path(dl_expanded.value.path()).read_text(encoding="utf-8")
+            self.assertEqual(csv_collapsed, csv_expanded)
+            self.assertEqual(211, len(csv_collapsed.strip().splitlines()))
+
+            # 2. Source/tool filter while collapsed and while open
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.evaluate("""() => {
+                rawHiddenSources.add('codex');
+                saveHiddenSources(rawHiddenSources);
+                invalidateDerived();
+                renderSourceToggles();
+                renderFilters();
+                render();
+            }""")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("200 行", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 200")
+            self.assertNotIn("model-a", page.locator("#daily-tbody").inner_text())
+            page.evaluate("""() => {
+                rawHiddenSources.delete('codex');
+                saveHiddenSources(rawHiddenSources);
+                invalidateDerived();
+                renderSourceToggles();
+                renderFilters();
+                render();
+            }""")
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            # 3. Date strip and calendar picker clicks open folded table with exact day rows
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator('#daily-date-strip button[data-strip-day="2026-12-14"]').click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-table-details').open && document.querySelectorAll('#daily-tbody tr').length === 2"
+            )
+            self.assertIn("2026-12-14", page.locator("#daily-tbody").inner_text())
+
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator("#daily-calendar-picker summary").click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-calendar-picker').open && document.querySelectorAll('#daily-calendar-grid button[data-calendar-day]').length > 0"
+            )
+            btn13 = page.locator('#daily-calendar-grid button[data-calendar-day="2026-12-13"]')
+            btn13.focus()
+            btn13.click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-table-details').open && state.rangeDate === '2026-12-13' && document.querySelectorAll('#daily-tbody tr').length === 2"
+            )
+            self.assertIn("2026-12-13", page.locator("#daily-tbody").inner_text())
+
+            # 4. Language switch while collapsed and while open
+            page.locator('#range-presets button[data-range="all"]').click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator("#lang-btn").click()
+            page.wait_for_function("() => dashboardLanguage === 'en'")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("Daily model table", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+            self.assertIn("Cost (trusted parts)", page.locator("#daily-thead").inner_text())
+            self.assertIn("Complete", page.locator("#daily-tbody tr").first.inner_text())
+            page.locator("#lang-btn").click()
+            page.wait_for_function("() => dashboardLanguage === 'zh'")
+            self.assertIn("费用（可信 parts 聚合）", page.locator("#daily-thead").inner_text())
+            self.assertIn("完整", page.locator("#daily-tbody tr").first.inner_text())
+
+            # 5. Live data push (reconcileLiveData) while collapsed and while open
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.evaluate("""() => {
+                const next = JSON.parse(JSON.stringify(DATA));
+                next.day = next.day.concat([{
+                    period: '2026-12-16',
+                    total: 2000000,
+                    calls: 1,
+                    models: {'glm-5.3': 2000000},
+                    model_calls: {'glm-5.3': 1},
+                    request_models: {},
+                }]);
+                const glmIdx = next.cost.models.findIndex(m => m.identity === 'glm-5.3');
+                next.cost.rows = next.cost.rows.concat([
+                    ['2026-12-16', glmIdx, [2000000, 0, 0, 0, 0], 2000000, 1, false]
+                ]);
+                next.snapshot = Object.assign({}, next.snapshot, {id: 'live-next-1'});
+                window._prevDataSnapshot = JSON.parse(JSON.stringify(DATA));
+                reconcileLiveData(next);
+            }""")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("211 行", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 211")
+            first_row = page.locator("#daily-tbody tr").first.inner_text()
+            self.assertIn("2026-12-16", first_row)
+            self.assertIn("$2.80", first_row)
+            page.evaluate("() => reconcileLiveData(window._prevDataSnapshot)")
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            # 6. Price caliber switch (reference off & currency USD -> CNY) invalidates cache & table
+            page.locator('#range-presets button[data-range="today"]').click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 2")
+            self.assertIn("$1.40", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+            page.locator("#cost-price-btn").click()
+            page.locator("#cost-reference").uncheck()
+            page.locator("#cost-save").click()
+            self.assertNotIn("$1.40", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+            self.assertEqual(
+                "partial",
+                page.evaluate("d => dailyCostFor(d, 'glm-5.3').status", self._base_day),
+            )
+
+            page.locator("#cost-price-btn").click()
+            page.locator("#cost-currency").select_option("CNY")
+            if page.locator("#cost-currency-ok").is_visible():
+                page.locator("#cost-currency-ok").click()
+            key = json.dumps(["claude", "glm-5.3"], separators=(",", ":"))
+            page.locator(
+                f'#cost-editor-list input.cost-rate[data-cost-part="0"][data-cost-key=\'{key}\']'
+            ).fill("10.00")
+            page.locator("#cost-save").click()
+            self.assertIn("¥10.00", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
 
             self.assertEqual([], errors)
             self.assertEqual([], console)
