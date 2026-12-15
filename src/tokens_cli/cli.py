@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "digest", "top"]
+            "outcomes", "line", "service", "digest", "top", "export"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -18,6 +18,7 @@ _LAZY_MODULES = {
     "demo": ".demo",
     "digest": ".digest",
     "doctor": ".doctor",
+    "export_cli": ".export_cli",
     "live_dashboard": ".live_dashboard",
     "outcomes": ".outcomes",
     "quota": ".quota",
@@ -34,6 +35,7 @@ _VALUE_FLAGS = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
     "--limit",
+    "--kind",
 })
 
 
@@ -155,10 +157,10 @@ def build_parser():
     parser.add_argument("--html", action="store_true", help="write a static HTML report")
     parser.add_argument("--dashboard", action="store_true", help="write the interactive offline dashboard")
     parser.add_argument("--anonymize", action="store_true",
-                        help="pseudonymize identifiers in dashboard, demo, serve, digest, or top mode")
+                        help="pseudonymize identifiers in dashboard, demo, serve, digest, top, or export mode")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
     parser.add_argument("--output", metavar="PATH",
-                        help="output directory (default: ./out); with digest, a Markdown file")
+                        help="output directory (default: ./out); with digest or export, a file path")
     parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
     parser.add_argument("--lang", choices=lang_module.SUPPORTED,
                         help="terminal and static HTML language (en or zh; default: system locale)")
@@ -169,6 +171,14 @@ def build_parser():
                         help="with doctor, quota, outcomes, line, or top, print machine-readable JSON")
     parser.add_argument("--limit", type=_positive_int, default=None,
                         help="with top, maximum number of sessions to show (default: 10)")
+    parser.add_argument("--kind", choices=export_cli.KINDS,
+                        help="with export, dataset to export: daily, cost, or sessions (default: daily)")
+    parser.add_argument("--csv", action="store_true",
+                        help="with export, write RFC 4180 CSV (default)")
+    parser.add_argument("--jsonl", action="store_true",
+                        help="with export, write JSON Lines instead of CSV")
+    parser.add_argument("--no-bom", action="store_true",
+                        help="with export --csv, omit the UTF-8 BOM")
     parser.add_argument("--format", metavar="TEMPLATE",
                         help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
     parser.add_argument("--day", action="store_true",
@@ -331,7 +341,7 @@ def _date(value, flag, parser, today=None):
 
 
 def _configure(args, parser):
-    if args.output and args.range != "digest":
+    if args.output and args.range not in ("digest", "export"):
         config.set_output_dir(args.output)
     if args.timezone:
         try:
@@ -352,9 +362,9 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top", "export")
     ):
-        parser.error("--anonymize requires dashboard, demo, serve, digest, or top mode")
+        parser.error("--anonymize requires dashboard, demo, serve, digest, top, or export mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.format is not None and args.range != "line":
@@ -363,6 +373,14 @@ def _configure(args, parser):
         parser.error("--limit requires top mode")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line", "top")):
         parser.error("--json requires doctor, quota, outcomes, line, or top")
+    if args.kind is not None and args.range != "export":
+        parser.error("--kind requires export mode")
+    if (args.csv or args.jsonl) and args.range != "export":
+        parser.error("--csv and --jsonl require export mode")
+    if args.no_bom and args.range != "export":
+        parser.error("--no-bom requires export mode")
+    if args.csv and args.jsonl:
+        parser.error("--csv and --jsonl cannot be used together")
     if args.day and args.range != "digest":
         parser.error("--day requires digest mode")
     if args.copy and args.range != "digest":
@@ -444,8 +462,33 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range not in ("demo", "digest"):
+    if discovery_text and not args.json and args.range not in ("demo", "digest", "export"):
         print(discovery_text, flush=True)
+
+    if args.range == "export":
+        if selected_sources:
+            try:
+                records = readers.read_all(sources=selected_sources,
+                                           use_cache=not args.no_cache)
+            except readers.CollectionIncompleteError:
+                print(
+                    "Local log collection is incomplete; no export was written. "
+                    "Check log readability and collection limits, then retry.",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            records = []
+        return export_cli.run_export(
+            records,
+            kind=args.kind or export_cli.DEFAULT_KIND,
+            fmt="jsonl" if args.jsonl else "csv",
+            since=args.since,
+            until=args.until,
+            anonymize=args.anonymize,
+            bom=not args.no_bom,
+            output=args.output,
+        )
 
     if args.range == "doctor":
         if not args.models:
@@ -457,9 +500,21 @@ def main(argv=None):
                 doctor.print_report(env_report, lang=args.lang)
                 print(flush=True)
             try:
+                records = (readers.read_all(sources=selected_sources,
+                                            use_cache=not args.no_cache)
+                           if selected_sources else [])
+                now = datetime.now(config.TZ)
                 coverage = doctor.collect_pricing_coverage(
                     sources=selected_sources,
                     use_cache=not args.no_cache,
+                    now=now,
+                    records=records,
+                )
+                attribution = doctor.collect_attribution_coverage(
+                    sources=selected_sources,
+                    use_cache=not args.no_cache,
+                    now=now,
+                    records=records,
                 )
             except readers.CollectionIncompleteError:
                 print(
@@ -471,6 +526,8 @@ def main(argv=None):
                     payload = dict(env_report)
                     payload["pricing_coverage"] = None
                     payload["pricing_coverage_error"] = "incomplete_collection"
+                    payload["attribution_coverage"] = None
+                    payload["attribution_coverage_error"] = "incomplete_collection"
                     if auto_used:
                         payload["sources_detected"] = [source.name for source in detected]
                         payload["sources_skipped"] = skipped
@@ -479,12 +536,14 @@ def main(argv=None):
             if args.json:
                 payload = dict(env_report)
                 payload["pricing_coverage"] = coverage
+                payload["attribution_coverage"] = attribution
                 if auto_used:
                     payload["sources_detected"] = [source.name for source in detected]
                     payload["sources_skipped"] = skipped
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
                 doctor.print_pricing_coverage(coverage, lang=args.lang)
+                doctor.print_attribution_coverage(attribution, lang=args.lang)
             return 0
         try:
             report = doctor.collect_models(
