@@ -1,9 +1,10 @@
 from tests import _hermetic  # noqa: F401
 import csv
 import io
+import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from unittest import mock
@@ -5451,6 +5452,493 @@ class DashboardPerfMemoBrowserTests(unittest.TestCase):
                 any(m["kind"] == "project" and m["day"] == "2026-10-20" and "repo-live" in m["label"] for m in res["liveMoments"]),
                 f"live push must invalidate buildMomentEvents, got {res['liveMoments']}",
             )
+        finally:
+            ctx.close()
+
+
+@unittest.skipIf(sync_playwright is None, "Playwright is not installed")
+class DashboardPerfLazyBrowserTests(unittest.TestCase):
+    """Browser tests for #99 perf optimizations (lazy daily table, cache invalidation,
+    delegated #tbody hover, lazy mobile row detail, and dense >180 bar rendering)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        base = date(2026, 12, 15)
+        records = []
+        for offset in range(200):
+            day = (base - timedelta(days=offset)).isoformat()
+            records.append({
+                "source": "claude",
+                "ts": f"{day}T10:00:00+00:00",
+                "date": day,
+                "model": "glm-5.3",
+                "input": 1_000_000,
+                "output": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+                "thoughts": 0,
+                "total": 1_000_000,
+                "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                "session": f"syn-glm-{offset}",
+                "cwd": "/synthetic/perf-lazy",
+            })
+            if offset < 10:
+                records.append({
+                    "source": "codex",
+                    "ts": f"{day}T11:00:00+00:00",
+                    "date": day,
+                    "model": "model-a",
+                    "input": 250_000,
+                    "output": 50_000,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "thoughts": 0,
+                    "total": 300_000,
+                    "session": f"syn-a-{offset}",
+                    "cwd": "/synthetic/perf-lazy",
+                })
+        cls._base_day = base.isoformat()
+        cls._generated_at = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}), \
+             mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value=""), \
+             mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}):
+            payload = report_dashboard.build_payload(
+                records,
+                since=(base - timedelta(days=199)).isoformat(),
+                until=base.isoformat(),
+                sources=["claude", "codex"],
+                generated_at=cls._generated_at,
+            )
+        cls._html_path = Path(cls._tmp.name) / "perf-lazy.html"
+        cls._html_path.write_text(
+            report_dashboard.render_dashboard(dashboard_wire.encode_payload(payload)),
+            encoding="utf-8",
+        )
+        cls._pw = sync_playwright().start()
+        cls._browser = cls._pw.chromium.launch(headless=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls._browser.close()
+        finally:
+            cls._pw.stop()
+            cls._tmp.cleanup()
+
+    def _new_page(self, fixed_time=None, viewport=None, accept_downloads=False):
+        ctx = self._browser.new_context(
+            viewport=viewport or {"width": 1280, "height": 820},
+            reduced_motion="reduce",
+            accept_downloads=accept_downloads,
+        )
+        page = ctx.new_page()
+        errors, console = [], []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("console", lambda m: console.append(m.text) if m.type == "error" else None)
+        page.clock.set_fixed_time(fixed_time if fixed_time is not None else self._generated_at)
+        page.goto(self._html_path.resolve().as_uri(), wait_until="load")
+        return ctx, page, errors, console
+
+    def test_daily_table_empty_when_collapsed_and_renders_on_expand(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            self.assertFalse(page.locator("#daily-table-details").evaluate("e => e.open"))
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            page.evaluate("digOpen('section-daily-models')")
+            summary = page.locator("#daily-table-details summary").inner_text()
+            self.assertIn("210 行", summary)
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.getElementById('daily-table-details').open === true && document.querySelectorAll('#daily-tbody tr').length === 210")
+            self.assertEqual(210, page.locator("#daily-tbody tr").count())
+            self.assertIn(self._base_day, page.locator("#daily-tbody").inner_text())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_daily_table_refreshes_when_open_on_range_change(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            page.locator('#range-presets button[data-range="last7"]').click()
+            page.wait_for_function("() => state.range === 'last7'")
+            self.assertEqual(14, page.locator("#daily-tbody tr").count())
+            self.assertIn("14 行", page.locator("#daily-table-details summary").inner_text())
+
+            page.locator('#range-presets button[data-range="all"]').click()
+            page.wait_for_function("() => state.range === 'all'")
+            self.assertEqual(210, page.locator("#daily-tbody tr").count())
+
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.getElementById('daily-table-details').open === false")
+            page.locator('#range-presets button[data-range="last7"]').click()
+            page.wait_for_function("() => state.range === 'last7'")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("14 行", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 14")
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_cache_invalidation_on_model_filter(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            page.evaluate("setModels(['model-a'])")
+            self.assertEqual(10, page.locator("#daily-tbody tr").count())
+            self.assertNotIn("glm-5.3", page.locator("#daily-tbody").inner_text())
+
+            page.locator("#daily-table-details summary").click()
+            page.evaluate("setModels(['glm-5.3'])")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 200")
+            self.assertNotIn("model-a", page.locator("#daily-tbody").inner_text())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_cache_invalidation_on_price_edit_via_ui(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+            page.locator('#range-presets button[data-range="today"]').click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 2")
+            glm_row = page.locator('#daily-tbody tr:has-text("glm-5.3")')
+            self.assertIn("$1.40", glm_row.inner_text())
+
+            page.locator("#cost-price-btn").click()
+            key = json.dumps(["claude", "glm-5.3"], separators=(",", ":"))
+            inp = page.locator(f'#cost-editor-list input.cost-rate[data-cost-part="0"][data-cost-key=\'{key}\']')
+            inp.fill("2.80")
+            page.locator("#cost-save").click()
+            self.assertIn("$2.80", glm_row.inner_text())
+            self.assertEqual(
+                "$2.80",
+                page.evaluate("d => CostCore.moneyText(dailyCostFor(d, 'glm-5.3').scaled, 'USD')", self._base_day),
+            )
+
+            page.locator("#daily-table-details summary").click()
+            page.locator("#cost-price-btn").click()
+            inp.fill("4.20")
+            page.locator("#cost-save").click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.getElementById('daily-table-details').open === true && document.querySelectorAll('#daily-tbody tr').length === 2")
+            self.assertIn("$4.20", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_cache_invalidation_on_timezone_change(self):
+        ctx, page, errors, console = self._new_page(
+            fixed_time=datetime(2026, 12, 15, 22, 30, tzinfo=timezone.utc)
+        )
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+            page.evaluate("DATA.snapshot.timezone = 'Asia/Shanghai'")
+            page.locator('#range-presets button[data-range="today"]').click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.getElementById('daily-table-details').open === true && document.querySelectorAll('#daily-tbody tr').length === 1")
+            self.assertNotIn("2026-12-15", page.locator("#daily-tbody").inner_text())
+            self.assertIn("0 行", page.locator("#daily-table-details summary").inner_text())
+
+            page.evaluate("() => { DATA.snapshot.timezone = 'UTC'; applyRange('today'); }")
+            self.assertEqual(2, page.locator("#daily-tbody tr").count())
+            self.assertIn("2026-12-15", page.locator("#daily-tbody").inner_text())
+            self.assertIn("2 行", page.locator("#daily-table-details summary").inner_text())
+
+            page.evaluate("() => { DATA.snapshot.timezone = 'Asia/Shanghai'; applyRange('today'); }")
+            self.assertNotIn("2026-12-15", page.locator("#daily-tbody").inner_text())
+            self.assertIn("无已记录日级用量", page.locator("#daily-tbody").inner_text())
+            self.assertIn("0 行", page.locator("#daily-table-details summary").inner_text())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_cache_invalidation_on_theme_change(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+            page.evaluate("""() => {
+                DATA.colors = DATA.colors || {light: {}, dark: {}};
+                DATA.colors.light = Object.assign({}, DATA.colors.light, {'glm-5.3': '#112233'});
+                DATA.colors.dark = Object.assign({}, DATA.colors.dark, {'glm-5.3': '#aabbcc'});
+                applyTheme('light');
+            }""")
+            page.locator('#range-presets button[data-range="today"]').click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 2")
+            dot_color = lambda: page.locator('#daily-tbody tr:has-text("glm-5.3") .cost-dot').evaluate(
+                "el => el.style.background"
+            )
+            self.assertIn("17, 34, 51", dot_color())
+
+            page.evaluate("applyTheme('dark')")
+            self.assertIn("170, 187, 204", dot_color())
+
+            page.locator("#daily-table-details summary").click()
+            page.evaluate("applyTheme('light')")
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.getElementById('daily-table-details').open === true && document.querySelectorAll('#daily-tbody tr').length === 2")
+            self.assertIn("17, 34, 51", dot_color())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_table_delegated_hover_highlights_bar_and_row_and_lazy_detail(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            page.evaluate("digOpen('section-trend'); document.getElementById('trend-table-details').open = true;")
+            row = page.locator("#tbody tr[data-period]").first
+            detail_td = page.locator("#tbody tr.row-detail td").first
+            self.assertEqual(0, detail_td.evaluate("td => td.childNodes.length"))
+
+            row.dispatch_event("pointerenter")
+            self.assertEqual(1, page.locator("#bar .barstack.scrub-preview").count())
+            self.assertEqual(1, page.locator("#tbody tr.row-linked").count())
+            self.assertNotEqual("", page.locator("#trend-readout").inner_text())
+            row.dispatch_event("pointerleave")
+            self.assertEqual(0, page.locator("#bar .barstack.scrub-preview").count())
+            self.assertEqual(0, page.locator("#tbody tr.row-linked").count())
+
+            first_td = row.locator("td").nth(1)
+            first_td.scroll_into_view_if_needed()
+            first_td.hover()
+            self.assertEqual(1, page.locator("#bar .barstack.scrub-preview").count())
+            self.assertEqual(1, page.locator("#tbody tr.row-linked").count())
+            page.mouse.move(5, 5)
+            self.assertEqual(0, page.locator("#bar .barstack.scrub-preview").count())
+            self.assertEqual(0, page.locator("#tbody tr.row-linked").count())
+
+            row.locator(".row-toggle").dispatch_event("click")
+            self.assertEqual(1, detail_td.locator(".dl-grid").count())
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_dense_bar_skips_overlapping_xlabels_and_keeps_shared_tooltip_and_aria(self):
+        ctx, page, errors, console = self._new_page()
+        try:
+            self.assertEqual(0, page.locator("#bar-shared-title").count())
+            self.assertGreater(page.locator("#bar .seg title").count(), 0)
+
+            page.evaluate("setGran('day')")
+            self.assertEqual(200, page.locator("#bar .barstack").count())
+            xlabel_count = page.locator("#bar text.xlabel").count()
+            self.assertGreaterEqual(xlabel_count, 2)
+            self.assertLess(xlabel_count, 40)
+            self.assertEqual(0, page.locator("#bar .seg title").count())
+            self.assertEqual(0, page.locator("#bar .bar-hit title").count())
+            self.assertEqual(1, page.locator("#bar-shared-title").count())
+
+            aria_ok = page.evaluate("""() => {
+                const bars = [...document.querySelectorAll('#bar .barstack')];
+                return bars.length === 200 && bars.every(b => {
+                    const a = b.getAttribute('aria-label') || '';
+                    return a.includes(fmtLabel(b.dataset.period, 'day')) && /\\d/.test(a);
+                });
+            }""")
+            self.assertTrue(aria_ok)
+
+            hit = page.locator("#bar .bar-hit").last
+            period = hit.get_attribute("data-period")
+            expected_label = page.evaluate("p => fmtLabel(p, 'day')", period)
+            hit.dispatch_event("pointerover")
+            tip_zh = page.locator("#bar-shared-title").text_content()
+            self.assertIn(expected_label, tip_zh)
+            self.assertIn("Token", tip_zh)
+            hit.dispatch_event("pointerout")
+
+            page.evaluate("applyLanguage('en', false)")
+            hit = page.locator("#bar .bar-hit").last
+            hit.dispatch_event("pointerover")
+            tip_en = page.locator("#bar-shared-title").text_content()
+            self.assertIn(expected_label, tip_en)
+            self.assertIn("Tokens", tip_en)
+            self.assertNotIn("主力", tip_en)
+
+            # Moving pointer to non-bar SVG element clears shared tooltip
+            page.locator("#bar line.axis").first.dispatch_event("pointerover")
+            self.assertEqual("", page.locator("#bar-shared-title").text_content())
+
+            # Keyboard navigation & screen-reader attributes stay intact on >180 bars
+            page.evaluate("digOpen('section-trend')")
+            bar0 = page.locator('#bar .barstack[tabindex="0"]')
+            self.assertEqual(1, bar0.count())
+            self.assertEqual("button", bar0.get_attribute("role"))
+            bar0.focus()
+            page.keyboard.press("Home")
+            self.assertEqual("0", page.evaluate("() => document.activeElement?.dataset?.index"))
+            self.assertEqual("true", page.evaluate("() => document.activeElement?.getAttribute('aria-current')"))
+            page.keyboard.press("ArrowRight")
+            self.assertEqual("1", page.evaluate("() => document.activeElement?.dataset?.index"))
+            page.keyboard.press("End")
+            self.assertEqual("199", page.evaluate("() => document.activeElement?.dataset?.index"))
+            self.assertNotEqual("", page.locator("#scrub-status").inner_text())
+            page.keyboard.press("Enter")
+            self.assertEqual(self._base_day, page.evaluate("() => state.focusPeriod"))
+
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
+        finally:
+            ctx.close()
+
+    def test_daily_table_collapsed_csv_source_calendar_lang_live_and_price_caliber(self):
+        ctx, page, errors, console = self._new_page(accept_downloads=True)
+        try:
+            page.evaluate("digOpen('section-daily-models')")
+
+            # 1. CSV export while collapsed must match expanded CSV verbatim
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            with page.expect_download() as dl_collapsed:
+                page.locator("#daily-csv-btn").click()
+            csv_collapsed = Path(dl_collapsed.value.path()).read_text(encoding="utf-8")
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+            with page.expect_download() as dl_expanded:
+                page.locator("#daily-csv-btn").click()
+            csv_expanded = Path(dl_expanded.value.path()).read_text(encoding="utf-8")
+            self.assertEqual(csv_collapsed, csv_expanded)
+            self.assertEqual(211, len(csv_collapsed.strip().splitlines()))
+
+            # 2. Source/tool filter while collapsed and while open
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.evaluate("""() => {
+                rawHiddenSources.add('codex');
+                saveHiddenSources(rawHiddenSources);
+                invalidateDerived();
+                renderSourceToggles();
+                renderFilters();
+                render();
+            }""")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("200 行", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 200")
+            self.assertNotIn("model-a", page.locator("#daily-tbody").inner_text())
+            page.evaluate("""() => {
+                rawHiddenSources.delete('codex');
+                saveHiddenSources(rawHiddenSources);
+                invalidateDerived();
+                renderSourceToggles();
+                renderFilters();
+                render();
+            }""")
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            # 3. Date strip and calendar picker clicks open folded table with exact day rows
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator('#daily-date-strip button[data-strip-day="2026-12-14"]').click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-table-details').open && document.querySelectorAll('#daily-tbody tr').length === 2"
+            )
+            self.assertIn("2026-12-14", page.locator("#daily-tbody").inner_text())
+
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator("#daily-calendar-picker summary").click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-calendar-picker').open && document.querySelectorAll('#daily-calendar-grid button[data-calendar-day]').length > 0"
+            )
+            btn13 = page.locator('#daily-calendar-grid button[data-calendar-day="2026-12-13"]')
+            btn13.focus()
+            btn13.click()
+            page.wait_for_function(
+                "() => document.getElementById('daily-table-details').open && state.rangeDate === '2026-12-13' && document.querySelectorAll('#daily-tbody tr').length === 2"
+            )
+            self.assertIn("2026-12-13", page.locator("#daily-tbody").inner_text())
+
+            # 4. Language switch while collapsed and while open
+            page.locator('#range-presets button[data-range="all"]').click()
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.locator("#lang-btn").click()
+            page.wait_for_function("() => dashboardLanguage === 'en'")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("Daily model table", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+            self.assertIn("Cost (trusted parts)", page.locator("#daily-thead").inner_text())
+            self.assertIn("Complete", page.locator("#daily-tbody tr").first.inner_text())
+            page.locator("#lang-btn").click()
+            page.wait_for_function("() => dashboardLanguage === 'zh'")
+            self.assertIn("费用（可信 parts 聚合）", page.locator("#daily-thead").inner_text())
+            self.assertIn("完整", page.locator("#daily-tbody tr").first.inner_text())
+
+            # 5. Live data push (reconcileLiveData) while collapsed and while open
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => !document.getElementById('daily-table-details').open")
+            page.evaluate("""() => {
+                const next = JSON.parse(JSON.stringify(DATA));
+                next.day = next.day.concat([{
+                    period: '2026-12-16',
+                    total: 2000000,
+                    calls: 1,
+                    models: {'glm-5.3': 2000000},
+                    model_calls: {'glm-5.3': 1},
+                    request_models: {},
+                }]);
+                const glmIdx = next.cost.models.findIndex(m => m.identity === 'glm-5.3');
+                next.cost.rows = next.cost.rows.concat([
+                    ['2026-12-16', glmIdx, [2000000, 0, 0, 0, 0], 2000000, 1, false]
+                ]);
+                next.snapshot = Object.assign({}, next.snapshot, {id: 'live-next-1'});
+                window._prevDataSnapshot = JSON.parse(JSON.stringify(DATA));
+                reconcileLiveData(next);
+            }""")
+            self.assertEqual(0, page.locator("#daily-tbody tr").count())
+            self.assertIn("211 行", page.locator("#daily-table-details summary").inner_text())
+            page.locator("#daily-table-details summary").click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 211")
+            first_row = page.locator("#daily-tbody tr").first.inner_text()
+            self.assertIn("2026-12-16", first_row)
+            self.assertIn("$2.80", first_row)
+            page.evaluate("() => reconcileLiveData(window._prevDataSnapshot)")
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
+
+            # 6. Price caliber switch (reference off & currency USD -> CNY) invalidates cache & table
+            page.locator('#range-presets button[data-range="today"]').click()
+            page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 2")
+            self.assertIn("$1.40", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+            page.locator("#cost-price-btn").click()
+            page.locator("#cost-reference").uncheck()
+            page.locator("#cost-save").click()
+            self.assertNotIn("$1.40", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+            self.assertEqual(
+                "partial",
+                page.evaluate("d => dailyCostFor(d, 'glm-5.3').status", self._base_day),
+            )
+
+            page.locator("#cost-price-btn").click()
+            page.locator("#cost-currency").select_option("CNY")
+            if page.locator("#cost-currency-ok").is_visible():
+                page.locator("#cost-currency-ok").click()
+            key = json.dumps(["claude", "glm-5.3"], separators=(",", ":"))
+            page.locator(
+                f'#cost-editor-list input.cost-rate[data-cost-part="0"][data-cost-key=\'{key}\']'
+            ).fill("10.00")
+            page.locator("#cost-save").click()
+            self.assertIn("¥10.00", page.locator('#daily-tbody tr:has-text("glm-5.3")').inner_text())
+
+            self.assertEqual([], errors)
+            self.assertEqual([], console)
         finally:
             ctx.close()
 

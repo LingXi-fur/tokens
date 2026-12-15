@@ -1619,5 +1619,94 @@ if (utcCount !== 1) throw new Error('expected UTC formatter constructed once, go
         _run_node(script)
 
 
+class DailyCostIndexAndCacheTests(unittest.TestCase):
+    @unittest.skipUnless(HAVE_NODE, "Node.js is required")
+    def test_daily_cost_index_and_rate_cache_invalidate_on_price_and_row_change(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("const DAILY_COST_PARTS")
+        end = source.index("function dailyComponents(", start)
+        daily_cost_src = source[start:end]
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const context = {{console}};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync({json.dumps(str(COST_CORE))}, 'utf8'), context);
+const CostCore = context.CostCore;
+let parseCalls = 0;
+const origParseRate = CostCore.parseRate;
+CostCore.parseRate = function(v) {{ parseCalls++; return origParseRate(v); }};
+
+const DATA = {{
+  cost: {{
+    schema: 1,
+    components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+    models: [
+      {{source: 'claude', model: 'glm-5.3', identity: 'glm-5.3', hidden: false}},
+      {{source: 'codex', model: 'model-a', identity: 'model-a', hidden: false}},
+    ],
+    rows: [
+      ['2026-10-01', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-02', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-03', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-01', 1, [500000, 0, 0, 0, 0], 500000, 1, false],
+    ],
+  }},
+}};
+let costPriceRevision = 0;
+let costPrices = CostCore.defaultConfig();
+const customKey = JSON.stringify(['claude', 'glm-5.3']);
+costPrices.prices[customKey] = {{rates: ['1.40', '4.40', '0.26', '0', '4.40'], note: ''}};
+
+{daily_cost_src}
+
+function assert(cond, msg) {{ if (!cond) throw new Error(msg); }}
+
+const s1 = dailyCostFor('2026-10-01', 'glm-5.3');
+assert(s1.status === 'priced' && CostCore.moneyText(s1.scaled, 'USD') === '$1.40', 'initial cost drift');
+assert(parseCalls === 5, 'expected 5 parseRate calls on cold cache, got ' + parseCalls);
+
+const s2 = dailyCostFor('2026-10-02', 'glm-5.3');
+const s3 = dailyCostFor('2026-10-03', 'glm-5.3');
+assert(s2.scaled === s1.scaled && s3.scaled === s1.scaled, 'cached rate drift');
+assert(parseCalls === 5, 'parsed-rate cache miss on repeated model lookup: parseCalls=' + parseCalls);
+
+costPrices = {{
+  v: 1,
+  currency: 'USD',
+  reference: true,
+  prices: {{ [customKey]: {{rates: ['2.80', '4.40', '0.26', '0', '4.40'], note: ''}} }},
+}};
+costPriceRevision++;
+const s4 = dailyCostFor('2026-10-01', 'glm-5.3');
+assert(CostCore.moneyText(s4.scaled, 'USD') === '$2.80', 'price revision failed to invalidate rate cache');
+assert(parseCalls === 10, 'expected re-parse after price revision, got ' + parseCalls);
+
+costPrices.prices[customKey] = {{rates: ['4.20', '4.40', '0.26', '0', '4.40'], note: ''}};
+const s5 = dailyCostFor('2026-10-02', 'glm-5.3');
+assert(CostCore.moneyText(s5.scaled, 'USD') === '$4.20', 'in-place price edit failed to invalidate cache');
+
+costPrices.prices[customKey].rates[0] = '5.60';
+costPriceRevision++;
+const s5b = dailyCostFor('2026-10-02', 'glm-5.3');
+assert(CostCore.moneyText(s5b.scaled, 'USD') === '$5.60', 'costPriceRevision bump failed to invalidate same-object rates edit');
+
+DATA.cost.rows.push(['2026-10-04', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false]);
+const s6 = dailyCostFor('2026-10-04', 'glm-5.3');
+assert(s6.status === 'priced' && CostCore.moneyText(s6.scaled, 'USD') === '$5.60', 'row append failed to invalidate day index');
+
+DATA.cost = {{
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [{{source: 'claude', model: 'glm-5.3', identity: 'glm-5.3', hidden: false}}],
+  rows: [['2026-10-05', 0, [2000000, 0, 0, 0, 0], 2000000, 1, false]],
+}};
+assert(dailyCostFor('2026-10-01', 'glm-5.3').status === 'missing', 'stale day remained after DATA.cost replacement');
+const s7 = dailyCostFor('2026-10-05', 'glm-5.3');
+assert(s7.status === 'priced' && CostCore.moneyText(s7.scaled, 'USD') === '$11.20', 'new DATA.cost day not indexed');
+"""
+        self.assertEqual("", _run_node(script))
+
+
 if __name__ == "__main__":
     unittest.main()
