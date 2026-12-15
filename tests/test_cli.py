@@ -136,22 +136,34 @@ class CliTests(unittest.TestCase):
         coverage = {"days": 30, "since": "2026-11-10", "until": "2026-12-09",
                     "timezone": "UTC", "totals": {"tokens": 0}, "sources": [],
                     "unpriced_model_count": 0, "unpriced_models": []}
+        attribution = {"days": 30, "since": "2026-11-10", "until": "2026-12-09",
+                       "timezone": "UTC", "totals": {"sessions": 0, "tokens": 0},
+                       "sources": [], "no_cwd_model_count": 0, "no_cwd_models": [],
+                       "undetermined_reasons": {}}
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report) as collect, \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]) as read_all, \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value=coverage) as collect_coverage, \
+                mock.patch("tokens_cli.cli.doctor.collect_attribution_coverage",
+                           return_value=attribution) as collect_attribution, \
                 mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
-                mock.patch("tokens_cli.cli.doctor.print_pricing_coverage") as print_coverage:
+                mock.patch("tokens_cli.cli.doctor.print_pricing_coverage") as print_coverage, \
+                mock.patch("tokens_cli.cli.doctor.print_attribution_coverage") as print_attribution:
             result = cli.main(["doctor"])
         self.assertEqual(0, result)
         collect.assert_called_once_with(sources=["claude"])
+        read_all.assert_called_once_with(sources=["claude"], use_cache=True)
         collect_coverage.assert_called_once()
+        collect_attribution.assert_called_once()
         print_report.assert_called_once_with(report, lang="en")
         print_coverage.assert_called_once_with(coverage, lang="en")
+        print_attribution.assert_called_once_with(attribution, lang="en")
 
     def test_incomplete_collection_still_prints_the_environment_report(self):
         report = {"sources": []}
         stderr = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
                 mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
@@ -165,6 +177,7 @@ class CliTests(unittest.TestCase):
         report = {"sources": []}
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
                 mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
@@ -173,6 +186,8 @@ class CliTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertIsNone(payload["pricing_coverage"])
         self.assertEqual("incomplete_collection", payload["pricing_coverage_error"])
+        self.assertIsNone(payload["attribution_coverage"])
+        self.assertEqual("incomplete_collection", payload["attribution_coverage_error"])
         self.assertIn("pricing coverage was skipped", stderr.getvalue())
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[])
@@ -480,6 +495,7 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         coverage = self.coverage([self.record("mystery-model", "2026-12-05", 400)])
         stdout = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value=coverage) as collect, \
                 mock.patch("tokens_cli.cli.doctor.collect_models") as models, \
@@ -490,6 +506,7 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         self.assertFalse(collect.call_args.kwargs["use_cache"])
         payload = json.loads(stdout.getvalue())
         self.assertIn("pricing_coverage", payload)
+        self.assertIn("attribution_coverage", payload)
         block = payload["pricing_coverage"]
         self.assertEqual(
             {"days", "since", "until", "timezone", "totals", "sources",
@@ -502,10 +519,12 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         stdout = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect_models", return_value=report), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage") as coverage, \
+                mock.patch("tokens_cli.cli.doctor.collect_attribution_coverage") as attribution, \
                 mock.patch("sys.stdout", stdout):
             result = cli.main(["doctor", "--models", "--json", "--source", "claude"])
         self.assertEqual(0, result)
         coverage.assert_not_called()
+        attribution.assert_not_called()
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
 
 

@@ -14,8 +14,11 @@ token totals leave the reader.
 import os
 import shutil
 import sqlite3
+import subprocess
+import time
 import unicodedata
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from . import alerts, aggregate, config, outcomes, readers, sources as source_registry
 
@@ -36,6 +39,12 @@ PRICING_TOP_MODELS = 10
 REASON_UNKNOWN_MODEL = "unknown_model"
 REASON_MISSING_RATE = "missing_component"
 REASON_UNVERIFIABLE = "unverifiable_billing"
+
+ATTRIBUTION_WINDOW_DAYS = PRICING_WINDOW_DAYS
+ATTRIBUTION_TOP_MODELS = 3
+ATTRIBUTION_REPO_BUDGET = outcomes.BLAME_COMMIT_BUDGET
+ATTRIBUTION_REPO_TIMEOUT_SECONDS = outcomes.GIT_TIMEOUT_SECONDS
+ATTRIBUTION_CATEGORIES = ("in_repo", "cwd_only", "no_cwd", "undetermined")
 
 
 def _active_root(source, roots):
@@ -197,7 +206,7 @@ def collect_models(sources=None, since=None, until=None, use_cache=True):
 
 
 def collect_pricing_coverage(sources=None, days=PRICING_WINDOW_DAYS,
-                             use_cache=True, now=None):
+                             use_cache=True, now=None, records=None):
     """Price coverage for the last ``days`` days, in the user's timezone.
 
     Uses the normal reader entry point (aggregated records only) and the same
@@ -206,7 +215,8 @@ def collect_pricing_coverage(sources=None, days=PRICING_WINDOW_DAYS,
     """
     selected = (list(sources) if sources is not None
                 else [source.name for source in source_registry.SOURCES])
-    records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
+    if records is None:
+        records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
     today = (now or datetime.now(config.TZ)).date()
     since = (today - timedelta(days=max(1, days) - 1)).isoformat()
     until = today.isoformat()
@@ -293,6 +303,350 @@ def collect_pricing_coverage(sources=None, days=PRICING_WINDOW_DAYS,
         "sources": source_rows,
         "unpriced_model_count": len(ranked),
         "unpriced_models": ranked[:PRICING_TOP_MODELS],
+    }
+
+
+def _empty_attribution_bucket():
+    return {
+        "sessions": 0,
+        "tokens": 0,
+        "cost": Decimal(0),
+        "in_repo": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "cwd_only": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "no_cwd": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "undetermined": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+    }
+
+
+def _finalize_attribution_bucket(bucket):
+    in_repo = bucket["in_repo"]
+    cwd_only = bucket["cwd_only"]
+    no_cwd = bucket["no_cwd"]
+    undetermined = bucket["undetermined"]
+    attributed_sessions = in_repo["sessions"] + cwd_only["sessions"]
+    attributed_tokens = in_repo["tokens"] + cwd_only["tokens"]
+    attributed_cost = in_repo["cost"] + cwd_only["cost"]
+    total_sessions = bucket["sessions"]
+    total_tokens = bucket["tokens"]
+    total_cost = bucket["cost"]
+    if total_tokens > 0:
+        attributed_ratio = attributed_tokens / total_tokens
+    elif total_sessions > 0:
+        attributed_ratio = attributed_sessions / total_sessions
+    else:
+        attributed_ratio = 1.0
+    attributed_session_ratio = (
+        attributed_sessions / total_sessions if total_sessions > 0 else 1.0
+    )
+    attributed_cost_ratio = (
+        float(attributed_cost / total_cost) if total_cost > 0 else None
+    )
+    return {
+        "sessions": total_sessions,
+        "tokens": total_tokens,
+        "cost": outcomes._money(total_cost),
+        "in_repo": {
+            "sessions": in_repo["sessions"],
+            "tokens": in_repo["tokens"],
+            "cost": outcomes._money(in_repo["cost"]),
+        },
+        "cwd_only": {
+            "sessions": cwd_only["sessions"],
+            "tokens": cwd_only["tokens"],
+            "cost": outcomes._money(cwd_only["cost"]),
+        },
+        "no_cwd": {
+            "sessions": no_cwd["sessions"],
+            "tokens": no_cwd["tokens"],
+            "cost": outcomes._money(no_cwd["cost"]),
+        },
+        "undetermined": {
+            "sessions": undetermined["sessions"],
+            "tokens": undetermined["tokens"],
+            "cost": outcomes._money(undetermined["cost"]),
+        },
+        "attributed": {
+            "sessions": attributed_sessions,
+            "tokens": attributed_tokens,
+            "cost": outcomes._money(attributed_cost),
+        },
+        "attributed_ratio": attributed_ratio,
+        "attributed_session_ratio": attributed_session_ratio,
+        "attributed_cost_ratio": attributed_cost_ratio,
+    }
+
+
+def _sessionless_windows(records, rates_table):
+    """Group records without a `session` field (such as Codex native_session).
+
+    Uses the same model canonicalization and reference rate math as
+    `outcomes.session_windows`, so sources whose reader leaves `session` empty
+    still report their attribution gap instead of disappearing.
+    """
+    groups = {}
+    for record in records:
+        source = record.get("source") or "unknown"
+        native = record.get("native_session")
+        if isinstance(native, str) and native:
+            key = ("native", source, native)
+        else:
+            key = ("fallback", source, record.get("date") or "", record.get("cwd") or "")
+        total = record.get("total", 0) or 0
+        window = groups.get(key)
+        if window is None:
+            window = groups[key] = {
+                "tokens": 0, "cwds": {}, "models": {}, "source_tokens": {},
+                "priced": {},
+            }
+        window["tokens"] += total
+        cwd = record.get("cwd")
+        if cwd:
+            window["cwds"][cwd] = window["cwds"].get(cwd, 0) + total
+        window["source_tokens"][source] = window["source_tokens"].get(source, 0) + total
+        model = outcomes.canonical_model_name(record.get("model"))
+        if model:
+            window["models"][model] = window["models"].get(model, 0) + total
+        parts, rates = outcomes._model_rates(record, rates_table)
+        if parts is None:
+            continue
+        pkey = (source, model)
+        bucket = window["priced"].get(pkey)
+        if bucket is None:
+            bucket = window["priced"][pkey] = [Decimal(0)] * len(parts)
+        for index, (part, rate) in enumerate(zip(parts, rates)):
+            if rate is not None and part:
+                bucket[index] += Decimal(part) * rate
+    for window in groups.values():
+        window["cwd"] = (max(window["cwds"], key=window["cwds"].get)
+                         if window["cwds"] else None)
+        model_costs = {}
+        source_costs = {}
+        for (source, model), bucket in window["priced"].items():
+            amount = sum(bucket) / Decimal(1_000_000)
+            model_costs[model] = model_costs.get(model, Decimal(0)) + amount
+            source_costs[source] = source_costs.get(source, Decimal(0)) + amount
+        window["model_costs"] = model_costs
+        window["source_costs"] = source_costs
+        window["cost"] = sum(model_costs.values(), Decimal(0))
+        del window["priced"]
+    return groups
+
+
+def collect_attribution_coverage(
+    sources=None,
+    days=ATTRIBUTION_WINDOW_DAYS,
+    use_cache=True,
+    now=None,
+    records=None,
+    repo_budget=ATTRIBUTION_REPO_BUDGET,
+    repo_timeout=ATTRIBUTION_REPO_TIMEOUT_SECONDS,
+):
+    """Project attribution coverage for the last ``days`` days in user timezone.
+
+    Reuses `outcomes.session_windows` and `outcomes.repo_root` (plus its cache)
+    so repository decisions match `tokens outcomes`. Cold repo lookups are
+    bounded by ``repo_budget`` and ``repo_timeout``; sessions whose repository
+    cannot be determined within those limits are counted under ``undetermined``
+    instead of stalling.
+    """
+    selected = (list(sources) if sources is not None
+                else [source.name for source in source_registry.SOURCES])
+    selected_set = set(selected)
+    if records is None:
+        records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
+    today = (now or datetime.now(config.TZ)).date()
+    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    until = today.isoformat()
+    rates_table = outcomes._reference_rates()
+
+    session_records = []
+    sessionless_records = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        source, day = record.get("source"), record.get("date")
+        if not isinstance(source, str) or not isinstance(day, str):
+            continue
+        if source not in selected_set:
+            continue
+        if day < since or day > until:
+            continue
+        total = record.get("total")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        if record.get("session"):
+            session_records.append(record)
+        else:
+            sessionless_records.append(record)
+
+    entries = []
+    if session_records:
+        windows = outcomes.session_windows(session_records, rates_table=rates_table)
+        for sid, window in windows.items():
+            entries.append((("session", sid), window, sid))
+    if sessionless_records:
+        windows = _sessionless_windows(sessionless_records, rates_table)
+        for key, window in windows.items():
+            entries.append((key, window, None))
+
+    # Resolve highest-token sessions first so any budget cap keeps the largest
+    # usage buckets classified deterministically.
+    entries.sort(key=lambda item: (-item[1]["tokens"], item[0]))
+
+    deadline = (time.monotonic() + repo_timeout
+                if repo_timeout is not None else None)
+    max_lookups = max(0, repo_budget) if repo_budget is not None else None
+    lookups = 0
+    resolved_cwds = {}
+    resolved_non_opencode_cwds = {}
+    undetermined_reasons = {"repo_timeout": 0, "repo_budget_exceeded": 0}
+
+    def _resolve_repo(cwd, sid, is_opencode):
+        nonlocal lookups
+        if cwd is None:
+            if not is_opencode or not sid:
+                return None, None
+            in_cache = (None, sid) in outcomes._OPENCODE_REPO_CACHE
+            if not in_cache:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, "repo_timeout"
+                if max_lookups is not None and lookups >= max_lookups:
+                    return None, "repo_budget_exceeded"
+                lookups += 1
+            try:
+                return outcomes.repo_root(None, sid), None
+            except (subprocess.TimeoutExpired, TimeoutError):
+                return None, "repo_timeout"
+
+        if cwd in resolved_cwds:
+            return resolved_cwds[cwd], None
+        if not is_opencode and cwd in resolved_non_opencode_cwds:
+            return resolved_non_opencode_cwds[cwd], None
+
+        if (cwd, sid) in outcomes._REPO_CACHE:
+            effective_sid = sid
+            in_cache = True
+        else:
+            effective_sid = sid if is_opencode else None
+            in_cache = (
+                (cwd, effective_sid) in outcomes._REPO_CACHE
+                or (effective_sid is None and cwd in outcomes._REPO_CACHE)
+            )
+        if not in_cache:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, "repo_timeout"
+            if max_lookups is not None and lookups >= max_lookups:
+                return None, "repo_budget_exceeded"
+            lookups += 1
+        try:
+            repo = outcomes.repo_root(cwd, effective_sid)
+        except (subprocess.TimeoutExpired, TimeoutError):
+            return None, "repo_timeout"
+        if repo is not None:
+            resolved_cwds[cwd] = repo
+        elif not is_opencode:
+            resolved_non_opencode_cwds[cwd] = None
+        return repo, None
+
+    per_source = {}
+    totals_raw = _empty_attribution_bucket()
+    no_cwd_models = {}
+
+    for _key, window, lookup_sid in entries:
+        cwd = window.get("cwd")
+        window_sources = sorted(set(window["source_tokens"]) | set(window["source_costs"]))
+        is_opencode = "opencode" in window_sources
+        repo, undetermined_reason = _resolve_repo(cwd, lookup_sid, is_opencode)
+        if undetermined_reason is not None:
+            category = "undetermined"
+            undetermined_reasons[undetermined_reason] += 1
+        elif repo:
+            category = "in_repo"
+        elif cwd:
+            category = "cwd_only"
+        else:
+            category = "no_cwd"
+
+        totals_raw["sessions"] += 1
+        totals_raw["tokens"] += window["tokens"]
+        totals_raw["cost"] += window["cost"]
+        totals_raw[category]["sessions"] += 1
+        totals_raw[category]["tokens"] += window["tokens"]
+        totals_raw[category]["cost"] += window["cost"]
+
+        for source in window_sources:
+            if source not in selected_set:
+                continue
+            bucket = per_source.get(source)
+            if bucket is None:
+                bucket = per_source[source] = _empty_attribution_bucket()
+            src_tokens = window["source_tokens"].get(source, 0)
+            src_cost = window["source_costs"].get(source, Decimal(0))
+            bucket["sessions"] += 1
+            bucket["tokens"] += src_tokens
+            bucket["cost"] += src_cost
+            bucket[category]["sessions"] += 1
+            bucket[category]["tokens"] += src_tokens
+            bucket[category]["cost"] += src_cost
+
+        if category == "no_cwd":
+            models = set(window["models"]) | set(window["model_costs"])
+            for model in models:
+                model_name = model if isinstance(model, str) and model else "unknown"
+                entry = no_cwd_models.get(model_name)
+                if entry is None:
+                    entry = no_cwd_models[model_name] = {
+                        "model": model_name,
+                        "sessions": 0,
+                        "tokens": 0,
+                        "cost": Decimal(0),
+                        "sources": set(),
+                    }
+                entry["sessions"] += 1
+                entry["tokens"] += window["models"].get(model, 0)
+                entry["cost"] += window["model_costs"].get(model, Decimal(0))
+                entry["sources"].update(s for s in window_sources if s in selected_set)
+
+    source_rows = []
+    for source in selected:
+        bucket = per_source.get(source)
+        if bucket is None:
+            continue
+        row = {
+            "source": source,
+            "label": _source_label(source),
+            **_finalize_attribution_bucket(bucket),
+        }
+        source_rows.append(row)
+    source_rows.sort(key=lambda row: (-row["tokens"], row["source"]))
+
+    ranked_models = sorted(
+        no_cwd_models.values(),
+        key=lambda row: (-row["cost"], -row["tokens"], row["model"]),
+    )
+    top_models = [
+        {
+            "model": row["model"],
+            "sessions": row["sessions"],
+            "tokens": row["tokens"],
+            "cost": outcomes._money(row["cost"]),
+            "sources": sorted(row["sources"]),
+        }
+        for row in ranked_models[:ATTRIBUTION_TOP_MODELS]
+    ]
+
+    return {
+        "days": days,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "totals": _finalize_attribution_bucket(totals_raw),
+        "sources": source_rows,
+        "no_cwd_model_count": len(ranked_models),
+        "no_cwd_models": top_models,
+        "undetermined_reasons": {
+            key: count for key, count in undetermined_reasons.items() if count
+        },
     }
 
 
@@ -680,7 +1034,160 @@ def print_pricing_coverage(coverage, lang="en"):
     print("  " + text["tip_report"])
 
 
-def print_report(report, coverage=None, lang="en"):
+_ATTRIBUTION_TEXT = {
+    "en": {
+        "title": "Attribution coverage (last {days} days, {since}..{until})",
+        "no_usage": "no usage in this window",
+        "source": "source",
+        "attributed": "attributed",
+        "category": "category",
+        "sessions": "sessions",
+        "tokens": "tokens",
+        "spend": "est. spend",
+        "cat_in_repo": "in git repo",
+        "cat_cwd_only": "cwd only",
+        "cat_no_cwd": "no cwd",
+        "cat_undetermined": "undetermined",
+        "top_no_cwd": "Top no-cwd models by spend (top {limit}):",
+        "model": "model",
+        "sessions_unit": "sessions",
+        "tokens_unit": "tokens",
+        "undetermined_note": "Undetermined sessions: {count} ({reasons})",
+        "reason_repo_timeout": "repo lookup timeout: {n}",
+        "reason_repo_budget_exceeded": "repo lookup budget exceeded: {n}",
+        "reason_sep": ", ",
+        "tip_roots": "Set TOKENS_PROJECT_ROOTS to group non-git directories under your project roots.",
+    },
+    "zh": {
+        "title": "归属覆盖（最近 {days} 天，{since}..{until}）",
+        "no_usage": "该窗口内没有用量",
+        "source": "来源",
+        "attributed": "归属占比",
+        "category": "分类",
+        "sessions": "会话数",
+        "tokens": "token",
+        "spend": "估算花费",
+        "cat_in_repo": "git 仓库",
+        "cat_cwd_only": "非仓库有 cwd",
+        "cat_no_cwd": "无 cwd",
+        "cat_undetermined": "未判定",
+        "top_no_cwd": "无 cwd 花费最多的模型（前 {limit} 个）：",
+        "model": "模型",
+        "sessions_unit": "个会话",
+        "tokens_unit": "token",
+        "undetermined_note": "未判定会话：{count}（{reasons}）",
+        "reason_repo_timeout": "仓库判断超时：{n}",
+        "reason_repo_budget_exceeded": "超出仓库判断预算：{n}",
+        "reason_sep": "，",
+        "tip_roots": "可设置 TOKENS_PROJECT_ROOTS，把非 git 项目目录归拢到项目根目录下。",
+    },
+}
+
+
+def print_attribution_coverage(coverage, lang="en"):
+    """Print the attribution coverage section (en or zh)."""
+    text = _ATTRIBUTION_TEXT.get(lang, _ATTRIBUTION_TEXT["en"])
+    header = text["title"].format(days=coverage["days"], since=coverage["since"],
+                                  until=coverage["until"])
+    totals = coverage["totals"]
+    print()
+    if not totals["sessions"] and not totals["tokens"]:
+        print(f"  {header}: {text['no_usage']}")
+        return
+    print(f"  {header}:")
+    rows = coverage["sources"]
+    table_lines = []
+    for row in rows:
+        share_str = f"{row['attributed_ratio'] * 100:.1f}%"
+        first = True
+        emitted = False
+        for cat in ATTRIBUTION_CATEGORIES:
+            bucket = row[cat]
+            if not bucket["sessions"] and not bucket["tokens"]:
+                continue
+            table_lines.append((
+                row["label"] if first else "",
+                share_str if first else "",
+                text["cat_" + cat],
+                f"{bucket['sessions']:,}",
+                f"{bucket['tokens']:,}",
+                f"${bucket['cost']:,.2f}",
+            ))
+            first = False
+            emitted = True
+        if not emitted:
+            table_lines.append((
+                row["label"],
+                share_str,
+                text["cat_no_cwd"],
+                "0",
+                "0",
+                "$0.00",
+            ))
+
+    col_headers = (
+        text["source"],
+        text["attributed"],
+        text["category"],
+        text["sessions"],
+        text["tokens"],
+        text["spend"],
+    )
+    widths = [
+        max([_display_width(col_headers[idx])]
+            + [_display_width(line[idx]) for line in table_lines])
+        for idx in range(6)
+    ]
+    print(f"    {_pad(col_headers[0], widths[0])}  "
+          f"{_rpad(col_headers[1], widths[1])}  "
+          f"{_pad(col_headers[2], widths[2])}  "
+          f"{_rpad(col_headers[3], widths[3])}  "
+          f"{_rpad(col_headers[4], widths[4])}  "
+          f"{_rpad(col_headers[5], widths[5])}")
+    for line in table_lines:
+        print(f"    {_pad(line[0], widths[0])}  "
+              f"{_rpad(line[1], widths[1])}  "
+              f"{_pad(line[2], widths[2])}  "
+              f"{_rpad(line[3], widths[3])}  "
+              f"{_rpad(line[4], widths[4])}  "
+              f"{_rpad(line[5], widths[5])}")
+
+    undetermined_count = totals["undetermined"]["sessions"]
+    if undetermined_count:
+        reasons = coverage.get("undetermined_reasons") or {}
+        parts = [
+            text.get("reason_" + key, f"{key}: {{n}}").format(n=count)
+            for key, count in sorted(reasons.items())
+            if count
+        ]
+        print()
+        print("  " + text["undetermined_note"].format(
+            count=undetermined_count,
+            reasons=text["reason_sep"].join(parts),
+        ))
+
+    models = coverage.get("no_cwd_models") or []
+    if models:
+        print()
+        print("  " + text["top_no_cwd"].format(limit=ATTRIBUTION_TOP_MODELS))
+        model_width = max([_display_width(text["model"])]
+                          + [_display_width(row["model"]) for row in models])
+        sessions_width = max(len(f"{row['sessions']:,}") for row in models)
+        tokens_width = max(len(f"{row['tokens']:,}") for row in models)
+        spend_width = max(len(f"${row['cost']:,.2f}") for row in models)
+        for row in models:
+            spend_str = f"${row['cost']:,.2f}"
+            print(f"    {_pad(row['model'], model_width)}  "
+                  f"{row['sessions']:>{sessions_width},} {text['sessions_unit']}  "
+                  f"{row['tokens']:>{tokens_width},} {text['tokens_unit']}  "
+                  f"{spend_str:>{spend_width}}")
+
+    if totals["no_cwd"]["sessions"] or totals["cwd_only"]["sessions"]:
+        print()
+        print("  " + text["tip_roots"])
+
+
+def print_report(report, coverage=None, attribution=None, lang="en"):
     print("tokens doctor")
     print(f"  Timezone: {report['timezone']}")
     print(f"  Output:   {report['output']} ({_status(report['output_parent_writable'])})")
@@ -718,6 +1225,8 @@ def print_report(report, coverage=None, lang="en"):
         print(f"    {row['label']:<12} {state:<9} {row['root']} ({row['files']} candidates)")
     if coverage is not None:
         print_pricing_coverage(coverage, lang=lang)
+    if attribution is not None:
+        print_attribution_coverage(attribution, lang=lang)
 
 
 def _status(ok):
