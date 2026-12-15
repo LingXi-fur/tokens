@@ -5360,6 +5360,100 @@ class DashboardPerfMemoBrowserTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_invalidation_live_push_language_and_source_filter(self):
+        ctx, page = self._open_page()
+        try:
+            res = page.evaluate("""() => {
+                const initSubs = allOtherSubModels().slice();
+                const initMomentsZh = buildMomentEvents().map(e => e.label);
+
+                // 1. Tool/source filter invalidates allOtherSubModels
+                setSourceHidden('opencode', true);
+                const hiddenSubs = allOtherSubModels().slice();
+                restoreAllSources();
+                const restoredSubs = allOtherSubModels().slice();
+
+                // 2. Language switch invalidates buildMomentEvents
+                toggleLanguage();
+                const langAfterToggle = dashboardLanguage;
+                const momentsEn = buildMomentEvents().map(e => e.label);
+                toggleLanguage();
+                const momentsZhBack = buildMomentEvents().map(e => e.label);
+
+                // 3. tokens serve live push (reconcileLiveData) invalidates all caches
+                const revBefore = dataRevision;
+                const next = JSON.parse(JSON.stringify(DATA));
+                next.calendar_day = '2026-10-20';
+                next.generated = '2026-10-20T12:30:00+00:00';
+                next.snapshot = Object.assign({}, next.snapshot, {
+                    id: 'snap-live-2',
+                    timezone: 'system local time',
+                });
+                next.other_models = (next.other_models || []).concat([
+                    { day: '2026-10-20', models: { 'extra-model-live': 7777 } },
+                ]);
+                next.day = (next.day || []).concat([
+                    {
+                        period: '2026-10-20',
+                        total: 500000,
+                        calls: 2,
+                        models: { 'claude-sonnet-4-6': 492223, other: 7777 },
+                        model_calls: { 'claude-sonnet-4-6': 1, other: 1 },
+                    },
+                ]);
+                next.day_details = Object.assign({}, next.day_details, {
+                    '2026-10-20': {
+                        cwds: [['repo-live', 500000, '/synthetic/repo-live', { 'claude-sonnet-4-6': 500000 }]],
+                    },
+                });
+                reconcileLiveData(next);
+                const revAfter = dataRevision;
+                const liveSubs = allOtherSubModels().slice();
+                const liveAllOtherSel = allOtherModelsSelected();
+                applyRange('today');
+                const liveTodayInfo = Object.assign({}, rangeInfo());
+                applyRange('all');
+                const liveMoments = buildMomentEvents().map(e => ({ kind: e.kind, day: e.day, label: e.label }));
+
+                return {
+                    initSubs,
+                    hiddenSubs,
+                    restoredSubs,
+                    initMomentsZh,
+                    langAfterToggle,
+                    momentsEn,
+                    momentsZhBack,
+                    revBefore,
+                    revAfter,
+                    liveSubs,
+                    liveAllOtherSel,
+                    liveTodayInfo,
+                    liveMoments,
+                };
+            }""")
+            self.assertTrue(res["initSubs"], "initial other sub-models should be non-empty")
+            self.assertEqual(res["hiddenSubs"], [], "hiding opencode must invalidate allOtherSubModels")
+            self.assertEqual(res["restoredSubs"], res["initSubs"], "restoring sources must restore allOtherSubModels")
+            self.assertEqual(res["langAfterToggle"], "en")
+            self.assertNotEqual(res["initMomentsZh"], res["momentsEn"], "language switch must invalidate buildMomentEvents")
+            self.assertTrue(
+                any("Reached " in lbl or "Newly observed project " in lbl for lbl in res["momentsEn"]),
+                f"expected English moment labels, got {res['momentsEn']}",
+            )
+            self.assertEqual(res["momentsZhBack"], res["initMomentsZh"])
+            self.assertGreater(res["revAfter"], res["revBefore"], "reconcileLiveData must increment dataRevision")
+            self.assertIn("extra-model-live", res["liveSubs"], "live push must invalidate allOtherSubModels")
+            self.assertFalse(res["liveAllOtherSel"], "new live sub-model must invalidate allOtherModelsSelected")
+            self.assertEqual(res["liveTodayInfo"]["since"], "2026-10-20")
+            self.assertEqual(res["liveTodayInfo"]["timeZone"], "system local time")
+            self.assertTrue(res["liveTodayInfo"]["anchored"])
+            self.assertTrue(
+                any(m["kind"] == "project" and m["day"] == "2026-10-20" and "repo-live" in m["label"] for m in res["liveMoments"]),
+                f"live push must invalidate buildMomentEvents, got {res['liveMoments']}",
+            )
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
