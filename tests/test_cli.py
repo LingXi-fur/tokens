@@ -2,6 +2,7 @@ from tests import _hermetic  # noqa: F401
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -17,8 +18,9 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import (cli, config, dashboard_wire, demo, doctor, lang as lang_module,
-                        line, readers, report_html, report_term, top)
+from tokens_cli import (cli, config, dashboard_wire, demo, digest, doctor,
+                        lang as lang_module, line, outcomes, readers,
+                        report_html, report_term, service, top)
 
 
 class CliTests(unittest.TestCase):
@@ -503,6 +505,360 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
 
 
+NOW = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+CURRENT = ("2026-12-03", "2026-12-09")
+PRICED = "gpt-5.6-luna"
+UNPRICED = "totally-unknown-model"
+TOKENS = (1_000_000, 1_000_000, 0, 0, 0)
+
+
+def _digest_record(day, *, source="claude", model=PRICED, parts=TOKENS,
+                   session="ses-1", cwd="/synthetic/project-a"):
+    total = sum(parts)
+    return {
+        "source": source,
+        "ts": f"{day}T12:00:00Z",
+        "date": day,
+        "model": model,
+        "input": parts[0], "output": parts[1],
+        "cache_read": parts[2], "cache_write": parts[3],
+        "total": total,
+        "session": session,
+        "cwd": cwd,
+        "billing": {
+            "v": 1,
+            "present": {"input": True, "output": True, "cache_read": True,
+                        "cache_write": True, "thoughts": True},
+            "raw": {"input": parts[0], "output": parts[1], "cache_read": parts[2],
+                    "cache_write": parts[3], "thoughts": parts[4]},
+            "parts": list(parts),
+            "uncertain": False,
+            "reasons": [],
+        },
+    }
+
+
+def _build_digest(records, lang="en", anonymize=False):
+    with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+            mock.patch.object(outcomes, "_load_outcomes_cache",
+                              return_value=outcomes._empty_cache()), \
+            mock.patch.object(outcomes, "_store_outcomes_cache"):
+        return digest.build_digest(
+            records, CURRENT[0], CURRENT[1], lang=lang,
+            anonymize=anonymize, now=NOW)
+
+
+def _digest_data(records):
+    with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+            mock.patch.object(outcomes, "_load_outcomes_cache",
+                              return_value=outcomes._empty_cache()), \
+            mock.patch.object(outcomes, "_store_outcomes_cache"):
+        return digest.build_data(records, CURRENT[0], CURRENT[1], now=NOW)
+
+
+class DigestTests(unittest.TestCase):
+    def test_sections_numbers_and_previous_period(self):
+        records = [
+            _digest_record("2026-12-03", source="claude"),
+            _digest_record("2026-12-04", source="claude"),
+            _digest_record("2026-12-05", source="codex"),
+            _digest_record("2026-11-30", source="claude"),  # previous: $1.40
+        ]
+        markdown = _build_digest(records)
+        lines = markdown.splitlines()
+        self.assertLessEqual(len(lines), 30)
+        self.assertIn("AI coding weekly digest · 2026-12-03 → 2026-12-09", markdown)
+        # 3 current records x $1.40 = $4.20; previous $1.40 -> +200%.
+        self.assertIn("$4.20", markdown)
+        self.assertIn("6.0M", markdown)
+        self.assertIn("+200.0%", markdown)
+        self.assertIn("- claude: $2.80 · 66.7%", markdown)
+        self.assertIn("- codex: $1.40 · 33.3%", markdown)
+        self.assertIn("- gpt-5.6-luna: $4.20 · 100.0%", markdown)
+        self.assertIn("- project-a: $4.20", markdown)
+        self.assertIn("Estimated with official reference prices", markdown)
+
+    def test_previous_period_zero_is_marked_new(self):
+        markdown = _build_digest([_digest_record("2026-12-03")])
+        self.assertIn("new", markdown)
+
+    def test_no_change_when_both_periods_are_empty(self):
+        markdown = _build_digest([_digest_record("2026-10-01")])  # outside both windows
+        self.assertIn("no change", markdown)
+
+    def test_each_notable_rule_and_at_most_two(self):
+        base = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(6)
+        ]
+        previous = [
+            _digest_record("2026-11-30", session=f"p{i}", cwd=f"/synthetic/p{i}")
+            for i in range(6)
+        ]
+        # Six sessions keep the single-session share under 20%: no rule.
+        self.assertEqual([], _digest_data(base)["notable"])
+
+        doubled = _build_digest(base * 2 + previous)
+        self.assertIn("spend doubled or more", doubled)
+
+        unpriced = _digest_data(base + [_digest_record("2026-12-04", model=UNPRICED,
+                                         session="u", cwd="/synthetic/u")])
+        self.assertIn("unpriced_tokens", [rule for rule, _ in unpriced["notable"]])
+
+        one_big = _digest_data([_digest_record("2026-12-03", session="big", cwd="/synthetic/big")])
+        self.assertEqual(["single_session"], [rule for rule, _ in one_big["notable"]])
+
+        unassigned = _digest_data([
+            _digest_record("2026-12-03", session=f"n{i}", cwd="")
+            for i in range(3)
+        ])
+        self.assertIn("unassigned_cost", [rule for rule, _ in unassigned["notable"]])
+
+        everything = _digest_data(
+            base * 2 + previous + [
+                _digest_record("2026-12-04", model=UNPRICED, session="u",
+                        parts=(4_000_000, 0, 0, 0, 0), cwd="/synthetic/u"),
+                _digest_record("2026-12-05", session="huge", cwd=""),
+            ])
+        self.assertEqual(2, len(everything["notable"]))
+        self.assertEqual(["tool_doubled", "unpriced_tokens"],
+                         [rule for rule, _ in everything["notable"]])
+
+    def test_chinese_and_english(self):
+        records = [_digest_record("2026-12-03")]
+        zh = _build_digest(records, lang="zh")
+        en = _build_digest(records, lang="en")
+        self.assertIn("AI 编程周报", zh)
+        self.assertIn("估算花费", zh)
+        self.assertIn("金额按官方参考价估算", zh)
+        self.assertIn("AI coding weekly digest", en)
+        self.assertNotIn("估算花费", en)
+
+    def test_anonymize_hides_project_paths(self):
+        markdown = _build_digest([_digest_record("2026-12-03", cwd="/synthetic/project-a")],
+                          anonymize=True)
+        self.assertNotIn("/synthetic", markdown)
+        self.assertIn("Project-", markdown)
+        self.assertNotIn("project-a", markdown)
+
+    def test_copy_without_clipboard_tool_is_false_and_silent(self):
+        with mock.patch.object(digest.shutil, "which", return_value=None):
+            self.assertFalse(digest.copy_to_clipboard("x"))
+        with mock.patch.object(digest.shutil, "which", return_value=None), \
+                mock.patch.object(digest.subprocess, "run") as run:
+            self.assertFalse(digest.copy_to_clipboard("x", system="Linux"))
+            run.assert_not_called()
+
+    def test_copy_uses_platform_tool(self):
+        with mock.patch.object(digest.shutil, "which",
+                               side_effect=lambda name: name), \
+                mock.patch.object(digest.subprocess, "run") as run:
+            self.assertTrue(digest.copy_to_clipboard("x", system="Darwin"))
+            run.assert_called_once()
+            self.assertEqual(["pbcopy"], run.call_args.args[0])
+
+    def test_cli_copy_output_and_no_clipboard_tool(self):
+        records = [_digest_record("2026-12-03")]
+        cli._ensure_cli_imports()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "digest.md")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(cli.source_registry, "resolve",
+                                   return_value=(["claude"], [], [], False)), \
+                    mock.patch.object(digest.readers, "read_all",
+                                      return_value=records), \
+                    mock.patch.object(digest, "copy_to_clipboard",
+                                      return_value=False), \
+                    mock.patch.object(outcomes, "_git_executable",
+                                      return_value=None), \
+                    mock.patch.object(outcomes, "_load_outcomes_cache",
+                                      return_value=outcomes._empty_cache()), \
+                    mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch("sys.stderr", stderr):
+                status = cli.main([
+                    "digest", "--copy", "--output", path,
+                    "--since", "2026-12-03", "--until", "2026-12-09",
+                    "--lang", "en",
+                ])
+            self.assertEqual(0, status)
+            self.assertIn("AI coding weekly digest", stdout.getvalue())
+            self.assertIn("clipboard tool", stderr.getvalue())
+            self.assertTrue(Path(path).read_text(encoding="utf-8").startswith("## "))
+
+    def test_cli_day_conflicts_with_since(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            status = cli.main(["digest", "--day", "--since", "2026-12-03"])
+        self.assertEqual(2, status)
+        self.assertIn("--day cannot be combined", stderr.getvalue())
+
+    def test_day_period_uses_only_today(self):
+        since, until, previous_since, previous_until = digest.resolve_period(
+            day=True, today=date(2026, 12, 9))
+        self.assertEqual(("2026-12-09", "2026-12-09",
+                          "2026-12-08", "2026-12-08"),
+                         (since, until, previous_since, previous_until))
+
+    def test_line_limit_with_long_sections(self):
+        records = [_digest_record(f"2026-12-0{day}", session=f"s{day}",
+                           cwd=f"/synthetic/p{day}") for day in range(3, 10)]
+        markdown = _build_digest(records)
+        self.assertLessEqual(len(markdown.splitlines()), 30)
+
+    def test_cli_since_after_today_returns_2(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            status = cli.main(["digest", "--since", "2099-01-01", "--lang", "zh"])
+        self.assertEqual(2, status)
+        self.assertIn("2099-01-01", stderr.getvalue())
+        self.assertIn("起始日期", stderr.getvalue())
+
+        stderr_en = io.StringIO()
+        with mock.patch("sys.stderr", stderr_en):
+            status_en = cli.main(["digest", "--since", "2099-01-01", "--lang", "en"])
+        self.assertEqual(2, status_en)
+        self.assertIn("Start date (2099-01-01)", stderr_en.getvalue())
+
+    def test_cli_no_records_message_respects_language(self):
+        cli._ensure_cli_imports()
+        for lang, expected_phrase, unexpected in (
+            ("zh", "未找到受支持的 token 日志", "No supported token logs"),
+            ("en", "No supported token logs were found.", "未找到受支持的"),
+        ):
+            with self.subTest(lang=lang):
+                stderr = io.StringIO()
+                with mock.patch.object(cli.source_registry, "resolve",
+                                       return_value=(["claude"], [], [], False)), \
+                        mock.patch.object(digest.readers, "read_all",
+                                          return_value=[]), \
+                        mock.patch("sys.stderr", stderr):
+                    status = cli.main(["digest", "--lang", lang])
+                self.assertEqual(1, status)
+                self.assertIn(expected_phrase, stderr.getvalue())
+                self.assertNotIn(unexpected, stderr.getvalue())
+                self.assertIn("tokens doctor", stderr.getvalue())
+
+        stderr_empty_src = io.StringIO()
+        with mock.patch.object(cli.source_registry, "resolve",
+                               return_value=([], [], [], False)), \
+                mock.patch.object(digest.readers, "read_all") as read_all, \
+                mock.patch("sys.stderr", stderr_empty_src):
+            status = cli.main(["digest", "--lang", "zh"])
+        self.assertEqual(1, status)
+        read_all.assert_not_called()
+        self.assertIn("未找到受支持的 token 日志", stderr_empty_src.getvalue())
+
+    def test_tool_doubled_exact_2x_boundary(self):
+        # Previous period: 1 record = $1.40.
+        previous = [_digest_record("2026-11-30", session="p0", cwd="/synthetic/p0")]
+        # Current period: exactly 2x ($2.80 vs $1.40) -> fires.
+        exact_2x = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}",
+                           parts=(1_000_000, 1_000_000, 0, 0, 0))
+            for i in range(2)
+        ]
+        data_exact = _digest_data(exact_2x + previous)
+        self.assertIn("tool_doubled", [rule for rule, _ in data_exact["notable"]])
+        zh = _build_digest(exact_2x + previous, lang="zh")
+        en = _build_digest(exact_2x + previous, lang="en")
+        self.assertIn("翻倍或更多", zh)
+        self.assertIn("spend doubled or more", en)
+
+        # Just below 2x ($2.79 vs $1.40) -> does not fire.
+        below_2x = [
+            _digest_record("2026-12-03", session="s0", cwd="/synthetic/p0",
+                           parts=(1_000_000, 1_000_000, 0, 0, 0)),
+            _digest_record("2026-12-04", session="s1", cwd="/synthetic/p1",
+                           parts=(990_000, 990_000, 0, 0, 0)),
+        ]
+        data_below = _digest_data(below_2x + previous)
+        self.assertNotIn("tool_doubled", [rule for rule, _ in data_below["notable"]])
+
+    def test_threshold_rules_exact_10_20_30_boundaries(self):
+        # 1) unpriced_tokens: strictly above 10% (exact 10% does NOT fire).
+        nine_priced = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(9)
+        ]
+        one_unpriced = _digest_record("2026-12-04", model=UNPRICED, session="u",
+                                      cwd="/synthetic/u")
+        at_10 = _digest_data(nine_priced + [one_unpriced])
+        self.assertNotIn("unpriced_tokens", [rule for rule, _ in at_10["notable"]])
+        above_10 = _digest_data(nine_priced + [
+            _digest_record("2026-12-04", model=UNPRICED, session="u",
+                           parts=(1_000_001, 1_000_000, 0, 0, 0), cwd="/synthetic/u")
+        ])
+        self.assertIn("unpriced_tokens", [rule for rule, _ in above_10["notable"]])
+
+        # 2) single_session: strictly above 20% (exact 20% does NOT fire).
+        five_equal = [
+            _digest_record("2026-12-03", session=f"s{i}", cwd=f"/synthetic/p{i}")
+            for i in range(5)
+        ]
+        at_20 = _digest_data(five_equal)
+        self.assertNotIn("single_session", [rule for rule, _ in at_20["notable"]])
+        above_20 = _digest_data(five_equal[:-1] + [
+            _digest_record("2026-12-03", session="s4", cwd="/synthetic/p4",
+                           parts=(1_100_000, 1_000_000, 0, 0, 0))
+        ])
+        self.assertIn("single_session", [rule for rule, _ in above_20["notable"]])
+
+        # 3) unassigned_cost: strictly above 30% (exact 30% = $4.20 / $14.00 does NOT fire).
+        seven_assigned = [
+            _digest_record("2026-12-03", session=f"a{i}", cwd=f"/synthetic/p{i}")
+            for i in range(7)
+        ]
+        three_unassigned = [
+            _digest_record("2026-12-03", session=f"n{i}", cwd="")
+            for i in range(3)
+        ]
+        at_30 = _digest_data(seven_assigned + three_unassigned)
+        self.assertNotIn("unassigned_cost", [rule for rule, _ in at_30["notable"]])
+        above_30 = _digest_data(seven_assigned + three_unassigned[:-1] + [
+            _digest_record("2026-12-03", session="n2", cwd="",
+                           parts=(1_100_000, 1_000_000, 0, 0, 0))
+        ])
+        self.assertIn("unassigned_cost", [rule for rule, _ in above_30["notable"]])
+
+    def test_empty_sections_render_em_dash(self):
+        # Outside window: tools, models, and projects are all empty.
+        en = _build_digest([_digest_record("2026-10-01")], lang="en")
+        self.assertIn("### Top 3 tools by spend\n—\n", en)
+        self.assertIn("### Top 3 models by spend\n—\n", en)
+        self.assertIn("### Top 5 projects by spend\n—\n", en)
+        self.assertLessEqual(len(en.splitlines()), 30)
+
+        zh = _build_digest([_digest_record("2026-10-01")], lang="zh")
+        self.assertIn("### 花费前 3 工具\n—\n", zh)
+        self.assertIn("### 花费前 3 模型\n—\n", zh)
+        self.assertIn("### 花费前 5 项目\n—\n", zh)
+
+        # Unassigned only: tools/models populated, projects section shows em dash.
+        unassigned_only = _build_digest(
+            [_digest_record("2026-12-03", session="n0", cwd="")], lang="en")
+        self.assertIn("### Top 3 tools by spend\n- claude:", unassigned_only)
+        self.assertIn("### Top 5 projects by spend\n—\n", unassigned_only)
+
+    def test_previous_period_skips_outcomes_and_avoids_duplicate_date_helper(self):
+        self.assertFalse(hasattr(digest, "_previous_dates"))
+        records = [
+            _digest_record("2026-12-03", source="claude", session="c1"),
+            _digest_record("2026-11-30", source="claude", session="p1"),
+            _digest_record("2026-11-29", source="codex", session="p2"),
+        ]
+        with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                mock.patch.object(outcomes, "_load_outcomes_cache",
+                                  return_value=outcomes._empty_cache()), \
+                mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                mock.patch.object(outcomes, "build_outcomes",
+                                  wraps=outcomes.build_outcomes) as build_spy:
+            data = digest.build_data(records, CURRENT[0], CURRENT[1], now=NOW)
+        self.assertEqual(1, build_spy.call_count)
+        self.assertEqual(2.80, data["previous_cost"])
+        self.assertEqual(-50.0, data["delta_pct"])
+
+
 class LineCliTests(unittest.TestCase):
     """Client-side `tokens line` formatting, timeout, error handling, and docs tests."""
 
@@ -573,6 +929,46 @@ class LineCliTests(unittest.TestCase):
             "— 850 — — — —",
             line.format_line(missing, fmt="{cost} {tokens} {top} {top_share} {delta} {age}", warn_usd=""),
         )
+        self.assertEqual(
+            "$3.21 23%",
+            line.format_line(
+                self._sample_data(unpriced_share=0.23), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "$3.21 0%",
+            line.format_line(
+                self._sample_data(unpriced_share=0.0), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "— 100%",
+            line.format_line(
+                self._sample_data(cost_usd=None, unpriced_share=1.0),
+                fmt="{cost} {unpriced}",
+                now=now,
+                warn_usd="",
+            ),
+        )
+        self.assertEqual(
+            "$3.21 —",
+            line.format_line(
+                self._sample_data(unpriced_share=None), fmt="{cost} {unpriced}", now=now, warn_usd="",
+            ),
+        )
+        # Old server JSON without unpriced_share key renders "—" for {unpriced}.
+        old_json = self._sample_data()
+        self.assertNotIn("unpriced_share", old_json)
+        self.assertEqual(
+            "$3.21 —",
+            line.format_line(old_json, fmt="{cost} {unpriced}", now=now, warn_usd=""),
+        )
+
+        help_out = io.StringIO()
+        with mock.patch("sys.stdout", help_out), self.assertRaises(SystemExit) as caught:
+            cli.main(["line", "--help"])
+        self.assertEqual(0, caught.exception.code)
+        self.assertIn("{unpriced}", help_out.getvalue())
 
         for bad in ("{unknown}", "{cost.__class__}", "{unclosed", "extra}"):
             with self.subTest(bad=bad):
@@ -827,6 +1223,108 @@ class LineCliTests(unittest.TestCase):
         self.assertEqual(0, rc)
         self.assertEqual("tokens: —", stdout.getvalue().strip())
 
+    def test_unpriced_share_display_thresholds_and_languages(self):
+        tz = ZoneInfo("Asia/Shanghai")
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=tz)
+        stale_now = datetime(2026, 12, 9, 19, 31, tzinfo=tz)
+
+        self.assertEqual(0.05, line.UNPRICED_MIN_SHARE)
+
+        # All priced (0% unpriced): not shown.
+        all_priced = self._sample_data(unpriced_share=0.0)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(all_priced, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(all_priced, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at 4.99%: below 5% threshold, not shown (even though round(4.99) == 5).
+        below = self._sample_data(unpriced_share=0.0499)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(below, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(below, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at exactly 5%: shown in both languages.
+        at_threshold = self._sample_data(unpriced_share=0.05)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 5% unpriced",
+            line.format_line(at_threshold, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 5% 待定价",
+            line.format_line(at_threshold, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Partially unpriced at 23%, including combined with stale suffix.
+        partial = self._sample_data(unpriced_share=0.23)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 23% unpriced",
+            line.format_line(partial, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 23% 待定价",
+            line.format_line(partial, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12% · 23% unpriced ·stale",
+            line.format_line(partial, lang="en", now=stale_now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12% · 23% 待定价 ·旧",
+            line.format_line(partial, lang="zh", now=stale_now, warn_usd=""),
+        )
+
+        # All unpriced (cost_usd=None, unpriced_share=1.0): keep existing behavior ("— today · ...").
+        all_unpriced = self._sample_data(
+            cost_usd=None,
+            top_source="antigravity",
+            top_source_label="Antigravity",
+            top_share=1.0,
+            unpriced_share=1.0,
+            delta_pct=None,
+        )
+        self.assertEqual(
+            "— today · Antigravity 100%",
+            line.format_line(all_unpriced, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "— 今日 · Antigravity 100%",
+            line.format_line(all_unpriced, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Old server JSON without unpriced_share key: behaves normally without error or suffix.
+        old_json = self._sample_data()
+        self.assertNotIn("unpriced_share", old_json)
+        self.assertEqual(
+            "$3.21 today · Claude 62% · ↑12%",
+            line.format_line(old_json, lang="en", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$3.21 今日 · Claude 62% · ↑12%",
+            line.format_line(old_json, lang="zh", now=now, warn_usd=""),
+        )
+
+        # Malformed or out-of-range unpriced_share values are ignored gracefully.
+        for bad in ("0.23", -0.1, 1.5, True, float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                bad_data = self._sample_data(unpriced_share=bad)
+                self.assertEqual(
+                    "$3.21 today · Claude 62% · ↑12%",
+                    line.format_line(bad_data, lang="en", now=now, warn_usd=""),
+                )
+                self.assertEqual(
+                    "—",
+                    line.format_line(bad_data, fmt="{unpriced}", now=now, warn_usd=""),
+                )
+
     def test_docs_include_line_section_and_three_snippets(self):
         for rel in ("docs/cli.html", "docs/zh/cli.html"):
             text = (ROOT / rel).read_text(encoding="utf-8")
@@ -835,8 +1333,1180 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn("RPROMPT", text)
                 self.assertIn("status-right", text)
                 self.assertIn('"statusLine"', text)
-                self.assertIn('"command": "tokens line"', text)
+                self.assertIn('"command": "tokens line --stdin-session"', text)
+                self.assertIn("--stdin-session", text)
+                self.assertIn("{session_cost}", text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
+                self.assertIn("{unpriced}", text)
+                self.assertIn("unpriced", text)
+                self.assertIn("待定价", text)
+
+    def test_stdin_session_tty_empty_timeout_bad_json_never_block_or_error(self):
+        import os
+        import time
+
+        class FakeTTY:
+            def isatty(self):
+                return True
+
+            def read(self, *args):
+                raise AssertionError("must not read from a TTY")
+
+        # 1. TTY: immediately returns None without reading.
+        t0 = time.monotonic()
+        self.assertIsNone(line.read_stdin_session(FakeTTY()))
+        self.assertLess(time.monotonic() - t0, 0.05)
+
+        # 2. Empty stream & invalid JSON shapes: immediately returns None.
+        for raw in ("", "   \n", "{bad json", "[1,2,3]", "null", "42", "{}"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(line.read_stdin_session(io.StringIO(raw)))
+
+        # 3. Stalled real OS pipe with no data: gives up within ~50ms.
+        r_fd, w_fd = os.pipe()
+        try:
+            with os.fdopen(r_fd, "rb", buffering=0) as reader:
+                t0 = time.monotonic()
+                result = line.read_stdin_session(reader, timeout=0.05)
+                elapsed = time.monotonic() - t0
+            self.assertIsNone(result)
+            self.assertGreaterEqual(elapsed, 0.03)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            os.close(w_fd)
+
+        # 4. Partial JSON on an open pipe that never closes: gives up within ~50ms.
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, b'{"session_id": "abc"')
+            with os.fdopen(r_fd, "rb", buffering=0) as reader:
+                t0 = time.monotonic()
+                result = line.read_stdin_session(reader, timeout=0.05)
+                elapsed = time.monotonic() - t0
+            self.assertIsNone(result)
+            self.assertLess(elapsed, 0.25)
+        finally:
+            os.close(w_fd)
+
+    def test_session_format_chinese_english_and_custom_placeholder(self):
+        now = datetime(2026, 12, 9, 19, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with_session = self._sample_data(
+            cost_usd=63.57,
+            top_share=0.70,
+            delta_pct=None,
+            session_cost_usd=1.20,
+            session_cost_source="claude_code",
+        )
+        self.assertEqual(
+            "本会话 $1.20 · 今日 $63.57 · Claude 70%",
+            line.format_line(with_session, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "session $1.20 · today $63.57 · Claude 70%",
+            line.format_line(with_session, lang="en", now=now, warn_usd=""),
+        )
+
+        with_delta = dict(with_session, delta_pct=-13.0)
+        self.assertEqual(
+            "本会话 $1.20 · 今日 $63.57 · Claude 70% · ↓13%",
+            line.format_line(with_delta, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "session $1.20 · today $63.57 · Claude 70% · ↓13%",
+            line.format_line(with_delta, lang="en", now=now, warn_usd=""),
+        )
+
+        # Custom --format {session_cost}
+        self.assertEqual(
+            "$1.20 / $63.57",
+            line.format_line(with_session, fmt="{session_cost} / {cost}", now=now, warn_usd=""),
+        )
+        tiny = dict(with_session, session_cost_usd=0.004)
+        self.assertEqual(
+            "<$0.01",
+            line.format_line(tiny, fmt="{session_cost}", now=now, warn_usd=""),
+        )
+        no_session = self._sample_data(cost_usd=63.57, top_share=0.70, delta_pct=-13.0)
+        self.assertEqual(
+            "—",
+            line.format_line(no_session, fmt="{session_cost}", now=now, warn_usd=""),
+        )
+        # Without session data, default output is completely unchanged.
+        self.assertEqual(
+            "$63.57 今日 · Claude 70% · ↓13%",
+            line.format_line(no_session, lang="zh", now=now, warn_usd=""),
+        )
+        self.assertEqual(
+            "$63.57 today · Claude 70% · ↓13%",
+            line.format_line(no_session, lang="en", now=now, warn_usd=""),
+        )
+
+    def test_stdin_session_prefers_claude_cost_and_never_reads_transcript_path(self):
+        import os
+        import threading
+        from datetime import timezone
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        fresh_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sample = self._sample_data(
+            cost_usd=63.57, top_share=0.70, delta_pct=None, generated_at=fresh_ts,
+        )
+        encoded = json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        seen_paths = []
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        stdin_payload = json.dumps({
+            "session_id": "420c9207-5fd1-4456-abd0-e14456ee16ba",
+            "transcript_path": "/definitely/must/not/be/opened.jsonl",
+            "cost": {"total_cost_usd": 1.20},
+        })
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}), \
+                    mock.patch("builtins.open", side_effect=AssertionError("must never open transcript_path")):
+                stdout_zh = io.StringIO()
+                with mock.patch("sys.stdout", stdout_zh), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("本会话 $1.20 · 今日 $63.57 · Claude 70%", stdout_zh.getvalue().strip())
+
+                stdout_en = io.StringIO()
+                with mock.patch("sys.stdout", stdout_en), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "en", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("session $1.20 · today $63.57 · Claude 70%", stdout_en.getvalue().strip())
+
+                stdout_json = io.StringIO()
+                with mock.patch("sys.stdout", stdout_json), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--stdin-session", "--json"])
+                self.assertEqual(0, rc)
+                parsed = json.loads(stdout_json.getvalue())
+                self.assertAlmostEqual(1.20, parsed["session_cost_usd"], places=4)
+                self.assertEqual("claude_code", parsed["session_cost_source"])
+
+                stdout_fmt = io.StringIO()
+                with mock.patch("sys.stdout", stdout_fmt), mock.patch("sys.stdin", io.StringIO(stdin_payload)):
+                    rc = cli.main([
+                        "line", "--port", str(server.server_port),
+                        "--stdin-session", "--format", "{session_cost}",
+                    ])
+                self.assertEqual(0, rc)
+                self.assertEqual("$1.20", stdout_fmt.getvalue().strip())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        # Since Claude Code already reported total_cost_usd, no ?session= query was needed.
+        self.assertTrue(all(p == "/api/line" for p in seen_paths), seen_paths)
+
+    def test_stdin_session_id_only_queries_endpoint_and_ignores_invalid_ids(self):
+        import os
+        import threading
+        from datetime import timezone
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen_paths = []
+        fresh_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        base = self._sample_data(
+            cost_usd=10.0, top_share=0.5, delta_pct=None, generated_at=fresh_ts,
+        )
+
+        class SessionHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_paths.append(self.path)
+                payload = dict(base)
+                if self.path == "/api/line?session=sess_ok-1.0":
+                    payload["session_cost_usd"] = 2.50
+                    payload["session_cost_source"] = "tokens"
+                elif self.path.startswith("/api/line?session="):
+                    payload["session_cost_usd"] = None
+                    payload["session_cost_source"] = None
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SessionHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}):
+                # Valid session_id without cost -> queries /api/line?session=sess_ok-1.0
+                stdout = io.StringIO()
+                stdin_data = json.dumps({"session_id": "sess_ok-1.0"})
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(stdin_data)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("本会话 $2.50 · 今日 $10.00 · Claude 50%", stdout.getvalue().strip())
+                self.assertEqual("/api/line?session=sess_ok-1.0", seen_paths[-1])
+
+                # Unknown session_id -> server returns null -> omits session segment
+                stdout = io.StringIO()
+                stdin_unknown = json.dumps({"session_id": "sess-missing"})
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(stdin_unknown)):
+                    rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                self.assertEqual(0, rc)
+                self.assertEqual("$10.00 今日 · Claude 50%", stdout.getvalue().strip())
+                self.assertEqual("/api/line?session=sess-missing", seen_paths[-1])
+
+                # Invalid session IDs are ignored client-side (no ?session= sent at all)
+                invalid_ids = [
+                    "",
+                    "..",
+                    ".",
+                    "../etc/passwd",
+                    "bad/slash",
+                    "bad space",
+                    "bad?query=1",
+                    "bad\nnewline",
+                    "x" * 129,
+                    12345,
+                ]
+                for bad_id in invalid_ids:
+                    with self.subTest(bad_id=bad_id):
+                        stdout = io.StringIO()
+                        raw = json.dumps({"session_id": bad_id})
+                        with mock.patch("sys.stdout", stdout), mock.patch("sys.stdin", io.StringIO(raw)):
+                            rc = cli.main(["line", "--port", str(server.server_port), "--lang", "en", "--stdin-session"])
+                        self.assertEqual(0, rc)
+                        self.assertEqual("$10.00 today · Claude 50%", stdout.getvalue().strip())
+                        self.assertEqual("/api/line", seen_paths[-1])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_stdin_session_fast_path_never_imports_heavy_modules(self):
+        import os
+        import subprocess
+
+        port = self._closed_port()
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            f"rc = cli.main(['line', '--port', '{port}', '--lang', 'en', '--stdin-session']); "
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.live_dashboard', 'tokens_cli.doctor', 'tokens_cli.quota') "
+            "if m in sys.modules]; "
+            "assert rc == 0 and not heavy, (rc, heavy)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            input='{"session_id":"sess-1","cost":{"total_cost_usd":1.5}}',
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual("tokens: —", proc.stdout.strip())
+
+
+MACOS_DEFAULT_PLIST_SNAPSHOT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Generated by tokens service -->
+<plist version="1.0">
+<dict>
+\t<key>KeepAlive</key>
+\t<true/>
+\t<key>Label</key>
+\t<string>io.github.tokens.serve</string>
+\t<key>ProgramArguments</key>
+\t<array>
+\t\t<string>/opt/venv/bin/python3</string>
+\t\t<string>-m</string>
+\t\t<string>tokens_cli</string>
+\t\t<string>serve</string>
+\t</array>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>StandardErrorPath</key>
+\t<string>/synthetic/home/Library/Logs/tokens-serve.log</string>
+\t<key>StandardOutPath</key>
+\t<string>/synthetic/home/Library/Logs/tokens-serve.log</string>
+</dict>
+</plist>
+"""
+
+MACOS_CUSTOM_PLIST_SNAPSHOT = """\
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Generated by tokens service -->
+<plist version="1.0">
+<dict>
+\t<key>EnvironmentVariables</key>
+\t<dict>
+\t\t<key>TOKENS_PROJECT_ROOTS</key>
+\t\t<string>/synthetic/code</string>
+\t</dict>
+\t<key>KeepAlive</key>
+\t<true/>
+\t<key>Label</key>
+\t<string>custom.tokens.serve</string>
+\t<key>ProgramArguments</key>
+\t<array>
+\t\t<string>/opt/venv/bin/python3</string>
+\t\t<string>-m</string>
+\t\t<string>tokens_cli</string>
+\t\t<string>serve</string>
+\t\t<string>--port</string>
+\t\t<string>9123</string>
+\t\t<string>--interval</string>
+\t\t<string>600</string>
+\t\t<string>--source</string>
+\t\t<string>claude</string>
+\t\t<string>--source</string>
+\t\t<string>codex</string>
+\t</array>
+\t<key>RunAtLoad</key>
+\t<true/>
+\t<key>StandardErrorPath</key>
+\t<string>/synthetic/home/Library/Logs/tokens-serve.log</string>
+\t<key>StandardOutPath</key>
+\t<string>/synthetic/home/Library/Logs/tokens-serve.log</string>
+</dict>
+</plist>
+"""
+
+LINUX_DEFAULT_UNIT_SNAPSHOT = """\
+# Generated by tokens service
+[Unit]
+Description=tokens live dashboard server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/venv/bin/python3 -m tokens_cli serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+
+LINUX_CUSTOM_UNIT_SNAPSHOT = """\
+# Generated by tokens service
+[Unit]
+Description=tokens live dashboard server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/venv/bin/python3 -m tokens_cli serve --port 9123 --interval 600 --source claude --timezone Asia/Shanghai
+Restart=on-failure
+RestartSec=5
+Environment="EXTRA_VAR=a%%b \\"quoted\\""
+Environment="TOKENS_PROJECT_ROOTS=/synthetic/code"
+
+[Install]
+WantedBy=default.target
+"""
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        import subprocess
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.commands = []
+
+        def fake_runner(cmd, *, check=False):
+            self.commands.append(list(cmd))
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+        # Always guard against touching real launchctl/systemctl or real HOME.
+        self._runner_patch = mock.patch.object(
+            service, "run_service_command", side_effect=fake_runner,
+        )
+        self._home_patch = mock.patch.object(Path, "home", return_value=self.fake_home)
+        self._uid_patch = mock.patch.object(service, "get_uid", return_value=501)
+        self._stamp_patch = mock.patch.object(service, "today_stamp", return_value="20261211")
+        self._runner_patch.start()
+        self._home_patch.start()
+        self._uid_patch.start()
+        self._stamp_patch.start()
+
+    def tearDown(self):
+        self._stamp_patch.stop()
+        self._uid_patch.stop()
+        self._home_patch.stop()
+        self._runner_patch.stop()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _closed_port():
+        import socket
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        return port
+
+    def test_macos_plist_default_snapshot(self):
+        import plistlib
+
+        rendered = service.render_macos_plist(
+            python_executable="/opt/venv/bin/python3",
+            home="/synthetic/home",
+        )
+        self.assertEqual(MACOS_DEFAULT_PLIST_SNAPSHOT, rendered)
+        parsed = plistlib.loads(rendered.encode("utf-8"))
+        self.assertEqual("io.github.tokens.serve", parsed["Label"])
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertTrue(parsed["KeepAlive"])
+        self.assertNotIn("EnvironmentVariables", parsed)
+
+    def test_macos_plist_custom_label_args_and_env_snapshot(self):
+        import plistlib
+
+        serve_args = service.build_serve_args(
+            port=9123,
+            interval=600,
+            sources=["claude", "codex"],
+        )
+        rendered = service.render_macos_plist(
+            label="custom.tokens.serve",
+            serve_args=serve_args,
+            env={"TOKENS_PROJECT_ROOTS": "/synthetic/code"},
+            python_executable="/opt/venv/bin/python3",
+            home="/synthetic/home",
+        )
+        self.assertEqual(MACOS_CUSTOM_PLIST_SNAPSHOT, rendered)
+        parsed = plistlib.loads(rendered.encode("utf-8"))
+        self.assertEqual({"TOKENS_PROJECT_ROOTS": "/synthetic/code"}, parsed["EnvironmentVariables"])
+
+    def test_linux_unit_default_snapshot(self):
+        rendered = service.render_linux_unit(
+            python_executable="/opt/venv/bin/python3",
+        )
+        self.assertEqual(LINUX_DEFAULT_UNIT_SNAPSHOT, rendered)
+
+    def test_linux_unit_custom_args_and_env_snapshot(self):
+        serve_args = service.build_serve_args(
+            port=9123,
+            interval=600,
+            sources=["claude"],
+            timezone="Asia/Shanghai",
+        )
+        rendered = service.render_linux_unit(
+            serve_args=serve_args,
+            env={
+                "TOKENS_PROJECT_ROOTS": "/synthetic/code",
+                "EXTRA_VAR": 'a%b "quoted"',
+            },
+            python_executable="/opt/venv/bin/python3",
+        )
+        self.assertEqual(LINUX_CUSTOM_UNIT_SNAPSHOT, rendered)
+
+    def test_env_only_passes_explicit_variables_never_ambient_secrets(self):
+        import os
+        import plistlib
+
+        secrets = {
+            "ANTHROPIC_API_KEY": "sk-ant-do-not-leak",
+            "OPENAI_API_KEY": "sk-openai-do-not-leak",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret-do-not-leak",
+            "TOKENS_PROJECT_ROOTS": "/ambient/should-not-copy",
+        }
+        with mock.patch.dict(os.environ, secrets, clear=False):
+            plist_no_env = service.render_macos_plist(
+                env=service.parse_env_pairs([]),
+                python_executable="/opt/venv/bin/python3",
+                home=self.fake_home,
+            )
+            self.assertNotIn("EnvironmentVariables", plist_no_env)
+            for secret_val in secrets.values():
+                self.assertNotIn(secret_val, plist_no_env)
+
+            env_explicit = service.parse_env_pairs(["TOKENS_PROJECT_ROOTS=/explicit/code"])
+            plist_with_env = service.render_macos_plist(
+                env=env_explicit,
+                python_executable="/opt/venv/bin/python3",
+                home=self.fake_home,
+            )
+            parsed = plistlib.loads(plist_with_env.encode("utf-8"))
+            self.assertEqual({"TOKENS_PROJECT_ROOTS": "/explicit/code"}, parsed["EnvironmentVariables"])
+            self.assertNotIn("sk-ant-do-not-leak", plist_with_env)
+            self.assertNotIn("sk-openai-do-not-leak", plist_with_env)
+            self.assertNotIn("aws-secret-do-not-leak", plist_with_env)
+
+            unit_with_env = service.render_linux_unit(
+                env=env_explicit,
+                python_executable="/opt/venv/bin/python3",
+            )
+            self.assertIn('Environment="TOKENS_PROJECT_ROOTS=/explicit/code"', unit_with_env)
+            self.assertNotIn("sk-ant-do-not-leak", unit_with_env)
+            self.assertNotIn("sk-openai-do-not-leak", unit_with_env)
+
+    def test_invalid_env_and_label_are_rejected(self):
+        for bad_env in ("NO_EQUALS", "=value", "123BAD=1", "GOOD=line1\nline2"):
+            with self.subTest(bad_env=bad_env):
+                with self.assertRaises(ValueError):
+                    service.parse_env_pairs([bad_env])
+        for bad_label in ("", " ", "../escape", "a/b", "a..b", "-leading", ".hidden"):
+            with self.subTest(bad_label=bad_label):
+                with self.assertRaises(ValueError):
+                    service.validate_label(bad_label)
+
+    def test_foreign_macos_file_refused_without_force_and_backed_up_with_force(self):
+        target = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        foreign_content = "<plist><dict><key>Label</key><string>custom</string></dict></plist>\n"
+        target.write_text(foreign_content, encoding="utf-8")
+
+        out, err = io.StringIO(), io.StringIO()
+        rc = service.install_service(
+            platform="darwin",
+            python_executable="/opt/venv/bin/python3",
+            home=self.fake_home,
+            stream=out,
+            err_stream=err,
+        )
+        self.assertEqual(1, rc)
+        self.assertIn("--force", err.getvalue())
+        self.assertEqual(foreign_content, target.read_text(encoding="utf-8"))
+        self.assertEqual([], self.commands)
+        self.assertEqual([], list(target.parent.glob("*.bak-*")))
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        rc2 = service.install_service(
+            platform="darwin",
+            force=True,
+            python_executable="/opt/venv/bin/python3",
+            home=self.fake_home,
+            stream=out2,
+            err_stream=err2,
+        )
+        self.assertEqual(0, rc2, err2.getvalue())
+        backup = Path(f"{target}.bak-20261211")
+        self.assertTrue(backup.is_file())
+        self.assertEqual(foreign_content, backup.read_text(encoding="utf-8"))
+        self.assertTrue(service.is_managed_file(target, "macos"))
+        self.assertEqual(
+            [["launchctl", "bootstrap", "gui/501", str(target)]],
+            self.commands,
+        )
+        self.assertIn(str(backup), out2.getvalue())
+
+    def test_foreign_linux_file_refused_and_force_creates_non_clobbering_backup(self):
+        target = self.fake_home / ".config" / "systemd" / "user" / "tokens-serve.service"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        foreign_content = "[Unit]\nDescription=Handcrafted unit\n"
+        target.write_text(foreign_content, encoding="utf-8")
+        existing_backup = Path(f"{target}.bak-20261211")
+        existing_backup.write_text("earlier backup", encoding="utf-8")
+
+        rc_refuse = service.install_service(
+            platform="linux",
+            python_executable="/opt/venv/bin/python3",
+            home=self.fake_home,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(1, rc_refuse)
+        self.assertEqual([], self.commands)
+
+        rc_force = service.install_service(
+            platform="linux",
+            force=True,
+            python_executable="/opt/venv/bin/python3",
+            home=self.fake_home,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(0, rc_force)
+        self.assertEqual("earlier backup", existing_backup.read_text(encoding="utf-8"))
+        second_backup = Path(f"{target}.bak-20261211-1")
+        self.assertEqual(foreign_content, second_backup.read_text(encoding="utf-8"))
+        self.assertTrue(service.is_managed_file(target, "linux"))
+        self.assertEqual(
+            [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", "--now", "tokens-serve.service"],
+            ],
+            self.commands,
+        )
+
+    def test_uninstall_refuses_foreign_file_without_force(self):
+        target = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("<plist><dict/></plist>\n", encoding="utf-8")
+
+        rc = service.uninstall_service(
+            platform="darwin",
+            home=self.fake_home,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(1, rc)
+        self.assertTrue(target.is_file())
+        self.assertEqual([], self.commands)
+
+    def test_macos_uninstall_runs_bootout_before_deleting_plist(self):
+        import subprocess
+
+        target = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            service.render_macos_plist(
+                python_executable="/opt/venv/bin/python3",
+                home=self.fake_home,
+            ),
+            encoding="utf-8",
+        )
+
+        events = []
+
+        def ordered_runner(cmd):
+            events.append(("cmd", list(cmd), target.exists()))
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+        rc = service.uninstall_service(
+            platform="darwin",
+            home=self.fake_home,
+            runner=ordered_runner,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(0, rc)
+        self.assertFalse(target.exists())
+        self.assertEqual(
+            [("cmd", ["launchctl", "bootout", "gui/501", str(target)], True)],
+            events,
+        )
+
+    def test_linux_uninstall_runs_disable_before_deleting_then_daemon_reload(self):
+        import subprocess
+
+        target = self.fake_home / ".config" / "systemd" / "user" / "tokens-serve.service"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            service.render_linux_unit(python_executable="/opt/venv/bin/python3"),
+            encoding="utf-8",
+        )
+
+        events = []
+
+        def ordered_runner(cmd):
+            events.append(("cmd", list(cmd), target.exists()))
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+        rc = service.uninstall_service(
+            platform="linux",
+            home=self.fake_home,
+            runner=ordered_runner,
+            stream=io.StringIO(),
+            err_stream=io.StringIO(),
+        )
+        self.assertEqual(0, rc)
+        self.assertFalse(target.exists())
+        self.assertEqual(
+            [
+                ("cmd", ["systemctl", "--user", "disable", "--now", "tokens-serve.service"], True),
+                ("cmd", ["systemctl", "--user", "daemon-reload"], False),
+            ],
+            events,
+        )
+
+    def test_print_does_not_write_files_or_run_commands(self):
+        for plat, expected_cmd in (
+            ("darwin", "launchctl bootstrap gui/501"),
+            ("linux", "systemctl --user enable --now tokens-serve.service"),
+        ):
+            with self.subTest(platform=plat):
+                out = io.StringIO()
+                rc = service.print_service(
+                    platform=plat,
+                    python_executable="/opt/venv/bin/python3",
+                    home=self.fake_home,
+                    stream=out,
+                )
+                self.assertEqual(0, rc)
+                self.assertIn(expected_cmd, out.getvalue())
+                self.assertEqual([], self.commands)
+                self.assertEqual([], list(self.fake_home.iterdir()))
+
+    def test_windows_only_prints_instructions_and_exits_zero(self):
+        for action_fn in (service.install_service, service.uninstall_service, service.print_service):
+            for lang_code, expected_word in (("en", "Task Scheduler"), ("zh", "任务计划程序")):
+                with self.subTest(fn=action_fn.__name__, lang=lang_code):
+                    out = io.StringIO()
+                    kwargs = {
+                        "platform": "win32",
+                        "lang": lang_code,
+                        "stream": out,
+                    }
+                    if action_fn is not service.uninstall_service:
+                        kwargs["python_executable"] = "/opt/venv/bin/python3"
+                    if action_fn is not service.print_service:
+                        kwargs["home"] = self.fake_home
+                        kwargs["err_stream"] = io.StringIO()
+                    rc = action_fn(**kwargs)
+                    self.assertEqual(0, rc)
+                    text = out.getvalue()
+                    self.assertIn(expected_word, text)
+                    self.assertIn("schtasks", text)
+                    self.assertEqual([], self.commands)
+                    self.assertEqual([], list(self.fake_home.iterdir()))
+
+    def test_status_when_service_is_stopped(self):
+        closed_port = self._closed_port()
+
+        out_en = io.StringIO()
+        rc_en = service.service_status(
+            port=closed_port,
+            platform="darwin",
+            home=self.fake_home,
+            lang="en",
+            stream=out_en,
+        )
+        self.assertEqual(0, rc_en)
+        text_en = out_en.getvalue()
+        self.assertIn("Installed: no", text_en)
+        self.assertIn(f"Running:   no (127.0.0.1:{closed_port} unreachable)", text_en)
+        self.assertIn("Snapshot:  —", text_en)
+
+        out_zh = io.StringIO()
+        rc_zh = service.service_status(
+            port=closed_port,
+            platform="darwin",
+            home=self.fake_home,
+            lang="zh",
+            stream=out_zh,
+        )
+        self.assertEqual(0, rc_zh)
+        text_zh = out_zh.getvalue()
+        self.assertIn("已安装:    否", text_zh)
+        self.assertIn(f"未运行（无法连接 127.0.0.1:{closed_port}）", text_zh)
+        self.assertIn("快照时间:  —", text_zh)
+
+        out_json = io.StringIO()
+        rc_json = service.service_status(
+            port=closed_port,
+            platform="darwin",
+            home=self.fake_home,
+            as_json=True,
+            stream=out_json,
+        )
+        self.assertEqual(0, rc_json)
+        data = json.loads(out_json.getvalue())
+        self.assertFalse(data["installed"])
+        self.assertFalse(data["running"])
+        self.assertIsNone(data["checked_at"])
+        self.assertEqual(closed_port, data["port"])
+
+    def test_status_when_service_is_running_reads_api_status_and_infers_port(self):
+        import os
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        payload = {
+            "snapshot": "snap-42",
+            "has_snapshot": True,
+            "refreshing": False,
+            "checked_at": "2026-12-11T02:15:00+00:00",
+            "error": None,
+        }
+        encoded = json.dumps(payload).encode("utf-8")
+
+        class StatusHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/api/status":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, *args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+
+        target = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            service.render_macos_plist(
+                serve_args=["--port", str(port)],
+                python_executable="/opt/venv/bin/python3",
+                home=self.fake_home,
+            ),
+            encoding="utf-8",
+        )
+
+        out = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "ALL_PROXY": "http://127.0.0.1:1"}):
+                rc = service.service_status(
+                    platform="darwin",
+                    home=self.fake_home,
+                    lang="en",
+                    stream=out,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+        self.assertEqual(0, rc)
+        text = out.getvalue()
+        self.assertIn("Installed: yes", text)
+        self.assertIn(f"Running:   yes (http://127.0.0.1:{port})", text)
+        self.assertIn("Snapshot:  2026-12-11T02:15:00+00:00", text)
+
+    def test_cli_registers_service_lazily_without_importing_heavy_modules(self):
+        import os
+        import subprocess
+
+        self.assertIn("service", cli.RANGES)
+        self.assertEqual(".service", cli._LAZY_MODULES["service"])
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        env["HOME"] = str(self.fake_home)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            "assert 'tokens_cli.service' not in sys.modules; "
+            "rc = cli.main(['service', 'print', '--lang', 'en']); "
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.live_dashboard', 'tokens_cli.doctor', 'tokens_cli.quota') "
+            "if m in sys.modules]; "
+            "assert rc == 0 and 'tokens_cli.service' in sys.modules and not heavy, (rc, heavy)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("tokens_cli", proc.stdout)
+
+    def test_cli_dispatches_service_install_through_mocked_runner(self):
+        import plistlib
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(service, "detect_platform", return_value="macos"), \
+                mock.patch("sys.stdout", stdout), \
+                mock.patch("sys.stderr", stderr):
+            rc = cli.main([
+                "service", "install",
+                "--port", "9001",
+                "--interval", "600",
+                "--env", "TOKENS_PROJECT_ROOTS=/synthetic/code",
+                "--lang", "en",
+            ])
+        self.assertEqual(0, rc, stderr.getvalue())
+        plist_path = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        self.assertTrue(plist_path.is_file())
+        parsed = plistlib.loads(plist_path.read_bytes())
+        self.assertEqual({"TOKENS_PROJECT_ROOTS": "/synthetic/code"}, parsed["EnvironmentVariables"])
+        self.assertIn("--port", parsed["ProgramArguments"])
+        self.assertIn("9001", parsed["ProgramArguments"])
+        self.assertEqual(
+            [["launchctl", "bootstrap", "gui/501", str(plist_path)]],
+            self.commands,
+        )
+
+    def test_cli_abbreviated_flag_before_service_never_scans_logs(self):
+        stderr = io.StringIO()
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not scan logs")), \
+                mock.patch("sys.stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["--la", "zh", "service"])
+        self.assertEqual(2, ctx.exception.code)
+        self.assertIn("tokens service", stderr.getvalue())
+
+    def test_docs_cover_service_autostart_and_line_prerequisite(self):
+        for rel in ("docs/getting-started.html", "docs/zh/getting-started.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="service"', text)
+                self.assertIn("tokens service install", text)
+                self.assertIn("tokens service status", text)
+                self.assertIn("tokens service print", text)
+                self.assertIn("tokens service uninstall", text)
+
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                line_section = text.split('id="line"', 1)[1].split('id="options"', 1)[0]
+                self.assertIn("tokens service install", line_section)
+
+
+class RelativeDateTests(unittest.TestCase):
+    def setUp(self):
+        self.output = config.OUT_DIR
+        self.summary = config.SESSION_SUMMARY_FILE
+        self.timezone = config.TZ
+
+    def tearDown(self):
+        config.OUT_DIR = self.output
+        config.SESSION_SUMMARY_FILE = self.summary
+        config.TZ = self.timezone
+
+    def test_every_supported_format_and_case_insensitivity(self):
+        # 2026-07-15 is a Wednesday.
+        today = date(2026, 7, 15)
+        cases = [
+            ("2026-07-01", "since", date(2026, 7, 1)),
+            ("2026-07-01", "until", date(2026, 7, 1)),
+            ("2026-07", "since", date(2026, 7, 1)),
+            ("2026-07", "until", date(2026, 7, 31)),
+            ("2026-02", "until", date(2026, 2, 28)),
+            ("2024-02", "until", date(2024, 2, 29)),
+            ("today", "since", date(2026, 7, 15)),
+            ("TODAY", "until", date(2026, 7, 15)),
+            ("  Today ", "since", date(2026, 7, 15)),
+            ("yesterday", "since", date(2026, 7, 14)),
+            ("Yesterday", "until", date(2026, 7, 14)),
+            ("1d", "since", date(2026, 7, 15)),
+            ("7d", "since", date(2026, 7, 9)),
+            ("7D", "until", date(2026, 7, 9)),
+            ("1w", "since", date(2026, 7, 9)),
+            ("2W", "since", date(2026, 7, 2)),
+            ("1m", "since", date(2026, 6, 15)),
+            ("3M", "since", date(2026, 4, 15)),
+            ("this-week", "since", date(2026, 7, 13)),
+            ("THIS-WEEK", "until", date(2026, 7, 19)),
+            ("last-week", "since", date(2026, 7, 6)),
+            ("Last-Week", "until", date(2026, 7, 12)),
+            ("this-month", "since", date(2026, 7, 1)),
+            ("THIS-MONTH", "until", date(2026, 7, 31)),
+            ("last-month", "since", date(2026, 6, 1)),
+            ("Last-Month", "until", date(2026, 6, 30)),
+        ]
+        for text, bound, expected in cases:
+            with self.subTest(text=text, bound=bound):
+                self.assertEqual(expected, cli.parse_relative_date(text, today, bound=bound))
+
+        # Default bound is "since".
+        self.assertEqual(date(2026, 7, 1), cli.parse_relative_date("this-month", today))
+        # datetime anchor is normalized to a plain date.
+        dt_today = datetime(2026, 7, 15, 14, 30, tzinfo=timezone.utc)
+        parsed = cli.parse_relative_date("today", dt_today)
+        self.assertIs(type(parsed), date)
+        self.assertEqual(date(2026, 7, 15), parsed)
+
+    def test_month_end_clamping(self):
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("1m", date(2026, 3, 31)))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("1m", date(2024, 3, 31)))
+        self.assertEqual(date(2026, 4, 30), cli.parse_relative_date("1m", date(2026, 5, 31)))
+        self.assertEqual(date(2023, 2, 28), cli.parse_relative_date("12m", date(2024, 2, 29)))
+
+    def test_cross_year_boundaries(self):
+        # 2026-01-01 is a Thursday.
+        new_year = date(2026, 1, 1)
+        self.assertEqual(date(2025, 12, 31), cli.parse_relative_date("yesterday", new_year))
+        self.assertEqual(date(2025, 12, 26), cli.parse_relative_date("7d", new_year))
+        self.assertEqual(date(2025, 12, 26), cli.parse_relative_date("1w", new_year))
+        self.assertEqual(date(2025, 12, 1), cli.parse_relative_date("1m", new_year))
+        self.assertEqual(date(2025, 10, 1), cli.parse_relative_date("3m", new_year))
+        self.assertEqual(date(2025, 12, 29), cli.parse_relative_date("this-week", new_year, bound="since"))
+        self.assertEqual(date(2026, 1, 4), cli.parse_relative_date("this-week", new_year, bound="until"))
+        self.assertEqual(date(2025, 12, 22), cli.parse_relative_date("last-week", new_year, bound="since"))
+        self.assertEqual(date(2025, 12, 28), cli.parse_relative_date("last-week", new_year, bound="until"))
+        self.assertEqual(date(2025, 12, 1), cli.parse_relative_date("last-month", new_year, bound="since"))
+        self.assertEqual(date(2025, 12, 31), cli.parse_relative_date("last-month", new_year, bound="until"))
+
+        # 2026-12-31 is a Thursday; its Sunday falls in 2027.
+        year_end = date(2026, 12, 31)
+        self.assertEqual(date(2026, 12, 28), cli.parse_relative_date("this-week", year_end, bound="since"))
+        self.assertEqual(date(2027, 1, 3), cli.parse_relative_date("this-week", year_end, bound="until"))
+
+    def test_chinese_aliases_start_and_end_bounds(self):
+        today = date(2026, 7, 15)
+        cases = [
+            ("今天", "since", date(2026, 7, 15)),
+            ("今天", "until", date(2026, 7, 15)),
+            ("昨天", "since", date(2026, 7, 14)),
+            ("昨天", "until", date(2026, 7, 14)),
+            ("本周", "since", date(2026, 7, 13)),
+            ("本周", "until", date(2026, 7, 19)),
+            ("上周", "since", date(2026, 7, 6)),
+            ("上周", "until", date(2026, 7, 12)),
+            ("本月", "since", date(2026, 7, 1)),
+            ("本月", "until", date(2026, 7, 31)),
+            ("上月", "since", date(2026, 6, 1)),
+            ("上月", "until", date(2026, 6, 30)),
+        ]
+        for alias, bound, expected in cases:
+            with self.subTest(alias=alias, bound=bound):
+                self.assertEqual(expected, cli.parse_relative_date(alias, today, bound=bound))
+
+    def test_since_and_until_resolution_through_cli(self):
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                fixed = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+                return fixed.astimezone(tz) if tz is not None else fixed
+
+        with mock.patch("tokens_cli.cli.datetime", _FixedDatetime), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "last-month", "--until", "last-month"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-06-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "2026-02", "--until", "2026-02"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-02-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-02-28", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            rc = cli.main(["dashboard", "--timezone", "UTC", "--since", "本月", "--until", "本月"])
+            self.assertEqual(0, rc)
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-07-31", write_dash.call_args.kwargs["until"])
+
+            # Inverted relative range is rejected.
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                cli.main(["dashboard", "--timezone", "UTC", "--since", "this-month", "--until", "last-month"])
+            self.assertEqual(2, caught.exception.code)
+            self.assertIn("--since must not be after --until", stderr.getvalue())
+
+    def test_today_follows_effective_timezone(self):
+        def make_clock(fixed_utc):
+            class _FixedDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_utc.astimezone(tz) if tz is not None else fixed_utc
+            return _FixedDatetime
+
+        # 2026-07-01 18:00 UTC is already 2026-07-02 02:00 in Asia/Shanghai.
+        shanghai_ahead = datetime(2026, 7, 1, 18, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(shanghai_ahead)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("UTC")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+
+            # --timezone overrides config.TZ before --since is parsed.
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today", "--timezone", "Asia/Shanghai"]))
+            self.assertEqual("2026-07-02", write_dash.call_args.kwargs["since"])
+
+            # And --timezone UTC switches back even when config.TZ was Asia/Shanghai.
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "7d", "--timezone", "UTC"]))
+            self.assertEqual("2026-06-25", write_dash.call_args.kwargs["since"])
+
+        # 2026-07-02 02:00 UTC is still 2026-07-01 19:00 in America/Los_Angeles.
+        utc_ahead = datetime(2026, 7, 2, 2, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(utc_ahead)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("America/Los_Angeles")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "today", "--timezone", "UTC"]))
+            self.assertEqual("2026-07-02", write_dash.call_args.kwargs["since"])
+
+        # Month-end timezone boundary: 2026-06-30 18:00 UTC is 2026-07-01 02:00 Asia/Shanghai.
+        month_boundary = datetime(2026, 6, 30, 18, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.cli.datetime", make_clock(month_boundary)), \
+                mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-06-30"}]), \
+                mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/d.html") as write_dash:
+            config.set_timezone("UTC")
+            self.assertEqual(0, cli.main(["dashboard", "--since", "yesterday", "--until", "本月"]))
+            self.assertEqual("2026-06-29", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-06-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "yesterday", "--until", "yesterday"]))
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-06-30", write_dash.call_args.kwargs["until"])
+
+            write_dash.reset_mock()
+            self.assertEqual(0, cli.main(["dashboard", "--timezone", "Asia/Shanghai", "--since", "本月", "--until", "本月"]))
+            self.assertEqual("2026-07-01", write_dash.call_args.kwargs["since"])
+            self.assertEqual("2026-07-31", write_dash.call_args.kwargs["until"])
+
+    def test_leap_year_relative_and_invalid_dates(self):
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("yesterday", date(2024, 3, 1)))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("yesterday", date(2026, 3, 1)))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("last-month", date(2024, 3, 15), bound="until"))
+        self.assertEqual(date(2026, 2, 28), cli.parse_relative_date("last-month", date(2026, 3, 15), bound="until"))
+        self.assertEqual(date(2024, 2, 29), cli.parse_relative_date("this-month", date(2024, 2, 10), bound="until"))
+        with self.assertRaises(ValueError):
+            cli.parse_relative_date("2026-02-29", date(2026, 7, 15))
+
+    def test_invalid_inputs_and_error_message_list_supported_formats(self):
+        today = date(2026, 7, 15)
+        for bad in ("", "   ", "not-a-date", "0d", "0w", "0m", "-7d", "+7d",
+                    "2026-13", "2026-00", "2026-02-29", "2026-02-30", "999999999d", "99999m", "7x"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    cli.parse_relative_date(bad, today)
+
+        for flag in ("--since", "--until"):
+            with self.subTest(flag=flag):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                    cli.main(["day", flag, "bad-value"])
+                self.assertEqual(2, caught.exception.code)
+                message = stderr.getvalue()
+                self.assertIn(f"{flag} must be", message)
+                for token in (
+                    "YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "2w", "3m",
+                    "this-week", "last-week", "this-month", "last-month",
+                    "今天", "昨天", "本周", "上周", "本月", "上月",
+                ):
+                    self.assertIn(token, message)
+
+    def test_help_and_docs_describe_relative_dates(self):
+        help_text = cli.build_parser().format_help()
+        for token in ("YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "this-week", "last-month", "本月"):
+            self.assertIn(token, help_text)
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            doc = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                for token in ("YYYY-MM", "today", "yesterday", "7d", "this-week", "last-month", "本月"):
+                    self.assertIn(token, doc)
 
 
 class TopCliTests(unittest.TestCase):
