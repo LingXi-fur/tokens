@@ -2168,16 +2168,16 @@ class AlertLifecycleAndPrivacyTests(unittest.TestCase):
         from datetime import timedelta
         from decimal import Decimal
         import os
-        secret_path = "/Users/alice/private-repo/secret.py"
-        secret_cwd = "/Users/alice/private-repo"
-        secret_session = "/Users/alice/private-repo/session-deadbeef.jsonl"
+        secret_path = "/synthetic/alice/private-repo/secret.py"
+        secret_cwd = "/synthetic/alice/private-repo"
+        secret_session = "/synthetic/alice/private-repo/session-deadbeef.jsonl"
         secret_prompt = "TOP_SECRET_PROMPT_CONTENT_12345"
 
         formatted = alerts.message("opencode", Decimal("8.40"), Decimal("1.10"), "p99")
         self.assertEqual("OpenCode 会话 1 小时花了 $8.40（平时最多 $1.10）", formatted)
 
         sanitized = alerts.message(secret_path, Decimal("8.40"), Decimal("1.10"), "p99")
-        self.assertNotIn("/Users/", sanitized)
+        self.assertNotIn("/synthetic/", sanitized)
         self.assertNotIn("alice", sanitized)
         self.assertNotIn("private-repo", sanitized)
 
@@ -2211,7 +2211,7 @@ class AlertLifecycleAndPrivacyTests(unittest.TestCase):
             raw_disk = state_path.read_text(encoding="utf-8")
             serialized_recent = json.dumps(recent, ensure_ascii=False)
             for blob in (sent[0], serialized_recent, raw_disk):
-                for needle in (secret_path, secret_cwd, secret_session, "deadbeef", secret_prompt, "/Users/"):
+                for needle in (secret_path, secret_cwd, secret_session, "deadbeef", secret_prompt, "/synthetic/"):
                     self.assertNotIn(needle, blob)
 
 
