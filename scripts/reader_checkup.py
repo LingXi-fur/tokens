@@ -319,15 +319,18 @@ def check_antigravity(since30):
                 result["records"] += 1
                 result["record_days"][day] += 1
                 result["reader_by_day"][day] += int(record.get("total") or 0)
+        con = None
         try:
             con = _connect_ro(path)
             steps = con.execute("SELECT idx, metadata FROM steps").fetchall()
             gens = con.execute("SELECT data FROM gen_metadata").fetchall()
             types = con.execute("SELECT step_type, COUNT(*) FROM steps "
                                 "GROUP BY step_type").fetchall()
-            con.close()
         except (sqlite3.Error, OSError):
             continue
+        finally:
+            if con is not None:
+                con.close()
         result["step_types"].update(dict(types))
         timestamps = {}
         for idx, meta in steps:
@@ -399,12 +402,15 @@ def check_antigravity(since30):
 # ---- reporting --------------------------------------------------------------
 def _diff(reader, raw):
     days = {}
-    for day in set(reader) | set(raw):
+    for day in sorted(set(reader) | set(raw)):
         r = reader.get(day, 0)
         w = raw.get(day, 0)
-        if w and abs(r - w) / w > 0.01:
-            days[day] = {"reader": r, "raw": w,
-                         "delta_pct": round((r - w) / w * 100, 2)}
+        if w:
+            if abs(r - w) / w > 0.01:
+                days[day] = {"reader": r, "raw": w,
+                             "delta_pct": round((r - w) / w * 100, 2)}
+        elif r:
+            days[day] = {"reader": r, "raw": 0, "delta_pct": None}
     return days
 
 
@@ -419,14 +425,18 @@ def _clean(value):
 
 
 def build(days=30):
+    span = max(1, int(days))
     today = datetime.now(config.TZ).date()
-    since30 = (today - timedelta(days=29)).isoformat()
+    since_main = (today - timedelta(days=span - 1)).isoformat()
     since7 = (today - timedelta(days=6)).isoformat()
-    dates = {since30: "30d", since7: "7d"}
+    window_specs = [(since_main, f"{span}d")]
+    if span != 7:
+        window_specs.append((since7, "7d"))
+    earliest = min(start for start, _ in window_specs)
 
     def windows(reader_by_day, raw_by_day):
         out = {}
-        for start, label in dates.items():
+        for start, label in window_specs:
             subset_reader = {d: v for d, v in reader_by_day.items() if d >= start}
             subset_raw = {d: v for d, v in raw_by_day.items() if d >= start}
             out[label] = {
@@ -438,25 +448,25 @@ def build(days=30):
 
     def counts(record_days):
         out = {}
-        for start, label in dates.items():
+        for start, label in window_specs:
             out[label] = {"records": sum(v for d, v in record_days.items()
-                                        if d >= start)}
+                                         if d >= start)}
         return out
 
-    gemini = check_gemini(since30)
+    gemini = check_gemini(earliest)
     gemini["window_counts"] = counts(gemini.pop("record_days"))
     gemini["reconcile"] = windows(gemini.pop("reader_by_day"),
                                   gemini.pop("raw_by_day"))
-    opencode = check_opencode(since30)
+    opencode = check_opencode(earliest)
     opencode["window_counts"] = counts(opencode.pop("record_days"))
     # OpenCode audit already compared per day; compare reader vs audit by day.
     opencode["reconcile"] = windows(opencode.pop("reader_by_day"),
                                     opencode.pop("audit_by_day"))
-    antigravity = check_antigravity(since30)
+    antigravity = check_antigravity(earliest)
     antigravity["window_counts"] = counts(antigravity.pop("record_days"))
     antigravity["reconcile"] = windows(antigravity.pop("reader_by_day"),
                                        antigravity.pop("raw_by_day"))
-    return {"timezone": config.timezone_name(), "since": since30,
+    return {"timezone": config.timezone_name(), "since": since_main,
             "sources": {"gemini": gemini, "opencode": opencode,
                         "antigravity": antigravity}}
 
