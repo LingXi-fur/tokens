@@ -21,7 +21,7 @@ const COST_REFERENCE={
   vendors:{
     anthropic:{label:'Anthropic',date:'2026-12-11',url:'https://platform.claude.com/docs/en/about-claude/pricing'},
     openai:{label:'OpenAI',date:'2026-12-11',url:'https://developers.openai.com/api/docs/pricing'},
-    google:{label:'Google',date:'2026-11-19',url:'https://ai.google.dev/gemini-api/docs/pricing'},
+    google:{label:'Google',date:'2026-12-11',url:'https://aistudio.google.com/docs/pricing'},
     deepseek:{label:'DeepSeek',date:'2026-11-06',url:'https://api-docs.deepseek.com/quick_start/pricing'},
     zai:{label:'Z.ai',date:'2026-11-19',url:'https://docs.z.ai/guides/overview/pricing'},
     moonshot:{label:'Moonshot AI',date:'2026-11-06',url:'https://platform.kimi.ai/docs/pricing'}
@@ -47,7 +47,14 @@ const COST_REFERENCE={
        只写明按底层 Gemini 模型的标准价计费。后缀含义没有官方依据，不入表、不做别名。
        2026-12-09 复核 gemini-4-argon-trial / gemini-4-hydrogen-tiered-high / gemini-3.8-flash-n：
        复查 aistudio.google.com/docs（pricing/models/changelog/deprecations）及 antigravity.google/docs（models/enterprise/plans/changelog/blog），
-       三者仍无官方单独定价、同价别名或免费试用依据，继续保持待定价。 */
+       三者仍无官方单独定价、同价别名或免费试用依据，继续保持待定价。
+       2026-12-11 复核：对照 aistudio.google.com/docs（pricing/models/changelog/deprecations/antigravity-agent）
+       与 antigravity.google/docs（models/plans/pay-as-you-go/sdk/models/enterprise/changelog）：
+       gemini-4-neon / gemini-4-hydrogen / gemini-3-flash-preview 五项单价不变；
+       gemini-2.5-flash 已于 2026-12-01 起自动路由至 gemini-3.5-flash-lite，五项文本档单价不变（音频输入同步降至 $0.30）；
+       gemini-2.5-pro 已于 2026-12-01 起自动路由并按 gemini-3.8-flash 计价（官网 deprecations 页）；
+       表内单价只有一档且不分日期，本机该模型的记录全部早于 2026-12-01，故保留路由前的原价（主会话合并时决定）；
+       gemini-4-hydrogen-tiered-high / gemini-4-argon-trial / gemini-3.8-flash-n / gemini-3-pro-preview 仍未列出。 */
     'gemini-4-neon':{vendor:'google',date:'2026-11-19',rates:['3','15','0.15','','15'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-4-hydrogen':{vendor:'google',date:'2026-11-19',rates:['1.50','7.50','0.075','','7.50'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-2.5-pro':{vendor:'google',date:'2026-11-19',rates:['1.25','10','0.125','','10'],tier:'Standard Paid ≤200K 上下文档（>200K 为输入 $2.50／输出 $15／缓存读 $0.25）；输出价含思考 token；缓存存储 $4.50/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.8-flash 计价'},
@@ -250,7 +257,7 @@ function costCompute(cost,scope){
    （分母 10^12）；缺任一单价则计入未计入模型与未计入 token。公式只用 cache_read 的 token 数，
    不用 input 的 token 数，所以即使某来源的 input 含缓存也不会在这里重复计算：Claude 本身不含，
    Codex 在 readers 里已扣除，Gemini CLI 与 uncertain 行在 costCompute 校验/排除；Antigravity
-   的 input 口径（逆向解析的字段）尚未核实，只可能影响原有花费，不影响本节省额。用户把
+   与 OpenCode 的 input 已核实不含缓存（#83，高置信），原有花费也不会重复计算缓存读。用户把
    cache_read 单价填得不低于 input 单价时，该模型按 0 计，不抵消其他模型。 */
 function costCacheSavings(costOrView,scope){
   const view=scope===undefined&&costOrView&&typeof costOrView==='object'&&Array.isArray(costOrView.entries)
