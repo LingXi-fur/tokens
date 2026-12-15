@@ -1396,9 +1396,8 @@
       bentoState.lockedIdx = null;
       // Sync with dashboard.js range state when user explicitly selects a range
       if (typeof applyRange === 'function') {
-        const mapped = next === 'today' ? 'today' : (next === '7d' ? '7d' : (next === '30d' ? '30d' : 'all'));
-        if (state.range !== mapped) {
-          applyRange(mapped);
+        const mapped = next === 'today' ? 'today' : (next === '7d' ? 'last7' : 'all');
+        if (state.range !== mapped && applyRange(mapped)) {
           return;
         }
       }

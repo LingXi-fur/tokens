@@ -423,6 +423,33 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_range_selector_switches_between_7d_30d_all_and_today(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            expected_titles = [
+                ("7d", "近 7 天估算花费"),
+                ("30d", "近 30 天估算花费"),
+                ("all", "全部估算花费"),
+                ("today", "今日估算花费"),
+                ("7d", "近 7 天估算花费"),
+                ("30d", "近 30 天估算花费"),
+            ]
+            for rng, expected_title in expected_titles:
+                page.click(f'#bento-range-seg button[data-range="{rng}"]')
+                info = page.evaluate(
+                    """() => ({
+                        bentoRange: window.__BENTO__.state.range,
+                        title: document.getElementById('bento-hero-title').textContent,
+                        pressed: document.querySelector('#bento-range-seg button[aria-pressed="true"]').dataset.range,
+                    })"""
+                )
+                self.assertEqual(info["bentoRange"], rng)
+                self.assertEqual(info["title"], expected_title)
+                self.assertEqual(info["pressed"], rng)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
