@@ -31,7 +31,7 @@
 
 AI 编程工具在本机留下用量记录，但格式和 Token 口径不同。`tokens` 提供可检查的本地视图：
 
-- **在同一份报告中查看 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity**（默认按 `--source auto` 自动发现可读来源），同时保留各来源的计数语义。
+- **在同一份报告中查看 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity**（默认按 `--source auto` 自动发现可读来源），同时保留各来源的计数语义。设置后会识别官方日志位置环境变量 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME` 与 `OPENCODE_DB`。
 - **看清花费换来了什么：**`tokens outcomes` 与看板的“模型对比”回答“花掉的钱换来了多少提交和 7 天后仍留存的代码、哪个模型或工具最划算？”——按会话花费占比分摊产出，并按精确规则合并同一模型的不同写法。
 - **按任务核算花费（可选，agent-taskboard）：**当仓库带 `.taskboard/`（`atb`）时，`tokens outcomes` 与看板回答“每张任务、每个 agent 平均花了多少钱、返工率有多高？”——按精确的 `[from, to)` 会话段计价，绝不把长会话平均分摊。
 - **只看你在乎的工具：**看板右上角 ⚙ 里的**显示的工具**回答“去掉某个工具后，我的总量、图表、费用账本和投入产出是什么样？”——隐藏后立刻按剩余工具重算，服务端预聚合区块标出 `含全部工具`，选择只留在当前浏览器。
@@ -39,6 +39,7 @@ AI 编程工具在本机留下用量记录，但格式和 Token 口径不同。`
 - **追溯用量去向：**通过项目 / 模型概览与会话卡，在来源字段允许时查看模型、来源、项目和会话的用量构成（含 Antigravity 根据工具调用文件证据归属到 git 仓库，或通过 `TOKENS_PROJECT_ROOTS` 归属到非 git 项目的会话）。
 - **查看订阅额度窗口：**运行 `tokens quota` 查看 Codex 官方额度快照与 Claude 容量估算及预计撞线时间，全程本地读取、不上传日志。
 - **默认暗色界面与今日浮窗：**默认暗色配柔和浅色主题，仅导航条与浮层等外壳使用半透明玻璃；附带配速赛道、模型份额流与活动日历等概览洞察，以及可拖动、可折叠的 Today HUD 今日浮窗。
+- **粘贴、脚本与盯盘：**`tokens digest` 输出不超过 30 行的 Markdown 摘要，适合贴进周报或群聊；`tokens top` 列出最烧钱的会话；`tokens export --kind daily|cost|sessions` 导出 CSV 或 JSONL 给表格和脚本；`tokens line` 在状态栏显示一行今日摘要（支持 `{unpriced}` 与 `--stdin-session`）；`tokens service install|status|print|uninstall` 管理后台常驻的 `tokens serve`（传 `--env TOKENS_ALERTS=1` 可开启烧钱提醒）。
 - **掌握费用与额度：**精确表格、本地参考价或手填费用估算、`tokens doctor` 最近 30 天定价覆盖率体检、仅存本机浏览器的预付/赠送额度到期追踪、CSV / Markdown 导出、本机实时刷新和自包含的离线 HTML 快照。
 
 本地 CLI 与 Dashboard 无需账户、遥测端点、托管后端或外部运行资源；AI 编程工具和本站有各自的网络政策。核心解析、聚合、报告和回环服务使用 Python 标准库。Windows 另需纯数据包 `tzdata` 才能稳定使用 IANA 时区。

@@ -131,6 +131,24 @@ class DocsTests(unittest.TestCase):
                 )
                 self.assertTrue(parser.has_viewport, "缺少 viewport meta")
 
+    def test_every_cli_command_is_documented(self):
+        from tokens_cli import cli, service
+
+        commands = list(cli.RANGES)
+        parser = service.build_parser()
+        action = next(item for item in parser._actions if item.dest == "action")
+        commands.extend(f"service {name}" for name in action.choices)
+        for path in (DOCS / "cli.html", DOCS / "zh" / "cli.html"):
+            text = path.read_text(encoding="utf-8")
+            missing = []
+            for command in commands:
+                if command.startswith("service "):
+                    if command not in text and command.replace("service ", "tokens service ", 1) not in text:
+                        missing.append(command)
+                elif f"<code>{command}</code>" not in text:
+                    missing.append(command)
+            self.assertEqual([], missing, f"{path.name} 缺少命令说明: {missing}")
+
     def test_language_switches_are_reciprocal(self):
         for name in sorted(ENGLISH_PAGES):
             english = self.parsers[DOCS / name]
