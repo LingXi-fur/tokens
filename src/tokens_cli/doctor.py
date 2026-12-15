@@ -130,7 +130,7 @@ def claude_quota_signal(now=None):
                if isinstance(cache, dict) else [])
     current = [window for window in windows if window.get("status") == "current"]
     observed_at = None
-    if configured and current:
+    if current:
         observed_at = max(
             (window.get("observed_at") for window in current
              if isinstance(window.get("observed_at"), str)),
