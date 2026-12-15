@@ -177,6 +177,44 @@ class AutoSourceTests(unittest.TestCase):
                 sources.display_path(sources.BY_NAME["opencode"]),
             )
 
+        # Windows drive case, forward-slash normalization, UNC, and Python 3.13
+        # drive-less /xxx paths in display_path().
+        import ntpath
+
+        def py313_isabs(p):
+            drive, rest = ntpath.splitdrive(p)
+            return bool(drive) and rest.startswith(("/", "\\"))
+
+        with mock.patch.object(ntpath, "isabs", side_effect=py313_isabs):
+            self.assertEqual(
+                r"c:\cfg\claude\projects",
+                sources.display_path("claude", env={"CLAUDE_CONFIG_DIR": "c:/cfg/claude"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\\server\share\agy",
+                sources.display_path("antigravity", env={"TOKENS_ANTIGRAVITY_DIR": "//server/share/agy"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\\server\share\opencode.db",
+                sources.display_path("opencode", env={"OPENCODE_DB": r"\\server\share\opencode.db"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\xxx\opencode.db",
+                sources.display_path(
+                    "opencode",
+                    env={"XDG_DATA_HOME": r"D:\xdg", "OPENCODE_DB": "/xxx/opencode.db"},
+                    platform="win32",
+                ),
+            )
+            self.assertEqual(
+                r"D:\xdg\opencode\custom.db",
+                sources.display_path(
+                    "opencode",
+                    env={"XDG_DATA_HOME": "D:/xdg", "OPENCODE_DB": "custom.db"},
+                    platform="win32",
+                ),
+            )
+
     def test_antigravity_cli_only_dir_is_detected(self):
         self.antigravity_cli.mkdir()
         detected, skipped = sources.detect()

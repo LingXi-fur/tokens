@@ -56,8 +56,8 @@ def resolve_default_roots(home: str | None = None) -> tuple[str, str]:
     """Default Antigravity conversation directories: App/IDE and CLI (`agy`)."""
     base = os.path.expanduser("~") if home is None else home
     return (
-        os.path.join(base, ".gemini", "antigravity", "conversations"),
-        os.path.join(base, ".gemini", "antigravity-cli", "conversations"),
+        os.path.normpath(os.path.join(base, ".gemini", "antigravity", "conversations")),
+        os.path.normpath(os.path.join(base, ".gemini", "antigravity-cli", "conversations")),
     )
 
 
@@ -70,7 +70,7 @@ def resolve_roots(env=None, home: str | None = None) -> tuple[str, ...]:
     env_map = os.environ if env is None else env
     override = env_map.get("TOKENS_ANTIGRAVITY_DIR")
     if override:
-        return (override,)
+        return (os.path.normpath(override),)
     return resolve_default_roots(home=home)
 
 
@@ -496,14 +496,19 @@ def _ignored_evidence_prefixes() -> tuple[str, ...]:
             real = os.path.realpath(os.path.abspath(os.fspath(candidate)))
         except (OSError, ValueError):
             continue
-        if real and real != os.sep:
+        if real and os.path.dirname(real) != real:
             prefixes.add(real)
     return tuple(prefixes)
 
 
 def _is_ignored_evidence(real: str, prefixes: tuple[str, ...]) -> bool:
-    return any(real == prefix or real.startswith(prefix + os.sep)
-               for prefix in prefixes)
+    norm_real = os.path.normcase(os.path.normpath(real))
+    for prefix in prefixes:
+        norm_prefix = os.path.normcase(os.path.normpath(prefix))
+        sep_prefix = norm_prefix if norm_prefix.endswith(os.sep) else norm_prefix + os.sep
+        if norm_real == norm_prefix or norm_real.startswith(sep_prefix):
+            return True
+    return False
 
 
 def _candidate_targets(

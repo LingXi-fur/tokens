@@ -193,6 +193,41 @@ class ResolverTests(_PathCase):
                 config.resolve_opencode_db(
                     env={"OPENCODE_DB": "D:\\data\\opencode.db"},
                     home="C:\\Users\\u"))
+            # Lowercase drive letter, forward slashes, and UNC path.
+            self.assertEqual(
+                "d:\\data\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "d:/data/opencode.db"},
+                    home="C:\\Users\\u"))
+            self.assertEqual(
+                "\\\\server\\share\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "\\\\server\\share\\opencode.db"},
+                    home="C:\\Users\\u"))
+
+            # Python 3.13+ returns False for ntpath.isabs("/xxx") and ntpath.isabs("\\xxx").
+            # Simulate Python 3.13 behavior explicitly so drive-less rooted paths never
+            # get grafted onto data_root's drive letter with mixed slashes.
+            def py313_isabs(p):
+                drive, rest = ntpath.splitdrive(p)
+                return bool(drive) and rest.startswith(("/", "\\"))
+
+            with mock.patch.object(ntpath, "isabs", side_effect=py313_isabs):
+                for raw in ("/xxx/opencode.db", "\\xxx\\opencode.db"):
+                    resolved = config.resolve_opencode_db(
+                        env={"OPENCODE_DB": raw},
+                        home="C:\\Users\\u",
+                    )
+                    self.assertEqual("\\xxx\\opencode.db", resolved)
+                    self.assertNotIn("/", resolved)
+                # Relative filename still joins under data_root\opencode.
+                self.assertEqual(
+                    "C:\\Users\\u\\.local\\share\\opencode\\custom.db",
+                    config.resolve_opencode_db(
+                        env={"OPENCODE_DB": "custom.db"},
+                        home="C:\\Users\\u",
+                    ),
+                )
 
     def test_module_constants_match_resolvers(self):
         # Names and types are part of the public contract used by
@@ -288,6 +323,64 @@ class AntigravityPathsAndRootsTests(unittest.TestCase):
         )
         for root in roots:
             self.assertNotIn("/", root)
+
+    def test_windows_drive_case_slashes_unc_and_driveless_roots(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(antigravity_usage.os, "sep", "\\"):
+            # Lowercase drive + forward-slash home -> pure backslashes.
+            roots_lower = antigravity_usage.resolve_roots(env={}, home="c:/Users/tester")
+            self.assertEqual(
+                (
+                    "c:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                    "c:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_lower,
+            )
+            for root in roots_lower:
+                self.assertNotIn("/", root)
+
+            # UNC home & UNC override -> pure UNC backslashes.
+            roots_unc = antigravity_usage.resolve_roots(
+                env={}, home="\\\\server\\share\\tester"
+            )
+            self.assertEqual(
+                (
+                    "\\\\server\\share\\tester\\.gemini\\antigravity\\conversations",
+                    "\\\\server\\share\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_unc,
+            )
+            self.assertEqual(
+                ("\\\\server\\share\\custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "//server/share/custom-agy"},
+                    home="C:\\Users\\tester",
+                ),
+            )
+
+            # Drive-less /xxx path on Windows -> normalized without mixed slashes.
+            roots_driveless = antigravity_usage.resolve_roots(
+                env={"TOKENS_ANTIGRAVITY_DIR": "/xxx/agy"},
+                home="C:\\Users\\tester",
+            )
+            self.assertEqual(("\\xxx\\agy",), roots_driveless)
+            self.assertNotIn("/", roots_driveless[0])
+
+            # Drive-letter case and slash differences deduplicate in _get_roots().
+            with mock.patch.object(
+                antigravity_usage, "ROOT", "C:\\Users\\tester\\.gemini\\antigravity\\conversations"
+            ), mock.patch.object(
+                antigravity_usage, "CLI_ROOT", "c:/Users/tester/.gemini/antigravity/conversations/"
+            ), mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual(1, len(antigravity_usage._get_roots()))
+
+            # Drive-letter case insensitivity in _is_ignored_evidence().
+            self.assertTrue(
+                antigravity_usage._is_ignored_evidence(
+                    "c:\\Users\\tester\\.gemini\\brain\\note.md",
+                    ("C:\\Users\\tester\\.gemini",),
+                )
+            )
 
     def test_posix_defaults_and_override_rules(self):
         with mock.patch.object(antigravity_usage.os, "path", posixpath):

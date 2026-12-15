@@ -112,25 +112,26 @@ def display_path(source, env=None, platform=None):
     plat = sys.platform if platform is None else platform
     is_win = plat == "win32"
     pathmod = ntpath if is_win else posixpath
+    norm = pathmod.normpath if is_win else (lambda p: p)
     home_token = "%USERPROFILE%" if is_win else "~"
     name = source.name if isinstance(source, Source) else str(source)
 
     if name == "claude":
         override = env_map.get("CLAUDE_CONFIG_DIR")
         if override:
-            return pathmod.join(override, "projects")
+            return norm(pathmod.join(override, "projects"))
         return pathmod.join(home_token, ".claude")
     if name == "gemini":
         override = env_map.get("GEMINI_CLI_HOME")
         if override:
-            return pathmod.join(override, ".gemini", "tmp")
+            return norm(pathmod.join(override, ".gemini", "tmp"))
         return pathmod.join(home_token, ".gemini")
     if name == "codex":
         override = env_map.get("CODEX_HOME")
         if override:
             return (
-                f"{pathmod.join(override, 'sessions')} / "
-                f"{pathmod.join(override, 'archived_sessions')}"
+                f"{norm(pathmod.join(override, 'sessions'))} / "
+                f"{norm(pathmod.join(override, 'archived_sessions'))}"
             )
         return pathmod.join(home_token, ".codex")
     if name == "opencode":
@@ -138,16 +139,16 @@ def display_path(source, env=None, platform=None):
         db = env_map.get("OPENCODE_DB")
         data_root = xdg if xdg else pathmod.join(home_token, ".local", "share")
         if db and db != ":memory:":
-            if pathmod.isabs(db):
-                return db
-            return pathmod.join(data_root, "opencode", db)
+            if config._is_rooted_path(db, pathmod):
+                return norm(db)
+            return norm(pathmod.join(data_root, "opencode", db))
         if xdg:
-            return pathmod.join(xdg, "opencode", "opencode.db")
+            return norm(pathmod.join(xdg, "opencode", "opencode.db"))
         return pathmod.join(home_token, ".local", "share", "opencode")
     if name == "antigravity":
         override = env_map.get("TOKENS_ANTIGRAVITY_DIR")
         if override:
-            return override
+            return norm(override)
         return (
             f"{pathmod.join(home_token, '.gemini', 'antigravity')} / "
             f"{pathmod.join(home_token, '.gemini', 'antigravity-cli')}"
