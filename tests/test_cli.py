@@ -1,9 +1,13 @@
 from tests import _hermetic  # noqa: F401
+from tests import _node
 import contextlib
+import csv
 import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -18,9 +22,9 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import (cli, config, dashboard_wire, demo, digest, doctor,
-                        lang as lang_module, line, outcomes, readers,
-                        report_html, report_term, service)
+from tokens_cli import (cli, config, dashboard_payload, dashboard_wire, demo,
+                        digest, doctor, export_cli, lang as lang_module, line,
+                        outcomes, readers, report_html, report_term, service, top)
 
 
 class CliTests(unittest.TestCase):
@@ -132,22 +136,34 @@ class CliTests(unittest.TestCase):
         coverage = {"days": 30, "since": "2026-11-10", "until": "2026-12-09",
                     "timezone": "UTC", "totals": {"tokens": 0}, "sources": [],
                     "unpriced_model_count": 0, "unpriced_models": []}
+        attribution = {"days": 30, "since": "2026-11-10", "until": "2026-12-09",
+                       "timezone": "UTC", "totals": {"sessions": 0, "tokens": 0},
+                       "sources": [], "no_cwd_model_count": 0, "no_cwd_models": [],
+                       "undetermined_reasons": {}}
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report) as collect, \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]) as read_all, \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value=coverage) as collect_coverage, \
+                mock.patch("tokens_cli.cli.doctor.collect_attribution_coverage",
+                           return_value=attribution) as collect_attribution, \
                 mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
-                mock.patch("tokens_cli.cli.doctor.print_pricing_coverage") as print_coverage:
+                mock.patch("tokens_cli.cli.doctor.print_pricing_coverage") as print_coverage, \
+                mock.patch("tokens_cli.cli.doctor.print_attribution_coverage") as print_attribution:
             result = cli.main(["doctor"])
         self.assertEqual(0, result)
         collect.assert_called_once_with(sources=["claude"])
+        read_all.assert_called_once_with(sources=["claude"], use_cache=True)
         collect_coverage.assert_called_once()
+        collect_attribution.assert_called_once()
         print_report.assert_called_once_with(report, lang="en")
         print_coverage.assert_called_once_with(coverage, lang="en")
+        print_attribution.assert_called_once_with(attribution, lang="en")
 
     def test_incomplete_collection_still_prints_the_environment_report(self):
         report = {"sources": []}
         stderr = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
                 mock.patch("tokens_cli.cli.doctor.print_report") as print_report, \
@@ -161,6 +177,7 @@ class CliTests(unittest.TestCase):
         report = {"sources": []}
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value=report), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
                 mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
@@ -169,6 +186,8 @@ class CliTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertIsNone(payload["pricing_coverage"])
         self.assertEqual("incomplete_collection", payload["pricing_coverage_error"])
+        self.assertIsNone(payload["attribution_coverage"])
+        self.assertEqual("incomplete_collection", payload["attribution_coverage_error"])
         self.assertIn("pricing coverage was skipped", stderr.getvalue())
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[])
@@ -476,6 +495,7 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         coverage = self.coverage([self.record("mystery-model", "2026-12-05", 400)])
         stdout = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage",
                            return_value=coverage) as collect, \
                 mock.patch("tokens_cli.cli.doctor.collect_models") as models, \
@@ -486,6 +506,7 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         self.assertFalse(collect.call_args.kwargs["use_cache"])
         payload = json.loads(stdout.getvalue())
         self.assertIn("pricing_coverage", payload)
+        self.assertIn("attribution_coverage", payload)
         block = payload["pricing_coverage"]
         self.assertEqual(
             {"days", "since", "until", "timezone", "totals", "sources",
@@ -498,10 +519,12 @@ class DoctorPricingCoverageTests(unittest.TestCase):
         stdout = io.StringIO()
         with mock.patch("tokens_cli.cli.doctor.collect_models", return_value=report), \
                 mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage") as coverage, \
+                mock.patch("tokens_cli.cli.doctor.collect_attribution_coverage") as attribution, \
                 mock.patch("sys.stdout", stdout):
             result = cli.main(["doctor", "--models", "--json", "--source", "claude"])
         self.assertEqual(0, result)
         coverage.assert_not_called()
+        attribution.assert_not_called()
         self.assertEqual([], json.loads(stdout.getvalue())["groups"])
 
 
@@ -2561,6 +2584,1082 @@ class RelativeDateTests(unittest.TestCase):
             with self.subTest(doc=rel):
                 for token in ("YYYY-MM", "today", "yesterday", "7d", "this-week", "last-month", "本月"):
                     self.assertIn(token, doc)
+
+
+_DASHBOARD_JS = SRC / "tokens_cli" / "dashboard_assets" / "dashboard.js"
+_COST_CORE_JS = SRC / "tokens_cli" / "dashboard_assets" / "cost_core.js"
+_HAVE_NODE = shutil.which("node") is not None
+if os.environ.get("CI") and not _HAVE_NODE:
+
+    def _export_requires_node(test):
+        def wrapper(self):
+            self.fail("Node.js is required for dashboard CSV parity tests")
+
+        return wrapper
+
+else:
+    _export_requires_node = unittest.skipUnless(
+        _HAVE_NODE,
+        "Node.js is required for dashboard CSV parity tests",
+    )
+
+
+def _export_rec(
+    *,
+    source="claude",
+    day="2026-12-01",
+    model="claude-sonnet-5.5",
+    parts=(1000, 500, 200, 100, 0),
+    total=None,
+    uncertain=False,
+    session="abcdef1234567890",
+    cwd="/synthetic/work/alpha-repo",
+    ts=None,
+):
+    inp, outp, cread, cwrite, thoughts = parts
+    reported = sum(parts) if total is None else total
+    return {
+        "source": source,
+        "ts": ts or f"{day}T10:00:00+00:00",
+        "date": day,
+        "model": model,
+        "input": inp,
+        "output": outp + thoughts,
+        "cache_read": cread,
+        "cache_write": cwrite,
+        "total": reported,
+        "session": session,
+        "cwd": cwd,
+        "billing": {
+            "v": 1,
+            "uncertain": uncertain,
+            "parts": [0, 0, 0, 0, 0] if uncertain else list(parts),
+        },
+    }
+
+
+def _parse_export_csv(text, *, expect_bom=True):
+    if expect_bom:
+        assert text.startswith("\ufeff"), f"missing UTF-8 BOM: {text[:20]!r}"
+        text = text[1:]
+    else:
+        assert not text.startswith("\ufeff"), "unexpected UTF-8 BOM"
+    return list(csv.reader(io.StringIO(text)))
+
+
+class ExportDashboardAlignmentTests(unittest.TestCase):
+    def test_cost_columns_match_dashboard_js_verbatim(self):
+        source = _DASHBOARD_JS.read_text(encoding="utf-8")
+        match = re.search(r"const COST_CSV_COLUMNS=\[([^\]]+)\];", source)
+        self.assertIsNotNone(match, "COST_CSV_COLUMNS not found in dashboard.js")
+        dashboard_cols = tuple(re.findall(r"'([^']+)'", match.group(1)))
+        self.assertEqual(dashboard_cols, export_cli.COST_COLUMNS)
+
+    def test_daily_columns_align_with_dashboard_js_headers(self):
+        source = _DASHBOARD_JS.read_text(encoding="utf-8")
+        parts_match = re.search(r"const DAILY_COST_PARTS=Object\.freeze\(\[([^\]]+)\]\);", source)
+        self.assertIsNotNone(parts_match, "DAILY_COST_PARTS not found in dashboard.js")
+        daily_parts = tuple(re.findall(r"'([^']+)'", parts_match.group(1)))
+
+        daily_fn_start = source.index("function exportDailyCSV()")
+        daily_fn = source[daily_fn_start:daily_fn_start + 700]
+        head_match = re.search(r"const head=\[([^\n]+)\];", daily_fn)
+        self.assertIsNotNone(head_match, "exportDailyCSV head not found in dashboard.js")
+        static_daily_cols = tuple(re.findall(r"'([^']+)'", head_match.group(1)))
+
+        cost_match = re.search(r"const COST_CSV_COLUMNS=\[([^\]]+)\];", source)
+        self.assertIsNotNone(cost_match)
+        cost_cols = set(re.findall(r"'([^']+)'", cost_match.group(1)))
+
+        for col in ("date", "model", "total_tokens", "recorded_calls", *daily_parts, "component_coverage"):
+            self.assertIn(col, static_daily_cols + daily_parts)
+            self.assertIn(col, export_cli.DAILY_COLUMNS)
+        allowed = set(static_daily_cols) | set(daily_parts) | cost_cols
+        self.assertTrue(set(export_cli.DAILY_COLUMNS).issubset(allowed))
+
+    @_export_requires_node
+    def test_cost_csv_matches_dashboard_export_cost_csv_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="claude-sonnet-5.5",
+                        parts=(1_000_000, 200_000, 500_000, 100_000, 0)),
+            _export_rec(source="gemini", day="2026-12-02", model="gemini-4-neon",
+                        parts=(500_000, 100_000, 0, 0, 50_000)),
+            _export_rec(source="opencode", day="2026-12-02", model="mystery-unpriced-v9",
+                        parts=(300_000, 100_000, 0, 0, 0)),
+            _export_rec(source="codex", day="2026-12-02", model="gpt-6.1-sol",
+                        parts=(0, 0, 0, 0, 0), total=4200, uncertain=True),
+        ]
+        py_csv = export_cli.render_export(
+            records, kind="cost", fmt="csv",
+            since="2026-12-01", until="2026-12-02", bom=True,
+        )
+        payload = dashboard_payload.build_payload(
+            records, since="2026-12-01", until="2026-12-02",
+            sources=["claude", "gemini", "opencode", "codex"],
+            include_quota=False,
+        )
+        node_script = r'''
+const fs = require('fs');
+const vm = require('vm');
+const costCoreSrc = fs.readFileSync(process.argv[2], 'utf8');
+const dashSrc = fs.readFileSync(process.argv[3], 'utf8');
+const payload = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
+
+const csvCellStart = dashSrc.indexOf('function csvCell(');
+const csvCellEnd = dashSrc.indexOf('\nconst modalState=', csvCellStart);
+const costCsvStart = dashSrc.indexOf('const COST_CSV_COLUMNS=');
+const costCsvEnd = dashSrc.indexOf('\nfunction costEditorModels()', costCsvStart);
+
+let captured = null;
+const ctx = {
+  DATA: payload,
+  state: { gran: 'day', focusPeriod: null, models: new Set(payload.models) },
+  hasHiddenSources: () => false,
+  rangeInfo: () => ({ since: '2026-12-01', until: '2026-12-02' }),
+  costSourceLabel: s => (payload.source_labels && payload.source_labels[s]) || s || '',
+  costT: (_zh, en) => en,
+  toast: () => {},
+  downloadBlob: (content) => { captured = content; },
+};
+vm.createContext(ctx);
+vm.runInContext(costCoreSrc, ctx);
+ctx.costExactMoney = ctx.CostCore.moneyExact;
+ctx.costView = () => ctx.CostCore.compute(payload.cost, {
+  days: new Set(['2026-12-01', '2026-12-02']),
+  models: new Set(payload.models),
+  config: ctx.CostCore.defaultConfig(),
+});
+vm.runInContext(dashSrc.slice(csvCellStart, csvCellEnd), ctx);
+vm.runInContext(dashSrc.slice(costCsvStart, costCsvEnd), ctx);
+ctx.exportCostCSV();
+process.stdout.write(captured);
+'''
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tmp:
+            json.dump(payload, tmp, ensure_ascii=False)
+            payload_path = tmp.name
+        try:
+            proc = _node.run_node(
+                node_script, str(_COST_CORE_JS), str(_DASHBOARD_JS), payload_path,
+                cwd=ROOT, capture_output=True, encoding="utf-8", check=False,
+            )
+        finally:
+            os.unlink(payload_path)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        js_csv = proc.stdout + "\n"
+        self.assertEqual(js_csv, py_csv)
+
+
+class ExportKindsAndValuesTests(unittest.TestCase):
+    RATES = {
+        "priced-a": [Decimal("2"), Decimal("10"), Decimal("0.10"), Decimal("2.50"), None],
+        "priced-b": [Decimal("3"), Decimal("15"), Decimal("0.15"), None, Decimal("15")],
+    }
+
+    def test_daily_kind_columns_and_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 100_000, 500_000, 0, 0)),
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 100_000, 0, 100_000, 0)),
+            _export_rec(source="gemini", day="2026-12-02", model="priced-b",
+                        parts=(500_000, 100_000, 0, 0, 100_000)),
+            _export_rec(source="opencode", day="2026-12-02", model="unpriced-x",
+                        parts=(1000, 500, 0, 0, 0)),
+            _export_rec(source="codex", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=700, uncertain=True),
+        ]
+        text = export_cli.render_export(
+            records, kind="daily", fmt="csv", bom=True, rates_table=self.RATES,
+        )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.DAILY_COLUMNS), rows[0])
+        by_key = {(r[0], r[1], r[3]): dict(zip(rows[0], r)) for r in rows[1:]}
+        self.assertEqual(4, len(by_key))
+        self.assertEqual("2026-12-02", rows[1][0])
+        self.assertEqual("2026-12-01", rows[-1][0])
+
+        c = by_key[("2026-12-01", "claude", "priced-a")]
+        self.assertEqual("Claude Code", c["source_label"])
+        self.assertEqual("1800000", c["total_tokens"])
+        self.assertEqual("2", c["recorded_calls"])
+        self.assertEqual("1000000", c["input"])
+        self.assertEqual("200000", c["output"])
+        self.assertEqual("500000", c["cache_read"])
+        self.assertEqual("100000", c["cache_write"])
+        self.assertEqual("0", c["thoughts"])
+        self.assertEqual("complete", c["component_coverage"])
+        self.assertEqual("USD", c["currency"])
+        self.assertEqual("priced_reference", c["status"])
+        self.assertEqual("4.3", c["estimated_cost"])
+
+        g = by_key[("2026-12-02", "gemini", "priced-b")]
+        self.assertEqual("100000", g["thoughts"])
+        self.assertEqual("priced_reference", g["status"])
+        self.assertEqual("4.5", g["estimated_cost"])
+
+        u = by_key[("2026-12-02", "opencode", "unpriced-x")]
+        self.assertEqual("pending", u["status"])
+        self.assertEqual("", u["estimated_cost"])
+
+        x = by_key[("2026-12-01", "codex", "priced-a")]
+        self.assertEqual("unknown", x["component_coverage"])
+        self.assertEqual("", x["input"])
+        self.assertEqual("unknown", x["status"])
+        self.assertEqual("", x["estimated_cost"])
+
+    def test_daily_and_sessions_partial_and_cost_edge_cases(self):
+        daily_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 0, 0, 0, 0)),
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=500, uncertain=True),
+        ]
+        daily_rows = export_cli.build_daily_rows(daily_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(daily_rows))
+        self.assertEqual("partial", daily_rows[0]["component_coverage"])
+        self.assertEqual("partial", daily_rows[0]["status"])
+        self.assertEqual("2", daily_rows[0]["estimated_cost"])
+
+        bad_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=-1, uncertain=True),
+        ]
+        cost_rows = export_cli.build_cost_rows(bad_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(cost_rows))
+        self.assertEqual("summary", cost_rows[0]["row_type"])
+        self.assertEqual("no_entries", cost_rows[0]["status"])
+        self.assertIs(True, cost_rows[0]["total_incomplete"])
+        self.assertIs(False, cost_rows[0]["full_estimate"])
+        self.assertIsNone(cost_rows[0]["priced_subtotal"])
+
+        sess_recs = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(500_000, 0, 0, 0, 0), session="sess99990000", cwd=None),
+            _export_rec(source="claude", day="2026-12-01", model="unpriced-z",
+                        parts=(100_000, 0, 0, 0, 0), session="sess99990000", cwd=None),
+        ]
+        sess_rows = export_cli.build_session_rows(sess_recs, rates_table=self.RATES)
+        self.assertEqual(1, len(sess_rows))
+        self.assertEqual("sess9999", sess_rows[0]["session_id"])
+        self.assertEqual("", sess_rows[0]["project"])
+        self.assertEqual("", sess_rows[0]["project_path"])
+        self.assertEqual("partial", sess_rows[0]["status"])
+        self.assertEqual("1", sess_rows[0]["estimated_cost"])
+
+    def test_cost_kind_columns_and_values(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(1_000_000, 500_000, 0, 0, 0)),
+            _export_rec(source="gemini", day="2026-12-01", model="priced-b",
+                        parts=(100_000, 0, 0, 50_000, 0)),
+            _export_rec(source="codex", day="2026-12-01", model="priced-a",
+                        parts=(0, 0, 0, 0, 0), total=900, uncertain=True),
+        ]
+        text = export_cli.render_export(
+            records, kind="cost", fmt="csv",
+            since="2026-12-01", until="2026-12-01", bom=True,
+            rates_table=self.RATES,
+        )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.COST_COLUMNS), rows[0])
+        self.assertEqual(4, len(rows))
+
+        e1 = dict(zip(rows[0], rows[1]))
+        self.assertEqual("entry", e1["row_type"])
+        self.assertEqual("2026-12-01..2026-12-01", e1["period"])
+        self.assertEqual("claude", e1["source"])
+        self.assertEqual("priced-a", e1["model"])
+        self.assertEqual("USD", e1["currency"])
+        self.assertEqual("priced_reference", e1["status"])
+        self.assertEqual("2", e1["input_rate"])
+        self.assertEqual("10", e1["output_rate"])
+        self.assertEqual("0.10", e1["cache_read_rate"])
+        self.assertEqual("2.50", e1["cache_write_rate"])
+        self.assertEqual("", e1["thoughts_rate"])
+        self.assertEqual("7", e1["estimated_cost"])
+
+        e2 = dict(zip(rows[0], rows[2]))
+        self.assertEqual("entry", e2["row_type"])
+        self.assertEqual("gemini", e2["source"])
+        self.assertEqual("priced-b", e2["model"])
+        self.assertEqual("pending", e2["status"])
+        self.assertEqual("", e2["estimated_cost"])
+
+        summary = dict(zip(rows[0], rows[3]))
+        self.assertEqual("summary", summary["row_type"])
+        self.assertEqual("summary", summary["status"])
+        self.assertEqual("3", summary["total_calls"])
+        self.assertEqual("1", summary["unknown_calls"])
+        self.assertEqual("900", summary["unknown_tokens"])
+        self.assertEqual("0", summary["invalid_rows"])
+        self.assertEqual("false", summary["total_incomplete"])
+        self.assertEqual("false", summary["full_estimate"])
+        self.assertEqual("7", summary["priced_subtotal"])
+
+    def test_sessions_kind_truncates_id_and_never_reads_content(self):
+        records = [
+            _export_rec(source="claude", day="2026-12-01", model="priced-a",
+                        parts=(500_000, 100_000, 0, 0, 0),
+                        session="12345678-aaaa-bbbb-cccc-ddddeeeeffff",
+                        cwd="/synthetic/projects/payments"),
+            _export_rec(source="claude", day="2026-12-03", model="priced-b",
+                        parts=(200_000, 100_000, 0, 0, 0),
+                        session="12345678-aaaa-bbbb-cccc-ddddeeeeffff",
+                        cwd="/synthetic/projects/payments"),
+            _export_rec(source="codex", day="2026-12-02", model="priced-a",
+                        parts=(100, 50, 0, 0, 0), session=None, cwd="/synthetic/other"),
+        ]
+        with mock.patch.object(readers, "session_title", side_effect=AssertionError("must not read titles")), \
+                mock.patch.object(readers, "load_session_summaries", side_effect=AssertionError("must not read summaries")):
+            text = export_cli.render_export(
+                records, kind="sessions", fmt="csv", bom=True,
+                rates_table=self.RATES,
+            )
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.SESSION_COLUMNS), rows[0])
+        self.assertEqual(2, len(rows))
+        row = dict(zip(rows[0], rows[1]))
+        self.assertEqual("12345678", row["session_id"])
+        self.assertNotIn("aaaa-bbbb", text)
+        self.assertEqual("claude", row["source"])
+        self.assertEqual("projects/payments", row["project"])
+        self.assertEqual("/synthetic/projects/payments", row["project_path"])
+        self.assertEqual("2026-12-01", row["first_date"])
+        self.assertEqual("2026-12-03", row["last_date"])
+        self.assertEqual("priced-a;priced-b", row["models"])
+        self.assertEqual("900000", row["total_tokens"])
+        self.assertEqual("2", row["recorded_calls"])
+        self.assertEqual("4.1", row["estimated_cost"])
+        self.assertEqual("priced_reference", row["status"])
+
+
+class ExportFormatAndSecurityTests(unittest.TestCase):
+    def test_bom_and_no_bom(self):
+        records = [_export_rec()]
+        with_bom = export_cli.render_export(records, kind="daily", fmt="csv", bom=True)
+        without_bom = export_cli.render_export(records, kind="daily", fmt="csv", bom=False)
+        self.assertTrue(with_bom.startswith("\ufeff"))
+        self.assertEqual(b"\xef\xbb\xbf", with_bom.encode("utf-8")[:3])
+        self.assertFalse(without_bom.startswith("\ufeff"))
+        self.assertEqual(with_bom[1:], without_bom)
+
+    def test_csv_injection_and_rfc4180_escaping(self):
+        dangerous = [
+            "=CMD|' /C calc'!A0",
+            "+1+1",
+            "-2+3",
+            "@SUM(1+1)",
+            "  =1+1",
+            "\t+1",
+            "\u00a0-1",
+            "\ufeff@evil",
+            "\x00=1",
+        ]
+        for value in dangerous:
+            with self.subTest(value=value):
+                cell = export_cli.csv_cell(value)
+                parsed = next(csv.reader(io.StringIO(cell)))[0]
+                self.assertEqual("'" + value, parsed)
+
+        self.assertEqual('"a,b"', export_cli.csv_cell("a,b"))
+        self.assertEqual('"say ""hi"""', export_cli.csv_cell('say "hi"'))
+        self.assertEqual('"line1\nline2"', export_cli.csv_cell("line1\nline2"))
+        combined = export_cli.csv_cell('=HYPERLINK("http://x","click"),bad')
+        self.assertTrue(combined.startswith('"\'='))
+        self.assertEqual("'=HYPERLINK(\"http://x\",\"click\"),bad",
+                         next(csv.reader(io.StringIO(combined)))[0])
+
+        records = [_export_rec(model="=SUM(A1)", session="=bad12345678", cwd="@evil/path,dir")]
+        csv_text = export_cli.render_export(records, kind="sessions", fmt="csv", bom=False)
+        rows = _parse_export_csv(csv_text, expect_bom=False)
+        row = dict(zip(rows[0], rows[1]))
+        self.assertTrue(row["session_id"].startswith("'="))
+        self.assertTrue(row["models"].startswith("'="))
+        self.assertTrue(row["project"].startswith("'@"))
+        self.assertTrue(row["project_path"].startswith("'@"))
+
+        jsonl_text = export_cli.render_export(records, kind="sessions", fmt="jsonl")
+        obj = json.loads(jsonl_text.strip())
+        self.assertEqual("=bad1234", obj["session_id"])
+        self.assertEqual("@evil/path,dir", obj["project_path"])
+
+    def test_anonymize_pseudonymizes_projects_paths_sessions_and_overflow_models(self):
+        records = []
+        for idx in range(10):
+            records.append(
+                _export_rec(
+                    day="2026-12-01",
+                    model=f"model-{idx:02d}",
+                    parts=((10 - idx) * 1000, 0, 0, 0, 0),
+                    session="secret-session-99887766",
+                    cwd="/private/client/super-secret-repo",
+                    ts=f"2026-12-01T10:{59 - idx:02d}:00+00:00",
+                )
+            )
+        sessions_csv = export_cli.render_export(
+            records, kind="sessions", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("super-secret-repo", sessions_csv)
+        self.assertNotIn("/private/client", sessions_csv)
+        self.assertNotIn("secret-s", sessions_csv)
+        self.assertNotIn("model-08", sessions_csv)
+        self.assertNotIn("model-09", sessions_csv)
+        rows = _parse_export_csv(sessions_csv, expect_bom=False)
+        row = dict(zip(rows[0], rows[1]))
+        self.assertTrue(row["session_id"].startswith("Session-"))
+        self.assertTrue(row["project"].startswith("Project-"))
+        self.assertEqual(row["project"], row["project_path"])
+
+        daily_csv = export_cli.render_export(
+            records, kind="daily", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("model-08", daily_csv)
+        self.assertNotIn("model-09", daily_csv)
+        self.assertIn(",other,", daily_csv)
+
+        cost_csv = export_cli.render_export(
+            records, kind="cost", fmt="csv", anonymize=True, bom=False,
+        )
+        self.assertNotIn("model-08", cost_csv)
+        self.assertNotIn("model-09", cost_csv)
+
+    def test_jsonl_format_for_all_kinds(self):
+        records = [_export_rec(day="2026-12-01", model="claude-sonnet-5.5", parts=(1000, 500, 0, 0, 0))]
+        for kind in export_cli.KINDS:
+            with self.subTest(kind=kind):
+                out = export_cli.render_export(records, kind=kind, fmt="jsonl")
+                self.assertFalse(out.startswith("\ufeff"))
+                lines = out.strip().splitlines()
+                self.assertGreaterEqual(len(lines), 1)
+                for line_text in lines:
+                    obj = json.loads(line_text)
+                    self.assertEqual(list(export_cli.COLUMNS_BY_KIND[kind]), list(obj.keys()))
+                if kind == "daily":
+                    obj = json.loads(lines[0])
+                    self.assertIsInstance(obj["total_tokens"], int)
+                    self.assertIsInstance(obj["recorded_calls"], int)
+                elif kind == "cost":
+                    summary = json.loads(lines[-1])
+                    self.assertEqual("summary", summary["row_type"])
+                    self.assertIs(True, summary["full_estimate"])
+                    self.assertIs(False, summary["total_incomplete"])
+
+    def test_empty_data_outputs_only_header_for_csv_and_empty_for_jsonl(self):
+        for kind in export_cli.KINDS:
+            with self.subTest(kind=kind):
+                out_bom = export_cli.render_export([], kind=kind, fmt="csv", bom=True)
+                rows = _parse_export_csv(out_bom, expect_bom=True)
+                self.assertEqual([list(export_cli.COLUMNS_BY_KIND[kind])], rows)
+
+                out_no_bom = export_cli.render_export([], kind=kind, fmt="csv", bom=False)
+                rows_no_bom = _parse_export_csv(out_no_bom, expect_bom=False)
+                self.assertEqual([list(export_cli.COLUMNS_BY_KIND[kind])], rows_no_bom)
+
+                out_jsonl = export_cli.render_export([], kind=kind, fmt="jsonl")
+                self.assertEqual("", out_jsonl)
+
+                out_filtered = export_cli.render_export(
+                    [_export_rec(day="2026-01-01")],
+                    kind=kind, fmt="csv", since="2026-12-01", until="2026-12-31", bom=False,
+                )
+                self.assertEqual(
+                    [list(export_cli.COLUMNS_BY_KIND[kind])],
+                    _parse_export_csv(out_filtered, expect_bom=False),
+                )
+
+
+class ExportCliIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.output = config.OUT_DIR
+        self.timezone = config.TZ
+
+    def tearDown(self):
+        config.OUT_DIR = self.output
+        config.TZ = self.timezone
+
+    def test_cli_export_stdout_and_output_file_without_discovery_noise(self):
+        records = [_export_rec(day="2026-12-05", model="claude-sonnet-5.5", parts=(1000, 500, 0, 0, 0))]
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [mock.Mock(name="claude")], [], True)), \
+                mock.patch("tokens_cli.cli.source_registry.format_detection",
+                           return_value="Auto-detected sources: Claude Code"), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=records), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["export", "--kind", "cost", "--since", "2026-12-01", "--until", "2026-12-07"])
+        self.assertEqual(0, rc)
+        text = stdout.getvalue()
+        self.assertNotIn("Auto-detected", text)
+        rows = _parse_export_csv(text, expect_bom=True)
+        self.assertEqual(list(export_cli.COST_COLUMNS), rows[0])
+        self.assertEqual(3, len(rows))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "sub" / "report.csv"
+            orig_out_dir = config.OUT_DIR
+            with mock.patch("tokens_cli.cli.source_registry.resolve",
+                            return_value=(["claude"], [], [], False)), \
+                    mock.patch("tokens_cli.cli.readers.read_all", return_value=records):
+                rc = cli.main(["export", "--kind", "daily", "--output", str(out_file), "--timezone", "UTC"])
+            self.assertEqual(0, rc)
+            self.assertEqual(orig_out_dir, config.OUT_DIR)
+            self.assertEqual("UTC", config.timezone_name())
+            raw_bytes = out_file.read_bytes()
+            self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"))
+            rows = _parse_export_csv(raw_bytes.decode("utf-8"), expect_bom=True)
+            self.assertEqual(list(export_cli.DAILY_COLUMNS), rows[0])
+            self.assertEqual(2, len(rows))
+
+    def test_cli_export_empty_sources_outputs_header_only_and_exits_zero(self):
+        stdout = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=([], [], [], False)), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main(["export", "--kind", "sessions", "--no-bom"])
+        self.assertEqual(0, rc)
+        rows = _parse_export_csv(stdout.getvalue(), expect_bom=False)
+        self.assertEqual([list(export_cli.SESSION_COLUMNS)], rows)
+
+    def test_cli_export_incomplete_collection_returns_one(self):
+        stderr = io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all",
+                           side_effect=readers.CollectionIncompleteError("claude", "unsafe_file")), \
+                mock.patch("sys.stderr", stderr):
+            rc = cli.main(["export", "--kind", "daily"])
+        self.assertEqual(1, rc)
+        self.assertIn("incomplete", stderr.getvalue())
+
+    def test_cli_export_flag_validation(self):
+        invalid_invocations = [
+            ["export", "--csv", "--jsonl"],
+            ["day", "--kind", "daily"],
+            ["day", "--csv"],
+            ["day", "--jsonl"],
+            ["day", "--no-bom"],
+            ["export", "--kind", "bogus"],
+        ]
+        for argv in invalid_invocations:
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as caught:
+                cli.main(argv)
+            self.assertEqual(2, caught.exception.code)
+
+    def test_export_cli_is_lazy_loaded(self):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            "assert 'tokens_cli.export_cli' not in sys.modules; "
+            "assert 'export_cli' in cli._LAZY_MODULES"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+    def test_docs_include_export_section(self):
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="export"', text)
+                self.assertIn("tokens export", text)
+                self.assertIn("--kind", text)
+                self.assertIn("--jsonl", text)
+                self.assertIn("--no-bom", text)
+
+
+class TopCliTests(unittest.TestCase):
+    """Tests for `tokens top`: ranking, shares, limits, unpriced, midnight slicing, anonymize, JSON, i18n."""
+
+    _RATES = {
+        "model-alpha": [Decimal("10"), Decimal("30"), Decimal("1"), Decimal("12.50"), None],
+        "model-beta": [Decimal("2"), Decimal("10"), Decimal("0.20"), None, None],
+        "model-free": [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+    }
+
+    def setUp(self):
+        self._orig_tz = config.TZ
+        config.TZ = ZoneInfo("UTC")
+
+    def tearDown(self):
+        config.TZ = self._orig_tz
+
+    def _rec(
+        self,
+        *,
+        session="11111111-aaaa-bbbb-cccc-000000000001",
+        native_session=None,
+        source="claude",
+        model="model-alpha",
+        ts="2026-12-11T10:00:00+00:00",
+        date_str=None,
+        cwd="/synthetic/work/my-app",
+        inp=0,
+        outp=0,
+        cache_read=0,
+        cache_write=0,
+        thoughts=0,
+        uncertain=False,
+        extra=None,
+    ):
+        total = inp + outp + cache_read + cache_write + thoughts
+        billing = {
+            "v": 1,
+            "parts": [0, 0, 0, 0, 0] if uncertain else [inp, outp, cache_read, cache_write, thoughts],
+            "uncertain": uncertain,
+        }
+        record = {
+            "source": source,
+            "ts": ts,
+            "date": date_str if date_str is not None else ts[:10],
+            "model": model,
+            "input": inp,
+            "output": outp,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+            "total": total,
+            "session": session,
+            "cwd": cwd,
+            "billing": billing,
+        }
+        if native_session is not None:
+            record["native_session"] = native_session
+        if extra:
+            record.update(extra)
+        return record
+
+    def test_ranking_shares_and_codex_native_session(self):
+        records = [
+            # Session A: 1M input ($10) + 1M cache_read ($1) = $11.00, cache_read 50%
+            self._rec(
+                session="aaaaaaaa-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T14:02:00Z",
+                cwd="/synthetic/projects/billing-core/",
+                inp=1_000_000,
+                cache_read=1_000_000,
+            ),
+            # Session B: 2M input ($20) + 0 cache_read -> $20.00 (rank 1, low cache)
+            self._rec(
+                session="bbbbbbbb-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T09:15:00Z",
+                cwd="/synthetic/projects/quiet-api",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="bbbbbbbb-1111-2222-3333-444444444444",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T10:03:00Z",
+                cwd="/synthetic/projects/quiet-api",
+                inp=1_000_000,
+            ),
+            # Session C (Codex): session=None, native_session set, $9.00, no cwd
+            self._rec(
+                session=None,
+                native_session="cccccccc-rollout-9999",
+                source="codex",
+                model="model-beta",
+                ts="2026-12-11T11:20:00Z",
+                cwd=None,
+                inp=500_000,
+                outp=800_000,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+
+        self.assertEqual(top.TOP_SCHEMA, report["schema"])
+        self.assertEqual(3, report["totals"]["sessions"])
+        self.assertEqual(3, report["totals"]["shown"])
+        self.assertAlmostEqual(40.0, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(1.0, report["totals"]["top_share"], places=6)
+
+        rows = report["sessions"]
+        self.assertEqual(["bbbbbbbb", "aaaaaaaa", "cccccccc"], [r["session"] for r in rows])
+        self.assertEqual([1, 2, 3], [r["rank"] for r in rows])
+
+        self.assertAlmostEqual(20.0, rows[0]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.5, rows[0]["cost_share"], places=6)
+        self.assertEqual("quiet-api", rows[0]["project"])
+        self.assertEqual("09:15–10:03", rows[0]["time_span"])
+        self.assertTrue(rows[0]["low_cache_read"])
+
+        self.assertAlmostEqual(11.0, rows[1]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.275, rows[1]["cost_share"], places=6)
+        self.assertEqual("billing-core", rows[1]["project"])
+        self.assertFalse(rows[1]["low_cache_read"])
+
+        self.assertEqual("codex", rows[2]["source"])
+        self.assertEqual("Codex", rows[2]["source_label"])
+        self.assertAlmostEqual(9.0, rows[2]["cost_usd"], places=6)
+        self.assertAlmostEqual(0.225, rows[2]["cost_share"], places=6)
+        self.assertIsNone(rows[2]["project"])
+
+    def test_uses_real_reference_rates_without_duplicating_prices(self):
+        records = [
+            self._rec(
+                session="realrate-0000-0000-0000-000000000001",
+                source="codex",
+                model="gpt-6.1-sol",
+                ts="2026-12-11T08:00:00Z",
+                inp=500_000,
+                outp=200_000,
+                cache_read=1_000_000,
+            ),
+        ]
+        report = top.build_top(records, today=date(2026, 12, 11))
+        self.assertAlmostEqual(3.10, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(3.10, report["sessions"][0]["cost_usd"], places=6)
+
+    def test_limit_controls_rows_and_top_share(self):
+        records = [
+            self._rec(session=f"sess{i:04d}-ffff", ts=f"2026-12-11T1{i}:00:00Z", inp=cost * 100_000)
+            for i, cost in enumerate((50, 25, 15, 10), 1)
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, limit=2, today=date(2026, 12, 11))
+
+        self.assertEqual(4, report["totals"]["sessions"])
+        self.assertEqual(2, report["totals"]["shown"])
+        self.assertEqual(2, len(report["sessions"]))
+        self.assertAlmostEqual(100.0, report["totals"]["cost_usd"], places=6)
+        self.assertAlmostEqual(75.0, report["totals"]["top_cost_usd"], places=6)
+        self.assertAlmostEqual(0.75, report["totals"]["top_share"], places=6)
+
+        zh = top.format_report(report, lang="zh", color=False)
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("前 2 个会话占今日花费 75%（共 4 个会话）", zh)
+        self.assertIn("Top 2 sessions account for 75% of today's spend (4 sessions total)", en)
+
+    def test_limit_one_english_singular(self):
+        records = [
+            self._rec(session="solo0001-aaaa", ts="2026-12-11T10:00:00Z", inp=1_000_000),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, limit=1, today=date(2026, 12, 11))
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("Top 1 session accounts for 100% of today's spend (1 session total)", en)
+
+    def test_unpriced_tokens_summary_and_missing_component_rate(self):
+        records = [
+            self._rec(
+                session="priced01-aaaa",
+                model="model-alpha",
+                ts="2026-12-11T09:00:00Z",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="unprice1-aaaa",
+                model="mystery-v9-preview",
+                ts="2026-12-11T10:00:00Z",
+                inp=200_000,
+                outp=50_000,
+            ),
+            self._rec(
+                session="unprice2-aaaa",
+                model="model-beta",
+                ts="2026-12-11T11:00:00Z",
+                inp=20_000,
+                cache_write=10_000,
+            ),
+            self._rec(
+                session="priced01-aaaa",
+                model="model-alpha",
+                ts="2026-12-11T11:30:00Z",
+                inp=4_567,
+                uncertain=True,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+
+        self.assertAlmostEqual(10.0, report["totals"]["cost_usd"], places=6)
+        self.assertEqual(284_567, report["totals"]["unpriced_tokens"])
+        self.assertEqual(
+            ["model-alpha", "model-beta", "mystery-v9-preview"],
+            report["totals"]["unpriced_models"],
+        )
+
+        zh = top.format_report(report, lang="zh", color=False)
+        en = top.format_report(report, lang="en", color=False)
+        self.assertIn("另有 284,567 token 未估价", zh)
+        self.assertIn("plus 284,567 unpriced tokens", en)
+        self.assertIn("unprice1", zh)
+        self.assertIn("—", zh)
+
+    def test_cross_midnight_session_sliced_to_selected_range_and_timezone(self):
+        records = [
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-10T23:40:00+08:00",
+                date_str="2026-12-10",
+                inp=1_000_000,
+            ),
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-11T00:05:00+08:00",
+                date_str="2026-12-11",
+                inp=400_000,
+            ),
+            self._rec(
+                session="midnight-session-full-id-9999",
+                ts="2026-12-11T00:35:00+08:00",
+                date_str="2026-12-11",
+                inp=200_000,
+            ),
+        ]
+
+        config.TZ = ZoneInfo("Asia/Shanghai")
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            day11 = top.build_top(records, since="2026-12-11", until="2026-12-11",
+                                  today=date(2026, 12, 11))
+            day10 = top.build_top(records, since="2026-12-10", until="2026-12-10",
+                                  today=date(2026, 12, 11))
+            both = top.build_top(records, since="2026-12-10", until="2026-12-11",
+                                 today=date(2026, 12, 11))
+
+        self.assertAlmostEqual(6.0, day11["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual(600_000, day11["sessions"][0]["tokens"])
+        self.assertEqual("00:05–00:35", day11["sessions"][0]["time_span"])
+
+        self.assertAlmostEqual(10.0, day10["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual(1_000_000, day10["sessions"][0]["tokens"])
+        self.assertEqual("23:40–23:40", day10["sessions"][0]["time_span"])
+
+        self.assertAlmostEqual(16.0, both["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual("12-10 23:40–12-11 00:35", both["sessions"][0]["time_span"])
+        zh_range = top.format_report(both, lang="zh", color=False)
+        self.assertIn("该时段花费", zh_range)
+        self.assertIn("2026-12-10 ~ 2026-12-11", zh_range)
+
+        config.TZ = ZoneInfo("UTC")
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            utc_day10 = top.build_top(records, since="2026-12-10", until="2026-12-10",
+                                      today=date(2026, 12, 11))
+            utc_day11 = top.build_top(records, since="2026-12-11", until="2026-12-11",
+                                      today=date(2026, 12, 11))
+        self.assertAlmostEqual(16.0, utc_day10["sessions"][0]["cost_usd"], places=6)
+        self.assertEqual("15:40–16:35", utc_day10["sessions"][0]["time_span"])
+        self.assertEqual([], utc_day11["sessions"])
+
+    def test_anonymize_and_privacy_boundaries(self):
+        secret_session = "deadbeef-1234-5678-9abc-secret999999"
+        secret_project = "secret-client-repo"
+        secret_cwd = f"/synthetic/alice/private/{secret_project}"
+        canary = "CANARY_CONVERSATION_BODY_NEVER_SHOW"
+        records = [
+            self._rec(
+                session=secret_session,
+                ts="2026-12-11T10:00:00Z",
+                cwd=secret_cwd,
+                inp=1_000_000,
+                extra={"prompt": canary, "title": canary},
+            ),
+            self._rec(
+                session="cafebabe-0000-0000-0000-000000000002",
+                ts="2026-12-11T11:00:00Z",
+                cwd=secret_cwd + "/",
+                inp=500_000,
+            ),
+            self._rec(
+                session="01234567-0000-0000-0000-000000000003",
+                ts="2026-12-11T12:00:00Z",
+                cwd=None,
+                inp=250_000,
+            ),
+        ]
+
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            plain = top.build_top(records, anonymize=False, today=date(2026, 12, 11))
+            anon = top.build_top(records, anonymize=True, today=date(2026, 12, 11))
+
+        plain_json = json.dumps(plain, ensure_ascii=False)
+        plain_term = top.format_report(plain, lang="en", color=False)
+        for blob in (plain_json, plain_term):
+            self.assertIn("deadbeef", blob)
+            self.assertIn(secret_project, blob)
+            self.assertNotIn(secret_session, blob)
+            self.assertNotIn("/synthetic/alice/private", blob)
+            self.assertNotIn(canary, blob)
+
+        self.assertTrue(anon["anonymized"])
+        anon_rows = anon["sessions"]
+        self.assertTrue(anon_rows[0]["project"].startswith("Project-"))
+        self.assertEqual(anon_rows[0]["project"], anon_rows[1]["project"])
+        self.assertIsNone(anon_rows[2]["project"])
+        self.assertTrue(anon_rows[0]["session"].startswith("Session-"))
+        self.assertNotEqual(anon_rows[0]["session"], anon_rows[1]["session"])
+
+        anon_json = json.dumps(anon, ensure_ascii=False)
+        anon_term = top.format_report(anon, lang="zh", color=False)
+        for blob in (anon_json, anon_term):
+            self.assertNotIn(secret_project, blob)
+            self.assertNotIn("deadbeef", blob)
+            self.assertNotIn("cafebabe", blob)
+            self.assertNotIn("/synthetic/alice", blob)
+            self.assertNotIn(canary, blob)
+
+    def test_low_cache_read_color_hint_and_bilingual_empty(self):
+        records = [
+            self._rec(session="lowcache-1111", ts="2026-12-11T10:00:00Z", inp=900_000, cache_read=100_000),
+            self._rec(session="hicache1-2222", ts="2026-12-11T11:00:00Z", inp=100_000, cache_read=900_000),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            report = top.build_top(records, today=date(2026, 12, 11))
+            empty = top.build_top([], today=date(2026, 12, 11))
+
+        colored = top.format_report(report, lang="zh", color=True)
+        self.assertIn(f"{top.YELLOW}", colored)
+        self.assertIn("10.0%", colored)
+        self.assertIn("90.0%", colored)
+
+        plain = top.format_report(report, lang="zh", color=False)
+        self.assertNotIn("\033[", plain)
+
+        self.assertIn("范围内无会话数据", top.format_report(empty, lang="zh", color=False))
+        self.assertIn("No sessions in range", top.format_report(empty, lang="en", color=False))
+
+    def test_json_structure_and_cli_integration(self):
+        records = [
+            self._rec(
+                session="json0001-aaaa-bbbb",
+                source="claude",
+                model="model-alpha",
+                ts="2026-12-11T14:02:00Z",
+                cwd="/synthetic/tokens",
+                inp=500_000,
+                cache_read=1_500_000,
+            ),
+        ]
+        cli._ensure_cli_imports()
+        stdout = io.StringIO()
+        with mock.patch.object(cli.readers, "read_all", return_value=records), \
+                mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES), \
+                mock.patch("sys.stdout", stdout):
+            rc = cli.main([
+                "top", "--source", "claude", "--since", "2026-12-11",
+                "--until", "2026-12-11", "--limit", "5", "--json",
+            ])
+        self.assertEqual(0, rc)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(1, payload["schema"])
+        self.assertEqual(5, payload["limit"])
+        self.assertFalse(payload["anonymized"])
+        self.assertEqual(
+            {"since", "until", "is_today", "timezone"},
+            set(payload["range"].keys()),
+        )
+        self.assertEqual(
+            {
+                "sessions", "shown", "cost_usd", "top_cost_usd", "top_share",
+                "tokens", "cache_read", "cache_read_share",
+                "unpriced_tokens", "unpriced_models",
+            },
+            set(payload["totals"].keys()),
+        )
+        self.assertEqual(1, len(payload["sessions"]))
+        row = payload["sessions"][0]
+        self.assertEqual(
+            {
+                "rank", "session", "source", "source_label", "model", "project",
+                "cost_usd", "cost_share", "tokens", "cache_read",
+                "cache_read_share", "low_cache_read", "unpriced_tokens",
+                "calls", "start", "last", "time_span",
+            },
+            set(row.keys()),
+        )
+        self.assertEqual("json0001", row["session"])
+        self.assertEqual("tokens", row["project"])
+
+    def test_top_supports_relative_dates(self):
+        fixed_now = datetime(2026, 12, 15, 10, 0, 0, tzinfo=ZoneInfo("UTC"))
+        records = [
+            # 2026-12-08: outside --since 7d (2026-12-09..2026-12-15)
+            self._rec(session="tooold01-aaaa", ts="2026-12-08T12:00:00Z", inp=5_000_000),
+            # 2026-12-09: inclusive boundary of --since 7d
+            self._rec(session="inweek01-aaaa", ts="2026-12-09T12:00:00Z", inp=1_000_000),
+            # 2026-12-14: yesterday
+            self._rec(session="yest0001-aaaa", ts="2026-12-14T15:00:00Z", inp=2_000_000),
+            # 2026-12-15: today
+            self._rec(session="today001-aaaa", ts="2026-12-15T08:00:00Z", inp=500_000),
+        ]
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now.astimezone(tz) if tz else fixed_now.replace(tzinfo=None)
+
+        cli._ensure_cli_imports()
+        with mock.patch.object(cli, "datetime", _FrozenDatetime), \
+                mock.patch.object(top, "datetime", _FrozenDatetime), \
+                mock.patch.object(cli.readers, "read_all", return_value=records), \
+                mock.patch("tokens_cli.outcomes._reference_rates", return_value=self._RATES):
+            out_7d = io.StringIO()
+            with mock.patch("sys.stdout", out_7d):
+                rc = cli.main(["top", "--source", "claude", "--since", "7d", "--json"])
+            self.assertEqual(0, rc)
+            payload_7d = json.loads(out_7d.getvalue())
+            self.assertEqual("2026-12-09", payload_7d["range"]["since"])
+            self.assertEqual("2026-12-15", payload_7d["range"]["until"])
+            self.assertFalse(payload_7d["range"]["is_today"])
+            self.assertEqual(
+                ["yest0001", "inweek01", "today001"],
+                [row["session"] for row in payload_7d["sessions"]],
+            )
+
+            out_yest = io.StringIO()
+            with mock.patch("sys.stdout", out_yest):
+                rc = cli.main([
+                    "top", "--source", "claude",
+                    "--since", "yesterday", "--until", "yesterday", "--json",
+                ])
+            self.assertEqual(0, rc)
+            payload_yest = json.loads(out_yest.getvalue())
+            self.assertEqual("2026-12-14", payload_yest["range"]["since"])
+            self.assertEqual("2026-12-14", payload_yest["range"]["until"])
+            self.assertEqual(["yest0001"], [row["session"] for row in payload_yest["sessions"]])
+
+    def test_cli_flag_validation(self):
+        for bad_args in (
+            ["top", "--limit", "0"],
+            ["top", "--limit", "-3"],
+            ["day", "--limit", "5"],
+        ):
+            with self.subTest(args=bad_args), self.assertRaises(SystemExit) as caught:
+                cli.main(bad_args)
+            self.assertEqual(2, caught.exception.code)
+
+    def test_lazy_loading_line_fast_path_does_not_import_top(self):
+        import os
+        import subprocess
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        probe = (
+            "import sys; from tokens_cli import cli; "
+            "assert 'tokens_cli.top' not in sys.modules; "
+            "assert 'top' in cli._LAZY_MODULES"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+    def test_docs_include_top_section(self):
+        for rel in ("docs/cli.html", "docs/zh/cli.html"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertIn('id="top"', text)
+                self.assertIn("<code>top</code>", text)
+                self.assertIn("<code>--limit N</code>", text)
+                self.assertIn("tokens top", text)
 
 
 if __name__ == "__main__":

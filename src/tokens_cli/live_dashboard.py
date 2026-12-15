@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
+from . import alerts, dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
 from . import tasks as tasks_module
 
 
@@ -26,6 +26,12 @@ _SCAN_FAILED_ERROR = (
 _SCAN_THREAD_NAME = "tokens-live-scan"
 _STOP_JOIN_TIMEOUT = 5.0
 _MAX_CLIENT_POLL_SECONDS = 60
+#: Waiting for a client to send a request, never for server-side data.
+REQUEST_TIMEOUT_SECONDS = 10.0
+#: Maximum simultaneously handled connections; excess gets an empty 503.
+MAX_CONCURRENT_CONNECTIONS = 32
+#: Total request-line + header bytes accepted for one request.
+MAX_HEADER_BYTES = 64 * 1024
 TASKBOARD_POLL_SECONDS = 15
 _SCAN_STAGES = ("discovery", "collection", "payload", "encoding")
 _PROGRESS_PUBLISH_SECONDS = 0.25
@@ -149,6 +155,7 @@ class LiveDashboard:
         self._scan_sampled_at = None
         self._restored = False
         self._storage_warning = None
+        self._alerts = []
         self._snapshot_store = snapshot_store if use_cache and not anonymize else None
         # ``_lock`` only guards the atomic publish/read of the small state above.
         # ``_work_lock`` serializes the heavy scan and is taken non-blocking so a
@@ -369,6 +376,13 @@ class LiveDashboard:
                 records = readers.read_all(sources=self.sources, use_cache=self.use_cache,
                                            observer=progress.observe,
                                            collection_report=collection_report)
+                # Opt-in spend alerts (#67).  A failure here must never fail the
+                # scan itself; only aggregate cost fields are used.
+                try:
+                    recent_alerts = alerts.process_scan(
+                        records, datetime.now(timezone.utc))
+                except Exception:
+                    recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
                 payload = dashboard_payload.build_payload(
@@ -438,6 +452,7 @@ class LiveDashboard:
                 self._has_snapshot = True
                 self._restored = False
                 self._storage_warning = None
+                self._alerts = recent_alerts
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
@@ -511,6 +526,7 @@ class LiveDashboard:
                 "revision": self._revision,
                 "restored": self._restored,
                 "storage_warning": self._storage_warning,
+                "alerts": [dict(item) for item in self._alerts],
                 "scan": self._scan_state_locked(),
             }
 
@@ -562,8 +578,39 @@ class LiveDashboardServer(ThreadingHTTPServer):
     def __init__(self, port, dashboard, interval):
         self.dashboard = dashboard
         self.interval = interval
+        self._connections = threading.BoundedSemaphore(
+            max(1, MAX_CONCURRENT_CONNECTIONS))
         super().__init__(("127.0.0.1", port), LiveDashboardHandler)
         dashboard.start(interval)
+
+    def process_request_thread(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            self._send_busy(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
+
+    @staticmethod
+    def _send_busy(request):
+        body = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: 0\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            "Cross-Origin-Resource-Policy: same-origin\r\n"
+            "Content-Security-Policy: frame-ancestors 'none'\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        try:
+            request.settimeout(REQUEST_TIMEOUT_SECONDS)
+            request.sendall(body)
+        except OSError:
+            pass
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -579,15 +626,88 @@ class LiveDashboardServer(ThreadingHTTPServer):
             super().server_close()
 
 
+class _HeaderTooLarge(Exception):
+    pass
+
+
+class _HeaderBudget:
+    """Socket file wrapper counting request-header bytes for one request."""
+
+    def __init__(self, raw, limit):
+        self.raw = raw
+        self.limit = limit
+        self.used = 0
+
+    def reset(self):
+        self.used = 0
+
+    def readline(self, size=-1):
+        if self.limit is not None:
+            remaining = self.limit - self.used
+            if remaining < 0:
+                raise _HeaderTooLarge
+            cap = remaining + 1
+            size = cap if size < 0 else min(size, cap)
+        line = self.raw.readline(size)
+        self.used += len(line)
+        if self.limit is not None and self.used > self.limit:
+            raise _HeaderTooLarge
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
 class LiveDashboardHandler(BaseHTTPRequestHandler):
     server_version = "tokens-live"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+        self._header_budget = _HeaderBudget(self.rfile, MAX_HEADER_BYTES)
+        self.rfile = self._header_budget
+
+    def handle_one_request(self):
+        budget = getattr(self, "_header_budget", None)
+        if budget is not None:
+            budget.reset()
+        try:
+            super().handle_one_request()
+        except _HeaderTooLarge:
+            self.close_connection = True
+            self._send_empty(431)
+
+    def _send_empty(self, status):
+        if not hasattr(self, "requestline"):
+            self.requestline = ""
+        if not hasattr(self, "request_version"):
+            self.request_version = self.protocol_version
+        self.close_connection = True
+        try:
+            self._headers(status, "text/plain; charset=utf-8")
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+            _LOGGER.debug("client disconnected during empty response: %s", type(exc).__name__)
+
+    def send_error(self, code, message=None, explain=None):
+        headers = getattr(self, "headers", None)
+        if headers is not None and not self._allowed_request():
+            self._send_empty(403)
+            return
+        super().send_error(code, message=message, explain=explain)
+
     def _allowed_request(self):
-        expected = f"127.0.0.1:{self.server.server_port}"
-        if self.headers.get("Host") != expected:
+        headers = getattr(self, "headers", None)
+        if headers is None:
             return False
-        origin = self.headers.get("Origin")
+        if (headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return False
+        expected = f"127.0.0.1:{self.server.server_port}"
+        if headers.get("Host") != expected:
+            return False
+        origin = headers.get("Origin")
         return origin is None or origin == f"http://{expected}"
 
     def _headers(self, status, content_type, length=0, etag=None):

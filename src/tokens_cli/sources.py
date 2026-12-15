@@ -91,6 +91,34 @@ BY_NAME = {source.name: source for source in SOURCES}
 NAMES = tuple(source.name for source in SOURCES)
 
 
+def source_roots(source):
+    """Every filesystem root that can make ``source`` discoverable.
+
+    Codex stores live and archived rollouts in sibling directories; either one
+    existing and readable is enough to detect it.
+    """
+    if source.name == "codex":
+        return (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
+    return (source.root(),)
+
+
+def source_presence(source):
+    """Return ``(any_exists, any_readable, roots)`` for one source."""
+    roots = source_roots(source)
+    exists = readable = False
+    for root in roots:
+        if source.root_kind == "file":
+            present = os.path.isfile(root)
+        else:
+            present = os.path.isdir(root)
+        if not present:
+            continue
+        exists = True
+        if os.access(root, os.R_OK):
+            readable = True
+    return exists, readable, roots
+
+
 def detect():
     """Return existing/readable sources and explicit skip reasons.
 
@@ -98,9 +126,7 @@ def detect():
     """
     detected, skipped = [], []
     for source in SOURCES:
-        root = source.root()
-        exists = (os.path.isfile(root) if source.root_kind == "file"
-                  else os.path.isdir(root))
+        exists, readable, _roots = source_presence(source)
         if not exists:
             skipped.append({
                 "name": source.name,
@@ -108,7 +134,7 @@ def detect():
                 "reason": "not_found",
                 "docs_path": source.docs_path,
             })
-        elif not os.access(root, os.R_OK):
+        elif not readable:
             skipped.append({
                 "name": source.name,
                 "label": source.label,
