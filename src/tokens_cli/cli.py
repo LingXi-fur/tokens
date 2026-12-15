@@ -155,7 +155,7 @@ def build_parser():
     parser.add_argument("--html", action="store_true", help="write a static HTML report")
     parser.add_argument("--dashboard", action="store_true", help="write the interactive offline dashboard")
     parser.add_argument("--anonymize", action="store_true",
-                        help="pseudonymize identifiers in dashboard, demo, serve, or top mode")
+                        help="pseudonymize identifiers in dashboard, demo, serve, digest, or top mode")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
     parser.add_argument("--output", metavar="PATH",
                         help="output directory (default: ./out); with digest, a Markdown file")
@@ -605,7 +605,7 @@ def main(argv=None):
 
     if args.range == "top":
         if not selected_sources:
-            _no_records_message(selected_sources)
+            _no_records_message(selected_sources, lang=args.lang)
             return 1
         try:
             records = readers.read_all(sources=selected_sources,
@@ -618,7 +618,7 @@ def main(argv=None):
             )
             return 1
         if not records:
-            _no_records_message(selected_sources)
+            _no_records_message(selected_sources, lang=args.lang)
             return 1
         report = top.build_top(
             records,
