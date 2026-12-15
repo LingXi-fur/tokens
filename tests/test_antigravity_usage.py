@@ -302,6 +302,44 @@ class AntigravityUsageTests(unittest.TestCase):
 
             self.assertEqual(found, [os.path.join(tmp, "a.db")])
 
+    def test_discover_scans_app_and_cli_roots_and_deduplicates_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app")
+            cli_dir = os.path.join(tmp, "cli")
+            os.makedirs(app_dir)
+            os.makedirs(cli_dir)
+            app_db = os.path.join(app_dir, "a.db")
+            cli_db = os.path.join(cli_dir, "b.db")
+            open(app_db, "wb").close()
+            open(cli_db, "wb").close()
+            open(os.path.join(cli_dir, "conversation_summaries.db"), "wb").close()
+
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([app_db, cli_db], antigravity_usage.discover())
+
+            # When CLI_ROOT symlinks to ROOT (or identical files), discover deduplicates.
+            link_dir = os.path.join(tmp, "cli-link")
+            try:
+                os.symlink(app_dir, link_dir, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                link_dir = app_dir
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", link_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([app_db], antigravity_usage.discover())
+
+            # Explicit TOKENS_ANTIGRAVITY_DIR scans ONLY the override directory.
+            override_dir = os.path.join(tmp, "override")
+            os.makedirs(override_dir)
+            override_db = os.path.join(override_dir, "c.db")
+            open(override_db, "wb").close()
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": override_dir}):
+                self.assertEqual([override_db], antigravity_usage.discover())
+
     def test_sql_queries_never_reference_forbidden_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "sqlcheck.db")

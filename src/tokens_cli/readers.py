@@ -1295,12 +1295,19 @@ def _gemini_project_cwd(path):
     """Working directory recorded by Gemini's tmp project folder, or None.
 
     Older Gemini layouts name the folder after sha256(cwd); newer ones use the
-    project name from projects.json.  Only exact, registered mappings count:
-    an unknown folder stays unknown instead of being guessed.
+    project name from projects.json.  Main sessions live at
+    ``<tmp>/<project>/chats/session-*.json[l]`` and subagent sessions at
+    ``<tmp>/<project>/chats/<parentId>/*.jsonl``.  Only exact, registered
+    mappings count: an unknown folder stays unknown instead of being guessed.
     """
     try:
-        folder = os.path.basename(
-            os.path.dirname(os.path.dirname(os.path.abspath(path))))
+        parent = os.path.dirname(os.path.abspath(path))
+        if os.path.basename(parent) == "chats":
+            folder = os.path.basename(os.path.dirname(parent))
+        elif os.path.basename(os.path.dirname(parent)) == "chats":
+            folder = os.path.basename(os.path.dirname(os.path.dirname(parent)))
+        else:
+            folder = os.path.basename(os.path.dirname(parent))
     except (OSError, ValueError):
         return None
     projects = _gemini_projects()
@@ -1318,34 +1325,48 @@ def _gemini_project_cwd(path):
 
 
 def gemini_files():
+    """Discover Gemini CLI main and subagent chat logs (.jsonl and legacy .json).
+
+    Gemini CLI writes main sessions to ``*/chats/session-*.jsonl`` (previously
+    ``session-*.json``) and subagent sessions to ``*/chats/<parentId>/*.jsonl``.
+    Resuming a legacy ``.json`` session migrates its messages into a sibling
+    ``.jsonl`` without deleting the old ``.json`` file, so whenever both exist
+    for the same stem in the same directory we keep only the ``.jsonl`` file.
+    """
     if not os.path.isdir(config.GEMINI_TMP):
         return []
-    return glob.glob(os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.json"))
+    patterns = (
+        os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.jsonl"),
+        os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.json"),
+        os.path.join(config.GEMINI_TMP, "*", "chats", "*", "*.jsonl"),
+        os.path.join(config.GEMINI_TMP, "*", "chats", "*", "*.json"),
+    )
+    jsonl_paths = []
+    json_paths = []
+    seen = set()
+    for pattern in patterns:
+        for path in glob.glob(pattern):
+            if not os.path.isfile(path):
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            if path.lower().endswith(".jsonl"):
+                jsonl_paths.append(path)
+            else:
+                json_paths.append(path)
+    jsonl_keys = {os.path.normcase(os.path.abspath(path)) for path in jsonl_paths}
+    deduped = list(jsonl_paths)
+    for path in json_paths:
+        sibling_jsonl = os.path.splitext(path)[0] + ".jsonl"
+        if os.path.normcase(os.path.abspath(sibling_jsonl)) not in jsonl_keys:
+            deduped.append(path)
+    return sorted(deduped)
 
 
-def gemini_parse_state(path):
-    """Return (records, partial) for one Gemini JSON file.
-
-    A file that is not JSON or has the wrong top-level shape is corrupt; one
-    malformed message only increments ``partial`` and keeps its siblings.
-    """
+def _gemini_extract_records(messages, session, cwd):
     out, partial = [], 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except OSError:
-        raise
-    except (json.JSONDecodeError, RecursionError):
-        raise CorruptSourceFile("gemini") from None
-    if not isinstance(data, dict):
-        raise CorruptSourceFile("gemini")
-    messages = data.get("messages")
-    if messages is None:
-        messages = []
-    if not isinstance(messages, list):
-        raise CorruptSourceFile("gemini")
-    session = data.get("sessionId")
-    cwd = _gemini_project_cwd(path)
     for m in messages:
         if not isinstance(m, dict):
             partial += 1
@@ -1353,7 +1374,9 @@ def gemini_parse_state(path):
         if m.get("type") != "gemini":
             continue
         try:
-            tk = m.get("tokens") or {}
+            tk = m.get("tokens")
+            if tk is None:
+                tk = {}
             if not isinstance(tk, dict):
                 partial += 1
                 continue
@@ -1388,6 +1411,138 @@ def gemini_parse_state(path):
             continue
         out.append(record)
     return out, partial
+
+
+def _gemini_merge_message(messages_by_id, extra_messages, message):
+    """Store one Gemini message, deduplicating re-appended lines by ``id``.
+
+    Gemini CLI's ``ChatRecordingService`` appends the same message ``id`` again
+    when ``recordMessageTokens`` attaches token counts or ``recordToolCalls``
+    updates tool results. Keep the latest record per ``id`` while preserving
+    already-recorded ``tokens``/``model`` if a later line omits them.
+    """
+    msg_id = message.get("id")
+    if isinstance(msg_id, str) and msg_id:
+        prev = messages_by_id.get(msg_id)
+        if prev is not None:
+            merged = dict(message)
+            if merged.get("tokens") is None and isinstance(prev.get("tokens"), dict):
+                merged["tokens"] = prev["tokens"]
+            if not merged.get("model") and prev.get("model"):
+                merged["model"] = prev["model"]
+            messages_by_id[msg_id] = merged
+        else:
+            messages_by_id[msg_id] = message
+    else:
+        extra_messages.append(message)
+
+
+def _gemini_parse_jsonl_state(path):
+    """Parse one Gemini CLI append-only JSONL session log.
+
+    Official format (``chatRecordingService.ts`` / ``chatRecordingTypes.ts``):
+    - initial/partial metadata line: ``{sessionId, projectHash, ...}``
+    - message line: ``{id, timestamp, type, tokens?, model?, ...}`` (re-appended
+      with the same ``id`` when tokens or tool calls update; deduplicated by ``id``)
+    - metadata update line: ``{"$set": {...}}``
+    - patch / rewind lines: ``{"$patch": {...}}`` and ``{"$rewindTo": "<id>"}``
+
+    Rewinds and ``$patch.removeIds`` (also emitted on history compression) do
+    not erase already-recorded usage because those API calls already ran and
+    incurred token cost.
+    """
+    session = None
+    messages_by_id = {}
+    extra_messages = []
+    valid_objects = 0
+    bad_lines = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    bad_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    bad_lines += 1
+                    continue
+                valid_objects += 1
+                if isinstance(rec.get("$rewindTo"), str):
+                    continue
+                if isinstance(rec.get("$patch"), dict):
+                    continue
+                if isinstance(rec.get("id"), str) and "$patch" not in rec:
+                    _gemini_merge_message(messages_by_id, extra_messages, rec)
+                    continue
+                if isinstance(rec.get("$set"), dict):
+                    updates = rec["$set"]
+                    if isinstance(updates.get("sessionId"), str):
+                        session = updates["sessionId"]
+                    set_messages = updates.get("messages")
+                    if isinstance(set_messages, list):
+                        for item in set_messages:
+                            if isinstance(item, dict):
+                                _gemini_merge_message(messages_by_id, extra_messages, item)
+                            else:
+                                bad_lines += 1
+                    elif set_messages is not None:
+                        bad_lines += 1
+                    continue
+                if isinstance(rec.get("sessionId"), str):
+                    session = rec["sessionId"]
+                    inline_messages = rec.get("messages")
+                    if isinstance(inline_messages, list):
+                        for item in inline_messages:
+                            if isinstance(item, dict):
+                                _gemini_merge_message(messages_by_id, extra_messages, item)
+                            else:
+                                bad_lines += 1
+                    elif inline_messages is not None:
+                        bad_lines += 1
+                    continue
+                if rec.get("type") == "gemini":
+                    extra_messages.append(rec)
+    except OSError:
+        raise
+    if valid_objects == 0 and bad_lines > 0:
+        raise CorruptSourceFile("gemini")
+    cwd = _gemini_project_cwd(path)
+    out, partial = _gemini_extract_records(
+        list(messages_by_id.values()) + extra_messages, session, cwd
+    )
+    return out, partial + bad_lines
+
+
+def gemini_parse_state(path):
+    """Return (records, partial) for one Gemini JSON or JSONL session file.
+
+    A file that is not valid JSON/JSONL or has the wrong top-level shape is
+    corrupt; one malformed line or message only increments ``partial`` and
+    keeps its siblings.
+    """
+    if os.fspath(path).lower().endswith(".jsonl"):
+        return _gemini_parse_jsonl_state(path)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except OSError:
+        raise
+    except (json.JSONDecodeError, RecursionError):
+        raise CorruptSourceFile("gemini") from None
+    if not isinstance(data, dict):
+        raise CorruptSourceFile("gemini")
+    messages = data.get("messages")
+    if messages is None:
+        messages = []
+    if not isinstance(messages, list):
+        raise CorruptSourceFile("gemini")
+    session = data.get("sessionId")
+    cwd = _gemini_project_cwd(path)
+    return _gemini_extract_records(messages, session, cwd)
 
 
 def gemini_parse(path):

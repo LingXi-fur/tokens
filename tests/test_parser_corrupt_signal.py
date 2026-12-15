@@ -129,6 +129,82 @@ class ParserCorruptSignalTests(unittest.TestCase):
         self.assertEqual(records, warm)
         self.assertEqual({"skipped": {"gemini": {"partial_records": 2}}}, collection)
 
+    def _gemini_jsonl_file(self, body):
+        root = self.root / "gemini-jsonl"
+        path = root / "p1" / "chats" / "session-1.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        return root, path
+
+    def test_gemini_jsonl_empty_corrupt_and_partial_signals(self):
+        # (a) Header-only JSONL is a clean cacheable empty file.
+        root, path = self._gemini_jsonl_file(
+            (json.dumps({"sessionId": "s", "projectHash": "h"}) + "\n").encode()
+        )
+        with mock.patch.object(config, "GEMINI_TMP", str(root)):
+            collection = {}
+            records = readers.read_all(sources=["gemini"], use_cache=True,
+                                       collection_report=collection)
+        self.assertEqual([], records)
+        self.assertEqual({"skipped": {}}, collection)
+        self.assertIn("gemini::" + str(path), self.cache_entries())
+
+        # (b) Whole-file invalid JSONL raises CorruptSourceFile, is uncached, and retries.
+        self.cache.unlink(missing_ok=True)
+        bad = b'{"sessionId": "s", "broken'
+        good = (
+            json.dumps({"sessionId": "s", "projectHash": "h"}) + "\n" +
+            json.dumps({
+                "id": "m1", "type": "gemini", "model": "synthetic-model",
+                "timestamp": "2026-11-01T00:00:00Z",
+                "tokens": {"input": 3, "output": 4, "cached": 0, "total": 7},
+            }) + "\n"
+        ).encode()
+        size = max(len(bad), len(good))
+        root, path = self._gemini_jsonl_file(bad + b" " * (size - len(bad)))
+        with mock.patch.object(config, "GEMINI_TMP", str(root)):
+            collection = {}
+            records = readers.read_all(sources=["gemini"], use_cache=True,
+                                       collection_report=collection)
+        self.assertEqual([], records)
+        self.assertEqual({"skipped": {"gemini": {"parse_error": 1}}}, collection)
+        self.assertNotIn("gemini::" + str(path), self.cache_entries())
+
+        before = path.stat()
+        path.write_bytes(good + b" " * (size - len(good)))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with mock.patch.object(config, "GEMINI_TMP", str(root)):
+            collection = {}
+            records = readers.read_all(sources=["gemini"], use_cache=True,
+                                       collection_report=collection)
+        self.assertEqual(1, len(records))
+        self.assertEqual({"skipped": {}}, collection)
+        self.assertIn("gemini::" + str(path), self.cache_entries())
+
+        # (c) Usable JSONL with a truncated line and a damaged message keeps good records.
+        self.cache.unlink(missing_ok=True)
+        partial_body = "\n".join([
+            json.dumps({"sessionId": "s", "projectHash": "h"}),
+            json.dumps({
+                "id": "m1", "type": "gemini", "model": "synthetic-model",
+                "timestamp": "2026-11-01T00:00:00Z",
+                "tokens": {"input": 3, "output": 4, "cached": 0, "total": 7},
+            }),
+            json.dumps({
+                "id": "m2", "type": "gemini", "model": "synthetic-model",
+                "timestamp": "2026-11-01T01:00:00Z",
+                "tokens": [1],
+            }),
+            '{"id": "m3", "truncated',
+        ]).encode()
+        root, path = self._gemini_jsonl_file(partial_body)
+        with mock.patch.object(config, "GEMINI_TMP", str(root)):
+            collection = {}
+            records = readers.read_all(sources=["gemini"], use_cache=True,
+                                       collection_report=collection)
+        self.assertEqual(1, len(records))
+        self.assertEqual({"skipped": {"gemini": {"partial_records": 2}}}, collection)
+
     # ---------- OpenCode ----------
 
     def test_opencode_empty_database_is_cacheable_and_reported_clean(self):

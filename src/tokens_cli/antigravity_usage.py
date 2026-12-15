@@ -52,9 +52,29 @@ from urllib.request import url2pathname
 
 from . import config, readers
 
-ROOT = os.environ.get("TOKENS_ANTIGRAVITY_DIR") or os.path.expanduser(
-    "~/.gemini/antigravity/conversations"
-)
+def resolve_default_roots(home: str | None = None) -> tuple[str, str]:
+    """Default Antigravity conversation directories: App/IDE and CLI (`agy`)."""
+    base = os.path.expanduser("~") if home is None else home
+    return (
+        os.path.join(base, ".gemini", "antigravity", "conversations"),
+        os.path.join(base, ".gemini", "antigravity-cli", "conversations"),
+    )
+
+
+def resolve_roots(env=None, home: str | None = None) -> tuple[str, ...]:
+    """Effective Antigravity conversation roots.
+
+    When ``TOKENS_ANTIGRAVITY_DIR`` is set and non-empty, only that directory
+    is scanned; otherwise both the App/IDE and CLI (`agy`) defaults are returned.
+    """
+    env_map = os.environ if env is None else env
+    override = env_map.get("TOKENS_ANTIGRAVITY_DIR")
+    if override:
+        return (override,)
+    return resolve_default_roots(home=home)
+
+
+ROOT, CLI_ROOT = resolve_default_roots()
 
 # Module-level counter for records skipped due to missing/unmatched step timestamps
 # (exposed for future `doctor` diagnostics).
@@ -467,7 +487,7 @@ def _ignored_evidence_prefixes() -> tuple[str, ...]:
     here and a project can still live in a temporary checkout.
     """
     candidates = [
-        _get_root(),
+        *_get_roots(),
         os.path.join(os.path.expanduser("~"), ".gemini"),
     ]
     prefixes: set[str] = set()
@@ -688,23 +708,50 @@ def _parse_gen_row(raw_data: bytes) -> dict | None:
     }
 
 
+def _get_roots() -> tuple[str, ...]:
+    override = os.environ.get("TOKENS_ANTIGRAVITY_DIR")
+    if override:
+        return (override,)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for candidate in (ROOT, CLI_ROOT):
+        if not candidate:
+            continue
+        norm = os.path.normcase(os.path.normpath(candidate))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        roots.append(candidate)
+    return tuple(roots)
+
+
 def _get_root() -> str:
-    return os.environ.get("TOKENS_ANTIGRAVITY_DIR") or ROOT
+    roots = _get_roots()
+    return roots[0] if roots else ROOT
 
 
 def discover() -> list[str]:
-    """List *.db files under the Antigravity conversations directory without opening them."""
-    root = _get_root()
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return []
+    """List *.db files across Antigravity conversation directories without opening them."""
     paths: list[str] = []
-    for name in names:
-        if not name.endswith(".db") or name == "conversation_summaries.db":
+    seen_files: set[str] = set()
+    for root in _get_roots():
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
             continue
-        full = os.path.join(root, name)
-        if os.path.isfile(full):
+        for name in names:
+            if not name.endswith(".db") or name == "conversation_summaries.db":
+                continue
+            full = os.path.join(root, name)
+            if not os.path.isfile(full):
+                continue
+            try:
+                real = os.path.normcase(os.path.realpath(full))
+            except OSError:
+                real = os.path.normcase(os.path.abspath(full))
+            if real in seen_files:
+                continue
+            seen_files.add(real)
             paths.append(full)
     return paths
 

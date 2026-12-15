@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tokens_cli import config, doctor, readers, sources
+from tokens_cli import antigravity_usage, config, doctor, live_snapshot, readers, sources
 
 
 class _PathCase(unittest.TestCase):
@@ -271,6 +271,121 @@ class CodexArchiveDiscoveryTests(unittest.TestCase):
                 detected, skipped = sources.detect()
             self.assertNotIn("codex", [source.name for source in detected])
             self.assertIn("codex", [row["name"] for row in skipped])
+
+
+class AntigravityPathsAndRootsTests(unittest.TestCase):
+    def test_windows_default_paths_have_no_mixed_slashes(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(ntpath, "expanduser", return_value="C:\\Users\\tester"), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            roots = antigravity_usage.resolve_roots()
+        self.assertEqual(
+            (
+                "C:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                "C:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+            ),
+            roots,
+        )
+        for root in roots:
+            self.assertNotIn("/", root)
+
+    def test_posix_defaults_and_override_rules(self):
+        with mock.patch.object(antigravity_usage.os, "path", posixpath):
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(env={}, home="/synthetic/home"),
+            )
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": ""}, home="/synthetic/home"
+                ),
+            )
+            self.assertEqual(
+                ("/synthetic/custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "/synthetic/custom-agy"},
+                    home="/synthetic/home",
+                ),
+            )
+
+    def test_four_root_scenarios_for_discover_detect_doctor_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-source")
+            app_dir = os.path.join(tmp, "antigravity", "conversations")
+            cli_dir = os.path.join(tmp, "antigravity-cli", "conversations")
+            custom_dir = os.path.join(tmp, "custom-ag")
+            os.makedirs(custom_dir)
+            custom_db = os.path.join(custom_dir, "custom.db")
+            with open(custom_db, "wb") as fh:
+                fh.write(b"")
+
+            base_patches = ExitStack()
+            base_patches.enter_context(mock.patch.multiple(
+                config,
+                CLAUDE_PROJECTS=missing,
+                GEMINI_TMP=missing,
+                CODEX_SESSIONS=missing,
+                CODEX_ARCHIVED_SESSIONS=missing,
+                OPENCODE_DB=missing,
+            ))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "ROOT", app_dir))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir))
+
+            with base_patches:
+                # Scenario 1: only antigravity-cli/conversations/*.db exists.
+                os.makedirs(cli_dir)
+                cli_db = os.path.join(cli_dir, "cli-one.db")
+                with open(cli_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([cli_db], antigravity_usage.discover())
+                    detected, skipped = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    self.assertNotIn("antigravity", [r["name"] for r in skipped])
+                    report = doctor.collect(["antigravity"])
+                    row = report["sources"][0]
+                    self.assertTrue(row["exists"])
+                    self.assertEqual(cli_dir, row["root"])
+                    self.assertEqual([app_dir, cli_dir], row["roots"])
+                    self.assertEqual(1, row["files"])
+
+                # Scenario 2: both app and cli exist.
+                os.makedirs(app_dir)
+                app_db = os.path.join(app_dir, "app-one.db")
+                with open(app_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db, cli_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_defaults = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+
+                # Scenario 3: only app exists.
+                os.remove(cli_db)
+                os.rmdir(cli_dir)
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+
+                # Scenario 4: TOKENS_ANTIGRAVITY_DIR set -> scans ONLY custom_dir and changes fingerprint.
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": custom_dir}):
+                    self.assertEqual([custom_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_custom = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+                self.assertNotEqual(fp_defaults, fp_custom)
 
 
 if __name__ == "__main__":
