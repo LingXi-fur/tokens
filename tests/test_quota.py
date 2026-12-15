@@ -452,6 +452,7 @@ class QuotaCollectionTests(unittest.TestCase):
             mock.patch.object(config, "CLAUDE_PROJECTS", str(self.claude_root)),
             mock.patch.object(config, "CODEX_SESSIONS", str(self.codex_root)),
             mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", str(self.codex_archive)),
+            mock.patch.object(config, "OPENCODE_DB", str(self.root / "missing-opencode.db")),
             mock.patch.object(config, "CACHE_DIR", str(self.cache_root)),
             mock.patch.object(quota.readers, "read_all", return_value=[]),
         ]
@@ -480,7 +481,7 @@ class QuotaCollectionTests(unittest.TestCase):
             }},
         ])
         patches = self._patches()
-        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
             report = quota.collect(sources=["claude", "codex", "opencode"],
                                    use_cache=True, now=NOW)
             stdout = io.StringIO()
@@ -493,7 +494,7 @@ class QuotaCollectionTests(unittest.TestCase):
             self.assertNotIn(private, payload)
         self.assertIn("Codex · plus", text)
         self.assertIn("Claude (estimate", text)
-        self.assertIn("OpenCode: no official quota data", text)
+        self.assertIn("OpenCode: no local quota signal", text)
         self.assertEqual("official", report["codex"]["kind"])
         self.assertEqual("estimate", report["claude"]["kind"])
         self.assertEqual("none", report["opencode"]["kind"])
@@ -506,7 +507,7 @@ class QuotaCollectionTests(unittest.TestCase):
                              "resetsAt": int((NOW + timedelta(hours=1)).timestamp())}},
         ])
         patches = self._patches()
-        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
             with mock.patch.object(quota, "_scan_claude_file",
                                    wraps=quota._scan_claude_file) as scanner:
                 quota.collect(sources=["claude"], use_cache=True, now=NOW)
@@ -522,7 +523,7 @@ class QuotaCollectionTests(unittest.TestCase):
                              "resetsAt": int((NOW + timedelta(hours=1)).timestamp())}},
         ])
         patches = self._patches()
-        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
             quota.collect(sources=["claude"], use_cache=True, now=NOW)
             with mock.patch.object(quota, "_save_cache",
                                    wraps=quota._save_cache) as save:
@@ -701,3 +702,483 @@ class QuotaDashboardBlockTests(unittest.TestCase):
         self.assertNotIn("/synthetic/private-project", rendered)
         self.assertNotIn("ses_synthetic_private", rendered)
         self.assertNotIn(SECRET, rendered)
+
+
+class ClaudeOfficialQuotaTests(unittest.TestCase):
+    """Synthetic Claude statusLine rate_limits caching, parsing, expiry, and fallback."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_root = Path(self.tmp.name) / "cache"
+        self.cache_root.mkdir()
+        self.patches = [
+            mock.patch.object(quota.config, "TZ", TZ),
+            mock.patch.object(config, "CACHE_DIR", str(self.cache_root)),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def test_statusline_unix_epoch_and_iso_resets_both_parse_and_cache_privately(self):
+        import stat
+        from tokens_cli import line, live_snapshot
+
+        five_reset = NOW + timedelta(hours=3)
+        week_reset = NOW + timedelta(days=5)
+        raw_epoch = json.dumps({
+            "session_id": "ses_synthetic_secret",
+            "transcript_path": "/synthetic/private/transcript.jsonl",
+            "cwd": "/synthetic/private/repo",
+            "cost": {"total_cost_usd": 1.25},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 34.5, "resets_at": int(five_reset.timestamp())},
+                "seven_day": {"used_percentage": 12.0, "resets_at": week_reset.isoformat()},
+            },
+            "extra_secret": SECRET,
+        })
+        parsed = line.parse_stdin_session(raw_epoch)
+        self.assertIsNotNone(parsed)
+        self.assertIn("rate_limits", parsed)
+        self.assertEqual(34.5, parsed["rate_limits"]["five_hour"]["used_percentage"])
+        self.assertAlmostEqual(five_reset.timestamp(), parsed["rate_limits"]["five_hour"]["resets_at"])
+        self.assertEqual(12.0, parsed["rate_limits"]["seven_day"]["used_percentage"])
+        self.assertAlmostEqual(week_reset.timestamp(), parsed["rate_limits"]["seven_day"]["resets_at"])
+
+        sampled = (NOW - timedelta(minutes=5)).timestamp()
+        saved = line.save_claude_quota_cache(parsed["rate_limits"], observed_at=sampled)
+        self.assertTrue(saved)
+
+        cache_file = self.cache_root / line.CLAUDE_QUOTA_CACHE_NAME
+        self.assertTrue(cache_file.is_file())
+        if os.name == "posix":
+            self.assertEqual(0o600, stat.S_IMODE(cache_file.stat().st_mode))
+        raw_cached = cache_file.read_text(encoding="utf-8")
+        for private in ("ses_synthetic_secret", "/synthetic/private", SECRET, "transcript.jsonl"):
+            self.assertNotIn(private, raw_cached)
+
+        loaded = quota.load_claude_official_cache()
+        self.assertIsNotNone(loaded)
+        direct = [{"at": (NOW - timedelta(minutes=20)).timestamp(), "total": 500}]
+        summary = quota.summarize_claude([], direct, NOW, official_cache=loaded)
+        self.assertEqual("official", summary["kind"])
+        self.assertEqual(2, len(summary["windows"]))
+        w5, w7 = summary["windows"]
+        self.assertEqual("5h", w5["window"])
+        self.assertEqual("current", w5["status"])
+        self.assertEqual(34.5, w5["used_percent"])
+        self.assertTrue(w5["resets_at"].startswith("2026-11-10T21:00"))
+        self.assertTrue(w5["observed_at"].startswith("2026-11-10T17:55"))
+        self.assertEqual("week", w7["window"])
+        self.assertEqual("current", w7["status"])
+        self.assertEqual(12.0, w7["used_percent"])
+
+        # Dashboard snapshot uses official 5h window and passes live_snapshot whitelist.
+        scan = {
+            "claude_events": [],
+            "claude_official": loaded,
+            "codex_snapshots": [],
+            "opencode_events": [],
+            "antigravity": None,
+            "claude_files": 0,
+            "codex_files": 0,
+            "parsed_files": 0,
+        }
+        block = quota.dashboard_snapshot({"claude"}, scan, [], NOW)
+        self.assertIsNotNone(block)
+        self.assertEqual("official", block["claude"]["basis"])
+        self.assertEqual(34.5, block["claude"]["used_percent"])
+        self.assertEqual("current", block["claude"]["status"])
+        self.assertEqual(2, len(block["entries"]))
+        live_snapshot._quota_shape(block, ["claude"], {"name": "Asia/Shanghai"})
+
+    def test_statusline_iso_z_resets_and_missing_fields_are_handled(self):
+        from tokens_cli import line
+
+        # Missing seven_day, missing resets_at on five_hour, plus invalid types.
+        raw = json.dumps({
+            "rate_limits": {
+                "five_hour": {"used_percentage": 48},
+                "seven_day": {"used_percentage": True, "resets_at": "not-a-date"},
+            }
+        })
+        parsed = line.parse_stdin_session(raw)
+        self.assertIsNotNone(parsed)
+        self.assertEqual({"five_hour"}, set(parsed["rate_limits"]))
+        self.assertEqual(48.0, parsed["rate_limits"]["five_hour"]["used_percentage"])
+        self.assertIsNone(parsed["rate_limits"]["five_hour"]["resets_at"])
+
+        # ISO string with Z suffix.
+        raw_z = json.dumps({
+            "rate_limits": {
+                "five_hour": {"used_percentage": 20.0, "resets_at": "2026-11-10T13:00:00Z"},
+            }
+        })
+        parsed_z = line.parse_stdin_session(raw_z)
+        self.assertAlmostEqual(
+            datetime(2026, 11, 10, 21, 0, tzinfo=TZ).timestamp(),
+            parsed_z["rate_limits"]["five_hour"]["resets_at"],
+        )
+
+        # Invalid percentages (negative, string, bool, null) produce no rate_limits.
+        for bad in (-1, "50", False, None, float("nan")):
+            if isinstance(bad, float):
+                # json.dumps(NaN) isn't standard JSON; test _parse_rate_limits directly.
+                self.assertIsNone(line._parse_rate_limits({"five_hour": {"used_percentage": bad}}))
+            else:
+                res = line.parse_stdin_session(json.dumps({"rate_limits": {"five_hour": {"used_percentage": bad}}}))
+                self.assertIsNone(res)
+
+    def test_api_key_user_without_rate_limits_does_not_write_cache_and_falls_back(self):
+        from tokens_cli import line
+
+        for payload in (
+            {"session_id": "ses-api-1", "cost": {"total_cost_usd": 0.42}},
+            {"session_id": "ses-api-2", "rate_limits": None},
+            {"session_id": "ses-api-3", "rate_limits": {}},
+        ):
+            parsed = line.parse_stdin_session(json.dumps(payload))
+            self.assertIsNotNone(parsed)
+            self.assertNotIn("rate_limits", parsed)
+
+        self.assertFalse(line.save_claude_quota_cache(None))
+        self.assertFalse(line.save_claude_quota_cache({}))
+        self.assertFalse((self.cache_root / line.CLAUDE_QUOTA_CACHE_NAME).exists())
+
+        direct = [{"at": (NOW - timedelta(hours=1)).timestamp(), "total": 500}]
+        summary = quota.summarize_claude([], direct, NOW, official_cache=quota.load_claude_official_cache())
+        self.assertEqual("estimate", summary["kind"])
+        self.assertEqual([], summary["windows"])
+
+        report = quota.summarize_sources(["claude"], {"claude_events": [], "claude_official": None},
+                                         [claude_record(NOW - timedelta(hours=1), total=500)], NOW)
+        for lang, marker in (("en", "estimate"), ("zh", "估算")):
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                quota.print_report(report, lang=lang)
+            text = stdout.getvalue()
+            self.assertIn(marker, text)
+            self.assertIn("tokens line --stdin-session", text)
+
+    def test_expired_official_cache_past_reset_and_stale_age(self):
+        from tokens_cli import line
+
+        # 1. five_hour past reset, seven_day still current.
+        line.save_claude_quota_cache(
+            {
+                "five_hour": {"used_percentage": 88.0, "resets_at": (NOW - timedelta(minutes=1)).timestamp()},
+                "seven_day": {"used_percentage": 25.0, "resets_at": (NOW + timedelta(days=3)).timestamp()},
+            },
+            observed_at=(NOW - timedelta(minutes=30)).timestamp(),
+        )
+        loaded = quota.load_claude_official_cache()
+        summary = quota.summarize_claude([], [], NOW, official_cache=loaded)
+        self.assertEqual("official", summary["kind"])
+        w5, w7 = summary["windows"]
+        self.assertEqual("expired", w5["status"])
+        self.assertEqual("past_reset", w5["expired_reason"])
+        self.assertIsNone(w5["used_percent"])
+        self.assertEqual("current", w7["status"])
+        self.assertEqual(25.0, w7["used_percent"])
+
+        # 2. Missing resets_at, but observed_at is older than 5h -> expired as stale.
+        line.save_claude_quota_cache(
+            {"five_hour": {"used_percentage": 55.0, "resets_at": None}},
+            observed_at=(NOW - timedelta(hours=5, minutes=1)).timestamp(),
+        )
+        stale_summary = quota.summarize_claude([], [], NOW, official_cache=quota.load_claude_official_cache())
+        w_stale = stale_summary["windows"][0]
+        self.assertEqual("expired", w_stale["status"])
+        self.assertEqual("stale", w_stale["expired_reason"])
+        self.assertIsNone(w_stale["used_percent"])
+
+        report = quota.summarize_sources(["claude"], {"claude_events": [], "claude_official": quota.load_claude_official_cache()}, [], NOW)
+        for lang, marker in (("en", "expired"), ("zh", "已过期")):
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                quota.print_report(report, lang=lang)
+            self.assertIn(marker, stdout.getvalue())
+
+
+class AntigravityQuotaTests(unittest.TestCase):
+    """Mocked tests for optional `agy usage` CLI integration (never calls real agy)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache_root = Path(self.tmp.name) / "cache"
+        self.cache_root.mkdir()
+        self.patches = [
+            mock.patch.object(quota.config, "TZ", TZ),
+            mock.patch.object(config, "CACHE_DIR", str(self.cache_root)),
+            mock.patch.dict(os.environ, {quota.DISABLE_CLI_ENV: ""}),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def test_agy_json_parsing_timeout_budget_and_five_minute_cache(self):
+        import stat
+        import subprocess
+
+        sample_json = json.dumps({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit",
+                            "window": "5h",
+                            "resetTime": (NOW + timedelta(hours=2)).isoformat(),
+                            "remainingFraction": 0.72,
+                        },
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit",
+                            "window": "weekly",
+                            "resetTime": (NOW - timedelta(minutes=5)).isoformat(),
+                            "remainingFraction": 0.40,
+                        },
+                    ],
+                }
+            ]
+        })
+        completed = subprocess.CompletedProcess(
+            args=["/synthetic/bin/agy", "usage", "--json"],
+            returncode=0, stdout=sample_json, stderr="",
+        )
+        with mock.patch.object(quota.shutil, "which", return_value="/synthetic/bin/agy"), \
+                mock.patch.object(quota.subprocess, "run", return_value=completed) as run_mock:
+            first = quota.collect_antigravity_quota(NOW, use_cache=True)
+            second = quota.collect_antigravity_quota(NOW + timedelta(minutes=2), use_cache=True)
+            expired_cache = quota.collect_antigravity_quota(NOW + timedelta(minutes=6), use_cache=True)
+
+        self.assertEqual(2, run_mock.call_count)
+        for call in run_mock.call_args_list:
+            self.assertLessEqual(call.kwargs["timeout"], 3.0)
+        self.assertEqual("official", first["kind"])
+        self.assertFalse(first["cached"])
+        self.assertEqual(2, len(first["windows"]))
+        self.assertEqual("Gemini Models", first["windows"][0]["group"])
+        self.assertEqual("5h", first["windows"][0]["window"])
+        self.assertEqual(28.0, first["windows"][0]["used_percent"])
+        self.assertEqual("expired", first["windows"][1]["status"])
+        self.assertIsNone(first["windows"][1]["used_percent"])
+
+        self.assertTrue(second["cached"])
+        self.assertFalse(expired_cache["cached"])
+        cache_file = self.cache_root / quota.ANTIGRAVITY_CACHE_NAME
+        self.assertTrue(cache_file.is_file())
+        if os.name == "posix":
+            self.assertEqual(0o600, stat.S_IMODE(cache_file.stat().st_mode))
+
+    def test_agy_text_fallback_when_json_flag_rejected(self):
+        import subprocess
+
+        bad_flag = subprocess.CompletedProcess(
+            args=["/synthetic/bin/agy", "usage", "--json"],
+            returncode=2, stdout="", stderr="unknown flag: --json",
+        )
+        plain = subprocess.CompletedProcess(
+            args=["/synthetic/bin/agy", "usage"],
+            returncode=0,
+            stdout=(
+                "Gemini Models\n"
+                "  Five Hour Limit: 80% remaining  reset 2026-11-10T20:00:00+08:00\n"
+                "  Weekly Limit: 15% used  reset 2026-11-17T08:00:00+08:00\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(quota.shutil, "which", return_value="/synthetic/bin/agy"), \
+                mock.patch.object(quota.subprocess, "run", side_effect=[bad_flag, plain]):
+            res = quota.collect_antigravity_quota(NOW, use_cache=False)
+        self.assertEqual("official", res["kind"])
+        self.assertEqual(2, len(res["windows"]))
+        self.assertEqual(20.0, res["windows"][0]["used_percent"])
+        self.assertEqual("5h", res["windows"][0]["window"])
+        self.assertEqual(15.0, res["windows"][1]["used_percent"])
+        self.assertEqual("week", res["windows"][1]["window"])
+
+    def test_agy_missing_disabled_and_timeout_skip_cleanly(self):
+        import subprocess
+
+        # 1. Missing from PATH
+        with mock.patch.object(quota.shutil, "which", return_value=None), \
+                mock.patch.object(quota.subprocess, "run", side_effect=AssertionError("must not run")):
+            missing = quota.collect_antigravity_quota(NOW, use_cache=False)
+        self.assertEqual("none", missing["kind"])
+        self.assertEqual("agy_cli_not_found", missing["reason"])
+
+        # 2. Disabled via env var
+        with mock.patch.dict(os.environ, {quota.DISABLE_CLI_ENV: "1"}), \
+                mock.patch.object(quota.shutil, "which", side_effect=AssertionError("must not search")), \
+                mock.patch.object(quota.subprocess, "run", side_effect=AssertionError("must not run")):
+            disabled = quota.collect_antigravity_quota(NOW, use_cache=False)
+        self.assertEqual("none", disabled["kind"])
+        self.assertEqual("external_cli_disabled", disabled["reason"])
+
+        # 3. Timeout
+        with mock.patch.object(quota.shutil, "which", return_value="/synthetic/bin/agy"), \
+                mock.patch.object(quota.subprocess, "run",
+                                  side_effect=subprocess.TimeoutExpired(["agy"], 3.0)):
+            timed_out = quota.collect_antigravity_quota(NOW, use_cache=False)
+        self.assertEqual("none", timed_out["kind"])
+        self.assertEqual("agy_cli_timeout", timed_out["reason"])
+
+
+class OpenCodeQuotaTests(unittest.TestCase):
+    """Synthetic SQLite tests for OpenCode local limit-hit event detection."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "opencode.db"
+        self.patches = [
+            mock.patch.object(quota.config, "TZ", TZ),
+            mock.patch.object(config, "OPENCODE_DB", str(self.db_path)),
+            mock.patch.object(config, "CACHE_DIR", str(Path(self.tmp.name) / "cache")),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def test_opencode_v2_db_detects_limit_events_dedupes_and_stays_private(self):
+        import sqlite3
+
+        con = sqlite3.connect(str(self.db_path))
+        con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, time_created INTEGER, data TEXT)")
+        t1 = int((NOW - timedelta(minutes=20)).timestamp() * 1000)
+        t2 = t1 + 500  # sibling retry within 60s without model metadata
+        rows = [
+            ("m1", t1, json.dumps({
+                "model": {"id": "glm-5.3", "providerID": "opencode-go"},
+                "error": {
+                    "type": "provider.go-limit",
+                    "status": 429,
+                    "retryAfterMs": 3600 * 1000,
+                    "message": f"limit reached {SECRET}",
+                    "response": {"body": SECRET},
+                },
+                "text": SECRET,
+            })),
+            ("m2", t2, json.dumps({
+                "error": {
+                    "type": "provider.go-limit",
+                    "status": 429,
+                    "retryAfterMs": 3599 * 1000,
+                    "message": SECRET,
+                },
+            })),
+            ("m3", t1 - 5000, json.dumps({
+                "error": {"type": "provider.transport", "status": 500, "message": SECRET},
+            })),
+        ]
+        con.executemany("INSERT INTO session_message VALUES (?, ?, ?)", rows)
+        con.commit()
+        con.close()
+
+        report = quota.collect(sources=["opencode"], use_cache=True, now=NOW)
+        oc = report["opencode"]
+        self.assertEqual("event", oc["kind"])
+        self.assertTrue(oc["available"])
+        self.assertEqual(1, len(oc["events"]))
+        ev = oc["events"][0]
+        self.assertEqual("opencode-go", ev["provider"])
+        self.assertEqual("provider.go-limit", ev["type"])
+        self.assertIsNotNone(ev["resets_at"])
+        self.assertNotIn(SECRET, json.dumps(report))
+
+        stdout = io.StringIO()
+        with mock.patch("sys.stdout", stdout):
+            quota.print_report(report, lang="zh")
+        text = stdout.getvalue()
+        self.assertIn("撞限事件", text)
+        self.assertIn("opencode-go", text)
+        self.assertNotIn(SECRET, text)
+
+    def test_opencode_empty_db_reports_no_local_signal(self):
+        import sqlite3
+
+        con = sqlite3.connect(str(self.db_path))
+        con.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, time_created INTEGER, data TEXT)")
+        con.commit()
+        con.close()
+
+        report = quota.collect(sources=["opencode"], use_cache=True, now=NOW)
+        self.assertEqual("none", report["opencode"]["kind"])
+        self.assertFalse(report["opencode"]["available"])
+        self.assertEqual("provider_dependent_no_local_quota", report["opencode"]["reason"])
+
+
+class GeminiAndUnifiedQuotaTests(unittest.TestCase):
+    """Gemini no-signal reporting and unified 6-column en/zh output."""
+
+    def setUp(self):
+        self.patcher = mock.patch.object(quota.config, "TZ", TZ)
+        self.patcher.start()
+
+    def tearDown(self):
+        self.patcher.stop()
+
+    def test_gemini_and_unified_entries_output_in_en_and_zh(self):
+        scan = {
+            "claude_events": [],
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=10)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 41.0,
+                        "resets_at": (NOW + timedelta(hours=2)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=10)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW - timedelta(minutes=5), 50, minutes=300, resets=NOW + timedelta(hours=3)),
+            ],
+            "opencode_events": [],
+            "antigravity": {
+                "kind": "none",
+                "available": False,
+                "reason": "agy_cli_not_found",
+                "windows": [],
+                "observed_at": None,
+                "cached": False,
+            },
+            "claude_files": 0,
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        report = quota.summarize_sources(
+            ["claude", "codex", "antigravity", "gemini", "opencode"],
+            scan, [], NOW,
+        )
+        self.assertEqual("none", report["gemini"]["kind"])
+        self.assertEqual("no_local_quota_signal", report["gemini"]["reason"])
+        self.assertEqual(["claude", "codex", "antigravity", "gemini", "opencode"],
+                         [row["source"] for row in report["entries"]])
+
+        for lang, expected_tokens in (
+            ("en", ("Source | Window | Used % | Resets | Signal | Sampled",
+                    "Claude Code", "41%", "official", "Gemini CLI: no local quota signal",
+                    "Antigravity: no local quota signal")),
+            ("zh", ("来源 | 窗口 | 已用 % | 重置时间 | 数据来源 | 采样时间",
+                    "Claude Code", "41%", "官方", "Gemini CLI：该工具没有本地额度信号",
+                    "Antigravity：该工具没有本地额度信号")),
+        ):
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                quota.print_report(report, lang=lang)
+            text = stdout.getvalue()
+            for token in expected_tokens:
+                self.assertIn(token, text)

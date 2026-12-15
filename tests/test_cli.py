@@ -1618,6 +1618,60 @@ class LineCliTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual("tokens: —", proc.stdout.strip())
 
+    def test_stdin_session_caches_rate_limits_without_importing_heavy_modules(self):
+        import os
+        import stat
+        import subprocess
+        import tempfile
+
+        port = self._closed_port()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(SRC)
+            env["HOME"] = tmp
+            env["XDG_CACHE_HOME"] = os.path.join(tmp, ".cache")
+            env["LOCALAPPDATA"] = os.path.join(tmp, "AppData", "Local")
+            probe = (
+                "import sys; from tokens_cli import cli; "
+                f"rc = cli.main(['line', '--port', '{port}', '--lang', 'en', '--stdin-session']); "
+                "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+                "'tokens_cli.live_dashboard', 'tokens_cli.doctor', 'tokens_cli.quota', "
+                "'tokens_cli.config', 'subprocess') "
+                "if m in sys.modules]; "
+                "assert rc == 0 and not heavy, (rc, heavy)"
+            )
+            payload = json.dumps({
+                "session_id": "ses-fast-secret",
+                "transcript_path": "/synthetic/never-read.jsonl",
+                "cost": {"total_cost_usd": 0.5},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 34.0, "resets_at": 1800000000},
+                    "seven_day": {"used_percentage": 12.5, "resets_at": "2027-01-20T00:00:00Z"},
+                },
+            })
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                input=payload,
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertEqual("tokens: —", proc.stdout.strip())
+            if sys.platform == "darwin":
+                cache_file = Path(tmp) / "Library" / "Caches" / "ai-cli-tokens" / "claude-quota-v1.json"
+            elif sys.platform == "win32":
+                cache_file = Path(tmp) / "AppData" / "Local" / "ai-cli-tokens" / "claude-quota-v1.json"
+            else:
+                cache_file = Path(tmp) / ".cache" / "ai-cli-tokens" / "claude-quota-v1.json"
+            self.assertTrue(cache_file.is_file())
+            if os.name == "posix":
+                self.assertEqual(0o600, stat.S_IMODE(cache_file.stat().st_mode))
+            cached_text = cache_file.read_text(encoding="utf-8")
+            self.assertNotIn("ses-fast-secret", cached_text)
+            self.assertNotIn("never-read", cached_text)
+            cached = json.loads(cached_text)
+            self.assertEqual(34.0, cached["windows"]["five_hour"]["used_percentage"])
+            self.assertEqual(12.5, cached["windows"]["seven_day"]["used_percentage"])
+
 
 MACOS_DEFAULT_PLIST_SNAPSHOT = """\
 <?xml version="1.0" encoding="UTF-8"?>
