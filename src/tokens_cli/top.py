@@ -52,8 +52,9 @@ _TEXT = {
         "col_cache": "缓存读",
         "period_today": "今日",
         "period_range": "该时段",
-        "summary": "前 {shown} 个会话占{period}花费 {pct}（共 {total} 个会话）",
-        "summary_zero": "共 {total} 个会话，估算花费 $0.00",
+        "summary_one": "前 {shown} 个会话占{period}花费 {pct}（共 {total} {session_word}）",
+        "summary_many": "前 {shown} 个会话占{period}花费 {pct}（共 {total} {session_word}）",
+        "summary_zero": "共 {total} {session_word}，估算花费 $0.00",
         "unpriced_suffix": "；另有 {tokens} token 未估价",
         "dash": "—",
     },
@@ -76,7 +77,7 @@ _TEXT = {
         "col_cache": "Cache",
         "period_today": "today's",
         "period_range": "period",
-        "summary_one": "Top 1 session accounts for {pct} of {period} spend ({total} {session_word} total)",
+        "summary_one": "Top {shown} session accounts for {pct} of {period} spend ({total} {session_word} total)",
         "summary_many": "Top {shown} sessions account for {pct} of {period} spend ({total} {session_word} total)",
         "summary_zero": "{total} {session_word} total, $0.00 estimated spend",
         "unpriced_suffix": "; plus {tokens} unpriced tokens",
@@ -437,6 +438,12 @@ def _fmt_tokens(n):
     return str(n)
 
 
+def _session_word(lang, count):
+    if lang == "zh":
+        return "个会话"
+    return "session" if count == 1 else "sessions"
+
+
 def _fmt_summary_pct(share):
     pct = share * 100
     if 0 < pct < 1:
@@ -559,25 +566,17 @@ def format_report(report, lang="zh", color=None):
     shown = totals["shown"]
     if totals["cost_usd"] > 0:
         pct = _fmt_summary_pct(totals["top_share"])
-        if lang == "zh":
-            summary = text["summary"].format(
-                shown=shown, period=period, pct=pct, total=total_sessions,
-            )
-        else:
-            session_word = "session" if total_sessions == 1 else "sessions"
-            template = text["summary_one"] if shown == 1 else text["summary_many"]
-            summary = template.format(
-                shown=shown, period=period, pct=pct,
-                total=total_sessions, session_word=session_word,
-            )
+        # zh has no plural forms; both keys share one template so the i18n parity gate holds.
+        session_word = _session_word(lang, total_sessions)
+        template = text["summary_one"] if shown == 1 else text["summary_many"]
+        summary = template.format(
+            shown=shown, period=period, pct=pct,
+            total=total_sessions, session_word=session_word,
+        )
     else:
-        if lang == "zh":
-            summary = text["summary_zero"].format(total=total_sessions)
-        else:
-            session_word = "session" if total_sessions == 1 else "sessions"
-            summary = text["summary_zero"].format(
-                total=total_sessions, session_word=session_word,
-            )
+        summary = text["summary_zero"].format(
+            total=total_sessions, session_word=_session_word(lang, total_sessions),
+        )
 
     if totals["unpriced_tokens"] > 0:
         summary += text["unpriced_suffix"].format(
