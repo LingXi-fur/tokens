@@ -11,16 +11,17 @@ be priced, so the doctor report and the cost ledger can never disagree about
 what is unpriced.  It never sees message bodies: only source, model, date and
 token totals leave the reader.
 """
+import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from . import alerts, aggregate, config, outcomes, readers, sources as source_registry
+from . import alerts, aggregate, config, outcomes, quota, readers, sources as source_registry
 
 BASIS_HEX_ALIAS = "hex_alias"
 BASIS_LOGGED = "logged"
@@ -61,6 +62,93 @@ def _active_root(source, roots):
     return first_existing if first_existing is not None else source.root()
 
 
+_CLAUDE_QUOTA_TEXT = {
+    "en": {
+        "label": "Claude quota signal",
+        "connected": "connected (sampled {observed})",
+        "waiting": ("configured, waiting for data (no fresh cache; "
+                    "open a Claude Code session)"),
+        "not_configured": "not configured",
+        "example": ('    add to ~/.claude/settings.json: "statusLine": '
+                    '{"type":"command","command":"tokens line --stdin-session"} '
+                    "(see docs/cli.html#line)"),
+    },
+    "zh": {
+        "label": "Claude 官方额度信号",
+        "connected": "已接通（采样时间 {observed}）",
+        "waiting": "已配置但还没收到（缓存不存在或已过期；打开一次 Claude Code 会话即可）",
+        "not_configured": "未配置",
+        "example": ('    在 ~/.claude/settings.json 中加入：'
+                    '"statusLine": {"type":"command","command":"tokens line --stdin-session"} '
+                    "（见 docs/zh/cli.html#line）"),
+    },
+}
+
+
+def claude_settings_path():
+    """Status-line settings live next to Claude's projects directory."""
+    return os.path.join(os.path.dirname(config.CLAUDE_PROJECTS), "settings.json")
+
+
+def _statusline_commands(settings):
+    value = settings.get("statusLine") if isinstance(settings, dict) else None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        command = value.get("command")
+        return [command] if isinstance(command, str) else []
+    return []
+
+
+def claude_quota_signal(now=None):
+    """Read-only check of the Claude Code statusLine -> official quota path.
+
+    Never writes settings.json.  Cache freshness is decided by quota's own
+    ``summarize_claude_official`` so doctor and quota cannot disagree.
+    """
+    now = now or datetime.now(timezone.utc)
+    path = claude_settings_path()
+    settings_status = "ok"
+    configured = False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except FileNotFoundError:
+        settings_status, settings = "missing", None
+    except OSError:
+        settings_status, settings = "unreadable", None
+    except (ValueError, RecursionError):
+        settings_status, settings = "invalid_json", None
+    if settings_status == "ok" and not isinstance(settings, dict):
+        settings_status = "invalid"
+    if settings_status == "ok":
+        configured = any("tokens line" in command and "--stdin-session" in command
+                         for command in _statusline_commands(settings))
+
+    cache = quota.load_claude_official_cache(cache_dir=config.CACHE_DIR)
+    windows = (quota.summarize_claude_official(cache, now)
+               if isinstance(cache, dict) else [])
+    current = [window for window in windows if window.get("status") == "current"]
+    observed_at = None
+    if current:
+        observed_at = max(
+            (window.get("observed_at") for window in current
+             if isinstance(window.get("observed_at"), str)),
+            default=None,
+        )
+        state = "connected"
+    elif configured:
+        state = "configured_waiting"
+    else:
+        state = "not_configured"
+    return {
+        "state": state,
+        "settings_status": settings_status,
+        "configured": configured,
+        "observed_at": observed_at,
+    }
+
+
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
@@ -97,6 +185,7 @@ def collect(sources=None):
         "cache": config.CACHE_FILE,
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
         "alerts": alerts.doctor_status(),
+        "claude_quota_signal": claude_quota_signal(),
         "sources": source_rows,
         "discovery": _discovery_rows(),
     }
@@ -1203,6 +1292,19 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
               f"minimum ${alert_state['minimum_usd']:,.2f})")
     else:
         print("  Alerts:   off (set TOKENS_ALERTS=1 to enable)")
+    signal = report.get("claude_quota_signal") or claude_quota_signal()
+    signal_text = _CLAUDE_QUOTA_TEXT.get(lang, _CLAUDE_QUOTA_TEXT["en"])
+    signal_state = signal.get("state")
+    if signal_state == "connected":
+        detail = signal_text["connected"].format(
+            observed=signal.get("observed_at") or "—")
+    elif signal_state == "configured_waiting":
+        detail = signal_text["waiting"]
+    else:
+        detail = signal_text["not_configured"]
+    print(f"  {signal_text['label']}: {detail}")
+    if signal_state == "not_configured":
+        print(signal_text["example"])
     print("  Sources:")
     for row in report["sources"]:
         if row.get("error"):
