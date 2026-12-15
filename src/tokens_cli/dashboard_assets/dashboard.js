@@ -1572,8 +1572,8 @@ function renderBar(){
   const trendTarget=target=>target?.closest?.('.barstack,.bar-hit'),periodFromTarget=target=>trendTarget(target)?.dataset.period||null,indexFromTarget=target=>{const el=trendTarget(target);if(!el)return -1;if(el.dataset.index!=null)return Number(el.dataset.index);return rows.findIndex(row=>row.period===el.dataset.period);};
   const sharedTitle=dense?box.querySelector('#bar-shared-title'):null;
   box.onpointerover=dense&&sharedTitle?e=>{
-    const el=trendTarget(e.target);if(!el)return;
-    const idx=indexFromTarget(el);if(idx<0||idx>=rows.length)return;
+    const el=trendTarget(e.target);if(!el){sharedTitle.textContent='';return;}
+    const idx=indexFromTarget(el);if(idx<0||idx>=rows.length){sharedTitle.textContent='';return;}
     const row=rows[idx];
     const seg=e.target?.closest?.('.seg');
     if(seg){
