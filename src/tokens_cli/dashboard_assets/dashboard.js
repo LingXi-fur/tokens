@@ -1406,9 +1406,16 @@ function trendPreviewCopy(row){
 }
 function scrubRow(){return scrubState.index<0?null:selectedRows(true)[scrubState.index]||null;}
 function renderScrubPreview(announce=false){
-  const rows=selectedRows(true),row=scrubRow(),stacks=[...document.querySelectorAll('#bar .barstack')],previewPeriod=row?.period||null;
-  stacks.forEach((el,index)=>{const preview=index===scrubState.index;el.classList.toggle('scrub-preview',preview);el.classList.toggle('scrub-away',!!row&&!preview);if(preview)el.setAttribute('aria-current','true');else el.removeAttribute('aria-current');});
-  document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>tr.classList.toggle('row-linked',tr.dataset.period===previewPeriod));
+  const rows=selectedRows(true),row=scrubRow(),previewPeriod=row?.period||null;
+  if(row){
+    const stacks=document.querySelectorAll('#bar .barstack');
+    stacks.forEach((el,index)=>{const preview=index===scrubState.index;el.classList.toggle('scrub-preview',preview);el.classList.toggle('scrub-away',!preview);if(preview)el.setAttribute('aria-current','true');else el.removeAttribute('aria-current');});
+    document.querySelectorAll('#tbody tr.row-linked').forEach(tr=>{if(tr.dataset.period!==previewPeriod)tr.classList.remove('row-linked');});
+    document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>{if(tr.dataset.period===previewPeriod)tr.classList.add('row-linked');});
+  }else{
+    document.querySelectorAll('#bar .barstack.scrub-preview,#bar .barstack.scrub-away,#bar .barstack[aria-current]').forEach(el=>{el.classList.remove('scrub-preview','scrub-away');el.removeAttribute('aria-current');});
+    document.querySelectorAll('#tbody tr.row-linked').forEach(tr=>tr.classList.remove('row-linked'));
+  }
   const readout=document.getElementById('trend-readout');
   const hint=document.getElementById('bar-hint'),status=document.getElementById('scrub-status'),probe=document.getElementById('time-probe');
   if(row){const copy=trendPreviewCopy(row),action=intervalState.active?' · Enter / Space / 点击选择区间':' · Enter / Space / 点击提交';hint.textContent=copy+action;if(readout)readout.textContent=copy;status.textContent=announce?'预览 '+copy+(intervalState.active?'。按提示选择 A/B 周期。':'。提交后进入时光探针。'):'';probe.classList.add('scrubbing');probe.dataset.scrubPeriod=previewPeriod;document.getElementById('probe-copy').innerHTML='<b>正在预览 '+esc(fmtLabel(row.period,state.gran))+'</b> · '+human(row.total)+(intervalState.active?' tk · 点柱或按 Enter 选择时段':' tk · 松开仍为预览，点击或按 Enter 提交');const pulse=document.getElementById('status-pulse'),pulseText=document.getElementById('status-text');pulse.classList.remove('warming','steady','cooling');pulse.classList.add('scrub-preview');pulseText.textContent='预览 '+fmtLabel(row.period,state.gran);pulse.title=copy+' · 尚未提交';}
@@ -1416,7 +1423,7 @@ function renderScrubPreview(announce=false){
 }
 function setScrubPreview(index,source='pointer',focus=false,announce=false){
   if(tableFocus.suppressPreview)return false;
-  const rows=selectedRows(true);if(!rows.length)return false;index=Math.max(0,Math.min(rows.length-1,Number(index)||0));const changed=scrubState.index!==index||scrubState.source!==source;scrubState.index=index;scrubState.period=rows[index].period;scrubState.source=source;barCursor=index;document.querySelectorAll('#bar .barstack').forEach((el,i)=>el.setAttribute('tabindex',i===index?'0':'-1'));renderScrubPreview(announce&&changed);if(focus)document.querySelector('#bar .barstack[data-index="'+index+'"]')?.focus({preventScroll:true});return changed;
+  const rows=selectedRows(true);if(!rows.length)return false;index=Math.max(0,Math.min(rows.length-1,Number(index)||0));const changed=scrubState.index!==index||scrubState.source!==source;scrubState.index=index;scrubState.period=rows[index].period;scrubState.source=source;barCursor=index;document.querySelectorAll('#bar .barstack[tabindex="0"]').forEach(el=>el.setAttribute('tabindex','-1'));const activeStack=document.querySelector('#bar .barstack[data-index="'+index+'"]');if(activeStack)activeStack.setAttribute('tabindex','0');renderScrubPreview(announce&&changed);if(focus)activeStack?.focus({preventScroll:true});return changed;
 }
 function clearScrub(reason='',announce=false){
   const had=!!scrubState.period;if(scrubState.raf){cancelAnimationFrame(scrubState.raf);scrubState.raf=0;}scrubState.pendingIndex=null;scrubState.period=null;scrubState.index=-1;scrubState.source=null;scrubState.pointerId=null;scrubState.intent=null;scrubState.dragged=false;renderScrubPreview(false);if(had)renderStatusPulse();if(announce&&reason)document.getElementById('scrub-status').textContent=reason;
@@ -1456,7 +1463,8 @@ function renderBar(){
   const W=1040,H=340,padL=56,padR=18,padT=34;
   const plotW=W-padL-padR;
   const n=Math.max(1,rows.length), step=plotW/n;
-  // 每根柱都标日期：少→横排，中→斜排(-45)，密→竖排(-90)，永不抽稀、不重叠
+  // 每根柱都标日期：少→横排，中→斜排(-45)，密→竖排(-90)；超长序列(>180)抽稀不可见 x 轴标签并改用共享 tooltip，避免 SVG DOM 爆炸
+  const dense=rows.length>180;
   const ang = n<=10 ? 0 : step>=26 ? -45 : -90;
   const labelPad = ang===0 ? 40 : ang===-90 ? 48 : 56;
   const railH=moments.length?20:0,padB=labelPad+railH;
@@ -1470,6 +1478,7 @@ function renderBar(){
   const bw=Math.max(3,Math.min(40,step*0.46));
   const showVal = n<=12;
   const p=['<svg viewBox="0 0 '+W+' '+H+'" class="chart" preserveAspectRatio="xMidYMid meet">'];
+  if(dense) p.push('<title id="bar-shared-title"></title>');
   for(let i=0;i<=4;i++){
     const frac=i/4, y=padT+plotH*(1-frac), val=Math.round(vmax*frac);
     p.push('<line class="grid-l" x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+y.toFixed(1)+'"/>');
@@ -1482,15 +1491,18 @@ function renderBar(){
   const mean=sumList(_vals)/_vals.length;
   const markedPeak=peakPeriod();
   const peakI=rows.findIndex(row=>row.period===markedPeak);
+  const activeModels=effectiveActiveModelSet();
+  const labelStride=dense?Math.max(1,Math.ceil(rows.length/Math.max(2,Math.floor(plotW/48)))):1;
+  let lastLabelI=-1;
   rows.forEach((r,i)=>{
     const x=padL+step*i+(step-bw)/2;
     p.push('<rect class="bar-track" x="'+x.toFixed(1)+'" y="'+padT.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+plotH.toFixed(1)+'" rx="4"/>');
     if(compareActive()&&i>0){
       const pv=rows[i-1].total, gh=(pv/vmax)*plotH, gy=padT+plotH-gh;
-      p.push('<rect class="ghostbar" x="'+(x-3).toFixed(1)+'" y="'+gy.toFixed(1)+'" width="'+(bw+6).toFixed(1)+'" height="'+gh.toFixed(1)+'" rx="5"><title>'+(en?'Prior period ':'上一期 ')+esc(rows[i-1].period)+' · '+fmt(pv)+' tk</title></rect>');
+      p.push('<rect class="ghostbar" x="'+(x-3).toFixed(1)+'" y="'+gy.toFixed(1)+'" width="'+(bw+6).toFixed(1)+'" height="'+gh.toFixed(1)+'" rx="5"'+(dense?'/>':('><title>'+(en?'Prior period ':'上一期 ')+esc(rows[i-1].period)+' · '+fmt(pv)+' tk</title></rect>')));
     }
     let segs=''; let y0=padT+plotH;
-    effectiveActiveModelSet().forEach(m=>{ const v=r.models[m]||0; if(v<=0) return;
+    activeModels.forEach(m=>{ const v=r.models[m]||0; if(v<=0) return;
       if(m==='other'){
         const {named,residual}=otherSubBreakdownForPeriod(r.period,state.gran,v,true);
         const parts=[...named.map(([name,val])=>({name,val,isResidual:false}))];
@@ -1501,9 +1513,13 @@ function renderBar(){
           parts.forEach((part,idx)=>{
             const partH=Math.max(0.8,(part.val/v)*availH);
             const py=curY-partH;
-            const sources=part.isResidual?[]:otherModelSources(part.name);
-            const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
-            segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"><title>'+esc(r.period)+' · '+esc(part.name+srcLabel)+': '+fmt(part.val)+' ('+pct(part.val,r.total)+')</title></rect>';
+            if(dense){
+              segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"/>';
+            }else{
+              const sources=part.isResidual?[]:otherModelSources(part.name);
+              const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
+              segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"><title>'+esc(r.period)+' · '+esc(part.name+srcLabel)+': '+fmt(part.val)+' ('+pct(part.val,r.total)+')</title></rect>';
+            }
             curY=py-(idx<parts.length-1?gap:0);
           });
           y0-=fullH;
@@ -1511,7 +1527,7 @@ function renderBar(){
         }
       }
       const h=(v/vmax)*plotH, y=y0-h;
-      segs+='<rect class="seg model-mark" data-model="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),v,'trend',false)+' x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+modelColor(m)+'"><title>'+esc(r.period)+' · '+esc(pretty(m))+': '+fmt(v)+' ('+pct(v,r.total)+')</title></rect>';
+      segs+='<rect class="seg model-mark" data-model="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),v,'trend',false)+' x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+modelColor(m)+'"'+(dense?'/>':('><title>'+esc(r.period)+' · '+esc(pretty(m))+': '+fmt(v)+' ('+pct(v,r.total)+')</title></rect>'));
       y0-=h;
     });
     const barTop=padT+plotH-r.total/vmax*plotH;
@@ -1534,12 +1550,16 @@ function renderBar(){
     }
     const lx=padL+step*i+step/2;
     const moment=momentByPeriod[r.period];
-    let ly, anchor, tr;
-    if(ang===0){ ly=H-labelPad+18; anchor='middle'; tr=''; }
-    else if(ang===-45){ ly=H-labelPad+30; anchor='end'; tr='transform="rotate(-45 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
-    else { ly=H-8; anchor='start'; tr='transform="rotate(-90 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
-    p.push('<text x="'+lx.toFixed(1)+'" y="'+ly.toFixed(1)+'" text-anchor="'+anchor+'" class="xlabel" '+tr+'>'+esc(fmtLabel(r.period,state.gran))+'</text>');
-    p.push('<rect class="bar-hit" data-period="'+esc(r.period)+'" data-index="'+i+'" x="'+(padL+step*i).toFixed(1)+'" y="'+padT+'" width="'+step.toFixed(1)+'" height="'+(plotH+padB).toFixed(1)+'"><title>'+(en?'Click to inspect ':'点击提交回看 ')+esc(r.period)+'</title></rect>');
+    const showXLabel=!dense||i%labelStride===0||(i===rows.length-1&&(i-lastLabelI)*step>=24);
+    if(showXLabel){
+      lastLabelI=i;
+      let ly, anchor, tr;
+      if(ang===0){ ly=H-labelPad+18; anchor='middle'; tr=''; }
+      else if(ang===-45){ ly=H-labelPad+30; anchor='end'; tr='transform="rotate(-45 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
+      else { ly=H-8; anchor='start'; tr='transform="rotate(-90 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
+      p.push('<text x="'+lx.toFixed(1)+'" y="'+ly.toFixed(1)+'" text-anchor="'+anchor+'" class="xlabel" '+tr+'>'+esc(fmtLabel(r.period,state.gran))+'</text>');
+    }
+    p.push('<rect class="bar-hit" data-period="'+esc(r.period)+'" data-index="'+i+'" x="'+(padL+step*i).toFixed(1)+'" y="'+padT+'" width="'+step.toFixed(1)+'" height="'+(plotH+padB).toFixed(1)+'"'+(dense?'/>':('><title>'+(en?'Click to inspect ':'点击提交回看 ')+esc(r.period)+'</title></rect>')));
     if(moment){const mi=moments.indexOf(moment),hitW=Math.min(step,44),hitX=lx-hitW/2; p.push('<rect class="moment-target" data-moment-day="'+esc(moment.day)+'" x="'+hitX.toFixed(1)+'" y="'+(padT+plotH).toFixed(1)+'" width="'+hitW.toFixed(1)+'" height="20" rx="6"/><g class="moment-marker'+(moment.events.length>1?' merged':'')+'" data-i18n-skip data-moment-period="'+esc(r.period)+'" data-moment-day="'+esc(moment.day)+'" tabindex="'+(mi===Math.min(momentCursor,moments.length-1)?'0':'-1')+'" '+(en?'role="button" aria-label="Data moment, '+esc(moment.label)+'; press Enter to inspect '+esc(moment.day)+'"':'role="button" aria-label="数据时刻，'+esc(moment.label)+'，按 Enter 回看 '+esc(moment.day)+'"')+'><line x1="'+lx.toFixed(1)+'" y1="'+(padT+plotH+4).toFixed(1)+'" x2="'+lx.toFixed(1)+'" y2="'+(padT+plotH+12).toFixed(1)+'"/><circle cx="'+lx.toFixed(1)+'" cy="'+(padT+plotH+8).toFixed(1)+'" r="'+(moment.events.length>1?'4':'3')+'"><title>'+esc(moment.description)+'</title></circle></g>');}
   });
   if(rows.length>1 && mean>0){
@@ -1550,6 +1570,33 @@ function renderBar(){
   p.push('</svg>');
   const box=document.getElementById('bar');box.innerHTML=p.join('');renderScrubPreview(false);
   const trendTarget=target=>target?.closest?.('.barstack,.bar-hit'),periodFromTarget=target=>trendTarget(target)?.dataset.period||null,indexFromTarget=target=>{const el=trendTarget(target);if(!el)return -1;if(el.dataset.index!=null)return Number(el.dataset.index);return rows.findIndex(row=>row.period===el.dataset.period);};
+  const sharedTitle=dense?box.querySelector('#bar-shared-title'):null;
+  box.onpointerover=dense&&sharedTitle?e=>{
+    const el=trendTarget(e.target);if(!el)return;
+    const idx=indexFromTarget(el);if(idx<0||idx>=rows.length)return;
+    const row=rows[idx];
+    const seg=e.target?.closest?.('.seg');
+    if(seg){
+      const m=seg.dataset.model,otherName=seg.dataset.otherModel;
+      if(m==='other'&&otherName){
+        const val=Number(seg.dataset.signalValue||0);
+        const sources=otherModelSources(otherName);
+        const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
+        sharedTitle.textContent=row.period+' · '+otherName+srcLabel+': '+fmt(val)+' ('+pct(val,row.total)+')';
+        return;
+      }
+      if(m){
+        const val=row.models[m]||0;
+        sharedTitle.textContent=row.period+' · '+pretty(m)+': '+fmt(val)+' ('+pct(val,row.total)+')';
+        return;
+      }
+    }
+    const dom=topModelOf(row.models);
+    sharedTitle.textContent=en
+      ?(fmtLabel(row.period,state.gran)+' · '+fmt(row.total)+' Tokens'+(dom?' · Top '+pretty(dom[0])+' '+pct(dom[1],row.total):''))
+      :(fmtLabel(row.period,state.gran)+' · '+fmt(row.total)+' Token'+(dom?' · 主力 '+pretty(dom[0])+' '+pct(dom[1],row.total):''));
+  }:null;
+  box.onpointerout=dense&&sharedTitle?e=>{if(!box.contains(e.relatedTarget))sharedTitle.textContent='';}:null;
   box.onfocusin=e=>{const stack=e.target.closest('.barstack');if(stack)setScrubPreview(Number(stack.dataset.index||0),'keyboard',false,true);};
   box.onfocusout=e=>{if(e.relatedTarget&&!box.contains(e.relatedTarget))clearScrub('预览已清除',true);};
   box.onkeydown=e=>{const stack=e.target.closest('.barstack');if(!stack)return;const current=scrubState.index>=0?scrubState.index:Number(stack.dataset.index||0);if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();setScrubPreview(current+(e.key==='ArrowRight'?1:-1),'keyboard',true,true);}else if(e.key==='Home'||e.key==='End'){e.preventDefault();setScrubPreview(e.key==='Home'?0:rows.length-1,'keyboard',true,true);}else if((e.key==='p'||e.key==='P')&&stack.dataset.period===peakPeriod()){e.preventDefault();openPeakProfile(stack.dataset.period,stack);}else if(e.key==='Enter'||e.key===' '){e.preventDefault();const period=scrubState.source==='keyboard'?scrubState.period||stack.dataset.period:stack.dataset.period;if(intervalState.active)chooseInterval(period);else commitScrub(period,true);}};
@@ -1730,12 +1777,51 @@ tableBody.addEventListener('keydown',event=>{
   }else return;
   event.preventDefault();tableFocus.suppressPreview=false;rows[next].focus();
 });
+let tableRenderMeta={byPeriod:new Map(),cols:[],hasOtherCol:false,hasOtherSubs:false,shares:{}};
+function buildTableRowDetailHTML(r,cols,hasOtherCol,hasOtherSubs,share,en){
+  const otherBreakdown=(hasOtherCol&&r.models.other)?otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true):{named:[],residual:0};
+  const detailItems=[];
+  cols.forEach(m=>{
+    if(m==='other'&&hasOtherSubs){
+      otherBreakdown.named.forEach(([name,val])=>{
+        const srcs=otherModelSources(name);
+        detailItems.push('<div class="dl-item-detail"><dt>'+esc(name+(srcs.length?' ('+srcs.join(', ')+')':''))+'</dt><dd>'+fmt(val)+'</dd></div>');
+      });
+      if(otherBreakdown.residual>0)detailItems.push('<div class="dl-item-detail"><dt>'+esc(en?'Unidentified remainder':'未识别的剩余量')+'</dt><dd>'+fmt(otherBreakdown.residual)+'</dd></div>');
+      return;
+    }
+    detailItems.push('<div class="dl-item-detail"><dt>'+esc(pretty(m))+'</dt><dd>'+(r.models[m]?fmt(r.models[m]):'—')+'</dd></div>');
+  });
+  return '<dl class="dl-grid"><div class="dl-item-detail"><dt>'+(en?'Cache share':'缓存占比')+'</dt><dd>'+(share?(share.cache*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Output share':'输出占比')+'</dt><dd>'+(share?(share.output*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Calls':'调用')+'</dt><dd>'+fmt(r.calls)+'</dd></div>'+detailItems.join('')+'</dl>';
+}
 tableBody.addEventListener('click',event=>{
   const button=event.target.closest('.row-toggle');if(!button)return;
   event.preventDefault();event.stopPropagation();
   const detail=document.getElementById(button.getAttribute('aria-controls'));if(!detail)return;
-  const open=button.getAttribute('aria-expanded')!=='true';button.setAttribute('aria-expanded',String(open));detail.hidden=!open;
+  const open=button.getAttribute('aria-expanded')!=='true';
+  if(open){
+    const td=detail.firstElementChild;
+    const period=detail.dataset.detailPeriod||button.closest('tr[data-period]')?.dataset.period;
+    const r=period?tableRenderMeta.byPeriod.get(period):null;
+    if(td&&!td.firstChild&&r){
+      td.innerHTML=buildTableRowDetailHTML(r,tableRenderMeta.cols,tableRenderMeta.hasOtherCol,tableRenderMeta.hasOtherSubs,tableRenderMeta.shares[r.period]||null,dashboardLanguage==='en');
+    }
+  }
+  button.setAttribute('aria-expanded',String(open));detail.hidden=!open;
 });
+/* 趋势↔明细联动：在 #tbody 上做捕获阶段事件委托，替代逐行绑定 pointerenter/pointerleave */
+tableBody.addEventListener('pointerenter',event=>{
+  const tr=event.target;
+  if(!tr||tr.nodeType!==1||tr.tagName!=='TR'||!tr.hasAttribute('data-period'))return;
+  const allRows=selectedRows(true);
+  const index=allRows.findIndex(r=>r.period===tr.dataset.period);
+  if(index>=0)setScrubPreview(index,'pointer',false,false);
+},true);
+tableBody.addEventListener('pointerleave',event=>{
+  const tr=event.target;
+  if(!tr||tr.nodeType!==1||tr.tagName!=='TR'||!tr.hasAttribute('data-period'))return;
+  clearScrub();
+},true);
 
 /* 明细表排序：纯展示态，不进 state/stateKey/URL；导出与柱体仍按规范时间序 */
 const tableSort={key:null,dir:null,model:null};
@@ -1837,9 +1923,13 @@ function renderTable(){
   const shareCell=share=>share==null?'<td class=num><span class=dim>·</span></td>':'<td class=num>'+(share*100).toFixed(1)+'%</td>';
   const anchor=ordered.some(r=>r.period===tableFocus.period)?tableFocus.period:null;
   const extraCols=(hasOtherSubs&&tableOtherExpanded?selectedOtherSubs.length:0);
+  const byPeriod=new Map();
+  const intervalASet=intervalSelection?new Set(intervalSelection.a.map(item=>item.period)):null;
+  const intervalBSet=intervalSelection?new Set(intervalSelection.b.map(item=>item.period)):null;
   const body=ordered.map((r,i)=>{
+    byPeriod.set(r.period,r);
     const otherBreakdown=(hasOtherCol&&r.models.other)?otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true):{named:[],residual:0};
-    const otherMap=Object.fromEntries(otherBreakdown.named);
+    const otherMap=tableOtherExpanded?Object.fromEntries(otherBreakdown.named):null;
     const otherTipLines=otherBreakdown.named.map(([name,val])=>{
       const srcs=otherModelSources(name);
       return name+(srcs.length?' ('+srcs.join(', ')+')':'')+': '+fmt(val);
@@ -1859,24 +1949,12 @@ function renderTable(){
     }).join('');
     const share=shares[r.period]||null,label=esc(fmtLabel(r.period,state.gran));
     const roving=(r.period===anchor||(anchor===null&&i===0))?0:-1;
-    const detailItems=[];
-    cols.forEach(m=>{
-      if(m==='other'&&hasOtherSubs){
-        otherBreakdown.named.forEach(([name,val])=>{
-          const srcs=otherModelSources(name);
-          detailItems.push('<div class="dl-item-detail"><dt>'+esc(name+(srcs.length?' ('+srcs.join(', ')+')':''))+'</dt><dd>'+fmt(val)+'</dd></div>');
-        });
-        if(otherBreakdown.residual>0)detailItems.push('<div class="dl-item-detail"><dt>'+esc(en?'Unidentified remainder':'未识别的剩余量')+'</dt><dd>'+fmt(otherBreakdown.residual)+'</dd></div>');
-        return;
-      }
-      detailItems.push('<div class="dl-item-detail"><dt>'+esc(pretty(m))+'</dt><dd>'+(r.models[m]?fmt(r.models[m]):'—')+'</dd></div>');
-    });
-    const detail='<dl class="dl-grid"><div class="dl-item-detail"><dt>'+(en?'Cache share':'缓存占比')+'</dt><dd>'+(share?(share.cache*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Output share':'输出占比')+'</dt><dd>'+(share?(share.output*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Calls':'调用')+'</dt><dd>'+fmt(r.calls)+'</dd></div>'+detailItems.join('')+'</dl>';
-    const periodClass=intervalSelection?.a.some(item=>item.period===r.period)?' interval-row-a':intervalSelection?.b.some(item=>item.period===r.period)?' interval-row-b':'';
+    const periodClass=intervalASet?.has(r.period)?' interval-row-a':intervalBSet?.has(r.period)?' interval-row-b':'';
     const intervalTag=periodClass?'<span class=interval-row-tag aria-label="'+(periodClass===' interval-row-a'?'A 时段':'B 时段')+'">'+(periodClass===' interval-row-a'?'A':'B')+'</span>':'';
     return '<tr data-period="'+esc(r.period)+'" tabindex="'+roving+'"'+(state.focusPeriod===r.period||periodClass?' class="'+(state.focusPeriod===r.period?'row-focused':'')+periodClass+'"':'')+'><td><button type="button" class="row-toggle" aria-expanded="false" aria-controls="row-detail-'+i+'" aria-label="'+label+(periodClass?'，'+(periodClass===' interval-row-a'?'A':'B')+' 时段':'')+'，点击展开详情"><span>'+label+'</span></button><span class="row-label">'+label+'</span>'+intervalTag+'</td><td class=num>'+fmt(r.total)+'</td>'+tds+shareCell(share?share.cache:null)+shareCell(share?share.output:null)+'<td class=num>'+fmt(r.calls)+'</td></tr>'
-      +'<tr class="row-detail" id="row-detail-'+i+'" hidden><td colspan="'+(cols.length+extraCols+5)+'">'+detail+'</td></tr>';
+      +'<tr class="row-detail" id="row-detail-'+i+'" data-detail-period="'+esc(r.period)+'" hidden><td colspan="'+(cols.length+extraCols+5)+'"></td></tr>';
   }).join('');
+  tableRenderMeta={byPeriod,cols,hasOtherCol,hasOtherSubs,shares};
   document.getElementById('thead').innerHTML=tableHeaderHTML(cols,hasOtherSubs,selectedOtherSubs);
   document.getElementById('tbody').innerHTML=body || '<tr><td colspan="' +(cols.length+extraCols+5)+ '" class="hint">'+(en?'No data':'无数据')+'</td></tr>';
   const otherToggle=document.getElementById('table-other-toggle');
@@ -1885,12 +1963,6 @@ function renderTable(){
     const restored=document.querySelector('#tbody tr[data-period="'+focusBefore+'"]');
     if(restored){restored.tabIndex=0;tableFocus.suppressPreview=false;restored.focus({preventScroll:true});}
   }
-  /* 趋势↔明细联动：行悬停只预览柱体，不改筛选、不播报 */
-  const allRows=selectedRows(true);
-  document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>{
-    tr.addEventListener('pointerenter',()=>{const index=allRows.findIndex(r=>r.period===tr.dataset.period);if(index>=0)setScrubPreview(index,'pointer',false,false);});
-    tr.addEventListener('pointerleave',()=>clearScrub());
-  });
   const trendDetails=document.getElementById('trend-table-details');
   if(trendDetails){const summary=trendDetails.querySelector('summary');
     if(summary){const granLabel=dashboardLanguage==='en'?{day:'Date',week:'Week',month:'Month'}[state.gran]:LABEL[state.gran];
@@ -1899,8 +1971,49 @@ function renderTable(){
 
 const DAILY_COST_PARTS=Object.freeze(['input','output','cache_read','cache_write','thoughts']);
 const DAILY_COST_MAX=9007199254740991;
+let dailyCostIndexCache={cost:null,rows:null,length:-1,byDay:null};
+let dailyCostRateCache={rev:null,prices:null,models:null,currency:null,reference:null,map:null};
 function dailySafeInt(value){return typeof value==='number'&&Number.isInteger(value)&&value>=0&&value<=DAILY_COST_MAX?value:null;}
 function dailyCostIndexes(cost){const components=Array.isArray(cost?.components)?cost.components:DAILY_COST_PARTS;return DAILY_COST_PARTS.map(name=>components.indexOf(name));}
+function dailyCostRowsByDay(cost){
+  const rows=cost.rows;
+  if(dailyCostIndexCache.cost===cost&&dailyCostIndexCache.rows===rows&&dailyCostIndexCache.length===rows.length){
+    return dailyCostIndexCache.byDay;
+  }
+  const byDay=new Map();
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];
+    if(!Array.isArray(row))continue;
+    const d=row[0];
+    let bucket=byDay.get(d);
+    if(!bucket){bucket=[];byDay.set(d,bucket);}
+    bucket.push(row);
+  }
+  dailyCostIndexCache={cost,rows,length:rows.length,byDay};
+  return byDay;
+}
+function dailyCostParsedRates(cost,idx,model){
+  const rev=typeof costPriceRevision==='number'?costPriceRevision:0;
+  const currency=costPrices?.currency,reference=costPrices?.reference;
+  if(!dailyCostRateCache.map||dailyCostRateCache.rev!==rev||dailyCostRateCache.prices!==costPrices||dailyCostRateCache.models!==cost.models||dailyCostRateCache.currency!==currency||dailyCostRateCache.reference!==reference){
+    dailyCostRateCache={rev,prices:costPrices,models:cost.models,currency,reference,map:new Map()};
+  }
+  const cached=dailyCostRateCache.map.get(idx);
+  const priceMap=costPrices?.prices;
+  if(cached&&cached.model===model&&(priceMap?priceMap[cached.key]:undefined)===cached.customEntry){
+    return cached.rates;
+  }
+  const key=JSON.stringify([model.source,model.model]);
+  const customEntry=priceMap?priceMap[key]:undefined;
+  const effective=CostCore.effectivePrice(model,costPrices);
+  const rates=DAILY_COST_PARTS.map((name,c)=>{
+    if(!effective.entry)return null;
+    const parsed=CostCore.parseRate(effective.entry.rates[c]);
+    return parsed.ok&&!parsed.empty?parsed.scaled:null;
+  });
+  dailyCostRateCache.map.set(idx,{model,key,customEntry,rates});
+  return rates;
+}
 /* 日×模型费用：只汇总可信 parts 行；uncertain/非法/缺失绝不冒 0。
    多 chunk 同 key 行全部按 BigInt 累加；定价复用 CostCore 的有效价规则。 */
 function dailyCostFor(day,identity,ignoreSourceFilter=false){
@@ -1910,7 +2023,8 @@ function dailyCostFor(day,identity,ignoreSourceFilter=false){
   const schemaValid=Array.isArray(cost.components)&&cost.components.length===5&&partIndexes.every(i=>i>=0)&&new Set(partIndexes).size===5;
   let any=false,trusted=0,uncertain=0,invalid=0,pricedRows=0,pricedSome=false,pricedAll=true,hidden=false;
   const partSums=DAILY_COST_PARTS.map(()=>0n);let calls=0n,tokens=0n,scaled=0n;
-  for(const row of cost.rows){
+  const dayRows=dailyCostRowsByDay(cost).get(day);
+  if(dayRows)for(const row of dayRows){
     if(!Array.isArray(row)||row[0]!==day)continue;
     const idx=row[1],model=Number.isInteger(idx)&&idx>=0?cost.models[idx]:null;
     if(!model||model.identity!==identity)continue;
@@ -1926,12 +2040,7 @@ function dailyCostFor(day,identity,ignoreSourceFilter=false){
     trusted++;
     const rowParts=partIndexes.map(i=>BigInt(parts[i]));
     rowParts.forEach((value,c)=>{partSums[c]+=value;});
-    const effective=CostCore.effectivePrice(model,costPrices);
-    const rates=DAILY_COST_PARTS.map((name,c)=>{
-      if(!effective.entry)return null;
-      const parsed=CostCore.parseRate(effective.entry.rates[c]);
-      return parsed.ok&&!parsed.empty?parsed.scaled:null;
-    });
+    const rates=dailyCostParsedRates(cost,idx,model);
     const active=rowParts.map(value=>value>0n);
     if(!active.every((on,c)=>!on||rates[c]!==null)){pricedAll=false;continue;}
     scaled+=rowParts.reduce((sum,value,c)=>sum+(active[c]?value*rates[c]:0n),0n);pricedRows++;
@@ -2041,13 +2150,39 @@ function mergeDailyCosts(items){
   if(missing)return {status:priced?'partial':'missing',scaled};
   return {status:'priced',scaled};
 }
-function renderDailyModels(){
+let dailyTableRenderKey=null,dailyTableRenderRefs={cost:null,costPrices:null};
+function dailyTableCurrentKey(){
+  const rev=typeof costPriceRevision==='number'?costPriceRevision:0;
+  const tz=DATA?.snapshot?.timezone||'';
+  const sid=DATA?.snapshot?.id||'';
+  const th=typeof effectiveTheme==='function'?effectiveTheme():'';
+  const sk=typeof stateKey==='function'?stateKey():'';
+  const clen=Array.isArray(DATA?.cost?.rows)?DATA.cost.rows.length:-1;
+  return sk+'|r'+rev+'|'+dashboardLanguage+'|'+th+'|'+tz+'|'+sid+'|c'+clen;
+}
+function dailyModelSummary(){
+  const info=rangeInfo(),catalog=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]),models=catalog.filter(model=>state.models.has(model));
+  const dayRows=typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[]);
+  let count=0,tokens=0;
+  dayRows.forEach(row=>{
+    if(!dayInRange(row.period,info))return;
+    models.forEach(model=>{
+      const hasTokens=Object.prototype.hasOwnProperty.call(row.models||{},model),hasCalls=Object.prototype.hasOwnProperty.call(row.model_calls||{},model);
+      if(!hasTokens&&!hasCalls)return;
+      count++;
+      if(hasTokens)tokens+=row.models[model]||0;
+    });
+  });
+  return {count,tokens};
+}
+function renderDailyTableContent(precomputedRows=null){
   const en=dashboardLanguage==='en';
-  const region=document.getElementById('daily-table-region');if(region)region.setAttribute('aria-label',en?'Daily model details, horizontally scrollable':'每日模型明细，可横向滚动');
-  const scope=document.getElementById('daily-scope');
-  const effModels=effectiveModels(),activeCount=effectiveActiveModelSet().size;
-  if(scope)scope.innerHTML='<span class=scope-tag>'+esc(rangeLabel())+' · '+(en?'Selected '+activeCount+'/'+effModels.length+' models':'已选 '+activeCount+'/'+effModels.length+' 模型')+'</span>';
-  const rows=dailyModelRows(),showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
+  const key=dailyTableCurrentKey();
+  if(!precomputedRows&&dailyTableRenderKey===key&&dailyTableRenderRefs.cost===DATA.cost&&dailyTableRenderRefs.costPrices===costPrices){
+    return;
+  }
+  const rows=precomputedRows||dailyModelRows();
+  const showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
   const head=document.getElementById('daily-thead'),body=document.getElementById('daily-tbody');
   const headers=[en?'Date':'日期',en?'Model':'模型',en?'Request name':'请求名',en?'Tokens (day)':'Token（day）',en?'Recorded calls (day)':'已记录调用（day）','Input','Output','Cache read','Cache write',...(showThoughts?['Thoughts']:[]),en?'Component coverage':'分量完整性',en?'Cost (trusted parts)':'费用（可信 parts 聚合）'];
   if(head)head.innerHTML='<tr>'+headers.map(label=>'<th>'+esc(label)+'</th>').join('')+'</tr>';
@@ -2056,17 +2191,48 @@ function renderDailyModels(){
     return Object.entries(row.reqs).sort((a,b)=>b[1]-a[1]).map(([alias,total])=>esc(alias)+' · '+fmt(total)).join('<br>');
   };
   if(body)body.innerHTML=rows.length?rows.map(row=>'<tr><td>'+esc(row.day)+'</td><td><span class=cost-table-model><i class=cost-dot style="background:'+modelColor(row.model)+'"></i>'+esc(pretty(row.model))+'</span></td><td>'+reqCell(row)+'</td><td class=num>'+safeCountCell(row.tokens)+'</td><td class=num>'+safeCountCell(row.calls)+'</td>'+[0,1,2,3,...(showThoughts?[4]:[])].map(i=>'<td class=num>'+dailyPartCell(row.components,i)+'</td>').join('')+'<td>'+esc(componentStatusLabel(row.components.status))+'</td><td class=num>'+dailyCostCell(row.cost)+'</td></tr>').join(''):'<tr><td colspan='+headers.length+' class=hint>'+(en?'No recorded day-level usage under this date range and model filter; missing records do not prove zero actual usage.':'当前日期范围与模型筛选下无已记录日级用量；无记录不等于实际未使用。')+'</td></tr>';
+  dailyTableRenderKey=key;
+  dailyTableRenderRefs={cost:DATA.cost,costPrices};
+}
+function renderDailyModels(){
+  const en=dashboardLanguage==='en';
+  const region=document.getElementById('daily-table-region');if(region)region.setAttribute('aria-label',en?'Daily model details, horizontally scrollable':'每日模型明细，可横向滚动');
+  const scope=document.getElementById('daily-scope');
+  const effModels=effectiveModels(),activeCount=effectiveActiveModelSet().size;
+  if(scope)scope.innerHTML='<span class=scope-tag>'+esc(rangeLabel())+' · '+(en?'Selected '+activeCount+'/'+effModels.length+' models':'已选 '+activeCount+'/'+effModels.length+' 模型')+'</span>';
   const note=document.getElementById('daily-note');
   if(note)note.textContent=en?'Daily rows cover the selected date range and models, independently of the time probe. Recorded calls count normalized log records, not necessarily API requests. Components sum trusted rows with BigInt; partial values are known subtotals, missing values stay blank. Component coverage does not depend on prices; unsafe source totals cannot be verified as exact.':'每日行按日期范围和模型筛选，不随时光探针缩窄。已记录调用是归一化日志记录数，不保证等于 API 请求数。可信分量以 BigInt 累加；部分值为已知小计，缺失留空。分量完整性与价格无关；不安全主数不能验证为精确值。';
   const exportButton=document.getElementById('daily-csv-btn');if(exportButton)exportButton.textContent=en?'Export model usage CSV':'导出模型用量 CSV';
   const dailyDetails=document.getElementById('daily-table-details');
+  const isOpen=!dailyDetails||dailyDetails.open;
+  let rowCount=0,totalTokens=0;
+  if(isOpen){
+    const rows=dailyModelRows();
+    rowCount=rows.length;
+    totalTokens=rows.reduce((sum,r)=>sum+(r.tokens||0),0);
+    renderDailyTableContent(rows);
+  }else{
+    const summaryStats=dailyModelSummary();
+    rowCount=summaryStats.count;
+    totalTokens=summaryStats.tokens;
+    const body=document.getElementById('daily-tbody');
+    if(body&&body.childNodes&&body.childNodes.length)body.innerHTML='';
+    dailyTableRenderKey=null;
+  }
   if(dailyDetails){const summary=dailyDetails.querySelector('summary');
-    if(summary)summary.textContent=en?'Daily model table · '+rows.length+' rows · '+fmt(rows.reduce((sum,r)=>sum+(r.tokens||0),0))+' Token':'每日模型表 · '+rows.length+' 行 · '+fmt(rows.reduce((sum,r)=>sum+(r.tokens||0),0))+' Token';}
-  renderRequestModels();
-  renderRouteMap();
+    if(summary)summary.textContent=en?'Daily model table · '+rowCount+' rows · '+fmt(totalTokens)+' Token':'每日模型表 · '+rowCount+' 行 · '+fmt(totalTokens)+' Token';}
   renderGLMCompare();
   renderCalendar();
 }
+(function bindDailyTableDetails(){
+  if(typeof document==='undefined'||typeof document.getElementById!=='function')return;
+  const dailyDetails=document.getElementById('daily-table-details');
+  if(dailyDetails&&typeof dailyDetails.addEventListener==='function'){
+    dailyDetails.addEventListener('toggle',()=>{
+      if(dailyDetails.open)renderDailyTableContent();
+    });
+  }
+})();
 /* ---- 请求名对照面板：路由别名 → 后端名（信息性，不参与任何统计口径） ---- */
 function renderRequestModels(){
   const en=dashboardLanguage==='en';
@@ -2363,7 +2529,7 @@ function renderCalendar(){
     if(applyRange('custom',day)){
       if(picker)picker.open=false;
       calendarState.readoutSource='strip';updateCalendarReadout();
-      const details=document.getElementById('daily-table-details');if(details)details.open=true;
+      const details=document.getElementById('daily-table-details');if(details){details.open=true;renderDailyTableContent();}
       const region=document.getElementById('daily-table-region');if(region)region.focus();
     }
   };
@@ -2974,7 +3140,7 @@ function renderLazy(name,force=false){
     lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false,error:true,status:'error'});card.setAttribute('aria-busy','false');showLazyError(card,name);console.error('[tokens] lazy renderer failed:',name);return false;
   }
 }
-function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;renderBar();renderPeakProfile();renderAttribution();renderTable();renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();}
+function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;renderBar();renderPeakProfile();renderAttribution();renderTable();const dailyDetails=document.getElementById('daily-table-details');if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();}
 function markLazyDirty(){['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible)renderLazy(name,true);});}
 function markStaticLazyDirty(){['almanac','badges'].forEach(name=>{if(!lazyState[name]?.rendered)lazyState[name]=Object.assign({},lazyState[name],{dirty:true});});}
 function initLazyRendering(){
@@ -6570,6 +6736,8 @@ function costSaveDraft(){
     if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
     else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
   }
+  const dailyDetails=document.getElementById('daily-table-details');
+  if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}
   renderBriefTipsNow();
   renderHud();
   toast(saved?costT('单价已保存并生效。','Prices saved and applied.'):costT('保存失败：浏览器存储不可用或已满，本次配置仅内存生效。','Save failed: browser storage unavailable or full; the config applies in-memory only.'));
