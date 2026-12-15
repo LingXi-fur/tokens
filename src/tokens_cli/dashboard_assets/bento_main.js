@@ -545,6 +545,11 @@
   function computeBentoViews() {
     computeActive7dTools();
     chooseInitialRange();
+    if (bentoState.toolFilter && !availableToolIds().includes(bentoState.toolFilter)) {
+      bentoState.toolFilter = null;
+      bentoState.hoverIdx = null;
+      bentoState.lockedIdx = null;
+    }
     // Auto-switch hero default metric to tokens ONLY if there is zero priced cost across all range and user hasn't explicitly forced cost
     const { currDays, prevDays } = sliceRangeDays(bentoState.range);
     currentAgg = aggregateWindow(currDays, bentoState.toolFilter, bentoState.showInactive);

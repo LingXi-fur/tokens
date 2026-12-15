@@ -450,6 +450,29 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_hiding_filtered_tool_clears_stale_filter(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            page.locator('#bento-storage-bar .storage-seg[data-tool="claude"]').click()
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.toolFilter"), "claude"
+            )
+            page.click("#mods-btn")
+            page.locator('#sources-list label:has(input[data-source="claude"])').click()
+            after = page.evaluate(
+                """() => ({
+                    filter: window.__BENTO__.state.toolFilter,
+                    bannerHidden: document.getElementById('bento-filter-banner').hidden,
+                    models: document.querySelectorAll('#bento-model-rows .model-trigger').length,
+                })"""
+            )
+            self.assertIsNone(after["filter"])
+            self.assertTrue(after["bannerHidden"])
+            self.assertGreater(after["models"], 0)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
