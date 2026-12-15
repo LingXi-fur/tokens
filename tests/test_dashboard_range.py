@@ -1261,5 +1261,452 @@ eq(cell(expanded.monthData,'2026-06-01').tokens,'2','invalid strip end still per
         self.assertEqual("", _run_node(script))
 
 
+def _memo_and_range_harness(source):
+    """Extract the real memoization, other-models, range, and moment helpers from dashboard.js."""
+    memo_start = source.index("let dataRevision=0,stateRevision=0")
+    memo_end = source.index("if(state.models.has('other'))rawAllOtherSubModels()", memo_start)
+    memo_slice = source[memo_start:memo_end]
+
+    range_start = source.index("const RANGE_PRESETS")
+    range_end = source.index("function compareActive", range_start)
+    range_slice = source[range_start:range_end]
+
+    other_start = source.index("const otherByDayMap=")
+    other_end = source.index("function otherModelBreakdown", other_start)
+    other_slice = source[other_start:other_end]
+
+    helpers = "\n".join(
+        _extract_function(source, name)
+        for name in (
+            "localISO",
+            "periodDays",
+            "stateKey",
+            "selectedDailyRows",
+            "latestMilestone",
+            "dominantModel",
+            "latestModelRelay",
+            "newestProjectMoment",
+            "projectFirstSeenInRange",
+            "buildMomentEvents",
+            "costComputeView",
+            "costView",
+        )
+    )
+
+    period_core = PERIOD_CORE.read_text(encoding="utf-8")
+    cost_core = COST_CORE.read_text(encoding="utf-8")
+
+    return f"""
+{period_core}
+{cost_core}
+let dashboardLanguage = 'zh';
+let hiddenSourceList = [];
+function sourceFilterKey() {{ return hiddenSourceList.slice().sort().join(','); }}
+function hasHiddenSources() {{ return hiddenSourceList.length > 0; }}
+function visibleSourceSet() {{ return new Set(['claude', 'codex'].filter(s => !hiddenSourceList.includes(s))); }}
+let filteredOtherModels = null;
+function effectiveOtherModelsList() {{ return filteredOtherModels !== null ? filteredOtherModels : (DATA.other_models || []); }}
+function effectiveModels() {{ return DATA.models || []; }}
+function effectiveActiveModelSet() {{ return new Set(state.models); }}
+function scopedGranRows() {{
+  const info = rangeInfo();
+  return (DATA.day || []).filter(r => dayInRange(r.period, info));
+}}
+const sumWhere = (items, fn) => items.reduce((a, item) => a + (fn(item) || 0), 0);
+const modelSum = (models, allowed) => sumWhere(Object.entries(models || {{}}), ([m, v]) => allowed.has(m) ? v : 0);
+const sortedModels = (models, tieByName = false) => Object.entries(models || {{}}).sort((a, b) => b[1] - a[1] || (tieByName ? a[0].localeCompare(b[0]) : 0));
+const human = n => String(Math.round(Number(n) || 0));
+const pretty = m => (DATA.pretty && DATA.pretty[m]) || m;
+let costPriceRevision = 0;
+let costPrices = {{ v: 1, currency: 'USD', reference: false, prices: {{}} }};
+function costSnapshotTag() {{ return 'snap-1'; }}
+
+let DATA = {{
+  generated: '2026-10-19T03:00:00Z',
+  calendar_day: '2026-10-17',
+  snapshot: {{ timezone: 'UTC', coverage: {{ first_day: '2026-10-01', last_day: '2026-10-20' }} }},
+  range: {{ since: '2026-10-01', until: '2026-10-20' }},
+  models: ['claude-sonnet', 'gpt-5', 'other'],
+  pretty: {{ 'claude-sonnet': 'Claude Sonnet', 'gpt-5': 'GPT-5', other: 'Other' }},
+  other_models: [
+    {{ day: '2026-10-18', models: {{ 'sub-alpha': 300, 'sub-beta': 100 }} }},
+    {{ day: '2026-10-19', models: {{ 'sub-alpha': 200, 'sub-gamma': 50 }} }},
+  ],
+  day: [
+    {{ period: '2026-10-18', total: 1400, calls: 4, models: {{ 'claude-sonnet': 1000, other: 400 }}, model_calls: {{}} }},
+    {{ period: '2026-10-19', total: 1250, calls: 3, models: {{ 'gpt-5': 1000, other: 250 }}, model_calls: {{}} }},
+  ],
+  day_details: {{
+    '2026-10-18': {{ cwds: [['proj-old', 1000, '/p/old', {{ 'claude-sonnet': 1000 }}]] }},
+    '2026-10-19': {{ cwds: [['proj-new', 1000, '/p/new', {{ 'gpt-5': 1000 }}]] }},
+  }},
+  cost: {{
+    schema: 1,
+    components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+    models: [
+      {{ source: 'claude', model: 'claude-sonnet', identity: 'claude-sonnet', hidden: false }},
+    ],
+    rows: [
+      ['2026-10-18', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false, 0],
+      ['2026-10-19', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false, 0],
+    ],
+  }},
+}};
+let state = {{
+  gran: 'day',
+  models: new Set(['claude-sonnet', 'gpt-5', 'other']),
+  otherModels: new Set(['sub-alpha', 'sub-beta', 'sub-gamma']),
+  focusPeriod: null,
+  range: 'all',
+  rangeDate: '',
+  renderedRangeStateKey: null,
+}};
+{memo_slice}
+{range_slice}
+{other_slice}
+{helpers}
+"""
+
+
+@unittest.skipUnless(HAVE_NODE, "Node.js is required")
+class DashboardPerfMemoUnitTests(unittest.TestCase):
+    def test_memo_hits_eliminate_repeated_scans_and_intl_constructions(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = _memo_and_range_harness(source) + r"""
+const RealDTF = Intl.DateTimeFormat;
+let dtfCtorCalls = 0;
+let formatToPartsCalls = 0;
+Intl.DateTimeFormat = function(...args) {
+  dtfCtorCalls++;
+  const inst = new RealDTF(...args);
+  const orig = inst.formatToParts.bind(inst);
+  inst.formatToParts = function(...fargs) {
+    formatToPartsCalls++;
+    return orig(...fargs);
+  };
+  return inst;
+};
+Intl.DateTimeFormat.prototype = RealDTF.prototype;
+
+const RealDate = Date;
+let fakeNow = '2026-10-19T12:00:00Z';
+Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+  static UTC(...args) { return RealDate.UTC(...args); }
+};
+
+let otherIterations = 0;
+const origOther = DATA.other_models;
+DATA.other_models = new Proxy(origOther, {
+  get(target, prop, recv) {
+    if (prop === 'forEach') {
+      return function(cb) { otherIterations++; return target.forEach(cb); };
+    }
+    return Reflect.get(target, prop, recv);
+  }
+});
+
+withRenderRangeScope(() => {
+  const firstSubs = allOtherSubModels();
+  const firstInfo = rangeInfo();
+  const firstMoments = buildMomentEvents();
+  for (let i = 0; i < 500; i++) {
+    if (allOtherSubModels() !== firstSubs) throw new Error('allOtherSubModels not memoized');
+    if (allOtherModelsSelected() !== true) throw new Error('allOtherModelsSelected mismatch');
+    if (rangeInfo() !== firstInfo) throw new Error('rangeInfo not render-scoped');
+    if (buildMomentEvents() !== firstMoments) throw new Error('buildMomentEvents not memoized');
+    periodScopeDays('2026-10-18', 'day');
+    dayInRange('2026-10-18');
+  }
+});
+
+if (otherIterations !== 1) throw new Error('expected 1 other_models scan, got ' + otherIterations);
+if (dtfCtorCalls !== 1) throw new Error('expected 1 Intl.DateTimeFormat ctor for UTC, got ' + dtfCtorCalls);
+if (formatToPartsCalls > 2) throw new Error('expected <=2 formatToParts calls, got ' + formatToPartsCalls);
+"""
+        _run_node(script)
+
+    def test_invalidation_time_range_and_midnight(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = _memo_and_range_harness(source) + r"""
+const RealDate = Date;
+let fakeNow = '2026-10-18T23:59:59.900Z';
+Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : [fakeNow])); }
+  static UTC(...args) { return RealDate.UTC(...args); }
+};
+
+state.range = 'all';
+const allInfo = rangeInfo();
+const allMoments = buildMomentEvents();
+if (allInfo.since !== null) throw new Error('expected all range');
+if (!allMoments.some(e => e.kind === 'project' && e.day === '2026-10-19')) {
+  throw new Error('expected 2026-10-19 project moment in all range');
+}
+
+state.range = 'today';
+const todayInfo1 = rangeInfo();
+if (todayInfo1.since !== '2026-10-18' || todayInfo1.until !== '2026-10-18') {
+  throw new Error('expected today=2026-10-18 before midnight, got ' + JSON.stringify(todayInfo1));
+}
+const todayMoments1 = buildMomentEvents();
+if (!todayMoments1.some(e => e.kind === 'project' && e.day === '2026-10-18')) {
+  throw new Error('expected 2026-10-18 project moment in today range');
+}
+
+state.range = 'custom';
+state.rangeDate = '2026-10-19';
+if (rangeInfo().since !== '2026-10-19') throw new Error('custom rangeDate stale');
+state.rangeDate = '2026-10-18';
+if (rangeInfo().since !== '2026-10-18') throw new Error('custom rangeDate update stale');
+
+state.range = 'today';
+state.rangeDate = '';
+if (rangeInfo().since !== '2026-10-18') throw new Error('pre-midnight today mismatch');
+fakeNow = '2026-10-19T00:00:00.000Z';
+const todayInfo2 = rangeInfo();
+if (todayInfo2.since !== '2026-10-19' || todayInfo2.anchor !== '2026-10-19') {
+  throw new Error('midnight rollover failed: ' + JSON.stringify(todayInfo2));
+}
+const todayMoments2 = buildMomentEvents();
+if (!todayMoments2.some(e => e.kind === 'project' && e.day === '2026-10-19')) {
+  throw new Error('buildMomentEvents stale after midnight rollover');
+}
+
+dashboardLanguage = 'en';
+const enMoments = buildMomentEvents();
+if (!enMoments.some(e => e.label.startsWith('Newly observed project '))) {
+  throw new Error('buildMomentEvents stale after language switch: ' + JSON.stringify(enMoments));
+}
+"""
+        _run_node(script)
+
+    def test_invalidation_model_filter_and_other_submodels(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = _memo_and_range_harness(source) + r"""
+const subs1 = allOtherSubModels();
+if (subs1.join(',') !== 'sub-alpha,sub-beta,sub-gamma') {
+  throw new Error('unexpected initial sub-models: ' + subs1.join(','));
+}
+if (allOtherModelsSelected() !== true) throw new Error('expected allOtherModelsSelected=true');
+if (effectiveOtherValue('2026-10-18', 'day', 400) !== 400) throw new Error('expected full other value 400');
+
+state.otherModels.delete('sub-beta');
+if (allOtherModelsSelected() !== false) throw new Error('allOtherModelsSelected stale after otherModels.delete');
+if (effectiveOtherValue('2026-10-18', 'day', 400) !== 300) throw new Error('effectiveOtherValue stale after sub-model unselect');
+
+state.otherModels.add('sub-beta');
+if (allOtherModelsSelected() !== true) throw new Error('allOtherModelsSelected stale after otherModels.add');
+
+state.models.delete('other');
+if (allOtherModelsSelected() !== false) throw new Error('allOtherModelsSelected stale after state.models.delete(other)');
+state.models.add('other');
+if (allOtherModelsSelected() !== true) throw new Error('allOtherModelsSelected stale after state.models.add(other)');
+
+const momentsAll = buildMomentEvents();
+const relayBefore = momentsAll.find(e => e.kind === 'relay');
+if (!relayBefore || !relayBefore.label.includes('GPT-5')) {
+  throw new Error('expected GPT-5 relay before unselecting gpt-5: ' + JSON.stringify(momentsAll));
+}
+state.models.delete('gpt-5');
+const momentsNoGpt = buildMomentEvents();
+const relayAfter = momentsNoGpt.find(e => e.kind === 'relay');
+if (relayAfter && relayAfter.label.includes('GPT-5')) {
+  throw new Error('buildMomentEvents stale after removing gpt-5 from state.models: ' + JSON.stringify(momentsNoGpt));
+}
+if (JSON.stringify(momentsAll) === JSON.stringify(momentsNoGpt)) {
+  throw new Error('buildMomentEvents did not update after model filter change');
+}
+
+hiddenSourceList = ['codex'];
+filteredOtherModels = [{ day: '2026-10-18', models: { 'sub-alpha': 300 } }];
+const subsHidden = allOtherSubModels();
+if (subsHidden.join(',') !== 'sub-alpha') {
+  throw new Error('allOtherSubModels stale after source visibility change: ' + subsHidden.join(','));
+}
+state.otherModels = new Set(['sub-alpha']);
+if (allOtherModelsSelected() !== true) throw new Error('allOtherModelsSelected stale for filtered source');
+
+hiddenSourceList = [];
+filteredOtherModels = null;
+DATA.other_models = [{ day: '2026-10-19', models: { 'sub-new': 999 } }];
+dataRevision++;
+const subsReload = allOtherSubModels();
+if (subsReload.join(',') !== 'sub-new') {
+  throw new Error('allOtherSubModels stale after live data reload: ' + subsReload.join(','));
+}
+if (allOtherModelsSelected() !== false) {
+  throw new Error('allOtherModelsSelected stale after new sub-model appeared');
+}
+"""
+        _run_node(script)
+
+    def test_invalidation_unit_price_change_cache_key(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = _memo_and_range_harness(source) + r"""
+const modelKey = JSON.stringify(['claude', 'claude-sonnet']);
+costPrices = {
+  v: 1, currency: 'USD', reference: false,
+  prices: { [modelKey]: { rates: ['2', '0', '0', '0', '0'], note: '' } },
+};
+const v1 = costView();
+const sub1 = v1.subtotal;
+if (!v1.supported || !v1.anyPriced || sub1 <= 0n) throw new Error('expected positive subtotal, got ' + sub1);
+
+costPrices = {
+  v: 1, currency: 'USD', reference: false,
+  prices: { [modelKey]: { rates: ['5', '0', '0', '0', '0'], note: '' } },
+};
+costPriceRevision++;
+const v2 = costView();
+if (v2.subtotal * 2n !== sub1 * 5n) {
+  throw new Error('costView stale after costPriceRevision bump: ' + sub1 + ' -> ' + v2.subtotal);
+}
+"""
+        _run_node(script)
+
+    def test_invalidation_timezone_switch(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        script = _memo_and_range_harness(source) + r"""
+const RealDTF = Intl.DateTimeFormat;
+const constructedTzs = [];
+Intl.DateTimeFormat = function(locale, opts) {
+  if (opts && opts.timeZone) constructedTzs.push(opts.timeZone);
+  return new RealDTF(locale, opts);
+};
+Intl.DateTimeFormat.prototype = RealDTF.prototype;
+
+const RealDate = Date;
+Date = class extends RealDate {
+  constructor(...args) { super(...(args.length ? args : ['2026-10-19T01:30:00Z'])); }
+  static UTC(...args) { return RealDate.UTC(...args); }
+};
+
+state.range = 'today';
+
+DATA.snapshot = { timezone: 'UTC' };
+if (!reportTimeZoneIsIana()) throw new Error('UTC must be IANA');
+if (rangeInfo().since !== '2026-10-19') throw new Error('UTC today mismatch');
+const mUtc = buildMomentEvents();
+if (!mUtc.some(e => e.day === '2026-10-19')) throw new Error('UTC moments mismatch');
+
+DATA.snapshot = { timezone: 'America/Los_Angeles' };
+if (!reportTimeZoneIsIana()) throw new Error('LA must be IANA');
+if (rangeInfo().since !== '2026-10-18') throw new Error('LA today stale: ' + JSON.stringify(rangeInfo()));
+const mLa = buildMomentEvents();
+if (!mLa.some(e => e.day === '2026-10-18') || mLa.some(e => e.day === '2026-10-19')) {
+  throw new Error('LA moments stale: ' + JSON.stringify(mLa));
+}
+
+DATA.snapshot = { timezone: 'Mars/Olympus_Mons' };
+if (reportTimeZoneIsIana() !== false) throw new Error('invalid tz must not be IANA');
+const invalidInfo = rangeInfo();
+if (!invalidInfo.anchored || invalidInfo.since !== '2026-10-17') {
+  throw new Error('invalid tz fallback stale: ' + JSON.stringify(invalidInfo));
+}
+
+DATA.snapshot = { timezone: 'system local time' };
+if (reportTimeZoneIsIana() !== false) throw new Error('system local time must not be IANA');
+if (!rangeInfo().anchored || rangeInfo().since !== '2026-10-17') {
+  throw new Error('system local fallback stale');
+}
+
+DATA.snapshot = { timezone: 'UTC' };
+if (rangeInfo().since !== '2026-10-19') throw new Error('return to UTC stale');
+const utcCount = constructedTzs.filter(t => t === 'UTC').length;
+if (utcCount !== 1) throw new Error('expected UTC formatter constructed once, got ' + utcCount);
+"""
+        _run_node(script)
+
+
+class DailyCostIndexAndCacheTests(unittest.TestCase):
+    @unittest.skipUnless(HAVE_NODE, "Node.js is required")
+    def test_daily_cost_index_and_rate_cache_invalidate_on_price_and_row_change(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("const DAILY_COST_PARTS")
+        end = source.index("function dailyComponents(", start)
+        daily_cost_src = source[start:end]
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const context = {{console}};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync({json.dumps(str(COST_CORE))}, 'utf8'), context);
+const CostCore = context.CostCore;
+let parseCalls = 0;
+const origParseRate = CostCore.parseRate;
+CostCore.parseRate = function(v) {{ parseCalls++; return origParseRate(v); }};
+
+const DATA = {{
+  cost: {{
+    schema: 1,
+    components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+    models: [
+      {{source: 'claude', model: 'glm-5.3', identity: 'glm-5.3', hidden: false}},
+      {{source: 'codex', model: 'model-a', identity: 'model-a', hidden: false}},
+    ],
+    rows: [
+      ['2026-10-01', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-02', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-03', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+      ['2026-10-01', 1, [500000, 0, 0, 0, 0], 500000, 1, false],
+    ],
+  }},
+}};
+let costPriceRevision = 0;
+let costPrices = CostCore.defaultConfig();
+const customKey = JSON.stringify(['claude', 'glm-5.3']);
+costPrices.prices[customKey] = {{rates: ['1.40', '4.40', '0.26', '0', '4.40'], note: ''}};
+
+{daily_cost_src}
+
+function assert(cond, msg) {{ if (!cond) throw new Error(msg); }}
+
+const s1 = dailyCostFor('2026-10-01', 'glm-5.3');
+assert(s1.status === 'priced' && CostCore.moneyText(s1.scaled, 'USD') === '$1.40', 'initial cost drift');
+assert(parseCalls === 5, 'expected 5 parseRate calls on cold cache, got ' + parseCalls);
+
+const s2 = dailyCostFor('2026-10-02', 'glm-5.3');
+const s3 = dailyCostFor('2026-10-03', 'glm-5.3');
+assert(s2.scaled === s1.scaled && s3.scaled === s1.scaled, 'cached rate drift');
+assert(parseCalls === 5, 'parsed-rate cache miss on repeated model lookup: parseCalls=' + parseCalls);
+
+costPrices = {{
+  v: 1,
+  currency: 'USD',
+  reference: true,
+  prices: {{ [customKey]: {{rates: ['2.80', '4.40', '0.26', '0', '4.40'], note: ''}} }},
+}};
+costPriceRevision++;
+const s4 = dailyCostFor('2026-10-01', 'glm-5.3');
+assert(CostCore.moneyText(s4.scaled, 'USD') === '$2.80', 'price revision failed to invalidate rate cache');
+assert(parseCalls === 10, 'expected re-parse after price revision, got ' + parseCalls);
+
+costPrices.prices[customKey] = {{rates: ['4.20', '4.40', '0.26', '0', '4.40'], note: ''}};
+const s5 = dailyCostFor('2026-10-02', 'glm-5.3');
+assert(CostCore.moneyText(s5.scaled, 'USD') === '$4.20', 'in-place price edit failed to invalidate cache');
+
+costPrices.prices[customKey].rates[0] = '5.60';
+costPriceRevision++;
+const s5b = dailyCostFor('2026-10-02', 'glm-5.3');
+assert(CostCore.moneyText(s5b.scaled, 'USD') === '$5.60', 'costPriceRevision bump failed to invalidate same-object rates edit');
+
+DATA.cost.rows.push(['2026-10-04', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false]);
+const s6 = dailyCostFor('2026-10-04', 'glm-5.3');
+assert(s6.status === 'priced' && CostCore.moneyText(s6.scaled, 'USD') === '$5.60', 'row append failed to invalidate day index');
+
+DATA.cost = {{
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [{{source: 'claude', model: 'glm-5.3', identity: 'glm-5.3', hidden: false}}],
+  rows: [['2026-10-05', 0, [2000000, 0, 0, 0, 0], 2000000, 1, false]],
+}};
+assert(dailyCostFor('2026-10-01', 'glm-5.3').status === 'missing', 'stale day remained after DATA.cost replacement');
+const s7 = dailyCostFor('2026-10-05', 'glm-5.3');
+assert(s7.status === 'priced' && CostCore.moneyText(s7.scaled, 'USD') === '$11.20', 'new DATA.cost day not indexed');
+"""
+        self.assertEqual("", _run_node(script))
+
+
 if __name__ == "__main__":
     unittest.main()

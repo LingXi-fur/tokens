@@ -52,9 +52,29 @@ from urllib.request import url2pathname
 
 from . import config, readers
 
-ROOT = os.environ.get("TOKENS_ANTIGRAVITY_DIR") or os.path.expanduser(
-    "~/.gemini/antigravity/conversations"
-)
+def resolve_default_roots(home: str | None = None) -> tuple[str, str]:
+    """Default Antigravity conversation directories: App/IDE and CLI (`agy`)."""
+    base = os.path.expanduser("~") if home is None else home
+    return (
+        os.path.normpath(os.path.join(base, ".gemini", "antigravity", "conversations")),
+        os.path.normpath(os.path.join(base, ".gemini", "antigravity-cli", "conversations")),
+    )
+
+
+def resolve_roots(env=None, home: str | None = None) -> tuple[str, ...]:
+    """Effective Antigravity conversation roots.
+
+    When ``TOKENS_ANTIGRAVITY_DIR`` is set and non-empty, only that directory
+    is scanned; otherwise both the App/IDE and CLI (`agy`) defaults are returned.
+    """
+    env_map = os.environ if env is None else env
+    override = env_map.get("TOKENS_ANTIGRAVITY_DIR")
+    if override:
+        return (os.path.normpath(override),)
+    return resolve_default_roots(home=home)
+
+
+ROOT, CLI_ROOT = resolve_default_roots()
 
 # Module-level counter for records skipped due to missing/unmatched step timestamps
 # (exposed for future `doctor` diagnostics).
@@ -467,7 +487,7 @@ def _ignored_evidence_prefixes() -> tuple[str, ...]:
     here and a project can still live in a temporary checkout.
     """
     candidates = [
-        _get_root(),
+        *_get_roots(),
         os.path.join(os.path.expanduser("~"), ".gemini"),
     ]
     prefixes: set[str] = set()
@@ -476,14 +496,19 @@ def _ignored_evidence_prefixes() -> tuple[str, ...]:
             real = os.path.realpath(os.path.abspath(os.fspath(candidate)))
         except (OSError, ValueError):
             continue
-        if real and real != os.sep:
+        if real and os.path.dirname(real) != real:
             prefixes.add(real)
     return tuple(prefixes)
 
 
 def _is_ignored_evidence(real: str, prefixes: tuple[str, ...]) -> bool:
-    return any(real == prefix or real.startswith(prefix + os.sep)
-               for prefix in prefixes)
+    norm_real = os.path.normcase(os.path.normpath(real))
+    for prefix in prefixes:
+        norm_prefix = os.path.normcase(os.path.normpath(prefix))
+        sep_prefix = norm_prefix if norm_prefix.endswith(os.sep) else norm_prefix + os.sep
+        if norm_real == norm_prefix or norm_real.startswith(sep_prefix):
+            return True
+    return False
 
 
 def _candidate_targets(
@@ -688,23 +713,87 @@ def _parse_gen_row(raw_data: bytes) -> dict | None:
     }
 
 
+def _get_roots() -> tuple[str, ...]:
+    override = os.environ.get("TOKENS_ANTIGRAVITY_DIR")
+    if override:
+        return (override,)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for candidate in (ROOT, CLI_ROOT):
+        if not candidate:
+            continue
+        norm = os.path.normcase(os.path.normpath(candidate))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        roots.append(candidate)
+    return tuple(roots)
+
+
 def _get_root() -> str:
-    return os.environ.get("TOKENS_ANTIGRAVITY_DIR") or ROOT
+    roots = _get_roots()
+    return roots[0] if roots else ROOT
+
+
+def _db_freshness(path: str, st: os.stat_result) -> tuple[int, int]:
+    """Return (latest_mtime_ns, total_bytes) including any sibling SQLite WAL."""
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    try:
+        wal = os.stat(path + "-wal")
+    except OSError:
+        return mtime_ns, size
+    return max(mtime_ns, wal.st_mtime_ns), size + wal.st_size
 
 
 def discover() -> list[str]:
-    """List *.db files under the Antigravity conversations directory without opening them."""
-    root = _get_root()
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return []
+    """List *.db files across Antigravity conversation directories without opening them.
+
+    Deduplicates symlinks, hardlinks, and same-named conversation DB copies
+    appearing across App/IDE and CLI roots (keeping the fresher copy when
+    distinct files share a conversation filename).
+    """
     paths: list[str] = []
-    for name in names:
-        if not name.endswith(".db") or name == "conversation_summaries.db":
+    seen_real: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
+    by_name: dict[str, tuple[int, tuple[int, int]]] = {}
+    for root in _get_roots():
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
             continue
-        full = os.path.join(root, name)
-        if os.path.isfile(full):
+        for name in names:
+            if not name.endswith(".db") or name == "conversation_summaries.db":
+                continue
+            full = os.path.join(root, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                real = os.path.normcase(os.path.realpath(full))
+            except OSError:
+                real = os.path.normcase(os.path.abspath(full))
+            if real in seen_real:
+                continue
+            inode = (st.st_dev, st.st_ino) if st.st_ino else None
+            if inode is not None and inode in seen_inodes:
+                continue
+            seen_real.add(real)
+            if inode is not None:
+                seen_inodes.add(inode)
+            name_key = os.path.normcase(name)
+            freshness = _db_freshness(full, st)
+            prev = by_name.get(name_key)
+            if prev is not None:
+                prev_idx, prev_freshness = prev
+                if freshness > prev_freshness:
+                    paths[prev_idx] = full
+                    by_name[name_key] = (prev_idx, freshness)
+                continue
+            by_name[name_key] = (len(paths), freshness)
             paths.append(full)
     return paths
 

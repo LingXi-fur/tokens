@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tokens_cli import config, doctor, readers, sources
+from tokens_cli import antigravity_usage, config, doctor, live_snapshot, readers, sources
 
 
 class _PathCase(unittest.TestCase):
@@ -193,6 +193,41 @@ class ResolverTests(_PathCase):
                 config.resolve_opencode_db(
                     env={"OPENCODE_DB": "D:\\data\\opencode.db"},
                     home="C:\\Users\\u"))
+            # Lowercase drive letter, forward slashes, and UNC path.
+            self.assertEqual(
+                "d:\\data\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "d:/data/opencode.db"},
+                    home="C:\\Users\\u"))
+            self.assertEqual(
+                "\\\\server\\share\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "\\\\server\\share\\opencode.db"},
+                    home="C:\\Users\\u"))
+
+            # Python 3.13+ returns False for ntpath.isabs("/xxx") and ntpath.isabs("\\xxx").
+            # Simulate Python 3.13 behavior explicitly so drive-less rooted paths never
+            # get grafted onto data_root's drive letter with mixed slashes.
+            def py313_isabs(p):
+                drive, rest = ntpath.splitdrive(p)
+                return bool(drive) and rest.startswith(("/", "\\"))
+
+            with mock.patch.object(ntpath, "isabs", side_effect=py313_isabs):
+                for raw in ("/xxx/opencode.db", "\\xxx\\opencode.db"):
+                    resolved = config.resolve_opencode_db(
+                        env={"OPENCODE_DB": raw},
+                        home="C:\\Users\\u",
+                    )
+                    self.assertEqual("\\xxx\\opencode.db", resolved)
+                    self.assertNotIn("/", resolved)
+                # Relative filename still joins under data_root\opencode.
+                self.assertEqual(
+                    "C:\\Users\\u\\.local\\share\\opencode\\custom.db",
+                    config.resolve_opencode_db(
+                        env={"OPENCODE_DB": "custom.db"},
+                        home="C:\\Users\\u",
+                    ),
+                )
 
     def test_module_constants_match_resolvers(self):
         # Names and types are part of the public contract used by
@@ -271,6 +306,179 @@ class CodexArchiveDiscoveryTests(unittest.TestCase):
                 detected, skipped = sources.detect()
             self.assertNotIn("codex", [source.name for source in detected])
             self.assertIn("codex", [row["name"] for row in skipped])
+
+
+class AntigravityPathsAndRootsTests(unittest.TestCase):
+    def test_windows_default_paths_have_no_mixed_slashes(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(ntpath, "expanduser", return_value="C:\\Users\\tester"), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            roots = antigravity_usage.resolve_roots()
+        self.assertEqual(
+            (
+                "C:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                "C:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+            ),
+            roots,
+        )
+        for root in roots:
+            self.assertNotIn("/", root)
+
+    def test_windows_drive_case_slashes_unc_and_driveless_roots(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(antigravity_usage.os, "sep", "\\"):
+            # Lowercase drive + forward-slash home -> pure backslashes.
+            roots_lower = antigravity_usage.resolve_roots(env={}, home="c:/Users/tester")
+            self.assertEqual(
+                (
+                    "c:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                    "c:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_lower,
+            )
+            for root in roots_lower:
+                self.assertNotIn("/", root)
+
+            # UNC home & UNC override -> pure UNC backslashes.
+            roots_unc = antigravity_usage.resolve_roots(
+                env={}, home="\\\\server\\share\\tester"
+            )
+            self.assertEqual(
+                (
+                    "\\\\server\\share\\tester\\.gemini\\antigravity\\conversations",
+                    "\\\\server\\share\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_unc,
+            )
+            self.assertEqual(
+                ("\\\\server\\share\\custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "//server/share/custom-agy"},
+                    home="C:\\Users\\tester",
+                ),
+            )
+
+            # Drive-less /xxx path on Windows -> normalized without mixed slashes.
+            roots_driveless = antigravity_usage.resolve_roots(
+                env={"TOKENS_ANTIGRAVITY_DIR": "/xxx/agy"},
+                home="C:\\Users\\tester",
+            )
+            self.assertEqual(("\\xxx\\agy",), roots_driveless)
+            self.assertNotIn("/", roots_driveless[0])
+
+            # Drive-letter case and slash differences deduplicate in _get_roots().
+            with mock.patch.object(
+                antigravity_usage, "ROOT", "C:\\Users\\tester\\.gemini\\antigravity\\conversations"
+            ), mock.patch.object(
+                antigravity_usage, "CLI_ROOT", "c:/Users/tester/.gemini/antigravity/conversations/"
+            ), mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual(1, len(antigravity_usage._get_roots()))
+
+            # Drive-letter case insensitivity in _is_ignored_evidence().
+            self.assertTrue(
+                antigravity_usage._is_ignored_evidence(
+                    "c:\\Users\\tester\\.gemini\\brain\\note.md",
+                    ("C:\\Users\\tester\\.gemini",),
+                )
+            )
+
+    def test_posix_defaults_and_override_rules(self):
+        with mock.patch.object(antigravity_usage.os, "path", posixpath):
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(env={}, home="/synthetic/home"),
+            )
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": ""}, home="/synthetic/home"
+                ),
+            )
+            self.assertEqual(
+                ("/synthetic/custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "/synthetic/custom-agy"},
+                    home="/synthetic/home",
+                ),
+            )
+
+    def test_four_root_scenarios_for_discover_detect_doctor_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-source")
+            app_dir = os.path.join(tmp, "antigravity", "conversations")
+            cli_dir = os.path.join(tmp, "antigravity-cli", "conversations")
+            custom_dir = os.path.join(tmp, "custom-ag")
+            os.makedirs(custom_dir)
+            custom_db = os.path.join(custom_dir, "custom.db")
+            with open(custom_db, "wb") as fh:
+                fh.write(b"")
+
+            base_patches = ExitStack()
+            base_patches.enter_context(mock.patch.multiple(
+                config,
+                CLAUDE_PROJECTS=missing,
+                GEMINI_TMP=missing,
+                CODEX_SESSIONS=missing,
+                CODEX_ARCHIVED_SESSIONS=missing,
+                OPENCODE_DB=missing,
+            ))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "ROOT", app_dir))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir))
+
+            with base_patches:
+                # Scenario 1: only antigravity-cli/conversations/*.db exists.
+                os.makedirs(cli_dir)
+                cli_db = os.path.join(cli_dir, "cli-one.db")
+                with open(cli_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([cli_db], antigravity_usage.discover())
+                    detected, skipped = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    self.assertNotIn("antigravity", [r["name"] for r in skipped])
+                    report = doctor.collect(["antigravity"])
+                    row = report["sources"][0]
+                    self.assertTrue(row["exists"])
+                    self.assertEqual(cli_dir, row["root"])
+                    self.assertEqual([app_dir, cli_dir], row["roots"])
+                    self.assertEqual(1, row["files"])
+
+                # Scenario 2: both app and cli exist.
+                os.makedirs(app_dir)
+                app_db = os.path.join(app_dir, "app-one.db")
+                with open(app_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db, cli_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_defaults = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+
+                # Scenario 3: only app exists.
+                os.remove(cli_db)
+                os.rmdir(cli_dir)
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+
+                # Scenario 4: TOKENS_ANTIGRAVITY_DIR set -> scans ONLY custom_dir and changes fingerprint.
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": custom_dir}):
+                    self.assertEqual([custom_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_custom = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+                self.assertNotEqual(fp_defaults, fp_custom)
 
 
 if __name__ == "__main__":

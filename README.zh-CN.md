@@ -37,7 +37,7 @@ AI 编程工具在本机留下用量记录，但格式和 Token 口径不同。`
 - **只看你在乎的工具：**看板右上角 ⚙ 里的**显示的工具**回答“去掉某个工具后，我的总量、图表、费用账本和投入产出是什么样？”——隐藏后立刻按剩余工具重算，服务端预聚合区块标出 `含全部工具`，选择只留在当前浏览器。
 - **找到值得继续查看的变化：**日 / 周 / 月趋势、两个时段的对比（主力模型易主时亮出换人徽章）与用量峰值。还可复制当前视图摘要（有可比窗口时包含环比），粘贴到笔记或消息里。
 - **追溯用量去向：**通过项目 / 模型概览与会话卡，在来源字段允许时查看模型、来源、项目和会话的用量构成（含 Antigravity 根据工具调用文件证据归属到 git 仓库，或通过 `TOKENS_PROJECT_ROOTS` 归属到非 git 项目的会话）。
-- **查看订阅额度窗口：**运行 `tokens quota` 查看 Codex 官方额度快照与 Claude 容量估算及预计撞线时间，全程本地读取、不上传日志。
+- **查看订阅额度窗口：**运行 `tokens quota` 读取 Claude Code（经 `tokens line --stdin-session` 缓存）、Codex 与可选 Antigravity（`agy usage`）的官方额度信号，展示 OpenCode 本地 429 撞限事件，对无本地信号的工具如实标注，`tokens` 自身不发网络请求。
 - **默认暗色界面与今日浮窗：**默认暗色配柔和浅色主题，仅导航条与浮层等外壳使用半透明玻璃；附带配速赛道、模型份额流与活动日历等概览洞察，以及可拖动、可折叠的 Today HUD 今日浮窗。
 - **粘贴、脚本与盯盘：**`tokens digest` 输出不超过 30 行的 Markdown 摘要，适合贴进周报或群聊；`tokens top` 列出最烧钱的会话；`tokens export --kind daily|cost|sessions` 导出 CSV 或 JSONL 给表格和脚本；`tokens line` 在状态栏显示一行今日摘要（支持 `{unpriced}` 与 `--stdin-session`）；`tokens service install|status|print|uninstall` 管理后台常驻的 `tokens serve`（传 `--env TOKENS_ALERTS=1` 可开启烧钱提醒）。
 - **掌握费用与额度：**精确表格、本地参考价或手填费用估算、`tokens doctor` 最近 30 天定价覆盖率体检、仅存本机浏览器的预付/赠送额度到期追踪、CSV / Markdown 导出、本机实时刷新和自包含的离线 HTML 快照。
@@ -236,10 +236,10 @@ Token 增减只描述用量变化，不代表生产力或代码质量。Cache Re
 | 来源 | 默认本地路径 | 项目数据 | 会话数据 | 计数说明 |
 |---|---|---:|---:|---|
 | Claude Code | `~/.claude/projects/**/*.jsonl` | 有 | 有 | 总量为 input + output + cache read + cache write。 |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | 通常无 | 有 | 有来源 `tokens.total` 时优先使用。 |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl`、旧版 `session-*.json` 与子代理 `chats/*/*.jsonl` | 通常无 | 有 | 有来源 `tokens.total` 时优先使用；同名 `.jsonl` 与旧 `.json` 共存时优先读 `.jsonl`，并按消息 ID 去重。 |
 | Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst]` | 通常无 | 通常无 | cached input 已包含在 input 中，reasoning 已包含在 output 中，均不重复相加；压缩归档需要本机已有 `zstd` 可执行文件。 |
 | OpenCode | `~/.local/share/opencode/opencode.db`（SQLite，遵循 `XDG_DATA_HOME`） | 有 | 有 | 总量为 input + output + reasoning + cache read + cache write；OpenCode 的 input 不含缓存、output 不含 reasoning。只读打开，只查询 token、模型与时间字段，从不读取消息正文。如需按天、按模型把 `opencode.db` 与 `tokens` 读取结果做独立只读对账，可运行 `scripts/audit_opencode.py`。 |
-| Antigravity | `~/.gemini/antigravity/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 推断（基于文件证据） | 有 | 总量为 input + output + cache read（思考 token 已包含在 output 中）。只读打开，只查询 token、模型、时间戳与工具调用文件路径元数据，从不读取对话正文、文件内容或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
+| Antigravity | `~/.gemini/antigravity/conversations/*.db` 与 `~/.gemini/antigravity-cli/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 推断（基于文件证据） | 有 | 总量为 input + output + cache read（思考 token 已包含在 output 中）。只读打开，只查询 token、模型、时间戳与工具调用文件路径元数据，从不读取对话正文、文件内容或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
 
 Antigravity 的 `claude-opus-5-5-low` / `-medium` / `-high` 通过显式别名按 Claude Opus 5.5 官方价估算（思考档位不改变单价）；看板和终端仍显示原始名称并标注估算来源。Google 官网没有精确列出的名字（例如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价，不猜价。Antigravity 记录本身不携带工作目录，读取器会根据工具调用引用的真实本机文件路径推断（命令工具的 `Cwd` 目录按同一种路径证据处理）：当对话涉及的所有有效路径都落在同一个本机 git 仓库（含 linked worktree）内时，归属到该仓库；当 git 规则未命中且通过 `TOKENS_PROJECT_ROOTS`（按与 `PATH` 相同的分隔符，macOS/Linux 用 `:`、Windows 用 `;` 列出若干绝对路径根目录，每个根目录下的**一级子目录**算作一个项目，嵌套根目录取最具体的一个，直接放在根目录下的散文件不算项目）配置了项目根目录时，若全部命中路径都在同一个一级子目录下，则归属到该非 git 项目。涉及多个仓库/项目、多个不同的 `Cwd`、某个 `Cwd` 与另一项目的文件证据冲突、路径不存在或仅为占位符，或无有效路径证据时仍不归属，绝不猜测；Antigravity 自己的数据目录（`~/.gemini`，含 brain 与临时文件）不算证据。归属到的非 git 工作目录会出现在看板的项目透镜中，但在 `tokens outcomes` 里仍算“不在 git 仓库”（因为没有提交可以对照）；`tokens doctor` 会打印当前生效的项目根目录。
 

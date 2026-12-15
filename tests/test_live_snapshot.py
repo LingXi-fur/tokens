@@ -112,6 +112,50 @@ class SnapshotStoreTests(unittest.TestCase):
 
     @unittest.skipUnless(live_snapshot._supported(),
                          'requires POSIX snapshot-store capabilities')
+    def test_quota_entries_and_official_claude_fields_are_whitelisted(self):
+        payload = copy.deepcopy(self.payload)
+        payload["quota"] = {
+            "generated_at": CHECKED_AT,
+            "timezone": live_snapshot._timezone()["name"],
+            "codex": [],
+            "claude": {
+                "safe_windows": 0, "basis": "official",
+                "used_percent": 34.0, "capacity_tokens": None,
+                "window_start": CHECKED_AT, "window_end": CHECKED_AT,
+                "window_minutes": 300, "observed_at": CHECKED_AT,
+                "status": "current",
+                "velocity_per_hour": None, "has_hit": False,
+                "window_too_new": False,
+                "projection": {"status": "insufficient", "projected_at": None},
+            },
+            "entries": [{
+                "source": "claude",
+                "group": None,
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 34.0,
+                "resets_at": CHECKED_AT,
+                "signal": "official",
+                "status": "current",
+                "observed_at": CHECKED_AT,
+                "reason": None,
+            }],
+        }
+        wire = identify(payload)
+        self.assertTrue(self.store.save(wire, CHECKED_AT))
+        loaded = self.store.load()
+        self.assertIsNotNone(loaded)
+        restored = dashboard_wire.decode_payload(loaded["wire"])
+        self.assertEqual("official", restored["quota"]["claude"]["basis"])
+        self.assertEqual(34.0, restored["quota"]["entries"][0]["used_percent"])
+
+        # Extra unwhitelisted private key inside entries must be rejected.
+        bad = copy.deepcopy(payload)
+        bad["quota"]["entries"][0]["transcript_path"] = "/synthetic/secret"
+        self.assertFalse(self.store.save(identify(bad), CHECKED_AT))
+
+    @unittest.skipUnless(live_snapshot._supported(),
+                         'requires POSIX snapshot-store capabilities')
     def test_round_trip_uses_one_private_file_and_returns_original_wire(self):
         self.assertIsNone(self.store.load())
         self.assertFalse(self.directory.exists())
@@ -606,6 +650,39 @@ class SnapshotStoreTests(unittest.TestCase):
                        {"sources": ["claude"], "since": "not-a-date"},
                        {"sources": ["claude"], "since": "2026-12-01", "until": "2026-01-01"}):
             self.assertIsNone(live_snapshot.create_store(**kwargs))
+
+    @unittest.skipUnless(live_snapshot._supported(),
+                         'requires POSIX snapshot-store capabilities')
+    def test_antigravity_root_changes_invalidate_snapshot(self):
+        from tokens_cli import antigravity_usage
+        dir_a = str(self.root / "ag-a")
+        dir_b = str(self.root / "ag-b")
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": dir_a}):
+            self.save()
+            fp1 = self.store._fingerprint()
+            with mock.patch.object(
+                antigravity_usage, "discover",
+                side_effect=AssertionError("unchanged snapshot must not rescan"),
+            ):
+                self.assertIsNotNone(self.store.load())
+                self.assertIsNotNone(self.store.load())
+                self.assertEqual(fp1, self.store._fingerprint())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": dir_b}):
+            self.assertIsNone(self.store.load())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}), \
+                mock.patch.object(antigravity_usage, "ROOT", dir_a), \
+                mock.patch.object(antigravity_usage, "CLI_ROOT", dir_b):
+            self.assertIsNone(self.store.load())
+            self.save()
+            with mock.patch.object(
+                antigravity_usage, "discover",
+                side_effect=AssertionError("unchanged snapshot must not rescan"),
+            ):
+                self.assertIsNotNone(self.store.load())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}), \
+                mock.patch.object(antigravity_usage, "ROOT", dir_a), \
+                mock.patch.object(antigravity_usage, "CLI_ROOT", str(self.root / "ag-c")):
+            self.assertIsNone(self.store.load())
 
 
 if __name__ == "__main__":

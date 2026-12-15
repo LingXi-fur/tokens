@@ -30,6 +30,9 @@ SESSION_ID_MAX_LEN = 128
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
 PLACEHOLDER = "tokens: —"
 WARN_ENV = "TOKENS_LINE_WARN_USD"
+CLAUDE_QUOTA_CACHE_NAME = "claude-quota-v1.json"
+CLAUDE_QUOTA_CACHE_SCHEMA = 1
+_CLAUDE_RATE_LIMIT_WINDOWS = ("five_hour", "seven_day")
 FORMAT_FIELDS = frozenset({
     "cost", "session_cost", "tokens", "top", "top_share", "delta", "age", "unpriced",
 })
@@ -92,7 +95,7 @@ def _parse_iso_dt(value):
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
@@ -507,8 +510,142 @@ def with_checked_at(summary, checked_at):
 # Client-side stdin session reader, HTTP fetch & formatting (stdlib only)
 # ---------------------------------------------------------------------------
 
+def _parse_reset_epoch(value):
+    """Accept Unix epoch seconds or ISO-8601 timestamps; return float seconds or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value < 0:
+            return None
+        return float(value)
+    if isinstance(value, str):
+        parsed = _parse_iso_dt(value)
+        if parsed is None:
+            return None
+        ts = parsed.timestamp()
+        if not math.isfinite(ts) or ts < 0:
+            return None
+        return ts
+    return None
+
+
+def _parse_rate_limits(raw_limits):
+    """Extract only percentage and reset timestamp for Claude official windows."""
+    if not isinstance(raw_limits, dict):
+        return None
+    windows = {}
+    for name in _CLAUDE_RATE_LIMIT_WINDOWS:
+        block = raw_limits.get(name)
+        if not isinstance(block, dict):
+            continue
+        used = _finite_number(block.get("used_percentage"))
+        if used is None or used > 100.0:
+            continue
+        raw_reset = block.get("resets_at")
+        if raw_reset is None:
+            resets_at = None
+        else:
+            resets_at = _parse_reset_epoch(raw_reset)
+            if resets_at is None:
+                continue
+        windows[name] = {
+            "used_percentage": used,
+            "resets_at": resets_at,
+        }
+    return windows or None
+
+
+def _default_cache_dir():
+    """Return the tokens cache directory without importing heavy modules."""
+    cfg = sys.modules.get("tokens_cli.config")
+    if cfg is not None:
+        configured = getattr(cfg, "CACHE_DIR", None)
+        if isinstance(configured, str) and configured:
+            return configured
+    home = os.path.expanduser("~")
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    elif sys.platform == "darwin":
+        root = os.path.join(home, "Library", "Caches")
+    else:
+        root = os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    return os.path.join(root, "ai-cli-tokens")
+
+
+def claude_quota_cache_path(cache_dir=None):
+    directory = cache_dir if isinstance(cache_dir, str) and cache_dir else _default_cache_dir()
+    return os.path.join(directory, CLAUDE_QUOTA_CACHE_NAME)
+
+
+def save_claude_quota_cache(rate_limits, *, observed_at=None, cache_dir=None):
+    """Atomically persist Claude statusLine rate_limits with mode 0600.
+
+    Stores only schema version, sampling timestamp, used percentage, and reset
+    timestamp — never session IDs, transcript paths, cwd, or message bodies.
+    Silently ignores I/O failures so statusLine rendering never breaks.
+    """
+    windows = _parse_rate_limits(rate_limits)
+    if not windows:
+        return False
+    sampled = _finite_number(observed_at)
+    if sampled is None:
+        sampled = time.time()
+    payload_windows = {}
+    for name, item in windows.items():
+        payload_windows[name] = {
+            "used_percentage": item["used_percentage"],
+            "resets_at": item["resets_at"],
+            "observed_at": sampled,
+        }
+    payload = {
+        "v": CLAUDE_QUOTA_CACHE_SCHEMA,
+        "observed_at": sampled,
+        "windows": payload_windows,
+    }
+    target = claude_quota_cache_path(cache_dir=cache_dir)
+    directory = os.path.dirname(target)
+    temporary = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        for attempt in range(8):
+            candidate = os.path.join(
+                directory,
+                f".claude-quota-{os.getpid()}-{time.time_ns()}-{attempt}.tmp",
+            )
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                temporary = candidate
+                break
+            except FileExistsError:
+                continue
+        if temporary is None:
+            return False
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        if os.name == "posix":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+        return True
+    except OSError:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        return False
+
+
 def parse_stdin_session(raw):
-    """Extract only validated ``session_id`` and ``cost.total_cost_usd`` from stdin JSON.
+    """Extract only validated ``session_id``, ``cost.total_cost_usd``, and ``rate_limits``.
 
     Follows Claude Code's official statusLine stdin schema:
     https://code.claude.com/docs/en/statusline
@@ -537,10 +674,14 @@ def parse_stdin_session(raw):
     cost_block = obj.get("cost")
     if isinstance(cost_block, dict):
         cost_usd = _finite_number(cost_block.get("total_cost_usd"))
+    rate_limits = _parse_rate_limits(obj.get("rate_limits"))
 
-    if session_id is None and cost_usd is None:
+    if session_id is None and cost_usd is None and rate_limits is None:
         return None
-    return {"session_id": session_id, "cost_usd": cost_usd}
+    result = {"session_id": session_id, "cost_usd": cost_usd}
+    if rate_limits is not None:
+        result["rate_limits"] = rate_limits
+    return result
 
 
 def read_stdin_session(stream=None, *, timeout=STDIN_TIMEOUT):
@@ -1007,6 +1148,11 @@ def run_cli(argv, *, timeout=DEFAULT_TIMEOUT, stdin=None):
             session_info = read_stdin_session(stdin, timeout=STDIN_TIMEOUT)
         except Exception:  # never crash or block status bar on stdin failures
             session_info = None
+        if isinstance(session_info, dict) and session_info.get("rate_limits"):
+            try:
+                save_claude_quota_cache(session_info["rate_limits"])
+            except Exception:
+                pass
 
     claude_cost = (
         session_info.get("cost_usd")
