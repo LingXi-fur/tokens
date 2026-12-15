@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "digest"]
+            "outcomes", "line", "service", "digest", "top"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -27,11 +27,13 @@ _LAZY_MODULES = {
     "report_term": ".report_term",
     "service": ".service",
     "source_registry": ".sources",
+    "top": ".top",
 }
 
 _VALUE_FLAGS = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
+    "--limit",
 })
 
 
@@ -153,7 +155,7 @@ def build_parser():
     parser.add_argument("--html", action="store_true", help="write a static HTML report")
     parser.add_argument("--dashboard", action="store_true", help="write the interactive offline dashboard")
     parser.add_argument("--anonymize", action="store_true",
-                        help="pseudonymize identifiers in an offline or live dashboard")
+                        help="pseudonymize identifiers in dashboard, demo, serve, digest, or top mode")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
     parser.add_argument("--output", metavar="PATH",
                         help="output directory (default: ./out); with digest, a Markdown file")
@@ -164,7 +166,9 @@ def build_parser():
     parser.add_argument("--models", action="store_true",
                         help="with doctor, show how Claude request names map to models")
     parser.add_argument("--json", action="store_true",
-                        help="with doctor, quota, outcomes, or line, print machine-readable JSON")
+                        help="with doctor, quota, outcomes, line, or top, print machine-readable JSON")
+    parser.add_argument("--limit", type=_positive_int, default=None,
+                        help="with top, maximum number of sessions to show (default: 10)")
     parser.add_argument("--format", metavar="TEMPLATE",
                         help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
     parser.add_argument("--day", action="store_true",
@@ -348,15 +352,17 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top")
     ):
-        parser.error("--anonymize requires dashboard, demo, serve, or digest mode")
+        parser.error("--anonymize requires dashboard, demo, serve, digest, or top mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.format is not None and args.range != "line":
         parser.error("--format requires line mode")
-    if args.json and not (args.range in ("doctor", "quota", "outcomes", "line")):
-        parser.error("--json requires doctor, quota, outcomes, or line")
+    if args.limit is not None and args.range != "top":
+        parser.error("--limit requires top mode")
+    if args.json and not (args.range in ("doctor", "quota", "outcomes", "line", "top")):
+        parser.error("--json requires doctor, quota, outcomes, line, or top")
     if args.day and args.range != "digest":
         parser.error("--day requires digest mode")
     if args.copy and args.range != "digest":
@@ -595,6 +601,36 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
             outcomes.print_report(report, lang=args.lang)
+        return 0
+
+    if args.range == "top":
+        if not selected_sources:
+            _no_records_message(selected_sources, lang=args.lang)
+            return 1
+        try:
+            records = readers.read_all(sources=selected_sources,
+                                       use_cache=not args.no_cache)
+        except readers.CollectionIncompleteError:
+            print(
+                "Local log collection is incomplete; no top-sessions report was produced. "
+                "Check log readability and collection limits, then retry.",
+                file=sys.stderr,
+            )
+            return 1
+        if not records:
+            _no_records_message(selected_sources, lang=args.lang)
+            return 1
+        report = top.build_top(
+            records,
+            since=args.since,
+            until=args.until,
+            limit=args.limit or top.DEFAULT_LIMIT,
+            anonymize=args.anonymize,
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            top.print_report(report, lang=args.lang)
         return 0
 
     if args.range == "demo":
