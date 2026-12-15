@@ -74,7 +74,7 @@ class TasksTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def fake_command(self, payload, *, sleep=0, code=0):
+    def fake_command(self, payload, *, sleep=0, code=0, gate_file=None):
         previous = os.environ.get("TOKENS_ATB_CMD")
         self.addCleanup(lambda: os.environ.__setitem__("TOKENS_ATB_CMD", previous)
                         if previous is not None
@@ -84,11 +84,22 @@ class TasksTests(unittest.TestCase):
         except OSError:
             pass
         script = self.root / "fake_atb.py"
+        wait_block = ""
+        if gate_file is not None:
+            gate_path = str(gate_file)
+            self.addCleanup(lambda p=gate_path: Path(p).touch() if Path(p).parent.exists() else None)
+            wait_block = (
+                "import os\n"
+                f"_deadline = time.monotonic() + 30.0\n"
+                f"while not os.path.exists({gate_path!r}) and time.monotonic() < _deadline:\n"
+                "    time.sleep(0.01)\n"
+            )
         script.write_text(
             "import json,sys,time\n"
-            f"time.sleep({sleep!r})\n"
-            f"print({json.dumps(json.dumps(payload))})\n"
-            f"sys.exit({code})\n",
+            + wait_block
+            + f"time.sleep({sleep!r})\n"
+            + f"print({json.dumps(json.dumps(payload))})\n"
+            + f"sys.exit({code})\n",
             encoding="utf-8",
         )
         os.environ["TOKENS_ATB_CMD"] = f'{sys.executable} "{script}"'
@@ -241,15 +252,17 @@ class TasksTests(unittest.TestCase):
         self.assertIn("$8.50", text)
 
     def test_background_returns_loading_then_cached_result(self):
+        gate = self.root / "release-bg-1"
         self.fake_command(export([task("T1", "a", [
             segment("claude-code", "s", "2026-11-19T10:00:00Z",
-                    "2026-11-19T10:10:00Z")])]), sleep=0.2)
+                    "2026-11-19T10:10:00Z")])]), gate_file=gate)
         records = [record("s", "2026-11-19T10:05:00Z")]
         block, _ = self.build(records, background=True)
         self.assertFalse(block["available"])
         self.assertTrue(block["loading"])
-        deadline = time.time() + 5
-        while time.time() < deadline:
+        gate.touch()
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
             block, _ = self.build(records, background=True)
             if block["available"]:
                 break
@@ -258,16 +271,18 @@ class TasksTests(unittest.TestCase):
 
     def test_finished_background_export_notifies_listeners(self):
         import threading
+        gate = self.root / "release-bg-2"
         self.fake_command(export([task("T1", "a", [
             segment("claude-code", "s", "2026-11-19T10:00:00Z",
-                    "2026-11-19T10:10:00Z")])]), sleep=0.1)
+                    "2026-11-19T10:10:00Z")])]), gate_file=gate)
         done = threading.Event()
         tasks.add_refresh_listener(done.set)
         self.addCleanup(tasks.remove_refresh_listener, done.set)
         block, _ = self.build([record("s", "2026-11-19T10:05:00Z")],
                               background=True)
         self.assertTrue(block["loading"])
-        self.assertTrue(done.wait(5), "serve must be told the export is cached")
+        gate.touch()
+        self.assertTrue(done.wait(20), "serve must be told the export is cached")
         block, _ = self.build([record("s", "2026-11-19T10:05:00Z")],
                               background=True)
         self.assertTrue(block["available"])
@@ -278,16 +293,18 @@ class TasksTests(unittest.TestCase):
     def test_refresh_signature_tracks_exports_and_taskboard(self):
         import os
         import threading
+        gate = self.root / "release-bg-3"
         self.fake_command(export([task("T1", "a", [
             segment("claude-code", "s", "2026-11-19T10:00:00Z",
-                    "2026-11-19T10:10:00Z")])]), sleep=0.1)
+                    "2026-11-19T10:10:00Z")])]), gate_file=gate)
         done = threading.Event()
         tasks.add_refresh_listener(done.set)
         self.addCleanup(tasks.remove_refresh_listener, done.set)
         self.build([record("s", "2026-11-19T10:05:00Z")], background=True)
         before = tasks.refresh_signature()
         self.assertEqual(1, len(before[1]), "the built repository is tracked")
-        self.assertTrue(done.wait(5))
+        gate.touch()
+        self.assertTrue(done.wait(20))
         after_export = tasks.refresh_signature()
         self.assertNotEqual(before, after_export)
         board = os.path.join(before[1][0][0], ".taskboard")

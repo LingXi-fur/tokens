@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Command-line interface for local AI CLI token analytics."""
+import calendar
 import importlib
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta
 
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line"]
+            "outcomes", "line", "service", "digest"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
     "config": ".config",
     "demo": ".demo",
+    "digest": ".digest",
     "doctor": ".doctor",
     "live_dashboard": ".live_dashboard",
     "outcomes": ".outcomes",
@@ -22,6 +25,7 @@ _LAZY_MODULES = {
     "report_dashboard": ".report_dashboard",
     "report_html": ".report_html",
     "report_term": ".report_term",
+    "service": ".service",
     "source_registry": ".sources",
 }
 
@@ -58,15 +62,14 @@ def _ensure_cli_imports():
         __getattr__("open_url")
 
 
-def _is_line_argv(raw_argv):
-    """Return True when argv invokes the fast-path `tokens line` command."""
+def _first_positional(raw_argv):
     i = 0
     n = len(raw_argv)
     first_positional = None
     while i < n:
         tok = raw_argv[i]
         if tok == "--version":
-            return False
+            return None
         if tok == "--":
             if i + 1 < n and first_positional is None:
                 first_positional = raw_argv[i + 1]
@@ -80,7 +83,17 @@ def _is_line_argv(raw_argv):
         if first_positional is None:
             first_positional = tok
         i += 1
-    return first_positional == "line"
+    return first_positional
+
+
+def _is_line_argv(raw_argv):
+    """Return True when argv invokes the fast-path `tokens line` command."""
+    return _first_positional(raw_argv) == "line"
+
+
+def _is_service_argv(raw_argv):
+    """Return True when argv invokes the `tokens service` subcommand."""
+    return _first_positional(raw_argv) == "service"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -114,8 +127,23 @@ def build_parser():
     )
     parser.add_argument("range", nargs="?", default="day", choices=RANGES,
                         help="report range or command (default: day)")
-    parser.add_argument("--since", help="start date in YYYY-MM-DD")
-    parser.add_argument("--until", help="end date in YYYY-MM-DD")
+    parser.add_argument(
+        "--since",
+        metavar="DATE",
+        help=(
+            "inclusive start date (YYYY-MM-DD, YYYY-MM, today, yesterday, "
+            "Nd/Nw/Nm such as 7d/2w/3m, this-week, last-week, this-month, "
+            "last-month, or 今天/昨天/本周/上周/本月/上月)"
+        ),
+    )
+    parser.add_argument(
+        "--until",
+        metavar="DATE",
+        help=(
+            "inclusive end date (same formats as --since; period names and "
+            "YYYY-MM resolve to the period's last day)"
+        ),
+    )
     parser.add_argument("--days", type=_positive_int, default=14, help="days shown in day mode")
     parser.add_argument("--weeks", type=_positive_int, default=8, help="weeks shown in week mode")
     parser.add_argument("--months", type=_positive_int, default=6, help="months shown in month mode")
@@ -127,7 +155,8 @@ def build_parser():
     parser.add_argument("--anonymize", action="store_true",
                         help="pseudonymize identifiers in an offline or live dashboard")
     parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
-    parser.add_argument("--output", metavar="DIR", help="output directory (default: ./out)")
+    parser.add_argument("--output", metavar="PATH",
+                        help="output directory (default: ./out); with digest, a Markdown file")
     parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
     parser.add_argument("--lang", choices=lang_module.SUPPORTED,
                         help="terminal and static HTML language (en or zh; default: system locale)")
@@ -138,6 +167,10 @@ def build_parser():
                         help="with doctor, quota, outcomes, or line, print machine-readable JSON")
     parser.add_argument("--format", metavar="TEMPLATE",
                         help="with line, custom template using {cost} {tokens} {top} {top_share} {delta} {age}")
+    parser.add_argument("--day", action="store_true",
+                        help="with digest, report only today")
+    parser.add_argument("--copy", action="store_true",
+                        help="with digest, copy the Markdown to the clipboard")
     parser.add_argument("--interval", type=_positive_float, default=300.0,
                         help="live Dashboard check interval in seconds (default: 300)")
     parser.add_argument("--port", type=_port, default=8765,
@@ -167,25 +200,147 @@ def _port(value):
     return number
 
 
-def _date(value, flag, parser):
+_DATE_FORMATS_HELP = (
+    "YYYY-MM-DD, YYYY-MM, today, yesterday, Nd/Nw/Nm (e.g. 7d, 2w, 3m), "
+    "this-week, last-week, this-month, last-month, "
+    "or Chinese aliases 今天/昨天/本周/上周/本月/上月"
+)
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_ISO_MONTH_RE = re.compile(r"(\d{4})-(\d{2})", re.ASCII)
+_RELATIVE_OFFSET_RE = re.compile(r"([1-9]\d*)([dwm])", re.ASCII)
+_RELATIVE_ALIASES = {
+    "today": "today",
+    "今天": "today",
+    "yesterday": "yesterday",
+    "昨天": "yesterday",
+    "this-week": "this-week",
+    "本周": "this-week",
+    "last-week": "last-week",
+    "上周": "last-week",
+    "this-month": "this-month",
+    "本月": "this-month",
+    "last-month": "last-month",
+    "上月": "last-month",
+}
+
+
+def _month_bounds(year, month):
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def _subtract_months(anchor, months):
+    month_index = anchor.year * 12 + (anchor.month - 1) - months
+    year, month0 = divmod(month_index, 12)
+    month = month0 + 1
+    if year < 1:
+        raise ValueError("date out of range")
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def parse_relative_date(text, today, *, bound="since"):
+    """Parse an absolute or relative date string relative to ``today``.
+
+    ``bound`` selects the interval endpoint for period expressions
+    (``YYYY-MM``, ``this-week``, ``last-week``, ``this-month``, ``last-month``
+    and their Chinese aliases): ``"since"`` returns the start date and
+    ``"until"`` returns the inclusive end date.
+    """
+    if bound not in ("since", "until"):
+        raise ValueError(f"unsupported bound: {bound!r}")
+    if not isinstance(text, str):
+        raise ValueError("date must be a string")
+    if isinstance(today, datetime):
+        today = today.date()
+
+    raw = text.strip()
+    if not raw:
+        raise ValueError("empty date")
+
+    if _ISO_DATE_RE.fullmatch(raw):
+        return date.fromisoformat(raw)
+
+    month_match = _ISO_MONTH_RE.fullmatch(raw)
+    if month_match:
+        year = int(month_match.group(1))
+        month = int(month_match.group(2))
+        if year < 1 or not (1 <= month <= 12):
+            raise ValueError(f"invalid month: {raw}")
+        start, end = _month_bounds(year, month)
+        return start if bound == "since" else end
+
+    key = raw.lower()
+    canonical = _RELATIVE_ALIASES.get(key)
+    if canonical is not None:
+        try:
+            if canonical == "today":
+                return today
+            if canonical == "yesterday":
+                return today - timedelta(days=1)
+            if canonical == "this-week":
+                start = today - timedelta(days=today.weekday())
+                return start if bound == "since" else start + timedelta(days=6)
+            if canonical == "last-week":
+                start = today - timedelta(days=today.weekday() + 7)
+                return start if bound == "since" else start + timedelta(days=6)
+            if canonical == "this-month":
+                start, end = _month_bounds(today.year, today.month)
+                return start if bound == "since" else end
+            if canonical == "last-month":
+                if today.month == 1:
+                    year, month = today.year - 1, 12
+                else:
+                    year, month = today.year, today.month - 1
+                start, end = _month_bounds(year, month)
+                return start if bound == "since" else end
+        except OverflowError as exc:
+            raise ValueError(f"date out of range: {raw}") from exc
+
+    offset_match = _RELATIVE_OFFSET_RE.fullmatch(key)
+    if offset_match:
+        amount = int(offset_match.group(1))
+        unit = offset_match.group(2)
+        try:
+            if unit == "d":
+                return today - timedelta(days=amount - 1)
+            if unit == "w":
+                return today - timedelta(days=amount * 7 - 1)
+            return _subtract_months(today, amount)
+        except OverflowError as exc:
+            raise ValueError(f"date offset out of range: {raw}") from exc
+
+    raise ValueError(f"unsupported date: {raw}")
+
+
+def _date(value, flag, parser, today=None):
     if value is None:
         return None
+    if today is None:
+        _ensure_cli_imports()
+        today = datetime.now(config.TZ).date()
+    bound = "until" if flag == "--until" else "since"
     try:
-        return date.fromisoformat(value).isoformat()
+        return parse_relative_date(value, today, bound=bound).isoformat()
     except ValueError:
-        parser.error(f"{flag} must use YYYY-MM-DD")
+        parser.error(f"{flag} must be {_DATE_FORMATS_HELP}")
 
 
 def _configure(args, parser):
-    if args.output:
+    if args.output and args.range != "digest":
         config.set_output_dir(args.output)
     if args.timezone:
         try:
             config.set_timezone(args.timezone)
         except ValueError as exc:
             parser.error(str(exc))
-    args.since = _date(args.since, "--since", parser)
-    args.until = _date(args.until, "--until", parser)
+    today = (
+        datetime.now(config.TZ).date()
+        if (args.since is not None or args.until is not None)
+        else None
+    )
+    args.since = _date(args.since, "--since", parser, today=today)
+    args.until = _date(args.until, "--until", parser, today=today)
     try:
         args.lang = lang_module.resolve_lang(args.lang)
     except ValueError as exc:
@@ -193,15 +348,19 @@ def _configure(args, parser):
     if args.since and args.until and args.since > args.until:
         parser.error("--since must not be after --until")
     if args.anonymize and not (
-        args.dashboard or args.range in ("dashboard", "demo", "serve")
+        args.dashboard or args.range in ("dashboard", "demo", "serve", "digest")
     ):
-        parser.error("--anonymize requires dashboard, demo, or serve mode")
+        parser.error("--anonymize requires dashboard, demo, serve, or digest mode")
     if args.models and args.range != "doctor":
         parser.error("--models requires doctor mode")
     if args.format is not None and args.range != "line":
         parser.error("--format requires line mode")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line")):
         parser.error("--json requires doctor, quota, outcomes, or line")
+    if args.day and args.range != "digest":
+        parser.error("--day requires digest mode")
+    if args.copy and args.range != "digest":
+        parser.error("--copy requires digest mode")
 
 
 def _open_generated(path):
@@ -214,7 +373,22 @@ def _open_generated(path):
         print(f"Could not open the browser automatically. Open this file: {path}", file=sys.stderr)
 
 
-def _no_records_message(sources):
+def _no_records_message(sources, lang="en"):
+    if lang == "zh":
+        print("未找到受支持的 token 日志。", file=sys.stderr)
+        for source in sources:
+            registered = source_registry.BY_NAME.get(source)
+            print(f"  {source}: {registered.root() if registered else '未知来源'}",
+                  file=sys.stderr)
+        print(
+            "请运行 `tokens doctor`（源码检出可用 `./run doctor`）逐项检查来源。",
+            file=sys.stderr,
+        )
+        print(
+            "也可以运行 `tokens demo --open`（或 `./run demo --open`）体验离线合成示例。",
+            file=sys.stderr,
+        )
+        return
     print("No supported token logs were found.", file=sys.stderr)
     for source in sources:
         registered = source_registry.BY_NAME.get(source)
@@ -237,6 +411,9 @@ def main(argv=None):
     if _is_line_argv(raw_argv):
         from . import line as line_module
         return line_module.run_cli(raw_argv)
+    if _is_service_argv(raw_argv):
+        service_module = globals().get("service") or __getattr__("service")
+        return service_module.run_cli(raw_argv)
     _ensure_cli_imports()
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -253,11 +430,15 @@ def main(argv=None):
         if args.lang:
             line_argv += ["--lang", args.lang]
         return line_module.run_cli(line_argv)
+    if args.range == "service":
+        # Abbreviated flags such as `--la zh service` miss the fast path above;
+        # `tokens service` must still never fall back to scanning logs.
+        return service.run_cli(raw_argv)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range != "demo":
+    if discovery_text and not args.json and args.range not in ("demo", "digest"):
         print(discovery_text, flush=True)
 
     if args.range == "doctor":
@@ -400,6 +581,9 @@ def main(argv=None):
         finally:
             server.server_close()
         return 0
+
+    if args.range == "digest":
+        return digest.run(args, selected_sources, args.lang)
 
     if args.range == "outcomes":
         if not selected_sources:

@@ -1,5 +1,6 @@
 from tests import _hermetic  # noqa: F401
 import http.client
+import errno
 import io
 import json
 import socket
@@ -17,6 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from tokens_cli import config, dashboard_payload, dashboard_wire, line, live_dashboard
+
+# Generous upper bounds for synchronization waits so busy CI/host scheduling
+# never causes false failures while real deadlocks or regressions still fail.
+_WAIT_TIMEOUT = 15.0
+_BLOCK_TIMEOUT = 30.0
 
 
 class _FakeDashboard:
@@ -80,15 +86,15 @@ class ScanLoopWakeTests(unittest.TestCase):
             target=live_dashboard.LiveDashboard._scan_loop,
             args=(holder, 3600.0), daemon=True)
         thread.start()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + _WAIT_TIMEOUT
         while not scans and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(1, len(scans))
         holder._wake_event.set()
-        self.assertTrue(second.wait(5), "a wake must trigger a scan before the interval")
+        self.assertTrue(second.wait(_WAIT_TIMEOUT), "a wake must trigger a scan before the interval")
         holder._stop_event.set()
         holder._wake_event.set()
-        thread.join(5)
+        thread.join(_WAIT_TIMEOUT)
         self.assertFalse(thread.is_alive())
 
     @staticmethod
@@ -105,7 +111,7 @@ class ScanLoopWakeTests(unittest.TestCase):
     def _stop_holder(holder, thread):
         holder._stop_event.set()
         holder._wake_event.set()
-        thread.join(5)
+        thread.join(_WAIT_TIMEOUT)
 
     def test_default_taskboard_poll_interval_is_fifteen_seconds(self):
         self.assertEqual(15, live_dashboard.TASKBOARD_POLL_SECONDS)
@@ -134,10 +140,10 @@ class ScanLoopWakeTests(unittest.TestCase):
                 args=(holder, 3600.0), daemon=True)
             thread.start()
             try:
-                self.assertTrue(first.wait(5))
+                self.assertTrue(first.wait(_WAIT_TIMEOUT))
                 self.assertEqual(1, len(scans))
                 state["sig"] = (0, (("/repo", 200),))
-                self.assertTrue(second.wait(5), "a .taskboard/ change must trigger a scan before the interval")
+                self.assertTrue(second.wait(_WAIT_TIMEOUT), "a .taskboard/ change must trigger a scan before the interval")
                 holder._file_signature.assert_not_called()
             finally:
                 self._stop_holder(holder, thread)
@@ -170,16 +176,16 @@ class ScanLoopWakeTests(unittest.TestCase):
                 args=(holder, 3600.0), daemon=True)
             thread.start()
             try:
-                self.assertTrue(first.wait(5))
+                self.assertTrue(first.wait(_WAIT_TIMEOUT))
                 state["sig"] = (0, (("/repo", 200),))
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + _WAIT_TIMEOUT
                 while len(scans) < 2 and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertEqual(2, len(scans), "the change triggers one early scan")
                 self.assertFalse(retriggered.wait(0.5),
                                  "a failed scan must not be retried every poll")
                 state["sig"] = (0, (("/repo", 300),))
-                self.assertTrue(retriggered.wait(5), "a newer change triggers again")
+                self.assertTrue(retriggered.wait(_WAIT_TIMEOUT), "a newer change triggers again")
             finally:
                 self._stop_holder(holder, thread)
         self.assertFalse(thread.is_alive())
@@ -215,8 +221,8 @@ class ScanLoopWakeTests(unittest.TestCase):
                         args=(holder, 3600.0), daemon=True)
                     thread.start()
                     try:
-                        self.assertTrue(first.wait(5))
-                        self.assertTrue(polled.wait(5))
+                        self.assertTrue(first.wait(_WAIT_TIMEOUT))
+                        self.assertTrue(polled.wait(_WAIT_TIMEOUT))
                         elapsed = time.monotonic() - started_wait["t"]
                         self.assertGreaterEqual(elapsed, 0.04)
                         self.assertEqual(1, len(scans))
@@ -246,7 +252,7 @@ class ScanLoopWakeTests(unittest.TestCase):
                 args=(holder, 3600.0), daemon=True)
             thread.start()
             try:
-                self.assertTrue(first.wait(5))
+                self.assertTrue(first.wait(_WAIT_TIMEOUT))
                 time.sleep(0.08)
                 self.assertEqual(1, len(scans))
             finally:
@@ -285,10 +291,10 @@ class ScanLoopWakeTests(unittest.TestCase):
                 args=(holder, 3600.0), daemon=True)
             thread.start()
             try:
-                self.assertTrue(first.wait(5))
-                self.assertTrue(errored.wait(5))
+                self.assertTrue(first.wait(_WAIT_TIMEOUT))
+                self.assertTrue(errored.wait(_WAIT_TIMEOUT))
                 self.assertTrue(thread.is_alive())
-                self.assertTrue(second.wait(5), "loop must survive refresh_signature errors and keep polling")
+                self.assertTrue(second.wait(_WAIT_TIMEOUT), "loop must survive refresh_signature errors and keep polling")
             finally:
                 self._stop_holder(holder, thread)
         self.assertFalse(thread.is_alive())
@@ -309,13 +315,15 @@ class ScanLoopWakeTests(unittest.TestCase):
                 target=live_dashboard.LiveDashboard._scan_loop,
                 args=(holder, 3600.0), daemon=True)
             thread.start()
-            self.assertTrue(first.wait(5))
+            self.assertTrue(first.wait(_WAIT_TIMEOUT))
             time.sleep(0.02)
             started = time.monotonic()
             self._stop_holder(holder, thread)
             elapsed = time.monotonic() - started
         self.assertFalse(thread.is_alive())
-        self.assertLess(elapsed, 1.0)
+        # Normally <0.05s; 10s allows heavy host load while still proving stop
+        # did not wait for the 60s TASKBOARD_POLL_SECONDS sleep.
+        self.assertLess(elapsed, 10.0)
 
 
 class LiveDashboardTests(unittest.TestCase):
@@ -364,7 +372,7 @@ class LiveDashboardTests(unittest.TestCase):
     def blocking_read_all(entered, release):
         def read_all(**kwargs):
             entered.set()
-            release.wait(5)
+            release.wait(_BLOCK_TIMEOUT)
             return []
         return read_all
 
@@ -376,8 +384,8 @@ class LiveDashboardTests(unittest.TestCase):
             target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
         # addCleanup runs LIFO: shutdown must precede join, or join burns its
-        # whole 2s timeout while the server thread is still serving.
-        self.addCleanup(thread.join, 2)
+        # whole timeout while the server thread is still serving.
+        self.addCleanup(thread.join, _WAIT_TIMEOUT)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server, dashboard
@@ -389,14 +397,15 @@ class LiveDashboardTests(unittest.TestCase):
             target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
         # addCleanup runs LIFO: shutdown must precede join, or join burns its
-        # whole 2s timeout while the server thread is still serving.
-        self.addCleanup(thread.join, 2)
+        # whole timeout while the server thread is still serving.
+        self.addCleanup(thread.join, _WAIT_TIMEOUT)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server
 
     def request(self, server, path, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=_WAIT_TIMEOUT)
         connection.request("GET", path, headers=headers or {})
         response = connection.getresponse()
         body = response.read()
@@ -473,14 +482,20 @@ class LiveDashboardTests(unittest.TestCase):
         dashboard = _FakeDashboard()
         server = live_dashboard.LiveDashboardServer(0, dashboard, 300)
         errors = []
-        server.handle_error = lambda *args: errors.append(args)
+        error_recorded = threading.Event()
+
+        def record_error(*args):
+            errors.append(args)
+            error_recorded.set()
+
+        server.handle_error = record_error
         # Small poll_interval so server.shutdown() returns promptly in cleanup.
         thread = threading.Thread(
             target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
         # addCleanup runs LIFO: shutdown must precede join, or join burns its
-        # whole 2s timeout while the server thread is still serving.
-        self.addCleanup(thread.join, 2)
+        # whole timeout while the server thread is still serving.
+        self.addCleanup(thread.join, _WAIT_TIMEOUT)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
@@ -490,15 +505,19 @@ class LiveDashboardTests(unittest.TestCase):
             except (http.client.HTTPException, OSError):
                 pass
 
-        with mock.patch.object(dashboard, "page", side_effect=BrokenPipeError("client gone")):
+        broken_called = threading.Event()
+
+        def raise_broken_pipe(*args):
+            broken_called.set()
+            raise BrokenPipeError("client gone")
+
+        with mock.patch.object(dashboard, "page", side_effect=raise_broken_pipe):
             request_quietly("/")
-            time.sleep(0.05)
+            self.assertTrue(broken_called.wait(_WAIT_TIMEOUT))
         self.assertEqual([], errors)
         with mock.patch.object(dashboard, "page", side_effect=ValueError("boom")):
             request_quietly("/")
-            deadline = time.monotonic() + 2
-            while not errors and time.monotonic() < deadline:
-                time.sleep(0.01)
+            self.assertTrue(error_recorded.wait(_WAIT_TIMEOUT))
         self.assertEqual(1, len(errors))
 
     def test_concurrent_requests_never_scan_or_rebuild(self):
@@ -525,8 +544,8 @@ class LiveDashboardTests(unittest.TestCase):
                 target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
             thread.start()
             # addCleanup runs LIFO: shutdown must precede join, or join burns
-            # its whole 2s timeout while the server thread is still serving.
-            self.addCleanup(thread.join, 2)
+            # its whole timeout while the server thread is still serving.
+            self.addCleanup(thread.join, _WAIT_TIMEOUT)
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
 
@@ -535,21 +554,33 @@ class LiveDashboardTests(unittest.TestCase):
                 "/api/status",
                 "/api/snapshot?since=2026-08-01&until=2026-08-31",
             )
-            barrier = threading.Barrier(20)
+            barrier = threading.Barrier(20, timeout=_BLOCK_TIMEOUT)
             errors = []
+            completed = [0] * 20
             started = time.perf_counter()
 
             def worker(index):
                 barrier.wait()
-                for request_index in range(50):
+                for _ in range(50):
                     for path in paths:
                         try:
+                            # Generous per-request timeout so busy host scheduling
+                            # over 3000 concurrent short connections does not trip
+                            # spurious socket timeouts.
                             connection = http.client.HTTPConnection(
-                                "127.0.0.1", server.server_port, timeout=5)
-                            connection.request("GET", path)
-                            response = connection.getresponse()
-                            response.read()
-                            connection.close()
+                                "127.0.0.1", server.server_port, timeout=_BLOCK_TIMEOUT)
+                            try:
+                                connection.request("GET", path)
+                                response = connection.getresponse()
+                                response.read()
+                                if response.status != 200:
+                                    errors.append(
+                                        RuntimeError(f"unexpected status {response.status} for {path}")
+                                    )
+                                else:
+                                    completed[index] += 1
+                            finally:
+                                connection.close()
                         except Exception as exc:  # pragma: no cover - diagnostic
                             errors.append(exc)
 
@@ -558,15 +589,68 @@ class LiveDashboardTests(unittest.TestCase):
             for worker_thread in workers:
                 worker_thread.start()
             for worker_thread in workers:
-                worker_thread.join(30)
+                worker_thread.join(120)
+                self.assertFalse(
+                    worker_thread.is_alive(),
+                    "concurrent worker failed to finish within 120s",
+                )
             elapsed = time.perf_counter() - started
 
         self.assertEqual([], errors)
-        self.assertLess(elapsed, 30)
-        self.assertLessEqual(read_all.call_count, 1)
-        self.assertLessEqual(build_payload.call_count, 1)
+        self.assertEqual(20 * 50 * len(paths), sum(completed))
+        # Normally ~4s; 120s (30x) absorbs heavy host contention while still
+        # catching deadlocks or per-request full rescans.
+        self.assertLess(elapsed, 120)
+        self.assertEqual(0, read_all.call_count)
+        self.assertEqual(0, build_payload.call_count)
         print(f"serve concurrency: read_all={read_all.call_count} "
               f"build_payload={build_payload.call_count} elapsed={elapsed:.2f}s")
+
+    def _serve_with_failing_get(self, exc):
+        dashboard = _FakeDashboard()
+        server = live_dashboard.LiveDashboardServer(0, dashboard, 300)
+        thread = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        stderr = io.StringIO()
+
+        def fail(handler):
+            raise exc
+
+        with mock.patch.object(live_dashboard.LiveDashboardHandler, "_handle_get", fail), \
+                mock.patch("sys.stderr", stderr):
+            connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=2)
+            connection.sendall(
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n\r\n".encode())
+            connection.settimeout(2)
+            try:
+                connection.recv(1)
+            except OSError:
+                pass
+            connection.close()
+            time.sleep(0.2)
+        return stderr.getvalue()
+
+    def test_macos_plain_oserror_disconnects_are_quiet(self):
+        # macOS reports some torn-down sockets as plain OSError (EPROTOTYPE,
+        # ENOTCONN) rather than ConnectionError subclasses.
+        codes = [errno.ENOTCONN, errno.ESHUTDOWN]
+        if hasattr(errno, "EPROTOTYPE"):
+            codes.append(errno.EPROTOTYPE)
+        for code in codes:
+            with self.subTest(errno=errno.errorcode[code]):
+                with self.assertLogs("tokens.live", level="DEBUG") as logs:
+                    stderr = self._serve_with_failing_get(OSError(code, "teardown"))
+                self.assertNotIn("Traceback", stderr)
+                self.assertTrue(any("client disconnected" in line for line in logs.output))
+
+    def test_other_oserrors_still_reach_handle_error(self):
+        stderr = self._serve_with_failing_get(OSError(errno.EACCES, "real failure"))
+        self.assertIn("Traceback", stderr)
+        self.assertIn("real failure", stderr)
 
     def test_client_disconnect_mid_response_has_no_traceback(self):
         dashboard = _FakeDashboard()
@@ -577,20 +661,24 @@ class LiveDashboardTests(unittest.TestCase):
             target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
         # addCleanup runs LIFO: shutdown must precede join, or join burns its
-        # whole 2s timeout while the server thread is still serving.
-        self.addCleanup(thread.join, 2)
+        # whole timeout while the server thread is still serving.
+        self.addCleanup(thread.join, _WAIT_TIMEOUT)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         stderr = io.StringIO()
         with self.assertLogs("tokens.live", level="DEBUG") as logs, \
                 mock.patch("sys.stderr", stderr):
-            connection = socket.create_connection(("127.0.0.1", server.server_port), timeout=2)
+            connection = socket.create_connection(
+                ("127.0.0.1", server.server_port), timeout=_WAIT_TIMEOUT)
             connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                   struct.pack("ii", 1, 0))
             connection.sendall(
                 f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n\r\n".encode())
             connection.close()
-            time.sleep(0.3)
+            deadline = time.monotonic() + _WAIT_TIMEOUT
+            while (not any("client disconnected" in line for line in logs.output)
+                   and time.monotonic() < deadline):
+                time.sleep(0.01)
         self.assertNotIn("Traceback", stderr.getvalue())
         self.assertTrue(any("client disconnected" in line for line in logs.output))
 
@@ -1054,47 +1142,57 @@ class LiveDashboardTests(unittest.TestCase):
     def test_page_and_response_return_while_scan_blocked(self, read_all):
         entered = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         read_all.side_effect = self.blocking_read_all(entered, release)
         dashboard = live_dashboard.LiveDashboard(["claude"])
         with mock.patch.object(dashboard, "_file_signature", return_value=(("claude", "x", 1, 1),)):
             worker = threading.Thread(target=lambda: dashboard.refresh(force=True), daemon=True)
             worker.start()
-            self.assertTrue(entered.wait(3), "scan should reach read_all")
+            self.assertTrue(entered.wait(_WAIT_TIMEOUT), "scan should reach read_all")
             started = time.monotonic()
             page = dashboard.page(300)
             response = dashboard.response()
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 1.0)
+            # Primary proof is event ordering: both calls returned while the scan
+            # thread is still blocked on `release`.
+            self.assertTrue(worker.is_alive(), "scan must still be blocked")
+            # Normally <0.1s; 10s allows busy hosts while staying well below the 30s block.
+            self.assertLess(elapsed, 10.0)
             self.assertIn("html", page.lower())
             self.assertIsNone(response["wire"])
             self.assertFalse(response["has_snapshot"])
             self.assertTrue(response["refreshing"])
             self.assertEqual(1, read_all.call_count)
             release.set()
-            worker.join(3)
+            worker.join(_WAIT_TIMEOUT)
 
     @mock.patch("tokens_cli.live_dashboard.readers.read_all")
     def test_http_requests_do_not_wait_for_blocked_background_scan(self, read_all):
         entered = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         read_all.side_effect = self.blocking_read_all(entered, release)
         dashboard = live_dashboard.LiveDashboard(["claude"])
         with mock.patch.object(dashboard, "_file_signature", return_value=(("claude", "x", 1, 1),)):
             server = self.start_real_server(dashboard)
-            self.assertTrue(entered.wait(3), "background scan should start immediately")
+            self.assertTrue(entered.wait(_WAIT_TIMEOUT), "background scan should start immediately")
 
             started = time.monotonic()
             response, body = self.request(server, "/")
             page_elapsed = time.monotonic() - started
             self.assertEqual(200, response.status)
             self.assertIn(b"<html", body)
-            self.assertLess(page_elapsed, 1.0)
+            self.assertTrue(dashboard._scan_thread.is_alive(), "scan must still be blocked")
+            # Normally <0.1s; 10s allows busy hosts while staying well below the 30s block.
+            self.assertLess(page_elapsed, 10.0)
 
             started = time.monotonic()
             response, body = self.request(server, "/api/snapshot")
             snapshot_elapsed = time.monotonic() - started
             self.assertEqual(200, response.status)
-            self.assertLess(snapshot_elapsed, 1.0)
+            self.assertTrue(dashboard._scan_thread.is_alive(), "scan must still be blocked")
+            # Normally <0.1s; 10s allows busy hosts while staying well below the 30s block.
+            self.assertLess(snapshot_elapsed, 10.0)
             payload = json.loads(body)
             self.assertIsNone(payload["wire"])
             self.assertFalse(payload["has_snapshot"])
@@ -1107,18 +1205,21 @@ class LiveDashboardTests(unittest.TestCase):
     def test_concurrent_scan_is_dropped_not_queued(self, read_all):
         entered = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         read_all.side_effect = self.blocking_read_all(entered, release)
         dashboard = live_dashboard.LiveDashboard(["claude"])
         with mock.patch.object(dashboard, "_file_signature", return_value=(("claude", "x", 1, 1),)):
             worker = threading.Thread(target=lambda: dashboard.refresh(force=True), daemon=True)
             worker.start()
-            self.assertTrue(entered.wait(3))
+            self.assertTrue(entered.wait(_WAIT_TIMEOUT))
             started = time.monotonic()
             self.assertFalse(dashboard.refresh(force=True))
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(worker.is_alive(), "scan must still be blocked")
+            # Normally <0.05s; 10s allows busy hosts while staying well below the 30s block.
+            self.assertLess(time.monotonic() - started, 10.0)
             self.assertEqual(1, read_all.call_count)
             release.set()
-            worker.join(3)
+            worker.join(_WAIT_TIMEOUT)
 
     # -- background lifecycle -------------------------------------------------
     @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
@@ -1131,12 +1232,13 @@ class LiveDashboardTests(unittest.TestCase):
         with mock.patch.object(dashboard, "_file_signature", side_effect=signature):
             started = time.monotonic()
             dashboard.start(60)
-            deadline = started + 2
+            deadline = started + _WAIT_TIMEOUT
             while read_all.call_count < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertGreaterEqual(read_all.call_count, 1)
-            self.assertLess(time.monotonic() - started, 2)  # not waiting the 60 s interval
-            dashboard.stop(timeout=2)
+            # Normally <0.1s; 15s allows busy hosts while still proving it did not wait the 60s interval.
+            self.assertLess(time.monotonic() - started, _WAIT_TIMEOUT)
+            dashboard.stop(timeout=_WAIT_TIMEOUT)
             self.assertIsNone(dashboard._scan_thread)
             settled = read_all.call_count
             time.sleep(0.2)
@@ -1144,11 +1246,11 @@ class LiveDashboardTests(unittest.TestCase):
 
             # The same instance can restart and keeps scanning on a short loop.
             dashboard.start(0.05)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + _WAIT_TIMEOUT
             while read_all.call_count < settled + 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertGreaterEqual(read_all.call_count, settled + 2)
-            dashboard.stop(timeout=2)
+            dashboard.stop(timeout=_WAIT_TIMEOUT)
             steady = read_all.call_count
             time.sleep(0.25)
             self.assertEqual(steady, read_all.call_count)
@@ -1158,7 +1260,7 @@ class LiveDashboardTests(unittest.TestCase):
         dashboard = live_dashboard.LiveDashboard(["claude"])
         with mock.patch.object(dashboard, "_file_signature", return_value=(("claude", "x", 1, 1),)):
             server = live_dashboard.LiveDashboardServer(0, dashboard, 300)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + _WAIT_TIMEOUT
             while read_all.call_count < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertGreaterEqual(read_all.call_count, 1)
@@ -1185,8 +1287,8 @@ class LiveDashboardTests(unittest.TestCase):
         with mock.patch.object(dashboard, "_file_signature", side_effect=signature):
             dashboard.start(0.02)
             try:
-                self.assertTrue(first_failed.wait(3), "first scan should run immediately")
-                deadline = time.monotonic() + 3
+                self.assertTrue(first_failed.wait(_WAIT_TIMEOUT), "first scan should run immediately")
+                deadline = time.monotonic() + _WAIT_TIMEOUT
                 while not dashboard.response()["has_snapshot"] and time.monotonic() < deadline:
                     time.sleep(0.01)
                 # A later round recovered; the loop did not die on the error.
@@ -1194,13 +1296,14 @@ class LiveDashboardTests(unittest.TestCase):
                 self.assertIsNone(dashboard.response()["error"])
                 self.assertTrue(dashboard._scan_thread.is_alive())
             finally:
-                dashboard.stop(timeout=2)
+                dashboard.stop(timeout=_WAIT_TIMEOUT)
         self.assertIsNone(dashboard._scan_thread)
 
     @mock.patch("tokens_cli.live_dashboard.readers.read_all")
     def test_blocked_stop_then_start_does_not_spawn_second_thread(self, read_all):
         entered = threading.Event()
         release = threading.Event()
+        self.addCleanup(release.set)
         read_all.side_effect = self.blocking_read_all(entered, release)
         dashboard = live_dashboard.LiveDashboard(["claude"])
 
@@ -1209,7 +1312,7 @@ class LiveDashboardTests(unittest.TestCase):
 
         with mock.patch.object(dashboard, "_file_signature", side_effect=fresh_signature):
             dashboard.start(60)
-            self.assertTrue(entered.wait(3))
+            self.assertTrue(entered.wait(_WAIT_TIMEOUT))
             first = dashboard._scan_thread
             self.assertIsNotNone(first)
             dashboard.stop(timeout=0.05)  # returns despite the blocked scan
@@ -1218,7 +1321,7 @@ class LiveDashboardTests(unittest.TestCase):
             dashboard.start(60)  # must refuse instead of clearing the stop event
             self.assertIs(dashboard._scan_thread, first)
             release.set()
-            first.join(3)
+            first.join(_WAIT_TIMEOUT)
             self.assertFalse(first.is_alive())
             self.assertEqual(1, read_all.call_count)  # old loop exited, no rescan
             time.sleep(0.1)
@@ -1227,14 +1330,14 @@ class LiveDashboardTests(unittest.TestCase):
             read_all.side_effect = None
             read_all.return_value = []
             dashboard.start(0.02)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + _WAIT_TIMEOUT
             while read_all.call_count < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertGreaterEqual(read_all.call_count, 2)
             second = dashboard._scan_thread
             self.assertIsNotNone(second)
             self.assertIsNot(second, first)
-            dashboard.stop(timeout=1)
+            dashboard.stop(timeout=_WAIT_TIMEOUT)
             self.assertFalse(second.is_alive())
 
     # -- page metadata --------------------------------------------------------
@@ -1301,10 +1404,10 @@ class LiveDashboardTests(unittest.TestCase):
 
 
 def _line_record(day, ts, source, model, inp, out, cache_read=0, cache_write=0, thoughts=0,
-                 *, uncertain=False):
+                 *, uncertain=False, session=None):
     total = inp + out + cache_read + cache_write + thoughts
     parts = [0, 0, 0, 0, 0] if uncertain else [inp, out, cache_read, cache_write, thoughts]
-    return {
+    rec = {
         "date": day,
         "ts": ts,
         "source": source,
@@ -1316,6 +1419,9 @@ def _line_record(day, ts, source, model, inp, out, cache_read=0, cache_write=0, 
         "total": total,
         "billing": {"v": 1, "uncertain": uncertain, "parts": parts},
     }
+    if session is not None:
+        rec["session"] = session
+    return rec
 
 
 class LineEndpointTests(unittest.TestCase):
@@ -1435,6 +1541,7 @@ class LineEndpointTests(unittest.TestCase):
                 self.assertEqual("claude", data["top_source"])
                 self.assertEqual("Claude", data["top_source_label"])
                 self.assertAlmostEqual(0.641, data["top_share"], places=3)
+                self.assertEqual(0.0, data["unpriced_share"])
                 self.assertAlmostEqual(12.0, data["delta_pct"], places=1)
                 self.assertEqual(5, data["baseline_days"])
                 self.assertEqual(now.isoformat(timespec="seconds"), data["generated_at"])
@@ -1511,6 +1618,7 @@ class LineEndpointTests(unittest.TestCase):
         self.assertFalse(data["has_snapshot"])
         self.assertIsNone(data["cost_usd"])
         self.assertEqual(0, data["tokens"])
+        self.assertIsNone(data["unpriced_share"])
         self.assertIsNone(data["delta_pct"])
 
     def test_insufficient_baseline_history_yields_null_delta(self):
@@ -1535,6 +1643,7 @@ class LineEndpointTests(unittest.TestCase):
         self.assertEqual("claude", summary["top_source"])
         self.assertEqual("Claude", summary["top_source_label"])
         self.assertAlmostEqual(1.0, summary["top_share"], places=4)
+        self.assertAlmostEqual(1.0, summary["unpriced_share"], places=4)
 
     def test_zero_usage_today_reports_zero_cost_and_no_top_source(self):
         dashboard, _ = self._build_synthetic_dashboard(prior_days=4, today_records=[])
@@ -1543,7 +1652,289 @@ class LineEndpointTests(unittest.TestCase):
         self.assertEqual(0, summary["tokens"])
         self.assertIsNone(summary["top_source"])
         self.assertIsNone(summary["top_share"])
+        self.assertIsNone(summary["unpriced_share"])
         self.assertAlmostEqual(-100.0, summary["delta_pct"], places=1)
+
+    def test_endpoint_session_query_from_in_memory_snapshot_and_no_scan(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+        # claude-sonnet-5.5: $2/M in, $10/M out.
+        # sess-alpha spans 2 days:
+        #   day 1: 250k in + 50k out = $0.50 + $0.50 = $1.00
+        #   day 2: 500k in + 100k out = $1.00 + $1.00 = $2.00  -> total $3.00
+        records = [
+            _line_record(
+                "2026-12-08",
+                datetime(2026, 12, 8, 23, 50, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 250_000, 50_000,
+                session="sess-alpha",
+            ),
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 0, 10, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 500_000, 100_000,
+                session="sess-alpha",
+            ),
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "unpriced-mystery-model", 100_000, 20_000,
+                session="sess-unpriced",
+            ),
+        ]
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        dashboard._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)), \
+                mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}), \
+                mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}):
+            dashboard.refresh()
+
+        scan_calls = {"read_all": 0, "build_payload": 0, "file_sig": 0}
+
+        def _fail_read(*args, **kwargs):
+            scan_calls["read_all"] += 1
+            return []
+
+        def _fail_build(*args, **kwargs):
+            scan_calls["build_payload"] += 1
+            return {}
+
+        def _fail_sig():
+            scan_calls["file_sig"] += 1
+            return ()
+
+        dashboard._file_signature = _fail_sig
+        server, thread = self._start_server(dashboard)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all", side_effect=_fail_read), \
+                    mock.patch("tokens_cli.live_dashboard.dashboard_payload.build_payload", side_effect=_fail_build):
+                # Known priced session
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-alpha")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertTrue(data["has_snapshot"])
+                self.assertAlmostEqual(3.00, data["session_cost_usd"], places=4)
+                self.assertEqual("tokens", data["session_cost_source"])
+                self.assertNotIn("sess-alpha", raw.decode("utf-8"))
+
+                # Unpriced session -> null (never fabricated 0)
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-unpriced")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertIsNone(data["session_cost_usd"])
+                self.assertIsNone(data["session_cost_source"])
+
+                # Unknown session -> null
+                status, _h, raw = self._get(server.server_port, "/api/line?session=does-not-exist")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertIsNone(data["session_cost_usd"])
+                self.assertIsNone(data["session_cost_source"])
+
+                # Illegal session IDs -> null, never echo path or raw input
+                for bad_query in (
+                    "/api/line?session=..%2Fetc%2Fpasswd",
+                    "/api/line?session=..",
+                    "/api/line?session=" + "a" * 129,
+                    "/api/line?session=bad%20space",
+                    "/api/line?session=",
+                ):
+                    with self.subTest(bad_query=bad_query):
+                        status, _h, raw = self._get(server.server_port, bad_query)
+                        self.assertEqual(200, status)
+                        body_text = raw.decode("utf-8")
+                        data = json.loads(body_text)
+                        self.assertIsNone(data["session_cost_usd"])
+                        self.assertIsNone(data["session_cost_source"])
+                        self.assertNotIn("/etc/passwd", body_text)
+                        self.assertNotIn("..", body_text)
+
+                # Plain /api/line remains unchanged (no session_cost_usd polluted into cache)
+                status, _h, raw = self._get(server.server_port, "/api/line")
+                self.assertEqual(200, status)
+                data = json.loads(raw.decode("utf-8"))
+                self.assertNotIn("session_cost_usd", data)
+        finally:
+            self._stop_server(server, thread)
+
+        self.assertEqual(0, scan_calls["read_all"])
+        self.assertEqual(0, scan_calls["build_payload"])
+        self.assertEqual(0, scan_calls["file_sig"])
+
+    def test_endpoint_session_query_anonymized_and_without_snapshot_returns_null(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+
+        # Without snapshot yet
+        empty_dash = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        server, thread = self._start_server(empty_dash)
+        try:
+            with mock.patch("tokens_cli.live_dashboard.readers.read_all") as read_all:
+                status, _h, raw = self._get(server.server_port, "/api/line?session=sess-alpha")
+                read_all.assert_not_called()
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(200, status)
+        data = json.loads(raw.decode("utf-8"))
+        self.assertFalse(data["has_snapshot"])
+        self.assertIsNone(data["session_cost_usd"])
+        self.assertIsNone(data["session_cost_source"])
+
+        # Anonymized dashboard never maps real session IDs
+        records = [
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 250_000, 50_000,
+                session="sess-secret",
+            ),
+        ]
+        anon_dash = live_dashboard.LiveDashboard(["claude"], anonymize=True, use_cache=False)
+        anon_dash._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)):
+            anon_dash.refresh()
+        summary = anon_dash.line(session_id="sess-secret")
+        self.assertIsNone(summary["session_cost_usd"])
+        self.assertIsNone(summary["session_cost_source"])
+
+    def test_end_to_end_cli_stdin_session_id_only_hits_live_endpoint(self):
+        import io
+        import os
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from tokens_cli import cli
+
+        config.set_timezone("UTC")
+        tz = ZoneInfo("UTC")
+        now = datetime(2026, 12, 9, 14, 30, tzinfo=tz)
+        records = [
+            _line_record(
+                "2026-12-09",
+                datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                "claude", "claude-sonnet-5.5", 500_000, 100_000,
+                session="sess-live-42",
+            ),
+        ]
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        dashboard._file_signature = lambda: (("claude", "synthetic", 1, 1, None),)
+        with mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=records), \
+                mock.patch("tokens_cli.live_dashboard.tasks_module.refresh_signature", return_value=("none",)), \
+                mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}), \
+                mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}):
+            orig_build = dashboard_payload.build_payload
+            with mock.patch(
+                "tokens_cli.live_dashboard.dashboard_payload.build_payload",
+                side_effect=lambda recs, **kw: orig_build(recs, generated_at=now, **kw),
+            ):
+                dashboard.refresh()
+
+        server, thread = self._start_server(dashboard)
+        stdout = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, {"TOKENS_LINE_WARN_USD": ""}), \
+                    mock.patch("tokens_cli.live_dashboard.readers.read_all") as read_all, \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch("sys.stdin", io.StringIO('{"session_id":"sess-live-42"}')):
+                rc = cli.main(["line", "--port", str(server.server_port), "--lang", "zh", "--stdin-session"])
+                read_all.assert_not_called()
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(0, rc)
+        self.assertEqual("本会话 $2.00 · 今日 $2.00 · Claude 100%", stdout.getvalue().strip())
+
+    def test_partial_unpriced_share_exact_and_rounding(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("UTC")
+        cases = [
+            ("23pct", 770_000, 230_000, 0.23),
+            ("exact_5pct", 950_000, 50_000, 0.05),
+            ("below_5pct", 950_100, 49_900, 0.0499),
+            ("four_decimals", 200_000, 100_000, 0.3333),
+        ]
+        for label, priced_tok, unpriced_tok, expected_share in cases:
+            with self.subTest(case=label):
+                today_records = [
+                    _line_record("2026-12-09", datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                                 "claude", "claude-sonnet-5.5", priced_tok, 0),
+                    _line_record("2026-12-09", datetime(2026, 12, 9, 11, 0, tzinfo=tz).isoformat(),
+                                 "codex", "gemini-4-argon-trial", unpriced_tok, 0),
+                ]
+                dashboard, _ = self._build_synthetic_dashboard(prior_days=0, today_records=today_records)
+                summary = dashboard.line()
+                self.assertIsNotNone(summary["cost_usd"])
+                self.assertGreater(summary["cost_usd"], 0.0)
+                self.assertEqual(priced_tok + unpriced_tok, summary["tokens"])
+                self.assertEqual(expected_share, summary["unpriced_share"])
+
+    def test_unpriced_share_reuses_unpriced_rows_criteria(self):
+        from tokens_cli import line
+
+        # A single known model (claude-sonnet-5.5) with:
+        # - 500k tokens normal priced row
+        # - 200k tokens uncertain=True row (unpriced)
+        # - 150k tokens hidden=True row (unpriced)
+        # - 150k tokens with active component whose rate is None (thoughts for claude-sonnet-5.5 -> None)
+        payload = {
+            "calendar_day": "2026-12-09",
+            "generated": "2026-12-09T14:30:00+00:00",
+            "snapshot": {"timezone": "UTC"},
+            "day": [{"period": "2026-12-09", "total": 1_000_000}],
+            "cost": {
+                "schema": 1,
+                "components": ["input", "output", "cache_read", "cache_write", "thoughts"],
+                "models": [
+                    {"source": "claude", "model": "claude-sonnet-5.5", "hidden": False},
+                    {"source": "claude", "model": "claude-sonnet-5.5", "hidden": True},
+                ],
+                "rows": [
+                    ["2026-12-09", 0, [500_000, 0, 0, 0, 0], 500_000, 1, False],
+                    ["2026-12-09", 0, [200_000, 0, 0, 0, 0], 200_000, 1, True],
+                    ["2026-12-09", 1, [150_000, 0, 0, 0, 0], 150_000, 1, False],
+                    ["2026-12-09", 0, [0, 0, 0, 0, 150_000], 150_000, 1, False],
+                ],
+            },
+        }
+        summary = line.summarize_snapshot(payload)
+        self.assertAlmostEqual(1.0, summary["cost_usd"], places=6)
+        self.assertEqual(0.5, summary["unpriced_share"])
+
+    def test_endpoint_reports_partial_unpriced_share_over_http(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("UTC")
+        today = "2026-12-09"
+        records = [
+            _line_record(today, datetime(2026, 12, 9, 10, 0, tzinfo=tz).isoformat(),
+                         "claude", "claude-sonnet-5.5", 250_000, 150_000),
+            _line_record(today, datetime(2026, 12, 9, 11, 0, tzinfo=tz).isoformat(),
+                         "codex", "mystery-model", 100_000, 0),
+        ]
+        dashboard, _now = self._build_synthetic_dashboard(
+            tz_name="UTC", prior_days=1, today_records=records)
+        server, thread = self._start_server(dashboard)
+        try:
+            status, _headers, raw = self._get(server.server_port, "/api/line")
+        finally:
+            self._stop_server(server, thread)
+        self.assertEqual(200, status)
+        data = json.loads(raw.decode("utf-8"))
+        # Priced 400k of 500k tokens -> $2.00; 100k unpriced -> 0.2 share.
+        self.assertAlmostEqual(2.0, data["cost_usd"], places=4)
+        self.assertEqual(500_000, data["tokens"])
+        self.assertAlmostEqual(0.2, data["unpriced_share"], places=4)
+
+
 
 
 if __name__ == "__main__":
