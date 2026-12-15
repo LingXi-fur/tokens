@@ -651,6 +651,39 @@ class SnapshotStoreTests(unittest.TestCase):
                        {"sources": ["claude"], "since": "2026-12-01", "until": "2026-01-01"}):
             self.assertIsNone(live_snapshot.create_store(**kwargs))
 
+    @unittest.skipUnless(live_snapshot._supported(),
+                         'requires POSIX snapshot-store capabilities')
+    def test_antigravity_root_changes_invalidate_snapshot(self):
+        from tokens_cli import antigravity_usage
+        dir_a = str(self.root / "ag-a")
+        dir_b = str(self.root / "ag-b")
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": dir_a}):
+            self.save()
+            fp1 = self.store._fingerprint()
+            with mock.patch.object(
+                antigravity_usage, "discover",
+                side_effect=AssertionError("unchanged snapshot must not rescan"),
+            ):
+                self.assertIsNotNone(self.store.load())
+                self.assertIsNotNone(self.store.load())
+                self.assertEqual(fp1, self.store._fingerprint())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": dir_b}):
+            self.assertIsNone(self.store.load())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}), \
+                mock.patch.object(antigravity_usage, "ROOT", dir_a), \
+                mock.patch.object(antigravity_usage, "CLI_ROOT", dir_b):
+            self.assertIsNone(self.store.load())
+            self.save()
+            with mock.patch.object(
+                antigravity_usage, "discover",
+                side_effect=AssertionError("unchanged snapshot must not rescan"),
+            ):
+                self.assertIsNotNone(self.store.load())
+        with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}), \
+                mock.patch.object(antigravity_usage, "ROOT", dir_a), \
+                mock.patch.object(antigravity_usage, "CLI_ROOT", str(self.root / "ag-c")):
+            self.assertIsNone(self.store.load())
+
 
 if __name__ == "__main__":
     unittest.main()

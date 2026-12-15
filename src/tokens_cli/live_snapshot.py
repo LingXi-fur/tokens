@@ -28,8 +28,8 @@ _DIRFD_CAPABLE = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_f
 _CODE_MAX_BYTES = 8 * 1024 * 1024
 _CODE_FILES = tuple(os.path.join(os.path.dirname(__file__), name) for name in (
     "config.py", "sources.py", "readers.py", "_claude_json.py", "codex_usage.py",
-    "aggregate.py", "quota.py", "dashboard_payload.py", "dashboard_wire.py",
-    "live_snapshot.py",
+    "antigravity_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
+    "dashboard_wire.py", "live_snapshot.py",
 ))
 _ALLOWED_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
 _PAYLOAD_KEYS = frozenset((
@@ -1004,13 +1004,18 @@ class SnapshotStore:
     def _fingerprint(self):
         tz = _timezone()
         _require(tz is not None)
+        roots = {name: os.path.abspath(os.fspath(getattr(config, name))) for name in (
+            "CLAUDE_PROJECTS", "GEMINI_TMP", "CODEX_SESSIONS", "CODEX_ARCHIVED_SESSIONS",
+            "OPENCODE_DB",
+        )}
+        roots["ANTIGRAVITY_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["antigravity"])
+        ]
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,
             "timezone": tz,
-            "roots": {name: os.path.abspath(os.fspath(getattr(config, name))) for name in (
-                "CLAUDE_PROJECTS", "GEMINI_TMP", "CODEX_SESSIONS", "CODEX_ARCHIVED_SESSIONS",
-                "OPENCODE_DB",
-            )},
+            "roots": roots,
             "router": _path_signature(config.CCR_ROUTER_FILE),
             "title_sidecar": _path_signature(config.SESSION_SUMMARY_FILE),
             "schemas": [STORAGE_SCHEMA, dashboard_wire.WIRE_VERSION,

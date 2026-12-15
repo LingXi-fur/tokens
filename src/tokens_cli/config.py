@@ -43,17 +43,35 @@ def resolve_gemini_tmp(env=None, home=None):
     return os.path.join(base, ".gemini", "tmp")
 
 
+def _is_rooted_path(value, pathmod=None):
+    """Return True for absolute paths and drive-less Windows rooted paths.
+
+    Python 3.13+ changed ``ntpath.isabs('/xxx')`` and ``ntpath.isabs('\\\\xxx')``
+    from True to False because they lack a drive letter. Treating leading path
+    separators consistently prevents ``OPENCODE_DB='/xxx'`` from being joined
+    onto ``data_root``'s drive on Python 3.13+.
+    """
+    mod = os.path if pathmod is None else pathmod
+    if mod.isabs(value):
+        return True
+    if getattr(mod, "__name__", "") == "ntpath" and value.startswith(("/", "\\")):
+        return True
+    return False
+
+
 def resolve_opencode_db(env=None, home=None):
     """OpenCode data dir plus optional OPENCODE_DB (absolute or file name)."""
     env = _env(env)
+    is_win = getattr(os.path, "__name__", "") == "ntpath"
+    norm = os.path.normpath if is_win else (lambda p: p)
     data_root = env.get("XDG_DATA_HOME") or os.path.join(
         _home(home), ".local", "share")
     value = env.get("OPENCODE_DB")
     if value and value != ":memory:":
-        if os.path.isabs(value):
-            return value
-        return os.path.join(data_root, "opencode", value)
-    return os.path.join(data_root, "opencode", "opencode.db")
+        if _is_rooted_path(value, os.path):
+            return norm(value)
+        return norm(os.path.join(data_root, "opencode", value))
+    return norm(os.path.join(data_root, "opencode", "opencode.db"))
 
 
 CLAUDE_PROJECTS = resolve_claude_projects(home=HOME)

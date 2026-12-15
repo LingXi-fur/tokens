@@ -235,10 +235,10 @@ Token 增减只描述用量变化，不代表生产力或代码质量。Cache Re
 | 来源 | 默认本地路径 | 项目数据 | 会话数据 | 计数说明 |
 |---|---|---:|---:|---|
 | Claude Code | `~/.claude/projects/**/*.jsonl` | 有 | 有 | 总量为 input + output + cache read + cache write。 |
-| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.json` | 通常无 | 有 | 有来源 `tokens.total` 时优先使用。 |
+| Gemini CLI | `~/.gemini/tmp/*/chats/session-*.jsonl`、旧版 `session-*.json` 与子代理 `chats/*/*.jsonl` | 通常无 | 有 | 有来源 `tokens.total` 时优先使用；同名 `.jsonl` 与旧 `.json` 共存时优先读 `.jsonl`，并按消息 ID 去重。 |
 | Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl[.zst]` | 通常无 | 通常无 | cached input 已包含在 input 中，reasoning 已包含在 output 中，均不重复相加；压缩归档需要本机已有 `zstd` 可执行文件。 |
 | OpenCode | `~/.local/share/opencode/opencode.db`（SQLite，遵循 `XDG_DATA_HOME`） | 有 | 有 | 总量为 input + output + reasoning + cache read + cache write；OpenCode 的 input 不含缓存、output 不含 reasoning。只读打开，只查询 token、模型与时间字段，从不读取消息正文。如需按天、按模型把 `opencode.db` 与 `tokens` 读取结果做独立只读对账，可运行 `scripts/audit_opencode.py`。 |
-| Antigravity | `~/.gemini/antigravity/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 推断（基于文件证据） | 有 | 总量为 input + output + cache read（思考 token 已包含在 output 中）。只读打开，只查询 token、模型、时间戳与工具调用文件路径元数据，从不读取对话正文、文件内容或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
+| Antigravity | `~/.gemini/antigravity/conversations/*.db` 与 `~/.gemini/antigravity-cli/conversations/*.db`（SQLite，可通过 `TOKENS_ANTIGRAVITY_DIR` 覆盖） | 推断（基于文件证据） | 有 | 总量为 input + output + cache read（思考 token 已包含在 output 中）。只读打开，只查询 token、模型、时间戳与工具调用文件路径元数据，从不读取对话正文、文件内容或摘要库。基于未公开的私有格式，应用升级后可能需要同步更新读取器。 |
 
 Antigravity 的 `claude-opus-5-5-low` / `-medium` / `-high` 通过显式别名按 Claude Opus 5.5 官方价估算（思考档位不改变单价）；看板和终端仍显示原始名称并标注估算来源。Google 官网没有精确列出的名字（例如 `gemini-4-argon-trial`、`gemini-3.8-flash-n`、`gemini-4-hydrogen-tiered-high`）保持待定价，不猜价。Antigravity 记录本身不携带工作目录，读取器会根据工具调用引用的真实本机文件路径推断（命令工具的 `Cwd` 目录按同一种路径证据处理）：当对话涉及的所有有效路径都落在同一个本机 git 仓库（含 linked worktree）内时，归属到该仓库；当 git 规则未命中且通过 `TOKENS_PROJECT_ROOTS`（按与 `PATH` 相同的分隔符，macOS/Linux 用 `:`、Windows 用 `;` 列出若干绝对路径根目录，每个根目录下的**一级子目录**算作一个项目，嵌套根目录取最具体的一个，直接放在根目录下的散文件不算项目）配置了项目根目录时，若全部命中路径都在同一个一级子目录下，则归属到该非 git 项目。涉及多个仓库/项目、多个不同的 `Cwd`、某个 `Cwd` 与另一项目的文件证据冲突、路径不存在或仅为占位符，或无有效路径证据时仍不归属，绝不猜测；Antigravity 自己的数据目录（`~/.gemini`，含 brain 与临时文件）不算证据。归属到的非 git 工作目录会出现在看板的项目透镜中，但在 `tokens outcomes` 里仍算“不在 git 仓库”（因为没有提交可以对照）；`tokens doctor` 会打印当前生效的项目根目录。
 

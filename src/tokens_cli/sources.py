@@ -5,7 +5,10 @@ implementations stay in ``readers.py``; this module only records discovery
 metadata and lazy references, so importing it never opens a log file.
 """
 from dataclasses import dataclass
+import ntpath
 import os
+import posixpath
+import sys
 
 from . import config
 
@@ -87,18 +90,84 @@ SOURCES = (
 def _antigravity_root():
     from . import antigravity_usage
     return antigravity_usage._get_root()
+
+
+def _antigravity_roots():
+    from . import antigravity_usage
+    return antigravity_usage._get_roots()
+
+
 BY_NAME = {source.name: source for source in SOURCES}
 NAMES = tuple(source.name for source in SOURCES)
+
+
+def display_path(source, env=None, platform=None):
+    """Human-facing lookup path hint for one source.
+
+    Uses platform home conventions (``~`` on POSIX, ``%USERPROFILE%`` on
+    Windows) for defaults, and shows the effective lookup location whenever
+    an official log-location override environment variable is set.
+    """
+    env_map = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = ntpath if is_win else posixpath
+    norm = pathmod.normpath if is_win else (lambda p: p)
+    home_token = "%USERPROFILE%" if is_win else "~"
+    name = source.name if isinstance(source, Source) else str(source)
+
+    if name == "claude":
+        override = env_map.get("CLAUDE_CONFIG_DIR")
+        if override:
+            return norm(pathmod.join(override, "projects"))
+        return pathmod.join(home_token, ".claude")
+    if name == "gemini":
+        override = env_map.get("GEMINI_CLI_HOME")
+        if override:
+            return norm(pathmod.join(override, ".gemini", "tmp"))
+        return pathmod.join(home_token, ".gemini")
+    if name == "codex":
+        override = env_map.get("CODEX_HOME")
+        if override:
+            return (
+                f"{norm(pathmod.join(override, 'sessions'))} / "
+                f"{norm(pathmod.join(override, 'archived_sessions'))}"
+            )
+        return pathmod.join(home_token, ".codex")
+    if name == "opencode":
+        xdg = env_map.get("XDG_DATA_HOME")
+        db = env_map.get("OPENCODE_DB")
+        data_root = xdg if xdg else pathmod.join(home_token, ".local", "share")
+        if db and db != ":memory:":
+            if config._is_rooted_path(db, pathmod):
+                return norm(db)
+            return norm(pathmod.join(data_root, "opencode", db))
+        if xdg:
+            return norm(pathmod.join(xdg, "opencode", "opencode.db"))
+        return pathmod.join(home_token, ".local", "share", "opencode")
+    if name == "antigravity":
+        override = env_map.get("TOKENS_ANTIGRAVITY_DIR")
+        if override:
+            return norm(override)
+        return (
+            f"{pathmod.join(home_token, '.gemini', 'antigravity')} / "
+            f"{pathmod.join(home_token, '.gemini', 'antigravity-cli')}"
+        )
+    return source.docs_path if isinstance(source, Source) else name
 
 
 def source_roots(source):
     """Every filesystem root that can make ``source`` discoverable.
 
-    Codex stores live and archived rollouts in sibling directories; either one
-    existing and readable is enough to detect it.
+    Codex stores live and archived rollouts in sibling directories; Antigravity
+    stores App/IDE and CLI (``agy``) conversations in sibling directories
+    unless ``TOKENS_ANTIGRAVITY_DIR`` pins one root. Either directory existing
+    and readable is enough to detect the source.
     """
     if source.name == "codex":
         return (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
+    if source.name == "antigravity":
+        return _antigravity_roots()
     return (source.root(),)
 
 
@@ -132,14 +201,14 @@ def detect():
                 "name": source.name,
                 "label": source.label,
                 "reason": "not_found",
-                "docs_path": source.docs_path,
+                "docs_path": display_path(source),
             })
         elif not readable:
             skipped.append({
                 "name": source.name,
                 "label": source.label,
                 "reason": "unreadable",
-                "docs_path": source.docs_path,
+                "docs_path": display_path(source),
             })
         else:
             detected.append(source)

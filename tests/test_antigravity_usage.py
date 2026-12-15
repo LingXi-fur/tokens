@@ -302,6 +302,120 @@ class AntigravityUsageTests(unittest.TestCase):
 
             self.assertEqual(found, [os.path.join(tmp, "a.db")])
 
+    def test_discover_scans_app_and_cli_roots_and_deduplicates_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app")
+            cli_dir = os.path.join(tmp, "cli")
+            os.makedirs(app_dir)
+            os.makedirs(cli_dir)
+            app_db = os.path.join(app_dir, "a.db")
+            cli_db = os.path.join(cli_dir, "b.db")
+            open(app_db, "wb").close()
+            open(cli_db, "wb").close()
+            open(os.path.join(cli_dir, "conversation_summaries.db"), "wb").close()
+
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([app_db, cli_db], antigravity_usage.discover())
+
+            # When CLI_ROOT symlinks to ROOT (or identical files), discover deduplicates.
+            link_dir = os.path.join(tmp, "cli-link")
+            try:
+                os.symlink(app_dir, link_dir, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                link_dir = app_dir
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", link_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([app_db], antigravity_usage.discover())
+
+            # Explicit TOKENS_ANTIGRAVITY_DIR scans ONLY the override directory.
+            override_dir = os.path.join(tmp, "override")
+            os.makedirs(override_dir)
+            override_db = os.path.join(override_dir, "c.db")
+            open(override_db, "wb").close()
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": override_dir}):
+                self.assertEqual([override_db], antigravity_usage.discover())
+
+    def test_duplicate_data_across_app_and_cli_roots_is_counted_once(self):
+        from tokens_cli import readers
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app")
+            cli_dir = os.path.join(tmp, "cli")
+            os.makedirs(app_dir)
+            os.makedirs(cli_dir)
+
+            # Real synthetic DB with 1 turn (total = 100 + 40 + 60 = 200).
+            app_db = os.path.join(app_dir, "conv-1.db")
+            con = _create_db(
+                app_db,
+                steps=[(0, _make_step_metadata(1794600000))],
+                gens=[(0, _make_gen_data(
+                    inp=100, outp=40, cache_read=60,
+                    model="gemini-3-pro", request_id="req-1",
+                    cascade_id="conv-1", last_step_index="0",
+                ))],
+            )
+            con.close()
+
+            # (1) Hardlink with a different filename in CLI_ROOT -> counted once.
+            hard_db = os.path.join(cli_dir, "conv-1-hardlink.db")
+            try:
+                os.link(app_db, hard_db)
+            except OSError:
+                hard_db = None
+            if hard_db is not None:
+                with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                        mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                        mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db], antigravity_usage.discover())
+                    recs = readers.read_all(sources=["antigravity"], use_cache=False)
+                self.assertEqual(1, len(recs))
+                self.assertEqual(200, sum(r["total"] for r in recs))
+                os.remove(hard_db)
+
+            # (2) Separate copied file with the same conversation filename -> counted once.
+            copied_db = os.path.join(cli_dir, "conv-1.db")
+            with open(app_db, "rb") as src, open(copied_db, "wb") as dst:
+                dst.write(src.read())
+            st = os.stat(app_db)
+            os.utime(copied_db, ns=(st.st_atime_ns, st.st_mtime_ns))
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([app_db], antigravity_usage.discover())
+                recs = readers.read_all(sources=["antigravity"], use_cache=False)
+            self.assertEqual(1, len(recs))
+            self.assertEqual(200, sum(r["total"] for r in recs))
+
+            # (3) When CLI copy is newer (with an extra turn), keep the fresher copy once.
+            os.remove(copied_db)
+            con2 = _create_db(
+                copied_db,
+                steps=[(0, _make_step_metadata(1794600000)),
+                       (1, _make_step_metadata(1794600060))],
+                gens=[(0, _make_gen_data(
+                          inp=100, outp=40, cache_read=60,
+                          model="gemini-3-pro", request_id="req-1",
+                          cascade_id="conv-1", last_step_index="0")),
+                      (1, _make_gen_data(
+                          inp=50, outp=25, cache_read=0,
+                          model="gemini-3-pro", request_id="req-2",
+                          cascade_id="conv-1", last_step_index="1"))],
+            )
+            con2.close()
+            os.utime(copied_db, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+            with mock.patch.object(antigravity_usage, "ROOT", app_dir), \
+                    mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir), \
+                    mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual([copied_db], antigravity_usage.discover())
+                recs = readers.read_all(sources=["antigravity"], use_cache=False)
+            self.assertEqual(2, len(recs))
+            self.assertEqual(275, sum(r["total"] for r in recs))
+
     def test_sql_queries_never_reference_forbidden_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "sqlcheck.db")

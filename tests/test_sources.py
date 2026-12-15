@@ -24,6 +24,7 @@ class AutoSourceTests(unittest.TestCase):
         self.codex = self.root / "codex"
         self.opencode = self.root / "opencode" / "opencode.db"
         self.antigravity = self.root / "antigravity"
+        self.antigravity_cli = self.root / "antigravity-cli"
         self.patches = [
             mock.patch.object(config, "CLAUDE_PROJECTS", str(self.claude)),
             mock.patch.object(config, "GEMINI_TMP", str(self.gemini)),
@@ -32,7 +33,15 @@ class AutoSourceTests(unittest.TestCase):
                               str(self.root / "codex-archive")),
             mock.patch.object(config, "OPENCODE_DB", str(self.opencode)),
             mock.patch.object(antigravity_usage, "ROOT", str(self.antigravity)),
-            mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}),
+            mock.patch.object(antigravity_usage, "CLI_ROOT", str(self.antigravity_cli)),
+            mock.patch.dict(os.environ, {
+                "CLAUDE_CONFIG_DIR": "",
+                "CODEX_HOME": "",
+                "GEMINI_CLI_HOME": "",
+                "XDG_DATA_HOME": "",
+                "OPENCODE_DB": "",
+                "TOKENS_ANTIGRAVITY_DIR": "",
+            }),
         ]
         for patcher in self.patches:
             patcher.start()
@@ -86,10 +95,131 @@ class AutoSourceTests(unittest.TestCase):
         detected, skipped = sources.detect()
         zh = sources.format_detection(detected, skipped, "zh")
         en = sources.format_detection(detected, skipped, "en")
+        expected_gemini = r"%USERPROFILE%\.gemini" if sys.platform == "win32" else "~/.gemini"
         self.assertIn("自动发现来源：Codex", zh)
-        self.assertIn("Gemini CLI，未找到 ~/.gemini", zh)
+        self.assertIn(f"Gemini CLI，未找到 {expected_gemini}", zh)
         self.assertIn("Auto-detected sources: Codex", en)
-        self.assertIn("Gemini CLI, ~/.gemini not found", en)
+        self.assertIn(f"Gemini CLI, {expected_gemini} not found", en)
+
+    def test_detection_paths_follow_windows_platform_and_env_overrides(self):
+        # Windows default hints must use %USERPROFILE%\... with no ~/...
+        with mock.patch.object(sys, "platform", "win32"):
+            detected, skipped = sources.detect()
+        zh = sources.format_detection(detected, skipped, "zh")
+        en = sources.format_detection(detected, skipped, "en")
+        for expected in (
+            r"%USERPROFILE%\.claude",
+            r"%USERPROFILE%\.gemini",
+            r"%USERPROFILE%\.codex",
+            r"%USERPROFILE%\.local\share\opencode",
+            r"%USERPROFILE%\.gemini\antigravity / %USERPROFILE%\.gemini\antigravity-cli",
+        ):
+            self.assertIn(expected, zh)
+            self.assertIn(expected, en)
+        self.assertNotIn("~/", zh)
+        self.assertNotIn("~/", en)
+
+        # Official env overrides display actual lookup paths on POSIX and Windows.
+        posix_env = {
+            "CLAUDE_CONFIG_DIR": "/synthetic/claude-cfg",
+            "GEMINI_CLI_HOME": "/synthetic/gemini-home",
+            "CODEX_HOME": "/synthetic/codex-home",
+            "XDG_DATA_HOME": "/synthetic/xdg",
+            "OPENCODE_DB": "custom.db",
+            "TOKENS_ANTIGRAVITY_DIR": "/synthetic/agy-dir",
+        }
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.dict(os.environ, posix_env, clear=False):
+            detected, skipped = sources.detect()
+        zh_posix = sources.format_detection(detected, skipped, "zh")
+        en_posix = sources.format_detection(detected, skipped, "en")
+        for expected in (
+            "/synthetic/claude-cfg/projects",
+            "/synthetic/gemini-home/.gemini/tmp",
+            "/synthetic/codex-home/sessions / /synthetic/codex-home/archived_sessions",
+            "/synthetic/xdg/opencode/custom.db",
+            "/synthetic/agy-dir",
+        ):
+            self.assertIn(expected, zh_posix)
+            self.assertIn(expected, en_posix)
+
+        win_env = {
+            "CLAUDE_CONFIG_DIR": r"D:\cfg\claude",
+            "GEMINI_CLI_HOME": r"D:\cfg\gemini",
+            "CODEX_HOME": r"D:\cfg\codex",
+            "XDG_DATA_HOME": "",
+            "OPENCODE_DB": r"D:\data\opencode.db",
+            "TOKENS_ANTIGRAVITY_DIR": r"D:\cfg\agy",
+        }
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, win_env, clear=False):
+            detected, skipped = sources.detect()
+        zh_win = sources.format_detection(detected, skipped, "zh")
+        en_win = sources.format_detection(detected, skipped, "en")
+        for expected in (
+            r"D:\cfg\claude\projects",
+            r"D:\cfg\gemini\.gemini\tmp",
+            r"D:\cfg\codex\sessions / D:\cfg\codex\archived_sessions",
+            r"D:\data\opencode.db",
+            r"D:\cfg\agy",
+        ):
+            self.assertIn(expected, zh_win)
+            self.assertIn(expected, en_win)
+
+        # OPENCODE_DB=:memory: counts as unset and falls back to XDG/default.
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {
+                    "XDG_DATA_HOME": "/synthetic/xdg2",
+                    "OPENCODE_DB": ":memory:",
+                }, clear=False):
+            self.assertEqual(
+                "/synthetic/xdg2/opencode/opencode.db",
+                sources.display_path(sources.BY_NAME["opencode"]),
+            )
+
+        # Windows drive case, forward-slash normalization, UNC, and Python 3.13
+        # drive-less /xxx paths in display_path().
+        import ntpath
+
+        def py313_isabs(p):
+            drive, rest = ntpath.splitdrive(p)
+            return bool(drive) and rest.startswith(("/", "\\"))
+
+        with mock.patch.object(ntpath, "isabs", side_effect=py313_isabs):
+            self.assertEqual(
+                r"c:\cfg\claude\projects",
+                sources.display_path("claude", env={"CLAUDE_CONFIG_DIR": "c:/cfg/claude"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\\server\share\agy",
+                sources.display_path("antigravity", env={"TOKENS_ANTIGRAVITY_DIR": "//server/share/agy"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\\server\share\opencode.db",
+                sources.display_path("opencode", env={"OPENCODE_DB": r"\\server\share\opencode.db"}, platform="win32"),
+            )
+            self.assertEqual(
+                r"\xxx\opencode.db",
+                sources.display_path(
+                    "opencode",
+                    env={"XDG_DATA_HOME": r"D:\xdg", "OPENCODE_DB": "/xxx/opencode.db"},
+                    platform="win32",
+                ),
+            )
+            self.assertEqual(
+                r"D:\xdg\opencode\custom.db",
+                sources.display_path(
+                    "opencode",
+                    env={"XDG_DATA_HOME": "D:/xdg", "OPENCODE_DB": "custom.db"},
+                    platform="win32",
+                ),
+            )
+
+    def test_antigravity_cli_only_dir_is_detected(self):
+        self.antigravity_cli.mkdir()
+        detected, skipped = sources.detect()
+        self.assertEqual(["antigravity"], [source.name for source in detected])
+        self.assertNotIn("antigravity", [row["name"] for row in skipped])
 
     def test_no_sources_returns_nonzero_with_existing_guidance(self):
         stdout, stderr = io.StringIO(), io.StringIO()
