@@ -691,15 +691,32 @@ function effectiveDayCacheRead(day,model){
   return (DATA.day_details&&DATA.day_details[day]&&DATA.day_details[day].cache_read_models&&DATA.day_details[day].cache_read_models[model])||0;
 }
 
+let dataRevision=0,stateRevision=0,derivedRevision=-1,derivedCache={};
+const refIds=new WeakMap();let nextRefId=1;
+function refId(obj){if(!obj||typeof obj!=='object')return 0;let id=refIds.get(obj);if(!id){id=nextRefId++;refIds.set(obj,id);}return id;}
+function invalidateDerived(){stateRevision++;derivedCache={};derivedRevision=stateRevision;}
+function memoDerived(key,build){if(derivedRevision!==stateRevision){derivedCache={};derivedRevision=stateRevision;}if(!Object.prototype.hasOwnProperty.call(derivedCache,key))derivedCache[key]=build();return derivedCache[key];}
+function otherModelsKey(){
+  if(!state.otherModels)return '*';
+  let out='';
+  for(const name of state.otherModels)out+='\0'+name;
+  return out;
+}
 function rawAllOtherSubModels(){
-  const totals=Object.create(null);
-  (DATA.other_models||[]).forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
-  return Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name);
+  const src=DATA.other_models||[];
+  return memoDerived('rawOtherSubs|'+dataRevision+'|'+refId(src),()=>{
+    const totals=Object.create(null);
+    src.forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
+    return Object.freeze(Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name));
+  });
 }
 function allOtherSubModels(){
-  const totals=Object.create(null);
-  effectiveOtherModelsList().forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
-  return Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name);
+  const src=effectiveOtherModelsList();
+  return memoDerived('otherSubs|'+dataRevision+'|'+sourceFilterKey()+'|'+refId(src),()=>{
+    const totals=Object.create(null);
+    src.forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
+    return Object.freeze(Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name));
+  });
 }
 if(state.models.has('other'))rawAllOtherSubModels().forEach(name=>state.otherModels.add(name));
 let previousOtherModels=null;
@@ -714,9 +731,6 @@ Object.defineProperties(signalState,{preview:{get(){return this.peek;},set(value
 const calendarState={month:null,manual:false,baseKey:null,base:null,stripEnd:null,stripFocusDay:null,stripCellsByDay:null,readoutSource:'strip',focusDay:null,cellsByDay:null,monthOffset:0,monthDays:0,renderedMonth:null};
 let selectedProject=null;
 let lastTotal = 0;
-let stateRevision=0,derivedRevision=-1,derivedCache={};
-function invalidateDerived(){stateRevision++;derivedCache={};derivedRevision=stateRevision;}
-function memoDerived(key,build){if(derivedRevision!==stateRevision){derivedCache={};derivedRevision=stateRevision;}if(!Object.prototype.hasOwnProperty.call(derivedCache,key))derivedCache[key]=build();return derivedCache[key];}
 function stateKey(){return state.gran+'|'+[...state.models].sort().join(',')+'|'+[...(state.otherModels||[])].sort().join(',')+'|'+(state.focusPeriod||'')+'|'+(typeof rangeStateKey==='function'?rangeStateKey():'legacy')+'|src:'+(typeof sourceFilterKey==='function'?sourceFilterKey():'');}
 const LABEL = {day:'日期', week:'周(始)', month:'月份'};
 const RANGE_PRESETS=Object.freeze(['all','today','yesterday','last7','custom']);
@@ -730,11 +744,29 @@ function addISODays(day,delta){
   const [y,m,d]=day.split('-').map(Number),dt=new Date(Date.UTC(y,m-1,d+delta));
   return dt.getUTCFullYear()+'-'+String(dt.getUTCMonth()+1).padStart(2,'0')+'-'+String(dt.getUTCDate()).padStart(2,'0');
 }
+const reportTzCache=new Map();
+let reportTodayCache=null,rangeInfoCache=null,renderRangeDepth=0,renderRangeCache=null;
+function withRenderRangeScope(fn){
+  renderRangeDepth++;
+  try{return fn();}
+  finally{renderRangeDepth--;if(renderRangeDepth===0)renderRangeCache=null;}
+}
 function reportTimeZone(){const tz=DATA.snapshot?.timezone;return typeof tz==='string'?tz:'';}
+function reportTimeZoneEntry(tz){
+  if(!tz||tz==='system local time')return {iana:false,fmt:null};
+  let entry=reportTzCache.get(tz);
+  if(entry)return entry;
+  entry={iana:false,fmt:null};
+  try{
+    const fmt=new Intl.DateTimeFormat('en-US',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'});
+    fmt.formatToParts(new Date());
+    entry={iana:true,fmt};
+  }catch(e){}
+  reportTzCache.set(tz,entry);
+  return entry;
+}
 function reportTimeZoneIsIana(){
-  const tz=reportTimeZone();
-  if(!tz||tz==='system local time')return false;
-  try{new Intl.DateTimeFormat('en-US',{timeZone:tz}).format(new Date());return true;}catch(e){return false;}
+  return reportTimeZoneEntry(reportTimeZone()).iana;
 }
 function generatedDay(){
   const explicit=typeof DATA.calendar_day==='string'?DATA.calendar_day.slice(0,10):'';
@@ -743,26 +775,54 @@ function generatedDay(){
   return isoDayValid(fallback)?fallback:null;
 }
 function reportToday(){
-  if(reportTimeZoneIsIana()){
+  const tz=reportTimeZone(),gen=generatedDay()||'';
+  const entry=reportTimeZoneEntry(tz);
+  if(entry.iana&&entry.fmt){
+    const now=new Date(),minuteBucket=Math.floor(now.getTime()/60000);
+    const key=tz+'|'+minuteBucket;
+    if(reportTodayCache&&reportTodayCache.key===key)return reportTodayCache.value;
     try{
-      const parts=new Intl.DateTimeFormat('en-US',{timeZone:reportTimeZone(),year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
-      const get=type=>{const part=parts.find(item=>item.type===type);return part?part.value:'';};
-      const day=get('year')+'-'+get('month')+'-'+get('day');
-      if(isoDayValid(day))return {day,anchored:false};
+      const parts=entry.fmt.formatToParts(now);
+      let y='',m='',d='';
+      for(let i=0;i<parts.length;i++){
+        const item=parts[i];
+        if(item.type==='year')y=item.value;
+        else if(item.type==='month')m=item.value;
+        else if(item.type==='day')d=item.value;
+      }
+      const day=y+'-'+m+'-'+d;
+      if(isoDayValid(day)){
+        const value=Object.freeze({day,anchored:false});
+        reportTodayCache={key,value};
+        return value;
+      }
     }catch(e){}
   }
-  return {day:generatedDay(),anchored:true};
+  return {day:gen||null,anchored:true};
 }
 function rangeInfo(){
+  const tz=reportTimeZone(),gen=generatedDay()||'',req=state.range,rd=state.rangeDate||'';
+  if(renderRangeDepth>0&&renderRangeCache&&renderRangeCache.tz===tz&&renderRangeCache.gen===gen&&renderRangeCache.req===req&&renderRangeCache.rd===rd){
+    return renderRangeCache.info;
+  }
   const today=reportToday();
-  let preset=RANGE_PRESETS.includes(state.range)?state.range:'all';
-  let since=null,until=null,days=null;
-  if(preset==='today'&&today.day){since=until=today.day;days=[today.day];}
-  else if(preset==='yesterday'&&today.day){since=until=addISODays(today.day,-1);days=[since];}
-  else if(preset==='last7'&&today.day){until=today.day;since=addISODays(today.day,-6);days=Array.from({length:7},(_,i)=>addISODays(since,i));}
-  else if(preset==='custom'&&isoDayValid(state.rangeDate)){since=until=state.rangeDate;days=[since];}
-  else preset='all';
-  return {preset,requested:state.range,since,until,days,anchor:today.day,anchored:today.anchored,timeZone:reportTimeZone()||'system local time'};
+  const cacheKey=tz+'|'+gen+'|'+(today.day||'')+'|'+(today.anchored?'1':'0')+'|'+(req===undefined?'':String(req))+'|'+rd;
+  let info;
+  if(rangeInfoCache&&rangeInfoCache.key===cacheKey){
+    info=rangeInfoCache.info;
+  }else{
+    let preset=RANGE_PRESETS.includes(req)?req:'all';
+    let since=null,until=null,days=null;
+    if(preset==='today'&&today.day){since=until=today.day;days=Object.freeze([today.day]);}
+    else if(preset==='yesterday'&&today.day){since=until=addISODays(today.day,-1);days=Object.freeze([since]);}
+    else if(preset==='last7'&&today.day){until=today.day;since=addISODays(today.day,-6);days=Object.freeze(Array.from({length:7},(_,i)=>addISODays(since,i)));}
+    else if(preset==='custom'&&isoDayValid(rd)){since=until=rd;days=Object.freeze([since]);}
+    else preset='all';
+    info=Object.freeze({preset,requested:req,since,until,days,anchor:today.day,anchored:today.anchored,timeZone:tz||'system local time'});
+    rangeInfoCache={key:cacheKey,info};
+  }
+  if(renderRangeDepth>0)renderRangeCache={tz,gen,req,rd,info};
+  return info;
 }
 function rangeActive(){return !!rangeInfo().since;}
 function dayInRange(day,info=rangeInfo()){return !info.since||(typeof day==='string'&&day>=info.since&&day<=info.until);}
@@ -787,11 +847,11 @@ function rangeLabel(info=rangeInfo()){
   const span=info.since===info.until?info.since:info.since+' → '+info.until;
   return (info.anchored?(dashboardLanguage==='en'?'Generated day ':'生成日 '):'')+span;
 }
-function periodScopeDays(period,gran=state.gran){
-  const info=rangeInfo(),days=periodDays(period,gran);
+function periodScopeDays(period,gran=state.gran,info=rangeInfo()){
+  const days=periodDays(period,gran);
   return info.since?days.filter(day=>day>=info.since&&day<=info.until):days;
 }
-function periodTouchesRange(period,gran=state.gran){return periodScopeDays(period,gran).length>0;}
+function periodTouchesRange(period,gran=state.gran,info=rangeInfo()){return periodScopeDays(period,gran,info).length>0;}
 
 function compareActive(){return state.compare||signalState.compareHeld;}
 function exactnessActive(){return signalState.exactHeld||signalState.exactPinned;}
@@ -859,13 +919,17 @@ function rawOtherByDayMap(){
   return map;
 }
 function rawAllOtherModelsSelected(){
-  const all=rawAllOtherSubModels();
-  return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  const src=DATA.other_models||[];
+  const key='rawAllOtherSel|'+dataRevision+'|'+refId(src)+'|'+(state.models.has('other')?'1':'0')+'|'+otherModelsKey();
+  return memoDerived(key,()=>{
+    const all=rawAllOtherSubModels();
+    return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  });
 }
-function rawEffectiveOtherValue(period,gran,rawOther){
+function rawEffectiveOtherValue(period,gran,rawOther,info){
   if(!state.models.has('other'))return 0;
   if(rawAllOtherModelsSelected())return rawOther||0;
-  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran);
+  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran,info);
   let sum=0;
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -873,8 +937,8 @@ function rawEffectiveOtherValue(period,gran,rawOther){
   });
   return sum;
 }
-function rawOtherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
-  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran);
+function rawOtherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true,info){
+  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran,info);
   const totals=Object.create(null);
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -888,13 +952,17 @@ function rawOtherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
   return {named,residual};
 }
 function allOtherModelsSelected(){
-  const all=allOtherSubModels();
-  return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  const src=effectiveOtherModelsList();
+  const key='allOtherSel|'+dataRevision+'|'+sourceFilterKey()+'|'+refId(src)+'|'+(state.models.has('other')?'1':'0')+'|'+otherModelsKey();
+  return memoDerived(key,()=>{
+    const all=allOtherSubModels();
+    return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  });
 }
-function effectiveOtherValue(period,gran,rawOther){
+function effectiveOtherValue(period,gran,rawOther,info){
   if(!state.models.has('other'))return 0;
   if(allOtherModelsSelected())return rawOther||0;
-  const byDay=otherByDayMap(),days=periodScopeDays(period,gran);
+  const byDay=otherByDayMap(),days=periodScopeDays(period,gran,info);
   let sum=0;
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -902,8 +970,8 @@ function effectiveOtherValue(period,gran,rawOther){
   });
   return sum;
 }
-function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
-  const byDay=otherByDayMap(),days=periodScopeDays(period,gran);
+function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true,info){
+  const byDay=otherByDayMap(),days=periodScopeDays(period,gran,info);
   const totals=Object.create(null);
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -917,8 +985,9 @@ function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
   return {named,residual};
 }
 function otherModelBreakdown(onlySelected=false){
+  const info=rangeInfo();
   const rows=scopedGranRows().filter(row=>!state.focusPeriod||row.period===state.focusPeriod);
-  const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran));
+  const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran,info));
   const rawTotals=otherModelTotals(days);
   const totals=onlySelected?Object.fromEntries(Object.entries(rawTotals).filter(([name])=>state.otherModels.has(name))):rawTotals;
   const named=sortedModels(totals,true);
@@ -990,7 +1059,7 @@ function periodDays(period, gran){return PeriodCore.periodDays(period,gran);}
 function localISO(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function focusDays(){
   const info=rangeInfo();
-  if(state.focusPeriod)return new Set(periodScopeDays(state.focusPeriod,state.gran));
+  if(state.focusPeriod)return new Set(periodScopeDays(state.focusPeriod,state.gran,info));
   return info.days?new Set(info.days):null;
 }
 function filteredHourly(){
@@ -1050,12 +1119,13 @@ function rawScopedGranRows(){
   return [...buckets.values()].sort((a,b)=>a.period.localeCompare(b.period));
 }
 function rawSelectedRowsForExport(){
+  const info=rangeInfo();
   let src=rawScopedGranRows();
   if(state.focusPeriod)src=src.filter(r=>r.period===state.focusPeriod);
   return src.map(r=>{
     const models={},modelCalls={};let total=0,calls=0;
     state.models.forEach(m=>{
-      const v=m==='other'?rawEffectiveOtherValue(r.period,state.gran,r.models[m]||0):(r.models[m]||0);
+      const v=m==='other'?rawEffectiveOtherValue(r.period,state.gran,r.models[m]||0,info):(r.models[m]||0);
       if(v){models[m]=v;total+=v;}
       const c=(r.model_calls||{})[m]||0;
       if(c&&(m!=='other'||v>0||rawAllOtherModelsSelected())){modelCalls[m]=c;calls+=c;}
@@ -1088,13 +1158,14 @@ function scopedGranRows(){
 function selectedRows(all=false){
   const key='rows|'+stateKey()+'|'+(all?'all':'focus');
   return memoDerived(key,()=>{
+    const info=typeof rangeInfo==='function'?rangeInfo():undefined;
     let src=typeof scopedGranRows==='function'?scopedGranRows():(typeof effectiveGranRows==='function'?effectiveGranRows(state.gran):(DATA[state.gran]||[]));
     if(state.focusPeriod&&!all) src=src.filter(r=>r.period===state.focusPeriod);
     const active=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
     return src.map(r=>{
       const models={},modelCalls={}; let total=0,calls=0;
       active.forEach(m=>{
-        const v=m==='other'?effectiveOtherValue(r.period,state.gran,r.models[m]||0):(r.models[m]||0);
+        const v=m==='other'?effectiveOtherValue(r.period,state.gran,r.models[m]||0,info):(r.models[m]||0);
         if(v){models[m]=v;total+=v;}
         const c=(r.model_calls||{})[m]||0;
         if(c&&(m!=='other'||v>0||allOtherModelsSelected())){modelCalls[m]=c;calls+=c;}
@@ -1669,7 +1740,8 @@ function renderTrendLegend(){
   const namedModels=effModels.filter(m=>m!=='other');
   const items=namedModels.map(m=>{const on=state.models.has(m),value=sumWhere(rows,r=>(r.models||{})[m]||0);return '<button type="button" class="tl-item'+(on?'':' off')+'" aria-pressed="'+on+'" data-model-toggle="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),value,'legend',false)+'><span class="tldot" style="background:'+modelColor(m)+'"></span><span>'+esc(pretty(m))+'</span><em>'+pct(value,all)+'</em></button>';});
   if(effModels.includes('other')){
-    const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran));
+    const info=rangeInfo();
+    const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran,info));
     const totals=otherModelTotals(days),named=sortedModels(totals,true);
     const rawOther=sumWhere(rows,r=>(r.models||{}).other||0),namedSum=sumWhere(named,e=>e[1]),residual=Math.max(0,rawOther-namedSum);
     if(named.length){
@@ -2421,19 +2493,20 @@ function glmCompareHintText(){
 }
 function renderGLMCompare(){
   const host=document.getElementById('glm-compare');if(!host)return;
+  const info=rangeInfo();
   const en=dashboardLanguage==='en',button=document.getElementById('glm-compare-btn');
   const stats=GLM_SEATS.map(glmSeatStats);
   const catalogSeats=stats.filter(item=>item.catalog);
   if(button)button.textContent=en?'Compare GLM':'GLM 对比';
   if(!catalogSeats.length){
     if(button)button.hidden=true;
-    host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel())+'</span></div><p class=glm-empty>'+(en?'Neither the report catalog nor day rows contain ':'本报告目录与日级记录均未出现 ')+GLM_SEATS.map(s=>esc(s.label)).join(' / ')+(en?'; missing models are not added to DATA.models or the filter.':'；不会把缺失模型加入 DATA.models 或筛选。')+'</p>';
+    host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel(info))+'</span></div><p class=glm-empty>'+(en?'Neither the report catalog nor day rows contain ':'本报告目录与日级记录均未出现 ')+GLM_SEATS.map(s=>esc(s.label)).join(' / ')+(en?'; missing models are not added to DATA.models or the filter.':'；不会把缺失模型加入 DATA.models 或筛选。')+'</p>';
     return;
   }
   if(button)button.hidden=false;
   const activeSeats=catalogSeats.filter(item=>item.selected);
   const missingCards=stats.filter(item=>!item.catalog).map(item=>'<div class="glm-card is-missing"><b>'+esc(item.seat.label)+'</b><p>'+(en?'No independent label / no recorded usage; not added to the model catalog.':'无独立标签／无已记录用量；不加入模型目录。')+'</p></div>').join('');
-  const dayRows=(typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[])).filter(row=>dayInRange(row.period)).filter(row=>activeSeats.some(seat=>Object.prototype.hasOwnProperty.call(row.models||{},seat.seat.model)||Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.seat.model)));
+  const dayRows=(typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[])).filter(row=>dayInRange(row.period,info)).filter(row=>activeSeats.some(seat=>Object.prototype.hasOwnProperty.call(row.models||{},seat.seat.model)||Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.seat.model)));
   const cards=activeSeats.map(item=>{
     const noRows=!item.days;
     const cost=mergeDailyCosts(item.costs);
@@ -2451,7 +2524,7 @@ function renderGLMCompare(){
       return '<td class=num>'+(hasT?safeCountCell(t):'<span class=dim>·</span>')+'</td><td class=num>'+(hasC?safeCountCell(c):'<span class=dim>·</span>')+'</td>';
     }).join('')+'</tr>';
   }).join('')+'</tbody></table></div></details>':'';
-  host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel())+' · '+seatsLabel+'</span></div><p class=glm-note>'+(en?'Only identities actually present in DATA.models are compared; a seat with no day rows in this range shows "no recorded usage" — absence of records is not proof of zero actual usage.':'仅对比 DATA.models 中实际存在的身份；范围内无日记录的席位显示“无已记录用量”——无记录不等于实际未使用。')+'</p>'+(activeSeats.length?'<div class=glm-grid>'+cards+missingCards+'</div>'+detail:missingCards+'<p class=glm-empty>'+(en?'No recorded GLM identities are selected in the current model filter; tick them (or use Compare GLM) to see this range.':'当前模型筛选未选中已记录的 GLM 身份；勾选模型（或点 GLM 对比）后查看本范围。')+'</p>');
+  host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel(info))+' · '+seatsLabel+'</span></div><p class=glm-note>'+(en?'Only identities actually present in DATA.models are compared; a seat with no day rows in this range shows "no recorded usage" — absence of records is not proof of zero actual usage.':'仅对比 DATA.models 中实际存在的身份；范围内无日记录的席位显示“无已记录用量”——无记录不等于实际未使用。')+'</p>'+(activeSeats.length?'<div class=glm-grid>'+cards+missingCards+'</div>'+detail:missingCards+'<p class=glm-empty>'+(en?'No recorded GLM identities are selected in the current model filter; tick them (or use Compare GLM) to see this range.':'当前模型筛选未选中已记录的 GLM 身份；勾选模型（或点 GLM 对比）后查看本范围。')+'</p>');
 }
 
 let previousModels=null;
@@ -2968,13 +3041,13 @@ function renderLazy(name,force=false){
   if(!force&&!lazyState[name]?.visible){ensureLazyPlaceholder(card);card.classList.add('lazy-pending');card.setAttribute('aria-busy','true');lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false,status:'pending'});return false;}
   card.classList.remove('lazy-pending');card.setAttribute('aria-busy','true');clearLazyError(card);
   try{
-    LAZY_RENDERERS[name]();
+    withRenderRangeScope(()=>LAZY_RENDERERS[name]());
     lazyState[name]=Object.assign({},lazyState[name],{dirty:false,rendered:true,error:false,status:'ready'});card.setAttribute('aria-busy','false');return true;
   }catch(error){
     lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false,error:true,status:'error'});card.setAttribute('aria-busy','false');showLazyError(card,name);console.error('[tokens] lazy renderer failed:',name);return false;
   }
 }
-function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;renderBar();renderPeakProfile();renderAttribution();renderTable();renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();}
+function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;invalidateDerived();withRenderRangeScope(()=>{renderBar();renderPeakProfile();renderAttribution();renderTable();renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();});}
 function markLazyDirty(){['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible)renderLazy(name,true);});}
 function markStaticLazyDirty(){['almanac','badges'].forEach(name=>{if(!lazyState[name]?.rendered)lazyState[name]=Object.assign({},lazyState[name],{dirty:true});});}
 function initLazyRendering(){
@@ -3601,8 +3674,9 @@ function briefQuotaTip(en){
 function renderCoreViews(){renderRangeUI();renderKPI();renderBrief();renderBar();renderPeakProfile();renderTrendLegend();renderAttribution();renderDonut();renderOtherModelSummary();renderTable();renderDailyModels();renderTop();renderStatusPulse();renderViewCapsule();renderRequestModels();renderRouteMap();renderInsights();renderHiddenSourcesPill();syncAllToolsBadges();syncCsvExportTitles();}
 function renderTimeViews(){renderProbe();renderRhythm();renderBlock();}
 function renderModelViews(){markLazyDirty();markStaticLazyDirty();}
-function renderDataViews(){renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();}
+function renderDataViews(){withRenderRangeScope(()=>{renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();});}
 function renderLanguageViews(){
+  withRenderRangeScope(()=>{
   renderSnapshotMeta();
   renderSourceToggles();
   renderHiddenSourcesPill();
@@ -3634,6 +3708,7 @@ function renderLanguageViews(){
   }
   if(rp.sid)renderReplaySeries();
   if(_almanac&&document.getElementById('almanac-modal')?.classList.contains('open'))renderCapsuleStory();
+  });
 }
 function render(){renderDataViews();}
 
@@ -4126,7 +4201,12 @@ function contextEmptyHTML(kind){const x=emptyStateReason(kind),label=x.action===
 function handleEmptyAction(action){if(action==='models')setModels(DATA.models,'已恢复全部模型',rawAllOtherSubModels());else if(action==='focus')clearFocus();else scrollToSection('section-provenance');}
 
 function snapshotEndDate(){return DATA.range?.until||String(DATA.generated||'').slice(0,10)||(DATA.day||[]).map(d=>d.period).filter(Boolean).sort().slice(-1)[0]||null;}
-function selectedDailyRows(){return (DATA.day||[]).filter(row=>dayInRange(row.period)).map(row=>{const models={};let total=0;state.models.forEach(m=>{const value=row.models[m]||0;if(value){models[m]=value;total+=value;}});return {period:row.period,total,models};});}
+function selectedDailyRows(){
+  const info=rangeInfo();
+  const key='dailyRows|'+dataRevision+'|'+rangeStateKeyFor(info)+'|'+[...state.models].sort().join(',');
+  const compute=()=>(DATA.day||[]).filter(row=>dayInRange(row.period,info)).map(row=>{const models={};let total=0;state.models.forEach(m=>{const value=row.models[m]||0;if(value){models[m]=value;total+=value;}});return {period:row.period,total,models};});
+  return typeof memoDerived==='function'?memoDerived(key,compute):compute();
+}
 function continuousCalendar(rows,end,count){if(!end)return [];const by=Object.fromEntries(rows.map(r=>[r.period,r])),p=end.split('-').map(Number),last=new Date(p[0],p[1]-1,p[2]);return Array.from({length:count},(_,i)=>{const d=new Date(last);d.setDate(last.getDate()-(count-1-i));const period=localISO(d);return by[period]||{period,total:0,models:{},synthetic:true};});}
 function currentActiveStreak(rows,end){if(!end)return 0;const by=Object.fromEntries(rows.map(r=>[r.period,r.total||0])),p=end.split('-').map(Number),day=new Date(p[0],p[1]-1,p[2]);let streak=0;while(true){const period=localISO(day);if(!(by[period]>0))break;streak++;day.setDate(day.getDate()-1);}return streak;}
 function activeStreakDays(rows,end){return currentActiveStreak(rows,end);}
@@ -4135,15 +4215,21 @@ function trailingQuietDays(rows,end){if(!state.models.size)return {kind:'no-obse
 function latestMilestone(rows){const thresholds=[1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12];let total=0,latest=null;rows.forEach(r=>{const before=total;total+=r.total;const reached=thresholds.filter(value=>before<value&&total>=value).slice(-1)[0];if(reached)latest={day:r.period,value:reached,total};});return latest;}
 function dominantModel(row){let best=null,bestValue=0,tied=false;DATA.models.forEach(m=>{if(!state.models.has(m))return;const value=row.models[m]||0;if(value>bestValue){best=m;bestValue=value;tied=false;}else if(value>0&&value===bestValue)tied=true;});return bestValue>0&&!tied?best:null;}
 function latestModelRelay(rows){let previous=null,previousDay=null,latest=null;[...rows].sort((a,b)=>a.period.localeCompare(b.period)).forEach(row=>{const current=dominantModel(row),p=row.period.split('-').map(Number),day=new Date(p[0],p[1]-1,p[2]);let consecutive=false;if(previousDay){const next=new Date(previousDay);next.setDate(next.getDate()+1);consecutive=localISO(next)===row.period;}if(current&&previous&&consecutive&&previous!==current)latest={day:row.period,from:previous,to:current};previous=current;previousDay=day;if(!current){previous=null;previousDay=day;}});return latest;}
-function projectFirstSeenInRange(projectId){let first=null;Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>{const row=(detail.cwds||detail.top_cwds||[]).find(x=>(x[2]||x[0])===projectId);if(!row)return;const total=modelSum(row[3],state.models);if(total>0&&!first)first={day,label:row[0]};});return first;}
-function newestProjectMoment(){const seen={};Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>(detail.cwds||detail.top_cwds||[]).forEach(row=>{const id=row[2]||row[0],total=modelSum(row[3],state.models);if(total>0&&!seen[id])seen[id]={day,id,label:row[0]};}));return Object.values(seen).sort((a,b)=>b.day.localeCompare(a.day))[0]||null;}
+function projectFirstSeenInRange(projectId){const info=rangeInfo();let first=null;Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day,info)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>{const row=(detail.cwds||detail.top_cwds||[]).find(x=>(x[2]||x[0])===projectId);if(!row)return;const total=modelSum(row[3],state.models);if(total>0&&!first)first={day,label:row[0]};});return first;}
+function newestProjectMoment(){const info=rangeInfo();const seen={};Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day,info)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>(detail.cwds||detail.top_cwds||[]).forEach(row=>{const id=row[2]||row[0],total=modelSum(row[3],state.models);if(total>0&&!seen[id])seen[id]={day,id,label:row[0]};}));return Object.values(seen).sort((a,b)=>b.day.localeCompare(a.day))[0]||null;}
 function focusMomentDay(day){if(!day)return;clearScrub();state.gran='day';state.focusPeriod=day;trailState.step='scope';trailState.reached=0;trailState.model=null;trailState.branch=null;trailState.destination=null;invalidateDerived();renderDataViews();setTimeout(()=>{scrollToSection('section-trend');const marker=[...document.querySelectorAll('#bar .moment-marker')].find(x=>x.dataset.momentDay===day);if(marker){marker.classList.add('moment-active');marker.focus();setTimeout(()=>marker.classList.remove('moment-active'),900);return;}const el=[...document.querySelectorAll('#bar .barstack')].find(x=>x.dataset.period===day);if(el)el.focus();},0);}
 function buildMomentEvents(){
-  const en=typeof dashboardLanguage!=='undefined'&&dashboardLanguage==='en',rows=selectedDailyRows(),milestone=latestMilestone(rows),relay=latestModelRelay(rows),project=newestProjectMoment(),events=[];
-  if(milestone){const v=human(milestone.value);events.push({kind:'milestone',day:milestone.day,label:(en?'Reached ':'达到 ')+v,description:en?milestone.day+': First reached '+v+' cumulative Tokens in this report range under current model filters.':milestone.day+' 在本报告范围、当前模型筛选的累计中首次达到 '+v+' Token。',icon:'◆'});}
-  if(project)events.push({kind:'project',day:project.day,label:(en?'Newly observed project ':'新观察项目 ')+project.label,description:en?project.day+': Project '+project.label+' was first observed within this report and current model filters.':project.day+' 在本报告范围、当前模型筛选中首次观察到项目 '+project.label+'。',icon:'◇'});
-  if(relay)events.push({kind:'relay',day:relay.day,label:pretty(relay.from)+' → '+pretty(relay.to),description:en?relay.day+' is consecutive with the prior calendar day, and the sole daily primary model changed from '+pretty(relay.from)+' to '+pretty(relay.to)+'.':relay.day+' 与前一自然日连续，且每日唯一主力模型由 '+pretty(relay.from)+' 变为 '+pretty(relay.to)+'。',icon:'↗'});
-  return events.sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind));
+  const info=rangeInfo();
+  const lang=typeof dashboardLanguage!=='undefined'?dashboardLanguage:'zh';
+  const key='moments|'+dataRevision+'|'+lang+'|'+rangeStateKeyFor(info)+'|'+[...state.models].sort().join(',');
+  const compute=()=>{
+    const en=lang==='en',rows=selectedDailyRows(),milestone=latestMilestone(rows),relay=latestModelRelay(rows),project=newestProjectMoment(),events=[];
+    if(milestone){const v=human(milestone.value);events.push({kind:'milestone',day:milestone.day,label:(en?'Reached ':'达到 ')+v,description:en?milestone.day+': First reached '+v+' cumulative Tokens in this report range under current model filters.':milestone.day+' 在本报告范围、当前模型筛选的累计中首次达到 '+v+' Token。',icon:'◆'});}
+    if(project)events.push({kind:'project',day:project.day,label:(en?'Newly observed project ':'新观察项目 ')+project.label,description:en?project.day+': Project '+project.label+' was first observed within this report and current model filters.':project.day+' 在本报告范围、当前模型筛选中首次观察到项目 '+project.label+'。',icon:'◇'});
+    if(relay)events.push({kind:'relay',day:relay.day,label:pretty(relay.from)+' → '+pretty(relay.to),description:en?relay.day+' is consecutive with the prior calendar day, and the sole daily primary model changed from '+pretty(relay.from)+' to '+pretty(relay.to)+'.':relay.day+' 与前一自然日连续，且每日唯一主力模型由 '+pretty(relay.from)+' 变为 '+pretty(relay.to)+'。',icon:'↗'});
+    return Object.freeze(events.sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind)));
+  };
+  return typeof memoDerived==='function'?memoDerived(key,compute):compute();
 }
 
 const SOURCE_NOTES={claude:'Claude total 由 input、output、cache read/write 组成；通常保留 cwd 与 session。',gemini:'Gemini total 以日志报告值为准；通常有 session，但缺少 cwd。',codex:'Codex input 通常包含 cached input；当前记录通常缺少 cwd 与 session。',opencode:'OpenCode total = input + output + reasoning + cache read/write；input 不含缓存，reasoning 单列；保留 cwd 与 session。'};
@@ -5358,6 +5444,7 @@ function reconcileLiveData(next){
   liveConfig.hasSnapshot=true;livePrepare=false;
   const oldModels=(DATA.models||[]).slice(),oldModelSet=new Set(oldModels),allPreviouslySelected=state.models.size===oldModelSet.size&&[...oldModelSet].every(model=>state.models.has(model));
   DATA=next;
+  dataRevision++;
   /* 快照刷新时保持既有模型目录顺序，只把新出现的模型追加到末尾；避免 UI 与筛选顺序跳动。 */
   const incoming=Array.isArray(DATA.models)?DATA.models.slice():[],incomingSet=new Set(incoming);
   DATA.models=[...oldModels.filter(model=>incomingSet.has(model)),...incoming.filter(model=>!oldModelSet.has(model))];
@@ -6788,18 +6875,20 @@ function saveSubscription(){
 })();
 function costComputeView(){
   // 日期 scope 在此外壳展开（gran/focusPeriod→day 集合），核心 compute 保持纯函数
+  const info=rangeInfo();
   const granRows=scopedGranRows();
   const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
-  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran).forEach(d=>days.add(d)));
+  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
   const scope={days,models:effectiveActiveModelSet(),config:costPrices};
   if(hasHiddenSources())scope.sources=visibleSourceSet();
   return CostCore.compute(DATA.cost,scope);
 }
 function costView(){return memoDerived('cost|'+stateKey()+'|r'+costPriceRevision+'|'+costSnapshotTag(),costComputeView);}
 function rawCostComputeView(){
+  const info=rangeInfo();
   const granRows=rawScopedGranRows();
   const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
-  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran).forEach(d=>days.add(d)));
+  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
   return CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices});
 }
 function costEntryStatus(e){
@@ -7050,12 +7139,14 @@ function costSaveDraft(){
   const saved=costPersistConfig();
   costPriceRevision++;invalidateDerived();
   closeCostEditor();
-  if(lazyState.cost){
-    if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
-    else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
-  }
-  renderBriefTipsNow();
-  renderHud();
+  withRenderRangeScope(()=>{
+    if(lazyState.cost){
+      if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
+      else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
+    }
+    renderBriefTipsNow();
+    renderHud();
+  });
   toast(saved?costT('单价已保存并生效。','Prices saved and applied.'):costT('保存失败：浏览器存储不可用或已满，本次配置仅内存生效。','Save failed: browser storage unavailable or full; the config applies in-memory only.'));
 }
 (function(){
