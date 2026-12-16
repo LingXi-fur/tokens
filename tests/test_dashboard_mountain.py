@@ -166,10 +166,29 @@ class TerrainCorePureTests(unittest.TestCase):
 
             // Project main crest and verify nearestDayIndex / getDayPoint round-trip
             const crestPts = g1720.layers[g1720.mainLayerIndex].points.map(p =>
-              TerrainCore.projectPoint(p, 640, 236, TerrainCore.DEFAULT_CAMERA, 1)
+              TerrainCore.projectPoint(p, 588, 236, TerrainCore.DEFAULT_CAMERA, 1)
             );
             const pkPt = TerrainCore.getDayPoint(1111, 1720, crestPts);
             const roundTrip = TerrainCore.nearestDayIndex(pkPt.sx, 1720, crestPts);
+
+            // Verify first/last day & late peak stay inside both desktop (588px) and narrow (318px) viewports
+            const latePeakPt = TerrainCore.getDayPoint(1704, 1720, crestPts);
+            const desktopEdges = {
+              firstSx: crestPts[0].sx,
+              lastSx: crestPts[crestPts.length - 1].sx,
+              latePeakSx: latePeakPt.sx,
+              hoverFirst: TerrainCore.nearestDayIndex(1, 1720, crestPts),
+              hoverLast: TerrainCore.nearestDayIndex(587, 1720, crestPts),
+            };
+            const narrowPts = g91.layers[g91.mainLayerIndex].points.map(p =>
+              TerrainCore.projectPoint(p, 318, 184, TerrainCore.DEFAULT_CAMERA, 1)
+            );
+            const narrowEdges = {
+              firstSx: narrowPts[0].sx,
+              lastSx: narrowPts[narrowPts.length - 1].sx,
+              hoverFirst: TerrainCore.nearestDayIndex(1, 91, narrowPts),
+              hoverLast: TerrainCore.nearestDayIndex(317, 91, narrowPts),
+            };
 
             // Verify monotonic X projection across camera bounds
             const leftCam = TerrainCore.clampCamera(-1.5, 0.9);
@@ -189,6 +208,8 @@ class TerrainCorePureTests(unittest.TestCase):
               peak1720ProfileVal: g1720.profile[g1720.peak.col],
               build1720Ms,
               roundTripDiff: Math.abs(roundTrip - 1111),
+              desktopEdges,
+              narrowEdges,
               monotonic,
               leftCam,
               lightSkyTop: lightPal.skyTop,
@@ -205,6 +226,15 @@ class TerrainCorePureTests(unittest.TestCase):
         self.assertAlmostEqual(out["peak1720ProfileVal"], 1.0, places=5)
         self.assertLess(out["build1720Ms"], 25.0)
         self.assertLessEqual(out["roundTripDiff"], 2)
+        self.assertGreater(out["desktopEdges"]["firstSx"], 0)
+        self.assertLess(out["desktopEdges"]["lastSx"], 588)
+        self.assertLess(out["desktopEdges"]["latePeakSx"], 584)
+        self.assertEqual(out["desktopEdges"]["hoverFirst"], 0)
+        self.assertEqual(out["desktopEdges"]["hoverLast"], 1719)
+        self.assertGreater(out["narrowEdges"]["firstSx"], 0)
+        self.assertLess(out["narrowEdges"]["lastSx"], 318)
+        self.assertEqual(out["narrowEdges"]["hoverFirst"], 0)
+        self.assertEqual(out["narrowEdges"]["hoverLast"], 90)
         self.assertTrue(out["monotonic"])
         self.assertAlmostEqual(out["leftCam"]["yaw"], -0.36, places=4)
         self.assertAlmostEqual(out["leftCam"]["pitch"], 0.56, places=4)

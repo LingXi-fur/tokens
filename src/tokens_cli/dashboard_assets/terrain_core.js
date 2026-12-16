@@ -209,8 +209,9 @@
       ? clamp(Math.round((peak.index / Math.max(1, safeSeries.length - 1)) * (cols - 1)), 0, cols - 1)
       : 0;
 
-    // 宽于视口的 X 跨度，确保拖拽旋转视角时左右边缘依然延展成完整地平线，不出现矩形切块
-    const xSpan = 4.35;
+    // 远景/前景层宽于视口（拖拽旋转时不出现矩形切块），主数据山脊收敛至视口安全区内，保证首尾日与末尾峰值完整可见且鼠标/触控可达
+    const horizonXSpan = 4.65;
+    const mainXSpan = 4.02;
     const layerSpecs = [
       { role: 'far', z: -1.16, fog: 0.76, skirtDZ: 0.50 },
       { role: 'mid-back', z: -0.58, fog: 0.44, skirtDZ: 0.48 },
@@ -227,12 +228,13 @@
     }
 
     const layers = layerSpecs.map((spec, iz) => {
+      const layerXSpan = spec.role === 'main' ? mainXSpan : horizonXSpan;
       const points = new Array(cols);
       const yArr = new Float32Array(cols);
 
       for (let ix = 0; ix < cols; ix++) {
         const u = ix / (cols - 1);
-        const x = (u - 0.5) * xSpan;
+        const x = (u - 0.5) * layerXSpan;
         let y = 0;
 
         if (spec.role === 'far') {
@@ -270,7 +272,7 @@
       }
 
       // 计算平滑水平坡度 dh/dx，经一阶平滑消除条纹锯齿，塑造大片连贯阴阳坡面
-      const dx = xSpan / (cols - 1);
+      const dx = layerXSpan / (cols - 1);
       const rawSlope = new Float32Array(cols);
       for (let ix = 0; ix < cols; ix++) {
         const prev = yArr[Math.max(0, ix - 1)];
@@ -322,8 +324,8 @@
     const camDist = 3.25;
     const depth = camDist + z1 * cosP;
     const isNarrow = width < 540;
-    // 横向铺满卡片宽度，纵向占画面中下 65% 并为最高峰标注留出顶部呼吸空间
-    const focalX = width * (isNarrow ? 0.86 : 0.76);
+    // 横向保证主数据山脊首尾完整落于画布内，纵向占画面中下 65% 并为最高峰标注留出顶部呼吸空间
+    const focalX = width * (isNarrow ? 0.73 : 0.75);
     const focalY = Math.min(height * (isNarrow ? 1.85 : 1.92), width * 0.90);
     const invD = 1 / Math.max(0.85, depth);
     const sx = width * 0.5 + x1 * focalX * invD;
