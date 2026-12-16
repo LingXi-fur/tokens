@@ -149,6 +149,81 @@ def claude_quota_signal(now=None):
     }
 
 
+_ANTIGRAVITY_QUOTA_TEXT = {
+    "en": {
+        "label": "Antigravity quota signal",
+        "available": "available (via `agy usage`)",
+        "installed_unreadable": "installed, but unreadable ({reason})",
+        "not_installed": ("not installed (install Antigravity CLI `agy` for official quota; "
+                          "see docs/cli.html#quota)"),
+        "reasons": {
+            "external_cli_disabled": "external CLI disabled via TOKENS_QUOTA_DISABLE_CLI=1",
+            "agy_cli_timeout": "`agy usage` timed out after {timeout}s",
+            "agy_cli_error": "could not run `agy usage`",
+            "agy_cli_unavailable": "`agy usage` failed or returned no parseable quota data",
+            "agy_cli_not_found": "`agy` not found on PATH",
+        },
+        "unknown_reason": "`agy usage` returned no usable data",
+    },
+    "zh": {
+        "label": "Antigravity 官方额度信号",
+        "available": "可用（通过 `agy usage`）",
+        "installed_unreadable": "已安装但读不到（{reason}）",
+        "not_installed": ("未安装（安装 Antigravity CLI `agy` 才有官方额度；"
+                          "见 docs/zh/cli.html#quota）"),
+        "reasons": {
+            "external_cli_disabled": "已通过 TOKENS_QUOTA_DISABLE_CLI=1 禁用外部 CLI",
+            "agy_cli_timeout": "`agy usage` 超过 {timeout}s 超时",
+            "agy_cli_error": "无法运行 `agy usage`",
+            "agy_cli_unavailable": "`agy usage` 失败或输出无法解析出额度数据",
+            "agy_cli_not_found": "PATH 中未找到 `agy`",
+        },
+        "unknown_reason": "`agy usage` 未返回可用数据",
+    },
+}
+
+
+def antigravity_quota_signal(now=None):
+    """Check whether Antigravity's official quota signal (``agy usage``) works.
+
+    Reuses quota.collect_antigravity_quota() for invocation, timeout, and
+    parsing, but disables its cache read/write so doctor stays read-only.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    agy_path = shutil.which("agy")
+    if not agy_path:
+        return {
+            "state": "not_installed",
+            "installed": False,
+            "reason": None,
+            "observed_at": None,
+            "windows": 0,
+        }
+    try:
+        result = quota.collect_antigravity_quota(
+            now, use_cache=False, save_cache=False)
+    except Exception:
+        result = {"kind": "none", "reason": "agy_cli_error", "windows": []}
+    if isinstance(result, dict) and result.get("kind") == "official" and result.get("windows"):
+        return {
+            "state": "available",
+            "installed": True,
+            "reason": None,
+            "observed_at": result.get("observed_at"),
+            "windows": len(result.get("windows") or []),
+        }
+    reason = (result.get("reason") if isinstance(result, dict) else None) or "agy_cli_unavailable"
+    return {
+        "state": "installed_unreadable",
+        "installed": True,
+        "reason": reason,
+        "observed_at": None,
+        "windows": 0,
+    }
+
+
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
@@ -186,6 +261,7 @@ def collect(sources=None):
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
         "alerts": alerts.doctor_status(),
         "claude_quota_signal": claude_quota_signal(),
+        "antigravity_quota_signal": antigravity_quota_signal(),
         "sources": source_rows,
         "discovery": _discovery_rows(),
     }
@@ -1305,6 +1381,20 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
     print(f"  {signal_text['label']}: {detail}")
     if signal_state == "not_configured":
         print(signal_text["example"])
+    agy_signal = report.get("antigravity_quota_signal") or antigravity_quota_signal()
+    agy_text = _ANTIGRAVITY_QUOTA_TEXT.get(lang, _ANTIGRAVITY_QUOTA_TEXT["en"])
+    agy_state = agy_signal.get("state")
+    if agy_state == "available":
+        agy_detail = agy_text["available"]
+    elif agy_state == "installed_unreadable":
+        reason = agy_signal.get("reason") or ""
+        reason_text = (agy_text["reasons"].get(reason)
+                       or agy_text["unknown_reason"]).format(
+                           timeout=quota.ANTIGRAVITY_CLI_TIMEOUT)
+        agy_detail = agy_text["installed_unreadable"].format(reason=reason_text)
+    else:
+        agy_detail = agy_text["not_installed"]
+    print(f"  {agy_text['label']}: {agy_detail}")
     print("  Sources:")
     for row in report["sources"]:
         if row.get("error"):
