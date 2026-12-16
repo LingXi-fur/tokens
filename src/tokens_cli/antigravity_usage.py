@@ -340,7 +340,7 @@ def _normalise_path(raw: str) -> str | None:
     else:
         path = raw.split("#", 1)[0]
     path = path.strip()
-    if not os.path.isabs(path):
+    if not config._is_rooted_path(path):
         return None
     if os.sep == "/":
         path = re.sub(r"^/+", "/", path)
