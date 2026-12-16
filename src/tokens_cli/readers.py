@@ -1291,7 +1291,7 @@ def _gemini_projects():
         entries = raw.get("projects") if isinstance(raw, dict) else None
         if isinstance(entries, dict):
             for project, name in entries.items():
-                if isinstance(project, str) and os.path.isabs(project):
+                if config.is_recorded_abs(project):
                     projects[project] = name if isinstance(name, str) else None
     except (OSError, ValueError, RecursionError):
         projects = {}
@@ -1327,7 +1327,7 @@ def _gemini_project_cwd(path):
                 return project
         return None
     for project, name in projects.items():
-        if folder == name or folder == os.path.basename(project):
+        if folder == name or folder == config.recorded_pathmod(project).basename(project):
             return project
     return None
 

@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `tokens line --format "{quota}"` shows Claude's official 5-hour and weekly quota usage (with a `⚠ ` prefix at 80% or higher) from `--stdin-session` or the local cache, printing nothing when missing or expired while keeping the default format and fast path unchanged (#111). / `tokens line --format "{quota}"` 新增 Claude 官方 5 小时与每周已用额度展示（任一达到 80% 时前缀 `⚠ `），优先读取本次 `--stdin-session` 数据、否则读本地缓存，缺失或过期时输出为空，默认格式和响应速度不变（#111）。
 - `tokens doctor` now checks whether Claude Code's official quota signal is connected (read-only check of `~/.claude/settings.json` and the local quota cache), reporting whether it is connected with the latest sample time, configured and waiting for data, or not configured with a ready-to-paste snippet; `tokens doctor --json` exposes this as `claude_quota_signal` (#110). / `tokens doctor` 新增 Claude 官方额度信号检查（只读检查 `~/.claude/settings.json` 和本地额度缓存），分别提示已接通（附最近采样时间）、已配置但等待数据，或未配置并给出可直接粘贴的配置片段；`tokens doctor --json` 新增 `claude_quota_signal` 字段（#110）。
 - Antigravity data is found across the App/IDE and CLI (`agy`) folders without double counting. Gemini CLI's new append-only `.jsonl` sessions and sub-agent transcripts are read, and duplicates of the older `.json` files are dropped. Windows paths are normalised (drive letter case, UNC, rooted paths on Python 3.13) (#106). / Antigravity 的数据可以从 App/IDE 和 CLI（`agy`）多个目录中找到，不会重复计数。现在能读取 Gemini CLI 新版只追加的 `.jsonl` 会话和子代理记录，与旧版 `.json` 重复的部分会去掉。Windows 路径做了规范化处理（盘符大小写、UNC 路径、Python 3.13 下的根路径）（#106）。
 - Add `tokens export` to export daily usage, cost ledger, or session summaries directly as RFC 4180 CSV (UTF-8 with BOM and spreadsheet formula-injection protection) or JSONL, with `--anonymize` and dashboard-aligned schemas (#93). / 新增 `tokens export` 命令，无需打开看板即可直接导出按日用量、费用明细或会话汇总为 RFC 4180 CSV（默认 UTF-8 带 BOM 并防公式注入）或 JSONL，支持 `--anonymize` 且口径与看板一致（#93）。
@@ -36,6 +37,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Added the official StepFun `step-5` USD reference price ($1.00 input, $2.70 output and reasoning, $0.10 cache hit per 1M tokens; verified 2026-12-15) (#113). / 新增 StepFun `step-5` 官方国际站美元参考价（每百万 token 输入 $1.00、输出与思考 $2.70、缓存命中 $0.10，2026-12-15 核实）（#113）。
 - `tokens quota` now prefers each tool's official signal: Claude Code's statusLine `rate_limits` (cached by `tokens line --stdin-session`), Codex snapshots, `agy usage` when installed, and OpenCode 429 events. Gemini CLI and Antigravity Desktop are shown as having no local signal instead of a guess. `tokens` itself still makes no network requests (#103). / `tokens quota` 优先使用各工具的官方额度信号：Claude Code statusLine 里的 `rate_limits`（由 `tokens line --stdin-session` 缓存）、Codex 快照、已安装时的 `agy usage`、OpenCode 的 429 撞限事件。Gemini CLI 和 Antigravity 桌面版如实显示为没有本地信号，不再估算。`tokens` 自身依然不联网（#103）。
 - Dashboard and docs site dark mode now use Apple-style neutral grays with surface layering instead of blue-purple tints, glows, and shadows; light mode is unchanged (#81, #86). / 看板和文档站暗色模式改为苹果风中性灰阶，用表面层级代替蓝紫色调、光晕和阴影；亮色模式不变（#81、#86）。
 - Billing basics guide and the cache-savings note now state that OpenCode and Antigravity input already excludes cached tokens (verified against local records and upstream source, #83). / 计费说明页与缓存节省注释改为写明：OpenCode 与 Antigravity 的 input 已扣除缓存（已用本机记录和上游源码核实，#83）。
@@ -58,6 +60,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Fixed cross-platform path handling so POSIX and Windows paths recorded by other tools are recognized on any host, relative or foreign-OS session paths are no longer attributed to tokens' own repository, and deleted Windows OpenCode worktree subdirectories match their project (#112). / 修复跨平台路径处理：在各系统上统一识别其他工具记录的 POSIX 与 Windows 路径，不再把相对路径或跨系统会话目录误归到 tokens 自身仓库，并修复 Windows 版 OpenCode 已删工作树子目录的项目匹配（#112）。
 - Security: hardened `tokens serve` with per-connection read timeouts, a concurrency cap returning empty `503`, a 64KB total request-line/header cap returning empty `431`, `Sec-Fetch-Site: cross-site` rejection, and `403` with full security headers for disallowed non-GET methods (#102). / 安全加固：`tokens serve` 增加单连接读超时、并发上限（超限返回空 `503`）、64KB 请求行与请求头总大小上限（超限返回空 `431`）、拦截 `Sec-Fetch-Site: cross-site`，非法 Host/Origin 的非 GET 方法统一返回带全套安全头的空 `403`（#102）。
 - Timing- and concurrency-sensitive tests use event/condition synchronization and generous deadlines instead of fixed sleeps, so they no longer flake under heavy host load (#61). / 时序与并发相关测试改用事件/条件同步和宽松超时，不再依赖固定 sleep，机器高负载时不再偶发失败（#61）。
 - `tokens serve` no longer prints a traceback when a client disconnects mid-response on macOS, where the torn-down socket can surface as a plain `OSError` (`EPROTOTYPE`, `ENOTCONN`, `ESHUTDOWN`) instead of a `ConnectionError`; other `OSError`s still reach the error handler. / macOS 上客户端在响应中途断开时，套接字可能抛出普通 `OSError`（`EPROTOTYPE`、`ENOTCONN`、`ESHUTDOWN`）而不是 `ConnectionError`；`tokens serve` 现在不再为此打印 Traceback，其他 `OSError` 仍照常报错。
@@ -75,6 +78,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Documentation
 
+- Drafted English and Chinese 0.4.0 release notes from `[Unreleased]` changes (draft only; package version unchanged) (#114). / 基于 `[Unreleased]` 改动起草中英文 0.4.0 发版说明草稿（仅草稿，不改版本号、不发版）（#114）。
 - The English and Chinese CLI docs now cover `tokens service` (`install`, `uninstall`, `status`, `print`) with sidebar links and options, README/FAQ/data-and-privacy pages match the current official quota signals and Antigravity/Gemini CLI paths, and a doc test checks that every CLI command stays documented (#109). / 中英文 CLI 文档补全了 `tokens service` 的 `install`、`uninstall`、`status`、`print` 子命令、侧边栏入口与参数说明，README、FAQ 和数据隐私页同步更新为最新的官方额度信号及 Antigravity/Gemini CLI 路径说明，并新增文档检查确保所有 CLI 命令都有对应文档（#109）。
 
 ## [0.3.0] - 2026-11-25

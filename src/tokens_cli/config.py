@@ -1,5 +1,8 @@
 """Runtime paths and user-facing defaults."""
+import ntpath
 import os
+import posixpath
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -57,6 +60,35 @@ def _is_rooted_path(value, pathmod=None):
     if getattr(mod, "__name__", "") == "ntpath" and value.startswith(("/", "\\")):
         return True
     return False
+
+
+_WIN_DRIVE_RE = re.compile(r"[A-Za-z]:")
+
+
+def recorded_pathmod(value):
+    """Path module matching how *another tool* wrote ``value``, not the host.
+
+    Session logs and project registries may come from WSL, a devcontainer or
+    another OS, so their shape decides: a drive letter or a leading backslash
+    means Windows rules, anything else POSIX rules.
+    """
+    if _WIN_DRIVE_RE.match(value) or value.startswith("\\"):
+        return ntpath
+    return posixpath
+
+
+def is_recorded_abs(value):
+    """True for an absolute path recorded by another tool, POSIX or Windows.
+
+    Accepts ``/x``, ``C:\\x``, ``c:/x``, ``\\\\server\\share\\x`` and the
+    drive-less ``\\x`` on every host and Python version; relative, drive-
+    relative (``C:x``), empty, NUL-containing and non-string values are not.
+    Only use it to decide whether to *keep* a recorded path; anything that
+    touches the local filesystem must still check :func:`_is_rooted_path`.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    return _is_rooted_path(value, recorded_pathmod(value))
 
 
 def resolve_opencode_db(env=None, home=None):
@@ -185,7 +217,7 @@ def project_roots():
     seen = set()
     for entry in raw.split(os.pathsep):
         entry = entry.strip()
-        if not entry or not os.path.isabs(entry):
+        if not entry or not _is_rooted_path(entry):
             continue
         try:
             if not os.path.isdir(entry):
