@@ -58,7 +58,7 @@
 - **Official log-location variables:** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, and `OPENCODE_DB` are honored, and Codex is found even when only `archived_sessions` exists. `tokens doctor` shows the directory actually used.
 - **Antigravity App/IDE and CLI (`agy`) folders:** usage is found in all of them without double counting.
 - **Gemini CLI's new session format:** append-only `.jsonl` sessions and sub-agent transcripts are read, and duplicates of the older `.json` files are dropped.
-- **OpenCode context compaction counted:** the model call that writes a compaction summary was skipped before; on the maintainer's machine this added about 4.9M cache-read tokens since November.
+- **OpenCode context compaction counted:** the model call that writes a compaction summary (`session_message.type = 'compaction'`) was skipped before and is now counted like other assistant messages so OpenCode totals match `opencode.db`.
 - **Windows paths:** drive-letter case, UNC paths, and rooted paths on Python 3.13 are normalised; `TOKENS_ATB_CMD` keeps Windows backslashes.
 
 ## Security and Reliability

@@ -58,7 +58,7 @@
 - **官方日志位置变量：** 支持 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`；Codex 只有 `archived_sessions` 时也能找到。`tokens doctor` 会显示实际使用的目录。
 - **Antigravity App/IDE 与 CLI（`agy`）目录：** 各目录的用量都能找到，不会重复计数。
 - **Gemini CLI 新会话格式：** 能读取只追加的 `.jsonl` 会话和子代理记录，与旧版 `.json` 重复的部分会去掉。
-- **OpenCode 上下文压缩计入：** 写压缩摘要的那次模型调用以前被漏掉；在维护者本机上，这补回了 11 月以来约 490 万 cache read token。
+- **OpenCode 上下文压缩计入：** 写压缩摘要的那次模型调用（`session_message.type = 'compaction'`）以前被漏掉，现在与其他助手消息一样计入，使 OpenCode 总量与 `opencode.db` 一致。
 - **Windows 路径：** 盘符大小写、UNC 路径和 Python 3.13 下的根路径做了规范化；`TOKENS_ATB_CMD` 保留 Windows 反斜杠。
 
 ## 安全与稳定性
