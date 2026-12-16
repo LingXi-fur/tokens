@@ -31,24 +31,21 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from . import config, readers, codex_usage, line as line_module, sources as source_registry
+from . import config, quota_official, readers, codex_usage, line as line_module, sources as source_registry
 
 DEFAULT_SOURCES = tuple(source.name for source in source_registry.SOURCES
                         if source.quota_supported)
 CLAUDE_WINDOW_SECONDS = 5 * 60 * 60
 DAILY_WINDOW_MINUTES = 1440
-WEEK_WINDOW_MINUTES = 10080
-SHORT_WINDOW_MINUTES = 300
+WEEK_WINDOW_MINUTES = quota_official.WEEK_WINDOW_MINUTES
+SHORT_WINDOW_MINUTES = quota_official.SHORT_WINDOW_MINUTES
 VELOCITY_WINDOW_SECONDS = 60 * 60
 MIN_VELOCITY_SPAN_SECONDS = 5 * 60
 MIN_WINDOW_AGE_SECONDS = 15 * 60
 RECENT_EVENTS = 5
 CACHE_SCHEMA = 2
 
-CLAUDE_OFFICIAL_WINDOWS = (
-    ("five_hour", "5h", SHORT_WINDOW_MINUTES, 5 * 3600),
-    ("seven_day", "week", WEEK_WINDOW_MINUTES, 7 * 86400),
-)
+CLAUDE_OFFICIAL_WINDOWS = quota_official.CLAUDE_OFFICIAL_WINDOWS
 
 DISABLE_CLI_ENV = "TOKENS_QUOTA_DISABLE_CLI"
 ANTIGRAVITY_CLI_TIMEOUT = 3.0
@@ -321,41 +318,7 @@ def _scan_opencode_db(path):
 def load_claude_official_cache(cache_dir=None):
     """Load official Claude rate_limits cached by ``tokens line --stdin-session``."""
     path = line_module.claude_quota_cache_path(cache_dir=cache_dir or config.CACHE_DIR)
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, TypeError, ValueError, RecursionError):
-        return None
-    if (not isinstance(payload, dict)
-            or payload.get("v") != line_module.CLAUDE_QUOTA_CACHE_SCHEMA
-            or not isinstance(payload.get("windows"), dict)):
-        return None
-    top_observed = _epoch(payload.get("observed_at"))
-    windows = {}
-    for key, _label, _minutes, _max_age in CLAUDE_OFFICIAL_WINDOWS:
-        raw_win = payload["windows"].get(key)
-        if not isinstance(raw_win, dict):
-            continue
-        used = _number(raw_win.get("used_percentage"))
-        if used is None or used < 0 or used > 100.0:
-            continue
-        resets_at = _epoch(raw_win.get("resets_at"))
-        observed_at = _epoch(raw_win.get("observed_at"))
-        if observed_at is None:
-            observed_at = top_observed
-        if resets_at is None and observed_at is None:
-            continue
-        windows[key] = {
-            "used_percentage": used,
-            "resets_at": resets_at,
-            "observed_at": observed_at,
-        }
-    if not windows:
-        return None
-    return {
-        "observed_at": top_observed,
-        "windows": windows,
-    }
+    return quota_official.load_claude_official_cache(path)
 
 
 # ---------- Antigravity optional CLI (`agy usage`) ----------
@@ -1185,41 +1148,7 @@ def _claude_current(direct, capacity, events, now_ts, basis):
 
 def summarize_claude_official(official_cache, now):
     """Evaluate cached Claude statusLine official windows against ``now``."""
-    if not isinstance(official_cache, dict) or not isinstance(official_cache.get("windows"), dict):
-        return []
-    now_ts = now.timestamp()
-    top_obs = _epoch(official_cache.get("observed_at"))
-    windows = []
-    for key, label, minutes, max_age in CLAUDE_OFFICIAL_WINDOWS:
-        raw = official_cache["windows"].get(key)
-        if not isinstance(raw, dict):
-            continue
-        used = _number(raw.get("used_percentage"))
-        if used is None or used < 0 or used > 100.0:
-            continue
-        resets_at = _epoch(raw.get("resets_at"))
-        observed_at = _epoch(raw.get("observed_at"))
-        if observed_at is None:
-            observed_at = top_obs
-        past_reset = resets_at is not None and resets_at <= now_ts
-        too_old = (
-            (observed_at is None and resets_at is None)
-            or (observed_at is not None and (now_ts - observed_at) > max_age)
-        )
-        expired = past_reset or too_old
-        windows.append({
-            "window_key": key,
-            "window": label,
-            "window_minutes": minutes,
-            "status": "expired" if expired else "current",
-            "expired_reason": ("past_reset" if past_reset else "stale") if expired else None,
-            "used_percent": None if expired else float(used),
-            "resets_at": _iso(resets_at),
-            "observed_at": _iso(observed_at),
-            "signal": "official",
-        })
-    return windows
-
+    return quota_official.summarize_claude_official(official_cache, now, tz=config.TZ)
 
 def summarize_claude(events, direct, now, official_cache=None):
     now_ts = now.timestamp()
