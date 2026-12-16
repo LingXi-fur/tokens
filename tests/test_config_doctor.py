@@ -21,7 +21,7 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import __version__, alerts, cli, config, doctor, line, outcomes, readers
+from tokens_cli import __version__, alerts, cli, config, doctor, line, outcomes, quota, readers
 
 
 class ConfigDoctorTests(unittest.TestCase):
@@ -1005,6 +1005,139 @@ class ClaudeQuotaSignalTests(unittest.TestCase):
                     "tokens line --stdin-session", "docs/cli.html#line")),
             ("zh", ("Claude 官方额度信号: 未配置", '"statusLine"',
                     "tokens line --stdin-session", "docs/zh/cli.html#line")),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report, lang=lang)
+            text = out.getvalue()
+            for needle in needles:
+                self.assertIn(needle, text)
+
+
+@unittest.skipIf(os.name == "nt", "fake agy uses a POSIX shebang script")
+class AntigravityQuotaSignalTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.bin_dir = root / "bin"
+        self.bin_dir.mkdir()
+        self.cache = root / "cache"
+        self.cache.mkdir()
+        patcher = mock.patch.object(config, "CACHE_DIR", str(self.cache))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @contextlib.contextmanager
+    def _fake_env(self, *, disabled=""):
+        with mock.patch.dict(os.environ, {
+            "PATH": str(self.bin_dir),
+            quota.DISABLE_CLI_ENV: disabled,
+        }):
+            yield
+
+    def _fake_agy(self, body):
+        path = self.bin_dir / "agy"
+        path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _cache_file(self):
+        return self.cache / quota.ANTIGRAVITY_CACHE_NAME
+
+    def test_available_via_fake_agy_reuses_parser_and_writes_no_cache(self):
+        self._fake_agy(
+            "import json\n"
+            "print(json.dumps({'groups': [{'displayName': 'Gemini Models', 'buckets': [\n"
+            "  {'bucketId': 'gemini-5h', 'displayName': 'Five Hour Limit', 'window': '5h',\n"
+            "   'resetTime': '2026-12-15T14:00:00+00:00', 'remainingFraction': 0.72}]}]}))\n"
+        )
+        with self._fake_env():
+            signal = doctor.antigravity_quota_signal(now=self.NOW)
+            report = doctor.collect(sources=[])
+        self.assertEqual("available", signal["state"])
+        self.assertTrue(signal["installed"])
+        self.assertIsNone(signal["reason"])
+        self.assertEqual(1, signal["windows"])
+        self.assertTrue(signal["observed_at"])
+        self.assertFalse(self._cache_file().exists())
+        self.assertEqual("available", report["antigravity_quota_signal"]["state"])
+        self.assertEqual("available", json.loads(json.dumps(report))["antigravity_quota_signal"]["state"])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            doctor.print_report(report, lang="en")
+        self.assertIn("Antigravity quota signal: available", out.getvalue())
+
+    def test_installed_but_unreadable_covers_bad_output_failure_timeout_and_disabled(self):
+        with self._fake_env():
+            # 1) Exit 0 but output cannot be parsed.
+            self._fake_agy("print('not quota data')\n")
+            signal = doctor.antigravity_quota_signal(now=self.NOW)
+            self.assertEqual("installed_unreadable", signal["state"])
+            self.assertEqual("agy_cli_unavailable", signal["reason"])
+            report = doctor.collect(sources=[])
+
+            # 2) Non-zero exit with no usable output.
+            self._fake_agy("import sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n")
+            failed = doctor.antigravity_quota_signal(now=self.NOW)
+            self.assertEqual("installed_unreadable", failed["state"])
+            self.assertEqual("agy_cli_unavailable", failed["reason"])
+
+            # 3) Timeout honors quota.ANTIGRAVITY_CLI_TIMEOUT (#103 setting).
+            self._fake_agy("import time\ntime.sleep(2)\n")
+            with mock.patch.object(quota, "ANTIGRAVITY_CLI_TIMEOUT", 0.05):
+                timed_out = doctor.antigravity_quota_signal(now=self.NOW)
+            self.assertEqual("installed_unreadable", timed_out["state"])
+            self.assertEqual("agy_cli_timeout", timed_out["reason"])
+
+            # 4) External CLI explicitly disabled is still reported as a reason.
+            self._fake_agy("print('{}')\n")
+            with mock.patch.dict(os.environ, {quota.DISABLE_CLI_ENV: "1"}):
+                disabled = doctor.antigravity_quota_signal(now=self.NOW)
+            self.assertEqual("installed_unreadable", disabled["state"])
+            self.assertEqual("external_cli_disabled", disabled["reason"])
+
+        self.assertFalse(self._cache_file().exists())
+        for lang, needles in (
+            ("en", ("Antigravity quota signal: installed, but unreadable",
+                    "failed or returned no parseable quota data")),
+            ("zh", ("Antigravity 官方额度信号: 已安装但读不到",
+                    "失败或输出无法解析出额度数据")),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report, lang=lang)
+            for needle in needles:
+                self.assertIn(needle, out.getvalue())
+
+        timeout_report = dict(report)
+        timeout_report["antigravity_quota_signal"] = timed_out
+        for lang, needle in (
+            ("en", "timed out after 3.0s"),
+            ("zh", "超过 3.0s 超时"),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(timeout_report, lang=lang)
+            self.assertIn(needle, out.getvalue())
+
+    def test_not_installed_empty_path_reports_docs_in_both_languages(self):
+        with self._fake_env():
+            signal = doctor.antigravity_quota_signal(now=self.NOW)
+            report = doctor.collect(sources=[])
+        self.assertEqual("not_installed", signal["state"])
+        self.assertFalse(signal["installed"])
+        self.assertIsNone(signal["reason"])
+        self.assertEqual(0, signal["windows"])
+        self.assertEqual("not_installed", report["antigravity_quota_signal"]["state"])
+        self.assertFalse(self._cache_file().exists())
+        for lang, needles in (
+            ("en", ("Antigravity quota signal: not installed",
+                    "Antigravity CLI", "official quota", "docs/cli.html#quota")),
+            ("zh", ("Antigravity 官方额度信号: 未安装",
+                    "Antigravity CLI", "官方额度", "docs/zh/cli.html#quota")),
         ):
             out = io.StringIO()
             with mock.patch("sys.stdout", out):

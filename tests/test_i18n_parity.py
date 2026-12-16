@@ -30,7 +30,12 @@ _FORMATTER = string.Formatter()
 SYNTHETIC_ZH_PROJECT = "中文演示项目"
 
 # Whitelist for English values inside Python language tables (qualified_key -> reason).
-PYTHON_EN_CJK_WHITELIST: dict[str, str] = {}
+PYTHON_EN_CJK_WHITELIST: dict[str, str] = {
+    "tokens_cli.cli._HELP_TEXT.en.since": (
+        "English --since help intentionally lists the Chinese date aliases; "
+        "same wording the parser help has always shown."
+    ),
+}
 
 # Whitelist for exact UI controls that intentionally display Chinese text in English mode.
 DASHBOARD_EN_CONTROL_WHITELIST: dict[tuple[str, str, str], str] = {
@@ -73,6 +78,9 @@ def discover_python_i18n_tables():
                 continue
             keys = set(value.keys())
             if not (keys <= {"zh", "en"}):
+                continue
+            # Skip runtime caches mapping language codes to classes (e.g. cli._PARSER_CLASSES).
+            if any(isinstance(v, type) for v in value.values()):
                 continue
             if id(value) in seen_ids:
                 continue

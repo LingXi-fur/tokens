@@ -26,7 +26,7 @@ def synthetic_records(records):
     for original in records:
         row = dict(original)
         row["model"] = aliases.get(row["model"], row["model"])
-        fresh = row["input"] - (row["cache_read"] if row["source"] == "codex" else 0)
+        fresh = row["input"] - (row["cache_read"] if row["source"] in ("codex", "gemini") else 0)
         parts = [fresh, row["output"], row["cache_read"], row["cache_write"], 0]
         assert all(isinstance(value, int) and 0 <= value <= 2**53 - 1 for value in parts)
         assert sum(parts) == row["total"], "Synthetic billing must conserve reported total"

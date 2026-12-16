@@ -796,6 +796,57 @@ if (model.includes('opus')) { return 'provider-b,backend-large'; }
                 self.assertEqual(4, len(all_records))
                 self.assertEqual(180 + 50 + 15 + 50, sum(r["total"] for r in all_records))
 
+    def test_gemini_cached_included_in_input_and_total_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session-cached.json"
+            path.write_text(json.dumps({
+                "sessionId": "gem-cache-sess",
+                "messages": [
+                    {
+                        "id": "m1",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2025-12-14T10:00:00Z",
+                        "tokens": {
+                            "input": 10000,
+                            "output": 400,
+                            "cached": 8000,
+                            "thoughts": 100,
+                            "tool": 0,
+                            "total": 10500,
+                        },
+                    },
+                    {
+                        "id": "m2",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2025-12-14T10:05:00Z",
+                        "tokens": {
+                            "input": 5000,
+                            "output": 200,
+                            "cached": 4000,
+                            "thoughts": 50,
+                            "tool": 0,
+                            "total": 0,
+                        },
+                    },
+                ],
+            }), encoding="utf-8")
+            recs = readers.gemini_parse(str(path))
+            self.assertEqual(2, len(recs))
+            first = recs[0]
+            self.assertEqual(10500, first["total"])
+            self.assertFalse(first["billing"]["uncertain"])
+            self.assertEqual([2000, 400, 8000, 0, 100], first["billing"]["parts"])
+            parts, uncertain = readers.billing_view(first)
+            self.assertFalse(uncertain)
+            self.assertEqual([2000, 400, 8000, 0, 100], parts)
+            # When tokens.total is omitted/0, fallback must not double-count cached.
+            second = recs[1]
+            self.assertEqual(5250, second["total"])
+            self.assertTrue(second["billing"]["uncertain"])
+            self.assertIn("total_mismatch", second["billing"]["reasons"])
+
     def test_pretty_model_preserves_logged_and_router_backend_names(self):
         names = (
             "glm-5.3",

@@ -179,7 +179,7 @@ class CollectionIntegrityTests(unittest.TestCase):
             path = self.gemini / "synthetic-project" / "chats" / "session-synthetic.json"
             messages = []
             for index, amount in enumerate((11, 23)):
-                tokens = {"input": amount, "output": 4, "cached": 2,
+                tokens = {"input": amount + 2, "output": 4, "cached": 2,
                           "thoughts": 1, "tool": 0, "total": amount + 7}
                 if index == 0:
                     if input_value is not _UNSET:
