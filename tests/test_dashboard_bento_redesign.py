@@ -311,17 +311,17 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             )
 
             # Storage bar segment click filters hero & model rows; click again clears
-            hero_all = page.locator("#bento-hero-value").inner_text().strip()
+            hero_all = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             models_all = page.locator("#bento-model-rows .model-trigger").count()
             page.locator("#bento-storage-bar .storage-seg").first.click()
-            hero_filtered = page.locator("#bento-hero-value").inner_text().strip()
+            hero_filtered = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             models_filtered = page.locator("#bento-model-rows .model-trigger").count()
             self.assertNotEqual(hero_filtered, hero_all)
             self.assertLess(models_filtered, models_all)
 
             page.locator("#bento-storage-bar .storage-seg").first.click()
             self.assertEqual(
-                page.locator("#bento-hero-value").inner_text().strip(), hero_all
+                page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), hero_all
             )
             self.assertEqual(
                 page.locator("#bento-model-rows .model-trigger").count(),
@@ -411,18 +411,38 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             )
             self.assertTrue(closed_ok)
 
-            # Keyboard ArrowRight scrubs chart, Escape restores range summary; sr-only table populated
+            # Keyboard ArrowRight starts at index 0, End/Home jump to bounds, Escape resets;
+            # DigitReel aria-label stays synced even on same-shape value changes
             sr_rows = page.locator("#bento-trend-a11y-tbody tr").count()
             self.assertEqual(sr_rows, 7)
-            hero_before = page.locator("#bento-hero-value").inner_text().strip()
+            hero_before = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             page.locator("#bento-chart-stage").focus()
             page.keyboard.press("ArrowRight")
-            scrub_visible = page.evaluate("() => !document.getElementById('bento-scrub-chip').hidden")
-            self.assertTrue(scrub_visible)
+            scrub_first = page.evaluate(
+                """() => ({
+                    hidden: document.getElementById('bento-scrub-chip').hidden,
+                    lockedIdx: window.__BENTO__.state.lockedIdx,
+                    aria: document.querySelector('#bento-hero-value .reel-root')?.getAttribute('aria-label'),
+                    ttVal: document.getElementById('bento-tt-val')?.textContent?.trim(),
+                })"""
+            )
+            self.assertFalse(scrub_first["hidden"])
+            self.assertEqual(scrub_first["lockedIdx"], 0)
+            self.assertEqual(scrub_first["aria"], scrub_first["ttVal"])
+
+            page.keyboard.press("End")
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.lockedIdx"), sr_rows - 1
+            )
+            page.keyboard.press("Home")
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.lockedIdx"), 0
+            )
             page.keyboard.press("Escape")
             self.assertTrue(page.evaluate("() => document.getElementById('bento-scrub-chip').hidden"))
             self.assertEqual(
-                page.locator("#bento-hero-value").inner_text().strip(), hero_before
+                page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"),
+                hero_before,
             )
 
             # Enter Deep Analysis and verify ALL h2 > button.dig-toggle (#77 #6),

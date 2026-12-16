@@ -488,12 +488,17 @@
       oldChars.every((c, i) => (/\d/.test(c)) === (/\d/.test(newChars[i])) && (/\d/.test(c) || c === newChars[i]));
 
     if (sameShape) {
+      const root = el.querySelector('.reel-root');
+      if (root) root.setAttribute('aria-label', targetStr);
       const tracks = el.querySelectorAll('.reel-track');
       let tIdx = 0;
       newChars.forEach(ch => {
         if (/\d/.test(ch)) {
           const track = tracks[tIdx++];
-          if (track) track.style.transform = `translateY(${-Number(ch) * 1.08}em)`;
+          if (track) {
+            track.dataset.target = ch;
+            track.style.transform = `translateY(${-Number(ch) * 1.08}em)`;
+          }
         }
       });
       return;
@@ -1504,8 +1509,17 @@
       if (!n) return;
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault();
-        const cur = bentoState.lockedIdx === null ? (e.key === 'ArrowRight' ? 0 : n - 1) : bentoState.lockedIdx;
-        bentoState.lockedIdx = Math.max(0, Math.min(n - 1, cur + (e.key === 'ArrowRight' ? 1 : -1)));
+        if (bentoState.lockedIdx === null) {
+          bentoState.lockedIdx = e.key === 'ArrowRight' ? 0 : n - 1;
+        } else {
+          bentoState.lockedIdx = Math.max(0, Math.min(n - 1, bentoState.lockedIdx + (e.key === 'ArrowRight' ? 1 : -1)));
+        }
+        bentoState.hoverIdx = null;
+        updateHeroReadout(false);
+        drawBentoChart();
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        bentoState.lockedIdx = e.key === 'Home' ? 0 : n - 1;
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
         drawBentoChart();
