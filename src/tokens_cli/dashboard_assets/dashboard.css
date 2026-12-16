@@ -1778,9 +1778,12 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
   .switch-btn{min-height:32px}
 }
 
-/* #77 #5: Settings popover fixed bottom drawer on narrow or short viewports */
+/* #77 #5: Settings popover inside viewport on narrow or short viewports
+   (.topbar uses backdrop-filter, which creates a containing block for position:fixed,
+   so .topbar .popover anchors below the sticky bar instead of bottom:12px which clips off top) */
 @media (max-width:640px),(max-height:500px){
-  .popover,.topbar .popover{position:fixed!important;left:12px!important;right:12px!important;top:auto!important;bottom:12px!important;width:auto!important;min-width:0!important;max-height:76vh!important;overflow-y:auto!important}
+  .popover{position:fixed!important;left:12px!important;right:12px!important;top:auto!important;bottom:12px!important;width:auto!important;min-width:0!important;max-height:76vh!important;overflow-y:auto!important}
+  .topbar .popover{top:calc(100% + 6px)!important;bottom:auto!important;max-height:calc(100vh - 130px)!important;max-height:calc(100dvh - 130px)!important}
   body.deep-mode .hud{bottom:12px!important}
 }
 

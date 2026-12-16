@@ -370,6 +370,28 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             self.assertEqual(m["order"], sorted(m["order"]))
             for name, val in m["heights"].items():
                 self.assertGreaterEqual(val, 44, f"{name} touch height {val} < 44")
+
+            # #77 #5: Opening Settings popover on 390px must stay fully inside viewport
+            page.click("#mods-btn")
+            pop_rect = page.evaluate(
+                """() => {
+                    const r = document.getElementById('mods-pop').getBoundingClientRect();
+                    return {
+                        top: Math.round(r.top),
+                        bottom: Math.round(r.bottom),
+                        left: Math.round(r.left),
+                        right: Math.round(r.right),
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight,
+                        overflow: document.documentElement.scrollWidth > window.innerWidth,
+                    };
+                }"""
+            )
+            self.assertGreaterEqual(pop_rect["top"], 0)
+            self.assertLessEqual(pop_rect["bottom"], pop_rect["innerHeight"])
+            self.assertGreaterEqual(pop_rect["left"], 0)
+            self.assertLessEqual(pop_rect["right"], pop_rect["innerWidth"])
+            self.assertFalse(pop_rect["overflow"])
         finally:
             ctx.close()
 
