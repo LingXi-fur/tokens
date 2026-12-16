@@ -2077,7 +2077,9 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         page.wait_for_function("() => document.body.dataset.live === 'ready'")
 
         self.assertIn("全部报告", page.locator("#section-scope").inner_text())
+        page.click("#mods-btn")
         page.click("#lang-btn")
+        page.keyboard.press("Escape")
         page.wait_for_function("() => document.documentElement.lang === 'en'")
         self.assertEqual("ready", page.evaluate("document.body.dataset.live"))
         scope_text = page.locator("#section-scope").inner_text()
