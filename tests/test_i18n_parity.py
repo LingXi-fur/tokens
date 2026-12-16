@@ -79,6 +79,9 @@ def discover_python_i18n_tables():
             keys = set(value.keys())
             if not (keys <= {"zh", "en"}):
                 continue
+            # Skip runtime caches mapping language codes to classes (e.g. cli._PARSER_CLASSES).
+            if any(isinstance(v, type) for v in value.values()):
+                continue
             if id(value) in seen_ids:
                 continue
             seen_ids.add(id(value))
