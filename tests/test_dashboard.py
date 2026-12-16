@@ -1393,7 +1393,7 @@ if(!all.rows.every(row=>row.evidence&&typeof row.evidence==='string'))throw new 
     def test_reuse_parts_are_exact_and_sum_to_total(self):
         cases = [
             ("claude", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
-            ("gemini", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
+            ("gemini", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("codex", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("unknown", 10, 5, 3, 0, 0, [5, 3, 0, 0, 2]),
         ]
