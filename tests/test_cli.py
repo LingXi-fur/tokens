@@ -3760,5 +3760,91 @@ class TopCliTests(unittest.TestCase):
                 self.assertIn("tokens top", text)
 
 
+class ColdStartHintTests(unittest.TestCase):
+    class _FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    def test_hint_prints_only_on_tty_stderr_when_exceeding_delay(self):
+        import time
+
+        def slow_read(**_kwargs):
+            time.sleep(0.06)
+            return [{"source": "claude", "ts": "2026-07-01T10:00:00Z", "date": "2026-07-01",
+                     "model": "claude-sonnet-4", "input": 10, "output": 5,
+                     "cache_read": 0, "cache_write": 0, "total": 15,
+                     "session": "s1", "cwd": None,
+                     "billing": {"v": 1, "present": {"input": True, "output": True,
+                                 "cache_read": False, "cache_write": False},
+                                 "raw": {"input": 10, "output": 5,
+                                         "cache_read": None, "cache_write": None},
+                                 "parts": [10, 5, 0, 0, 0], "uncertain": False, "reasons": []}}]
+
+        # 1. Non-TTY stderr: never prints even when reading exceeds delay.
+        out_nontty, err_nontty = io.StringIO(), io.StringIO()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.01), \
+                mock.patch("tokens_cli.cli.readers.read_all", side_effect=slow_read), \
+                mock.patch("sys.stdout", out_nontty), \
+                mock.patch("sys.stderr", err_nontty):
+            rc = cli.main(["day", "--lang", "en"])
+        self.assertEqual(0, rc)
+        self.assertEqual("", err_nontty.getvalue())
+
+        # 2. TTY stderr + fast read (below delay): stays silent.
+        out_fast, err_fast = io.StringIO(), self._FakeTTY()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch.object(cli, "COLD_START_HINT_DELAY", 5.0), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[
+                    {"source": "claude", "ts": "2026-07-01T10:00:00Z", "date": "2026-07-01",
+                     "model": "claude-sonnet-4", "input": 10, "output": 5,
+                     "cache_read": 0, "cache_write": 0, "total": 15,
+                     "session": "s1", "cwd": None}]), \
+                mock.patch("sys.stdout", out_fast), \
+                mock.patch("sys.stderr", err_fast):
+            rc = cli.main(["day", "--lang", "zh"])
+        self.assertEqual(0, rc)
+        self.assertEqual("", err_fast.getvalue())
+
+        # 3. TTY stderr + slow read: prints one line in en / zh to stderr only.
+        for lang, expected in (
+            ("en", cli.COLD_START_HINT_TEXT["en"]["reading"]),
+            ("zh", cli.COLD_START_HINT_TEXT["zh"]["reading"]),
+        ):
+            with self.subTest(lang=lang):
+                out_tty, err_tty = io.StringIO(), self._FakeTTY()
+                with mock.patch("tokens_cli.cli.source_registry.resolve",
+                                return_value=(["claude"], [], [], False)), \
+                        mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.01), \
+                        mock.patch("tokens_cli.cli.readers.read_all", side_effect=slow_read), \
+                        mock.patch("sys.stdout", out_tty), \
+                        mock.patch("sys.stderr", err_tty):
+                    rc = cli.main(["day", "--lang", lang])
+                self.assertEqual(0, rc)
+                self.assertEqual(expected + "\n", err_tty.getvalue())
+                self.assertNotIn(expected, out_tty.getvalue())
+
+    def test_tokens_line_never_emits_progress_hint_even_on_tty(self):
+        import time
+
+        def slow_fetch(*_args, **_kwargs):
+            time.sleep(0.04)
+            return None
+
+        for argv in (["line"], ["--po", "8765", "line"]):
+            with self.subTest(argv=argv):
+                out_tty, err_tty = io.StringIO(), self._FakeTTY()
+                with mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.0), \
+                        mock.patch.object(line, "fetch_line", side_effect=slow_fetch), \
+                        mock.patch("sys.stdout", out_tty), \
+                        mock.patch("sys.stderr", err_tty):
+                    rc = cli.main(argv)
+                self.assertEqual(0, rc)
+                self.assertEqual("", err_tty.getvalue())
+                self.assertIn(line.PLACEHOLDER, out_tty.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

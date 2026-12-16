@@ -1130,7 +1130,7 @@ def _claude_projected_lines(reader):
             bad = False
 
 
-def _claude_parse_state(path, *, _memo_proof=None, _change=None):
+def _claude_parse_state(path, *, _memo_proof=None, _change=None, _sizes=None):
     out, keys, seen_ids = [], [], set()
     retained = 0
     try:
@@ -1156,6 +1156,8 @@ def _claude_parse_state(path, *, _memo_proof=None, _change=None):
                 retained += record_bytes + key_bytes
                 seen_ids.add(dkey)
                 keys.append(saved_key)
+                if _sizes is not None:
+                    _sizes[id(record)] = record_bytes
                 out.append(record)
             stable = reader.finish()
             if _change is not None:
@@ -2119,7 +2121,9 @@ def _memo_namespace_unchecked(source, files_fn, parse_fn):
         specific = (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS,
                     codex_usage.MAX_RECORDS, codex_usage.MAX_RETAINED_BYTES,
                     codex_usage.MAX_DECOMPRESSED_BYTES, codex_usage.ARCHIVE_TIMEOUT,
-                    codex_usage.CHUNK_BYTES, tuple(codex_usage.USAGE_FIELDS),
+                    codex_usage.CHUNK_BYTES, codex_usage.MAX_LINE_BYTES,
+                    codex_usage.FAST_JSON_BYTES, codex_usage.PREFILTER_NON_USAGE,
+                    tuple(codex_usage.USAGE_FIELDS),
                     tuple(codex_usage.ANCHOR_FIELDS),
                     tuple(sorted(_CODEX_BILLING_KEYS.items())))
     return common, specific
@@ -2389,6 +2393,11 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
             if src in ("claude", "codex"):
                 raise CollectionIncompleteError(src, "discovery_failed") from None
             files = []
+        antigravity_ctx = None
+        if src == "antigravity":
+            from . import antigravity_usage
+            antigravity_ctx = antigravity_usage.scan_cache()
+            antigravity_ctx.__enter__()
         try:
             for path in files:
                 active_memo_key = (src, path)
@@ -2494,10 +2503,11 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             if memo_round is not None and memo_round.base is not None:
                                 memo_proof = [True]  # This file/call only; never stored.
                                 recs, dedup, opened, stable = _claude_parse_state(
-                                    path, _memo_proof=memo_proof, _change=change)
+                                    path, _memo_proof=memo_proof, _change=change,
+                                    _sizes=record_sizes)
                             else:
                                 recs, dedup, opened, stable = _claude_parse_state(
-                                    path, _change=change)
+                                    path, _change=change, _sizes=record_sizes)
                             # pre-stat 到 open 的追加也不能缓存为 pre-stat 版本。
                             stable = stable and (_stat_version_cross_api(opened)
                                                  == _stat_version_cross_api(st))
@@ -2605,6 +2615,9 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
             if src in ("claude", "codex"):
                 raise CollectionIncompleteError(src, "discovery_failed") from None
             raise
+        finally:
+            if antigravity_ctx is not None:
+                antigravity_ctx.__exit__(None, None, None)
 
     stale = [k for k in cache if k.split("::", 1)[0] in sources and k not in seen_keys]
     for k in stale:
