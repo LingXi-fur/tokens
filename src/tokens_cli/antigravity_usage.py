@@ -1449,5 +1449,3 @@ def parse_state(path: str) -> tuple[list[dict], int]:
 
 def parse(path: str) -> list[dict]:
     return parse_state(path)[0]
-
-    return out
