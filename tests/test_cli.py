@@ -1413,11 +1413,12 @@ class LineCliTests(unittest.TestCase):
                 line.format_line(default, lang="en", now=now, warn_usd=""),
             )
 
-        # Help lists {quota} in the placeholder line.
+        # Help lists {quota} in the placeholder line (both `tokens line --help` and `tokens --help`).
         help_out = io.StringIO()
         with mock.patch("sys.stdout", help_out), self.assertRaises(SystemExit):
             cli.main(["line", "--help"])
         self.assertIn("{quota}", help_out.getvalue())
+        self.assertIn("{quota}", cli.build_parser().format_help())
 
         # run_cli wires stdin --stdin-session rate_limits into {quota}.
         live_now = datetime.now(timezone.utc)
