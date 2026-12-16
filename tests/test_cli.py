@@ -1348,6 +1348,103 @@ class LineCliTests(unittest.TestCase):
                     line.format_line(bad_data, fmt="{unpriced}", now=now, warn_usd=""),
                 )
 
+    def test_quota_placeholder_sources_expiry_warning_and_bad_cache(self):
+        now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        data = self._sample_data(generated_at=now.isoformat())
+        with tempfile.TemporaryDirectory() as cache_dir:
+            def quotas(rate_limits=None):
+                return line.format_line(
+                    data, lang="en", fmt="{quota}", now=now, warn_usd="",
+                    quota_rate_limits=rate_limits, cache_dir=cache_dir,
+                )
+
+            # 1) stdin rate_limits win over whatever is in the cache file.
+            line.save_claude_quota_cache({
+                "five_hour": {"used_percentage": 11, "resets_at": now.timestamp() + 3600},
+            }, observed_at=now.timestamp() - 10, cache_dir=cache_dir)
+            stdin_limits = {
+                "five_hour": {"used_percentage": 42, "resets_at": now.timestamp() + 3600},
+                "seven_day": {"used_percentage": 61, "resets_at": now.timestamp() + 86400},
+            }
+            self.assertEqual("5h 42% · 7d 61%", quotas(stdin_limits))
+
+            # 2) no stdin: read fresh cache written by save_claude_quota_cache().
+            line.save_claude_quota_cache({
+                "five_hour": {"used_percentage": 37, "resets_at": now.timestamp() + 3600},
+                "seven_day": {"used_percentage": 48, "resets_at": now.timestamp() + 86400},
+            }, observed_at=now.timestamp() - 60, cache_dir=cache_dir)
+            self.assertEqual("5h 37% · 7d 48%", quotas())
+
+            # 3) expired cache (>5h old / past reset) renders an empty string.
+            line.save_claude_quota_cache({
+                "five_hour": {"used_percentage": 90, "resets_at": now.timestamp() - 1},
+                "seven_day": {"used_percentage": 85, "resets_at": now.timestamp() - 1},
+            }, observed_at=now.timestamp() - 8 * 86400, cache_dir=cache_dir)
+            self.assertEqual("", quotas())
+
+            # 4) no stdin and no cache file: empty, not an estimate or 0%.
+            for name in os.listdir(cache_dir):
+                os.unlink(os.path.join(cache_dir, name))
+            self.assertEqual("", quotas())
+
+            # 5) any window >=80% prefixes the whole value with a warning.
+            high = {
+                "five_hour": {"used_percentage": 80, "resets_at": now.timestamp() + 3600},
+                "seven_day": {"used_percentage": 61, "resets_at": now.timestamp() + 86400},
+            }
+            self.assertEqual("⚠ 5h 80% · 7d 61%", quotas(high))
+            only_week = {
+                "seven_day": {"used_percentage": 82.4, "resets_at": now.timestamp() + 86400},
+            }
+            self.assertEqual("⚠ 7d 82%", quotas(only_week))
+
+            # 6) corrupt cache file never crashes the line: empty string.
+            Path(cache_dir, line.CLAUDE_QUOTA_CACHE_NAME).write_text(
+                "{not json", encoding="utf-8")
+            self.assertEqual("", quotas())
+
+            # Default format stays unchanged even with fresh quota data.
+            line.save_claude_quota_cache({
+                "five_hour": {"used_percentage": 82, "resets_at": now.timestamp() + 3600},
+            }, observed_at=now.timestamp(), cache_dir=cache_dir)
+            default = self._sample_data(generated_at=now.isoformat())
+            self.assertEqual(
+                "$3.21 today · Claude 62% · ↑12%",
+                line.format_line(default, lang="en", now=now, warn_usd=""),
+            )
+
+        # Help lists {quota} in the placeholder line (both `tokens line --help` and `tokens --help`).
+        help_out = io.StringIO()
+        with mock.patch("sys.stdout", help_out), self.assertRaises(SystemExit):
+            cli.main(["line", "--help"])
+        self.assertIn("{quota}", help_out.getvalue())
+        self.assertIn("{quota}", cli.build_parser().format_help())
+
+        # run_cli wires stdin --stdin-session rate_limits into {quota}.
+        live_now = datetime.now(timezone.utc)
+        stdout = io.StringIO()
+        payload = {
+            "session_id": "synthetic-session",
+            "cost": {"total_cost_usd": 1.20},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 42,
+                              "resets_at": live_now.timestamp() + 3600},
+                "seven_day": {"used_percentage": 61,
+                              "resets_at": live_now.timestamp() + 86400},
+            },
+        }
+        with mock.patch.object(line, "fetch_line",
+                               return_value=(self._sample_data(
+                                   cost_usd=63.57,
+                                   generated_at=live_now.isoformat()), None)), \
+                mock.patch("sys.stdout", stdout):
+            rc = line.run_cli(
+                ["line", "--stdin-session", "--lang", "en", "--format", "cost={cost} {quota}"],
+                stdin=io.StringIO(json.dumps(payload)),
+            )
+        self.assertEqual(0, rc)
+        self.assertEqual("cost=$63.57 5h 42% · 7d 61%", stdout.getvalue().strip())
+
     def test_docs_include_line_section_and_three_snippets(self):
         for rel in ("docs/cli.html", "docs/zh/cli.html"):
             text = (ROOT / rel).read_text(encoding="utf-8")
@@ -1361,6 +1458,7 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn("{session_cost}", text)
                 self.assertIn("TOKENS_LINE_WARN_USD", text)
                 self.assertIn("{unpriced}", text)
+                self.assertIn("{quota}", text)
                 self.assertIn("unpriced", text)
                 self.assertIn("待定价", text)
 
