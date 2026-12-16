@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Restyled the documentation site in Apple-style dark and soft-light themes with a single accent color, collapsible mobile sidebar, and reduced-motion support, while keeping all documentation copy unchanged (#115). / 文档站换用与新看板一致的苹果风暗色和柔和浅色外观，统一单一强调色、手机端可折叠侧边栏与减少动效支持，页面文案不变（#115）。
+- `tokens <command> --help` now lists only the options accepted by that subcommand along with short usage examples (including `--lang zh` Chinese help), while `tokens --help` remains the full overview and `tokens line` stays fast (#119). / `tokens <子命令> --help` 现在只列出该子命令实际支持的参数并附简短示例（支持 `--lang zh` 中文帮助），`tokens --help` 仍保留完整总览，`tokens line` 启动速度不变（#119）。
+- Invalid CLI arguments now print a single localized error line and exit with code 2 (including `--lang zh`, `line`, `service`, and `TOKENS_LANG`) instead of dumping the full usage text, and reject oversized numeric counts or infinite intervals (#118). / 输错参数现在退出码 2，并只输出一行本地化报错（涵盖 `--lang zh`、`line`、`service` 与 `TOKENS_LANG`），不再刷出整段用法说明，同时拦截过大的数字参数和无穷大间隔（#118）。
 - Added the official StepFun `step-5` USD reference price ($1.00 input, $2.70 output and reasoning, $0.10 cache hit per 1M tokens; verified 2026-12-15) (#113). / 新增 StepFun `step-5` 官方国际站美元参考价（每百万 token 输入 $1.00、输出与思考 $2.70、缓存命中 $0.10，2026-12-15 核实）（#113）。
 - `tokens quota` now prefers each tool's official signal: Claude Code's statusLine `rate_limits` (cached by `tokens line --stdin-session`), Codex snapshots, `agy usage` when installed, and OpenCode 429 events. Gemini CLI and Antigravity Desktop are shown as having no local signal instead of a guess. `tokens` itself still makes no network requests (#103). / `tokens quota` 优先使用各工具的官方额度信号：Claude Code statusLine 里的 `rate_limits`（由 `tokens line --stdin-session` 缓存）、Codex 快照、已安装时的 `agy usage`、OpenCode 的 429 撞限事件。Gemini CLI 和 Antigravity 桌面版如实显示为没有本地信号，不再估算。`tokens` 自身依然不联网（#103）。
 - Dashboard and docs site dark mode now use Apple-style neutral grays with surface layering instead of blue-purple tints, glows, and shadows; light mode is unchanged (#81, #86). / 看板和文档站暗色模式改为苹果风中性灰阶，用表面层级代替蓝紫色调、光晕和阴影；亮色模式不变（#81、#86）。
@@ -60,6 +63,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Fixed a Python 3.14 deprecation warning when cleaning session titles while keeping Python 3.9+ compatibility (#117). / 修复在 Python 3.14 下清理会话标题时触发的弃用警告，同时保持兼容 Python 3.9+（#117）。
 - Fixed cross-platform path handling so POSIX and Windows paths recorded by other tools are recognized on any host, relative or foreign-OS session paths are no longer attributed to tokens' own repository, and deleted Windows OpenCode worktree subdirectories match their project (#112). / 修复跨平台路径处理：在各系统上统一识别其他工具记录的 POSIX 与 Windows 路径，不再把相对路径或跨系统会话目录误归到 tokens 自身仓库，并修复 Windows 版 OpenCode 已删工作树子目录的项目匹配（#112）。
 - Security: hardened `tokens serve` with per-connection read timeouts, a concurrency cap returning empty `503`, a 64KB total request-line/header cap returning empty `431`, `Sec-Fetch-Site: cross-site` rejection, and `403` with full security headers for disallowed non-GET methods (#102). / 安全加固：`tokens serve` 增加单连接读超时、并发上限（超限返回空 `503`）、64KB 请求行与请求头总大小上限（超限返回空 `431`）、拦截 `Sec-Fetch-Site: cross-site`，非法 Host/Origin 的非 GET 方法统一返回带全套安全头的空 `403`（#102）。
 - Timing- and concurrency-sensitive tests use event/condition synchronization and generous deadlines instead of fixed sleeps, so they no longer flake under heavy host load (#61). / 时序与并发相关测试改用事件/条件同步和宽松超时，不再依赖固定 sleep，机器高负载时不再偶发失败（#61）。

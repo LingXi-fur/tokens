@@ -722,10 +722,10 @@ def sanitize_session_title(raw, max_len=TITLE_MAX_LEN):
     if any(marker in lowered for marker in _TITLE_CONTINUATION_MARKERS):
         return ""
     # 取首个非空行；代码围栏 / 纯命令块在裁剪前判定（裁剪会吃掉前导反引号）。
-    first_line = re.split(r"[\r\n]+", text, 1)[0].lstrip()
+    first_line = re.split(r"[\r\n]+", text, maxsplit=1)[0].lstrip()
     if first_line.startswith("```") or first_line.startswith("$ ") or first_line.startswith("> "):
         return ""
-    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, 1)[0]).strip()
+    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, maxsplit=1)[0]).strip()
     first = first.strip(_TITLE_TRIM_CHARS)
     if not first:
         return ""

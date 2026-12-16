@@ -14,7 +14,8 @@
       { title: 'FAQ', url: 'faq.html', desc: '日志缺失、统计差异、主题、平台支持等问题', keywords: '问题 帮助 日志 无数据 时区 windows' }
     ],
     theme: { light: '亮色', dark: '暗色', auto: '自动' }, copy: '复制', copied: '已复制',
-    empty: '没有匹配结果。试试“隐私”“dashboard”或“source”。', synthetic: '合成数据：', locale: 'zh-CN'
+    empty: '没有匹配结果。试试“隐私”“dashboard”或“source”。', synthetic: '合成数据：', locale: 'zh-CN',
+    onThisPage: '页内导航'
   } : {
     pages: [
       { title: 'Home', url: 'index.html', desc: 'Capabilities, installation, and synthetic preview', keywords: 'home tokens usage analytics local' },
@@ -27,50 +28,83 @@
       { title: 'FAQ', url: 'faq.html', desc: 'Installation, missing logs, timezone, cache, and privacy', keywords: 'help no logs timezone windows browser' }
     ],
     theme: { light: 'light', dark: 'dark', auto: 'system' }, copy: 'Copy', copied: 'Copied',
-    empty: 'No matching results. Try “privacy”, “dashboard”, or “source”.', synthetic: 'Synthetic data: ', locale: 'en-US'
+    empty: 'No matching results. Try “privacy”, “dashboard”, or “source”.', synthetic: 'Synthetic data: ', locale: 'en-US',
+    onThisPage: 'On this page'
   };
   var pages = labels.pages;
+
+  var themeIcons = {
+    dark: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"/></svg>',
+    light: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',
+    auto: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11A5.5 5.5 0 0 1 8 2.5Z" fill="currentColor" stroke="none"/></svg>',
+    search: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>',
+    menu: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg>'
+  };
+
+  document.querySelectorAll('[data-search-trigger]').forEach(function (button) {
+    if (button.firstChild && button.firstChild.nodeType === 3) {
+      var temp = document.createElement('div');
+      temp.innerHTML = themeIcons.search;
+      if (temp.firstChild) button.replaceChild(temp.firstChild, button.firstChild);
+    }
+  });
+  var mobileIconBtn = document.querySelector('[data-mobile-trigger]');
+  if (mobileIconBtn) mobileIconBtn.innerHTML = themeIcons.menu;
 
   var root = document.documentElement;
   var basePrefix = location.pathname.indexOf('/docs/') >= 0 ? '' : '';
 
+  function normalizeTheme(theme) {
+    return theme === 'light' || theme === 'dark' || theme === 'auto' ? theme : 'auto';
+  }
+
   function setTheme(theme) {
-    if (theme === 'light' || theme === 'dark') root.setAttribute('data-theme', theme);
+    var mode = normalizeTheme(theme);
+    if (mode === 'light' || mode === 'dark') root.setAttribute('data-theme', mode);
     else root.removeAttribute('data-theme');
-    try { localStorage.setItem('tokens-docs-theme', theme); } catch (e) {}
+    try { localStorage.setItem('tokens-docs-theme', mode); } catch (e) {}
     document.querySelectorAll('[data-theme-choice]').forEach(function (button) {
-      button.classList.toggle('active', button.getAttribute('data-theme-choice') === theme);
+      var active = button.getAttribute('data-theme-choice') === mode;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
     });
     var trigger = document.querySelector('[data-theme-trigger]');
     if (trigger) {
-      trigger.textContent = theme === 'light' ? '☀' : theme === 'dark' ? '☾' : '◐';
-      trigger.setAttribute('aria-label', (isZh ? '当前主题：' : 'Current theme: ') + labels.theme[theme]);
+      trigger.innerHTML = themeIcons[mode];
+      trigger.setAttribute('aria-label', (isZh ? '当前主题：' : 'Current theme: ') + labels.theme[mode]);
     }
   }
 
   function currentTheme() {
-    try { return localStorage.getItem('tokens-docs-theme') || 'auto'; } catch (e) { return 'auto'; }
+    try { return normalizeTheme(localStorage.getItem('tokens-docs-theme') || 'auto'); } catch (e) { return 'auto'; }
   }
 
   setTheme(currentTheme());
 
   var themeTrigger = document.querySelector('[data-theme-trigger]');
   var themeMenu = document.querySelector('[data-theme-menu]');
+  function closeThemeMenu() {
+    if (!themeMenu) return;
+    themeMenu.classList.remove('open');
+    if (themeTrigger) themeTrigger.setAttribute('aria-expanded', 'false');
+  }
   if (themeTrigger && themeMenu) {
+    themeTrigger.setAttribute('aria-expanded', 'false');
     themeTrigger.addEventListener('click', function (event) {
       event.stopPropagation();
       var rect = themeTrigger.getBoundingClientRect();
       themeMenu.style.top = (rect.bottom + 8) + 'px';
-      themeMenu.style.left = Math.max(10, rect.right - 150) + 'px';
-      themeMenu.classList.toggle('open');
+      themeMenu.style.left = Math.max(12, Math.min(window.innerWidth - 168, rect.right - 156)) + 'px';
+      var open = themeMenu.classList.toggle('open');
+      themeTrigger.setAttribute('aria-expanded', String(open));
     });
     themeMenu.querySelectorAll('[data-theme-choice]').forEach(function (button) {
       button.addEventListener('click', function () {
         setTheme(button.getAttribute('data-theme-choice'));
-        themeMenu.classList.remove('open');
+        closeThemeMenu();
       });
     });
-    document.addEventListener('click', function () { themeMenu.classList.remove('open'); });
+    document.addEventListener('click', closeThemeMenu);
   }
 
   var mobileButton = document.querySelector('[data-mobile-trigger]');
@@ -88,6 +122,42 @@
     });
   }
 
+  /* 窄屏可折叠侧边栏 */
+  var sidebar = document.querySelector('.sidebar');
+  var sidebarToggle = null;
+  function closeSidebar() {
+    if (!sidebar) return;
+    sidebar.classList.remove('open');
+    if (sidebarToggle) sidebarToggle.setAttribute('aria-expanded', 'false');
+  }
+  if (sidebar && sidebar.querySelector('a')) {
+    var contentWrap = document.createElement('div');
+    contentWrap.id = 'sidebar-content';
+    contentWrap.className = 'sidebar-content';
+    while (sidebar.firstChild) contentWrap.appendChild(sidebar.firstChild);
+
+    var sidebarLabel = sidebar.getAttribute('aria-label') || labels.onThisPage;
+    sidebarToggle = document.createElement('button');
+    sidebarToggle.type = 'button';
+    sidebarToggle.className = 'sidebar-toggle';
+    sidebarToggle.setAttribute('aria-expanded', 'false');
+    sidebarToggle.setAttribute('aria-controls', 'sidebar-content');
+    sidebarToggle.setAttribute('aria-label', sidebarLabel);
+    sidebarToggle.innerHTML = '<span>' + sidebarLabel + '</span><svg class="sidebar-toggle-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
+
+    sidebar.appendChild(sidebarToggle);
+    sidebar.appendChild(contentWrap);
+    sidebar.classList.add('is-collapsible');
+
+    sidebarToggle.addEventListener('click', function () {
+      var open = sidebar.classList.toggle('open');
+      sidebarToggle.setAttribute('aria-expanded', String(open));
+    });
+    contentWrap.querySelectorAll('a').forEach(function (link) {
+      link.addEventListener('click', closeSidebar);
+    });
+  }
+
   document.querySelectorAll('pre').forEach(function (pre) {
     if (pre.querySelector('.copy-button')) return;
     var button = document.createElement('button');
@@ -96,7 +166,8 @@
     button.textContent = labels.copy;
     button.setAttribute('aria-label', isZh ? '复制代码' : 'Copy code');
     button.addEventListener('click', function () {
-      var text = pre.innerText.replace(new RegExp('^' + labels.copy + '\\s*'), '');
+      var codeEl = pre.querySelector('code');
+      var text = codeEl ? codeEl.textContent : pre.innerText.replace(new RegExp('^' + labels.copy + '\\s*'), '');
       function done() {
         button.textContent = labels.copied;
         button.classList.add('copied');
@@ -165,6 +236,7 @@
 
   function openSearch() {
     if (!searchModal || !searchInput) return;
+    closeThemeMenu();
     searchModal.classList.add('open');
     searchModal.setAttribute('aria-hidden', 'false');
     renderSearch(searchInput.value);
@@ -198,6 +270,8 @@
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); searchModal && searchModal.classList.contains('open') ? closeSearch() : openSearch(); }
     else if (event.key === 'Escape') {
       closeSearch();
+      closeThemeMenu();
+      closeSidebar();
       if (mobilePanel) mobilePanel.classList.remove('open');
       if (mobileButton) mobileButton.setAttribute('aria-expanded', 'false');
     }
@@ -221,11 +295,15 @@
     function draw() {
       var values = syntheticSeries(seed++);
       var total = values.reduce(function (sum, value) { return sum + value; }, 0) * 12800;
+      var peak = Math.max.apply(null, values);
+      var peakIndex = values.indexOf(peak);
       if (totalEl) totalEl.textContent = (total / 1000000).toFixed(2) + 'M';
       if (callsEl) callsEl.textContent = String(830 + (seed % 3) * 47);
       bars.forEach(function (bar, index) {
-        bar.style.setProperty('--h', values[index % values.length] + '%');
-        bar.title = labels.synthetic + (values[index % values.length] * 12800).toLocaleString(labels.locale) + ' token';
+        var val = values[index % values.length];
+        bar.style.setProperty('--h', val + '%');
+        bar.classList.toggle('is-peak', (index % values.length) === peakIndex);
+        bar.title = labels.synthetic + (val * 12800).toLocaleString(labels.locale) + ' token';
       });
     }
     if (refresh) refresh.addEventListener('click', draw);
