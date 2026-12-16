@@ -38,6 +38,220 @@ _VALUE_FLAGS = frozenset({
     "--kind",
 })
 
+# Bad CLI input must be one localized line on stderr with exit code 2, never
+# an argparse usage dump or traceback. English stays the existing wording;
+# Chinese is selected by --lang zh (or the locale default, like reports).
+_CLI_TEXT = {
+    "en": {
+        "prefix": "error: ",
+        "invalid_value": "invalid value for {flag}: {value}; expected {expected}",
+        "invalid_choice": "invalid value for {flag}: {value}; choose from {choices}",
+        "invalid_plain": "invalid value for {flag}: {value}",
+        "missing_value": "missing value for {flag}",
+        "unrecognized": "unrecognized argument: {args}",
+        "missing_required": "missing required argument: {names}",
+        "unknown_command": "unknown command {value}; choose from {choices}",
+        "invalid_action": "invalid action {value}; choose from {choices}",
+        "expected_date": (
+            "YYYY-MM-DD, YYYY-MM, today, yesterday, Nd/Nw/Nm (e.g. 7d, 2w, 3m), "
+            "this-week, last-week, this-month, last-month, or their Chinese aliases"
+        ),
+        "expected_iso_date": "a date in YYYY-MM-DD format",
+        "expected_timezone": "an IANA zone name such as Europe/Berlin",
+        "expected_integer": "an integer >= 1",
+        "expected_number": "a number >= 1",
+        "expected_port": "an integer between {low} and 65535",
+        "since_after_until": "--since must not be after --until ({since} > {until})",
+        "req_models": "--models requires doctor mode",
+        "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
+        "req_format": "--format requires line mode",
+        "req_limit": "--limit requires top mode",
+        "req_json": "--json requires doctor, quota, outcomes, line, or top",
+        "req_kind": "--kind requires export mode",
+        "req_csv_jsonl": "--csv and --jsonl require export mode",
+        "req_no_bom": "--no-bom requires export mode",
+        "conflict_csv_jsonl": "--csv and --jsonl cannot be used together",
+        "req_day": "--day requires digest mode",
+        "req_copy": "--copy requires digest mode",
+    },
+    "zh": {
+        "prefix": "参数错误：",
+        "invalid_value": "{flag} 的值 {value} 无效；应为 {expected}",
+        "invalid_choice": "{flag} 的值 {value} 无效；可选值：{choices}",
+        "invalid_plain": "{flag} 的值 {value} 无效",
+        "missing_value": "{flag} 缺少参数值",
+        "unrecognized": "无法识别的参数：{args}",
+        "missing_required": "缺少必需参数：{names}",
+        "unknown_command": "未知的子命令 {value}；可选：{choices}",
+        "invalid_action": "未知的 service 操作 {value}；可选：{choices}",
+        "expected_date": (
+            "YYYY-MM-DD、YYYY-MM、today/今天、yesterday/昨天、Nd/Nw/Nm（如 7d、2w、3m）、"
+            "this-week/本周、last-week/上周、this-month/本月、last-month/上月"
+        ),
+        "expected_iso_date": "YYYY-MM-DD 格式的日期",
+        "expected_timezone": "IANA 时区名称，例如 Europe/Berlin",
+        "expected_integer": ">= 1 的整数",
+        "expected_number": ">= 1 的数字",
+        "expected_port": "{low} 到 65535 之间的整数",
+        "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
+        "req_models": "--models 只能用于 doctor 模式",
+        "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
+        "req_format": "--format 只能用于 line 模式",
+        "req_limit": "--limit 只能用于 top 模式",
+        "req_json": "--json 只能用于 doctor、quota、outcomes、line 或 top",
+        "req_kind": "--kind 只能用于 export 模式",
+        "req_csv_jsonl": "--csv 和 --jsonl 只能用于 export 模式",
+        "req_no_bom": "--no-bom 只能用于 export 模式",
+        "conflict_csv_jsonl": "--csv 和 --jsonl 不能同时使用",
+        "req_day": "--day 只能用于 digest 模式",
+        "req_copy": "--copy 只能用于 digest 模式",
+    },
+}
+
+# Raw English sentences produced outside the catalog (argparse defaults and
+# value objects); only Chinese needs a rewrite here.
+_ZH_RAW_ERRORS = (
+    (re.compile(r"^label must not be empty$"), "--label 不能为空"),
+    (re.compile(r"^invalid --label (.+): use letters, digits, '\.', '_' or '-'$"),
+     "--label 的值 \\1 无效；只能包含字母、数字、'.'、'_' 或 '-'"),
+    (re.compile(r"^invalid --env (.+): expected KEY=VALUE$"),
+     "--env 的值 \\1 无效；应为 KEY=VALUE"),
+    (re.compile(r"^invalid --env key (.+): expected \[A-Za-z_\]\[A-Za-z0-9_\]\*$"),
+     "--env 的键 \\1 无效；应为 [A-Za-z_][A-Za-z0-9_]*"),
+    (re.compile(r"^invalid --env value for (.+): control characters are not allowed$"),
+     "--env 键 \\1 的值不允许包含控制字符"),
+    (re.compile(r"^unknown action: (.+)$"), "未知的 service 操作：\\1"),
+)
+
+_ARGUMENT_ERROR_RE = re.compile(r"^argument (.+?): (.+)$")
+_INVALID_CHOICE_RE = re.compile(r"^invalid choice: (.+) \(choose from (.+)\)$")
+_TYPE_PATTERNS = (
+    (re.compile(r"^expected an integer >= 1 \(got (.+)\)$"), "expected_integer", {}),
+    (re.compile(r"^expected a number >= 1 \(got (.+)\)$"), "expected_number", {}),
+    (re.compile(r"^expected an integer between 0 and 65535 \(got (.+)\)$"), "expected_port", {"low": "0"}),
+    (re.compile(r"^expected an integer between 1 and 65535 \(got (.+)\)$"), "expected_port", {"low": "1"}),
+    (re.compile(r"^expected a date in YYYY-MM-DD format \(got (.+)\)$"), "expected_iso_date", {}),
+    (re.compile(r"^expected an IANA zone name such as Europe/Berlin \(got (.+)\)$"), "expected_timezone", {}),
+)
+_PARSER_CLASSES = {}
+
+
+def _cli_text(lang):
+    return _CLI_TEXT["zh"] if lang == "zh" else _CLI_TEXT["en"]
+
+
+def cli_message(lang, key, **kwargs):
+    template = _cli_text(lang)[key]
+    return template.format(**kwargs) if kwargs else template
+
+
+def cli_lang_hint(raw_argv):
+    """Return the raw --lang value found before argparse runs (None if absent)."""
+    value = None
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--lang" and i + 1 < len(raw_argv):
+            value = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            value = tok.split("=", 1)[1]
+        i += 1
+    return value
+
+
+def cli_error_language(hint=None):
+    try:
+        return lang_module.resolve_lang(hint)
+    except ValueError:
+        return "en"
+
+
+def _choice_list(lang, raw_choices):
+    found = re.findall(r"'([^']*)'", raw_choices) or [part.strip() for part in raw_choices.split(",")]
+    return ("、" if lang == "zh" else ", ").join(found)
+
+
+def _localize_argument_error(flag, inner, lang):
+    match = _INVALID_CHOICE_RE.match(inner)
+    if match:
+        value = match.group(1)
+        choices = _choice_list(lang, match.group(2))
+        if flag == "range":
+            return cli_message(lang, "unknown_command", value=value, choices=choices)
+        if flag == "action":
+            return cli_message(lang, "invalid_action", value=value, choices=choices)
+        return cli_message(lang, "invalid_choice", flag=flag, value=value, choices=choices)
+    if inner == "expected one argument":
+        return cli_message(lang, "missing_value", flag=flag)
+    for pattern, expected_key, extra in _TYPE_PATTERNS:
+        found = pattern.match(inner)
+        if found:
+            return cli_message(lang, "invalid_value", flag=flag, value=found.group(1),
+                               expected=cli_message(lang, expected_key, **extra))
+    generic = re.match(r"^invalid .* value: (.+)$", inner)
+    if generic:
+        return cli_message(lang, "invalid_plain", flag=flag, value=generic.group(1))
+    return inner
+
+
+def localize_cli_message(message, lang):
+    """Translate raw argparse/validation text into the one-line error body."""
+    text = str(message)
+    match = re.match(r"^unrecognized arguments?: (.+)$", text)
+    if match:
+        return cli_message(lang, "unrecognized", args=match.group(1))
+    match = re.match(r"^the following arguments are required: (.+)$", text)
+    if match:
+        return cli_message(lang, "missing_required", names=match.group(1))
+    match = _ARGUMENT_ERROR_RE.match(text)
+    if match:
+        return _localize_argument_error(match.group(1), match.group(2), lang)
+    match = _INVALID_CHOICE_RE.match(text)
+    if match:
+        return cli_message(lang, "invalid_plain", flag="argument",
+                           value=match.group(1))
+    if lang == "zh":
+        for pattern, replacement in _ZH_RAW_ERRORS:
+            if pattern.match(text):
+                return pattern.sub(replacement, text)
+    return text
+
+
+def cli_error_line(prog, message, lang):
+    return (f"{prog}: {_cli_text(lang)['prefix']}"
+            f"{localize_cli_message(message, lang)}\n")
+
+
+def parser_class(lang="en"):
+    """An ArgumentParser whose error() prints one localized line and exits 2.
+
+    Created lazily so importing this module (and the `tokens line` fast path)
+    never imports argparse.
+    """
+    key = "zh" if lang == "zh" else "en"
+    cls = _PARSER_CLASSES.get(key)
+    if cls is not None:
+        return cls
+    if "argparse" not in globals():
+        __getattr__("argparse")  # only argparse; keep lazy modules unloaded
+
+    class _CliArgumentParser(argparse.ArgumentParser):
+        default_lang = key
+
+        def error(self, message):
+            active = getattr(self, "lang", self.default_lang)
+            self.exit(2, cli_error_line(self.prog, message, active))
+
+        def fail(self, key, **kwargs):
+            active = getattr(self, "lang", self.default_lang)
+            self.exit(2, f"{self.prog}: {_cli_text(active)['prefix']}"
+                           f"{cli_message(active, key, **kwargs)}\n")
+
+    _PARSER_CLASSES[key] = _CliArgumentParser
+    return _CliArgumentParser
+
 
 def __getattr__(name):
     if name == "argparse":
@@ -123,9 +337,9 @@ def compute_window(mode, now, days, weeks, months):
     return since, focus, label
 
 
-def build_parser():
+def build_parser(lang="en"):
     _ensure_cli_imports()
-    parser = argparse.ArgumentParser(
+    parser = parser_class(lang)(
         prog="tokens",
         description="Local-first token usage analytics for Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity.",
     )
@@ -193,24 +407,39 @@ def build_parser():
     return parser
 
 
+# Counts above this are never meaningful (and overflow timedelta math), so
+# reject them as bad input instead of crashing later in compute_window.
+_MAX_COUNT = 366000
+
+
 def _positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or number < 1 or number > _MAX_COUNT:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1 (got {value!r})")
     return number
 
 
 def _positive_float(value):
-    number = float(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    try:
+        number = float(value)
+    except ValueError:
+        number = None
+    if number is None or number != number or number < 1:
+        raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
 
 
 def _port(value):
-    number = int(value)
-    if number < 0 or number > 65535:
-        raise argparse.ArgumentTypeError("must be between 0 and 65535")
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or number < 0 or number > 65535:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer between 0 and 65535 (got {value!r})")
     return number
 
 
@@ -337,17 +566,33 @@ def _date(value, flag, parser, today=None):
     try:
         return parse_relative_date(value, today, bound=bound).isoformat()
     except ValueError:
-        parser.error(f"{flag} must be {_DATE_FORMATS_HELP}")
+        lang = getattr(parser, "lang", "en")
+        _fail(parser, "invalid_value", flag=flag, value=repr(value),
+              expected=cli_message(lang, "expected_date"))
+
+
+def _fail(parser, key, **kwargs):
+    """Raise a catalog error through a localizing parser (best effort fallback)."""
+    fail = getattr(parser, "fail", None)
+    if fail is not None:
+        fail(key, **kwargs)
+    parser.error(cli_message(getattr(parser, "lang", "en"), key, **kwargs))
 
 
 def _configure(args, parser):
+    try:
+        args.lang = lang_module.resolve_lang(args.lang)
+    except ValueError:
+        _fail(parser, "invalid_plain", flag="--lang", value=repr(args.lang))
+    parser.lang = args.lang
     if args.output and args.range not in ("digest", "export"):
         config.set_output_dir(args.output)
     if args.timezone:
         try:
             config.set_timezone(args.timezone)
-        except ValueError as exc:
-            parser.error(str(exc))
+        except ValueError:
+            _fail(parser, "invalid_value", flag="--timezone", value=repr(args.timezone),
+                  expected=cli_message(args.lang, "expected_timezone"))
     today = (
         datetime.now(config.TZ).date()
         if (args.since is not None or args.until is not None)
@@ -355,36 +600,32 @@ def _configure(args, parser):
     )
     args.since = _date(args.since, "--since", parser, today=today)
     args.until = _date(args.until, "--until", parser, today=today)
-    try:
-        args.lang = lang_module.resolve_lang(args.lang)
-    except ValueError as exc:
-        parser.error(str(exc))
     if args.since and args.until and args.since > args.until:
-        parser.error("--since must not be after --until")
+        _fail(parser, "since_after_until", since=args.since, until=args.until)
     if args.anonymize and not (
         args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top", "export")
     ):
-        parser.error("--anonymize requires dashboard, demo, serve, digest, top, or export mode")
+        _fail(parser, "req_anonymize")
     if args.models and args.range != "doctor":
-        parser.error("--models requires doctor mode")
+        _fail(parser, "req_models")
     if args.format is not None and args.range != "line":
-        parser.error("--format requires line mode")
+        _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
-        parser.error("--limit requires top mode")
+        _fail(parser, "req_limit")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line", "top")):
-        parser.error("--json requires doctor, quota, outcomes, line, or top")
+        _fail(parser, "req_json")
     if args.kind is not None and args.range != "export":
-        parser.error("--kind requires export mode")
+        _fail(parser, "req_kind")
     if (args.csv or args.jsonl) and args.range != "export":
-        parser.error("--csv and --jsonl require export mode")
+        _fail(parser, "req_csv_jsonl")
     if args.no_bom and args.range != "export":
-        parser.error("--no-bom requires export mode")
+        _fail(parser, "req_no_bom")
     if args.csv and args.jsonl:
-        parser.error("--csv and --jsonl cannot be used together")
+        _fail(parser, "conflict_csv_jsonl")
     if args.day and args.range != "digest":
-        parser.error("--day requires digest mode")
+        _fail(parser, "req_day")
     if args.copy and args.range != "digest":
-        parser.error("--copy requires digest mode")
+        _fail(parser, "req_copy")
 
 
 def _open_generated(path):
@@ -439,7 +680,7 @@ def main(argv=None):
         service_module = globals().get("service") or __getattr__("service")
         return service_module.run_cli(raw_argv)
     _ensure_cli_imports()
-    parser = build_parser()
+    parser = build_parser(lang=cli_error_language(cli_lang_hint(raw_argv)))
     args = parser.parse_args(raw_argv)
     _configure(args, parser)
     if args.range == "line":
