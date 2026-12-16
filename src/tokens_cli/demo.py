@@ -196,7 +196,7 @@ def build_demo(today=None, sources=None):
             cache_write = max(0, int(base * (0.05 + rng.random() * 0.06)))
             fresh_input = max(5000, base - output - cache_read - cache_write)
             billing = None
-            if source == "codex":
+            if source in ("codex", "gemini"):
                 input_tokens = fresh_input + cache_read
                 total = input_tokens + output + cache_write
             elif source == "opencode":

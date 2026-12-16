@@ -960,7 +960,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 "() => !document.getElementById('section-trend').classList.contains('dig-collapsed')"
             )
             self.assertEqual(0, page.locator("#section-trend.dig-collapsed").count())
-            self.assertEqual("true", page.locator("#section-trend .dig-h2")
+            self.assertEqual("true", page.locator("#section-trend .dig-toggle")
                              .get_attribute("aria-expanded"))
             # The dock opens a collapsed section before scrolling to it.
             page.locator('#section-dock button[data-target="section-cost"]').click()
@@ -1676,7 +1676,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 () => ({
                   dock:[...document.querySelectorAll('.section-links button')]
                     .find(item=>item.dataset.target==='section-delta').textContent.trim(),
-                  title:document.querySelector('#section-delta h2').textContent.trim(),
+                  title:(document.querySelector('#section-delta h2 .dig-label')||document.querySelector('#section-delta h2')).textContent.trim(),
                   window:document.getElementById('delta-window').textContent.trim(),
                   archive:document.querySelector('.ach-archive-k').textContent.trim(),
                   copy:document.getElementById('ach-copy').textContent.trim(),
@@ -2776,6 +2776,10 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertEqual(query, actual["query"])
                 self.assertEqual([], errors)
                 if query == "auto" and scheme == "light":
+                    # Spec 1.1 cycle order: dark -> light -> auto; from auto first click switches to dark, next to light.
+                    page.locator("#theme-btn").click()
+                    self.assertEqual("dark", page.evaluate("currentTheme()"))
+                    self.assertEqual("dark", page.evaluate("localStorage.getItem('tk-theme')"))
                     page.locator("#theme-btn").click()
                     self.assertEqual("light", page.evaluate("currentTheme()"))
                     self.assertEqual("light", page.evaluate("localStorage.getItem('tk-theme')"))
@@ -4576,7 +4580,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertTrue(any("M" in t for t in bar_texts), bar_texts)
                 self.assertFalse(any("万" in t or "亿" in t for t in bar_texts), bar_texts)
                 # Switching back to Chinese preserves 万/亿 units.
-                page.click("#lang-btn")
+                page.click("#mods-btn"); page.click("#lang-btn"); page.keyboard.press("Escape")
                 page.wait_for_function("() => document.documentElement.lang === 'zh-CN'")
                 zh_bar_texts = page.evaluate("""() => [...document.querySelectorAll('#bar text.peak-flag, #bar text.mean-lab, #bar text.tick')].map(el => el.textContent)""")
                 self.assertTrue(any("万" in t for t in zh_bar_texts), zh_bar_texts)
@@ -4886,7 +4890,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 )
                 page.evaluate("() => { if (typeof setDigAll === 'function') setDigAll(true); }")
                 # Switch to English via UI toggle button
-                page.click("#lang-btn")
+                page.click("#mods-btn"); page.click("#lang-btn"); page.keyboard.press("Escape")
                 page.wait_for_function("() => document.documentElement.lang === 'en'")
 
                 # Scroll every lazy section into view so all lazy panels render in English
@@ -5023,7 +5027,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertEqual([], cjk_hits, f"Remaining CJK items in English UI: {cjk_hits[:10]}")
 
                 # Switch back to Chinese and confirm previously English-leaking items restore to Chinese
-                page.click("#lang-btn")
+                page.click("#mods-btn"); page.click("#lang-btn"); page.keyboard.press("Escape")
                 page.wait_for_function("() => document.documentElement.lang === 'zh-CN'")
                 zh_check = page.evaluate("""() => ({
                     snap: document.querySelector('.snapshot-details summary')?.textContent || '',
@@ -5126,7 +5130,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                         page.wait_for_timeout(60)
                 page.evaluate("window.scrollTo(0, 0)")
 
-                page.click("#lang-btn")
+                page.click("#mods-btn"); page.click("#lang-btn"); page.keyboard.press("Escape")
                 page.wait_for_function("() => document.documentElement.lang === 'en'")
                 page.wait_for_timeout(120)
                 page.evaluate("document.querySelectorAll('details').forEach(d => { d.open = true; })")
@@ -5205,7 +5209,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 self.assertNotIn("会话回放", report["provCap"])
                 self.assertIn("TODAY VS YESTERDAY", report["paceText"].upper())
 
-                page.click("#lang-btn")
+                page.click("#mods-btn"); page.click("#lang-btn"); page.keyboard.press("Escape")
                 page.wait_for_function("() => document.documentElement.lang === 'zh-CN'")
                 page.wait_for_timeout(120)
                 zh = page.evaluate("""() => ({
@@ -5345,6 +5349,7 @@ class DashboardPerfMemoBrowserTests(unittest.TestCase):
     def test_invalidation_unit_price_save_updates_rendered_cost(self):
         ctx, page = self._open_page()
         try:
+            page.evaluate("() => digOpen('section-cost')")
             cost_before = page.locator("#cost-body").inner_text()
             page.locator("#cost-price-btn").click()
             page.wait_for_selector("#cost-modal.open")
@@ -5869,7 +5874,7 @@ class DashboardPerfLazyBrowserTests(unittest.TestCase):
             page.locator('#range-presets button[data-range="all"]').click()
             page.locator("#daily-table-details summary").click()
             page.wait_for_function("() => !document.getElementById('daily-table-details').open")
-            page.locator("#lang-btn").click()
+            page.locator("#mods-btn").click(); page.locator("#lang-btn").click(); page.keyboard.press("Escape")
             page.wait_for_function("() => dashboardLanguage === 'en'")
             self.assertEqual(0, page.locator("#daily-tbody tr").count())
             self.assertIn("Daily model table", page.locator("#daily-table-details summary").inner_text())
@@ -5877,7 +5882,7 @@ class DashboardPerfLazyBrowserTests(unittest.TestCase):
             page.wait_for_function("() => document.querySelectorAll('#daily-tbody tr').length === 210")
             self.assertIn("Cost (trusted parts)", page.locator("#daily-thead").inner_text())
             self.assertIn("Complete", page.locator("#daily-tbody tr").first.inner_text())
-            page.locator("#lang-btn").click()
+            page.locator("#mods-btn").click(); page.locator("#lang-btn").click(); page.keyboard.press("Escape")
             page.wait_for_function("() => dashboardLanguage === 'zh'")
             self.assertIn("费用（可信 parts 聚合）", page.locator("#daily-thead").inner_text())
             self.assertIn("完整", page.locator("#daily-tbody tr").first.inner_text())

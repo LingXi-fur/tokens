@@ -59,6 +59,7 @@ BROWSER_TESTS = (
     "tests.test_dashboard_subscriptions.DashboardSubscriptionsTests",
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
     "tests.test_i18n_parity.DashboardI18nParityTests",
+    "tests.test_dashboard_bento_redesign",
 )
 TIMEOUTS = {"logic": 900, "browser": 1800}
 # Tests that can only run on one platform. Skipping them elsewhere is expected

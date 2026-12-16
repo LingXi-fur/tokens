@@ -605,9 +605,11 @@ class DashboardI18nParityTests(unittest.TestCase):
     def test_english_mode_has_no_residual_cjk(self):
         page, page_errors, console_errors = self._open_page()
 
-        # Switch to English via the UI language toggle.
+        # Switch to English via the UI language toggle inside the Settings popover (#107 topbar ≤3 controls).
+        page.click("#mods-btn")
         page.click("#lang-btn")
         page.wait_for_function("() => document.documentElement.lang === 'en'")
+        page.keyboard.press("Escape")
         self._expand_all_sections_and_details(page)
 
         # Ensure the Today HUD is expanded and visible (includes quota rows).
