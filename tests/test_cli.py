@@ -3820,7 +3820,7 @@ class BadInputCliTests(unittest.TestCase):
         cases = [
             ("--days", "-1"), ("--days", "abc"), ("--days", "999999999999"),
             ("--weeks", "0"), ("--months", "abc"), ("--limit", "0"),
-            ("--interval", "0"), ("--port", "70000"), ("--port", "abc"),
+            ("--interval", "0"), ("--interval", "inf"), ("--port", "70000"), ("--port", "abc"),
         ]
         for flag, value in cases:
             command = "top" if flag == "--limit" else ("serve" if flag in ("--interval", "--port") else "day")
@@ -3886,6 +3886,16 @@ class BadInputCliTests(unittest.TestCase):
         svc_order = self.run_bad(["service", "install", "--since", "2026-12-10",
                                   "--until", "2026-12-01", "--lang", "zh"])
         self.assertIn("不能晚于", svc_order)
+        svc_inf = self.run_bad(["service", "install", "--interval", "inf"])
+        self.assertIn("--interval", svc_inf)
+        self.assertIn("'inf'", svc_inf)
+
+    def test_invalid_env_lang_reports_env_var_and_value(self):
+        with mock.patch.dict("os.environ", {"TOKENS_LANG": "fr"}, clear=False):
+            line = self.run_bad(["day"])
+        self.assertIn("TOKENS_LANG", line)
+        self.assertIn("'fr'", line)
+        self.assertNotIn("None", line)
 
 
 if __name__ == "__main__":

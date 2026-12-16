@@ -866,7 +866,7 @@ def _positive_float(value):
         number = float(value)
     except ValueError:
         number = None
-    if number is None or number != number or number < 1:
+    if number is None or number != number or number == float("inf") or number < 1:
         raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
 

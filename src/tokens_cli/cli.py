@@ -427,7 +427,7 @@ def _positive_float(value):
         number = float(value)
     except ValueError:
         number = None
-    if number is None or number != number or number < 1:
+    if number is None or number != number or number == float("inf") or number < 1:
         raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
 
@@ -583,7 +583,16 @@ def _configure(args, parser):
     try:
         args.lang = lang_module.resolve_lang(args.lang)
     except ValueError:
-        _fail(parser, "invalid_plain", flag="--lang", value=repr(args.lang))
+        if args.lang is None:
+            import os
+            bad_flag = "TOKENS_LANG"
+            bad_val = os.environ.get("TOKENS_LANG")
+        else:
+            bad_flag = "--lang"
+            bad_val = args.lang
+        sep = "、" if getattr(parser, "lang", "en") == "zh" else ", "
+        _fail(parser, "invalid_choice", flag=bad_flag, value=repr(bad_val),
+              choices=sep.join(lang_module.SUPPORTED))
     parser.lang = args.lang
     if args.output and args.range not in ("digest", "export"):
         config.set_output_dir(args.output)
