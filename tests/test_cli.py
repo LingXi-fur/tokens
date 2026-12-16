@@ -3790,5 +3790,108 @@ class BadInputCliTests(unittest.TestCase):
         self.assertIn("不能晚于", svc_order)
 
 
+class PerCommandHelpTests(unittest.TestCase):
+    """`tokens <command> --help` lists only that command's options in en/zh."""
+
+    FLAG_RE = re.compile(r"--[a-z][a-z-]+")
+    MAIN_COMMANDS = ("day", "week", "month", "all", "dashboard", "demo", "serve",
+                     "doctor", "quota", "outcomes", "digest", "top", "export")
+
+    def help_output(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            try:
+                code = cli.main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue() + err.getvalue()
+
+    def flags(self, text):
+        return set(self.FLAG_RE.findall(text))
+
+    def test_each_command_help_lists_only_its_own_options(self):
+        for command in self.MAIN_COMMANDS:
+            with self.subTest(command=command):
+                code, text = self.help_output([command, "--help"])
+                self.assertEqual(0, code, text)
+                expected = cli._COMMAND_OPTIONS[command] | {"--version", "--help"}
+                self.assertEqual(expected, self.flags(text), text)
+                self.assertIn("Examples:", text)
+                examples = re.findall(r"^  tokens " + re.escape(command) + r"\b", text, re.M)
+                self.assertGreaterEqual(len(examples), 2, text)
+
+    def test_examples_of_foreign_options_are_absent(self):
+        cases = {
+            "day": ("--kind", "--csv", "--jsonl", "--format", "--day", "--copy",
+                    "--interval", "--port", "--limit", "--models", "--json"),
+            "export": ("--format", "--day", "--copy", "--interval", "--port",
+                       "--limit", "--models", "--json", "--html", "--dashboard"),
+            "line": ("--since", "--until", "--source", "--models", "--kind", "--output"),
+            "service": ("--since", "--until", "--format", "--kind", "--limit", "--json"),
+        }
+        for command, excluded in cases.items():
+            with self.subTest(command=command):
+                _, text = self.help_output([command, "--help"])
+                flags = self.flags(text)
+                for flag in excluded:
+                    self.assertNotIn(flag, flags)
+
+    def test_service_and_line_help_are_scoped_and_have_examples(self):
+        expected = {
+            ("service",): {"--lang", "--help"},
+            ("service", "install"): {"--label", "--env", "--port", "--interval", "--source",
+                                     "--since", "--until", "--timezone", "--anonymize",
+                                     "--no-cache", "--lang", "--force", "--help"},
+            ("service", "status"): {"--label", "--port", "--json", "--lang", "--help"},
+            ("line",): {"--port", "--format", "--lang", "--stdin-session", "--json", "--help"},
+        }
+        for argv, flags in expected.items():
+            with self.subTest(argv=argv):
+                code, text = self.help_output([*argv, "--help"])
+                self.assertEqual(0, code, text)
+                self.assertEqual(flags, self.flags(text), text)
+                self.assertTrue("Examples:" in text or "examples:" in text, text)
+
+    def test_help_is_localized_in_chinese(self):
+        cjk = re.compile(r"[\u4e00-\u9fff]")
+        for argv in [*[ [c] for c in self.MAIN_COMMANDS ], ["line"], ["service"], ["service", "install"]]:
+            with self.subTest(argv=argv):
+                _, en_text = self.help_output([*argv, "--help"])
+                code, zh_text = self.help_output([*argv, "--help", "--lang", "zh"])
+                self.assertEqual(0, code, zh_text)
+                self.assertEqual(self.flags(en_text), self.flags(zh_text), zh_text)
+                self.assertRegex(zh_text, cjk)
+                self.assertIn("示例", zh_text)
+                self.assertNotIn("Examples:", zh_text)
+
+    def test_overview_help_still_lists_every_command_and_option(self):
+        code, text = self.help_output(["--help"])
+        self.assertEqual(0, code, text)
+        for command in cli.RANGES:
+            self.assertIn(command, text)
+        all_options = {flag for flag, _ in cli._OPTION_HELP} | {"--help"}
+        self.assertEqual(all_options, self.flags(text))
+        code, zh_text = self.help_output(["--help", "--lang", "zh"])
+        self.assertEqual(0, code, zh_text)
+        self.assertIn("报告模式或子命令", zh_text)
+        self.assertEqual(all_options, self.flags(zh_text))
+
+    def test_help_edge_cases_keep_argparse_order(self):
+        code, text = self.help_output(["day", "--help", "--bogus"])
+        self.assertEqual(0, code, text)
+        self.assertIn("tokens day", text)
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+            cli.main(["bogus", "--help"])
+        self.assertEqual(2, caught.exception.code)
+        self.assertIn("unknown command 'bogus'", stderr.getvalue())
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as caught:
+            cli.main(["--lang", "xx", "--help"])
+        self.assertEqual(2, caught.exception.code)
+        code, text = self.help_output(["--version", "--help"])
+        self.assertEqual(0, code, text)
+        self.assertNotIn("usage:", text)
+
+
 if __name__ == "__main__":
     unittest.main()
