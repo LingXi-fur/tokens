@@ -1,4 +1,5 @@
 """Tests for Dashboard Formal Redesign Phase 1 (Direction A Bento main view, #107)."""
+from tests import _hermetic  # noqa: F401
 
 import tempfile
 import unittest
