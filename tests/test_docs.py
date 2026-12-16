@@ -722,9 +722,10 @@ class DocsTests(unittest.TestCase):
                     remote.append(f"{path.name}: {ref}")
         self.assertEqual([], remote, "检测到远程运行时资源:\n" + "\n".join(remote))
 
-    def test_site_css_dark_theme_matches_apple_spec_and_preserves_light(self):
+    def test_site_css_matches_apple_dark_and_soft_light_spec(self):
         css = (DOCS / "assets" / "site.css").read_text(encoding="utf-8")
         css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        lowered_all = css_no_comments.lower()
 
         def iter_top_level_blocks(source):
             blocks = []
@@ -765,108 +766,92 @@ class DocsTests(unittest.TestCase):
 
         root_blocks = [body for header, body in top_blocks if header == ":root"]
         self.assertEqual(1, len(root_blocks), "site.css 应包含唯一默认暗色 :root 块")
-        dark_root_body = root_blocks[0]
+        dark_vars = parse_declarations(root_blocks[0])
 
         explicit_light_blocks = [
             body for header, body in top_blocks if header == ':root[data-theme="light"]'
         ]
-        self.assertEqual(1, len(explicit_light_blocks), "site.css 应保留显式亮色主题块")
+        self.assertEqual(1, len(explicit_light_blocks), "site.css 应包含显式柔和浅色主题块")
 
         media_light_blocks = [
             body
             for header, body in top_blocks
             if header == "@media (prefers-color-scheme: light)"
         ]
-        self.assertEqual(1, len(media_light_blocks), "site.css 应保留系统亮色媒体查询块")
+        self.assertEqual(1, len(media_light_blocks), "site.css 应包含系统浅色媒体查询块")
         media_light_inner = iter_top_level_blocks(media_light_blocks[0])
         self.assertEqual(
             [(':root:not([data-theme="dark"])',)],
             [(header,) for header, _ in media_light_inner],
         )
 
-        dark_override_blocks = [
-            (header, body)
-            for header, body in top_blocks
-            if header == "@media screen" and ':root[data-theme="dark"]' in body
-            or header == "@media screen and (prefers-color-scheme: dark)"
-        ]
-        self.assertEqual(
-            2,
-            len(dark_override_blocks),
-            "site.css 应包含显式暗色与系统暗色材质覆盖块",
-        )
+        # 1. 全站不含渐变、外部字体或远程 CDN
+        for forbidden in ("linear-gradient", "radial-gradient", "conic-gradient", "@import", "http://", "https://"):
+            self.assertNotIn(forbidden, lowered_all, f"site.css 不应包含 {forbidden}")
 
-        # 1. 暗色块不含 linear-gradient 与 radial-gradient
-        dark_chunks = [(":root", dark_root_body)] + dark_override_blocks
-        for label, chunk in dark_chunks:
-            lowered = chunk.lower()
-            with self.subTest(dark_block=label):
-                self.assertNotIn("linear-gradient", lowered)
-                self.assertNotIn("radial-gradient", lowered)
-
-        # 2. 暗色主要变量严格等于 apple-style-spec.md 深色列规范值
-        dark_vars = parse_declarations(dark_root_body)
+        # 2. 默认暗色变量对齐 spec.md
         expected_dark = {
-            "--bg": "#000000",
-            "--bg-elevated": "#2c2c2e",
-            "--surface": "#1c1c1e",
-            "--surface-solid": "#1c1c1e",
-            "--surface-2": "#2c2c2e",
-            "--fill-control": "#3a3a3c",
-            "--text": "#f5f5f7",
-            "--muted": "#98989d",
-            "--faint": "#6e6e73",
-            "--line": "rgba(84, 84, 88, 0.60)",
-            "--line-strong": "rgba(84, 84, 88, 0.85)",
-            "--accent": "#0a84ff",
-            "--accent-2": "#0a84ff",
-            "--accent-3": "#30d158",
-            "--accent-tint": "rgba(10, 132, 255, 0.16)",
-            "--warning": "#ff9f0a",
-            "--danger": "#ff453a",
-            "--code": "#1c1c1e",
-            "--shadow": "none",
-            "--header": "rgba(28, 28, 30, 0.72)",
-            "--glow-a": "transparent",
-            "--glow-b": "transparent",
+            "--bg-page": "#000000",
+            "--bg-surface": "#1C1C1E",
+            "--bg-surface-alt": "#2C2C2E",
+            "--bg-elevated": "#2C2C2E",
+            "--fill-control": "#3A3A3C",
+            "--text-primary": "#F5F5F7",
+            "--text-secondary": "#98989D",
+            "--text-tertiary": "#6E6E73",
+            "--text-on-accent": "#FFFFFF",
+            "--separator": "rgba(84, 84, 88, 0.58)",
+            "--separator-strong": "rgba(84, 84, 88, 0.85)",
+            "--accent": "#0A84FF",
+            "--accent-tint": "rgba(10, 132, 255, 0.14)",
+            "--status-success": "#30D158",
+            "--status-warning": "#FF9F0A",
+            "--status-error": "#FF453A",
+            "--glass-bg": "rgba(28, 28, 30, 0.72)",
             "color-scheme": "dark",
         }
         for key, expected_value in expected_dark.items():
             with self.subTest(dark_var=key):
                 self.assertEqual(expected_value, dark_vars.get(key))
 
-        for label, chunk in dark_override_blocks:
-            with self.subTest(dark_glass=label):
-                self.assertIn("backdrop-filter: saturate(180%) blur(20px)", chunk)
-                self.assertIn("background: var(--bg)", chunk)
-                self.assertIn("background: var(--bg-elevated)", chunk)
-                self.assertIn("background: var(--fill-control)", chunk)
-
-        # 3. 亮色块与改动前完全一致
+        # 3. 柔和浅色变量对齐 spec.md，大面积表面不使用纯白 #FFFFFF
         expected_light = {
-            "--bg": "#f5f8ff",
-            "--bg-elevated": "#ffffff",
-            "--surface": "rgba(255, 255, 255, 0.88)",
-            "--surface-solid": "#ffffff",
-            "--surface-2": "#eef3fd",
-            "--text": "#172033",
-            "--muted": "#53617a",
-            "--faint": "#7d8aa1",
-            "--line": "rgba(51, 75, 118, 0.14)",
-            "--line-strong": "rgba(51, 75, 118, 0.27)",
-            "--accent": "#235fc5",
-            "--accent-2": "#6749d8",
-            "--accent-3": "#087c70",
-            "--danger": "#b4233a",
-            "--code": "#edf2fb",
-            "--shadow": "0 18px 55px rgba(58, 76, 112, 0.14)",
-            "--header": "rgba(245, 248, 255, 0.82)",
-            "--glow-a": "rgba(61, 119, 220, 0.14)",
-            "--glow-b": "rgba(115, 77, 217, 0.1)",
+            "--bg-page": "#E8E8ED",
+            "--bg-surface": "#F6F6F8",
+            "--bg-surface-alt": "#E2E2E8",
+            "--bg-elevated": "#F8F8FA",
+            "--fill-control": "#FAFAFC",
+            "--text-primary": "#1D1D1F",
+            "--text-secondary": "#5A5A5F",
+            "--text-tertiary": "#6E6E73",
+            "--text-on-accent": "#FFFFFF",
+            "--separator": "rgba(60, 60, 67, 0.16)",
+            "--separator-strong": "rgba(60, 60, 67, 0.28)",
+            "--accent": "#0066CC",
+            "--accent-tint": "rgba(0, 102, 204, 0.10)",
+            "--status-success": "#1D7E36",
+            "--status-warning": "#A84A00",
+            "--status-error": "#C91224",
+            "--glass-bg": "rgba(246, 246, 248, 0.78)",
             "color-scheme": "light",
         }
-        self.assertEqual(expected_light, parse_declarations(explicit_light_blocks[0]))
-        self.assertEqual(expected_light, parse_declarations(media_light_inner[0][1]))
+        explicit_light_vars = parse_declarations(explicit_light_blocks[0])
+        media_light_vars = parse_declarations(media_light_inner[0][1])
+        self.assertEqual(explicit_light_vars, media_light_vars)
+        for key, expected_value in expected_light.items():
+            with self.subTest(light_var=key):
+                self.assertEqual(expected_value, explicit_light_vars.get(key))
+        for surface_var in ("--bg-page", "--bg-surface", "--bg-surface-alt", "--bg-elevated", "--fill-control"):
+            self.assertNotIn(
+                explicit_light_vars.get(surface_var, "").lower(),
+                {"#fff", "#ffffff", "white"},
+                f"柔和浅色 {surface_var} 不应使用纯白",
+            )
+
+        # 4. 毛玻璃、无障碍减少动效与无障碍减少透明均生效
+        self.assertIn("backdrop-filter: blur(20px) saturate(180%)", css_no_comments)
+        self.assertIn("@media (prefers-reduced-motion: reduce)", css_no_comments)
+        self.assertIn("@media (prefers-reduced-transparency: reduce)", css_no_comments)
 
     def test_billing_basics_pages_parity_links_and_sitemap(self):
         en_path = DOCS / "billing-basics.html"
