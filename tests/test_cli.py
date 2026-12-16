@@ -3990,6 +3990,55 @@ class PerCommandHelpTests(unittest.TestCase):
         self.assertEqual(0, code, text)
         self.assertNotIn("usage:", text)
 
+    def test_every_listed_command_option_is_accepted_by_configure(self):
+        sample_values = {
+            "--lang": ["en"],
+            "--timezone": ["UTC"],
+            "--no-cache": [],
+            "--source": ["claude"],
+            "--since": ["2026-12-01"],
+            "--until": ["2026-12-02"],
+            "--days": ["7"],
+            "--weeks": ["4"],
+            "--months": ["3"],
+            "--html": [],
+            "--dashboard": [],
+            "--anonymize": [],
+            "--open": [],
+            "--output": ["/tmp/tokens-help-check"],
+            "--models": [],
+            "--json": [],
+            "--limit": ["5"],
+            "--kind": ["daily"],
+            "--csv": [],
+            "--jsonl": [],
+            "--no-bom": [],
+            "--format": ["{cost}"],
+            "--day": [],
+            "--copy": [],
+            "--interval": ["10"],
+            "--port": ["8765"],
+        }
+        orig_out, orig_tz = config.OUT_DIR, config.TZ
+        try:
+            for command in self.MAIN_COMMANDS:
+                _, text = self.help_output([command, "--help"])
+                listed = self.flags(text) - {"--help", "--version"}
+                for flag in sorted(listed):
+                    argv = [command, flag, *sample_values[flag]]
+                    if flag == "--anonymize" and command in ("day", "week", "month", "all"):
+                        argv.append("--dashboard")
+                    with self.subTest(command=command, flag=flag):
+                        parser = cli.build_parser("en")
+                        args = parser.parse_args(argv)
+                        cli._configure(args, parser)
+            # outcomes rejects --anonymize, so its help must not advertise it.
+            _, outcomes_help = self.help_output(["outcomes", "--help"])
+            self.assertNotIn("--anonymize", self.flags(outcomes_help))
+        finally:
+            config.OUT_DIR = orig_out
+            config.TZ = orig_tz
+
 
 if __name__ == "__main__":
     unittest.main()
