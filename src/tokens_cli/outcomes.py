@@ -244,6 +244,10 @@ def _opencode_project_repo(cwd, session):
                             repo = row[0]
                             break
                 if not repo and cwd:
+                    # OpenCode on Windows stores backslash directories, so a
+                    # subdirectory there is "<dir>\..." rather than "<dir>/...".
+                    sep = (config.recorded_pathmod(cwd).sep
+                           if isinstance(cwd, str) else "/")
                     for sql in (
                         "SELECT p.worktree FROM worktree w "
                         "JOIN project p ON p.id = w.project_id "
@@ -253,7 +257,7 @@ def _opencode_project_repo(cwd, session):
                         "WHERE d.directory = ? LIMIT 1",
                         "SELECT p.worktree FROM worktree w "
                         "JOIN project p ON p.id = w.project_id "
-                        "WHERE ? LIKE w.directory || '/' || '%' "
+                        "WHERE ? LIKE w.directory || '" + sep + "' || '%' "
                         "ORDER BY length(w.directory) DESC LIMIT 1",
                     ):
                         try:
@@ -291,8 +295,14 @@ def _repo_root(cwd, session=None, _tool_lookup=True):
     if cache_key in _REPO_CACHE:
         return _REPO_CACHE[cache_key]
     root = None
-    probe = os.path.abspath(cwd)
-    while True:
+    # A recorded cwd that is not rooted on this host (relative, empty, or a
+    # Windows path read on POSIX) must not be resolved against tokens' own
+    # working directory: that would attribute it to whatever repository
+    # tokens happens to run from.
+    local = (isinstance(cwd, str) and "\x00" not in cwd
+             and config._is_rooted_path(cwd))
+    probe = os.path.abspath(cwd) if local else None
+    while probe is not None:
         marker = os.path.join(probe, ".git")
         if os.path.isfile(marker):
             try:
@@ -1052,7 +1062,7 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         if cwd in project_cwd_cache:
             return project_cwd_cache[cwd]
         grouped = cwd
-        if isinstance(cwd, str) and "\x00" not in cwd and os.path.isabs(cwd):
+        if isinstance(cwd, str) and "\x00" not in cwd and config._is_rooted_path(cwd):
             try:
                 real = os.path.realpath(cwd)
             except (OSError, ValueError):
