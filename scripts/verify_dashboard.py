@@ -44,6 +44,7 @@ LOGIC_TESTS = (
     "tests.test_audit_opencode",
     "tests.test_compare_outputs",
     "tests.test_cross_platform_paths",
+    "tests.test_crossplatform_paths",
     "tests.test_privacy_canary",
     "tests.test_i18n_parity.PythonI18nParityTests",
 )

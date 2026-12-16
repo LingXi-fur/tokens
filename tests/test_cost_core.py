@@ -230,6 +230,10 @@ GLM_5_4_2026_12_02 = {
     "glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
     "zhipu/glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
 }
+# 2026-12-15 对照 StepFun 国际站美元价核对的 step-5 条目（USD／百万 token；顺序同 COST_PARTS）。
+STEP_5_2026_12_15 = {
+    "step-5": ["1", "2.70", "0.10", "", "2.70"],
+}
 # 官网未列出的精确名：保持待定价，不得出现在参考表里。
 UNLISTED_GEMINI = [
     "gemini-3-pro-preview",
@@ -401,7 +405,7 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual(["input", "output", "cache_read", "cache_write", "thoughts"],
                          json.loads(self.result["helpers"]["parts"]))
         self.assertEqual("2026-11-19", self.result["helpers"]["referenceDate"])
-        self.assertEqual("anthropic,openai,google,deepseek,zai,moonshot", self.result["helpers"]["referenceVendors"])
+        self.assertEqual("anthropic,openai,google,deepseek,zai,moonshot,stepfun", self.result["helpers"]["referenceVendors"])
 
     def test_default_config(self):
         self.assertEqual({"v": 1, "currency": "USD", "reference": True, "prices": {}},
@@ -665,6 +669,15 @@ class CostCoreContractTests(unittest.TestCase):
             self.assertIn("Z.ai 国际美元价，非国内智谱同价", entry["tier"], name)
             self.assertIn("缓存存储限时免费", entry["tier"], name)
             self.assertEqual("0", entry["rates"][3], name)
+        for name, rates in STEP_5_2026_12_15.items():
+            entry = table["prices"][name]
+            self.assertEqual(rates, entry["rates"], name)
+            self.assertEqual("2026-12-15", entry["date"], name)
+            self.assertEqual("stepfun", entry["vendor"], name)
+            self.assertEqual("", entry["rates"][3], name)  # 写缓存已含在未命中输入价内
+            self.assertEqual(entry["rates"][1], entry["rates"][4], name)  # 输出含思考
+        self.assertEqual("https://platform.stepfun.ai/docs/en/guides/pricing/details",
+                         table["vendors"]["stepfun"]["url"])
         for name in UNLISTED_GEMINI:
             self.assertNotIn(name, table["prices"], name)
         # 所有 GLM / Gemini 条目都必须已在上表中逐一核对过，避免漏核
