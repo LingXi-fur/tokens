@@ -60,8 +60,10 @@ CODEX_USAGE = {
 CODEX_PARTS = [700, 200, 300, 0, 0]
 CODEX_TOTAL = 1200
 
+# Gemini CLI promptTokenCount (input=70) includes cached (20), so billable
+# parts are [70-20, 30, 20, 0, 10] with sum=110 matching total=70+30+10.
 GEMINI_TOKENS = {
-    "input": 50, "output": 30, "cached": 20, "thoughts": 10,
+    "input": 70, "output": 30, "cached": 20, "thoughts": 10,
     "tool": 0, "total": 110,
 }
 GEMINI_PARTS = [50, 30, 20, 0, 10]

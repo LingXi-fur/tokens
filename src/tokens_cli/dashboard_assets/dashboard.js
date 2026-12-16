@@ -34,6 +34,7 @@ function decodeWire(wire){
   return decode(wire.d);
 }
 let DATA = decodeWire(WIRE);
+if (WIRE && typeof WIRE === 'object') { WIRE.d = null; WIRE.s = null; }
 // LIVE 归一化：兼容旧后端（缺 has_snapshot/refreshing/checked_at/revision 时按旧语义兜底）。
 const liveConfig=(()=>{
   if(!LIVE||!LIVE.enabled)return {enabled:false};
@@ -61,7 +62,7 @@ const liveConfig=(()=>{
 // 后台页首轮无快照：渲染准备空壳，不显示任何伪造 0 值。
 let livePrepare = liveConfig.enabled && !liveConfig.hasSnapshot;
 const I18N_EXACT = Object.freeze({
-  '显示的工具':'Visible Tools','含全部工具':'All tools','点击恢复显示全部工具':'Click to show all tools','至少保留一个工具':'Keep at least one tool visible','已恢复显示全部工具':'All tools shown',
+  '显示的工具':'Visible Tools','跳至主内容':'Skip to main content','设置':'Settings','设置与模块开关':'Settings & module toggles','显示设置':'Display settings','界面语言':'Language','切换中英文':'Switch zh / en','单价、预算与额度':'Pricing & budgets','环境动效':'Ambient motion','深度分析与数据体检':'Deep analysis & diagnostics','近 6 个小时桶分布':'Last 6 hourly buckets distribution','会话回放逐轮 Token 波形':'Session replay per-turn token waveform','含全部工具':'All tools','点击恢复显示全部工具':'Click to show all tools','至少保留一个工具':'Keep at least one tool visible','已恢复显示全部工具':'All tools shown',
   '下载当前明细为 CSV（始终包含全部工具）':'Download current details as CSV (always includes all tools)',
   '导出每日模型用量为 CSV（始终包含全部工具）':'Export daily model usage as CSV (always includes all tools)',
   '导出费用明细为 CSV（始终包含全部工具）':'Export cost details as CSV (always includes all tools)',
@@ -450,6 +451,9 @@ function applyLanguage(language,persist=true){
   localizeTree();
   i18nRestoring=false;
   syncLanguageControl();
+  if(typeof syncThemeButtonLabel==='function')syncThemeButtonLabel();
+  const sm=document.getElementById('signal-main');if(sm)sm.setAttribute('aria-label',dashboardLanguage==='en'?'Signal Dock':'Signal Dock 信号坞');
+  if(typeof applyMotion==='function'&&document.getElementById('motion-select'))applyMotion(document.getElementById('motion-select').value,false);
   renderLiveChrome();
   if(previousLanguage!==dashboardLanguage&&typeof state!=='undefined'){
     if(livePrepare){applyLiveShell(true);}else{
@@ -1317,7 +1321,8 @@ function renderIntervalUI(){
   const button=document.getElementById('interval-btn');button.classList.toggle('on',intervalState.active);button.setAttribute('aria-pressed',String(intervalState.active));
   document.getElementById('interval-guide').hidden=!intervalState.active;
   document.getElementById('interval-prompt').textContent=intervalPrompt();
-  document.getElementById('delta-title').textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
+  const deltaTitle=document.querySelector('#delta-title .dig-label')||document.getElementById('delta-title');
+  if(deltaTitle)deltaTitle.textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
 }
 
 function attributionScope(pair){
@@ -1752,7 +1757,7 @@ function renderDonut(){
     }
     donutSlices.push({model:m,otherModel:null,label:pretty(m),value:v,sources:[]});
   });
-  let angle=-Math.PI/2; const p=['<svg viewBox="0 0 '+size+' '+size+'" class="pie">'];
+  let angle=-Math.PI/2; const p=['<svg viewBox="0 0 '+size+' '+size+'" class="pie" role="img" aria-label="'+esc(dashboardLanguage==='en'?'Model token share donut chart':'模型 Token 占比环形图')+'">'];
   const gapRad=2/r;
   donutSlices.forEach((slice,idx)=>{
     const frac=slice.value/total, span=frac*2*Math.PI;
@@ -3169,7 +3174,7 @@ function viewSummaryText(){
   return parts.filter(Boolean).join(' · ');
 }
 function copyViewSummary(){copyText(viewSummaryText()).then(ok=>toast(ok?(dashboardLanguage==='en'?'View summary copied':'视图摘要已复制'):(dashboardLanguage==='en'?'Copy failed':'复制失败')));}
-document.getElementById('view-capsule').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('view-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));});
+document.getElementById('view-capsule').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('view-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open)setTimeout(()=>document.getElementById('view-copy')?.focus(),0);});
 document.getElementById('view-copy').addEventListener('click',copyViewLink);document.getElementById('view-summary-copy').addEventListener('click',copyViewSummary);document.getElementById('view-reset').addEventListener('click',resetView);document.addEventListener('click',e=>{if(!e.target.closest('.view-wrap')){document.getElementById('view-pop').classList.remove('open');document.getElementById('view-capsule').setAttribute('aria-expanded','false');}if(!e.target.closest('#signal-dock')){document.getElementById('signal-pop').classList.remove('open');document.getElementById('signal-main').setAttribute('aria-expanded','false');}});
 document.getElementById('signal-main').addEventListener('click',event=>{event.stopPropagation();const pop=document.getElementById('signal-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);event.currentTarget.setAttribute('aria-expanded',String(open));if(open){renderSignalDock();setTimeout(()=>{const action=document.getElementById('signal-action');(action&&!action.disabled?action:document.getElementById('exact-btn'))?.focus();},0);}});
 document.getElementById('signal-pop').addEventListener('click',event=>event.stopPropagation());document.getElementById('signal-clear').addEventListener('click',()=>clearSignal());document.getElementById('signal-action').addEventListener('click',event=>{const run=event.currentTarget.__signalRun;if(run)run();});document.getElementById('exact-btn').addEventListener('click',()=>{signalState.exactPinned=!signalState.exactPinned;syncExactness();renderSignalDock();document.getElementById('signal-status').textContent=signalState.exactPinned?'精确层已固定':'精确层已取消固定';});
@@ -3214,19 +3219,18 @@ function renderLazy(name,force=false){
   }
 }
 function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;invalidateDerived();withRenderRangeScope(()=>{renderBar();renderPeakProfile();renderAttribution();renderTable();const dailyDetails=document.getElementById('daily-table-details');if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();});}
-function markLazyDirty(){['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible)renderLazy(name,true);});}
+function markLazyDirty(){const deep=document.body.classList.contains('deep-mode');['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||(deep&&name==='cost'&&lazyState[name].rendered))renderLazy(name,true);});}
 function markStaticLazyDirty(){['almanac','badges'].forEach(name=>{if(!lazyState[name]?.rendered)lazyState[name]=Object.assign({},lazyState[name],{dirty:true});});}
 function initLazyRendering(){
   document.querySelectorAll('[data-lazy]').forEach(card=>{const name=card.dataset.lazy;lazyState[name]={visible:false,dirty:true,rendered:false};ensureLazyPlaceholder(card);card.classList.add('lazy-pending');});
-  ['badges','cost'].forEach(name=>{if(lazyState[name]){lazyState[name].visible=true;renderLazy(name,true);}});
   if(!('IntersectionObserver'in window)){Object.keys(LAZY_RENDERERS).forEach(name=>{lazyState[name].visible=true;if(!lazyState[name].rendered)renderLazy(name,true);});return;}
   const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{const name=entry.target.dataset.lazy;lazyState[name]=Object.assign({},lazyState[name],{visible:entry.isIntersecting});if(entry.isIntersecting&&(lazyState[name].dirty||!lazyState[name].rendered))renderLazy(name,true);}),{rootMargin:'500px 0px'});
-  document.querySelectorAll('[data-lazy]:not([data-lazy="badges"]):not([data-lazy="cost"])').forEach(card=>observer.observe(card));
+  document.querySelectorAll('[data-lazy]').forEach(card=>observer.observe(card));
 }
 /* ---- 首屏洞察：今日赛跑 / 模型份额流 / 活跃日历 ----
    数学全部在 InsightCore；这里只负责取数（DATA/state）、双语文案与 SVG 绘制。
    三个容器都带 data-i18n-skip，所有文案在此按 dashboardLanguage 直接生成。 */
-var insightState={streamMode:'share',streamIndex:null,stream:null,streamArmed:null,race:null,cal:null,calDay:null,calArmed:null,calLayout:null,width:{}};
+var insightState={streamMode:'share',streamIndex:null,stream:null,streamArmed:null,race:null,cal:null,calDay:null,calArmed:null,calLayout:null,width:{},paceKey:null,streamKey:null,calKey:null,dirty:false};
 function insightEn(){return dashboardLanguage==='en';}
 function insightSelected(){return effectiveModels().filter(model=>state.models.has(model));}
 function insightRowsByDay(){const out={};effectiveGranRows('day').forEach(row=>{if(row&&isoDayValid(row.period))out[row.period]=row;});return out;}
@@ -3371,18 +3375,46 @@ function insightStreamDays(){
   const since=isoDayValid(DATA.range?.since)?DATA.range.since:periods[0],until=isoDayValid(DATA.range?.until)?DATA.range.until:periods[periods.length-1];
   return since&&until?InsightCore.continuousDays(since,until):[];
 }
+function insightBaseKey(){
+  const sel=insightSelected().join(',');
+  const hid=[...effectiveHiddenSources()].sort().join(',');
+  return sel+'|'+hid+'|'+dashboardLanguage+'|'+(DATA.generated||'')+'|'+(DATA.day?.length||0)+'|'+currentTheme();
+}
+function updateShareStreamRangeOverlay(){
+  const svg=document.getElementById('share-stream-svg'),stream=insightState.stream,g=insightState.streamGeom;
+  if(!svg||!stream||!g)return false;
+  const host=svg.querySelector('#ss-range-overlay');if(!host)return false;
+  const info=rangeInfo(),n=stream.days.length;
+  let overlay='';
+  if(info.since){
+    const first=stream.days.findIndex(day=>day>=info.since),lastIdx=stream.days.length-1-[...stream.days].reverse().findIndex(day=>day<=info.until);
+    if(first>=0&&lastIdx>=first){
+      const half=(g.W-g.pl-g.pr)/Math.max(1,n-1)/2,left=Math.max(g.pl,g.x(first)-half),right=Math.min(g.W-g.pr,g.x(lastIdx)+half);
+      if(left>g.pl)overlay+='<rect class=ss-dim x="'+g.pl+'" y="'+g.pt+'" width="'+(left-g.pl).toFixed(1)+'" height="'+(g.H-g.pt-g.pb)+'"/>';
+      if(right<g.W-g.pr)overlay+='<rect class=ss-dim x="'+right.toFixed(1)+'" y="'+g.pt+'" width="'+(g.W-g.pr-right).toFixed(1)+'" height="'+(g.H-g.pt-g.pb)+'"/>';
+      overlay+='<rect class=ss-range x="'+left.toFixed(1)+'" y="'+(g.pt-1)+'" width="'+Math.max(2,right-left).toFixed(1)+'" height="'+(g.H-g.pt-g.pb+2)+'"/>';
+    }
+  }
+  host.innerHTML=overlay;
+  return true;
+}
 function renderShareStream(){
   const box=document.getElementById('share-stream');if(!box)return;
+  const mode=insightState.streamMode==='volume'?'volume':'share';
+  const sk=insightBaseKey()+'|'+mode;
+  const plotW=insightPlotWidth(document.getElementById('share-stream-plot'),720);
+  if(insightState.streamKey===sk&&insightState.stream&&insightState.width.stream===plotW&&!box.hidden&&updateShareStreamRangeOverlay()){
+    return;
+  }
   const days=insightStreamDays(),selected=insightSelected(),en=insightEn();
   const rowsByDay={};Object.entries(insightRowsByDay()).forEach(([day,row])=>{
     const m=Object.assign({},row.models||{});
     if(Object.prototype.hasOwnProperty.call(m,'other'))m.other=effectiveOtherValue(day,'day',m.other||0);
     rowsByDay[day]=m;
   });
-  const mode=insightState.streamMode==='volume'?'volume':'share';
   const stream=days.length>=2&&selected.length?InsightCore.shareStream({days,rows:rowsByDay,models:selected,mode,smooth:mode==='share'?7:3}):null;
-  if(!stream||!stream.layers.length||stream.max<=0){box.hidden=true;insightState.stream=null;return;}
-  box.hidden=false;insightState.stream=stream;
+  if(!stream||!stream.layers.length||stream.max<=0){box.hidden=true;insightState.stream=null;insightState.streamKey=null;return;}
+  box.hidden=false;insightState.stream=stream;insightState.streamKey=sk;
   if(insightState.streamIndex!==null&&insightState.streamIndex>=days.length)insightState.streamIndex=null;
   document.getElementById('share-stream-title').textContent=en?'Model share stream':'模型份额流';
   document.getElementById('share-stream-sub').textContent=mode==='share'
@@ -3406,6 +3438,7 @@ function drawShareStream(stream){
     const top=layer.y1.map(y),bottom=layer.y0.map(y).reverse();
     html+='<path class=ss-layer data-model="'+esc(layer.model)+'" style="fill:'+esc(modelColor(layer.model))+'" d="'+insightSmoothPath(xs,top,true)+insightSmoothPath(rev,bottom,false)+'Z"/>';
   });
+  html+='<g id=ss-range-overlay>';
   const info=rangeInfo();
   if(info.since){
     const first=stream.days.findIndex(day=>day>=info.since),lastIdx=stream.days.length-1-[...stream.days].reverse().findIndex(day=>day<=info.until);
@@ -3416,6 +3449,7 @@ function drawShareStream(stream){
       html+='<rect class=ss-range x="'+left.toFixed(1)+'" y="'+(pt-1)+'" width="'+Math.max(2,right-left).toFixed(1)+'" height="'+(H-pt-pb+2)+'"/>';
     }
   }
+  html+='</g>';
   const labels=[];let lastX=-99;
   stream.days.forEach((day,i)=>{if((day.slice(8)==='01'||i===0)&&x(i)-lastX>=44){labels.push([i,day]);lastX=x(i);}});
   if(labels.length<2)labels.push([n-1,stream.days[n-1]]);
@@ -3484,6 +3518,14 @@ function insightCommitDay(day){if(isoDayValid(day))applyRange('custom',day);}
 /* 3) 活跃日历：最近若干周的每日 Token 与连续天数；点击某天设为统计范围。 */
 function renderActivityCalendar(){
   const box=document.getElementById('activity-cal');if(!box)return;
+  const ck=insightBaseKey(),availW=insightPlotWidth(box,720);
+  if(insightState.calKey===ck&&insightState.cal&&insightState.width.cal===availW&&!box.hidden){
+    const info=rangeInfo();
+    const svg=document.getElementById('activity-svg');
+    if(svg){svg.querySelectorAll('.ac-cell').forEach(el=>{const d=el.dataset.day;el.classList.toggle('is-range',!!(info.since&&d>=info.since&&d<=info.until));});}
+    calReadout(info.since&&info.since===info.until?calCell(info.since):null);
+    return;
+  }
   const periods=effectiveGranRows('day').map(row=>row&&row.period).filter(isoDayValid).sort();
   const end=isoDayValid(DATA.range?.until)?DATA.range.until:(periods[periods.length-1]||null);
   if(!end||!periods.length){box.hidden=true;insightState.cal=null;return;}
@@ -3491,8 +3533,8 @@ function renderActivityCalendar(){
   const span=InsightCore.continuousDays(first,end).length||periods.length;
   const weeks=Math.max(13,Math.min(53,Math.ceil(span/7)+1));
   const cal=InsightCore.activityCalendar({totals:insightDayTotals(),endDay:end,weeks,first});
-  if(!cal){box.hidden=true;insightState.cal=null;return;}
-  box.hidden=false;insightState.cal=cal;
+  if(!cal){box.hidden=true;insightState.cal=null;insightState.calKey=null;return;}
+  box.hidden=false;insightState.cal=cal;insightState.calKey=ck;
   const info=rangeInfo();
   if(!insightState.calDay||insightState.calDay<cal.start||insightState.calDay>end)insightState.calDay=info.since&&info.since===info.until?info.since:end;
   const en=insightEn(),s=cal.stats;
@@ -3566,7 +3608,16 @@ function calShow(day,announce){
 }
 function calCommit(day){const c=calCell(day);if(c&&!c.outside)insightCommitDay(day);}
 
-function renderInsights(){if(!insightState)return;renderPaceRace();renderShareStream();renderActivityCalendar();renderHud();}
+function renderInsights(force=false){
+  if(!insightState)return;
+  if(!force&&!document.body.classList.contains('deep-mode')){insightState.dirty=true;return;}
+  insightState.dirty=false;
+  const pk=insightBaseKey(),pw=insightPlotWidth(document.getElementById('pace-plot'),520);
+  if(force||insightState.paceKey!==pk||insightState.width.pace!==pw){renderPaceRace();insightState.paceKey=pk;}
+  renderShareStream();
+  renderActivityCalendar();
+  renderHud();
+}
 /* ---- 今日 HUD：右下角玻璃浮窗。口径全部复用已有计算：
    token 来自 selectedDayModelTotals（跟随模型筛选），对比来自 renderPaceRace 的 insightState.race。
    localStorage 只存折叠状态与位置，不存任何用量数据。 */
@@ -3840,8 +3891,8 @@ function briefQuotaTip(en){
 function renderCoreViews(){renderRangeUI();renderKPI();renderBrief();renderBar();renderPeakProfile();renderTrendLegend();renderAttribution();renderDonut();renderOtherModelSummary();renderTable();renderDailyModels();renderTop();renderStatusPulse();renderViewCapsule();renderRequestModels();renderRouteMap();renderInsights();renderHiddenSourcesPill();syncAllToolsBadges();syncCsvExportTitles();}
 function renderTimeViews(){renderProbe();renderRhythm();renderBlock();}
 function renderModelViews(){markLazyDirty();markStaticLazyDirty();}
-function renderDataViews(){withRenderRangeScope(()=>{renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();});}
-function renderLanguageViews(){
+function renderDataViews(){withRenderRangeScope(()=>{renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();});}
+function renderLanguageViews(){if(typeof window.__bentoOnLanguage==='function')window.__bentoOnLanguage();
   withRenderRangeScope(()=>{
   renderSnapshotMeta();
   renderSourceToggles();
@@ -3911,27 +3962,52 @@ function renderSnapshotMeta(){
 }
 renderSnapshotMeta();
 
-/* 主题：自动 / 亮 / 暗 三态，localStorage 记忆，覆盖系统 */
+/* 主题：暗色 / 柔和浅色 / 跟随系统 三态，localStorage 记忆，首次默认暗色（Spec 1.1） */
+const THEME_ICONS={
+  dark:'<path d="M13 10.2A5.5 5.5 0 0 1 5.8 3a5.5 5.5 0 1 0 7.2 7.2Z"/>',
+  light:'<circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>',
+  auto:'<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none"/>'
+};
+function syncThemeButtonLabel(){
+  const t=currentTheme(),b=document.getElementById('theme-btn');if(!b)return;
+  const en=dashboardLanguage==='en';
+  const labels=en?{dark:'Dark',light:'Soft Light',auto:'System'}:{dark:'暗色',light:'柔和浅色',auto:'跟随系统'};
+  const lbl=labels[t]||labels.dark;
+  const icon=document.getElementById('theme-icon'),text=document.getElementById('theme-label');
+  if(icon)icon.innerHTML=THEME_ICONS[t]||THEME_ICONS.dark;
+  if(text)text.textContent=lbl;
+  else b.textContent=lbl;
+  b.title=en?'Theme: '+lbl+' (click to switch)':'主题：'+lbl+'（点击切换）';
+  b.setAttribute('aria-label',en?'Switch theme ('+lbl+')':'切换主题（当前：'+lbl+'）');
+}
 function applyTheme(t,persist=true){
   if(t==='light'||t==='dark') document.documentElement.setAttribute('data-theme',t);
   else document.documentElement.removeAttribute('data-theme');
-  const c=THEMES.find(x=>x[0]===t)||THEMES[0];
-  const b=document.getElementById('theme-btn');
-  const tLabels=dashboardLanguage==='en'?{auto:'Auto',light:'Light',dark:'Dark'}:{auto:'自动',light:'亮色',dark:'暗色'};
-  b.textContent=c[1]; b.title=dashboardLanguage==='en'?'Theme: '+(tLabels[c[0]]||c[2])+' (click to switch)':'主题：'+c[2]+'（点击切换）';
+  syncThemeButtonLabel();
   if(persist)try{localStorage.setItem('tk-theme',t);}catch(e){}
   refreshThemeVisuals();
+  if(typeof window.__bentoRefreshTheme==='function')window.__bentoRefreshTheme();
   if(typeof restoringView!=='undefined')syncViewURL();
 }
-const refreshAutoTheme=()=>{if(currentTheme()==='auto')refreshThemeVisuals();};
+const refreshAutoTheme=()=>{if(currentTheme()==='auto'){refreshThemeVisuals();if(typeof window.__bentoRefreshTheme==='function')window.__bentoRefreshTheme();}};
 if(themeMedia.addEventListener)themeMedia.addEventListener('change',refreshAutoTheme);
 else if(themeMedia.addListener)themeMedia.addListener(refreshAutoTheme);
 document.getElementById('theme-btn').addEventListener('click',()=>{
-  const order=['auto','light','dark'], cur=currentTheme();
+  const order=['dark','light','auto'], cur=currentTheme();
   applyTheme(order[(order.indexOf(cur)+1)%order.length]);
 });
 function defaultMotion(){if(window.matchMedia('(prefers-reduced-motion: reduce)').matches)return 'off';if(window.matchMedia('(pointer: coarse)').matches||innerWidth<760)return 'low';const mem=navigator.deviceMemory||8,cores=navigator.hardwareConcurrency||8;return mem<=4||cores<=4?'low':'full';}
-function applyMotion(choice,persist=true){if(!['auto','full','low','off'].includes(choice))choice='auto';const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches,effective=reduce?'off':choice==='auto'?defaultMotion():choice;document.documentElement.setAttribute('data-motion',effective);document.getElementById('motion-select').value=choice;if(persist)try{localStorage.setItem('tk-motion',choice);}catch(e){}window.dispatchEvent(new CustomEvent('tk-motion-change',{detail:{choice,effective}}));}
+function applyMotion(choice,persist=true){
+  if(!['auto','full','low','off'].includes(choice))choice='auto';
+  const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches,effective=reduce?'off':choice==='auto'?defaultMotion():choice;
+  document.documentElement.setAttribute('data-motion',effective);
+  const sel=document.getElementById('motion-select');
+  if(sel){sel.value=reduce?'off':choice;sel.disabled=reduce;}
+  const note=document.getElementById('motion-system-note');
+  if(note){note.hidden=!reduce;if(reduce)note.textContent=dashboardLanguage==='en'?'System reduced-motion preference is active; animations are off.':'系统已开启减弱动效，当前自动关闭动画。';}
+  if(persist)try{localStorage.setItem('tk-motion',choice);}catch(e){}
+  window.dispatchEvent(new CustomEvent('tk-motion-change',{detail:{choice,effective}}));
+}
 document.getElementById('motion-select').addEventListener('change',e=>applyMotion(e.target.value));
 let motionChoice='auto';try{motionChoice=localStorage.getItem('tk-motion')||'auto';}catch(e){}applyMotion(motionChoice,false);
 const motionMedia=window.matchMedia('(prefers-reduced-motion: reduce)');if(motionMedia.addEventListener)motionMedia.addEventListener('change',()=>applyMotion(document.getElementById('motion-select').value,false));
@@ -4123,7 +4199,7 @@ function applyMods(){
     const cb=document.querySelector('input[data-mod="'+sw.dataset.sw+'"]'); if(cb) cb.checked=on;
   });
 }
-document.getElementById('mods-btn').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('mods-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open)setTimeout(()=>pop.querySelector('input')?.focus(),0);});
+document.getElementById('mods-btn').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('mods-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open){const adv=document.getElementById('mods-advanced');if(adv&&document.body.classList.contains('deep-mode'))adv.open=true;setTimeout(()=>pop.querySelector('button,input,select')?.focus(),0);}});
 document.addEventListener('click',e=>{if(!e.target.closest('#mods-pop')&&!e.target.closest('#mods-btn')){document.getElementById('mods-pop').classList.remove('open');document.getElementById('mods-btn').setAttribute('aria-expanded','false');}});
 document.querySelectorAll('#mods-pop input[data-mod]').forEach(cb=>{
   cb.addEventListener('change',()=>{const k=cb.dataset.mod,m=Object.assign({},MOD_DEFAULT,loadMods());m[k]=cb.checked;try{localStorage.setItem(MODS_KEY,JSON.stringify(m));}catch(e){}applyMods();});
@@ -4133,6 +4209,8 @@ document.querySelectorAll('#mods-pop input[data-mod]').forEach(cb=>{
 function renderSourceToggles(){
   const sec=document.getElementById('sources-section'),list=document.getElementById('sources-list');
   if(!sec||!list)return;
+  const activeEl=document.activeElement;
+  const activeSource=(activeEl&&list.contains(activeEl)&&activeEl.dataset)?activeEl.dataset.source:null;
   const en=dashboardLanguage==='en';
   const heading=document.getElementById('sources-heading');
   if(heading)heading.textContent=en?'Visible Tools':'显示的工具';
@@ -4152,6 +4230,11 @@ function renderSourceToggles(){
   list.querySelectorAll('input[data-source]').forEach(cb=>{
     cb.addEventListener('change',()=>setSourceHidden(cb.dataset.source,!cb.checked));
   });
+  if(activeSource&&document.getElementById('mods-pop')?.classList.contains('open')){
+    const restored=list.querySelector('input[data-source="'+CSS.escape(activeSource)+'"]');
+    if(restored&&!restored.disabled)restored.focus({preventScroll:true});
+    else list.querySelector('input[data-source]:not(:disabled)')?.focus({preventScroll:true});
+  }
 }
 function renderHiddenSourcesPill(){
   const pill=document.getElementById('hidden-sources-pill');
@@ -4847,8 +4930,24 @@ function updateDestPanel(){
   if(sig){const ev=resolveSignalEvidence(sig),type=signalTypeLabel(sig.type);panel.innerHTML='<b>'+esc(type)+' · '+esc(sig.label)+'</b><span>'+(Number.isFinite(ev.total)?fmt(ev.total)+' Token · 点击 Pin 到 Signal Dock':'本地上下文')+'</span>';return;}
   panel.innerHTML='<b>'+esc('用量去向')+'</b><span>'+esc('悬停或聚焦项目/模型/会话查看证据；点击可锁定到 Signal Dock，或打开会话回放。')+'</span>';
 }
+function bindFlowRoving(container){
+  if(!container||container.dataset.rovingBound)return;
+  container.dataset.rovingBound='1';
+  container.addEventListener('keydown',e=>{
+    if(!['ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+    const items=[...container.querySelectorAll('.dest-row, .dest-chip, button[data-signal-type]')].filter(el=>!el.disabled&&el.offsetParent!==null);
+    const idx=items.indexOf(document.activeElement);
+    if(idx<0||!items.length)return;
+    let next=idx;
+    if(e.key==='ArrowDown'||e.key==='ArrowRight')next=(idx+1)%items.length;
+    else if(e.key==='ArrowUp'||e.key==='ArrowLeft')next=(idx-1+items.length)%items.length;
+    else if(e.key==='Home')next=0;
+    else if(e.key==='End')next=items.length-1;
+    if(next!==idx){e.preventDefault();items[next].focus();}
+  });
+}
 function renderFlow(){
-  const root=document.getElementById('flow-map');
+  const root=document.getElementById('flow-map');bindFlowRoving(root);
   if(!root)throw new Error('destinations: #flow-map container missing');
   const c=computeDestinations(),d=c.data;
   root.classList.toggle('dest-view-table',c.view==='table');
@@ -4941,7 +5040,7 @@ function scrollToSection(id){
 }
 function initSectionDock(){
   const dock=document.getElementById('section-dock');dock.addEventListener('click',e=>{const b=e.target.closest('button[data-target]');if(b)scrollToSection(b.dataset.target);});
-  const mark=id=>dock.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.target===id));
+  const mark=id=>dock.querySelectorAll('button[data-target]').forEach(b=>{const on=b.dataset.target===id;b.classList.toggle('on',on);if(on)b.setAttribute('aria-current','location');else b.removeAttribute('aria-current');});
   if('IntersectionObserver'in window){const obs=new IntersectionObserver(entries=>{const hit=entries.filter(x=>x.isIntersecting).sort((a,b)=>b.intersectionRatio-a.intersectionRatio)[0];if(hit)mark(hit.target.id);},{rootMargin:'-18% 0px -65% 0px',threshold:[0,.15,.4]});dock.querySelectorAll('button[data-target]').forEach(b=>{const el=document.getElementById(b.dataset.target);if(el)obs.observe(el);});}
 }
 initSectionDock();
@@ -5027,6 +5126,14 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){const modal=activeModal();if(modal){e.preventDefault();if(modal.id==='replay-modal')closeReplay();else if(modal.id==='help-modal')closeHelp();else if(modal.id==='share-modal')closeShare();else if(modal.id==='almanac-modal')closeAlmanacCapsule();else if(modal.id==='ach-modal')closeAchievements();else if(modal.id==='cost-modal')closeCostEditor();return;}}
   const palette=document.getElementById('scrim');if(palette.classList.contains('open')){if(e.key==='Tab'){e.preventDefault();document.getElementById('palette-q').focus();}else if(e.key==='Escape'){e.preventDefault();closePalette();}else if(e.key==='ArrowDown'){e.preventDefault();pal.i=(pal.i+1)%Math.max(1,pal.items.length);syncPal();}else if(e.key==='ArrowUp'){e.preventDefault();pal.i=(pal.i-1+Math.max(1,pal.items.length))%Math.max(1,pal.items.length);syncPal();}else if(e.key==='Enter'){e.preventDefault();runPalette(pal.i);}return;}
   if(e.key==='Escape'&&e.defaultPrevented)return;
+  if(e.key==='Escape'){
+    const modsPop=document.getElementById('mods-pop');
+    if(modsPop&&modsPop.classList.contains('open')){e.preventDefault();modsPop.classList.remove('open');const btn=document.getElementById('mods-btn');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+    const viewPop=document.getElementById('view-pop');
+    if(viewPop&&viewPop.classList.contains('open')){e.preventDefault();viewPop.classList.remove('open');const btn=document.getElementById('view-capsule');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+    const sigPop=document.getElementById('signal-pop');
+    if(sigPop&&sigPop.classList.contains('open')){e.preventDefault();sigPop.classList.remove('open');const btn=document.getElementById('signal-main');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+  }
   if(e.key==='Escape'&&intervalState.active){e.preventDefault();clearScrub();resetInterval();renderBar();renderAttribution();renderTable();renderViewCapsule();syncViewURL();document.getElementById('interval-btn').focus({preventScroll:true});return;}
   if(e.key==='Escape'&&peakState.period){e.preventDefault();closePeakProfile(true);return;}
   if(e.key==='Escape'&&scrubState.period){e.preventDefault();clearScrub('预览已清除',true);return;}
@@ -5710,6 +5817,8 @@ function renderLiveProgress(){
   text('live-progress-cache',(en?'Cache hits (warm) ':'缓存命中 (warm) ')+count(scan.cache_hits)+' · '+(en?'Parsed (cold) ':'本次解析 (cold) ')+count(scan.parsed)+' · '+(en?'Skipped (skip) ':'跳过 (skip) ')+count(scan.skipped));
 }
 function renderLiveChrome(){
+  const liveBar=document.getElementById('live-bar');
+  if(liveBar)liveBar.hidden=!liveConfig.enabled;
   renderLiveProgress();
   const tr=value=>dashboardLanguage==='en'?englishText(value):value;
   const en=dashboardLanguage==='en',notice=document.getElementById('live-prepare');
@@ -5964,6 +6073,7 @@ const COST_TIER_EN = Object.freeze({
   'Standard Paid 文本/图像/视频档（音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.5-flash-lite 计价':'Standard Paid text/image/video tier (audio input $1.00); output price includes thinking tokens; cache storage $1.00 per 1M tokens/hour not counted; deprecated, from 2026-12-01 billed as gemini-3.5-flash-lite',
   'Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计':'Standard Paid text/image/video tier (Legacy preview; audio input $1.00); output price includes thinking tokens; cache storage $1.00 per 1M tokens/hour not counted',
   'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计':'Z.ai international USD rate, not domestic Zhipu pricing; cache write recorded as 0 (cache storage is limited-time free); the price sheet lists only output and reasoning is counted in completion_tokens, billed at the output rate',
+  '官方国际站美元价；缓存写含在未命中输入价内；思考内容按输出计':'Official international USD rate; cache write included in cache-miss input rate; reasoning billed at the output rate',
   'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
 });
 function costReferenceLabel(ref){
@@ -7132,7 +7242,7 @@ function renderCostLedger(){
   if(view.invalidRows>0)chips.push({text:costT('非法数据行','invalid rows')+': '+view.invalidRows});
   const pendingItems=view.pendingCount>0?costPendingItems(view):[];
   const pendingOpen=!!(costState.pendingOpen&&pendingItems.length);
-  const chipsHtml=chips.map(c=>c.pendingToggle?'<button type="button" class="cost-chip cost-chip-toggle" id="cost-pending-toggle" aria-expanded="'+String(pendingOpen)+'" aria-controls="cost-pending-list" title="'+esc(costT('点击展开或收起待定价模型列表','Click to expand or collapse pending pricing models'))+'">'+esc(c.text)+'</button>':'<span class="cost-chip">'+esc(c.text)+'</span>').join('');
+  const chipsHtml=chips.map(c=>c.pendingToggle?'<button type="button" class="cost-chip cost-chip-toggle" id="cost-pending-toggle" aria-expanded="'+String(pendingOpen)+'"'+(pendingOpen?' aria-controls="cost-pending-list"':'')+' title="'+esc(costT('点击展开或收起待定价模型列表','Click to expand or collapse pending pricing models'))+'">'+esc(c.text)+'</button>':'<span class="cost-chip">'+esc(c.text)+'</span>').join('');
   const pendingListHtml=pendingOpen?'<div class="cost-pending-list" id="cost-pending-list" role="region" aria-label="'+esc(costT('待定价模型列表','Models pending pricing'))+'"><div class="cost-pending-head">'+esc(costT('待定价模型明细（按 Token 量降序）','Models pending pricing (sorted by tokens)'))+'</div><ul>'+pendingItems.map(({entry,tokens})=>'<li><span class="cost-pending-model">'+esc(entry.model.model)+'</span> · <span class="cost-pending-source">'+esc(costSourceLabel(entry.model.source))+'</span> · <b class="cost-pending-tokens">'+costGroup(tokens)+' tokens</b></li>').join('')+'</ul></div>':'';
   const notice=costStorageNoticeText();
   const cacheSavingsHtml=costCacheSavingsHtml(view);
@@ -7314,6 +7424,7 @@ function costSaveDraft(){
     if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}
     renderBriefTipsNow();
     renderHud();
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
   });
   toast(saved?costT('单价已保存并生效。','Prices saved and applied.'):costT('保存失败：浏览器存储不可用或已满，本次配置仅内存生效。','Save failed: browser storage unavailable or full; the config applies in-memory only.'));
 }
@@ -7836,32 +7947,58 @@ function digSections(){
 }
 function digRead(){try{return JSON.parse(localStorage.getItem(DIG_KEY)||'{}')||{};}catch(e){return{};}}
 function digWrite(store){try{localStorage.setItem(DIG_KEY,JSON.stringify(store));}catch(e){}}
+function setDeepAnalysisOpen(open,focusBack=false){
+  const deep=document.getElementById('deep-analysis-view');
+  const bento=document.getElementById('bento-view');
+  if(!deep||!bento)return;
+  const wasOpen=document.body.classList.contains('deep-mode');
+  document.body.classList.toggle('deep-mode',!!open);
+  deep.hidden=!open;
+  bento.hidden=!!open;
+  try{sessionStorage.setItem('tk-dig-v1',open?'1':'0');}catch(e){}
+  if(open&&!wasOpen){
+    try{renderInsights(true);}catch(e){}
+    if(typeof placeHud==='function')placeHud();
+    digSections().forEach(sec=>{
+      if(!sec.classList.contains('dig-collapsed')){
+        const name=sec.dataset&&sec.dataset.lazy;
+        if(name){lazyState[name]=Object.assign({},lazyState[name],{visible:true});if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);}
+      }
+    });
+  }else if(!open&&wasOpen){
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+    if(focusBack)document.getElementById('open-deep-analysis-btn')?.focus();
+  }
+}
 function digApply(id,collapsed){
   const sec=document.getElementById(id);if(!sec)return;
   sec.classList.toggle('dig-collapsed',collapsed);
+  const btn=sec.querySelector('.dig-h2 > .dig-toggle');
   const h2=sec.querySelector('.dig-h2');
-  if(h2){
+  if(btn){
+    btn.setAttribute('aria-expanded',collapsed?'false':'true');
+    const chev=btn.querySelector('.dig-chev');
+    if(chev)chev.textContent=collapsed?'▸':'▾';
+  }else if(h2){
     h2.setAttribute('aria-expanded',collapsed?'false':'true');
     const chev=h2.querySelector('.dig-chev');
     if(chev)chev.textContent=collapsed?'▸':'▾';
   }
 }
 function digRefreshSized(section){
-  // Sections that were display:none have no layout yet; charts sized from
-  // clientWidth (activity calendar, pace race, share stream) must re-render
-  // after the section becomes visible, otherwise they stay at their initial
-  // zero-width position.
   if(!section)return;
   const sized=['section-overview','section-daily-models','section-rhythm'];
   if(!sized.includes(section.id))return;
-  try{if(typeof renderInsights==='function')renderInsights();}catch(e){}
+  try{if(typeof renderInsights==='function')renderInsights(true);}catch(e){}
 }
 function digOpen(id){
+  setDeepAnalysisOpen(true);
   const sec=document.getElementById(id);
   if(sec&&sec.classList.contains('dig-collapsed')){
     const store=digRead();store[id]='open';digWrite(store);
     digApply(id,false);
-    // The lazy renderer reacts to visibility; nudge it so the section fills.
+  }
+  if(sec){
     const name=sec.dataset&&sec.dataset.lazy;
     if(name){lazyState[name]=Object.assign({},lazyState[name],{visible:true});if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);}
     digRefreshSized(sec);
@@ -7879,11 +8016,19 @@ function digToggle(id){
   }
 }
 function setDigAll(open){
+  if(open)setDeepAnalysisOpen(true);
   const store=digRead();
   digSections().forEach(sec=>{
     store[sec.id]=open?'open':'closed';
     digApply(sec.id,!open);
-    if(open)digRefreshSized(sec);
+    if(open){
+      const name=sec.dataset&&sec.dataset.lazy;
+      if(name&&(name==='badges'||name==='cost'||lazyState[name]?.visible)){
+        lazyState[name]=Object.assign({},lazyState[name],{visible:true});
+        if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);
+      }
+      digRefreshSized(sec);
+    }
   });
   digWrite(store);
 }
@@ -7895,16 +8040,27 @@ function initDigCollapse(){
     head.classList.add('dig-head-row');
     const h2=head.tagName==='H2'?head:head.querySelector('h2');
     if(!h2)return;
-    if(!h2.querySelector('.dig-chev')){
+    h2.classList.add('dig-h2');
+    h2.removeAttribute('role');
+    h2.removeAttribute('tabindex');
+    if(!h2.querySelector(':scope > .dig-toggle')){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='dig-toggle';
       const chev=document.createElement('span');
       chev.className='dig-chev';chev.setAttribute('aria-hidden','true');
-      h2.prepend(chev);
+      const label=document.createElement('span');
+      label.className='dig-label';
+      if(h2.hasAttribute('data-i18n-key')){
+        label.setAttribute('data-i18n-key',h2.getAttribute('data-i18n-key'));
+        h2.removeAttribute('data-i18n-key');
+      }
+      while(h2.firstChild){label.appendChild(h2.firstChild);}
+      btn.appendChild(chev);
+      btn.appendChild(label);
+      h2.appendChild(btn);
+      btn.addEventListener('click',()=>digToggle(sec.id));
     }
-    h2.classList.add('dig-h2');
-    h2.setAttribute('role','button');
-    h2.tabIndex=0;
-    h2.addEventListener('click',()=>digToggle(sec.id));
-    h2.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();digToggle(sec.id);}});
     const store=digRead();
     digApply(sec.id,store[sec.id]!=='open'); // default: collapsed
   });
@@ -7920,5 +8076,5 @@ bindSignalLens();
 applyMods();
 renderSourceToggles();
 initLazyRendering();
-if(livePrepare){themeVisualsReady=true;applyLiveShell(true);}else{restoringView=true;restoreViewFromURL();invalidateDerived();renderFilters();renderCaliberNotes();render();syncAuxViewFromState();themeVisualsReady=true;restoringView=false;syncViewURL();}
+if(livePrepare){themeVisualsReady=true;applyLiveShell(true);}else{restoringView=true;restoreViewFromURL();let _deepSess=false;try{_deepSess=sessionStorage.getItem('tk-dig-v1')==='1';}catch(e){}if(_deepSess||/^#(section-|ach=)/.test(location.hash||''))setDeepAnalysisOpen(true);invalidateDerived();renderFilters();renderCaliberNotes();render();syncAuxViewFromState();themeVisualsReady=true;restoringView=false;syncViewURL();}
 initLiveDashboard();

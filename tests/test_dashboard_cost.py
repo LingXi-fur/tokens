@@ -881,6 +881,7 @@ class DashboardCostTests(unittest.TestCase):
         self.seed_prices(page, self.full_config())
         self.open_ledger(page)
         self.assertIn("估算总费用", page.locator(".cost-hero-label").inner_text())
+        page.click("#mods-btn")
         page.click("#lang-btn")
         page.wait_for_function(
             "() => document.querySelector('.cost-hero-label').textContent.includes('Estimated total cost')"
@@ -890,6 +891,7 @@ class DashboardCostTests(unittest.TestCase):
         page.wait_for_function(
             "() => document.querySelector('.cost-hero-label').textContent.includes('估算总费用')"
         )
+        page.keyboard.press("Escape")
         self.assertNoErrors(page_errors, console_errors)
         context.close()
 

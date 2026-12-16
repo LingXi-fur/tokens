@@ -554,7 +554,7 @@ def _save_antigravity_cache(windows, observed_ts):
     )
 
 
-def collect_antigravity_quota(now, use_cache=True):
+def collect_antigravity_quota(now, use_cache=True, save_cache=True):
     """Query local ``agy usage`` CLI if installed and enabled, with <=3s timeout and cache."""
     if _cli_disabled():
         return {
@@ -650,7 +650,8 @@ def collect_antigravity_quota(now, use_cache=True):
             "cached": False,
         }
     now_ts = now.timestamp()
-    _save_antigravity_cache(windows, now_ts)
+    if save_cache:
+        _save_antigravity_cache(windows, now_ts)
     return {
         "kind": "official",
         "available": True,
