@@ -1201,12 +1201,47 @@ def _parse_line_argv(argv):
     return port, fmt, resolved_lang, as_json, stdin_session
 
 
+def _line_lang_hint(argv):
+    value = None
+    for i, tok in enumerate(argv):
+        if tok == "--lang" and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif tok.startswith("--lang="):
+            value = tok.split("=", 1)[1]
+    return "zh" if isinstance(value, str) and value.strip().lower().startswith("zh") else "en"
+
+
+def _line_error_text(message, lang):
+    if lang != "zh":
+        return message
+    patterns = (
+        (r"^unrecognized argument for line: (.+)$", "无法识别的参数：\\1"),
+        (r"^--port requires an argument$", "--port 缺少参数值"),
+        (r"^--format requires an argument$", "--format 缺少参数值"),
+        (r"^--lang requires an argument$", "--lang 缺少参数值"),
+        (r"^invalid --port value: (.+)$", "--port 的值 \\1 无效；应为 0 到 65535 之间的整数"),
+        (r"^--port must be between 0 and 65535$", "--port 必须在 0 到 65535 之间"),
+        (r"^unsupported language: (.+)$", "不支持的语言：\\1"),
+        (r"^unmatched '\{' in --format$", "--format 中有未配对的 '{'"),
+        (r"^unmatched '\}' in --format$", "--format 中有未配对的 '}'"),
+        (r"^unknown --format placeholder '(.+)' \(allowed: (.+)\)$",
+         "--format 占位符 '\\1' 未知（可用：\\2）"),
+    )
+    for pattern, replacement in patterns:
+        match = re.match(pattern, message)
+        if match:
+            return match.expand(replacement)
+    return message
+
+
 def run_cli(argv, *, timeout=DEFAULT_TIMEOUT, stdin=None):
     """Entry point for `tokens line`."""
     try:
         port, fmt, resolved_lang, as_json, stdin_session = _parse_line_argv(argv)
     except ValueError as exc:
-        print(f"tokens line: error: {exc}", file=sys.stderr)
+        lang = _line_lang_hint(argv)
+        prefix = "参数错误：" if lang == "zh" else "error: "
+        print(f"tokens line: {prefix}{_line_error_text(str(exc), lang)}", file=sys.stderr)
         raise SystemExit(2)
 
     session_info = None

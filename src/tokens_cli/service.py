@@ -851,16 +851,23 @@ def service_status(*, label=None, port=None, platform=None, home=None,
 # ---------------------------------------------------------------------------
 
 def _service_port(value):
-    number = int(value)
-    if number < 1 or number > 65535:
-        raise argparse.ArgumentTypeError("must be between 1 and 65535")
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or number < 1 or number > 65535:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer between 1 and 65535 (got {value!r})")
     return number
 
 
 def _positive_float(value):
-    number = float(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    try:
+        number = float(value)
+    except ValueError:
+        number = None
+    if number is None or number != number or number == float("inf") or number < 1:
+        raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
 
 
@@ -868,14 +875,16 @@ def _iso_date(value):
     try:
         return date.fromisoformat(value).isoformat()
     except ValueError:
-        raise argparse.ArgumentTypeError("must use YYYY-MM-DD")
+        raise argparse.ArgumentTypeError(
+            f"expected a date in YYYY-MM-DD format (got {value!r})")
 
 
 def _timezone_name(value):
     try:
         ZoneInfo(value)
     except (ZoneInfoNotFoundError, ValueError, KeyError):
-        raise argparse.ArgumentTypeError(f"unknown IANA timezone: {value}")
+        raise argparse.ArgumentTypeError(
+            f"expected an IANA zone name such as Europe/Berlin (got {value!r})")
     return value
 
 
@@ -900,8 +909,9 @@ def _add_serve_options(subparser):
                            help="output language (en or zh)")
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(
+def build_parser(lang="en"):
+    from .cli import parser_class
+    parser = parser_class(lang)(
         prog="tokens service",
         description="Manage a user-level background service for `tokens serve`.",
     )
@@ -966,7 +976,8 @@ def _strip_service_command(raw_argv):
 
 def run_cli(argv):
     """Entry point for `tokens service <install|uninstall|status|print>`."""
-    parser = build_parser()
+    from .cli import cli_error_language, cli_lang_hint
+    parser = build_parser(cli_error_language(cli_lang_hint(list(argv))))
     service_argv = _strip_service_command(list(argv))
     args = parser.parse_args(service_argv)
     try:
@@ -977,7 +988,7 @@ def run_cli(argv):
     action = args.action
     if action in ("install", "print"):
         if args.since and args.until and args.since > args.until:
-            parser.error("--since must not be after --until")
+            parser.fail("since_after_until", since=args.since, until=args.until)
         try:
             env = parse_env_pairs(args.env)
             plat = detect_platform()

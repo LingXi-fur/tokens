@@ -2665,13 +2665,20 @@ class RelativeDateTests(unittest.TestCase):
                     cli.main(["day", flag, "bad-value"])
                 self.assertEqual(2, caught.exception.code)
                 message = stderr.getvalue()
-                self.assertIn(f"{flag} must be", message)
+                self.assertIn(f"invalid value for {flag}: 'bad-value'; expected", message)
                 for token in (
                     "YYYY-MM-DD", "YYYY-MM", "today", "yesterday", "7d", "2w", "3m",
                     "this-week", "last-week", "this-month", "last-month",
-                    "今天", "昨天", "本周", "上周", "本月", "上月",
                 ):
                     self.assertIn(token, message)
+                # --lang zh lists the Chinese aliases themselves.
+                zh_stderr = io.StringIO()
+                with mock.patch("sys.stderr", zh_stderr), self.assertRaises(SystemExit) as caught_zh:
+                    cli.main(["day", flag, "bad-value", "--lang", "zh"])
+                self.assertEqual(2, caught_zh.exception.code)
+                zh_message = zh_stderr.getvalue()
+                for token in ("今天", "昨天", "本周", "上周", "本月", "上月", "应为"):
+                    self.assertIn(token, zh_message)
 
     def test_help_and_docs_describe_relative_dates(self):
         help_text = cli.build_parser().format_help()
@@ -3758,6 +3765,137 @@ class TopCliTests(unittest.TestCase):
                 self.assertIn("<code>top</code>", text)
                 self.assertIn("<code>--limit N</code>", text)
                 self.assertIn("tokens top", text)
+
+
+class BadInputCliTests(unittest.TestCase):
+    """Bad CLI input: exit 2, one clear localized line, no traceback/usage dump."""
+
+    def run_bad(self, argv):
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch("tokens_cli.cli.readers.read_all",
+                        side_effect=AssertionError("logs must not be read for bad input")), \
+                mock.patch("sys.stderr", err), mock.patch("sys.stdout", out):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(argv)
+        self.assertEqual(2, caught.exception.code, err.getvalue())
+        lines = [line for line in err.getvalue().strip().splitlines() if line.strip()]
+        self.assertEqual(1, len(lines), err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("usage:", lines[0].lower())
+        return lines[0]
+
+    def test_invalid_date_names_flag_value_and_format(self):
+        for flag in ("--since", "--until"):
+            with self.subTest(flag=flag):
+                line = self.run_bad(["day", flag, "2026-13-40"])
+                self.assertTrue(line.startswith("tokens: error:"), line)
+                self.assertIn(flag, line)
+                self.assertIn("2026-13-40", line)
+                self.assertIn("YYYY-MM-DD", line)
+                zh = self.run_bad(["day", flag, "2026-13-40", "--lang", "zh"])
+                self.assertTrue(zh.startswith("tokens: 参数错误："), zh)
+                self.assertIn(flag, zh)
+                self.assertIn("2026-13-40", zh)
+                self.assertIn("应为", zh)
+
+    def test_since_after_until_is_reported_with_dates(self):
+        line = self.run_bad(["day", "--since", "2026-12-10", "--until", "2026-12-01"])
+        self.assertIn("--since must not be after --until", line)
+        self.assertIn("2026-12-10", line)
+        zh = self.run_bad(["day", "--since", "2026-12-10", "--until", "2026-12-01", "--lang", "zh"])
+        self.assertIn("--since", zh)
+        self.assertIn("不能晚于", zh)
+
+    def test_bad_source_lists_allowed_values(self):
+        line = self.run_bad(["day", "--source", "nope"])
+        self.assertIn("--source", line)
+        self.assertIn("'nope'", line)
+        self.assertIn("antigravity", line)
+        self.assertIn("opencode", line)
+        zh = self.run_bad(["day", "--source", "nope", "--lang", "zh"])
+        self.assertIn("--source 的值 'nope' 无效", zh)
+        self.assertIn("可选值", zh)
+
+    def test_numeric_options_reject_bad_values(self):
+        cases = [
+            ("--days", "-1"), ("--days", "abc"), ("--days", "999999999999"),
+            ("--weeks", "0"), ("--months", "abc"), ("--limit", "0"),
+            ("--interval", "0"), ("--interval", "inf"), ("--port", "70000"), ("--port", "abc"),
+        ]
+        for flag, value in cases:
+            command = "top" if flag == "--limit" else ("serve" if flag in ("--interval", "--port") else "day")
+            with self.subTest(flag=flag, value=value):
+                line = self.run_bad([command, flag, value])
+                self.assertIn(flag, line)
+                self.assertIn(repr(value), line)
+                self.assertIn("expected", line)
+                zh = self.run_bad([command, flag, value, "--lang", "zh"])
+                self.assertIn(f"{flag} 的值 {repr(value)} 无效", zh)
+                self.assertIn("应为", zh)
+
+    def test_bad_timezone_shows_an_iana_example(self):
+        line = self.run_bad(["day", "--timezone", "Mars/Base"])
+        self.assertIn("--timezone", line)
+        self.assertIn("Mars/Base", line)
+        self.assertIn("Europe/Berlin", line)
+        zh = self.run_bad(["day", "--timezone", "Mars/Base", "--lang", "zh"])
+        self.assertIn("IANA 时区", zh)
+
+    def test_conflicting_and_foreign_options(self):
+        cases = [
+            (["export", "--csv", "--jsonl"], "--csv and --jsonl cannot be used together",
+             "--csv 和 --jsonl 不能同时使用"),
+            (["day", "--kind", "daily"], "--kind requires export mode", "--kind 只能用于 export 模式"),
+            (["day", "--models"], "--models requires doctor mode", "--models 只能用于 doctor 模式"),
+            (["day", "--format", "{cost}"], "--format requires line mode", "--format 只能用于 line 模式"),
+            (["day", "--no-bom"], "--no-bom requires export mode", "--no-bom 只能用于 export 模式"),
+        ]
+        for argv, en_text, zh_text in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(en_text, self.run_bad(argv).split("error: ", 1)[1])
+                self.assertEqual(zh_text, self.run_bad([*argv, "--lang", "zh"]).split("参数错误：", 1)[1])
+
+    def test_unrecognized_argument_and_missing_value(self):
+        line = self.run_bad(["day", "--bogus"])
+        self.assertIn("unrecognized argument: --bogus", line)
+        zh = self.run_bad(["day", "--bogus", "--lang", "zh"])
+        self.assertIn("无法识别的参数：--bogus", zh)
+        missing = self.run_bad(["day", "--since"])
+        self.assertEqual("missing value for --since", missing.split("error: ", 1)[1])
+        missing_zh = self.run_bad(["day", "--since", "--lang", "zh"])
+        self.assertIn("--since 缺少参数值", missing_zh)
+
+    def test_unknown_subcommand_is_one_localized_line(self):
+        line = self.run_bad(["bogus"])
+        self.assertIn("unknown command 'bogus'", line)
+        self.assertIn("doctor", line)
+        zh = self.run_bad(["bogus", "--lang", "zh"])
+        self.assertIn("未知的子命令 'bogus'", zh)
+
+    def test_line_and_service_errors_follow_lang(self):
+        line = self.run_bad(["line", "--days", "abc", "--lang", "zh"])
+        self.assertTrue(line.startswith("tokens line: 参数错误："), line)
+        self.assertIn("--days", line)
+        port = self.run_bad(["line", "--port", "abc", "--lang", "zh"])
+        self.assertIn("--port", port)
+        self.assertIn("无效", port)
+        service = self.run_bad(["service", "install", "--timezone", "Mars/Base", "--lang", "zh"])
+        self.assertTrue(service.startswith("tokens service install: 参数错误："), service)
+        self.assertIn("--timezone", service)
+        self.assertIn("IANA", service)
+        svc_order = self.run_bad(["service", "install", "--since", "2026-12-10",
+                                  "--until", "2026-12-01", "--lang", "zh"])
+        self.assertIn("不能晚于", svc_order)
+        svc_inf = self.run_bad(["service", "install", "--interval", "inf"])
+        self.assertIn("--interval", svc_inf)
+        self.assertIn("'inf'", svc_inf)
+
+    def test_invalid_env_lang_reports_env_var_and_value(self):
+        with mock.patch.dict("os.environ", {"TOKENS_LANG": "fr"}, clear=False):
+            line = self.run_bad(["day"])
+        self.assertIn("TOKENS_LANG", line)
+        self.assertIn("'fr'", line)
+        self.assertNotIn("None", line)
 
 
 if __name__ == "__main__":
