@@ -213,6 +213,34 @@ class GeminiBillingTests(unittest.TestCase):
         self.assertEqual([0, 0, 0, 0, 0], billing["parts"])
         self.assertIn("cache_exceeds_input", billing["reasons"])
 
+    def test_hypothetical_exclusive_input_format_never_overcounts(self):
+        # Even if a non-standard/hypothetical log stored input excluding cached
+        # (total = input + output + cached + thoughts + tool), conservation
+        # rejects it as uncertain instead of double-counting or misattributing.
+        for label, tokens, expected_reasons in (
+            (
+                "exclusive_cached_le_input",
+                {"input": 10, "output": 20, "cached": 5, "thoughts": 8,
+                 "tool": 0, "total": 43},
+                {"total_mismatch"},
+            ),
+            (
+                "exclusive_cached_gt_input",
+                {"input": 10, "output": 20, "cached": 15, "thoughts": 8,
+                 "tool": 0, "total": 53},
+                {"cache_exceeds_input", "total_mismatch"},
+            ),
+        ):
+            with self.subTest(case=label):
+                record = self._parse(tokens)
+                billing = record["billing"]
+                self.assertTrue(billing["uncertain"])
+                self.assertEqual([0, 0, 0, 0, 0], billing["parts"])
+                self.assertTrue(expected_reasons.issubset(set(billing["reasons"])))
+                parts, uncertain = readers.billing_view(record)
+                self.assertTrue(uncertain)
+                self.assertEqual([0, 0, 0, 0, 0], parts)
+
     def test_tool_tokens_make_whole_record_uncertain(self):
         record = self._parse({"input": 15, "output": 20, "cached": 5,
                               "thoughts": 8, "tool": 3, "total": 46})
