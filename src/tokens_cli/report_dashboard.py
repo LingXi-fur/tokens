@@ -45,7 +45,7 @@ def _read_asset(name):
 def _dashboard_template():
     # 纯核心必须先于 dashboard.js 内联；bento_main.js 挂载在 dashboard.js 之后；资产保持 classic script 与离线自包含。
     script = "\n;\n".join(_read_asset(name) for name in (
-        "cost_core.js", "calendar_core.js", "budget_core.js", "credit_core.js", "subscription_core.js", "period_core.js", "insight_core.js", "dashboard.js", "bento_main.js",
+        "cost_core.js", "calendar_core.js", "budget_core.js", "credit_core.js", "subscription_core.js", "period_core.js", "insight_core.js", "terrain_core.js", "dashboard.js", "bento_main.js",
     ))
     if "</script" in script:
         raise ValueError("dashboard script assets must not contain '</script'")
