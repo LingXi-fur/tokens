@@ -35,8 +35,10 @@ CLAUDE_QUOTA_CACHE_SCHEMA = 1
 _CLAUDE_RATE_LIMIT_WINDOWS = ("five_hour", "seven_day")
 FORMAT_FIELDS = frozenset({
     "cost", "session_cost", "tokens", "top", "top_share", "delta", "age", "unpriced",
+    "quota",
 })
 UNPRICED_MIN_SHARE = 0.05
+CLAUDE_QUOTA_WARN_PERCENT = 80.0
 SHORT_SOURCE_LABELS = {
     "claude": "Claude",
     "gemini": "Gemini",
@@ -644,6 +646,66 @@ def save_claude_quota_cache(rate_limits, *, observed_at=None, cache_dir=None):
         return False
 
 
+def _stdin_claude_quota_cache(rate_limits, now_dt):
+    """Wrap stdin rate_limits in the same shape as claude-quota-v1.json."""
+    if not isinstance(rate_limits, dict):
+        return None
+    observed = now_dt.timestamp()
+    windows = {}
+    for name in _CLAUDE_RATE_LIMIT_WINDOWS:
+        block = rate_limits.get(name)
+        if not isinstance(block, dict):
+            continue
+        windows[name] = {
+            "used_percentage": block.get("used_percentage"),
+            "resets_at": block.get("resets_at"),
+            "observed_at": observed,
+        }
+    if not windows:
+        return None
+    return {"observed_at": observed, "windows": windows}
+
+
+def format_claude_quota(rate_limits=None, *, now=None, cache_dir=None):
+    """Render official Claude quota percentages for ``{quota}``, or ``""``.
+
+    Uses this stdin payload when present, otherwise the small on-disk cache.
+    Freshness/expiry is delegated to quota_official.summarize_claude_official()
+    so ``tokens line`` and ``tokens quota`` cannot disagree.
+    """
+    from . import quota_official
+
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    if isinstance(rate_limits, dict):
+        cache = _stdin_claude_quota_cache(rate_limits, now_dt)
+    else:
+        cache = quota_official.load_claude_official_cache(
+            claude_quota_cache_path(cache_dir=cache_dir))
+    if not cache:
+        return ""
+    windows = quota_official.summarize_claude_official(cache, now_dt)
+    current = {
+        window.get("window_key"): window.get("used_percent")
+        for window in windows
+        if window.get("status") == "current" and window.get("used_percent") is not None
+    }
+    parts = []
+    high = False
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        used = current.get(key)
+        if used is None:
+            continue
+        if used >= CLAUDE_QUOTA_WARN_PERCENT:
+            high = True
+        parts.append(f"{label} {round(used)}%")
+    if not parts:
+        return ""
+    text = " · ".join(parts)
+    return f"⚠ {text}" if high else text
+
+
 def parse_stdin_session(raw):
     """Extract only validated ``session_id``, ``cost.total_cost_usd``, and ``rate_limits``.
 
@@ -970,7 +1032,8 @@ def _render_template(template, values):
     return "".join(parts)
 
 
-def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
+def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None,
+                quota_rate_limits=None, cache_dir=None):
     """Format an /api/line JSON object into a single status-bar line."""
     if not isinstance(data, dict) or data.get("has_snapshot") is False:
         return PLACEHOLDER
@@ -1007,9 +1070,13 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None):
         "delta": _format_delta(delta_val),
         "age": _format_age(age_seconds),
         "unpriced": f"{round(unpriced_share_val * 100)}%" if unpriced_share_val is not None else "—",
+        "quota": "",
     }
 
     if fmt is not None:
+        if "quota" in validate_format_template(fmt):
+            values["quota"] = format_claude_quota(
+                quota_rate_limits, now=now, cache_dir=cache_dir)
         body = _render_template(fmt, values)
     else:
         if session_cost_usd is not None:
@@ -1071,7 +1138,7 @@ _LINE_HELP = {
         "  -h, --help         show this help message and exit\n"
         "  --port PORT        live Dashboard loopback port (default: 8765)\n"
         "  --format TEMPLATE  custom template using {cost} {session_cost} {tokens} "
-        "{top} {top_share} {delta} {age} {unpriced}\n"
+        "{top} {top_share} {delta} {age} {unpriced} {quota}\n"
         "  --lang {en,zh}     output language (default: TOKENS_LANG or system locale)\n"
         "  --stdin-session    read Claude Code statusLine JSON from stdin (50ms timeout)\n"
         "  --json             print raw JSON from /api/line\n\n"
@@ -1088,7 +1155,7 @@ _LINE_HELP = {
         "  -h, --help         显示此帮助信息并退出\n"
         "  --port PORT        实时 Dashboard 本机回环端口（默认 8765）\n"
         "  --format TEMPLATE  自定义模板，可用 {cost} {session_cost} {tokens} "
-        "{top} {top_share} {delta} {age} {unpriced}\n"
+        "{top} {top_share} {delta} {age} {unpriced} {quota}\n"
         "  --lang {en,zh}     输出语言（默认：TOKENS_LANG 或系统 locale）\n"
         "  --stdin-session    从 stdin 读取 Claude Code statusLine JSON（50ms 超时）\n"
         "  --json             输出 /api/line 的原始 JSON\n\n"
@@ -1249,8 +1316,14 @@ def run_cli(argv, *, timeout=DEFAULT_TIMEOUT, stdin=None):
         print(PLACEHOLDER)
         return 0
 
+    quota_rate_limits = (
+        session_info.get("rate_limits") if isinstance(session_info, dict) else None
+    )
     try:
-        text = format_line(data, lang=resolved_lang, fmt=fmt)
+        text = format_line(
+            data, lang=resolved_lang, fmt=fmt,
+            quota_rate_limits=quota_rate_limits,
+        )
     except (KeyError, TypeError, ValueError, AttributeError):
         text = PLACEHOLDER
     print(text)
