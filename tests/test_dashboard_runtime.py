@@ -1676,7 +1676,7 @@ class DashboardRuntimeTests(unittest.TestCase):
                 () => ({
                   dock:[...document.querySelectorAll('.section-links button')]
                     .find(item=>item.dataset.target==='section-delta').textContent.trim(),
-                  title:document.querySelector('#section-delta h2').textContent.trim(),
+                  title:(document.querySelector('#section-delta h2 .dig-label')||document.querySelector('#section-delta h2')).textContent.trim(),
                   window:document.getElementById('delta-window').textContent.trim(),
                   archive:document.querySelector('.ach-archive-k').textContent.trim(),
                   copy:document.getElementById('ach-copy').textContent.trim(),
