@@ -47,6 +47,7 @@ LOGIC_TESTS = (
     "tests.test_crossplatform_paths",
     "tests.test_privacy_canary",
     "tests.test_i18n_parity.PythonI18nParityTests",
+    "tests.test_dashboard_mountain.TerrainCorePureTests",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
@@ -60,6 +61,7 @@ BROWSER_TESTS = (
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
     "tests.test_i18n_parity.DashboardI18nParityTests",
     "tests.test_dashboard_bento_redesign",
+    "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
 )
 TIMEOUTS = {"logic": 900, "browser": 1800}
 # Tests that can only run on one platform. Skipping them elsewhere is expected
