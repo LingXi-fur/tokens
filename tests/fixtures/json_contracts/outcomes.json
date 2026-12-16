@@ -1,0 +1,89 @@
+{
+  "schema": "integer",
+  "range": {
+    "since": "string",
+    "until": "string"
+  },
+  "status": "string",
+  "reasons": {
+    "no_repo": "integer",
+    "unestimated_cost": "integer"
+  },
+  "totals": {
+    "sessions": "integer",
+    "tokens": "integer",
+    "cost": "number",
+    "commits": "integer",
+    "no_session_commits": "integer",
+    "sessions_without_commits": "integer",
+    "no_repo_sessions": "integer",
+    "added": "integer",
+    "deleted": "integer",
+    "files": "integer",
+    "surviving": "integer",
+    "settled_cost": "number",
+    "rework_tax": "number",
+    "retained_per_dollar": "number",
+    "retained_per_dollar_settled": "number",
+    "cost_per_commit": "number"
+  },
+  "days": [],
+  "projects": [
+    {
+      "repo": "boolean",
+      "sessions": "integer",
+      "commits": "integer",
+      "tokens": "integer",
+      "cost": "number",
+      "added": "integer",
+      "deleted": "integer",
+      "surviving": "integer",
+      "rework_tax": "number",
+      "project": "string"
+    }
+  ],
+  "models": [
+    {
+      "sessions": "integer",
+      "commits": "number",
+      "tokens": "integer",
+      "cost": "number",
+      "settled_cost": "number",
+      "added": "number",
+      "surviving": "number",
+      "pending_added": "number",
+      "rework_tax": "number",
+      "retained_per_dollar": "number",
+      "low_sample": "boolean",
+      "model": "string",
+      "aliases": []
+    }
+  ],
+  "sources": [
+    {
+      "sessions": "integer",
+      "commits": "number",
+      "tokens": "integer",
+      "cost": "number",
+      "settled_cost": "number",
+      "added": "number",
+      "surviving": "number",
+      "pending_added": "number",
+      "rework_tax": "number",
+      "retained_per_dollar": "number",
+      "low_sample": "boolean",
+      "source": "string"
+    }
+  ],
+  "tasks": "null",
+  "no_commit_sessions": [],
+  "no_repo_sessions": [
+    {
+      "session": "string",
+      "project": "string",
+      "cost": "number",
+      "tokens": "integer",
+      "duration_min": "integer"
+    }
+  ]
+}

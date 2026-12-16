@@ -42,6 +42,7 @@ LOGIC_TESTS = (
     "tests.test_release_contracts", "tests.test_report_term_sorting",
     "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle",
     "tests.test_audit_opencode",
+    "tests.test_json_contracts",
     "tests.test_compare_outputs",
     "tests.test_cross_platform_paths",
     "tests.test_crossplatform_paths",
