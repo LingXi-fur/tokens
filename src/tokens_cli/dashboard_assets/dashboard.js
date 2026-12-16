@@ -1321,7 +1321,8 @@ function renderIntervalUI(){
   const button=document.getElementById('interval-btn');button.classList.toggle('on',intervalState.active);button.setAttribute('aria-pressed',String(intervalState.active));
   document.getElementById('interval-guide').hidden=!intervalState.active;
   document.getElementById('interval-prompt').textContent=intervalPrompt();
-  document.getElementById('delta-title').textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
+  const deltaTitle=document.querySelector('#delta-title .dig-label')||document.getElementById('delta-title');
+  if(deltaTitle)deltaTitle.textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
 }
 
 function attributionScope(pair){
@@ -8047,8 +8048,15 @@ function initDigCollapse(){
       btn.className='dig-toggle';
       const chev=document.createElement('span');
       chev.className='dig-chev';chev.setAttribute('aria-hidden','true');
+      const label=document.createElement('span');
+      label.className='dig-label';
+      if(h2.hasAttribute('data-i18n-key')){
+        label.setAttribute('data-i18n-key',h2.getAttribute('data-i18n-key'));
+        h2.removeAttribute('data-i18n-key');
+      }
+      while(h2.firstChild){label.appendChild(h2.firstChild);}
       btn.appendChild(chev);
-      while(h2.firstChild){btn.appendChild(h2.firstChild);}
+      btn.appendChild(label);
       h2.appendChild(btn);
       btn.addEventListener('click',()=>digToggle(sec.id));
     }

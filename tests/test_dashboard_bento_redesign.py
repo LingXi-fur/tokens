@@ -425,18 +425,30 @@ class DashboardBentoRedesignTests(unittest.TestCase):
                 page.locator("#bento-hero-value").inner_text().strip(), hero_before
             )
 
-            # Enter Deep Analysis and verify h2 > button.dig-toggle (#77 #6) and back button
+            # Enter Deep Analysis and verify ALL h2 > button.dig-toggle (#77 #6),
+            # including i18n-keyed #section-daily-models and dynamically titled #section-delta
             page.click("#open-deep-analysis-btn")
             deep_state = page.evaluate(
-                """() => ({
-                    bentoHidden: document.getElementById('bento-view').hidden,
-                    deepVisible: !document.getElementById('deep-analysis-view').hidden,
-                    digBtnInsideH2: !!document.querySelector('#section-trend h2 > button.dig-toggle'),
-                })"""
+                """() => {
+                    const h2s = [...document.querySelectorAll('.dig-h2')];
+                    return {
+                        bentoHidden: document.getElementById('bento-view').hidden,
+                        deepVisible: !document.getElementById('deep-analysis-view').hidden,
+                        digBtnInsideH2: !!document.querySelector('#section-trend h2 > button.dig-toggle'),
+                        digCount: h2s.length,
+                        missingToggleIds: h2s
+                            .filter(h => !h.querySelector(':scope > button.dig-toggle[aria-expanded]'))
+                            .map(h => h.closest('section')?.id || ''),
+                        anyH2RoleButton: h2s.some(h => h.getAttribute('role') === 'button'),
+                    };
+                }"""
             )
             self.assertTrue(deep_state["bentoHidden"])
             self.assertTrue(deep_state["deepVisible"])
             self.assertTrue(deep_state["digBtnInsideH2"])
+            self.assertGreaterEqual(deep_state["digCount"], 10)
+            self.assertEqual(deep_state["missingToggleIds"], [])
+            self.assertFalse(deep_state["anyH2RoleButton"])
 
             page.click("#close-deep-analysis-btn")
             self.assertFalse(
