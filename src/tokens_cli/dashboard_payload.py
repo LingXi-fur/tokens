@@ -249,7 +249,11 @@ def _flow_add(buckets, left, right, total):
 
 def _reuse_parts(source, total, input_value, output_value, cache_read, cache_write):
     total = max(0, total)
-    fresh_input = max(0, input_value - cache_read) if source == "codex" else max(0, input_value)
+    fresh_input = (
+        max(0, input_value - cache_read)
+        if source in ("codex", "gemini")
+        else max(0, input_value)
+    )
     candidates = [fresh_input, max(0, output_value), max(0, cache_read), max(0, cache_write)]
     parts = []
     remaining = total

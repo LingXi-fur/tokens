@@ -11,62 +11,113 @@ try{var l=localStorage.getItem('tk-lang');if(l==='zh')document.documentElement.l
 <script>/* 首帧前即进入准备态，避免 JS 渲染前闪现伪造的 0 值。 */
 try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProperty.call(__l,'has_snapshot')&&!__l.has_snapshot;if(__p)document.body.setAttribute('data-live','prepare');}catch(e){}
 </script>
+<a class="skip-link" href="#main">跳至主内容</a>
 <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
 <div class=wrap>
 
-<header>
-  <div class=brand>
-    <div class=logo id=logo role=button tabindex=0 aria-label="点我有惊喜" title="点我">Tk</div>
-    <div>
-      <h1>Token 用量</h1>
-      <div class=sub id=meta></div>
-      <details class=snapshot-details><summary data-i18n-key="Snapshot details">快照说明</summary><p class=sub id=snapshot-detail data-i18n-skip></p><p class=sub id=source-boundary data-i18n-skip></p></details>
-      <div class=sub id=source-coverage data-i18n-skip></div>
+<header class="topbar" id="bento-topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <button type="button" class="logo" id="logo" aria-label="点我有惊喜" title="点我">Tk</button>
+      <div class="brand-text">
+        <h1 class="brand-title">Tokens</h1>
+        <span class="brand-meta num" id="bento-brand-meta" data-i18n-skip></span>
+      </div>
     </div>
-  </div>
-  <div class=head-tools>
-    <div class="seg live-beacon static" id=live-beacon role=status aria-live=polite aria-atomic=true data-i18n-skip title="静态离线快照"><span class=led></span><span id=live-text>静态快照</span><span class=live-checked id=live-checked hidden></span></div>
-    <select class=live-refresh id=live-refresh hidden aria-label="实时刷新频率；后台按固定间隔扫描，暂停仅停止本页轮询" title="实时刷新频率；后台按固定间隔扫描，暂停仅停止本页轮询"><option value=60>刷新 · 1 分钟</option><option value=300 selected>刷新 · 5 分钟</option><option value=900>刷新 · 15 分钟</option><option value=1800>刷新 · 30 分钟</option><option value=0>刷新 · 暂停</option></select>
-    <button class=langbtn id=lang-btn type=button data-i18n-skip aria-label="切换语言" title="切换到中文">中文</button>
-    <button class="seg freshness-beacon" id=freshness-beacon type=button title="查看数据可信度"><span class=led></span><span id=freshness-text>数据体检 —</span></button>
-    <button class="seg status-pulse" id=status-pulse type=button title="用量状态计算中"><span class=led></span><span id=status-text>状态 —</span></button>
-    <div class=seg id=source-pill><span class=led></span><span id=source-txt>—</span></div>
-    <button class="seg hidden-sources-pill" id=hidden-sources-pill type=button hidden data-i18n-skip title="点击恢复显示全部工具"></button>
-    <button class=themebtn id=theme-btn aria-label="切换主题" title="主题：自动"></button>
-    <select class=motion-select id=motion-select aria-label="环境动效强度" title="环境动效强度"><option value=auto>动效 · 自动</option><option value=full>动效 · 完整</option><option value=low>动效 · 克制</option><option value=off>动效 · 关闭</option></select>
-    <div class=pop style=position:relative>
-      <button class=themebtn id=mods-btn aria-label="模块开关" aria-controls=mods-pop aria-expanded=false title="模块开关">⚙</button>
-      <div class=popover id=mods-pop>
-        <h3>显示模块</h3>
-        <div class=mrow><label><input type=checkbox data-mod=cost checked>费用账本</label><span class="switch on" aria-hidden=true data-sw=cost></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=block checked>5h 计费块</label><span class="switch on" aria-hidden=true data-sw=block></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=rhythm checked>作息织锦</label><span class="switch on" aria-hidden=true data-sw=rhythm></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=modes checked>工作模式图鉴</label><span class="switch on" aria-hidden=true data-sw=modes></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=provenance checked>数据可信度</label><span class="switch on" aria-hidden=true data-sw=provenance></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=project checked>项目透镜</label><span class="switch on" aria-hidden=true data-sw=project></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=reuse checked>复用之河</label><span class="switch on" aria-hidden=true data-sw=reuse></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=flow checked>用量去向</label><span class="switch on" aria-hidden=true data-sw=flow></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=value checked>模型对比</label><span class="switch on" aria-hidden=true data-sw=value></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=tasks checked>任务成本</label><span class="switch on" aria-hidden=true data-sw=tasks></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=almanac checked>Token 年鉴</label><span class="switch on" aria-hidden=true data-sw=almanac></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=badges checked>成就徽章</label><span class="switch on" aria-hidden=true data-sw=badges></span></div>
-        <div class=mrow><label><input type=checkbox data-mod=top checked>Top 榜</label><span class="switch on" aria-hidden=true data-sw=top></span></div>
-        <div class=pop-section id=sources-section hidden>
-          <h3 id=sources-heading>显示的工具</h3>
-          <div id=sources-list role=group aria-labelledby=sources-heading data-i18n-skip></div>
+
+    <div class="topbar-controls">
+      <!-- 控件 1：时间范围分段 -->
+      <div class="segmented" id="bento-range-seg" role="group" aria-label="统计时间范围" data-i18n-skip>
+        <div class="segmented-thumb" id="bento-range-thumb" aria-hidden="true"></div>
+        <button type="button" data-range="today" aria-pressed="false">今日</button>
+        <button type="button" data-range="7d" aria-pressed="true">7 天</button>
+        <button type="button" data-range="30d" aria-pressed="false">30 天</button>
+        <button type="button" data-range="all" aria-pressed="false">全部</button>
+      </div>
+
+      <!-- 控件 2：主题切换（暗色 / 柔和浅色 / 跟随系统） -->
+      <button type="button" class="ctrl-btn" id=theme-btn aria-label="切换主题" title="主题：暗色" data-i18n-skip>
+        <svg id="theme-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+        <span class="btn-label-hide" id="theme-label">暗色</span>
+      </button>
+
+      <!-- 控件 3：设置弹窗（收敛语言、工具开关、深度分析、价格/预算/额度与模块设置） -->
+      <div class="pop-wrap">
+        <button type="button" class="ctrl-btn" id=mods-btn aria-label="设置与模块开关" aria-controls="mods-pop" aria-expanded="false" title="设置与模块开关">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><circle cx="5.5" cy="4.5" r="1.5" fill="var(--bg-surface-alt)"/>
+            <line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/><circle cx="10.5" cy="11.5" r="1.5" fill="var(--bg-surface-alt)"/>
+          </svg>
+          <span class="btn-label-hide">设置</span>
+        </button>
+
+        <div class="popover" id=mods-pop role="dialog" aria-labelledby="mods-pop-title">
+          <div class="pop-title" id="mods-pop-title">显示设置</div>
+
+          <div class="pop-row">
+            <div><span>界面语言</span><small>切换中英文</small></div>
+            <button class="ctrl-btn ctrl-sm" id=lang-btn type=button data-i18n-skip aria-label="切换语言" title="Switch language">English</button>
+          </div>
+
+          <div class="pop-row" data-i18n-skip>
+            <div><span id="bento-inactive-label">显示不常用工具</span><small id="bento-inactive-sub">近 7 天无用量工具</small></div>
+            <button type="button" class="switch-btn" id="bento-inactive-switch" role="switch" aria-checked="false" aria-label="显示近 7 天无用量工具"><span class="switch-knob"></span></button>
+          </div>
+
+          <div class="pop-row" data-i18n-skip>
+            <div><span id="pop-deep-label">深度分析与数据体检</span><small id="pop-deep-sub">归因 · 热力图 · 项目 · ATB 任务</small></div>
+            <button type="button" class="ctrl-btn ctrl-sm" id="pop-deep-btn">打开</button>
+          </div>
+
+          <div class="pop-row" style="flex-direction:column;align-items:stretch;gap:6px">
+            <span>单价、预算与额度</span>
+            <div class="pop-quick-actions">
+              <button type="button" class="ctrl-btn ctrl-sm" id="pop-price-btn">设置单价</button>
+              <button type="button" class="ctrl-btn ctrl-sm" id="pop-budget-btn">设置预算</button>
+              <button type="button" class="ctrl-btn ctrl-sm" id="pop-credit-btn">添加额度</button>
+            </div>
+          </div>
+
+          <div class="pop-row" style="flex-direction:column;align-items:stretch;gap:6px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <span>环境动效</span>
+              <select class="motion-select" id=motion-select aria-label="环境动效强度" title="环境动效强度"><option value="auto">动效 · 自动</option><option value="full">动效 · 完整</option><option value="low">动效 · 克制</option><option value="off">动效 · 关闭</option></select>
+            </div>
+            <p class="pop-motion-note" id="motion-system-note" hidden data-i18n-skip></p>
+          </div>
+
+          <div class="pop-section" id="sources-section" hidden>
+            <div class="pop-title-inline" id="sources-heading">显示的工具</div>
+            <div id="sources-list" role="group" aria-labelledby="sources-heading" data-i18n-skip></div>
+          </div>
+
+          <details class="pop-advanced" id="mods-advanced">
+            <summary>显示模块</summary>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=cost checked><span>费用账本</span><span class="switch on" aria-hidden="true" data-sw="cost"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=block checked><span>5h 计费块</span><span class="switch on" aria-hidden="true" data-sw="block"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=rhythm checked><span>作息织锦</span><span class="switch on" aria-hidden="true" data-sw="rhythm"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=modes checked><span>工作模式图鉴</span><span class="switch on" aria-hidden="true" data-sw="modes"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=provenance checked><span>数据可信度</span><span class="switch on" aria-hidden="true" data-sw="provenance"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=project checked><span>项目透镜</span><span class="switch on" aria-hidden="true" data-sw="project"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=reuse checked><span>复用之河</span><span class="switch on" aria-hidden="true" data-sw="reuse"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=flow checked><span>用量去向</span><span class="switch on" aria-hidden="true" data-sw="flow"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=value checked><span>模型对比</span><span class="switch on" aria-hidden="true" data-sw="value"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=tasks checked><span>任务成本</span><span class="switch on" aria-hidden="true" data-sw="tasks"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=almanac checked><span>Token 年鉴</span><span class="switch on" aria-hidden="true" data-sw="almanac"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=badges checked><span>成就徽章</span><span class="switch on" aria-hidden="true" data-sw="badges"></span></label></div>
+            <div class="mrow"><label><input type="checkbox" role="switch" data-mod=top checked><span>Top 榜</span><span class="switch on" aria-hidden="true" data-sw="top"></span></label></div>
+          </details>
         </div>
       </div>
     </div>
   </div>
 </header>
-<section class="card brief" id=section-brief data-i18n-skip>
- <div class=brief-head><div class=brief-k id=brief-k>BRIEF · 今日简报</div><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div>
- <p class=brief-line id=brief-line aria-live=polite></p>
- <p class=brief-status id=brief-status hidden></p>
- <div class=brief-cards id=brief-cards></div>
- <div class=brief-tips id=brief-tips hidden></div>
-</section>
 
+<main id="main" class="page">
+<div class="live-bar" id="live-bar" hidden>
+  <div class="seg live-beacon static" id=live-beacon role="status" aria-live="polite" aria-atomic="true" data-i18n-skip title="静态离线快照"><span class="led"></span><span id="live-text">静态快照</span><span class="live-checked" id="live-checked" hidden></span></div>
+  <select class="live-refresh" id=live-refresh hidden aria-label="实时刷新频率；后台按固定间隔扫描，暂停仅停止本页轮询" title="实时刷新频率；后台按固定间隔扫描，暂停仅停止本页轮询"><option value="60">刷新 · 1 分钟</option><option value="300" selected>刷新 · 5 分钟</option><option value="900">刷新 · 15 分钟</option><option value="1800">刷新 · 30 分钟</option><option value="0">刷新 · 暂停</option></select>
+</div>
 <div class=live-prepare id=live-prepare role=status aria-live=polite aria-hidden=true><strong>正在准备数据</strong><span>首次扫描正在后台进行，完成后自动显示图表。</span></div>
 <section class=live-progress id=live-progress aria-live=off data-i18n-skip hidden>
  <p class=live-retained id=live-restored hidden></p>
@@ -79,13 +130,203 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  </div>
 </section>
 
+
+<button class="seg hidden-sources-pill" id="hidden-sources-pill" type="button" hidden data-i18n-skip title="点击恢复显示全部工具"></button>
+
+<div class="bento-filter-banner" id="bento-filter-banner" hidden data-i18n-skip>
+  <span id="bento-filter-banner-text"></span>
+  <button type="button" class="text-action" id="bento-filter-clear-btn">恢复全部工具</button>
+</div>
+
+<!-- ===== 首屏 Bento 指挥台（方向 A + 储存空间式分段构成条 + 同心双环） ===== -->
+<div class="bento-view" id="bento-view" data-i18n-skip>
+  <div class="bento-grid">
+    <!-- 左 7 列：大字花费卡 + 紧凑衔接的 Canvas 刷选趋势图（390px 下自动拆序为 1.大字摘要 & 3.趋势图） -->
+    <article class="bento-card bento-hero-card" aria-label="核心用量与趋势">
+      <div class="hero-summary-pane">
+        <div class="hero-top-row">
+          <div>
+            <div class="hero-eyebrow">
+              <span id="bento-hero-title">近 7 天估算花费</span>
+              <span class="scrub-chip num" id="bento-scrub-chip" hidden></span>
+            </div>
+            <div class="hero-value" id="bento-hero-value" aria-live="polite"></div>
+            <div class="hero-subline num" id="bento-hero-subline"></div>
+          </div>
+
+          <div class="hero-right">
+            <div class="metric-seg" id="bento-metric-seg" role="group" aria-label="主指标切换">
+              <button type="button" data-metric="cost" aria-pressed="true">花费</button>
+              <button type="button" data-metric="tokens" aria-pressed="false">Token</button>
+            </div>
+            <div class="period-compare" id="bento-period-compare">
+              <div class="period-meta">
+                <div class="period-delta num" id="bento-period-delta"></div>
+                <div class="num" id="bento-period-prev-label"></div>
+              </div>
+              <div class="mini-bars" aria-hidden="true">
+                <div class="mini-bar-col">
+                  <div class="mini-bar-pill prev" id="bento-bar-prev" style="height:22px"></div>
+                  <span class="mini-bar-cap" id="bento-bar-prev-cap">上期</span>
+                </div>
+                <div class="mini-bar-col">
+                  <div class="mini-bar-pill curr" id="bento-bar-curr" style="height:36px"></div>
+                  <span class="mini-bar-cap" id="bento-bar-curr-cap">本期</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-chart-pane">
+        <div class="chart-stage" id="bento-chart-stage" tabindex="0" role="application" aria-label="每日趋势图，使用左右方向键查看单日，按 Esc 返回总览">
+          <canvas id="bento-trend-canvas"></canvas>
+          <div class="chart-tooltip" id="bento-chart-tooltip" hidden>
+            <div class="tt-date num" id="bento-tt-date"></div>
+            <div class="tt-val num" id="bento-tt-val"></div>
+            <div class="tt-sub num" id="bento-tt-sub"></div>
+          </div>
+        </div>
+        <div class="chart-foot">
+          <span id="bento-chart-hint">滑动或使用方向键刷选单日，上方数字实时同步</span>
+          <span class="num" id="bento-chart-span"></span>
+        </div>
+        <table class="sr-only" id="bento-trend-a11y-table" aria-label="每日趋势精确数据">
+          <thead><tr><th id="bento-th-date">日期</th><th id="bento-th-cost">估算花费</th><th id="bento-th-tok">总 Token</th><th id="bento-th-calls">调用次数</th></tr></thead>
+          <tbody id="bento-trend-a11y-tbody"></tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- 右 5 列：储存空间式分段构成条 + 缓存命中 / 总 Token 双小卡（390px 下 order: 4） -->
+    <div class="bento-right-col">
+      <article class="bento-card bento-tools-card" aria-label="工具构成">
+        <div class="bento-card-head">
+          <div>
+            <h2 class="bento-card-title" id="bento-tool-title">工具构成</h2>
+            <p class="bento-card-sub" id="bento-tool-sub">点击分段或工具筛选趋势与明细</p>
+          </div>
+          <span class="bento-card-sub num" id="bento-tool-count"></span>
+        </div>
+        <div class="storage-bar" id="bento-storage-bar" role="group" aria-label="工具用量分段构成条"></div>
+        <div class="storage-legend" id="bento-storage-legend"></div>
+      </article>
+
+      <div class="kpi-split">
+        <article class="bento-card mini-kpi">
+          <div>
+            <h2 class="bento-card-title" id="bento-cache-title">缓存命中</h2>
+            <div class="mini-kpi-val num" id="bento-kpi-cache">—</div>
+            <p class="bento-card-sub num" id="bento-kpi-saved"></p>
+          </div>
+          <div class="bar-track" style="margin-top:12px;">
+            <div class="bar-fill" id="bento-kpi-cache-bar" style="width:0%;background:var(--accent)"></div>
+          </div>
+        </article>
+
+        <article class="bento-card mini-kpi">
+          <div>
+            <h2 class="bento-card-title" id="bento-tokens-title">总 Token</h2>
+            <div class="mini-kpi-val num" id="bento-kpi-tokens">—</div>
+            <p class="bento-card-sub num" id="bento-kpi-calls"></p>
+          </div>
+          <p class="bento-card-sub num" id="bento-kpi-today" style="margin-top:12px;"></p>
+        </article>
+      </div>
+    </div>
+
+    <!-- 第二行：套餐额度同心双环横排（诚实 4 状态，390px 下 order: 2 紧凑双环） -->
+    <section class="bento-card bento-quota-card" id="bento-section-quota" aria-label="套餐额度监控">
+      <div class="bento-card-head">
+        <div>
+          <h2 class="bento-card-title" id="bento-quota-title">套餐额度</h2>
+          <p class="bento-card-sub" id="bento-quota-sub">外环为 5 小时滚动窗口，内环为每周累计；点击工具联动筛选</p>
+        </div>
+        <div class="quota-legend" aria-hidden="true">
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent)"></i><span id="bento-leg-5h">外环 5h</span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent-ring-inner)"></i><span id="bento-leg-week">内环每周</span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--status-warning)"></i><span id="bento-leg-warn">≥80% 预警</span></span>
+        </div>
+      </div>
+
+      <div class="ring-grid" id="bento-ring-grid"></div>
+
+      <div class="quota-foot">
+        <span id="bento-quota-honest-note">实心环 = 官方快照 · 虚线「估」= 估算 · 灰环 = 已过期 · 空环 = 无本地信号</span>
+        <button type="button" class="text-action" id="bento-toggle-inactive-btn" hidden></button>
+      </div>
+    </section>
+
+    <!-- 第三行：按模型明细（iOS 分组列表，点击展开拆解，390px 下 order: 5） -->
+    <section class="bento-card bento-models-card" id="bento-section-models" aria-label="按模型明细">
+      <div class="bento-card-head">
+        <div>
+          <h2 class="bento-card-title" id="bento-model-title">按模型明细</h2>
+          <p class="bento-card-sub" id="bento-model-sub">按官方参考价估算，点击任意行展开输入、输出与缓存拆解</p>
+        </div>
+        <div class="model-head-actions">
+          <span class="bento-card-sub num" id="bento-model-total-check"></span>
+          <button type="button" class="ctrl-btn ctrl-sm" id="bento-price-shortcut">设置单价</button>
+        </div>
+      </div>
+
+      <div class="model-list">
+        <div class="model-head-row">
+          <span id="bento-col-model">模型 / 工具</span>
+          <span class="r" id="bento-col-tokens">Token</span>
+          <span class="r hide-sm" id="bento-col-cache">缓存命中</span>
+          <span class="r" id="bento-col-cost">估算花费</span>
+          <span></span>
+        </div>
+        <div id="bento-model-rows"></div>
+      </div>
+    </section>
+
+    <!-- 第四行：二级深度分析入口 -->
+    <section class="bento-insights-strip" id="bento-insights-strip" aria-label="深度分析入口">
+      <div>
+        <h2 class="bento-card-title" id="bento-insights-title">深度分析与数据体检</h2>
+        <p class="insights-desc" id="bento-insights-desc">变化归因 · 14×24 作息热力图 · 项目透镜 · ATB 任务成本 · 数据可信度 · 费用账本 · 成就中心 · Token 年鉴</p>
+      </div>
+      <button type="button" class="ctrl-btn" id="open-deep-analysis-btn">打开深度分析</button>
+    </section>
+  </div>
+</div>
+
+<!-- ===== 二级页：深度分析（完整保留全部现有功能、入口与导出） ===== -->
+<div class="deep-analysis-view" id="deep-analysis-view" hidden>
+  <div class="deep-bar">
+    <div class="deep-bar-left">
+      <button type="button" class="ctrl-btn ctrl-sm" id="close-deep-analysis-btn" data-i18n-skip>← 返回主看板</button>
+      <div>
+        <div class="bento-card-title">深度分析与数据体检</div>
+        <div class="sub" id="meta"></div>
+        <details class="snapshot-details"><summary data-i18n-key="Snapshot details">快照说明</summary><p class="sub" id="snapshot-detail" data-i18n-skip></p><p class="sub" id="source-boundary" data-i18n-skip></p></details>
+        <div class="sub" id="source-coverage" data-i18n-skip></div>
+      </div>
+    </div>
+    <div class="deep-bar-meta">
+      <button class="seg freshness-beacon" id=freshness-beacon type="button" title="查看数据可信度"><span class="led"></span><span id="freshness-text">数据体检 —</span></button>
+      <button class="seg status-pulse" id=status-pulse type="button" title="用量状态计算中"><span class="led"></span><span id="status-text">状态 —</span></button>
+      <div class="seg" id=source-pill><span class="led"></span><span id="source-txt">—</span></div>
+    </div>
+  </div>
+<section class="card brief" id=section-brief data-i18n-skip>
+ <div class=brief-head><div class=brief-k id=brief-k>BRIEF · 今日简报</div><span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></div>
+ <p class=brief-line id=brief-line aria-live=polite></p>
+ <p class=brief-status id=brief-status hidden></p>
+ <div class=brief-cards id=brief-cards></div>
+ <div class=brief-tips id=brief-tips hidden></div>
+</section>
+
 <nav class=section-dock id=section-dock aria-label="Dashboard 区域导航">
  <div class=section-links><button data-target=section-scope class=on>范围</button><button data-target=section-overview>总览</button><button data-target=section-trend>趋势</button><button data-target=section-daily-models data-i18n-key="Daily model usage">每日模型用量</button><button data-target=section-cost>费用</button><button data-target=section-delta>归因</button><button data-target=section-provenance>体检</button><button data-target=section-almanac>年鉴</button><button data-target=section-achievements>成就</button><button data-target=section-project>项目</button><button data-target=section-rhythm>节奏</button><button data-target=section-modes>模式</button><button data-target=section-reuse>复用</button><button data-target=section-flow>去向</button><button data-target=section-top>Top</button></div>
- <div class=view-wrap><button class=view-capsule id=view-capsule type=button aria-controls=view-pop aria-expanded=false title="查看当前视图状态"><span id=view-label>月 · 全部模型 · 全景</span></button><div class=view-pop id=view-pop><h3>Current View · 当前视图</h3><div class=view-summary id=view-summary></div><div class=view-actions><button class=ghostbtn id=view-copy type=button>⧉ 复制视图链接</button><button class=ghostbtn id=view-summary-copy type=button>📋 复制文字摘要</button><button class=ghostbtn id=view-reset type=button>↺ 恢复全景</button></div></div></div>
+ <div class=view-wrap><button class=view-capsule id=view-capsule type=button aria-controls=view-pop aria-expanded=false title="查看当前视图状态"><span id=view-label>月 · 全部模型 · 全景</span></button><div class=view-pop id=view-pop role=dialog aria-labelledby=view-pop-title><div class=pop-title id=view-pop-title>Current View · 当前视图</div><div class=view-summary id=view-summary></div><div class=view-actions><button class=ghostbtn id=view-copy type=button>⧉ 复制视图链接</button><button class=ghostbtn id=view-summary-copy type=button>📋 复制文字摘要</button><button class=ghostbtn id=view-reset type=button>↺ 恢复全景</button></div></div></div>
  <div class=signal-dock id=signal-dock aria-label="Signal Dock 信号坞">
-  <button class=signal-main id=signal-main type=button aria-controls=signal-pop aria-expanded=false><span class=signal-orb></span><span><b id=signal-label>Signal Dock</b><small id=signal-detail>悬停或聚焦数据以 Peek</small></span></button>
-  <div class=signal-pop id=signal-pop>
-   <div class=signal-pop-head><div><span>SIGNAL DOCK · PIN + PEEK</span><h3 id=signal-pop-title>还没有选择信号</h3></div><button class=signal-x id=signal-clear type=button aria-label="清除固定信号" disabled>×</button></div>
+  <button class=signal-main id=signal-main type=button aria-controls=signal-pop aria-expanded=false aria-label="Signal Dock 信号坞"><span class=signal-orb></span><span><b id=signal-label>Signal Dock</b><small id=signal-detail>悬停或聚焦数据以 Peek</small></span></button>
+  <div class=signal-pop id=signal-pop role=dialog aria-labelledby=signal-pop-title>
+   <div class=signal-pop-head><div><span>SIGNAL DOCK · PIN + PEEK</span><div class="pop-title" id=signal-pop-title style="font-size:16px;color:var(--ink);margin-top:3px">还没有选择信号</div></div><button class=signal-x id=signal-clear type=button aria-label="清除固定信号" disabled>×</button></div>
    <p id=signal-pop-copy>模型、周期、项目与会话可以先 Peek；固定 Pin 后，继续比较兼容的本地聚合证据。</p>
    <div class=signal-summaries id=signal-summaries>
     <section class=signal-summary id=signal-pin-summary><b>PIN</b><span id=signal-pin-copy>未固定信号</span></section>
@@ -182,7 +423,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  <div class=table-panel>
   <div class=row-between>
    <div><h3 style=margin:0 data-i18n-key="Exact details">Exact details</h3><p class=sub style="margin:3px 0 0;color:var(--faint)" data-i18n-key="Exact values behind the trend chart and export actions">Exact values behind the trend chart and export actions</p></div>
-   <div style="display:flex;gap:8px"><button class=ghostbtn id=md-btn title="下载当前明细为 Markdown">◇ 导出 MD</button><button class=ghostbtn id=csv-btn title="下载当前明细为 CSV（始终包含全部工具）">⤓ 导出 CSV</button></div>
+   <div style="display:flex;gap:8px"><button class=ghostbtn id=md-btn type=button title="下载当前明细为 Markdown">◇ 导出 MD</button><button class=ghostbtn id=csv-btn type=button title="下载当前明细为 CSV（始终包含全部工具）">⤓ 导出 CSV</button></div>
   </div>
   <details class="cost-details" id=trend-table-details><summary>精确明细表</summary><div class=table-scroll tabindex=0 role=region aria-label="Token 明细，可横向滚动"><table class=detail-table><thead id=thead></thead><tbody id=tbody></tbody></table></div></details>
  </div>
@@ -286,7 +527,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
   <section class=ach-latest aria-labelledby=ach-latest-title><h3 class=ach-section-k id=ach-latest-title>LAST UNLOCK · 最近解锁</h3><div id=ach-latest aria-live=polite></div><div class=ach-preview id=ach-preview aria-label=已解锁成就预览></div></section>
   <section class=ach-recent aria-labelledby=ach-recent-title><div class=ach-section-head><div><div class=ach-section-k>RECENT TIMELINE</div><h3 id=ach-recent-title>最近达成</h3></div><span id=ach-scope></span></div><ol class=ach-timeline id=ach-timeline></ol></section>
   <section class=ach-next aria-labelledby=ach-next-title><div class=ach-section-head><div><div class=ach-section-k>NEXT GOALS</div><h3 id=ach-next-title>距离最近的目标</h3></div><span>每个阶梯只推荐下一枚</span></div><div class=ach-goals id=ach-goals></div></section>
-  <section class=ach-collection aria-labelledby=ach-collection-title><div class=ach-section-head><div><div class=ach-section-k>COLLECTION PRESTIGE</div><h3 id=ach-collection-title>收藏与阶位</h3></div></div><div class=ach-collection-summary id=ach-collection-summary></div><div class=ach-tiers id=ach-tiers></div><p class=ach-prestige-note id=ach-prestige-note></p><button class=ghostbtn ach-open id=ach-open>📜 单独打开完整成就册 →</button></section>
+  <section class=ach-collection aria-labelledby=ach-collection-title><div class=ach-section-head><div><div class=ach-section-k>COLLECTION PRESTIGE</div><h3 id=ach-collection-title>收藏与阶位</h3></div></div><div class=ach-collection-summary id=ach-collection-summary></div><div class=ach-tiers id=ach-tiers></div><p class=ach-prestige-note id=ach-prestige-note></p><button class="ghostbtn ach-open" id=ach-open type=button>📜 单独打开完整成就册 →</button></section>
  </div>
 </section>
 
@@ -312,7 +553,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
    <h2 style=margin:0>近 6 个小时桶，非计费窗口 <span class=scope-tag data-i18n-key="Fixed window">固定窗口</span> <span class="scope-tag all-tools-tag" data-all-tools-badge data-i18n-skip hidden>含全部工具</span></h2>
    <span class=sub id=block-total style=margin:0;color:var(--faint)></span>
   </div>
-  <div class=block-bars id=block-bars></div>
+  <div class=block-bars id=block-bars role=img aria-label="近 6 个小时桶分布"></div>
   <div class=block-now id=block-now></div>
   <div id=caliber-block></div>
  </section>
@@ -396,14 +637,20 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
  </details>
 </section>
 
+
+<div class=share-actions style="justify-content:center;margin-top:12px"><button class=ghostbtn id=passport-btn type=button>✦ 生成 Token 护照</button><button class=ghostbtn id=receipt-btn type=button>▤ 打印 Token 收据</button></div>
+
+</div>
+
 <div class=demo-banner id=demo-banner hidden role=status><b>合成 Demo</b><span>仅使用生成的示例数据；未读取本机 AI CLI 日志。</span></div>
 <footer id=dynamic-footer>by <b>LingXi</b> · 自包含 HTML，离线可用 · 亮/暗随系统 · 按 <b>⌘K</b> 唤起命令面板</footer>
-<div class=share-actions style="justify-content:center;margin-top:12px"><button class=ghostbtn id=passport-btn>✦ 生成 Token 护照</button><button class=ghostbtn id=receipt-btn>▤ 打印 Token 收据</button></div>
+
+</main>
 </div>
 
 <canvas class=comet-canvas id=comet-canvas aria-hidden=true></canvas>
-<button id=rocket title="返回数据宇宙顶部" aria-label="返回顶部">🚀</button>
-<div class=share-modal id=share-modal aria-hidden=true><div class=share-sheet role=dialog aria-modal=true aria-label="Token 分享卡"><button class=share-close id=share-close aria-label="关闭分享卡">×</button><div id=share-content></div><div class=share-actions style="justify-content:center;margin-top:18px"><button class=ghostbtn id=share-save>保存为 HTML</button></div></div></div>
+<button id=rocket type=button title="返回数据宇宙顶部" aria-label="返回顶部">🚀</button>
+<div class=share-modal id=share-modal aria-hidden=true><div class=share-sheet role=dialog aria-modal=true aria-label="Token 分享卡"><button class=share-close id=share-close type=button aria-label="关闭分享卡">×</button><div id=share-content></div><div class=share-actions style="justify-content:center;margin-top:18px"><button class=ghostbtn id=share-save type=button>保存为 HTML</button></div></div></div>
 
 <div class=rh-tip id=rhythm-tip role=tooltip></div>
 <div class=scrim id=scrim aria-hidden=true>
@@ -415,7 +662,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <div class=almanac-modal id=almanac-modal aria-hidden=true>
  <div class=almanac-sheet role=dialog aria-modal=true aria-labelledby=almanac-modal-title>
-  <button class=x id=almanac-x aria-label="关闭时间胶囊">×</button>
+  <button class=x id=almanac-x type=button aria-label="关闭时间胶囊">×</button>
   <div class=capsule-k>DATA TIME CAPSULE</div>
   <h3 id=almanac-modal-title>来自过去快照的数据来信</h3>
   <div class=capsule-progress id=capsule-progress></div>
@@ -427,7 +674,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 <div class=ach-modal id=ach-modal aria-hidden=true>
  <div class=ach-sheet role=dialog aria-modal=true aria-labelledby=ach-title>
   <div class=ach-top>
-   <button class=x id=ach-x aria-label=关闭>×</button>
+   <button class=x id=ach-x type=button aria-label=关闭>×</button>
    <div class=ach-archive-k>LOCAL ACHIEVEMENT ARCHIVE · 本地成就档案</div>
    <h3 id=ach-title>🏆 成就图鉴</h3>
    <div class=ach-bar>
@@ -435,7 +682,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
      <input class=ach-search id=ach-search aria-label="搜索成就" placeholder="搜索成就（名称/故事/条件/分类）…" autocomplete=off>
      <select class=ach-filter id=ach-filter aria-label="筛选成就"><option value=all>全部</option><option value=on>已解锁</option><option value=off>未解锁</option><option value=secret>隐藏</option><option value=bronze>青铜</option><option value=silver>白银</option><option value=gold>黄金</option><option value=prismatic>彩钻</option></select>
      <button class=ghostbtn id=ach-copy type=button>⧉ 复制链接</button>
-     <button class=ghostbtn id=ach-confetti aria-label="庆祝成就进度">🎉</button>
+     <button class=ghostbtn id=ach-confetti type=button aria-label="庆祝成就进度">🎉</button>
    </div>
   </div>
   <div class=ach-intro>
@@ -523,7 +770,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <div class="modal cost-modal" id=cost-modal aria-hidden=true>
  <div class="sheet cost-sheet" role=dialog aria-modal=true aria-labelledby=cost-modal-title>
-  <button class=x id=cost-x aria-label=关闭>×</button>
+  <button class=x id=cost-x type=button aria-label=关闭>×</button>
   <h3 id=cost-modal-title>设置单价 · 每百万 Token</h3>
   <div class=cost-ed-meta>
    <label class=cost-cur-label>币种 <select id=cost-currency aria-label="币种"><option value=CNY>CNY 人民币</option><option value=USD>USD 美元</option></select></label>
@@ -542,12 +789,12 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
 
 <div class=modal id=replay-modal aria-hidden=true>
  <div class=sheet role=dialog aria-modal=true aria-labelledby=replay-title>
-  <button class=x id=replay-x aria-label=关闭>×</button>
+  <button class=x id=replay-x type=button aria-label=关闭>×</button>
   <h3 id=replay-title>会话回放</h3>
   <div class=sub id=replay-sub style=margin:2px 0 0;color:var(--faint)></div>
-  <svg class=ecg id=replay-ecg viewBox="0 0 700 160" preserveAspectRatio="none"></svg>
+  <svg class=ecg id=replay-ecg viewBox="0 0 700 160" preserveAspectRatio="none" role=img aria-label="会话回放逐轮 Token 波形"></svg>
   <div class=rp-ctrl>
-   <button class=rbtn id=replay-play>▶ 播放</button>
+   <button class=rbtn id=replay-play type=button>▶ 播放</button>
    <input class=rp-scrub id=replay-scrub type=range min=0 max=0 step=1 value=0 aria-label="会话回放轮次">
    <span id=replay-pos></span>
   </div>

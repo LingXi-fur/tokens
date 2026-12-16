@@ -38,6 +38,220 @@ _VALUE_FLAGS = frozenset({
     "--kind",
 })
 
+# Bad CLI input must be one localized line on stderr with exit code 2, never
+# an argparse usage dump or traceback. English stays the existing wording;
+# Chinese is selected by --lang zh (or the locale default, like reports).
+_CLI_TEXT = {
+    "en": {
+        "prefix": "error: ",
+        "invalid_value": "invalid value for {flag}: {value}; expected {expected}",
+        "invalid_choice": "invalid value for {flag}: {value}; choose from {choices}",
+        "invalid_plain": "invalid value for {flag}: {value}",
+        "missing_value": "missing value for {flag}",
+        "unrecognized": "unrecognized argument: {args}",
+        "missing_required": "missing required argument: {names}",
+        "unknown_command": "unknown command {value}; choose from {choices}",
+        "invalid_action": "invalid action {value}; choose from {choices}",
+        "expected_date": (
+            "YYYY-MM-DD, YYYY-MM, today, yesterday, Nd/Nw/Nm (e.g. 7d, 2w, 3m), "
+            "this-week, last-week, this-month, last-month, or their Chinese aliases"
+        ),
+        "expected_iso_date": "a date in YYYY-MM-DD format",
+        "expected_timezone": "an IANA zone name such as Europe/Berlin",
+        "expected_integer": "an integer >= 1",
+        "expected_number": "a number >= 1",
+        "expected_port": "an integer between {low} and 65535",
+        "since_after_until": "--since must not be after --until ({since} > {until})",
+        "req_models": "--models requires doctor mode",
+        "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
+        "req_format": "--format requires line mode",
+        "req_limit": "--limit requires top mode",
+        "req_json": "--json requires doctor, quota, outcomes, line, or top",
+        "req_kind": "--kind requires export mode",
+        "req_csv_jsonl": "--csv and --jsonl require export mode",
+        "req_no_bom": "--no-bom requires export mode",
+        "conflict_csv_jsonl": "--csv and --jsonl cannot be used together",
+        "req_day": "--day requires digest mode",
+        "req_copy": "--copy requires digest mode",
+    },
+    "zh": {
+        "prefix": "参数错误：",
+        "invalid_value": "{flag} 的值 {value} 无效；应为 {expected}",
+        "invalid_choice": "{flag} 的值 {value} 无效；可选值：{choices}",
+        "invalid_plain": "{flag} 的值 {value} 无效",
+        "missing_value": "{flag} 缺少参数值",
+        "unrecognized": "无法识别的参数：{args}",
+        "missing_required": "缺少必需参数：{names}",
+        "unknown_command": "未知的子命令 {value}；可选：{choices}",
+        "invalid_action": "未知的 service 操作 {value}；可选：{choices}",
+        "expected_date": (
+            "YYYY-MM-DD、YYYY-MM、today/今天、yesterday/昨天、Nd/Nw/Nm（如 7d、2w、3m）、"
+            "this-week/本周、last-week/上周、this-month/本月、last-month/上月"
+        ),
+        "expected_iso_date": "YYYY-MM-DD 格式的日期",
+        "expected_timezone": "IANA 时区名称，例如 Europe/Berlin",
+        "expected_integer": ">= 1 的整数",
+        "expected_number": ">= 1 的数字",
+        "expected_port": "{low} 到 65535 之间的整数",
+        "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
+        "req_models": "--models 只能用于 doctor 模式",
+        "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
+        "req_format": "--format 只能用于 line 模式",
+        "req_limit": "--limit 只能用于 top 模式",
+        "req_json": "--json 只能用于 doctor、quota、outcomes、line 或 top",
+        "req_kind": "--kind 只能用于 export 模式",
+        "req_csv_jsonl": "--csv 和 --jsonl 只能用于 export 模式",
+        "req_no_bom": "--no-bom 只能用于 export 模式",
+        "conflict_csv_jsonl": "--csv 和 --jsonl 不能同时使用",
+        "req_day": "--day 只能用于 digest 模式",
+        "req_copy": "--copy 只能用于 digest 模式",
+    },
+}
+
+# Raw English sentences produced outside the catalog (argparse defaults and
+# value objects); only Chinese needs a rewrite here.
+_ZH_RAW_ERRORS = (
+    (re.compile(r"^label must not be empty$"), "--label 不能为空"),
+    (re.compile(r"^invalid --label (.+): use letters, digits, '\.', '_' or '-'$"),
+     "--label 的值 \\1 无效；只能包含字母、数字、'.'、'_' 或 '-'"),
+    (re.compile(r"^invalid --env (.+): expected KEY=VALUE$"),
+     "--env 的值 \\1 无效；应为 KEY=VALUE"),
+    (re.compile(r"^invalid --env key (.+): expected \[A-Za-z_\]\[A-Za-z0-9_\]\*$"),
+     "--env 的键 \\1 无效；应为 [A-Za-z_][A-Za-z0-9_]*"),
+    (re.compile(r"^invalid --env value for (.+): control characters are not allowed$"),
+     "--env 键 \\1 的值不允许包含控制字符"),
+    (re.compile(r"^unknown action: (.+)$"), "未知的 service 操作：\\1"),
+)
+
+_ARGUMENT_ERROR_RE = re.compile(r"^argument (.+?): (.+)$")
+_INVALID_CHOICE_RE = re.compile(r"^invalid choice: (.+) \(choose from (.+)\)$")
+_TYPE_PATTERNS = (
+    (re.compile(r"^expected an integer >= 1 \(got (.+)\)$"), "expected_integer", {}),
+    (re.compile(r"^expected a number >= 1 \(got (.+)\)$"), "expected_number", {}),
+    (re.compile(r"^expected an integer between 0 and 65535 \(got (.+)\)$"), "expected_port", {"low": "0"}),
+    (re.compile(r"^expected an integer between 1 and 65535 \(got (.+)\)$"), "expected_port", {"low": "1"}),
+    (re.compile(r"^expected a date in YYYY-MM-DD format \(got (.+)\)$"), "expected_iso_date", {}),
+    (re.compile(r"^expected an IANA zone name such as Europe/Berlin \(got (.+)\)$"), "expected_timezone", {}),
+)
+_PARSER_CLASSES = {}
+
+
+def _cli_text(lang):
+    return _CLI_TEXT["zh"] if lang == "zh" else _CLI_TEXT["en"]
+
+
+def cli_message(lang, key, **kwargs):
+    template = _cli_text(lang)[key]
+    return template.format(**kwargs) if kwargs else template
+
+
+def cli_lang_hint(raw_argv):
+    """Return the raw --lang value found before argparse runs (None if absent)."""
+    value = None
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--lang" and i + 1 < len(raw_argv):
+            value = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            value = tok.split("=", 1)[1]
+        i += 1
+    return value
+
+
+def cli_error_language(hint=None):
+    try:
+        return lang_module.resolve_lang(hint)
+    except ValueError:
+        return "en"
+
+
+def _choice_list(lang, raw_choices):
+    found = re.findall(r"'([^']*)'", raw_choices) or [part.strip() for part in raw_choices.split(",")]
+    return ("、" if lang == "zh" else ", ").join(found)
+
+
+def _localize_argument_error(flag, inner, lang):
+    match = _INVALID_CHOICE_RE.match(inner)
+    if match:
+        value = match.group(1)
+        choices = _choice_list(lang, match.group(2))
+        if flag == "range":
+            return cli_message(lang, "unknown_command", value=value, choices=choices)
+        if flag == "action":
+            return cli_message(lang, "invalid_action", value=value, choices=choices)
+        return cli_message(lang, "invalid_choice", flag=flag, value=value, choices=choices)
+    if inner == "expected one argument":
+        return cli_message(lang, "missing_value", flag=flag)
+    for pattern, expected_key, extra in _TYPE_PATTERNS:
+        found = pattern.match(inner)
+        if found:
+            return cli_message(lang, "invalid_value", flag=flag, value=found.group(1),
+                               expected=cli_message(lang, expected_key, **extra))
+    generic = re.match(r"^invalid .* value: (.+)$", inner)
+    if generic:
+        return cli_message(lang, "invalid_plain", flag=flag, value=generic.group(1))
+    return inner
+
+
+def localize_cli_message(message, lang):
+    """Translate raw argparse/validation text into the one-line error body."""
+    text = str(message)
+    match = re.match(r"^unrecognized arguments?: (.+)$", text)
+    if match:
+        return cli_message(lang, "unrecognized", args=match.group(1))
+    match = re.match(r"^the following arguments are required: (.+)$", text)
+    if match:
+        return cli_message(lang, "missing_required", names=match.group(1))
+    match = _ARGUMENT_ERROR_RE.match(text)
+    if match:
+        return _localize_argument_error(match.group(1), match.group(2), lang)
+    match = _INVALID_CHOICE_RE.match(text)
+    if match:
+        return cli_message(lang, "invalid_plain", flag="argument",
+                           value=match.group(1))
+    if lang == "zh":
+        for pattern, replacement in _ZH_RAW_ERRORS:
+            if pattern.match(text):
+                return pattern.sub(replacement, text)
+    return text
+
+
+def cli_error_line(prog, message, lang):
+    return (f"{prog}: {_cli_text(lang)['prefix']}"
+            f"{localize_cli_message(message, lang)}\n")
+
+
+def parser_class(lang="en"):
+    """An ArgumentParser whose error() prints one localized line and exits 2.
+
+    Created lazily so importing this module (and the `tokens line` fast path)
+    never imports argparse.
+    """
+    key = "zh" if lang == "zh" else "en"
+    cls = _PARSER_CLASSES.get(key)
+    if cls is not None:
+        return cls
+    if "argparse" not in globals():
+        __getattr__("argparse")  # only argparse; keep lazy modules unloaded
+
+    class _CliArgumentParser(argparse.ArgumentParser):
+        default_lang = key
+
+        def error(self, message):
+            active = getattr(self, "lang", self.default_lang)
+            self.exit(2, cli_error_line(self.prog, message, active))
+
+        def fail(self, key, **kwargs):
+            active = getattr(self, "lang", self.default_lang)
+            self.exit(2, f"{self.prog}: {_cli_text(active)['prefix']}"
+                           f"{cli_message(active, key, **kwargs)}\n")
+
+    _PARSER_CLASSES[key] = _CliArgumentParser
+    return _CliArgumentParser
+
 
 def __getattr__(name):
     if name == "argparse":
@@ -123,94 +337,378 @@ def compute_window(mode, now, days, weeks, months):
     return since, focus, label
 
 
-def build_parser():
-    _ensure_cli_imports()
-    parser = argparse.ArgumentParser(
-        prog="tokens",
-        description="Local-first token usage analytics for Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity.",
-    )
-    parser.add_argument("range", nargs="?", default="day", choices=RANGES,
-                        help="report range or command (default: day)")
-    parser.add_argument(
-        "--since",
-        metavar="DATE",
-        help=(
+# Per-command --help. English keeps the existing wording; Chinese is selected
+# by --lang zh (or the locale default). `tokens --help` still shows every
+# option, while `tokens <command> --help` lists only the options that command
+# actually accepts.
+_HELP_TEXT = {
+    "en": {
+        "description": (
+            "Local-first token usage analytics for Claude Code, Gemini CLI, "
+            "Codex, OpenCode, and Antigravity."
+        ),
+        "range": "report range or command (default: day)",
+        "help": "show this help message and exit",
+        "version": "show program's version number and exit",
+        "since": (
             "inclusive start date (YYYY-MM-DD, YYYY-MM, today, yesterday, "
             "Nd/Nw/Nm such as 7d/2w/3m, this-week, last-week, this-month, "
             "last-month, or 今天/昨天/本周/上周/本月/上月)"
         ),
-    )
-    parser.add_argument(
-        "--until",
-        metavar="DATE",
-        help=(
+        "until": (
             "inclusive end date (same formats as --since; period names and "
             "YYYY-MM resolve to the period's last day)"
         ),
+        "days": "days shown in day mode",
+        "weeks": "weeks shown in week mode",
+        "months": "months shown in month mode",
+        "source": "log source; repeat to combine sources (default: auto)",
+        "html": "write a static HTML report",
+        "dashboard": "write the interactive offline dashboard",
+        "anonymize": "pseudonymize identifiers in dashboard, demo, serve, digest, top, or export mode",
+        "open": "open generated HTML in the default browser",
+        "output": "output directory (default: ./out); with digest or export, a file path",
+        "timezone": "IANA timezone, for example Europe/Berlin",
+        "lang": "terminal and static HTML language (en or zh; default: system locale)",
+        "no_cache": "ignore the file cache and re-read logs",
+        "models": "with doctor, show how Claude request names map to models",
+        "json": "with doctor, quota, outcomes, line, or top, print machine-readable JSON",
+        "limit": "with top, maximum number of sessions to show (default: 10)",
+        "kind": "with export, dataset to export: daily, cost, or sessions (default: daily)",
+        "csv": "with export, write RFC 4180 CSV (default)",
+        "jsonl": "with export, write JSON Lines instead of CSV",
+        "no_bom": "with export --csv, omit the UTF-8 BOM",
+        "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
+        "day": "with digest, report only today",
+        "copy": "with digest, copy the Markdown to the clipboard",
+        "interval": "live Dashboard check interval in seconds (default: 300)",
+        "port": "live Dashboard loopback port for serve/line; 0 chooses a free port (default: 8765)",
+        "cmd_day": "Daily terminal report for the last N days (default 14).",
+        "cmd_week": "Weekly terminal report for the last N weeks (default 8).",
+        "cmd_month": "Monthly terminal report for the last N months (default 6).",
+        "cmd_all": "Daily terminal report over all available history.",
+        "cmd_dashboard": "Write a self-contained offline HTML dashboard for the selected range.",
+        "cmd_demo": "Write a private synthetic demo dashboard without reading local AI CLI logs.",
+        "cmd_serve": "Start the loopback-only live dashboard and rescan local logs in the background.",
+        "cmd_doctor": "Diagnose timezone, directories, sources, pricing coverage, and attribution coverage.",
+        "cmd_quota": "Report subscription rate-limit windows (Codex official, Claude estimate, OpenCode unsupported).",
+        "cmd_outcomes": "Read-only git outcomes: commits, surviving lines, rework tax, and cost per commit by project, model, and tool.",
+        "cmd_digest": "Print a Markdown day or period digest; optionally copy it or write it to a file.",
+        "cmd_top": "Rank sessions by token usage and cost.",
+        "cmd_export": "Export aggregated records as CSV or JSON Lines.",
+        "ex_day": "Examples:\n  tokens day --days 7 --source claude\n  tokens day --html --open",
+        "ex_week": "Examples:\n  tokens week --weeks 4\n  tokens week --source codex",
+        "ex_month": "Examples:\n  tokens month --months 12 --lang zh\n  tokens month --since 2026-01-01 --until 2026-06-30",
+        "ex_all": "Examples:\n  tokens all --source opencode\n  tokens all --html --output out/html",
+        "ex_dashboard": "Examples:\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
+        "ex_demo": "Examples:\n  tokens demo --open\n  tokens demo --lang zh",
+        "ex_serve": "Examples:\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
+        "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json",
+        "ex_quota": "Examples:\n  tokens quota\n  tokens quota --source codex --json",
+        "ex_outcomes": "Examples:\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
+        "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
+        "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
+        "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+    },
+    "zh": {
+        "description": "本地优先的 token 用量与花费分析，支持 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity。",
+        "range": "报告模式或子命令（默认 day）",
+        "help": "显示此帮助信息并退出",
+        "version": "显示版本号并退出",
+        "since": (
+            "起始日期（含当天）：YYYY-MM-DD、YYYY-MM、today/今天、yesterday/昨天、"
+            "Nd/Nw/Nm（如 7d/2w/3m）、this-week/本周、last-week/上周、this-month/本月、last-month/上月"
+        ),
+        "until": "结束日期（含当天），格式同 --since；周期名与 YYYY-MM 取该周期最后一天",
+        "days": "day 模式显示的天数",
+        "weeks": "week 模式显示的周数",
+        "months": "month 模式显示的月数",
+        "source": "日志来源；可重复指定以合并多个来源（默认：auto）",
+        "html": "额外写出一份静态 HTML 报告",
+        "dashboard": "写出可交互的离线 Dashboard",
+        "anonymize": "对 dashboard、demo、serve、digest、top 或 export 模式中的标识做假名化",
+        "open": "生成 HTML 后用默认浏览器打开",
+        "output": "输出目录（默认 ./out）；digest 与 export 下为文件路径",
+        "timezone": "IANA 时区，例如 Europe/Berlin",
+        "lang": "终端与静态 HTML 报告语言（en 或 zh；默认：系统 locale）",
+        "no_cache": "忽略文件缓存，重新读取日志",
+        "models": "与 doctor 联用：展示 Claude 请求名到模型的归属",
+        "json": "与 doctor、quota、outcomes、line 或 top 联用：输出机器可读 JSON",
+        "limit": "与 top 联用：最多显示的会话数（默认 10）",
+        "kind": "与 export 联用：导出数据集 daily、cost 或 sessions（默认 daily）",
+        "csv": "与 export 联用：输出 RFC 4180 CSV（默认）",
+        "jsonl": "与 export 联用：输出 JSON Lines 而不是 CSV",
+        "no_bom": "与 export --csv 联用：不写 UTF-8 BOM",
+        "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
+        "day": "与 digest 联用：只统计今天",
+        "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
+        "interval": "实时 Dashboard 检查间隔秒数（默认 300）",
+        "port": "serve/line 的实时 Dashboard 本机回环端口；0 表示自动选空闲端口（默认 8765）",
+        "cmd_day": "按天汇总的终端报告，默认最近 14 天。",
+        "cmd_week": "按周汇总的终端报告，默认最近 8 周。",
+        "cmd_month": "按月汇总的终端报告，默认最近 6 个月。",
+        "cmd_all": "按天汇总全部历史记录。",
+        "cmd_dashboard": "为所选日期范围生成可离线打开的单文件 HTML Dashboard。",
+        "cmd_demo": "生成私有的合成演示 Dashboard，不读取本机 AI CLI 日志。",
+        "cmd_serve": "启动仅绑定本机回环地址的实时 Dashboard，并在后台周期扫描本地日志。",
+        "cmd_doctor": "检查时区、目录、来源、定价覆盖与归属覆盖。",
+        "cmd_quota": "查看订阅额度窗口（Codex 为官方快照、Claude 为估算、OpenCode 不支持）。",
+        "cmd_outcomes": "只读统计 git 投入产出：按项目、模型与工具给出提交、留存行、返工税与每提交成本。",
+        "cmd_digest": "输出 Markdown 日报或周期摘要，可复制到剪贴板或写入文件。",
+        "cmd_top": "按 token 用量与花费给会话排行。",
+        "cmd_export": "把聚合记录导出为 CSV 或 JSON Lines。",
+        "ex_day": "示例：\n  tokens day --days 7 --source claude\n  tokens day --html --open",
+        "ex_week": "示例：\n  tokens week --weeks 4\n  tokens week --source codex",
+        "ex_month": "示例：\n  tokens month --months 12 --lang zh\n  tokens month --since 2026-01-01 --until 2026-06-30",
+        "ex_all": "示例：\n  tokens all --source opencode\n  tokens all --html --output out/html",
+        "ex_dashboard": "示例：\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
+        "ex_demo": "示例：\n  tokens demo --open\n  tokens demo --lang zh",
+        "ex_serve": "示例：\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
+        "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json",
+        "ex_quota": "示例：\n  tokens quota\n  tokens quota --source codex --json",
+        "ex_outcomes": "示例：\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
+        "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
+        "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
+        "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+    },
+}
+
+# Options each subcommand actually uses; line and service keep their own help
+# (fast-path parsers in line.py / service.py).
+_OPTION_HELP = (
+    ("--lang", "lang"),
+    ("--timezone", "timezone"),
+    ("--no-cache", "no_cache"),
+    ("--source", "source"),
+    ("--since", "since"),
+    ("--until", "until"),
+    ("--days", "days"),
+    ("--weeks", "weeks"),
+    ("--months", "months"),
+    ("--html", "html"),
+    ("--dashboard", "dashboard"),
+    ("--anonymize", "anonymize"),
+    ("--open", "open"),
+    ("--output", "output"),
+    ("--models", "models"),
+    ("--json", "json"),
+    ("--limit", "limit"),
+    ("--kind", "kind"),
+    ("--csv", "csv"),
+    ("--jsonl", "jsonl"),
+    ("--no-bom", "no_bom"),
+    ("--format", "format"),
+    ("--day", "day"),
+    ("--copy", "copy"),
+    ("--interval", "interval"),
+    ("--port", "port"),
+    ("--version", "version"),
+)
+_COMMAND_OPTIONS = {
+    "day": {"--since", "--until", "--days", "--source", "--html", "--dashboard",
+            "--anonymize", "--open", "--output", "--timezone", "--lang", "--no-cache"},
+    "week": {"--since", "--until", "--weeks", "--source", "--html", "--dashboard",
+             "--anonymize", "--open", "--output", "--timezone", "--lang", "--no-cache"},
+    "month": {"--since", "--until", "--months", "--source", "--html", "--dashboard",
+              "--anonymize", "--open", "--output", "--timezone", "--lang", "--no-cache"},
+    "all": {"--since", "--until", "--source", "--html", "--dashboard", "--anonymize",
+            "--open", "--output", "--timezone", "--lang", "--no-cache"},
+    "dashboard": {"--since", "--until", "--source", "--anonymize", "--open",
+                  "--output", "--timezone", "--lang", "--no-cache"},
+    "demo": {"--since", "--until", "--source", "--anonymize", "--open",
+             "--output", "--timezone", "--lang", "--no-cache"},
+    "serve": {"--since", "--until", "--source", "--anonymize", "--open",
+              "--interval", "--port", "--timezone", "--lang", "--no-cache"},
+    "doctor": {"--since", "--until", "--source", "--models", "--json", "--output",
+               "--timezone", "--lang", "--no-cache"},
+    "quota": {"--source", "--json", "--timezone", "--lang", "--no-cache"},
+    "outcomes": {"--since", "--until", "--source", "--json",
+                 "--timezone", "--lang", "--no-cache"},
+    "digest": {"--since", "--until", "--source", "--anonymize", "--output",
+               "--day", "--copy", "--timezone", "--lang", "--no-cache"},
+    "top": {"--since", "--until", "--source", "--anonymize", "--json", "--limit",
+            "--timezone", "--lang", "--no-cache"},
+    "export": {"--since", "--until", "--source", "--anonymize", "--output",
+               "--kind", "--csv", "--jsonl", "--no-bom",
+               "--timezone", "--lang", "--no-cache"},
+}
+
+
+def _help_text(lang, key):
+    return _HELP_TEXT["zh" if lang == "zh" else "en"][key]
+
+
+def _add_options(parser, lang, allowed):
+    """Add CLI options in canonical order; ``allowed=None`` adds every option."""
+    text = lambda key: _help_text(lang, key)  # noqa: E731
+    want = lambda flag: allowed is None or flag in allowed  # noqa: E731
+    if want("--lang"):
+        parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=text("lang"))
+    if want("--timezone"):
+        parser.add_argument("--timezone", metavar="ZONE", help=text("timezone"))
+    if want("--no-cache"):
+        parser.add_argument("--no-cache", action="store_true", help=text("no_cache"))
+    if want("--source"):
+        parser.add_argument("--source", action="append",
+                            choices=sorted(source_registry.NAMES) + ["auto"],
+                            help=text("source"))
+    if want("--since"):
+        parser.add_argument("--since", metavar="DATE", help=text("since"))
+    if want("--until"):
+        parser.add_argument("--until", metavar="DATE", help=text("until"))
+    if want("--days"):
+        parser.add_argument("--days", type=_positive_int, default=14, help=text("days"))
+    if want("--weeks"):
+        parser.add_argument("--weeks", type=_positive_int, default=8, help=text("weeks"))
+    if want("--months"):
+        parser.add_argument("--months", type=_positive_int, default=6, help=text("months"))
+    if want("--html"):
+        parser.add_argument("--html", action="store_true", help=text("html"))
+    if want("--dashboard"):
+        parser.add_argument("--dashboard", action="store_true", help=text("dashboard"))
+    if want("--anonymize"):
+        parser.add_argument("--anonymize", action="store_true", help=text("anonymize"))
+    if want("--open"):
+        parser.add_argument("--open", action="store_true", help=text("open"))
+    if want("--output"):
+        parser.add_argument("--output", metavar="PATH", help=text("output"))
+    if want("--models"):
+        parser.add_argument("--models", action="store_true", help=text("models"))
+    if want("--json"):
+        parser.add_argument("--json", action="store_true", help=text("json"))
+    if want("--limit"):
+        parser.add_argument("--limit", type=_positive_int, default=None, help=text("limit"))
+    if want("--kind"):
+        parser.add_argument("--kind", choices=export_cli.KINDS, help=text("kind"))
+    if want("--csv"):
+        parser.add_argument("--csv", action="store_true", help=text("csv"))
+    if want("--jsonl"):
+        parser.add_argument("--jsonl", action="store_true", help=text("jsonl"))
+    if want("--no-bom"):
+        parser.add_argument("--no-bom", action="store_true", help=text("no_bom"))
+    if want("--format"):
+        parser.add_argument("--format", metavar="TEMPLATE", help=text("format"))
+    if want("--day"):
+        parser.add_argument("--day", action="store_true", help=text("day"))
+    if want("--copy"):
+        parser.add_argument("--copy", action="store_true", help=text("copy"))
+    if want("--interval"):
+        parser.add_argument("--interval", type=_positive_float, default=300.0,
+                            help=text("interval"))
+    if want("--port"):
+        parser.add_argument("--port", type=_port, default=8765, help=text("port"))
+    if want("--version"):
+        parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+
+def _add_help_action(parser, lang):
+    parser.add_argument("-h", "--help", action="help", help=_help_text(lang, "help"))
+
+
+def build_parser(lang="en"):
+    """Full overview parser (`tokens --help`); lists every command and option."""
+    _ensure_cli_imports()
+    parser = parser_class(lang)(
+        prog="tokens",
+        description=_help_text(lang, "description"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--days", type=_positive_int, default=14, help="days shown in day mode")
-    parser.add_argument("--weeks", type=_positive_int, default=8, help="weeks shown in week mode")
-    parser.add_argument("--months", type=_positive_int, default=6, help="months shown in month mode")
-    parser.add_argument("--source", action="append",
-                        choices=sorted(source_registry.NAMES) + ["auto"],
-                        help="log source; repeat to combine sources (default: auto)")
-    parser.add_argument("--html", action="store_true", help="write a static HTML report")
-    parser.add_argument("--dashboard", action="store_true", help="write the interactive offline dashboard")
-    parser.add_argument("--anonymize", action="store_true",
-                        help="pseudonymize identifiers in dashboard, demo, serve, digest, top, or export mode")
-    parser.add_argument("--open", action="store_true", help="open generated HTML in the default browser")
-    parser.add_argument("--output", metavar="PATH",
-                        help="output directory (default: ./out); with digest or export, a file path")
-    parser.add_argument("--timezone", metavar="ZONE", help="IANA timezone, for example Europe/Berlin")
-    parser.add_argument("--lang", choices=lang_module.SUPPORTED,
-                        help="terminal and static HTML language (en or zh; default: system locale)")
-    parser.add_argument("--no-cache", action="store_true", help="ignore the file cache and re-read logs")
-    parser.add_argument("--models", action="store_true",
-                        help="with doctor, show how Claude request names map to models")
-    parser.add_argument("--json", action="store_true",
-                        help="with doctor, quota, outcomes, line, or top, print machine-readable JSON")
-    parser.add_argument("--limit", type=_positive_int, default=None,
-                        help="with top, maximum number of sessions to show (default: 10)")
-    parser.add_argument("--kind", choices=export_cli.KINDS,
-                        help="with export, dataset to export: daily, cost, or sessions (default: daily)")
-    parser.add_argument("--csv", action="store_true",
-                        help="with export, write RFC 4180 CSV (default)")
-    parser.add_argument("--jsonl", action="store_true",
-                        help="with export, write JSON Lines instead of CSV")
-    parser.add_argument("--no-bom", action="store_true",
-                        help="with export --csv, omit the UTF-8 BOM")
-    parser.add_argument("--format", metavar="TEMPLATE",
-                        help="with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}")
-    parser.add_argument("--day", action="store_true",
-                        help="with digest, report only today")
-    parser.add_argument("--copy", action="store_true",
-                        help="with digest, copy the Markdown to the clipboard")
-    parser.add_argument("--interval", type=_positive_float, default=300.0,
-                        help="live Dashboard check interval in seconds (default: 300)")
-    parser.add_argument("--port", type=_port, default=8765,
-                        help="live Dashboard loopback port for serve/line; 0 chooses a free port (default: 8765)")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("range", nargs="?", default="day", choices=RANGES,
+                        help=_help_text(lang, "range"))
+    _add_options(parser, lang, None)
+    _add_help_action(parser, lang)
     return parser
 
 
+def build_command_parser(command, lang="en"):
+    """Help-only parser for one subcommand: only the options it accepts."""
+    _ensure_cli_imports()
+    parser = parser_class(lang)(
+        prog=f"tokens {command}",
+        description=_help_text(lang, f"cmd_{command}"),
+        epilog=_help_text(lang, f"ex_{command}"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_options(parser, lang, _COMMAND_OPTIONS[command] | {"--version"})
+    _add_help_action(parser, lang)
+    return parser
+
+
+def _help_request(raw_argv):
+    """Return (command, lang_hint) when -h/--help is asked for, else None."""
+    command = None
+    lang_hint = None
+    saw_help = False
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            saw_help = True
+            i += 1
+            continue
+        if tok == "--version" and not saw_help:
+            # argparse prints the version first when it precedes --help.
+            return None
+        if tok == "--lang" and i + 1 < n:
+            lang_hint = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            lang_hint = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok in _VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if command is None:
+            command = tok
+        i += 1
+    if not saw_help:
+        return None
+    return command, lang_hint
+
+
+# Counts above this are never meaningful (and overflow timedelta math), so
+# reject them as bad input instead of crashing later in compute_window.
+_MAX_COUNT = 366000
+
+
 def _positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or number < 1 or number > _MAX_COUNT:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1 (got {value!r})")
     return number
 
 
 def _positive_float(value):
-    number = float(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+    try:
+        number = float(value)
+    except ValueError:
+        number = None
+    if number is None or number != number or number == float("inf") or number < 1:
+        raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
 
 
 def _port(value):
-    number = int(value)
-    if number < 0 or number > 65535:
-        raise argparse.ArgumentTypeError("must be between 0 and 65535")
+    try:
+        number = int(value)
+    except ValueError:
+        number = None
+    if number is None or number < 0 or number > 65535:
+        raise argparse.ArgumentTypeError(
+            f"expected an integer between 0 and 65535 (got {value!r})")
     return number
 
 
@@ -337,17 +835,42 @@ def _date(value, flag, parser, today=None):
     try:
         return parse_relative_date(value, today, bound=bound).isoformat()
     except ValueError:
-        parser.error(f"{flag} must be {_DATE_FORMATS_HELP}")
+        lang = getattr(parser, "lang", "en")
+        _fail(parser, "invalid_value", flag=flag, value=repr(value),
+              expected=cli_message(lang, "expected_date"))
+
+
+def _fail(parser, key, **kwargs):
+    """Raise a catalog error through a localizing parser (best effort fallback)."""
+    fail = getattr(parser, "fail", None)
+    if fail is not None:
+        fail(key, **kwargs)
+    parser.error(cli_message(getattr(parser, "lang", "en"), key, **kwargs))
 
 
 def _configure(args, parser):
+    try:
+        args.lang = lang_module.resolve_lang(args.lang)
+    except ValueError:
+        if args.lang is None:
+            import os
+            bad_flag = "TOKENS_LANG"
+            bad_val = os.environ.get("TOKENS_LANG")
+        else:
+            bad_flag = "--lang"
+            bad_val = args.lang
+        sep = "、" if getattr(parser, "lang", "en") == "zh" else ", "
+        _fail(parser, "invalid_choice", flag=bad_flag, value=repr(bad_val),
+              choices=sep.join(lang_module.SUPPORTED))
+    parser.lang = args.lang
     if args.output and args.range not in ("digest", "export"):
         config.set_output_dir(args.output)
     if args.timezone:
         try:
             config.set_timezone(args.timezone)
-        except ValueError as exc:
-            parser.error(str(exc))
+        except ValueError:
+            _fail(parser, "invalid_value", flag="--timezone", value=repr(args.timezone),
+                  expected=cli_message(args.lang, "expected_timezone"))
     today = (
         datetime.now(config.TZ).date()
         if (args.since is not None or args.until is not None)
@@ -355,36 +878,32 @@ def _configure(args, parser):
     )
     args.since = _date(args.since, "--since", parser, today=today)
     args.until = _date(args.until, "--until", parser, today=today)
-    try:
-        args.lang = lang_module.resolve_lang(args.lang)
-    except ValueError as exc:
-        parser.error(str(exc))
     if args.since and args.until and args.since > args.until:
-        parser.error("--since must not be after --until")
+        _fail(parser, "since_after_until", since=args.since, until=args.until)
     if args.anonymize and not (
         args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top", "export")
     ):
-        parser.error("--anonymize requires dashboard, demo, serve, digest, top, or export mode")
+        _fail(parser, "req_anonymize")
     if args.models and args.range != "doctor":
-        parser.error("--models requires doctor mode")
+        _fail(parser, "req_models")
     if args.format is not None and args.range != "line":
-        parser.error("--format requires line mode")
+        _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
-        parser.error("--limit requires top mode")
+        _fail(parser, "req_limit")
     if args.json and not (args.range in ("doctor", "quota", "outcomes", "line", "top")):
-        parser.error("--json requires doctor, quota, outcomes, line, or top")
+        _fail(parser, "req_json")
     if args.kind is not None and args.range != "export":
-        parser.error("--kind requires export mode")
+        _fail(parser, "req_kind")
     if (args.csv or args.jsonl) and args.range != "export":
-        parser.error("--csv and --jsonl require export mode")
+        _fail(parser, "req_csv_jsonl")
     if args.no_bom and args.range != "export":
-        parser.error("--no-bom requires export mode")
+        _fail(parser, "req_no_bom")
     if args.csv and args.jsonl:
-        parser.error("--csv and --jsonl cannot be used together")
+        _fail(parser, "conflict_csv_jsonl")
     if args.day and args.range != "digest":
-        parser.error("--day requires digest mode")
+        _fail(parser, "req_day")
     if args.copy and args.range != "digest":
-        parser.error("--copy requires digest mode")
+        _fail(parser, "req_copy")
 
 
 def _open_generated(path):
@@ -505,7 +1024,18 @@ def main(argv=None):
         service_module = globals().get("service") or __getattr__("service")
         return service_module.run_cli(raw_argv)
     _ensure_cli_imports()
-    parser = build_parser()
+    help_request = _help_request(raw_argv)
+    if help_request is not None:
+        command, lang_hint = help_request
+        if lang_hint in (None, *lang_module.SUPPORTED):  # invalid --lang keeps argparse's error
+            lang = cli_error_language(lang_hint)
+            if command is None:
+                build_parser(lang=lang).print_help()
+                return 0
+            if command in _COMMAND_OPTIONS:
+                build_command_parser(command, lang).print_help()
+                return 0
+    parser = build_parser(lang=cli_error_language(cli_lang_hint(raw_argv)))
     args = parser.parse_args(raw_argv)
     _configure(args, parser)
     if args.range == "line":

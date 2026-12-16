@@ -514,10 +514,10 @@ class DashboardTests(unittest.TestCase):
         # 默认暗色：无 URL 参数、无保存偏好时首帧即为暗色
         self.assertIn("(localStorage.getItem('tk-theme')||'dark')", template)
         self.assertIn("let saved='dark';try{saved=localStorage.getItem('tk-theme')||'dark';}", template)
-        # backdrop-filter 只出现在外壳选择器上（≤5 个元素），图表卡片保持不透明
+        # backdrop-filter 只出现在 Spec 5.1 白名单外壳选择器上（≤3 个元素），常规数据卡片保持不透明
         rules = re.findall(r"([^{}]+)\{[^{}]*(?<!-webkit-)backdrop-filter:(?!none)[^{}]*\}", css)
         selectors = {sel.strip() for rule in rules for sel in rule.split(",")}
-        self.assertLessEqual(selectors, {".section-dock", "#toast", ".popover", ".palette", ".hud"})
+        self.assertLessEqual(selectors, {"header.topbar", ".popover", ".chart-tooltip"})
         self.assertIn(".card{background:var(--surface);", css)
         # 光斑层：固定、置底、不接收指针；只用 transform 动画；减少动效时静止
         aurora = re.search(r"body::before\{[^}]*\}", css).group(0)
@@ -569,28 +569,30 @@ class DashboardTests(unittest.TestCase):
         # 1) 两处暗色变量块必须逐项完全一致
         self.assertEqual(auto_dark_vars, explicit_dark_vars)
 
-        # 2) 暗色中性灰阶、主色、状态色、毛玻璃与去装饰约束
+        # 2) 暗色中性灰阶、主色、状态色、毛玻璃与去装饰约束（Spec 1.2–1.4）
         expected_dark_subset = {
+            "--bg-page": "#000000",
+            "--bg-surface": "#1C1C1E",
+            "--bg-surface-alt": "#2C2C2E",
             "--bg": "#000000",
             "--surface": "#1C1C1E",
             "--surface-2": "#2C2C2E",
             "--ink": "#F5F5F7",
             "--muted": "#98989D",
             "--faint": "#8E8E93",
-            "--border": "rgba(84,84,88,.60)",
+            "--border": "rgba(84,84,88,.58)",
             "--border-2": "rgba(84,84,88,.85)",
             "--accent": "#0A84FF",
             "--accent-2": "#0A84FF",
             "--accent-solid": "#0A84FF",
-            "--accent-soft": "rgba(10,132,255,.16)",
+            "--accent-soft": "rgba(10,132,255,.14)",
             "--track": "#3A3A3C",
             "--good": "#30D158",
             "--bad": "#FF453A",
             "--shadow": "none",
             "--chrome": "rgba(28,28,30,.72)",
-            "--chrome-strong": "rgba(28,28,30,.72)",
             "--chrome-brd": "rgba(255,255,255,.12)",
-            "--chrome-blur": "saturate(180%) blur(20px)",
+            "--chrome-blur": "blur(20px) saturate(180%)",
             "--aurora-a": "transparent",
             "--aurora-b": "transparent",
             "--aurora-c": "transparent",
@@ -601,50 +603,29 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("gradient(", explicit_dark_vars["--ring"])
         self.assertNotIn("122,162,247", explicit_dark_vars["--shadow-lift"])
 
-        # 3) 浅色变量块与主线完全一致，一个值都不动
-        expected_light_vars = {
-            "--bg": "#e6e4df",
-            "--surface": "#efede8",
-            "--surface-2": "#e7e5e0",
-            "--ink": "#25252b",
-            "--muted": "#4b4b54",
-            "--faint": "#5c5c66",
-            "--border": "#d8d5ce",
-            "--border-2": "#c9c5bd",
-            "--accent": "#2559c9",
-            "--accent-2": "#3b6fe0",
-            "--accent-solid": "#2559c9",
-            "--accent-soft": "rgba(37,89,201,.10)",
-            "--track": "#e1ded8",
-            "--good": "#0b8a60",
-            "--bad": "#c42020",
-            "--shadow": "0 1px 2px rgba(40,36,28,.05)",
-            "--shadow-pop": "0 14px 34px -10px rgba(40,36,28,.22),0 2px 6px rgba(40,36,28,.06)",
-            "--shadow-lift": "0 12px 28px -14px rgba(40,36,28,.30),0 0 0 1px rgba(37,89,201,.08)",
-            "--r-card": "14px",
-            "--r-tile": "11px",
-            "--r-bar": "3px",
-            "--glass": "var(--surface)",
-            "--glass-2": "var(--surface-2)",
-            "--glass-brd": "var(--border)",
-            "--chrome": "rgba(239,237,232,.66)",
-            "--chrome-strong": "rgba(239,237,232,.86)",
-            "--chrome-brd": "rgba(60,52,40,.10)",
-            "--aurora-a": "rgba(37,99,235,.10)",
-            "--aurora-b": "rgba(139,92,246,.08)",
-            "--aurora-c": "rgba(20,184,166,.06)",
-            "--ring": "linear-gradient(135deg,#2559c9,#7c5cd6 52%,#0f9d8a)",
-            "--blob-a": "transparent",
-            "--blob-b": "transparent",
-            "--blob-c": "transparent",
-            "--hero-grad": "linear-gradient(var(--ink),var(--ink))",
-            "--flow-project": "#3f6f9f",
-            "--flow-session": "#8659a5",
-            "--mode-ink": "#345b85",
-            "--font-sans": '-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI Variable","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif',
-            "--font-mono": 'ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace',
+        # 3) 柔和浅色变量块对齐 Spec 1.2–1.4（零大面积 #FFFFFF，零 monospace）
+        expected_light_subset = {
+            "--bg-page": "#E8E8ED",
+            "--bg-surface": "#F6F6F8",
+            "--bg-surface-alt": "#E2E2E8",
+            "--bg-elevated": "#F8F8FA",
+            "--fill-control": "#FAFAFC",
+            "--bg": "#E8E8ED",
+            "--surface": "#F6F6F8",
+            "--surface-2": "#E2E2E8",
+            "--ink": "#1D1D1F",
+            "--muted": "#5A5A5F",
+            "--faint": "#5A5A5F",
+            "--accent": "#0066CC",
+            "--accent-2": "#0066CC",
+            "--accent-solid": "#0066CC",
+            "--good": "#1D7E36",
+            "--bad": "#C91224",
+            "--font-mono": "var(--font-sans)",
         }
-        self.assertEqual(expected_light_vars, light_vars)
+        for key, expected in expected_light_subset.items():
+            self.assertEqual(expected, light_vars.get(key), key)
+        self.assertNotIn("monospace", css_raw.lower())
 
         # 4) 底部暗色组件覆写块在自动暗色与手动暗色两处保持逐条一致
         tail_marker = "/* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */"
@@ -696,12 +677,12 @@ class DashboardTests(unittest.TestCase):
         def contrast(a, b):
             hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
             return (hi + 0.05) / (lo + 0.05)
-        # 柔光亮色：底/表面都不是纯白，峰值亮度明显低于 #fff；暗色为苹果中性灰阶
-        self.assertIn("--bg:#e6e4df; --surface:#efede8; --surface-2:#e7e5e0;", template)
+        # 柔和浅色（Spec 1.2）：底/表面都不是纯白，暗色为苹果中性灰阶
+        self.assertIn("--bg:#E8E8ED; --surface:#F6F6F8; --surface-2:#E2E2E8;", template)
         self.assertIn("--bg:#000000; --surface:#1C1C1E; --surface-2:#2C2C2E;", template)
-        self.assertLess(luminance("#efede8"), 0.9)
-        for ink in ("#25252b", "#4b4b54", "#5c5c66", "#2559c9"):
-            for surface in ("#e6e4df", "#efede8", "#e7e5e0"):
+        self.assertLess(luminance("#F6F6F8"), 0.94)
+        for ink in ("#1D1D1F", "#5A5A5F", "#0066CC"):
+            for surface in ("#E8E8ED", "#F6F6F8"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
         for ink in ("#F5F5F7", "#98989D"):
             for surface in ("#000000", "#1C1C1E", "#2C2C2E"):
@@ -710,7 +691,7 @@ class DashboardTests(unittest.TestCase):
             for surface in ("#000000", "#1C1C1E"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
             self.assertGreaterEqual(contrast(ink, "#2C2C2E"), 3.0, (ink, "#2C2C2E"))
-        self.assertIn("--faint:#5c5c66", template)
+        self.assertIn("--faint:#5A5A5F", template)
         self.assertIn("--faint:#8E8E93", template)
         self.assertIn("dest-viewswitch", template)
         self.assertIn("project_model", template)
@@ -1412,7 +1393,7 @@ if(!all.rows.every(row=>row.evidence&&typeof row.evidence==='string'))throw new 
     def test_reuse_parts_are_exact_and_sum_to_total(self):
         cases = [
             ("claude", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
-            ("gemini", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
+            ("gemini", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("codex", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("unknown", 10, 5, 3, 0, 0, [5, 3, 0, 0, 2]),
         ]

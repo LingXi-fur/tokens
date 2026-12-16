@@ -16,7 +16,7 @@
 
 total 口径说明：
   claude : input + output + cache_read + cache_write
-  gemini : tokens.total（= input + output + cached + thoughts + tool）
+  gemini : tokens.total（= input + output + thoughts + tool；input 已含 cached，故不重复加）
   opencode: input + output + reasoning + cache.read + cache.write（output 不含 reasoning）
   codex  : total_tokens（input_tokens 已含 cached_input_tokens，故不重复加）
 """
@@ -76,7 +76,11 @@ from . import sources as _source_registry
 #   v27 = Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；配置值也进缓存签名
 #   v28 = 项目根嵌套时取最具体的根；根目录下的文件不算项目（旧 cwd 作废）
 #   v29 = Antigravity 忽略自身数据目录（~/.gemini），Cwd/文件证据或多项目冲突时留空
-CACHE_VERSION = 29
+#   v30 = Gemini CLI 的 tokens.input（promptTokenCount）已含 tokens.cached
+#         （cachedContentTokenCount），修正 _gemini_billing 计费输入扣 cached 及
+#         total = input + output + thoughts + tool 守恒校验，并修正缺省 total
+#         回退不再重复累加 cached
+CACHE_VERSION = 30
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有
@@ -225,9 +229,11 @@ def _codex_billing(usage):
     return _billing_result(present, values, parts, reasons)
 
 
-# Gemini tokens：六个字段全部必填；thoughts 单列计费分量，tool 无法归属到任何
-# 可定价分量（tool>0 整条 unknown，不硬摊给输出）；分量与 total 不一致整条
-# unknown。input 不含 cached；无 cache write 概念（schema 级 0）。
+# Gemini tokens：六个字段全部必填；与 Google GenAI usageMetadata / Codex 一致，
+# input（promptTokenCount）已含 cached（cachedContentTokenCount），计费输入扣
+# cached（cached > input 整条 unknown）；thoughts 单列计费分量，tool 无法归属到
+# 任何可定价分量（tool>0 整条 unknown，不硬摊给输出）；total 须等于 input +
+# output + thoughts + tool，不一致整条 unknown。无 cache write 概念（schema 级 0）。
 _GEMINI_BILLING_KEYS = {
     "input": "input",
     "output": "output",
@@ -252,12 +258,14 @@ def _gemini_billing(tokens):
         thoughts = values["thoughts"]
         tool = values["tool"]
         total = values["total"]
+        if cached > inp:
+            reasons.append("cache_exceeds_input")
         if tool > 0:
             reasons.append("unattributed_tool")
-        if total != inp + outp + cached + thoughts + tool:
+        if total != inp + outp + thoughts + tool:
             reasons.append("total_mismatch")
         if not reasons:
-            parts = [inp, outp, cached, 0, thoughts]
+            parts = [inp - cached, outp, cached, 0, thoughts]
     return _billing_result(present, values, parts, reasons)
 
 
@@ -722,10 +730,10 @@ def sanitize_session_title(raw, max_len=TITLE_MAX_LEN):
     if any(marker in lowered for marker in _TITLE_CONTINUATION_MARKERS):
         return ""
     # 取首个非空行；代码围栏 / 纯命令块在裁剪前判定（裁剪会吃掉前导反引号）。
-    first_line = re.split(r"[\r\n]+", text, 1)[0].lstrip()
+    first_line = re.split(r"[\r\n]+", text, maxsplit=1)[0].lstrip()
     if first_line.startswith("```") or first_line.startswith("$ ") or first_line.startswith("> "):
         return ""
-    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, 1)[0]).strip()
+    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, maxsplit=1)[0]).strip()
     first = first.strip(_TITLE_TRIM_CHARS)
     if not first:
         return ""
@@ -1405,11 +1413,11 @@ def _gemini_extract_records(messages, session, cwd):
                 "ts": ts,
                 "date": date,
                 "model": m.get("model") or "gemini-unknown",
-                "input": inp,           # input 不含 cached
+                "input": inp,           # input 已含 cached（promptTokenCount）
                 "output": outp + thoughts,
                 "cache_read": cached,
                 "cache_write": 0,
-                "total": tk.get("total") or (inp + outp + cached + thoughts + tool),
+                "total": tk.get("total") or (inp + outp + thoughts + tool),
                 "session": session,
                 "billing": _gemini_billing(tk),
             }
