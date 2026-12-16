@@ -102,6 +102,9 @@ def build_dashboard_html(records, since=None, until=None, sources=None,
         # 合成 Demo 不读取本机任何额度快照。
         include_quota=not demo,
     )
+    if demo:
+        from . import demo as demo_module
+        payload["quota"] = demo_module.build_demo_quota(generated_at, sources)
     wire = dashboard_wire.encode_payload(payload)
     return render_dashboard(
         wire,

@@ -47,6 +47,96 @@ _SESSION_TITLES = (
 )
 
 
+def build_demo_quota(generated_at=None, sources=None):
+    """Return deterministic synthetic quota entries for the demo Dashboard.
+
+    Uses quota._entry() so the field structure is exactly the same as the
+    real DATA.quota.entries payload, and anchors every timestamp to the demo
+    day so repeated builds are identical.
+    """
+    from . import quota
+
+    if generated_at is None:
+        generated_at = datetime.now(config.TZ)
+    if generated_at.tzinfo is None:
+        generated_at = generated_at.replace(tzinfo=config.TZ)
+    selected = set(sources or DEMO_SOURCES)
+
+    agy_observed = generated_at - timedelta(minutes=2)
+    expired_observed = generated_at - timedelta(days=2)
+    entries = [
+        quota._entry(
+            "claude",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=82.0,
+            resets_at=(generated_at + timedelta(hours=2)).isoformat(),
+            signal="estimate",
+            status="current",
+            observed_at=generated_at.isoformat(),
+            reason="safe_floor",
+        ),
+        quota._entry(
+            "claude",
+            window="week",
+            window_minutes=quota.WEEK_WINDOW_MINUTES,
+            used_percent=61.0,
+            resets_at=(generated_at + timedelta(days=2, hours=12)).isoformat(),
+            signal="estimate",
+            status="current",
+            observed_at=generated_at.isoformat(),
+            reason="safe_floor",
+        ),
+        quota._entry(
+            "antigravity",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=38.0,
+            resets_at=(generated_at + timedelta(hours=3)).isoformat(),
+            signal="official",
+            status="current",
+            observed_at=agy_observed.isoformat(),
+        ),
+        quota._entry(
+            "antigravity",
+            window="week",
+            window_minutes=quota.WEEK_WINDOW_MINUTES,
+            used_percent=49.0,
+            resets_at=(generated_at + timedelta(days=4, hours=12)).isoformat(),
+            signal="official",
+            status="current",
+            observed_at=agy_observed.isoformat(),
+        ),
+        quota._entry(
+            "gemini",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=24.0,
+            resets_at=(expired_observed + timedelta(hours=5)).isoformat(),
+            signal="official",
+            status="expired",
+            observed_at=expired_observed.isoformat(),
+            reason="past_reset",
+        ),
+        quota._entry(
+            "opencode",
+            signal="none",
+            status="unavailable",
+            reason="provider_dependent_no_local_quota",
+        ),
+    ]
+    entries = [entry for entry in entries if entry["source"] in selected]
+    if not any(entry["signal"] != "none" for entry in entries):
+        return None
+    return {
+        "generated_at": generated_at.isoformat(),
+        "timezone": config.timezone_name(),
+        "codex": [],
+        "claude": None,
+        "entries": entries,
+    }
+
+
 def build_demo(today=None, sources=None):
     """Return stable, timezone-aware synthetic records anchored to one day."""
     today = today or datetime.now(config.TZ).date()
@@ -150,4 +240,5 @@ def build_demo(today=None, sources=None):
         "until": today.isoformat(),
         "sources": list(selected),
         "session_titles": session_titles,
+        "quota": build_demo_quota(generated_at, selected),
     }
