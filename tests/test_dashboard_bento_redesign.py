@@ -507,6 +507,41 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_week_only_quota_entry_does_not_duplicate_inner_ring(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            info = page.evaluate(
+                """() => {
+                    DATA.quota.entries = DATA.quota.entries.filter(e => e.source !== 'antigravity');
+                    DATA.quota.entries.push({
+                        source: 'antigravity',
+                        group: null,
+                        window: 'week',
+                        window_minutes: 10080,
+                        used_percent: 42.0,
+                        resets_at: '2026-12-20T00:00:00+08:00',
+                        signal: 'official',
+                        status: 'current',
+                        observed_at: '2026-12-15T11:58:00+08:00',
+                        reason: null,
+                    });
+                    window.__BENTO__.render(true);
+                    const tile = document.querySelector('#bento-ring-grid .ring-tile[data-quota-tool="antigravity"]');
+                    return {
+                        state: tile?.dataset.quotaState,
+                        arcs: tile ? tile.querySelectorAll('.ring-arc').length : 0,
+                        metrics: tile?.querySelector('.ring-metrics')?.textContent?.trim(),
+                    };
+                }"""
+            )
+            self.assertEqual(info["state"], "official")
+            self.assertEqual(info["arcs"], 1)
+            self.assertNotIn("5h", info["metrics"])
+            self.assertIn("42%", info["metrics"])
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -986,6 +986,7 @@
         outer = entries[0];
       }
     }
+    if (inner === outer) inner = null;
 
     const sig = outer.signal || 'none';
     const st = outer.status || 'unavailable';
