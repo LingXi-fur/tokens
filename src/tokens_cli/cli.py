@@ -973,20 +973,23 @@ def _stream_is_tty(stream):
 class _ColdStartHint:
     """Print one progress line to TTY stderr if log reading exceeds ``delay`` seconds.
 
-    Never prints when stderr is not a TTY, and is never entered by ``tokens line``.
+    Never prints when stderr is not a TTY or when disabled (e.g. ``--json``),
+    and is never entered by ``tokens line`` or ``tokens serve``.
     """
 
-    def __init__(self, lang="en", *, delay=None, stream=None):
+    def __init__(self, lang="en", *, delay=None, stream=None, enabled=True):
         self.lang = "zh" if lang == "zh" else "en"
         self.delay = COLD_START_HINT_DELAY if delay is None else delay
         self.stream = sys.stderr if stream is None else stream
+        self.enabled = bool(enabled)
         self._timer = None
         self._lock = None
         self._done = False
         self.emitted = False
 
     def __enter__(self):
-        if self.delay is None or self.delay < 0 or not _stream_is_tty(self.stream):
+        if (not self.enabled or self.delay is None or self.delay < 0
+                or not _stream_is_tty(self.stream)):
             return self
         import threading
         self._lock = threading.Lock()
@@ -1064,7 +1067,7 @@ def main(argv=None):
     if args.range == "export":
         if selected_sources:
             try:
-                with _ColdStartHint(args.lang):
+                with _ColdStartHint(args.lang, enabled=not args.json):
                     records = readers.read_all(sources=selected_sources,
                                                use_cache=not args.no_cache)
             except readers.CollectionIncompleteError:
@@ -1098,7 +1101,7 @@ def main(argv=None):
                 print(flush=True)
             try:
                 if selected_sources:
-                    with _ColdStartHint(args.lang):
+                    with _ColdStartHint(args.lang, enabled=not args.json):
                         records = readers.read_all(sources=selected_sources,
                                                    use_cache=not args.no_cache)
                 else:
@@ -1146,7 +1149,7 @@ def main(argv=None):
                 doctor.print_attribution_coverage(attribution, lang=args.lang)
             return 0
         try:
-            with _ColdStartHint(args.lang):
+            with _ColdStartHint(args.lang, enabled=not args.json):
                 report = doctor.collect_models(
                     sources=selected_sources,
                     since=args.since,
@@ -1174,7 +1177,7 @@ def main(argv=None):
             _no_records_message(selected_sources)
             return 1
         try:
-            with _ColdStartHint(args.lang):
+            with _ColdStartHint(args.lang, enabled=not args.json):
                 report = quota.collect(
                     sources=selected_sources,
                     use_cache=not args.no_cache,
@@ -1241,7 +1244,7 @@ def main(argv=None):
             _no_records_message(selected_sources)
             return 1
         try:
-            with _ColdStartHint(args.lang):
+            with _ColdStartHint(args.lang, enabled=not args.json):
                 records = readers.read_all(sources=selected_sources,
                                            use_cache=not args.no_cache)
         except readers.CollectionIncompleteError:
@@ -1270,7 +1273,7 @@ def main(argv=None):
             _no_records_message(selected_sources, lang=args.lang)
             return 1
         try:
-            with _ColdStartHint(args.lang):
+            with _ColdStartHint(args.lang, enabled=not args.json):
                 records = readers.read_all(sources=selected_sources,
                                            use_cache=not args.no_cache)
         except readers.CollectionIncompleteError:
@@ -1325,7 +1328,7 @@ def main(argv=None):
         return 1
     collection_report = {}
     try:
-        with _ColdStartHint(args.lang):
+        with _ColdStartHint(args.lang, enabled=not args.json):
             records = readers.read_all(sources=selected_sources,
                                        use_cache=not args.no_cache,
                                        collection_report=collection_report)

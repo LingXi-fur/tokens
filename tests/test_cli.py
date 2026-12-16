@@ -3852,6 +3852,99 @@ class ColdStartHintTests(unittest.TestCase):
                 self.assertEqual("", err_tty.getvalue())
                 self.assertIn(line.PLACEHOLDER, out_tty.getvalue())
 
+    def test_json_and_serve_never_emit_progress_hint_even_on_tty(self):
+        import time
+
+        sample_record = {
+            "source": "claude", "ts": "2026-07-01T10:00:00Z", "date": "2026-07-01",
+            "model": "claude-sonnet-4", "input": 10, "output": 5,
+            "cache_read": 0, "cache_write": 0, "total": 15,
+            "session": "s1", "cwd": None,
+            "billing": {"v": 1, "present": {"input": True, "output": True,
+                        "cache_read": False, "cache_write": False},
+                        "raw": {"input": 10, "output": 5,
+                                "cache_read": None, "cache_write": None},
+                        "parts": [10, 5, 0, 0, 0], "uncertain": False, "reasons": []},
+        }
+
+        def slow_read(**_kwargs):
+            time.sleep(0.05)
+            return [dict(sample_record)]
+
+        def slow_quota(**_kwargs):
+            time.sleep(0.05)
+            return {"sources": ["claude"], "windows": {}}
+
+        def slow_models(**_kwargs):
+            time.sleep(0.05)
+            return {"sources": ["claude"], "models": []}
+
+        # --json subcommands must stay silent on TTY stderr even when slow.
+        for argv, extra_patches in (
+            (["top", "--json", "--lang", "zh"], [
+                mock.patch("tokens_cli.cli.readers.read_all", side_effect=slow_read),
+            ]),
+            (["outcomes", "--json", "--lang", "en"], [
+                mock.patch("tokens_cli.cli.readers.read_all", side_effect=slow_read),
+                mock.patch("tokens_cli.cli.outcomes.build_outcomes", return_value={"sessions": []}),
+            ]),
+            (["quota", "--json", "--lang", "zh"], [
+                mock.patch("tokens_cli.cli.quota.collect", side_effect=slow_quota),
+            ]),
+            (["doctor", "--json", "--lang", "en"], [
+                mock.patch("tokens_cli.cli.doctor.collect", return_value={"sources": []}),
+                mock.patch("tokens_cli.cli.readers.read_all", side_effect=slow_read),
+                mock.patch("tokens_cli.cli.doctor.collect_pricing_coverage", return_value={}),
+                mock.patch("tokens_cli.cli.doctor.collect_attribution_coverage", return_value={}),
+            ]),
+            (["doctor", "--models", "--json", "--lang", "zh"], [
+                mock.patch("tokens_cli.cli.doctor.collect_models", side_effect=slow_models),
+            ]),
+        ):
+            with self.subTest(argv=argv):
+                out_tty, err_tty = io.StringIO(), self._FakeTTY()
+                with mock.patch("tokens_cli.cli.source_registry.resolve",
+                                return_value=(["claude"], [], [], False)), \
+                        mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.01), \
+                        mock.patch("sys.stdout", out_tty), \
+                        mock.patch("sys.stderr", err_tty):
+                    for p in extra_patches:
+                        p.start()
+                    try:
+                        rc = cli.main(argv)
+                    finally:
+                        for p in reversed(extra_patches):
+                            p.stop()
+                self.assertEqual(0, rc)
+                self.assertEqual("", err_tty.getvalue())
+                json.loads(out_tty.getvalue())
+
+        # `tokens serve` never enters _ColdStartHint even on TTY stderr.
+        class _FakeServer:
+            server_address = ("127.0.0.1", 8765)
+
+            def serve_forever(self, poll_interval=0.25):
+                raise KeyboardInterrupt()
+
+            def server_close(self):
+                pass
+
+        def slow_create_server(*_args, **_kwargs):
+            time.sleep(0.05)
+            return _FakeServer()
+
+        out_tty, err_tty = io.StringIO(), self._FakeTTY()
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.01), \
+                mock.patch("tokens_cli.cli.live_dashboard.create_server",
+                           side_effect=slow_create_server), \
+                mock.patch("sys.stdout", out_tty), \
+                mock.patch("sys.stderr", err_tty):
+            rc = cli.main(["serve", "--lang", "zh"])
+        self.assertEqual(0, rc)
+        self.assertEqual("", err_tty.getvalue())
+
 
 class BadInputCliTests(unittest.TestCase):
     """Bad CLI input: exit 2, one clear localized line, no traceback/usage dump."""
