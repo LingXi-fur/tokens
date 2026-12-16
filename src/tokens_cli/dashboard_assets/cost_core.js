@@ -24,7 +24,8 @@ const COST_REFERENCE={
     google:{label:'Google',date:'2026-12-11',url:'https://aistudio.google.com/docs/pricing'},
     deepseek:{label:'DeepSeek',date:'2026-11-06',url:'https://api-docs.deepseek.com/quick_start/pricing'},
     zai:{label:'Z.ai',date:'2026-11-19',url:'https://docs.z.ai/guides/overview/pricing'},
-    moonshot:{label:'Moonshot AI',date:'2026-11-06',url:'https://platform.kimi.ai/docs/pricing'}
+    moonshot:{label:'Moonshot AI',date:'2026-11-06',url:'https://platform.kimi.ai/docs/pricing'},
+    stepfun:{label:'StepFun',date:'2026-12-15',url:'https://platform.stepfun.ai/docs/en/guides/pricing/details'}
   },
   prices:{
     'gpt-6.1-sol':{vendor:'openai',rates:['2','10','0.10','2.50',''],tier:'Standard 短上下文档 ≤272K'},
@@ -93,7 +94,10 @@ const COST_REFERENCE={
     'claude-opus-4.7':{vendor:'anthropic',date:'2026-11-06',rates:['5','25','0.50','6.25',''],tier:'官方价；缓存写取 5 分钟档'},
     'claude-sonnet-4.6':{vendor:'anthropic',date:'2026-11-06',rates:['3','15','0.30','3.75',''],tier:'官方价；缓存写取 5 分钟档'},
     'claude-haiku-4.5':{vendor:'anthropic',date:'2026-11-06',rates:['1','5','0.10','1.25',''],tier:'官方价；缓存写取 5 分钟档'},
-    'kimi-k3':{vendor:'moonshot',date:'2026-11-06',rates:['3','15','0.30','3',''],tier:'官方价；缓存写取 5 分钟档'}
+    'kimi-k3':{vendor:'moonshot',date:'2026-11-06',rates:['3','15','0.30','3',''],tier:'官方价；缓存写取 5 分钟档'},
+    /* 2026-12-15 核实 StepFun 国际站美元价（国内站为人民币 ¥7/¥0.70/¥20，不换算）：
+       缓存未命中输入已含写缓存，故缓存写留空；输出含思考过程，思考按输出价计。 */
+    'step-5':{vendor:'stepfun',date:'2026-12-15',rates:['1','2.70','0.10','','2.70'],tier:'官方国际站美元价；缓存写含在未命中输入价内；思考内容按输出计'}
   }
 };
 /* Antigravity 的 Claude 名称把思考档位拼在版本号后；档位不改变单价。

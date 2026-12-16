@@ -311,17 +311,17 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             )
 
             # Storage bar segment click filters hero & model rows; click again clears
-            hero_all = page.locator("#bento-hero-value").inner_text().strip()
+            hero_all = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             models_all = page.locator("#bento-model-rows .model-trigger").count()
             page.locator("#bento-storage-bar .storage-seg").first.click()
-            hero_filtered = page.locator("#bento-hero-value").inner_text().strip()
+            hero_filtered = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             models_filtered = page.locator("#bento-model-rows .model-trigger").count()
             self.assertNotEqual(hero_filtered, hero_all)
             self.assertLess(models_filtered, models_all)
 
             page.locator("#bento-storage-bar .storage-seg").first.click()
             self.assertEqual(
-                page.locator("#bento-hero-value").inner_text().strip(), hero_all
+                page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), hero_all
             )
             self.assertEqual(
                 page.locator("#bento-model-rows .model-trigger").count(),
@@ -370,6 +370,28 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             self.assertEqual(m["order"], sorted(m["order"]))
             for name, val in m["heights"].items():
                 self.assertGreaterEqual(val, 44, f"{name} touch height {val} < 44")
+
+            # #77 #5: Opening Settings popover on 390px must stay fully inside viewport
+            page.click("#mods-btn")
+            pop_rect = page.evaluate(
+                """() => {
+                    const r = document.getElementById('mods-pop').getBoundingClientRect();
+                    return {
+                        top: Math.round(r.top),
+                        bottom: Math.round(r.bottom),
+                        left: Math.round(r.left),
+                        right: Math.round(r.right),
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight,
+                        overflow: document.documentElement.scrollWidth > window.innerWidth,
+                    };
+                }"""
+            )
+            self.assertGreaterEqual(pop_rect["top"], 0)
+            self.assertLessEqual(pop_rect["bottom"], pop_rect["innerHeight"])
+            self.assertGreaterEqual(pop_rect["left"], 0)
+            self.assertLessEqual(pop_rect["right"], pop_rect["innerWidth"])
+            self.assertFalse(pop_rect["overflow"])
         finally:
             ctx.close()
 
@@ -389,37 +411,154 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             )
             self.assertTrue(closed_ok)
 
-            # Keyboard ArrowRight scrubs chart, Escape restores range summary; sr-only table populated
+            # Keyboard ArrowRight starts at index 0, End/Home jump to bounds, Escape resets;
+            # DigitReel aria-label stays synced even on same-shape value changes
             sr_rows = page.locator("#bento-trend-a11y-tbody tr").count()
             self.assertEqual(sr_rows, 7)
-            hero_before = page.locator("#bento-hero-value").inner_text().strip()
+            hero_before = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
             page.locator("#bento-chart-stage").focus()
             page.keyboard.press("ArrowRight")
-            scrub_visible = page.evaluate("() => !document.getElementById('bento-scrub-chip').hidden")
-            self.assertTrue(scrub_visible)
+            scrub_first = page.evaluate(
+                """() => ({
+                    hidden: document.getElementById('bento-scrub-chip').hidden,
+                    lockedIdx: window.__BENTO__.state.lockedIdx,
+                    aria: document.querySelector('#bento-hero-value .reel-root')?.getAttribute('aria-label'),
+                    ttVal: document.getElementById('bento-tt-val')?.textContent?.trim(),
+                })"""
+            )
+            self.assertFalse(scrub_first["hidden"])
+            self.assertEqual(scrub_first["lockedIdx"], 0)
+            self.assertEqual(scrub_first["aria"], scrub_first["ttVal"])
+
+            page.keyboard.press("End")
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.lockedIdx"), sr_rows - 1
+            )
+            page.keyboard.press("Home")
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.lockedIdx"), 0
+            )
             page.keyboard.press("Escape")
             self.assertTrue(page.evaluate("() => document.getElementById('bento-scrub-chip').hidden"))
             self.assertEqual(
-                page.locator("#bento-hero-value").inner_text().strip(), hero_before
+                page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"),
+                hero_before,
             )
 
-            # Enter Deep Analysis and verify h2 > button.dig-toggle (#77 #6) and back button
+            # Enter Deep Analysis and verify ALL h2 > button.dig-toggle (#77 #6),
+            # including i18n-keyed #section-daily-models and dynamically titled #section-delta
             page.click("#open-deep-analysis-btn")
             deep_state = page.evaluate(
-                """() => ({
-                    bentoHidden: document.getElementById('bento-view').hidden,
-                    deepVisible: !document.getElementById('deep-analysis-view').hidden,
-                    digBtnInsideH2: !!document.querySelector('#section-trend h2 > button.dig-toggle'),
-                })"""
+                """() => {
+                    const h2s = [...document.querySelectorAll('.dig-h2')];
+                    return {
+                        bentoHidden: document.getElementById('bento-view').hidden,
+                        deepVisible: !document.getElementById('deep-analysis-view').hidden,
+                        digBtnInsideH2: !!document.querySelector('#section-trend h2 > button.dig-toggle'),
+                        digCount: h2s.length,
+                        missingToggleIds: h2s
+                            .filter(h => !h.querySelector(':scope > button.dig-toggle[aria-expanded]'))
+                            .map(h => h.closest('section')?.id || ''),
+                        anyH2RoleButton: h2s.some(h => h.getAttribute('role') === 'button'),
+                    };
+                }"""
             )
             self.assertTrue(deep_state["bentoHidden"])
             self.assertTrue(deep_state["deepVisible"])
             self.assertTrue(deep_state["digBtnInsideH2"])
+            self.assertGreaterEqual(deep_state["digCount"], 10)
+            self.assertEqual(deep_state["missingToggleIds"], [])
+            self.assertFalse(deep_state["anyH2RoleButton"])
 
             page.click("#close-deep-analysis-btn")
             self.assertFalse(
                 page.evaluate("() => document.getElementById('bento-view').hidden")
             )
+        finally:
+            ctx.close()
+
+    def test_range_selector_switches_between_7d_30d_all_and_today(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            expected_titles = [
+                ("7d", "近 7 天估算花费"),
+                ("30d", "近 30 天估算花费"),
+                ("all", "全部估算花费"),
+                ("today", "今日估算花费"),
+                ("7d", "近 7 天估算花费"),
+                ("30d", "近 30 天估算花费"),
+            ]
+            for rng, expected_title in expected_titles:
+                page.click(f'#bento-range-seg button[data-range="{rng}"]')
+                info = page.evaluate(
+                    """() => ({
+                        bentoRange: window.__BENTO__.state.range,
+                        title: document.getElementById('bento-hero-title').textContent,
+                        pressed: document.querySelector('#bento-range-seg button[aria-pressed="true"]').dataset.range,
+                    })"""
+                )
+                self.assertEqual(info["bentoRange"], rng)
+                self.assertEqual(info["title"], expected_title)
+                self.assertEqual(info["pressed"], rng)
+        finally:
+            ctx.close()
+
+    def test_hiding_filtered_tool_clears_stale_filter(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            page.locator('#bento-storage-bar .storage-seg[data-tool="claude"]').click()
+            self.assertEqual(
+                page.evaluate("() => window.__BENTO__.state.toolFilter"), "claude"
+            )
+            page.click("#mods-btn")
+            page.locator('#sources-list label:has(input[data-source="claude"])').click()
+            after = page.evaluate(
+                """() => ({
+                    filter: window.__BENTO__.state.toolFilter,
+                    bannerHidden: document.getElementById('bento-filter-banner').hidden,
+                    models: document.querySelectorAll('#bento-model-rows .model-trigger').length,
+                })"""
+            )
+            self.assertIsNone(after["filter"])
+            self.assertTrue(after["bannerHidden"])
+            self.assertGreater(after["models"], 0)
+        finally:
+            ctx.close()
+
+    def test_week_only_quota_entry_does_not_duplicate_inner_ring(self):
+        ctx, page, _, errors = self._open_page(1440, 900)
+        try:
+            self.assertEqual(errors, [])
+            info = page.evaluate(
+                """() => {
+                    DATA.quota.entries = DATA.quota.entries.filter(e => e.source !== 'antigravity');
+                    DATA.quota.entries.push({
+                        source: 'antigravity',
+                        group: null,
+                        window: 'week',
+                        window_minutes: 10080,
+                        used_percent: 42.0,
+                        resets_at: '2026-12-20T00:00:00+08:00',
+                        signal: 'official',
+                        status: 'current',
+                        observed_at: '2026-12-15T11:58:00+08:00',
+                        reason: null,
+                    });
+                    window.__BENTO__.render(true);
+                    const tile = document.querySelector('#bento-ring-grid .ring-tile[data-quota-tool="antigravity"]');
+                    return {
+                        state: tile?.dataset.quotaState,
+                        arcs: tile ? tile.querySelectorAll('.ring-arc').length : 0,
+                        metrics: tile?.querySelector('.ring-metrics')?.textContent?.trim(),
+                    };
+                }"""
+            )
+            self.assertEqual(info["state"], "official")
+            self.assertEqual(info["arcs"], 1)
+            self.assertNotIn("5h", info["metrics"])
+            self.assertIn("42%", info["metrics"])
         finally:
             ctx.close()
 

@@ -653,12 +653,17 @@
       oldChars.every((c, i) => (/\d/.test(c)) === (/\d/.test(newChars[i])) && (/\d/.test(c) || c === newChars[i]));
 
     if (sameShape) {
+      const root = el.querySelector('.reel-root');
+      if (root) root.setAttribute('aria-label', targetStr);
       const tracks = el.querySelectorAll('.reel-track');
       let tIdx = 0;
       newChars.forEach(ch => {
         if (/\d/.test(ch)) {
           const track = tracks[tIdx++];
-          if (track) track.style.transform = `translateY(${-Number(ch) * 1.08}em)`;
+          if (track) {
+            track.dataset.target = ch;
+            track.style.transform = `translateY(${-Number(ch) * 1.08}em)`;
+          }
         }
       });
       return;
@@ -710,6 +715,11 @@
   function computeBentoViews() {
     computeActive7dTools();
     chooseInitialRange();
+    if (bentoState.toolFilter && !availableToolIds().includes(bentoState.toolFilter)) {
+      bentoState.toolFilter = null;
+      bentoState.hoverIdx = null;
+      bentoState.lockedIdx = null;
+    }
     // Auto-switch hero default metric to tokens ONLY if there is zero priced cost across all range and user hasn't explicitly forced cost
     const { currDays, prevDays } = sliceRangeDays(bentoState.range);
     currentAgg = aggregateWindow(currDays, bentoState.toolFilter, bentoState.showInactive);
@@ -1270,6 +1280,7 @@
         outer = entries[0];
       }
     }
+    if (inner === outer) inner = null;
 
     const sig = outer.signal || 'none';
     const st = outer.status || 'unavailable';
@@ -1697,8 +1708,7 @@
       // Sync with dashboard.js range state when user explicitly selects a range
       if (typeof applyRange === 'function') {
         const mapped = next === 'today' ? 'today' : (next === '7d' ? 'last7' : 'all');
-        if (state.range !== mapped) {
-          applyRange(mapped);
+        if (state.range !== mapped && applyRange(mapped)) {
           return;
         }
       }
@@ -1923,8 +1933,11 @@
         cancelTerrainGrowth();
         terrainProgress = 1;
         const step = e.shiftKey ? 7 : 1;
-        const cur = bentoState.lockedIdx === null ? (e.key === 'ArrowRight' ? 0 : n - 1) : bentoState.lockedIdx;
-        bentoState.lockedIdx = Math.max(0, Math.min(n - 1, cur + (e.key === 'ArrowRight' ? step : -step)));
+        if (bentoState.lockedIdx === null) {
+          bentoState.lockedIdx = e.key === 'ArrowRight' ? 0 : n - 1;
+        } else {
+          bentoState.lockedIdx = Math.max(0, Math.min(n - 1, bentoState.lockedIdx + (e.key === 'ArrowRight' ? step : -step)));
+        }
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
         announceChartDay(bentoState.lockedIdx);

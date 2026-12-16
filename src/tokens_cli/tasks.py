@@ -175,7 +175,7 @@ def _candidate_repos(repos):
     raw = os.environ.get("TOKENS_ATB_REPOS", "")
     for item in raw.split(os.pathsep):
         item = item.strip()
-        if not item or not os.path.isabs(item):
+        if not item or not config._is_rooted_path(item):
             continue
         path = os.path.realpath(item)
         if path in seen:
