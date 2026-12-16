@@ -26,8 +26,8 @@ from unittest import mock
 
 from tokens_cli import config, outcomes, readers
 
-WIN_DRIVE = str(PureWindowsPath("C:/Users/me/proj"))          # C:\Users\me\proj
-WIN_DRIVE_LOWER_SLASH = "c:/Users/me/proj"                    # c:/x as typed
+WIN_DRIVE = str(PureWindowsPath("C:/work/proj"))               # C:\work\proj
+WIN_DRIVE_LOWER_SLASH = "c:/work/proj"                         # c:/x as typed
 WIN_UNC = str(PureWindowsPath("//server/share/proj"))          # \\server\share\proj
 WIN_ROOTED = str(PureWindowsPath("/workspace/proj"))           # \workspace\proj
 POSIX_ABS = str(PurePosixPath("/workspace/proj"))              # /workspace/proj
