@@ -21,7 +21,7 @@ SRC = ROOT / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import __version__, alerts, cli, config, doctor, outcomes, readers
+from tokens_cli import __version__, alerts, cli, config, doctor, line, outcomes, readers
 
 
 class ConfigDoctorTests(unittest.TestCase):
@@ -863,6 +863,155 @@ class DoctorAttributionCoverageTests(unittest.TestCase):
         for needle in ("归属覆盖", "git 仓库", "非仓库有 cwd", "无 cwd",
                        "未判定", "attribution_coverage", "TOKENS_PROJECT_ROOTS"):
             self.assertIn(needle, zh_cli)
+
+
+class ClaudeQuotaSignalTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.claude_dir = root / ".claude"
+        self.projects = self.claude_dir / "projects"
+        self.projects.mkdir(parents=True)
+        self.cache = root / "cache"
+        self.cache.mkdir()
+        self.settings = self.claude_dir / "settings.json"
+        self.patches = mock.patch.multiple(
+            config,
+            CLAUDE_PROJECTS=str(self.projects),
+            CACHE_DIR=str(self.cache),
+        )
+        self.patches.start()
+        self.addCleanup(self.patches.stop)
+
+    def _configure(self, command="tokens line --stdin-session", as_object=True):
+        value = ({"type": "command", "command": command} if as_object else command)
+        self.settings.write_text(json.dumps({"statusLine": value}), encoding="utf-8")
+
+    def _cache(self, observed_offset=-60, reset_offset=3600, now=None):
+        anchor = now or self.NOW
+        observed = anchor.timestamp() + observed_offset
+        return line.save_claude_quota_cache({
+            "five_hour": {"used_percentage": 42,
+                          "resets_at": anchor.timestamp() + reset_offset},
+        }, observed_at=observed, cache_dir=str(self.cache))
+
+    def _clear_cache(self):
+        cache_path = Path(line.claude_quota_cache_path(cache_dir=str(self.cache)))
+        if cache_path.exists():
+            cache_path.unlink()
+
+    def test_connected_uses_fresh_cache_and_reports_sample_time(self):
+        self._configure()
+        self.assertTrue(self._cache())
+        before = self.settings.read_bytes()
+        signal = doctor.claude_quota_signal(now=self.NOW)
+        self.assertEqual("connected", signal["state"])
+        self.assertTrue(signal["configured"])
+        self.assertTrue(signal["observed_at"].startswith("2026-12-15T11:59"))
+        self.assertEqual(before, self.settings.read_bytes())
+
+        # Wrapper scripts or `./run line --stdin-session` with a fresh cache
+        # still report connected so doctor agrees with `tokens quota`.
+        self._configure(command="~/.claude/statusline-wrapper.sh", as_object=True)
+        signal = doctor.claude_quota_signal(now=self.NOW)
+        self.assertEqual("connected", signal["state"])
+        self.assertFalse(signal["configured"])
+        self.assertTrue(signal["observed_at"].startswith("2026-12-15T11:59"))
+
+    def test_configured_but_no_cache_or_expired_waits(self):
+        self._configure()
+        self.assertEqual("configured_waiting",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+        self.assertTrue(self._cache(observed_offset=-6 * 3600))
+        self.assertEqual("configured_waiting",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+        self.assertTrue(self._cache(observed_offset=-60, reset_offset=-10))
+        self.assertEqual("configured_waiting",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+
+    def test_not_configured_shapes_and_read_only(self):
+        self.assertEqual("not_configured",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+        self._configure(command="other-tool", as_object=True)
+        self.assertEqual("not_configured",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+        self._configure(as_object=False)
+        self.assertEqual("configured_waiting",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+
+        self.settings.write_text("{broken json", encoding="utf-8")
+        before = self.settings.read_bytes()
+        signal = doctor.claude_quota_signal(now=self.NOW)
+        self.assertEqual("not_configured", signal["state"])
+        self.assertEqual("invalid_json", signal["settings_status"])
+        self.assertEqual(before, self.settings.read_bytes())
+
+        self.settings.write_text("[]", encoding="utf-8")
+        signal = doctor.claude_quota_signal(now=self.NOW)
+        self.assertEqual("not_configured", signal["state"])
+        self.assertEqual("invalid", signal["settings_status"])
+
+        self.settings.write_text(json.dumps({"statusLine": 42}), encoding="utf-8")
+        self.assertEqual("not_configured",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+
+        self.settings.write_text(
+            json.dumps({"statusLine": {"type": "command", "command": 123}}),
+            encoding="utf-8",
+        )
+        self.assertEqual("not_configured",
+                         doctor.claude_quota_signal(now=self.NOW)["state"])
+
+    def test_report_json_and_bilingual_text(self):
+        self._configure()
+        self._cache(now=datetime.now(timezone.utc))
+        report = doctor.collect(["claude"])
+        self.assertEqual("connected", report["claude_quota_signal"]["state"])
+        self.assertEqual("connected",
+                         json.loads(json.dumps(report))["claude_quota_signal"]["state"])
+        for lang, needles in (
+            ("en", ("Claude quota signal: connected", "sampled")),
+            ("zh", ("Claude 官方额度信号: 已接通", "采样时间")),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report, lang=lang)
+            text = out.getvalue()
+            for needle in needles:
+                self.assertIn(needle, text)
+
+        # Configured but waiting for fresh cache.
+        self._clear_cache()
+        report = doctor.collect(["claude"])
+        self.assertEqual("configured_waiting", report["claude_quota_signal"]["state"])
+        for lang, needle in (
+            ("en", "Claude quota signal: configured, waiting for data"),
+            ("zh", "Claude 官方额度信号: 已配置但还没收到"),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report, lang=lang)
+            self.assertIn(needle, out.getvalue())
+
+        # Unconfigured text shows a copyable example and docs link in both languages.
+        self.settings.unlink()
+        report = doctor.collect(["claude"])
+        self.assertEqual("not_configured", report["claude_quota_signal"]["state"])
+        for lang, needles in (
+            ("en", ("Claude quota signal: not configured", '"statusLine"',
+                    "tokens line --stdin-session", "docs/cli.html#line")),
+            ("zh", ("Claude 官方额度信号: 未配置", '"statusLine"',
+                    "tokens line --stdin-session", "docs/zh/cli.html#line")),
+        ):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                doctor.print_report(report, lang=lang)
+            text = out.getvalue()
+            for needle in needles:
+                self.assertIn(needle, text)
 
 
 if __name__ == "__main__":
