@@ -785,19 +785,24 @@ def read_stdin_session(stream=None, *, timeout=STDIN_TIMEOUT):
             return None
         return parse_stdin_session(raw_bytes)
 
-    if os.name != "posix":
+    if os.name == "nt":
+        # Windows select() accepts sockets only. Never issue a blocking read
+        # on a pipe before checking how many bytes the writer has supplied.
+        import _winapi
+        import msvcrt
+        import stat
         try:
-            raw = stream.read(MAX_STDIN_BYTES + 1)
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISREG(mode):
+                raw = os.read(fd, MAX_STDIN_BYTES + 1)
+                return parse_stdin_session(raw) if len(raw) <= MAX_STDIN_BYTES else None
+            if not stat.S_ISFIFO(mode):
+                return None
+            handle = msvcrt.get_osfhandle(fd)
         except (OSError, ValueError):
             return None
-        if not raw:
-            return None
-        raw_bytes = raw.encode("utf-8", errors="ignore") if isinstance(raw, str) else raw
-        if not isinstance(raw_bytes, bytes) or len(raw_bytes) > MAX_STDIN_BYTES:
-            return None
-        return parse_stdin_session(raw_bytes)
-
-    import select
+    else:
+        import select
 
     deadline = time.monotonic() + max(0.001, float(timeout))
     chunks = []
@@ -806,21 +811,27 @@ def read_stdin_session(stream=None, *, timeout=STDIN_TIMEOUT):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        size = min(8192, MAX_STDIN_BYTES - total + 1)
         try:
-            ready, _, _ = select.select([fd], [], [], remaining)
-        except InterruptedError:
-            continue
-        except (OSError, ValueError):
-            return None
-        if not ready:
-            break
-        try:
-            chunk = os.read(fd, min(8192, MAX_STDIN_BYTES - total + 1))
+            if os.name == "nt":
+                try:
+                    available = _winapi.PeekNamedPipe(handle)[0]
+                except BrokenPipeError:
+                    break  # Writer closed after the last chunk.
+                if not available:
+                    time.sleep(min(0.005, remaining))
+                    continue
+                size = min(size, available)
+            else:
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    break
+            chunk = os.read(fd, size)
         except InterruptedError:
             continue
         except BlockingIOError:
             continue
-        except OSError:
+        except (OSError, ValueError):
             return None
         if not chunk:
             break

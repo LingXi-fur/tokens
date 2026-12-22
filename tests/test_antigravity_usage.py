@@ -1254,7 +1254,7 @@ class AntigravityCwdTests(unittest.TestCase):
                 fh.write("# synthetic\n")
             # Build a large (>20 KB) step_payload with non-140 filler, 140.2.7
             # ignored output artifact, and 140.2.3.9.2.1 file link.
-            link = _pb_str(1, f"file://{target}#L1-L5")
+            link = _pb_str(1, f"{Path(target).as_uri()}#L1-L5")
             view = _pb_bytes(9, _pb_bytes(2, link))
             big_artifact = _pb_bytes(7, b"ignored-output-" * 1500)
             f140 = _pb_bytes(140, _pb_bytes(2, big_artifact + _pb_bytes(3, view)))

@@ -1543,6 +1543,22 @@ class LineCliTests(unittest.TestCase):
                 self.assertIn("unpriced", text)
                 self.assertIn("待定价", text)
 
+    def test_stdin_session_reads_complete_pipe_and_redirected_file(self):
+        import os
+
+        payload = b'{"session_id":"abc123","cost":{"total_cost_usd":1.5}}'
+        expected = {"session_id": "abc123", "cost_usd": 1.5}
+        r_fd, w_fd = os.pipe()
+        with os.fdopen(r_fd, "rb", buffering=0) as reader:
+            with os.fdopen(w_fd, "wb", buffering=0) as writer:
+                writer.write(payload)
+            self.assertEqual(expected, line.read_stdin_session(reader))
+
+        with tempfile.TemporaryFile() as f:
+            f.write(payload)
+            f.seek(0)
+            self.assertEqual(expected, line.read_stdin_session(f))
+
     def test_stdin_session_tty_empty_timeout_bad_json_never_block_or_error(self):
         import os
         import time
