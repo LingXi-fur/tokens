@@ -21,6 +21,9 @@ def synthetic_records(records):
         "claude-sonnet-4-5": "gpt-5.6-luna",
         "gpt-5-codex": "gpt-6-sol",
         "gemini-2.5-pro": "deepseek-v4-pro",
+        # Keep one intentionally unpriced model in the world prototype fixture
+        # so its priced / pending / unknown states remain covered after #126.
+        "kimi-k3": "kimi-k2.6",
     }
     result = []
     for original in records:
@@ -35,6 +38,8 @@ def synthetic_records(records):
             row["billing"] = {"v": 1, "present": dict.fromkeys(components, True),
                               "raw": dict(zip(components, parts)), "parts": parts,
                               "uncertain": False, "reasons": []}
+        else:
+            row.pop("billing", None)
         result.append(row)
     return result
 

@@ -21,6 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_TESTS = (
+    "tests.test_card",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",
     "tests.test_quota", "tests.test_readers", "tests.test_hermetic_guard",
     "tests.test_finite_tokens",
@@ -49,6 +50,7 @@ LOGIC_TESTS = (
     "tests.test_privacy_canary",
     "tests.test_i18n_parity.PythonI18nParityTests",
     "tests.test_dashboard_mountain.TerrainCorePureTests",
+    "tests.test_setup",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
