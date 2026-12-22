@@ -50,6 +50,7 @@ LOGIC_TESTS = (
     "tests.test_privacy_canary",
     "tests.test_i18n_parity.PythonI18nParityTests",
     "tests.test_dashboard_mountain.TerrainCorePureTests",
+    "tests.test_pricing_ui.PricingCorePureTests",
     "tests.test_setup",
 )
 BROWSER_TESTS = (
@@ -65,6 +66,7 @@ BROWSER_TESTS = (
     "tests.test_i18n_parity.DashboardI18nParityTests",
     "tests.test_dashboard_bento_redesign",
     "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
+    "tests.test_pricing_ui.PricingUiBrowserTests",
 )
 TIMEOUTS = {"logic": 900, "browser": 1800}
 # Tests that can only run on one platform. Skipping them elsewhere is expected

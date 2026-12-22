@@ -78,6 +78,11 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
             </div>
           </div>
 
+          <div class="pop-row" id="pop-pricing-sync-row" data-i18n-skip>
+            <div><span id="pop-pricing-sync-label">自动同步公开价目表</span><small id="pop-pricing-sync-sub">发现未定价模型时整表拉取（默认关闭）</small></div>
+            <label class="pricing-sync-switch-wrap"><input type="checkbox" role="switch" id="pop-pricing-sync" aria-labelledby="pop-pricing-sync-label"><span class="switch" aria-hidden="true" id="pop-pricing-sync-sw"></span></label>
+          </div>
+
           <div class="pop-row" style="flex-direction:column;align-items:stretch;gap:6px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
               <span>环境动效</span>
@@ -152,6 +157,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
             </div>
             <div class="hero-value" id="bento-hero-value" aria-live="polite"></div>
             <div class="hero-subline num" id="bento-hero-subline"></div>
+            <div class="hero-pricing-action" id="bento-pricing-action" hidden></div>
           </div>
 
           <div class="hero-right">
@@ -788,6 +794,11 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
    <label class=cost-cur-label>币种 <select id=cost-currency aria-label="币种"><option value=CNY>CNY 人民币</option><option value=USD>USD 美元</option></select></label>
    <label class=cost-cur-label><input id=cost-reference type=checkbox> 使用官方参考价（USD）</label>
    <span class=sub style="color:var(--faint)">单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效</span>
+  </div>
+  <div class="cost-ed-pricing-bar" id=cost-pricing-bar data-i18n-skip>
+   <label class="cost-cur-label cost-ed-sync-label"><input id=cost-pricing-sync type=checkbox> <span id=cost-pricing-sync-label>发现未定价模型时自动同步公开价目表</span></label>
+   <div class="cost-ed-pricing-actions" id=cost-pricing-actions></div>
+   <span class="cost-ed-pricing-status" id=cost-pricing-status role=status aria-live=polite></span>
   </div>
   <div class=cost-confirm id=cost-currency-confirm hidden><span>切换币种会清空当前已填价格，不会自动换算。确定？</span><div><button class=ghostbtn id=cost-cur-ok type=button>清空并切换</button> <button class=ghostbtn id=cost-cur-cancel type=button>取消</button></div></div>
   <p class=cost-ed-note>source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。</p>
