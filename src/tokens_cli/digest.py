@@ -400,7 +400,9 @@ def run(args, sources, lang):
         cli._no_records_message(sources, lang=lang)
         return 1
     try:
-        records = readers.read_all(sources=sources, use_cache=not args.no_cache)
+        from . import cli
+        with cli._ColdStartHint(lang):
+            records = readers.read_all(sources=sources, use_cache=not args.no_cache)
     except readers.CollectionIncompleteError:
         print("Local log collection is incomplete; no digest was produced.",
               file=sys.stderr)

@@ -949,6 +949,75 @@ def _no_records_message(sources, lang="en"):
     )
 
 
+COLD_START_HINT_DELAY = 3.0
+COLD_START_HINT_TEXT = {
+    "zh": {
+        "reading": "正在首次读取日志，可能需要几秒钟…",
+    },
+    "en": {
+        "reading": "Reading logs for the first time, this may take a few seconds...",
+    },
+}
+
+
+def _stream_is_tty(stream):
+    isatty = getattr(stream, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except (OSError, ValueError):
+        return False
+
+
+class _ColdStartHint:
+    """Print one progress line to TTY stderr if log reading exceeds ``delay`` seconds.
+
+    Never prints when stderr is not a TTY or when disabled (e.g. ``--json``),
+    and is never entered by ``tokens line`` or ``tokens serve``.
+    """
+
+    def __init__(self, lang="en", *, delay=None, stream=None, enabled=True):
+        self.lang = "zh" if lang == "zh" else "en"
+        self.delay = COLD_START_HINT_DELAY if delay is None else delay
+        self.stream = sys.stderr if stream is None else stream
+        self.enabled = bool(enabled)
+        self._timer = None
+        self._lock = None
+        self._done = False
+        self.emitted = False
+
+    def __enter__(self):
+        if (not self.enabled or self.delay is None or self.delay < 0
+                or not _stream_is_tty(self.stream)):
+            return self
+        import threading
+        self._lock = threading.Lock()
+        timer = threading.Timer(self.delay, self._emit)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+        return self
+
+    def _emit(self):
+        with self._lock:
+            if self._done:
+                return
+            msg = COLD_START_HINT_TEXT[self.lang]["reading"]
+            try:
+                print(msg, file=self.stream, flush=True)
+                self.emitted = True
+            except OSError:
+                pass
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._timer is not None:
+            with self._lock:
+                self._done = True
+            self._timer.cancel()
+        return False
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if _is_line_argv(raw_argv):
@@ -998,8 +1067,9 @@ def main(argv=None):
     if args.range == "export":
         if selected_sources:
             try:
-                records = readers.read_all(sources=selected_sources,
-                                           use_cache=not args.no_cache)
+                with _ColdStartHint(args.lang, enabled=not args.json):
+                    records = readers.read_all(sources=selected_sources,
+                                               use_cache=not args.no_cache)
             except readers.CollectionIncompleteError:
                 print(
                     "Local log collection is incomplete; no export was written. "
@@ -1030,9 +1100,12 @@ def main(argv=None):
                 doctor.print_report(env_report, lang=args.lang)
                 print(flush=True)
             try:
-                records = (readers.read_all(sources=selected_sources,
-                                            use_cache=not args.no_cache)
-                           if selected_sources else [])
+                if selected_sources:
+                    with _ColdStartHint(args.lang, enabled=not args.json):
+                        records = readers.read_all(sources=selected_sources,
+                                                   use_cache=not args.no_cache)
+                else:
+                    records = []
                 now = datetime.now(config.TZ)
                 coverage = doctor.collect_pricing_coverage(
                     sources=selected_sources,
@@ -1076,12 +1149,13 @@ def main(argv=None):
                 doctor.print_attribution_coverage(attribution, lang=args.lang)
             return 0
         try:
-            report = doctor.collect_models(
-                sources=selected_sources,
-                since=args.since,
-                until=args.until,
-                use_cache=not args.no_cache,
-            )
+            with _ColdStartHint(args.lang, enabled=not args.json):
+                report = doctor.collect_models(
+                    sources=selected_sources,
+                    since=args.since,
+                    until=args.until,
+                    use_cache=not args.no_cache,
+                )
         except readers.CollectionIncompleteError:
             print(
                 "Local log collection is incomplete; no model attribution was produced. "
@@ -1103,10 +1177,11 @@ def main(argv=None):
             _no_records_message(selected_sources)
             return 1
         try:
-            report = quota.collect(
-                sources=selected_sources,
-                use_cache=not args.no_cache,
-            )
+            with _ColdStartHint(args.lang, enabled=not args.json):
+                report = quota.collect(
+                    sources=selected_sources,
+                    use_cache=not args.no_cache,
+                )
         except readers.CollectionIncompleteError:
             print(
                 "Local log collection is incomplete; no quota report was produced. "
@@ -1169,8 +1244,9 @@ def main(argv=None):
             _no_records_message(selected_sources)
             return 1
         try:
-            records = readers.read_all(sources=selected_sources,
-                                       use_cache=not args.no_cache)
+            with _ColdStartHint(args.lang, enabled=not args.json):
+                records = readers.read_all(sources=selected_sources,
+                                           use_cache=not args.no_cache)
         except readers.CollectionIncompleteError:
             print(
                 "Local log collection is incomplete; no outcomes report was produced. "
@@ -1197,8 +1273,9 @@ def main(argv=None):
             _no_records_message(selected_sources, lang=args.lang)
             return 1
         try:
-            records = readers.read_all(sources=selected_sources,
-                                       use_cache=not args.no_cache)
+            with _ColdStartHint(args.lang, enabled=not args.json):
+                records = readers.read_all(sources=selected_sources,
+                                           use_cache=not args.no_cache)
         except readers.CollectionIncompleteError:
             print(
                 "Local log collection is incomplete; no top-sessions report was produced. "
@@ -1251,9 +1328,10 @@ def main(argv=None):
         return 1
     collection_report = {}
     try:
-        records = readers.read_all(sources=selected_sources,
-                                   use_cache=not args.no_cache,
-                                   collection_report=collection_report)
+        with _ColdStartHint(args.lang, enabled=not args.json):
+            records = readers.read_all(sources=selected_sources,
+                                       use_cache=not args.no_cache,
+                                       collection_report=collection_report)
     except readers.CollectionIncompleteError:
         print(
             "Local log collection is incomplete; no report was written. "
