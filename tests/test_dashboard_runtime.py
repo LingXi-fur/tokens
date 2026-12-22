@@ -385,6 +385,7 @@ class DashboardRuntimeTests(unittest.TestCase):
             page.reload()
             self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             self.assertIsNone(page.evaluate("localStorage.getItem('tk-lang')"))
+            self.assertFalse(page.evaluate("viewParams().has('lang')"))
             self.assertIn("lang=zh", page.evaluate("portableViewURL()"))
             page.locator("#lang-btn").evaluate("(button) => button.click()")
             self.assertNotIn("lang=zh", page.evaluate("portableViewURL()"))

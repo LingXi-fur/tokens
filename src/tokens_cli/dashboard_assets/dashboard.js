@@ -3108,7 +3108,6 @@ function themeToken(name,fallback){const value=getComputedStyle(document.documen
 function validFocus(period,gran){return !!period&&effectiveGranRows(gran).some(r=>r.period===period);}
 function viewParams(){
   const p=new URLSearchParams();p.set('gran',state.gran);
-  if(document.documentElement.dataset.demoLang==='zh'&&dashboardLanguage==='zh')p.set('lang','zh');
   if(state.models.size!==DATA.models.length)DATA.models.filter(m=>state.models.has(m)).forEach(m=>p.append('model',m));
   if(state.focusPeriod)p.set('focus',state.focusPeriod);
   if(state.range!=='all'){p.set('range',state.range);if(state.range==='custom'&&isoDayValid(state.rangeDate))p.set('date',state.rangeDate);}
@@ -3119,8 +3118,20 @@ function viewParams(){
   const theme=currentTheme();if(theme!=='dark'||new URLSearchParams(location.search).get('t')==='dark')p.set('t',theme);/* 默认主题为暗色，URL 只记录偏离默认的选择 */
   return p;
 }
-function viewURL(){const u=new URL(location.href);u.search=viewParams().toString();u.hash='';return u.toString();}
-function portableViewURL(){if(location.protocol!=='file:')return viewURL();const q=viewParams().toString(),name=location.pathname.split('/').pop()||'dashboard.html';return name+(q?'?'+q:'');}
+function viewURL(){
+  const u=new URL(location.href);
+  u.search=viewParams().toString();
+  // Only the public demo can carry its entry hint. Local reports never set this marker.
+  if(document.documentElement.dataset.demoLang==='zh'&&dashboardLanguage==='zh')u.searchParams.set('lang','zh');
+  u.hash='';
+  return u.toString();
+}
+function portableViewURL(){
+  const url=viewURL();
+  if(location.protocol!=='file:')return url;
+  const name=location.pathname.split('/').pop()||'dashboard.html';
+  return name+new URL(url).search;
+}
 function syncViewURL(replace=true){if(restoringView||!history.replaceState)return;const u=viewURL(),marker=achievementHistoryOwned&&auxView==='achievements'?{tokensAuxView:'achievements'}:history.state;history[replace?'replaceState':'pushState'](marker,'',u);}
 function restoreViewFromURL(){
   const p=new URLSearchParams(location.search),g=p.get('gran')||((location.hash||'').replace('#',''));
