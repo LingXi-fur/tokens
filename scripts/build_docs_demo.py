@@ -30,6 +30,14 @@ DEMO_BAR = """<div class="demo-start" data-i18n-skip>
     <a href="../zh/getting-started.html#quickstart">在本机运行 <span aria-hidden="true">→</span></a>
   </div>
 </div>"""
+# Apply a Chinese entry hint before the template restores any saved preference.
+# Keep it out of local reports and never write a preference on the user's behalf.
+DEMO_LANGUAGE = """<script>
+if (new URLSearchParams(location.search).get('lang') === 'zh') {
+  document.documentElement.dataset.demoLang = 'zh';
+  document.documentElement.lang = 'zh-CN';
+}
+</script>"""
 DEMO_STYLE = """<style>
 .demo-start {background:var(--surface);border-bottom:1px solid var(--border);color:var(--ink)}
 .demo-start > div {display:flex;align-items:center;justify-content:center;gap:16px;padding:7px 12px;font-size:13px;font-weight:600}
@@ -103,7 +111,7 @@ def build_docs_demo(output=DEFAULT_OUTPUT, docs_root=DEFAULT_DOCS_ROOT):
             session_titles=bundle["session_titles"],
             demo=True,
             language="en",
-            head_meta=DEMO_META + "\n" + DEMO_STYLE,
+            head_meta="\n".join((DEMO_META, DEMO_STYLE, DEMO_LANGUAGE)),
         )
     finally:
         config.TZ = previous_timezone

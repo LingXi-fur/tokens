@@ -316,6 +316,15 @@ class DocsTests(unittest.TestCase):
                     minimum,
                 )
 
+    def test_chinese_demo_links_preserve_language(self):
+        url = "https://lingxi-fur.github.io/tokens/demo/"
+        for path in (DOCS / "zh").glob("*.html"):
+            html = path.read_text(encoding="utf-8")
+            self.assertEqual(html.count(url), html.count(url + '?lang=zh"'), path)
+        script = (DOCS / "assets/site.js").read_text(encoding="utf-8")
+        self.assertIn(f"'{url}?lang=zh'", script)
+        self.assertIn(f"'{url}'", script)
+
     def test_public_readmes_are_demo_first(self):
         demo_url = "https://lingxi-fur.github.io/tokens/demo/"
         preview_url = (
@@ -332,7 +341,9 @@ class DocsTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             with self.subTest(path=path.name):
                 self.assertGreaterEqual(text.count(demo_url), 5)
-                self.assertIn(badge + f"({demo_url})", text)
+                entry = demo_url + ("?lang=zh" if path.name == "README.zh-CN.md" else "")
+                self.assertIn(badge + f"({entry})", text)
+                self.assertEqual(text.count(demo_url), text.count(f"({entry})"))
                 self.assertIn(preview_url, text)
                 self.assertIn(no_install, text)
                 self.assertIn(

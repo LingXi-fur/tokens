@@ -370,6 +370,17 @@ class DashboardRuntimeTests(unittest.TestCase):
             page.locator("#lang-btn").evaluate("(button) => button.click()")
             self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             self.assertIn("占所选", page.locator("#brief-line").inner_text())
+            # A Chinese entry hint must survive URL normalization without
+            # becoming a saved preference or overriding the language button.
+            page.evaluate("localStorage.removeItem('tk-lang')")
+            page.goto(demo.as_uri() + "?lang=zh")
+            page.reload()
+            self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
+            self.assertIsNone(page.evaluate("localStorage.getItem('tk-lang')"))
+            page.locator("#lang-btn").evaluate("(button) => button.click()")
+            page.reload()
+            self.assertEqual("../getting-started.html#quickstart", link.get_attribute("href"))
+            self.assertEqual("en", page.evaluate("localStorage.getItem('tk-lang')"))
             page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
                 value: {writeText: async text => {window.copied = text;}}
             });""")

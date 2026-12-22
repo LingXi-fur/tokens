@@ -3107,6 +3107,7 @@ function themeToken(name,fallback){const value=getComputedStyle(document.documen
 function validFocus(period,gran){return !!period&&effectiveGranRows(gran).some(r=>r.period===period);}
 function viewParams(){
   const p=new URLSearchParams();p.set('gran',state.gran);
+  if(document.documentElement.dataset.demoLang==='zh')p.set('lang','zh');
   if(state.models.size!==DATA.models.length)DATA.models.filter(m=>state.models.has(m)).forEach(m=>p.append('model',m));
   if(state.focusPeriod)p.set('focus',state.focusPeriod);
   if(state.range!=='all'){p.set('range',state.range);if(state.range==='custom'&&isoDayValid(state.rangeDate))p.set('date',state.rangeDate);}
