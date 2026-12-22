@@ -3,21 +3,21 @@
 
 # tokens
 
-**看清 AI 编程 Token 去向，同时不把本地日志上传到任何地方。**
+**这周哪个 AI 编程工具用掉的 Token 最多？**
 
-把本机 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity 记录变成终端摘要、仅限回环地址的实时 Dashboard，或一个自包含离线 HTML 文件。
+在一张看板里对比 Claude Code、Codex、Gemini CLI、OpenCode 和 Antigravity 的用量和估算费用。支持终端摘要、本机实时看板和单文件离线 HTML 报告，日志留在本机。
 
-[![在线 Demo](https://img.shields.io/badge/demo-在线体验-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/)
+[![在线 Demo](https://img.shields.io/badge/demo-在线体验-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-5b8def)](https://github.com/LingXi-fur/tokens/blob/main/pyproject.toml)
 [![License](https://img.shields.io/badge/license-MIT-f59e0b)](https://github.com/LingXi-fur/tokens/blob/main/LICENSE)
 [![Privacy](https://img.shields.io/badge/privacy-local--first-a78bfa)](#隐私边界)
 
-[体验交互 Demo](https://lingxi-fur.github.io/tokens/demo/) · [克隆并运行](#克隆并运行) · [在线文档](https://lingxi-fur.github.io/tokens/zh/) · [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html) · [English](https://github.com/LingXi-fur/tokens/blob/main/README.md)
+[体验交互 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh) · [克隆并运行](#克隆并运行) · [在线文档](https://lingxi-fur.github.io/tokens/zh/) · [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html) · [English](https://github.com/LingXi-fur/tokens/blob/main/README.md)
 
 </div>
 
-**[打开合成 Demo](https://lingxi-fur.github.io/tokens/demo/)**，无需安装或登录。先看看哪些模型用量最高，再按项目追踪到具体会话。示例数据全部虚构。
+**[打开合成 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，无需安装或登录。先看看哪些模型用量最高，再按项目追踪到具体会话。示例数据全部虚构。
 
 **查看自己的用量** · 已安装 [uv](https://docs.astral.sh/uv/) 的用户可直接运行 GitHub 发布版 v0.3.0。
 
@@ -27,7 +27,7 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_
 
 看板只监听 `127.0.0.1`，按 Ctrl+C 停止。没有 uv、只想查一个工具，或想用最新源码？[生成适合你的命令](https://lingxi-fur.github.io/tokens/zh/getting-started.html#quickstart)。
 
-[![tokens Dashboard 合成数据预览](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
+[![tokens Dashboard 合成数据预览](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
 > 预览由真实 Dashboard 使用虚构记录生成，不含真实本地日志、私有路径、会话标识或路由配置。
 
@@ -187,7 +187,7 @@ Windows 下使用 venv 里的 `Scripts\python.exe` / `Scripts\tokens.exe`。0.3.
 | 目标 | 源码检出命令 | 行为 |
 |---|---|---|
 | 快速看终端摘要 | `./run day` | 最近 14 天终端报告 |
-| 安装前在线体验 | [打开在线合成 Demo](https://lingxi-fur.github.io/tokens/demo/) | 无需 clone、账号、本地日志或上传 |
+| 安装前在线体验 | [打开在线合成 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh) | 无需 clone、账号、本地日志或上传 |
 | 本机无日志体验 | `./run demo --open` | 只用合成数据，写入 `dashboard-demo.html` |
 | 长期开着 Dashboard | `./run serve --open` | 仅限回环地址的服务，页面内更新 |
 | 保存离线归档 | `./run dashboard --open` | 自包含的生成时快照 |
