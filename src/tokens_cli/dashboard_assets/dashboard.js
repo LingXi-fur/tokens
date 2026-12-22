@@ -5922,7 +5922,11 @@ function renderBrief(){
   if(!line)return;
   const en=dashboardLanguage==='en';
   const kicker=document.getElementById('brief-k');
-  if(IS_DEMO)return renderDemoBrief(en,line,kicker);
+  if(IS_DEMO){
+    renderDemoBrief(en,line,kicker);
+    renderBriefTips(en,{}, {},'unavailable');
+    return;
+  }
   if(kicker)kicker.textContent=en?'BRIEF · TODAY':'BRIEF · 今日简报';
   const o=briefO();
   const tot=briefTotals(o||{});
@@ -6047,7 +6051,6 @@ function briefWireActions(status){
 }
 
 function renderBriefTips(en,o,tot,status){
-  if(IS_DEMO)return;
   const box=document.getElementById('brief-tips');
   if(!box)return;
   const tips=[];
