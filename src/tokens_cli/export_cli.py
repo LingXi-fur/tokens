@@ -115,7 +115,9 @@ def csv_cell(value):
     elif isinstance(value, bool):
         text = "true" if value else "false"
     else:
-        text = str(value)
+        # Python 3.9/3.10 CSV readers reject NUL. Normalize before checking
+        # for a formula so removing a prefix cannot expose a formula leader.
+        text = str(value).replace("\x00", "")
     if _FORMULA_PREFIX_RE.match(text):
         text = "'" + text
     if _CSV_QUOTE_RE.search(text):

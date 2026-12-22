@@ -2916,6 +2916,9 @@ ctx.costView = () => ctx.CostCore.compute(payload.cost, {
   config: ctx.CostCore.defaultConfig(),
 });
 vm.runInContext(dashSrc.slice(csvCellStart, csvCellEnd), ctx);
+if(ctx.csvCell('\u0000=1') !== "'=1" || ctx.csvCell("a\u0000b") !== "ab") {
+  throw new Error("CSV NUL normalization or formula guard failed");
+}
 vm.runInContext(dashSrc.slice(costCsvStart, costCsvEnd), ctx);
 ctx.exportCostCSV();
 process.stdout.write(captured);
@@ -3145,7 +3148,10 @@ class ExportFormatAndSecurityTests(unittest.TestCase):
             with self.subTest(value=value):
                 cell = export_cli.csv_cell(value)
                 parsed = next(csv.reader(io.StringIO(cell)))[0]
-                self.assertEqual("'" + value, parsed)
+                self.assertEqual("'" + value.replace("\x00", ""), parsed)
+
+        self.assertEqual("ab", export_cli.csv_cell("a\x00b"))
+        self.assertEqual("", export_cli.csv_cell("\x00"))
 
         self.assertEqual('"a,b"', export_cli.csv_cell("a,b"))
         self.assertEqual('"say ""hi"""', export_cli.csv_cell('say "hi"'))

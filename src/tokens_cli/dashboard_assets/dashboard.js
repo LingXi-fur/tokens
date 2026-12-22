@@ -4038,7 +4038,7 @@ function copyExactValue(label,value){return copyText(String(value)).then(ok=>toa
 function downloadBlob(content,type,filename){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),0);}
 /* 共享 CSV 单元格转义：防公式前缀（含前导空白/控制字符/Unicode 空白如 NBSP、U+FEFF 后的 = + - @，前置单引号），再标准双引号转义（逗号/引号/CR/LF） */
 function csvCell(value){
-  let s=String(value===null||value===undefined?'':value);
+  let s=String(value===null||value===undefined?'':value).replace(/\u0000/g,'');
   if(/^[ \t\r\n\u0000-\u001f\u007f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]*[=+\-@]/.test(s))s="'"+s;
   return /["\r\n,]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;
 }

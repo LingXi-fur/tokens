@@ -1352,9 +1352,10 @@ def gemini_files():
         os.path.join(base, "*", "chats", "*", "*.jsonl"),
         os.path.join(base, "*", "chats", "*", "*.json"),
     )
-    jsonl_paths = []
-    json_paths = []
-    seen = set()
+    # Resolve the root separately: even the temp directory can be a symlink.
+    # Prefer the actual project name over an alias regardless of glob order.
+    root = os.path.realpath(config.GEMINI_TMP)
+    candidates = {}
     for pattern in patterns:
         for path in glob.glob(pattern):
             if not os.path.isfile(path):
@@ -1363,13 +1364,18 @@ def gemini_files():
                 key = os.path.normcase(os.path.realpath(path))
             except OSError:
                 key = os.path.normcase(os.path.abspath(path))
-            if key in seen:
-                continue
-            seen.add(key)
-            if path.lower().endswith(".jsonl"):
-                jsonl_paths.append(path)
-            else:
-                json_paths.append(path)
+            relative = os.path.relpath(path, config.GEMINI_TMP)
+            alias = os.path.normcase(os.path.join(root, relative)) != key
+            rank = (alias, path)
+            if key not in candidates or rank < candidates[key]:
+                candidates[key] = rank
+    jsonl_paths = []
+    json_paths = []
+    for _, path in candidates.values():
+        if path.lower().endswith(".jsonl"):
+            jsonl_paths.append(path)
+        else:
+            json_paths.append(path)
     jsonl_keys = {os.path.normcase(os.path.abspath(path)) for path in jsonl_paths}
     jsonl_keys.update(
         os.path.normcase(os.path.realpath(path)) for path in jsonl_paths

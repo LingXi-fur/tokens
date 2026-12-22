@@ -773,6 +773,10 @@ if (model.includes('opus')) { return 'provider-b,backend-large'; }
                     found,
                 )
                 self.assertNotIn(str(legacy_migrated), found)
+                glob_files = readers.glob.glob
+                with mock.patch.object(readers.glob, "glob", side_effect=lambda pattern: sorted(
+                        glob_files(pattern), key=lambda path: "myproj-alias" not in path)):
+                    self.assertEqual(found, readers.gemini_files())
 
                 recs_main, partial_main = readers.gemini_parse_state(str(migrated_jsonl))
                 self.assertEqual(0, partial_main)
