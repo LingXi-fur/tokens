@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Start a local dashboard from the README with uvx or build a command for your tool in the English or Chinese setup guide. The hosted demo links straight to the guide. / 中英文 README 新增 uvx 启动命令，在线演示可直接进入快速开始页，按系统和工具生成本机命令。
 - Add JSON output schema contract tests (`tests/test_json_contracts.py` and `tests/fixtures/json_contracts/`) covering every `--json` command on isolated `tokens demo` data so key removals or type changes fail with the exact JSON path, and document the stability promise in the CLI docs (#123). / 新增 `--json` 输出契约测试（`tests/test_json_contracts.py` 与 `tests/fixtures/json_contracts/`），在隔离临时目录中用 `tokens demo` 合成数据校验所有支持 `--json` 的命令，误删键或改类型会带精确 JSON 路径失败，并在 CLI 文档补充稳定性说明（#123）。
 - Add an optional pure Canvas 2D "Token Mountain" view under the All-time range with peak pins, hover/keyboard day inspection, orbit drag, and reduced-motion support (#108). / 「全部」时间范围新增纯 Canvas 2D「Token 山境」可选视图，支持峰值标注、悬停与键盘逐日查看、拖拽旋转视角与减弱动效适配（#108）。
 - Add deterministic synthetic quota entries covering all four ring states (official, estimate, expired, no local signal) to `tokens demo` and the docs demo (#124). / `tokens demo` 与文档演示页新增确定的四状态合成额度条目（官方、估算、已过期、无本地信号），完整呈现同心双环额度状态（#124）。
@@ -41,6 +42,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The synthetic demo opens with token usage and model share for the selection. Sample logs have no Git history to measure. / 合成演示首屏展示所选范围的 Token 用量与模型占比，避免在没有 Git 历史的示例里展示提交回报。
 - Redesigned the offline dashboard with a dark-first theme and a soft-light mode that avoids harsh pure white: the first screen puts large-type spend with a scrubbable trend chart, a segmented tool breakdown bar, four-state concentric subscription quota rings, and expandable per-model details front and center, moves Achievements, Token Almanac, and other detailed views into a Deep Analysis page with all metrics and exports intact, trims the top bar to time range, theme, and settings, and brings accessibility fixes and faster first-screen rendering (#107). / 看板重新设计：默认暗色主视觉，浅色改为柔和浅灰不刺眼；首屏聚焦大字花费与可刷选趋势图、工具构成分段条、套餐额度同心双环（如实区分四种状态）和按模型明细；成就、年鉴、归因等原有详细模块与全部导出完整收进“深度分析”页，口径不变；顶栏精简为时间范围、主题和设置三项，同时改善键盘无障碍体验并加快首屏加载（#107）。
 - Restyled the documentation site in Apple-style dark and soft-light themes with a single accent color, collapsible mobile sidebar, and reduced-motion support, while keeping all documentation copy unchanged (#115). / 文档站换用与新看板一致的苹果风暗色和柔和浅色外观，统一单一强调色、手机端可折叠侧边栏与减少动效支持，页面文案不变（#115）。
 - `tokens <command> --help` now lists only the options accepted by that subcommand along with short usage examples (including `--lang zh` Chinese help), while `tokens --help` remains the full overview and `tokens line` stays fast (#119). / `tokens <子命令> --help` 现在只列出该子命令实际支持的参数并附简短示例（支持 `--lang zh` 中文帮助），`tokens --help` 仍保留完整总览，`tokens line` 启动速度不变（#119）。

@@ -773,6 +773,24 @@ p {
 }
 
 /* 代码块与行内代码 */
+.quickstart {
+  padding: clamp(16px, 3vw, 26px); border: 1px solid var(--separator-strong);
+  border-radius: 18px; background: var(--bg-surface);
+}
+.quickstart h2 { margin: 0 0 20px; font-size: 24px; }
+.quick-options:not([hidden]) {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 14px;
+}
+.quick-options label { font-size: 13px; font-weight: 600; }
+.quick-options select {
+  display: block; width: 100%; margin-top: 5px; padding: 10px;
+  background: var(--bg-surface-alt); border: 1px solid var(--separator-strong); border-radius: 9px;
+  color: inherit; font: inherit; font-size: 15px;
+}
+.quickstart p { font-size: 14px; color: var(--text-secondary); margin: 16px 0 0; }
+.quickstart pre { margin: 14px 0; padding: 46px 16px 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.quickstart .copy-button { color: var(--accent); font-size: 13px; font-weight: 600; }
+
 pre {
   position: relative;
   margin: 16px 0 24px;

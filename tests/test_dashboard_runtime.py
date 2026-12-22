@@ -353,6 +353,45 @@ class DashboardRuntimeTests(unittest.TestCase):
         cls._playwright.stop()
         cls._tmp.cleanup()
 
+    def test_demo_to_quickstart_in_browser(self):
+        from scripts.build_docs_demo import build_docs_demo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            demo = build_docs_demo("demo/index.html", Path(tmp))
+            page = self._browser.new_page(viewport={"width": 375, "height": 812})
+            self.addCleanup(page.close)
+            page.set_default_timeout(5000)
+            page.goto(demo.as_uri())
+            self.assertIn("accounts for", page.locator("#brief-line").inner_text())
+            self.assertEqual(4, page.locator("#brief-cards .brief-card").count())
+            self.assertNotIn("$0", page.locator("#section-brief").inner_text())
+            link = page.locator(".demo-start a:visible")
+            self.assertEqual("../getting-started.html#quickstart", link.get_attribute("href"))
+            page.locator("#lang-btn").evaluate("(button) => button.click()")
+            self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
+            self.assertIn("占所选", page.locator("#brief-line").inner_text())
+            page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
+                value: {writeText: async text => {window.copied = text;}}
+            });""")
+            for locale in ("", "zh"):
+                page.goto((ROOT / "docs" / locale / "getting-started.html").as_uri())
+                panel = page.locator("#quickstart")
+                code = panel.locator("pre code")
+                for method, executable in (("uv", "tokens"), ("unix", "./run"),
+                                           ("win", r".\.venv\Scripts\tokens.exe")):
+                    panel.locator("[name=method]").select_option(method)
+                    for action, args in (("doctor", "doctor"), ("demo", "demo --open"),
+                                         ("serve", "serve --open --port 0")):
+                        panel.locator("[name=action]").select_option(action)
+                        panel.locator("[name=source]").select_option("codex")
+                        text = code.text_content()
+                        self.assertIn(f"{executable} {args} --source codex", text)
+                        panel.locator("button").click()
+                        self.assertEqual(text, page.evaluate("window.copied"))
+                        self.assertTrue(panel.evaluate("(el) => el.scrollWidth <= el.clientWidth"))
+                panel.locator("[name=source]").select_option("auto")
+                self.assertNotIn("--source", code.text_content())
+
     def new_page(
         self,
         *,
