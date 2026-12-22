@@ -1369,9 +1369,14 @@ def main(argv=None):
             generated_at=bundle["generated_at"],
             session_titles=bundle["session_titles"],
             demo=True,
+            language=args.lang,
         )
-        print(f"Synthetic demo Dashboard: {path}")
-        print("Uses generated sample data only; no local AI CLI logs were read.")
+        if args.lang == "zh":
+            print(f"合成演示 Dashboard：{path}")
+            print("仅使用生成的示例数据，未读取任何本机 AI CLI 日志。")
+        else:
+            print(f"Synthetic demo Dashboard: {path}")
+            print("Uses generated sample data only; no local AI CLI logs were read.")
         if args.open:
             _open_generated(path)
         return 0
@@ -1409,6 +1414,7 @@ def main(argv=None):
             until=args.until,
             sources=selected_sources,
             anonymize=args.anonymize,
+            language=args.lang,
             collection_report=collection_report,
         )
         print(f"Dashboard: {path}")
