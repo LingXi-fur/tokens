@@ -120,7 +120,7 @@
       },
       "attributed_ratio": "number",
       "attributed_session_ratio": "number",
-      "attributed_cost_ratio": "null"
+      "attributed_cost_ratio": "number|null"
     },
     "sources": [
       {
@@ -156,7 +156,7 @@
         },
         "attributed_ratio": "number",
         "attributed_session_ratio": "number",
-        "attributed_cost_ratio": "null"
+        "attributed_cost_ratio": "number|null"
       }
     ],
     "no_cwd_model_count": "integer",
