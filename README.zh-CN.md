@@ -3,9 +3,9 @@
 
 # tokens
 
-**看清你的 AI 编程 Token 和钱到底花哪儿了——100% 本地。**
+**在本机对比 AI 编程工具的用量和估算费用。**
 
-在一张看板里汇总 Claude Code、Codex、Gemini CLI、OpenCode 与 Antigravity 的用量、估算花费、订阅额度与 7 天代码留存产出。零账号、零遥测、零日志上传。
+在一张看板里汇总 Claude Code、Codex、Gemini CLI、OpenCode 与 Antigravity 的用量、估算花费、订阅额度与 7 天代码留存产出。无需注册，用量日志保留在本机。
 
 [![在线 Demo](https://img.shields.io/badge/demo-在线体验-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)
@@ -29,16 +29,18 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_
 
 > 预览使用合成数据，不含真实本地日志。在线演示和上方下载链接对应稳定版 v0.3.0。要体验带额度环的新版看板，请按 [0.4.0 候选版试用说明](https://github.com/LingXi-fur/tokens/pull/9) 从源码启动。
 
+试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
+
 ## 快速开始
 
 环境要求：macOS、Linux 或 Windows 上的 **Python 3.9+**（Windows 另需纯数据包 `tzdata` 以稳定使用 IANA 时区）。还没有本机日志？直接打开[在线 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)或运行 `./run demo --open`。
 
-### 1. 通过 `pipx` 或 GitHub Release wheel 安装
+### 1. 用 `pipx` 安装稳定版
 
-使用 `pipx` 直接从 GitHub 安装（此处不假定 PyPI 已有新版；带 tag 的 wheel 与 `SHA256SUMS` 发布于 [GitHub Releases](https://github.com/LingXi-fur/tokens/releases)）：
+以下命令使用与上方 `uvx` 相同的安装包。[GitHub Releases](https://github.com/LingXi-fur/tokens/releases) 提供安装包及 `SHA256SUMS`。
 
 ```sh
-pipx install git+https://github.com/LingXi-fur/tokens
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
@@ -51,7 +53,7 @@ tokens serve --open
 git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
-./run serve --open      # 本机回环实时看板，监听 127.0.0.1（每 5 分钟扫描，default 300 秒）
+./run serve --open      # 本机回环实时看板，监听 127.0.0.1（默认每 5 分钟扫描一次）
 ./run demo --open       # 合成数据预览，不读取任何本机日志
 ./run dashboard --open  # 生成自包含离线 HTML 快照
 ```
@@ -80,9 +82,9 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 - **五大 AI 编程工具一站自动发现** — 默认按 `--source auto` 自动启用可读的 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity，遵循 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME` 与 `OPENCODE_DB`，所有日志始终留在本机。
 - **暗色优先苹果风 Bento 看板** — 首屏聚焦大字花费/Token 主指标、可刷选每日趋势图、工具构成分段条、四状态诚实**套餐额度**同心双环（实心弧官方、虚线 `Est` 估算、灰环已过期、空环无本地信号）与按模型明细；「全部」范围提供纯 Canvas 2D **Token 山境**可选视图，支持柔光浅色切换，完整报表、额度追踪、订阅回本、数据寻迹与导出收进**深度分析**页。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与按模型/工具性价比对比（仅按精确别名/前缀规则合并写法）；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算每张任务成本。
-- **隐私无损的动态公开价目表** — 页面默认内嵌官方 USD 参考价（零联网）。需要补充新模型时，运行 `tokens pricing update` 或在 `tokens serve` 看板里一键点击**拉取公开价目表**（精选 `docs/pricing.json` → LiteLLM / OpenRouter 整表静态 HTTPS GET，**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可彻底禁网。「设置单价」弹窗还支持离线相似模型一键填充草稿。
+- **可选的公开价目表** — 页面默认内嵌官方 USD 参考价（零联网）。需要补充新模型时，运行 `tokens pricing update` 或在 `tokens serve` 看板里一键点击**拉取公开价目表**（精选 `docs/pricing.json` → LiteLLM / OpenRouter 整表静态 HTTPS GET，**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用公开价格下载。「设置单价」弹窗还支持离线相似模型一键填充草稿。
 - **终端状态栏与日常工作流** — `tokens line` 提供 300ms 一行摘要给 shell 提示符、tmux 和 Claude Code `statusLine`（配合 `tokens setup claude-statusline`）；`tokens top` 排行最烧钱会话；`tokens digest` 生成 ≤30 行周报；`tokens export` 导出防公式注入 CSV/JSONL；`tokens service` 让 `tokens serve` 开机自启并支持可选烧钱提醒（`TOKENS_ALERTS=1`）。
-- **脱敏分享卡片（`tokens card`）** — 纯 Python 标准库生成 1200×630 苹果风深色/柔光浅色 SVG 用量摘要卡片（零外部字体/URL），绝不包含项目名、路径、会话 ID 或对话正文。
+- **用量分享卡（`tokens card`）** 可生成深色或浅色 SVG。先用 `tokens card --demo --lang zh --output sample.svg` 查看合成示例。真实卡片省略项目路径、会话 ID 和对话内容，分享前请检查日期、模型名称和汇总用量。
 
 ## 命令一览
 
@@ -92,7 +94,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 | `tokens serve --open` | 本机回环实时看板，监听 `127.0.0.1`（默认每 `300` 秒扫描）。 |
 | `tokens dashboard --open` | 生成自包含离线 HTML 快照（加 `--anonymize` 做假名化分享副本）。 |
 | `tokens demo --open` | 使用四状态额度环与已定价合成模型生成演示看板，不读本机日志。 |
-| `tokens card` | 生成始终匿名的 1200×630 SVG 摘要卡片（`--theme dark\|light`、`--demo`、`--output -`）。 |
+| `tokens card` | 生成 1200×630 SVG 摘要卡片（`--theme dark\|light`、`--demo`、`--output -`）。 |
 | `tokens outcomes` | 只读统计 git 提交、每 `$1` 7 天留存行、返工税及可选 `atb` 任务成本。 |
 | `tokens quota` | 统一订阅额度视图（Claude 官方/估算、Codex 快照、可选 `agy usage`、OpenCode 429）。 |
 | `tokens line` | 经 `/api/line` 输出一行状态栏摘要（`--stdin-session`、`--format "{quota}"`、`--json`）。 |
@@ -118,8 +120,8 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 ## 隐私与安全
 
 - **默认完全本地：** 日志读取、聚合、回环服务（仅 `127.0.0.1`）与导出无需账号、后端或遥测。核心逻辑基于 Python 标准库（Windows 另需 `tzdata`）。
-- **不读不存对话正文：** 缓存、报告、`--json` 输出、`/api/line` 与 `tokens card` 均不含对话正文、文件内容或 API 密钥，并由五来源端到端隐私金丝雀测试守护。
-- **公开价目表默认零联网：** 除非手动运行 `tokens pricing update`、在 `tokens serve` 中点击**拉取公开价目表**或显式开启 `tk-pricing-sync-v1`，否则绝不发起请求；拉取仅下载公开静态整表，零 query 参数、不传模型名。设 `TOKENS_OFFLINE=1` 可彻底禁止外联。
+- **报告省略对话正文：** 缓存、报告、`--json` 输出、`/api/line` 与 `tokens card` 均不含对话正文、文件内容或 API 密钥，并由五来源端到端隐私金丝雀测试守护。
+- **公开价目表默认零联网：** 除非手动运行 `tokens pricing update`、在 `tokens serve` 中点击**拉取公开价目表**或显式开启 `tk-pricing-sync-v1`，否则不会下载公开价格。下载整表时不传查询参数或模型名。设 `TOKENS_OFFLINE=1` 可禁止下载价目表。如需同时停用 Antigravity 的 `agy usage` 额度查询，请另设 `TOKENS_QUOTA_DISABLE_CLI=1`。
 - **如实标注口径：** `tokens dashboard --anonymize` 为假名化（不是保证完全匿名），写出 `dashboard-anonymized.html`。Cache Read 表示缓存读取量，不等同确认的货币节省。费用为官方参考或手填估算，非渠道实际账单。
 - **加固的回环服务：** `tokens serve` 内置单连接读超时、请求行/请求头上限、`Sec-Fetch-Site` 跨站拦截，以及 `POST /api/pricing/refresh` 的 `X-Tokens-Request: 1` CSRF 校验。
 

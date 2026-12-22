@@ -1,0 +1,57 @@
+name: 首次试用反馈 / First-run feedback
+description: 安装没成功或只看了演示？告诉我们卡在哪一步。 / Tell us where you got stuck, even if you only tried the demo.
+title: "[First run] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这里的反馈是公开的。请用自己的话概括问题。**
+        请勿上传或粘贴真实日志、私人报告、看板截图、密钥、提示词、会话 ID 或本机路径。
+
+        **This issue is public. Describe the problem in your own words.**
+        Leave out logs, private reports, dashboard screenshots, secrets, prompts, session IDs and local paths.
+  - type: dropdown
+    id: channel
+    attributes:
+      label: 试用入口 / What did you try?
+      options:
+        - 在线演示 / Online demo
+        - 稳定版 / Stable release
+        - 预览分支 / Preview branch
+        - 不确定 / Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 卡在哪一步？ / Where did you get stuck?
+      options:
+        - 看不懂操作说明 / Following the guide
+        - 安装或启动 / Installing or starting tokens
+        - 找不到用量记录 / Finding usage data
+        - 查看或操作看板 / Using the dashboard
+        - 其他 / Something else
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境与版本（选填） / Environment and version (optional)
+      description: 系统、Python 和 tokens 版本或分支。在线演示只填浏览器即可。 / OS, Python and tokens version or branch, if known. For the demo, just the browser is enough.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 发生了什么？ / What happened?
+      description: 写出操作、预期和实际结果。 / Share the steps, what you expected and what you saw.
+      placeholder: |
+        示例：打开演示，选了一个模型。我想看它的用量，但找不到合计。
+        Example — I picked a model in the demo and expected to see its total, but couldn't find it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公开前确认 / Before posting
+      options:
+        - label: 我已去掉日志、附件和私人信息。 / I left out logs, attachments and private information.
+          required: true

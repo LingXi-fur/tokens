@@ -1,6 +1,6 @@
 # tokens 0.4.0 Release Notes
 
-> **Release candidate.** `tokens` 0.4.0 brings the dark-first Apple Bento dashboard redesign, privacy-safe public price catalogs, `tokens setup claude-statusline`, `tokens card`, `tokens export`, `tokens top`, `tokens digest`, `tokens service`, and `tokens line`.
+> **Release candidate.** `tokens` 0.4.0 brings the dark-first Apple Bento dashboard redesign, optional public price catalogs, `tokens setup claude-statusline`, `tokens card`, `tokens export`, `tokens top`, `tokens digest`, `tokens service`, and `tokens line`.
 
 Which coding tool accounted for most of your estimated spend this week? Compare five tools on one dashboard, use `tokens top` to investigate individual sessions, or generate a weekly summary with `tokens digest`. The app reads local usage records. The public demo uses synthetic data.
 
@@ -23,7 +23,7 @@ Which coding tool accounted for most of your estimated spend this week? Compare 
 - **`tokens digest`:** a paste-ready weekly summary — spend, tokens, top tools and models, and change versus the previous period — in English or Chinese.
 - **`tokens service install | uninstall | status | print`:** starts `tokens serve` at login (launchd on macOS, a systemd user unit on Linux). It writes only the variables you pass with `--env`, and backs up a hand-edited file before `--force` overwrites it.
 - **`tokens setup claude-statusline`:** wires Claude Code's `statusLine` to `tokens line --stdin-session` safely and reversibly, with `--dry-run` diff preview, timestamped `0600` backups, atomic writes, `--force` conflict override, `--uninstall` ownership guard, `--command` override, and `--json` output.
-- **`tokens card`:** generates zero-dependency, always-anonymized 1200×630 SVG usage summary cards (`dark` and soft-`light` themes, English/Chinese, `--demo`, and `--output -` stdout). Real cards omit project names, paths, session IDs, and message text; review dates, model names, and totals before sharing.
+- **`tokens card`:** generates 1200×630 SVG usage cards using the standard library (`dark` and soft-`light` themes, English/Chinese, `--demo`, and `--output -` stdout). Real cards omit project names, paths, session IDs, and message text. Review dates, model names, and totals before sharing.
 - **`tokens pricing update | status | clear`:** manages an optional, default-offline local public pricing catalog (`pricing-catalog-v1.json`, mode `0600`) exported from `cost_core.js` with LiteLLM/OpenRouter static HTTPS fallback and `TOKENS_OFFLINE=1` kill switch; live dashboards add a one-click refresh button, an opt-in auto-sync toggle (off by default in `tk-pricing-sync-v1`), and offline similar-model draft suggestions in the unit-price editor.
 - **Relative dates:** `--since` and `--until` accept `today`, `yesterday`, `7d`, `2w`, `3m`, `this-week`, `last-month`, `2026-11`, and the Chinese aliases `今天`, `昨天`, `本周`, `上周`, `本月`, `上月`, evaluated in the active timezone.
 - **Per-command `--help`:** `tokens <command> --help` now lists only the options accepted by that subcommand along with short usage examples (including `--lang zh` Chinese help), while `tokens --help` stays the full overview and `tokens line` keeps its fast startup.
