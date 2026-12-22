@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -93,6 +93,67 @@ class CliTests(unittest.TestCase):
             self.assertEqual(0, cli.main(["day", "--lang", "zh"]))
         self.assertEqual("zh", print_report.call_args.kwargs["lang"])
         self.assertEqual("今天", print_report.call_args.args[3])
+
+    def test_demo_payload_has_all_four_quota_states(self):
+        from tokens_cli import live_snapshot
+
+        first = demo.build_demo(today=date(2026, 9, 24))
+        second = demo.build_demo(today=date(2026, 9, 24))
+        self.assertEqual(first["quota"], second["quota"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = cli.main(["demo", "--output", tmp, "--timezone", "UTC"])
+            self.assertEqual(0, result)
+            html = (Path(tmp) / "dashboard-demo.html").read_text(encoding="utf-8")
+        match = re.search(r"^const WIRE = (.*);$", html, re.MULTILINE)
+        self.assertIsNotNone(match)
+        payload = dashboard_wire.decode_payload(json.loads(match.group(1)))
+        quota_block = payload["quota"]
+        self.assertIsNotNone(quota_block)
+        live_snapshot._quota_shape(quota_block, payload["source"],
+                                   live_snapshot._timezone())
+        entries = quota_block["entries"]
+        by_source = {}
+        for entry in entries:
+            by_source.setdefault(entry["source"], []).append(entry)
+        self.assertEqual({"claude", "antigravity", "gemini", "opencode"},
+                         set(by_source))
+
+        generated = datetime.fromisoformat(quota_block["generated_at"])
+        claude = by_source["claude"]
+        self.assertEqual(2, len(claude))
+        self.assertEqual([("5h", 300, 82.0), ("week", 10080, 61.0)],
+                         [(e["window"], e["window_minutes"], e["used_percent"])
+                          for e in claude])
+        for entry in claude:
+            self.assertEqual("estimate", entry["signal"])
+            self.assertEqual("current", entry["status"])
+
+        agy = by_source["antigravity"]
+        self.assertEqual(2, len(agy))
+        self.assertEqual([("5h", 300, 38.0), ("week", 10080, 49.0)],
+                         [(e["window"], e["window_minutes"], e["used_percent"])
+                          for e in agy])
+        for entry in agy:
+            self.assertEqual("official", entry["signal"])
+            self.assertEqual("current", entry["status"])
+            self.assertEqual(generated - timedelta(minutes=2),
+                             datetime.fromisoformat(entry["observed_at"]))
+
+        gemini = by_source["gemini"][0]
+        self.assertEqual("expired", gemini["status"])
+        self.assertEqual(
+            (generated - timedelta(days=2)).isoformat(), gemini["observed_at"])
+        opencode = by_source["opencode"][0]
+        self.assertEqual("none", opencode["signal"])
+        self.assertEqual("unavailable", opencode["status"])
+
+        # Four source states: official / estimate / expired / no signal.
+        self.assertEqual(
+            {"official", "estimate"},
+            {e["signal"] for e in entries if e["status"] == "current"})
+        self.assertTrue(any(e["status"] == "expired" for e in entries))
+        self.assertTrue(any(e["signal"] == "none" for e in entries))
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}])
     @mock.patch("tokens_cli.cli.report_dashboard.write_dashboard", return_value="/tmp/dashboard-anonymized.html")
