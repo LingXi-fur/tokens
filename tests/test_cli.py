@@ -323,17 +323,26 @@ class CliTests(unittest.TestCase):
         self.assertTrue(all(row["ts"][-6] in ("+", "-") for row in records))
         self.assertGreater(sum(row["cache_read"] for row in records), 0)
 
+        for row in records:
+            billing = row["billing"]
+            self.assertFalse(billing["uncertain"], row["model"])
+            self.assertEqual(row["total"], sum(billing["parts"]), row["model"])
+
         opencode = [row for row in records if row["source"] == "opencode"]
         self.assertTrue(opencode)
-        self.assertEqual({"deepseek-v4.1-flash", "kimi-k2.6"},
+        self.assertEqual({"deepseek-v4.1-flash", "kimi-k3"},
                          {row["model"] for row in opencode})
         for row in opencode:
             billing = row["billing"]
-            self.assertFalse(billing["uncertain"])
-            self.assertEqual(row["total"], sum(billing["parts"]))
-            # output keeps reasoning while billing lists it as thoughts.
-            self.assertGreater(billing["parts"][4], 0)
-            self.assertGreater(row["output"], billing["parts"][1])
+            if row["model"] == "deepseek-v4.1-flash":
+                # output keeps reasoning while billing lists it as thoughts.
+                self.assertEqual(0, row["cache_write"])
+                self.assertGreater(billing["parts"][4], 0)
+                self.assertGreater(row["output"], billing["parts"][1])
+            else:
+                # kimi-k3 has no official thoughts rate; keep thoughts at 0.
+                self.assertEqual(0, billing["parts"][4])
+                self.assertEqual(row["output"], billing["parts"][1])
 
     def test_demo_command_publishes_opencode_source_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,8 +354,19 @@ class CliTests(unittest.TestCase):
         self.assertIsNotNone(match)
         payload = dashboard_wire.decode_payload(json.loads(match.group(1)))
         self.assertIn("opencode", payload["source"])
-        self.assertIn("deepseek-v4.1-flash", payload["models"])
-        self.assertIn("kimi-k2.6", payload["models"])
+        self.assertIn("kimi-k3", payload["models"])
+        published_models = set(payload["models"]) | {
+            name
+            for row in payload.get("other_models", [])
+            for name in row["models"]
+        }
+        self.assertIn("deepseek-v4.1-flash", published_models)
+        opencode_cost_models = {
+            entry["model"]
+            for entry in payload["cost"]["models"]
+            if entry["source"] == "opencode"
+        }
+        self.assertEqual({"deepseek-v4.1-flash", "kimi-k3"}, opencode_cost_models)
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}])
     @mock.patch("tokens_cli.cli.report_dashboard.open_path", return_value=False)
