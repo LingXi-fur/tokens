@@ -80,6 +80,8 @@ class DocsDemoTests(unittest.TestCase):
             "<html lang=en>",
             "const IS_DEMO = true",
             "Synthetic Demo",
+            "v0.3.0 uses the previous layout",
+            "v0.3.0 使用上一版看板",
             'href="../getting-started.html#quickstart"',
             'href="../zh/getting-started.html#quickstart"',
             "Star or clone on GitHub",
@@ -321,6 +323,10 @@ class DocsDemoTests(unittest.TestCase):
                 page = (docs / "getting-started.html").read_text(encoding="utf-8")
                 text = (ROOT / readme).read_text(encoding="utf-8")
                 self.assertIn("<code>" + command + "</code>", page)
+                self.assertIn('id="preview-docs"', page)
+                self.assertIn("python3 scripts/build_docs_demo.py", page)
+                self.assertIn("v0.3.0", (docs / "index.html").read_text(encoding="utf-8"))
+                self.assertIn("v0.3.0", page.split('id="release-wheel"')[1].split("<pre>")[0])
                 self.assertIn(command, text.split("readme-preview.png")[0])
                 self.assertIn(f"/tokens/{locale}getting-started.html#quickstart", text)
                 self.assertIn('href="getting-started.html#quickstart"',

@@ -19,7 +19,7 @@
 
 **[打开合成 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，无需安装或登录。用虚构数据对比各工具的估算费用，查看四种额度状态。
 
-**查看自己的用量** · 已安装 [uv](https://docs.astral.sh/uv/) 的用户可直接运行 GitHub 发布版 v0.3.0。要体验下图的新版看板，请[从源码运行](#克隆并运行)。
+**查看自己的用量** · 已安装 [uv](https://docs.astral.sh/uv/) 的用户可直接运行 GitHub 发布版 v0.3.0。这个版本使用上一版看板。若已有包含新版看板的源码，在项目根目录运行 `./run demo --open` 即可预览。
 
 ```sh
 uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0

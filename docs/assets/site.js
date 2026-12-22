@@ -33,6 +33,19 @@
   };
   var pages = labels.pages;
 
+  // Keep the published links as a fallback for file:// and script-free readers.
+  // HTTP previews serve the generated demo alongside the docs, even under a subpath.
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    var hostedDemo = 'https://lingxi-fur.github.io/tokens/demo/';
+    var localDemo = isZh ? '../demo/' : 'demo/';
+    document.querySelectorAll('a[href^="' + hostedDemo + '"]').forEach(function (link) {
+      link.href = localDemo + link.search + link.hash;
+    });
+    pages.forEach(function (page) {
+      if (page.url.indexOf(hostedDemo) === 0) page.url = localDemo + page.url.slice(hostedDemo.length);
+    });
+  }
+
   var themeIcons = {
     dark: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"/></svg>',
     light: '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',

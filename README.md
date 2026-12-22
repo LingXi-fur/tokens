@@ -19,7 +19,7 @@ Turn local Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity records int
 
 **[Explore the demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Compare estimated spend by tool and explore four quota states with synthetic data.
 
-**See your own usage** · With [uv](https://docs.astral.sh/uv/) installed, run the v0.3.0 GitHub release directly. For the dashboard shown below, use the [source checkout](#clone-and-run).
+**See your own usage** · With [uv](https://docs.astral.sh/uv/) installed, run the v0.3.0 GitHub release directly. The release uses the previous dashboard. To try the new layout, run `./run demo --open` from a checkout that includes the preview.
 
 ```sh
 uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0

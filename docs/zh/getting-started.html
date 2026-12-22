@@ -29,7 +29,7 @@
       </select>
     </label>
   </div>
-  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。0.3.0 使用上一版看板。想体验演示中的新版看板，请选 Git 或 PowerShell。</p>
+  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。0.3.0 使用上一版看板。若已有包含新版看板的源码，可在项目根目录运行 <code>./run demo --open</code> 预览。</p>
   <p data-method="git" hidden>需要 Git 和 Python 3.9+。请在没有 tokens 子目录的文件夹中运行。若已<a href="#install">克隆并配置</a>，在仓库根目录运行含 <code>./run</code> 或 <code>tokens.exe</code> 的那一行即可。</p>
   <pre aria-live="polite"><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0</code></pre>
   <p data-action="serve">读取本机日志。浏览器没有自动打开时，请访问终端显示的 127.0.0.1 地址。按 Ctrl+C 停止。缺少数据时，可在上方选择“检查日志位置”。</p>
@@ -37,7 +37,7 @@
   <p data-action="doctor" hidden>检查路径、文件数和权限，不解析消息正文。没有日志也可以试用合成数据演示。</p>
 </section>
 <h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查五类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
-<h2 id="release-wheel">从 GitHub Release 安装</h2><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0">v0.3.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。<strong>0.3.0 没有发布到 PyPI</strong>，请先校验下载的 wheel，再装进虚拟环境：</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
+<h2 id="release-wheel">从 GitHub Release 安装</h2><p>v0.3.0 的 wheel 与上方 uvx 命令使用同一版看板。新版界面仍在预览中。</p><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0">v0.3.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。<strong>0.3.0 没有发布到 PyPI</strong>，请先校验下载的 wheel，再装进虚拟环境：</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
 python3 -m venv ~/.venvs/tokens
 ~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.3.0-py3-none-any.whl
 ~/.venvs/tokens/bin/tokens --version
@@ -68,5 +68,6 @@ tokens service uninstall                       # 停止服务并删除配置文�
 ./run week --source gemini --source codex
 ./run dashboard --since 2026-01-01 --source claude
 ./run day --no-cache</code></pre><p><code>--since</code> 与 <code>--until</code> 接受 <code>YYYY-MM-DD</code>。Dashboard 会遵守日期和来源筛选；日/周/月切换在生成文件内进行。</p>
-<h2 id="preview-docs">本地预览文档</h2><p>本站是零构建静态文件。可以直接打开 <code>docs/index.html</code>，也可用 Python 启动本地 HTTP 服务：</p><pre><code>python3 -m http.server 8000 --directory docs</code></pre><p>然后访问 <code>http://localhost:8000/</code>。下一步可查看<a href="cli.html">完整 CLI 参考</a>（含 <code>quota</code> 与 <code>outcomes</code>）或<a href="dashboard.html">Dashboard 功能</a>。</p>
+<h2 id="preview-docs">本地预览文档</h2><p>在项目根目录生成合成演示并启动本机文档服务。</p><pre><code>python3 scripts/build_docs_demo.py
+python3 -m http.server 8000 --bind 127.0.0.1 --directory docs</code></pre><p>打开 <code>http://127.0.0.1:8000/zh/</code>，按 Ctrl+C 停止服务。</p><p>下一步可查看<a href="cli.html">完整 CLI 参考</a>（含 <code>quota</code> 与 <code>outcomes</code>）或<a href="dashboard.html">Dashboard 功能</a>。</p>
 </main></div><footer class="site-footer"><nav aria-label="页脚导航"><a href="index.html">首页</a><a href="cli.html">下一篇：CLI 参考</a><a href="data-and-privacy.html">数据与隐私</a></nav><div>文档页面可无 JavaScript 阅读；JavaScript 仅增强搜索、主题、复制与导航。</div></footer><div id="search-modal" class="search-modal" data-search-modal aria-hidden="true"><div class="search-panel" role="dialog" aria-modal="true" aria-label="搜索文档"><div class="search-input-wrap">⌕ <input class="search-input" data-search-input aria-label="搜索文档" aria-controls="search-results" placeholder="搜索页面与主题…"></div><div id="search-results" class="search-results" data-search-results></div><div class="search-help">↑↓ 选择 · Enter 打开 · Esc 关闭</div></div></div><script src="../assets/site.js" defer></script></body></html>

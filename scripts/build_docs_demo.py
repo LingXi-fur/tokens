@@ -26,11 +26,11 @@ document.documentElement.dataset.demoLang = document.documentElement.lang.starts
 </script>
 <div class="demo-start" data-i18n-skip>
   <div lang="en">
-    <span>Sample data <small>· No local logs read</small></span>
+    <span>Sample preview <small>· No local logs read</small> <span class="demo-version">v0.3.0 uses the previous layout</span></span>
     <a href="../getting-started.html#quickstart">Run locally <span aria-hidden="true">→</span></a>
   </div>
   <div lang="zh-CN">
-    <span>合成数据 <small>· 未读取本机日志</small></span>
+    <span>合成数据预览 <small>· 未读取本机日志</small> <span class="demo-version">v0.3.0 使用上一版看板</span></span>
     <a href="../zh/getting-started.html#quickstart">在本机运行 <span aria-hidden="true">→</span></a>
   </div>
 </div>"""
@@ -46,7 +46,8 @@ DEMO_STYLE = """<style>
 .demo-start > div {display:flex;align-items:center;justify-content:center;gap:16px;padding:7px 12px;font-size:13px;font-weight:600}
 html[data-demo-lang=zh] .demo-start [lang=en],html:not([data-demo-lang=zh]) .demo-start [lang=zh-CN] {display:none}
 .demo-start small {color:var(--muted);font-size:inherit;font-weight:400}
-.demo-start a {padding:7px 13px;border-radius:18px;background:var(--ink);color:var(--bg);text-decoration:none}
+.demo-version {display:block;color:var(--muted);font-size:12px;font-weight:400}
+.demo-start a {flex-shrink:0;padding:7px 13px;border-radius:18px;background:var(--ink);color:var(--bg);text-decoration:none}
 .demo-start a:hover {text-decoration:underline}
 @media(max-width:460px){.demo-start small {display:none}}
 </style>"""

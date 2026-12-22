@@ -353,6 +353,26 @@ class DashboardRuntimeTests(unittest.TestCase):
         cls._playwright.stop()
         cls._tmp.cleanup()
 
+    def test_http_docs_and_search_keep_demo_on_preview_origin(self):
+        page = self._browser.new_page()
+        self.addCleanup(page.close)
+        page.set_default_timeout(5000)
+        base = "http://localhost:8000/subdir/"
+        docs = ROOT / "docs"
+        page.route("**/*", lambda route: route.abort())
+        page.route(base + "assets/site.js", lambda route: route.fulfill(path=docs / "assets/site.js"))
+        for locale, query in (("", ""), ("zh/", "?lang=zh")):
+            url = base + locale + "index.html"
+            page.route(url, lambda route: route.fulfill(path=docs / locale / "index.html"))
+            page.goto(url)
+            expected = base + "demo/" + query
+            for selector in (".hero-actions .primary", ".demo-button"):
+                self.assertEqual(expected, page.locator(selector).evaluate("a => a.href"))
+            page.locator("[data-search-trigger]").first.evaluate("b => b.click()")
+            page.locator("[data-search-input]").fill("demo")
+            self.assertIn(expected, page.locator(".search-result").evaluate_all(
+                "links => links.map(a => a.href)"))
+
     def test_local_report_ignores_demo_language_hint(self):
         page = self._browser.new_page()
         self.addCleanup(page.close)
@@ -378,6 +398,15 @@ class DashboardRuntimeTests(unittest.TestCase):
             page.locator("#lang-btn").evaluate("(button) => button.click()")
             self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             self.assertIn("占所选", page.locator("#brief-line").inner_text())
+            page.set_viewport_size({"width": 320, "height": 812})
+            for language in ("zh", "en"):
+                page.evaluate("language => applyLanguage(language, false)", language)
+                table = page.get_by_role("table", name=(
+                    "每日趋势精确数据" if language == "zh" else "Daily trend exact data"))
+                self.assertEqual(4, table.get_by_role("columnheader").count())
+                self.assertGreater(table.get_by_role("row").count(), 1)
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            page.evaluate("applyLanguage('zh', false)")
             self.assertIn("lang=zh", page.evaluate("portableViewURL()"))
             self.assertIn("lang=zh", page.url)
             # Translators can change html.lang without using the dashboard control.
