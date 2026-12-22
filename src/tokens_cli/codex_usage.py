@@ -106,6 +106,8 @@ def _chunks(reader, compressed):
         while reader.remaining:
             yield reader.read_chunk()
         return
+    if ARCHIVE_TIMEOUT <= 0:
+        _fail("decompression_limit")
     executable = shutil.which("zstd")
     if not executable:
         _fail("decompressor_unavailable")
@@ -183,26 +185,41 @@ def _blocking_zstd_chunks(reader, process):
         except (BrokenPipeError, OSError, ValueError) as exc:
             errors.append(exc)
 
+    # wait(timeout=...) alone cannot interrupt a stalled stdout.read().
+    # Terminating the child releases both pipe ends, including a blocked writer.
+    deadline = time.monotonic() + ARCHIVE_TIMEOUT
+    watchdog = threading.Timer(ARCHIVE_TIMEOUT, process.kill)
+    watchdog.daemon = True
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
+    watchdog.start()
     total = 0
     try:
         while True:
             chunk = process.stdout.read(CHUNK_BYTES)
+            if time.monotonic() >= deadline:
+                _fail("decompression_limit")
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_DECOMPRESSED_BYTES:
                 _fail("decompression_limit")
             yield chunk
-        status = process.wait(timeout=ARCHIVE_TIMEOUT)
+        try:
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _fail("decompression_limit")
+        if time.monotonic() >= deadline:
+            _fail("decompression_limit")
         if errors or status != 0:
             _fail("decompression_failed")
     finally:
-        thread.join(timeout=1)
+        watchdog.cancel()
+        watchdog.join()
         if process.poll() is None:
             process.kill()
             process.wait()
+        thread.join(timeout=1)
 
 
 def _events(chunks, *, allow_prefilter=True):

@@ -311,6 +311,22 @@ class CodexUsageTests(unittest.TestCase):
         with mock.patch.object(codex_usage, "_HAS_SET_BLOCKING", False):
             self.assertEqual(1, len(readers.codex_parse(str(archive))))
 
+    def test_blocking_archive_timeout_interrupts_stalled_stdout(self):
+        import sys
+        import time
+
+        # A child with a real pipe but no output must not hold up the scan.
+        with subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(6)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as process, mock.patch.object(codex_usage, "ARCHIVE_TIMEOUT", 0.1):
+            start = time.monotonic()
+            with self.assertRaises(readers.CollectionIncompleteError) as caught:
+                list(codex_usage._blocking_zstd_chunks(mock.Mock(remaining=0), process))
+            self.assertEqual("decompression_limit", caught.exception.reason)
+            self.assertIsNotNone(process.poll())
+            self.assertLess(time.monotonic() - start, 4)
+
     def test_zstd_archive_streams_and_corruption_is_not_empty_success(self):
         path = self.write(header() + [modern()])
         archive = self.root / "rollout-synthetic.jsonl.zst"
