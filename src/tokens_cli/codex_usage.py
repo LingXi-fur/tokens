@@ -188,7 +188,14 @@ def _blocking_zstd_chunks(reader, process):
     # wait(timeout=...) alone cannot interrupt a stalled stdout.read().
     # Terminating the child releases both pipe ends, including a blocked writer.
     deadline = time.monotonic() + ARCHIVE_TIMEOUT
-    watchdog = threading.Timer(ARCHIVE_TIMEOUT, process.kill)
+    expired = threading.Event()
+
+    def expire():
+        # Windows 3.9's monotonic clock can lag a timer by one tick.
+        expired.set()
+        process.kill()
+
+    watchdog = threading.Timer(ARCHIVE_TIMEOUT, expire)
     watchdog.daemon = True
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
@@ -197,7 +204,7 @@ def _blocking_zstd_chunks(reader, process):
     try:
         while True:
             chunk = process.stdout.read(CHUNK_BYTES)
-            if time.monotonic() >= deadline:
+            if expired.is_set() or time.monotonic() >= deadline:
                 _fail("decompression_limit")
             if not chunk:
                 break
@@ -209,7 +216,7 @@ def _blocking_zstd_chunks(reader, process):
             status = process.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             _fail("decompression_limit")
-        if time.monotonic() >= deadline:
+        if expired.is_set() or time.monotonic() >= deadline:
             _fail("decompression_limit")
         if errors or status != 0:
             _fail("decompression_failed")

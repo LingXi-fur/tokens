@@ -9,6 +9,7 @@ import errno
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -609,6 +610,20 @@ class LiveDashboardServer(ThreadingHTTPServer):
         try:
             request.settimeout(REQUEST_TIMEOUT_SECONDS)
             request.sendall(body)
+            # Closing a socket with unread request bytes can reset the peer
+            # before it receives the 503. Send FIN, then drain a bounded amount.
+            request.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 0.1
+            remaining = MAX_HEADER_BYTES
+            while remaining > 0:
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    break
+                request.settimeout(budget)
+                data = request.recv(min(4096, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
         except OSError:
             pass
 

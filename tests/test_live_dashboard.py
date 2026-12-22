@@ -491,6 +491,17 @@ class LiveDashboardTests(unittest.TestCase):
                 self.assertIn("frame-ancestors", response.getheader("Content-Security-Policy"))
                 self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
 
+    def test_busy_reply_finishes_writing_before_bounded_drain(self):
+        request = mock.Mock()
+        request.recv.side_effect = lambda size: b"x" * size
+        with mock.patch.object(live_dashboard, "MAX_HEADER_BYTES", 5000):
+            live_dashboard.LiveDashboardServer._send_busy(request)
+        request.sendall.assert_called_once()
+        self.assertTrue(request.sendall.call_args.args[0].startswith(b"HTTP/1.1 503 "))
+        request.shutdown.assert_called_once_with(socket.SHUT_WR)
+        self.assertEqual([mock.call(4096), mock.call(904)], request.recv.call_args_list)
+        self.assertLessEqual(request.settimeout.call_args.args[0], 0.1)
+
     def test_connection_limit_returns_503(self):
         entered = threading.Event()
         release = threading.Event()

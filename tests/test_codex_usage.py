@@ -321,8 +321,11 @@ class CodexUsageTests(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ) as process, mock.patch.object(codex_usage, "ARCHIVE_TIMEOUT", 0.1):
             start = time.monotonic()
-            with self.assertRaises(readers.CollectionIncompleteError) as caught:
-                list(codex_usage._blocking_zstd_chunks(mock.Mock(remaining=0), process))
+            # Keep the sampled clock behind the timer, as on coarse Windows clocks.
+            with mock.patch.object(codex_usage, "time") as clock:
+                clock.monotonic.return_value = start
+                with self.assertRaises(readers.CollectionIncompleteError) as caught:
+                    list(codex_usage._blocking_zstd_chunks(mock.Mock(remaining=0), process))
             self.assertEqual("decompression_limit", caught.exception.reason)
             self.assertIsNotNone(process.poll())
             self.assertLess(time.monotonic() - start, 4)
