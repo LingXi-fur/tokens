@@ -347,7 +347,7 @@ class CostCoreAssetAssemblyTests(unittest.TestCase):
     def test_dashboard_keeps_thin_wrappers_and_expands_scope_itself(self):
         script = DASHBOARD.read_text(encoding="utf-8")
         self.assertIn("function costComputeView", script)
-        self.assertIn("CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices})", script)
+        self.assertIn("CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices,catalog:DATA.pricing_catalog})", script)
         for name in ("costParseRate", "costSanitizeEntryRates", "costSanitizeConfig",
                      "costDefaultConfig", "costMoneyText", "costExactMoney",
                      "costModelKey", "costReferenceFor", "costEffectivePrice",

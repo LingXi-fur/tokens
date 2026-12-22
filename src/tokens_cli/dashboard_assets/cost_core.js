@@ -172,6 +172,27 @@ function costExactMoney(scaled){
   return frac?whole+'.'+frac:whole;
 }
 function costModelKey(entry){return JSON.stringify([entry.source,entry.model]);}
+function costCleanMetaText(value,maxLen){
+  return value==null?'':String(value).replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,maxLen);
+}
+function costSanitizeCatalogEntry(raw){
+  if(!raw||typeof raw!=='object'||Array.isArray(raw))return null;
+  const rates=costSanitizeEntryRates(raw.rates);
+  if(!rates||!rates.some(r=>r!==''))return null;
+  const catalog=costCleanMetaText(raw.catalog||'catalog',40)||'catalog';
+  const catalogLabel=costCleanMetaText(raw.catalog_label||catalog,60)||catalog;
+  const vendor=costCleanMetaText(raw.vendor||'',40);
+  const date=costCleanMetaText(raw.date||'',32);
+  const tier=costCleanMetaText(raw.tier||('Catalog rate ('+catalogLabel+')'),200);
+  return {vendor,rates,catalog,catalog_label:catalogLabel,date,tier,fromCatalog:true};
+}
+function costCatalogFor(model,catalog){
+  if(!model||model.hidden||!catalog||typeof catalog!=='object'||Array.isArray(catalog))return null;
+  const prices=catalog.prices;
+  if(!prices||typeof prices!=='object'||Array.isArray(prices))return null;
+  if(!Object.prototype.hasOwnProperty.call(prices,model.model))return null;
+  return costSanitizeCatalogEntry(prices[model.model]);
+}
 function costReferenceFor(model){
   if(model.hidden)return null;
   const canonical=costCanonicalModel(model.model);
@@ -180,17 +201,69 @@ function costReferenceFor(model){
   if(canonical===model.model)return reference;
   return Object.assign({},reference,{alias:canonical,tier:COST_ALIAS_NOTE});
 }
-function costEffectivePrice(model,config){
+/* 严格优先级：① 手填覆盖（config.prices） > ② 内置官方核对价（COST_REFERENCE） > ③ 外部公开价目表（catalog.prices，仅 USD 且参考开关开启时生效） */
+function costEffectivePrice(model,config,catalog){
   if(model.hidden)return {entry:null,reference:null};
   const key=costModelKey(model);
   if(Object.prototype.hasOwnProperty.call(config.prices,key))return {entry:config.prices[key],reference:null};
-  const reference=config.currency==='USD'&&config.reference===true?costReferenceFor(model):null;
-  return {entry:reference?{rates:reference.rates,note:''}:null,reference};
+  if(config.currency==='USD'&&config.reference===true){
+    const official=costReferenceFor(model);
+    if(official)return {entry:{rates:official.rates,note:''},reference:official};
+    const catRef=costCatalogFor(model,catalog);
+    if(catRef)return {entry:{rates:catRef.rates,note:''},reference:catRef};
+  }
+  return {entry:null,reference:null};
+}
+const COST_SUGGEST_PREFIX_RE=/^(?:anthropic|openai|google|openrouter|deepseek|moonshot|zhipu|zai|stepfun|meta-llama|mistralai|qwen|x-ai)\//i;
+const COST_SUGGEST_SUFFIX_RE=/(?:-\d{4}-\d{2}-\d{2}|-\d{8}|-latest|-preview|-exp|-thinking|-high|-medium|-low)$/i;
+function costExactLookup(name,catalog){
+  const canonical=costCanonicalModel(name);
+  if(Object.prototype.hasOwnProperty.call(COST_REFERENCE.prices,canonical)){
+    const ref=COST_REFERENCE.prices[canonical];
+    const vendor=COST_REFERENCE.vendors[ref.vendor];
+    const label=vendor?vendor.label+(ref.date?' · '+ref.date:''):canonical;
+    return {target:canonical,rates:ref.rates.slice(),source:'official',label};
+  }
+  if(catalog&&typeof catalog==='object'&&!Array.isArray(catalog)&&catalog.prices&&typeof catalog.prices==='object'&&!Array.isArray(catalog.prices)){
+    if(Object.prototype.hasOwnProperty.call(catalog.prices,name)){
+      const clean=costSanitizeCatalogEntry(catalog.prices[name]);
+      if(clean)return {target:name,rates:clean.rates.slice(),source:'catalog',label:clean.catalog_label};
+    }
+  }
+  return null;
+}
+/* 离线相似模型建议：仅去掉常见厂商前缀与日期/快照后缀后做精确匹配，绝不自动静默计价，仅供设置弹窗一键填充草稿。 */
+function costSuggestReference(modelName,catalog){
+  if(typeof modelName!=='string')return null;
+  const raw=modelName.trim();
+  if(!raw||costExactLookup(raw,catalog))return null;
+  const candidates=[];
+  const seen=new Set([raw]);
+  const push=val=>{if(val&&val.length>=3&&!seen.has(val)){seen.add(val);candidates.push(val);}};
+  const strippedPrefix=raw.replace(COST_SUGGEST_PREFIX_RE,'');
+  if(strippedPrefix!==raw)push(strippedPrefix);
+  const roots=[raw];
+  if(strippedPrefix!==raw)roots.push(strippedPrefix);
+  for(const root of roots){
+    let cur=root;
+    for(let i=0;i<3;i++){
+      const next=cur.replace(COST_SUGGEST_SUFFIX_RE,'');
+      if(next===cur||next.length<3)break;
+      push(next);
+      cur=next;
+    }
+  }
+  for(const cand of candidates){
+    const hit=costExactLookup(cand,catalog);
+    if(hit)return hit;
+  }
+  return null;
 }
 /* 纯计算：cost=账本（DATA.cost 形状）；days=Set('YYYY-MM-DD')；models=Set(identity)；
-   config=已净化价格（costSanitizeConfig 输出形状）。范围由调用方展开。 */
+   config=已净化价格（costSanitizeConfig 输出形状）；catalog=可选外部公开价目表（DATA.pricing_catalog）。范围由调用方展开。 */
 function costCompute(cost,scope){
   const days=scope.days,models=scope.models,config=scope.config;
+  const catalog=scope.catalog;
   const sources=scope.sources&&typeof scope.sources.has==='function'?scope.sources:null;
   if(!cost||typeof cost!=='object'||Array.isArray(cost))return {supported:false};
   if(cost.schema!==1||!Array.isArray(cost.components)||!Array.isArray(cost.models)||!Array.isArray(cost.rows))return {supported:false};
@@ -229,7 +302,7 @@ function costCompute(cost,scope){
     const hasUsage=acc.partSums.some(v=>v>0n);
     if(!hasUsage)continue;
     const key=costModelKey(model);
-    const effective=costEffectivePrice(model,config),configured=effective.entry;
+    const effective=costEffectivePrice(model,config,catalog),configured=effective.entry;
     const rates=COST_PARTS.map((name,c)=>{
       if(model.hidden||!configured)return null;
       const parsed=costParseRate(configured.rates[c]);
@@ -299,7 +372,10 @@ global.CostCore={
   sanitizeConfig:costSanitizeConfig,
   defaultConfig:costDefaultConfig,
   modelKey:costModelKey,
+  sanitizeCatalogEntry:costSanitizeCatalogEntry,
+  catalogFor:costCatalogFor,
   referenceFor:costReferenceFor,
+  suggestReference:costSuggestReference,
   effectivePrice:costEffectivePrice,
   moneyText:costMoneyText,
   moneyExact:costExactMoney,

@@ -375,7 +375,7 @@
 
     // 1. Exact cost computation via CostCore (zero drift with Cost Ledger!)
     const costView = (typeof CostCore !== 'undefined' && DATA.cost)
-      ? CostCore.compute(DATA.cost, { days: daySet, models: activeModels, sources: allowedSources, config: cfg })
+      ? CostCore.compute(DATA.cost, { days: daySet, models: activeModels, sources: allowedSources, config: cfg, catalog: DATA.pricing_catalog })
       : { supported: false, subtotal: 0n, entries: [], pricedCount: 0, pendingCount: 0 };
     const savingsInfo = (typeof CostCore !== 'undefined' && costView && costView.supported)
       ? CostCore.cacheSavings(costView)
@@ -418,7 +418,7 @@
       for (let mi = 0; mi < cost.models.length; mi++) {
         const m = cost.models[mi];
         if (!m) continue;
-        const eff = typeof CostCore !== 'undefined' ? CostCore.effectivePrice(m, cfg) : { entry: null };
+        const eff = typeof CostCore !== 'undefined' ? CostCore.effectivePrice(m, cfg, DATA.pricing_catalog) : { entry: null };
         if (eff && eff.entry && Array.isArray(eff.entry.rates)) {
           const parsed = eff.entry.rates.map(r => {
             const p = CostCore.parseRate(r);
@@ -790,6 +790,29 @@
           }
         }
         subEl.textContent = parts.join(' · ');
+      }
+      const pricingActionEl = document.getElementById('bento-pricing-action');
+      if (pricingActionEl) {
+        const ui = window.__pricingUi;
+        const showPricingAction = Boolean(useCost && currentAgg.pendingModelCount > 0 && DATA.cost && DATA.cost.schema === 1 && ui);
+        if (!showPricingAction) {
+          pricingActionEl.hidden = true;
+          pricingActionEl.innerHTML = '';
+        } else {
+          pricingActionEl.hidden = false;
+          if (ui.isLive()) {
+            const st = ui.getState();
+            const msg = ui.stateText();
+            pricingActionEl.innerHTML =
+              '<button type="button" class="pricing-fetch-btn" id="bento-pricing-fetch-btn"' + (st.inFlight ? ' disabled' : '') + '>' + esc(ui.fetchBtnLabel()) + '</button>' +
+              (msg ? '<span class="pricing-action-status" data-kind="' + esc(st.kind) + '">' + esc(msg) + '</span>' : '');
+            const btn = document.getElementById('bento-pricing-fetch-btn');
+            if (btn) btn.addEventListener('click', () => ui.fetchCatalog({ force: true }));
+            ui.maybeAutoSync(currentAgg.pendingModelCount);
+          } else {
+            pricingActionEl.innerHTML = '<span class="pricing-offline-hint">' + esc(ui.offlineHintText()) + '</span>';
+          }
+        }
       }
     }
 
