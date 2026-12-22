@@ -1,0 +1,73 @@
+{
+  "generated_at": "string",
+  "timezone": "string",
+  "sources": [
+    "string"
+  ],
+  "unsupported": [],
+  "codex": {
+    "selected": "boolean",
+    "kind": "string",
+    "snapshot_count": "integer",
+    "files": "integer",
+    "plans": []
+  },
+  "claude": {
+    "selected": "boolean",
+    "files": "integer",
+    "kind": "string",
+    "signal": "string",
+    "observed_at": "null",
+    "windows": [],
+    "samples": {
+      "count": "integer",
+      "median": "null",
+      "min": "null",
+      "max": "null",
+      "safe_floor": "null",
+      "safe_windows": "integer",
+      "basis": "string"
+    },
+    "current": "null",
+    "events": []
+  },
+  "antigravity": {
+    "selected": "boolean",
+    "kind": "string",
+    "available": "boolean",
+    "reason": "string",
+    "windows": [],
+    "observed_at": "null",
+    "cached": "boolean"
+  },
+  "gemini": {
+    "selected": "boolean",
+    "kind": "string",
+    "available": "boolean",
+    "reason": "string",
+    "windows": [],
+    "events": []
+  },
+  "opencode": {
+    "selected": "boolean",
+    "kind": "string",
+    "available": "boolean",
+    "reason": "string",
+    "events": []
+  },
+  "parsed_files": "integer",
+  "entries": [
+    {
+      "source": "string",
+      "group": "null",
+      "window": "null",
+      "window_minutes": "null",
+      "used_percent": "null",
+      "resets_at": "null",
+      "signal": "string",
+      "status": "string",
+      "observed_at": "null",
+      "reason": "string"
+    }
+  ]
+}

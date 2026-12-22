@@ -16,10 +16,15 @@
     other: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2.5"/></svg>',
   };
 
+  const MOUNTAIN_STORAGE_KEY = 'tk-mountain-v1';
+  let savedMountainPref = false;
+  try { savedMountainPref = localStorage.getItem(MOUNTAIN_STORAGE_KEY) === '1'; } catch (_) {}
+
   const bentoState = {
     range: '7d',
     rangeInitialized: false,
     metric: 'cost', // 'cost' | 'tokens'
+    mountainPref: savedMountainPref,
     toolFilter: null,
     showInactive: false,
     hoverIdx: null,
@@ -36,6 +41,166 @@
   let active7dSet = new Set();
   let inactiveTools = [];
   let chartGeom = { pts: [], padL: 0, padR: 0, padT: 0, padB: 0, plotW: 0, plotH: 0 };
+
+  // Token Mountain 2.5D runtime state (no persistent animation loop)
+  const terrainCamera = {
+    yaw: (typeof TerrainCore !== 'undefined' && TerrainCore.DEFAULT_CAMERA) ? TerrainCore.DEFAULT_CAMERA.yaw : -0.055,
+    pitch: (typeof TerrainCore !== 'undefined' && TerrainCore.DEFAULT_CAMERA) ? TerrainCore.DEFAULT_CAMERA.pitch : 0.31,
+  };
+  let terrainCameraMoved = false;
+  let terrainGridCache = { dailyRef: null, metric: '', len: -1, grid: null };
+  let terrainGeom = { mainCrestPts: [], peakPoint: null, activePoint: null, staticVantage: false };
+  let terrainProgress = 1;
+  let terrainGrowRaf = 0;
+  let terrainDragRaf = 0;
+  let lastRenderedMountain = false;
+  let terrainMetrics = { lastRenderMs: 0, firstFrameMs: 0, frameCount: 0 };
+
+  function isReducedMotion() {
+    return (
+      (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
+      document.documentElement.getAttribute('data-motion') === 'off'
+    );
+  }
+
+  function isMountainActive() {
+    return bentoState.range === 'all' && bentoState.mountainPref && typeof TerrainCore !== 'undefined';
+  }
+
+  function cancelTerrainGrowth() {
+    if (terrainGrowRaf) {
+      cancelAnimationFrame(terrainGrowRaf);
+      terrainGrowRaf = 0;
+    }
+  }
+
+  function startTerrainGrowth() {
+    cancelTerrainGrowth();
+    if (!isMountainActive()) {
+      terrainProgress = 1;
+      return;
+    }
+    if (isReducedMotion()) {
+      terrainProgress = 1;
+      drawBentoChart();
+      return;
+    }
+    terrainProgress = 0.22;
+    drawBentoChart();
+    const startTs = performance.now();
+    const duration = 440;
+    const step = now => {
+      terrainGrowRaf = 0;
+      if (!isMountainActive() || isReducedMotion()) {
+        terrainProgress = 1;
+        drawBentoChart();
+        return;
+      }
+      const t = Math.min(1, (now - startTs) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      terrainProgress = 0.22 + 0.78 * eased;
+      drawBentoChart();
+      if (t < 1) {
+        terrainGrowRaf = requestAnimationFrame(step);
+      } else {
+        terrainProgress = 1;
+      }
+    };
+    terrainGrowRaf = requestAnimationFrame(step);
+  }
+
+  function resetTerrainCamera(redraw) {
+    if (typeof TerrainCore === 'undefined') return;
+    terrainCamera.yaw = TerrainCore.DEFAULT_CAMERA.yaw;
+    terrainCamera.pitch = TerrainCore.DEFAULT_CAMERA.pitch;
+    terrainCameraMoved = false;
+    syncMountainControlsUI();
+    if (redraw !== false) drawBentoChart();
+  }
+
+  function isEffectiveDarkTheme() {
+    const attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'light') return false;
+    if (attr === 'dark') return true;
+    return !(typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: light)').matches);
+  }
+
+  function announceChartDay(idx) {
+    const liveEl = document.getElementById('bento-chart-live');
+    if (!liveEl || !currentAgg) return;
+    const en = isEn();
+    if (idx === null || idx === undefined || !currentAgg.daily[idx]) {
+      liveEl.textContent = en ? 'Returned to range overview' : '已返回时间范围总览';
+      return;
+    }
+    const d = currentAgg.daily[idx];
+    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    const primary = useCost ? fmtScaledCost(d.costScaled) : (en ? `${fmtTokensCompact(d.tokens)} tokens` : `${fmtTokensCompact(d.tokens)} Token`);
+    const secondary = useCost
+      ? (en ? `${fmtTokensCompact(d.tokens)} tokens` : `${fmtTokensCompact(d.tokens)} Token`)
+      : (currentAgg.hasPricedCost ? fmtScaledCost(d.costScaled) : '');
+    const secPart = secondary ? (en ? `, ${secondary}` : `，${secondary}`) : '';
+    liveEl.textContent = en
+      ? `${d.date}: ${primary}${secPart}, ${fmtInt(d.calls)} calls`
+      : `${d.date}：${primary}${secPart}，${fmtInt(d.calls)} 次调用`;
+  }
+
+  function syncMountainControlsUI() {
+    const en = isEn();
+    const toggleBtn = document.getElementById('bento-mountain-toggle');
+    const toggleLbl = document.getElementById('bento-mountain-toggle-label');
+    const resetBtn = document.getElementById('bento-mountain-reset');
+    const stage = document.getElementById('bento-chart-stage');
+    const hintEl = document.getElementById('bento-chart-hint');
+
+    const showToggle = bentoState.range === 'all' && typeof TerrainCore !== 'undefined';
+    const active = isMountainActive();
+    const rectW = stage ? stage.getBoundingClientRect().width : 0;
+    const staticVantage = rectW > 0 ? rectW < 540 : (window.innerWidth < 640);
+
+    if (toggleBtn) {
+      toggleBtn.hidden = !showToggle;
+      toggleBtn.setAttribute('aria-pressed', String(active));
+      const aria = en ? 'Toggle Token Mountain view (All-time range)' : '切换 Token 山境视图（仅全部时间范围）';
+      toggleBtn.setAttribute('aria-label', aria);
+      toggleBtn.setAttribute('title', aria);
+    }
+    if (toggleLbl) {
+      toggleLbl.textContent = en ? 'Mountain' : '山境';
+    }
+    if (resetBtn) {
+      resetBtn.textContent = en ? 'Reset view' : '重置视角';
+      resetBtn.hidden = !(active && terrainCameraMoved && !staticVantage);
+    }
+    if (stage) {
+      stage.classList.toggle('is-mountain', active);
+      stage.classList.toggle('is-static-vantage', active && staticVantage);
+      if (active) {
+        stage.setAttribute('aria-label', staticVantage
+          ? (en
+              ? 'Token Mountain terrain. Tap or use Left and Right arrow keys to inspect a day, Escape to reset.'
+              : 'Token 山境地形图，点按或使用左右方向键逐日查看，按 Esc 返回总览')
+          : (en
+              ? 'Token Mountain 2.5D terrain. Drag to orbit, use Left and Right arrow keys to inspect a day, Escape to reset.'
+              : 'Token 山境 2.5D 地形图，拖拽可调整观测角度，使用左右方向键逐日查看，按 Esc 返回总览'));
+      } else {
+        stage.setAttribute('aria-label', en
+          ? 'Daily trend chart. Use Left and Right arrow keys to inspect a day, Escape to reset.'
+          : '每日趋势图，使用左右方向键查看单日，按 Esc 返回总览');
+      }
+    }
+    if (hintEl) {
+      if (active) {
+        hintEl.textContent = staticVantage
+          ? (en ? 'Static mountain vantage · Tap or arrow keys to inspect' : '静态山境视角 · 点按或方向键查看单日')
+          : (en ? 'Drag to orbit · Hover or arrow keys to inspect' : '拖拽旋转视角 · 悬停或方向键逐日查看');
+      } else {
+        hintEl.textContent = en
+          ? 'Hover or use arrow keys to scrub daily values'
+          : '滑动或使用方向键刷选单日，上方数字实时同步';
+      }
+    }
+  }
 
   function isEn() {
     return typeof dashboardLanguage !== 'undefined' && dashboardLanguage === 'en';
@@ -633,8 +798,10 @@
     if (compareEl) {
       const hasPrev = prevAgg && prevAgg.daily.length > 0 && (useCost ? (currentAgg.hasPricedCost || prevAgg.hasPricedCost) : true);
       if (!hasPrev) {
+        compareEl.hidden = true;
         compareEl.style.visibility = 'hidden';
       } else {
+        compareEl.hidden = false;
         compareEl.style.visibility = 'visible';
         const currV = useCost ? currentAgg.cost : currentAgg.tokens;
         const prevV = useCost ? prevAgg.cost : prevAgg.tokens;
@@ -669,12 +836,134 @@
     ctx.closePath();
   }
 
+  function getCachedTerrainGrid(daily, metricKey) {
+    if (
+      terrainGridCache.grid &&
+      terrainGridCache.dailyRef === daily &&
+      terrainGridCache.metric === metricKey &&
+      terrainGridCache.len === daily.length
+    ) {
+      return terrainGridCache.grid;
+    }
+    const grid = TerrainCore.buildElevationGrid(daily, { metric: metricKey, cols: 96 });
+    terrainGridCache = { dailyRef: daily, metric: metricKey, len: daily.length, grid };
+    return grid;
+  }
+
+  function drawMountainChart(stage, canvas, rect) {
+    const t0 = performance.now();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    const W = rect.width;
+    const H = rect.height;
+    const daily = currentAgg.daily;
+    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    const metricKey = useCost ? 'cost' : 'tokens';
+    const gridData = getCachedTerrainGrid(daily, metricKey);
+
+    const cs = getComputedStyle(document.documentElement);
+    const theme = {
+      isDark: isEffectiveDarkTheme(),
+      accent: cs.getPropertyValue('--accent').trim(),
+      surface: cs.getPropertyValue('--bg-surface').trim(),
+      textPrimary: cs.getPropertyValue('--text-primary').trim(),
+      textTertiary: cs.getPropertyValue('--text-tertiary').trim(),
+    };
+
+    const staticVantage = W < 540;
+    const activeCam = staticVantage ? TerrainCore.DEFAULT_CAMERA : terrainCamera;
+    const activeIdx = bentoState.hoverIdx !== null ? bentoState.hoverIdx : bentoState.lockedIdx;
+
+    let peakLabel = '';
+    if (gridData.peak && gridData.hasSignal) {
+      const pkDay = daily[gridData.peak.index];
+      const pkDate = pkDay && pkDay.date ? pkDay.date.slice(5) : '';
+      const pkVal = useCost ? fmtScaledCost(pkDay.costScaled) : fmtTokensCompact(pkDay.tokens);
+      peakLabel = pkDate ? `${pkDate} · ${pkVal}` : pkVal;
+    }
+
+    const spanLabels = daily.length
+      ? {
+          start: daily[0].date.slice(5),
+          end: daily[daily.length - 1].date.slice(5),
+        }
+      : null;
+
+    const res = TerrainCore.renderTerrain(ctx, W, H, gridData, {
+      camera: activeCam,
+      theme,
+      progress: terrainProgress,
+      activeIdx,
+      peakLabel,
+      spanLabels,
+      showPeakPin: true,
+    });
+
+    terrainGeom = {
+      mainCrestPts: res.mainCrestPts || [],
+      peakPoint: res.peakPoint || null,
+      activePoint: res.activePoint || null,
+      staticVantage,
+    };
+    chartGeom = { pts: [], padL: 0, padR: 0, padT: 0, padB: 0, plotW: W, plotH: H };
+
+    const tt = document.getElementById('bento-chart-tooltip');
+    if (tt) {
+      if (activeIdx !== null && daily[activeIdx] && res.activePoint) {
+        const d = daily[activeIdx];
+        const ap = res.activePoint;
+        tt.hidden = false;
+        document.getElementById('bento-tt-date').textContent = d.date;
+        document.getElementById('bento-tt-val').textContent = useCost ? fmtScaledCost(d.costScaled) : fmtTokensCompact(d.tokens);
+        const en = isEn();
+        document.getElementById('bento-tt-sub').textContent = en
+          ? `${fmtTokensCompact(d.tokens)} tok${currentAgg.hasPricedCost ? ' · ' + fmtScaledCost(d.costScaled) : ''} · ${fmtInt(d.calls)} calls`
+          : `${fmtTokensCompact(d.tokens)} Token${currentAgg.hasPricedCost ? ' · ' + fmtScaledCost(d.costScaled) : ''} · ${fmtInt(d.calls)} 次`;
+        const ttW = tt.offsetWidth || 168;
+        const ttH = tt.offsetHeight || 74;
+        const leftPos = (ap.sx + ttW + 18 > W) ? Math.max(8, ap.sx - ttW - 14) : Math.min(W - ttW - 8, Math.max(8, ap.sx + 14));
+        const topPos = Math.max(8, Math.min(H - ttH - 10, ap.sy - ttH * 0.65));
+        tt.style.left = leftPos + 'px';
+        tt.style.top = topPos + 'px';
+      } else {
+        tt.hidden = true;
+      }
+    }
+
+    const spanEl = document.getElementById('bento-chart-span');
+    if (spanEl) {
+      spanEl.textContent = daily.length === 0
+        ? ''
+        : (daily.length === 1 ? daily[0].date : `${daily[0].date} — ${daily[daily.length - 1].date}`);
+    }
+
+    const elapsed = performance.now() - t0;
+    terrainMetrics.lastRenderMs = elapsed;
+    if (terrainMetrics.frameCount === 0) terrainMetrics.firstFrameMs = elapsed;
+    terrainMetrics.frameCount++;
+  }
+
   function drawBentoChart() {
     const stage = document.getElementById('bento-chart-stage');
     const canvas = document.getElementById('bento-trend-canvas');
     if (!stage || !canvas || !currentAgg) return;
+    syncMountainControlsUI();
     const rect = stage.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
+
+    if (isMountainActive()) {
+      drawMountainChart(stage, canvas, rect);
+      return;
+    }
+
+    cancelTerrainGrowth();
+    terrainGeom = { mainCrestPts: [], peakPoint: null, activePoint: null, staticVantage: false };
+    const ttReset = document.getElementById('bento-chart-tooltip');
+    if (ttReset) ttReset.style.top = '';
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.round(rect.width * dpr);
@@ -1367,23 +1656,33 @@
     setAria('#bento-section-models', '按模型明细', 'Model breakdown');
     setAria('#bento-insights-strip', '深度分析入口', 'Deep analysis entry');
     const chartStage = document.getElementById('bento-chart-stage');
-    if (chartStage) {
+    if (chartStage && !isMountainActive()) {
       chartStage.setAttribute('aria-label', en
         ? 'Daily trend chart. Use Left and Right arrow keys to inspect a day, Escape to reset.'
         : '每日趋势图，使用左右方向键查看单日，按 Esc 返回总览');
     }
     const barEl = document.getElementById('bento-storage-bar');
     if (barEl) barEl.setAttribute('aria-label', en ? 'Tool usage segmented breakdown bar' : '工具用量分段构成条');
+    syncMountainControlsUI();
   }
 
   function renderBentoAll(instantReel) {
     if (typeof livePrepare !== 'undefined' && livePrepare) return;
     applyBentoI18n();
     computeBentoViews();
+    const nowMountain = isMountainActive();
+    const enteringMountain = nowMountain && !lastRenderedMountain;
+    lastRenderedMountain = nowMountain;
+    if (!nowMountain) cancelTerrainGrowth();
     updateRangeThumb();
     renderFilterBanner();
     updateHeroReadout(!!instantReel);
-    drawBentoChart();
+    if (enteringMountain) {
+      terrainMetrics = { lastRenderMs: 0, firstFrameMs: 0, frameCount: 0 };
+      startTerrainGrowth();
+    } else {
+      drawBentoChart();
+    }
     renderA11yTable();
     renderBentoStorageBar();
     renderMiniKpis();
@@ -1405,6 +1704,7 @@
       bentoState.range = next;
       bentoState.hoverIdx = null;
       bentoState.lockedIdx = null;
+      if (next !== 'all') cancelTerrainGrowth();
       // Sync with dashboard.js range state when user explicitly selects a range
       if (typeof applyRange === 'function') {
         const mapped = next === 'today' ? 'today' : (next === '7d' ? 'last7' : 'all');
@@ -1423,6 +1723,34 @@
       updateHeroReadout(false);
       drawBentoChart();
     });
+  });
+
+  function setMountainPreference(enabled, persist) {
+    const next = !!enabled;
+    bentoState.mountainPref = next;
+    bentoState.hoverIdx = null;
+    bentoState.lockedIdx = null;
+    if (persist !== false) {
+      try { localStorage.setItem(MOUNTAIN_STORAGE_KEY, next ? '1' : '0'); } catch (_) {}
+    }
+    const nowMountain = isMountainActive();
+    lastRenderedMountain = nowMountain;
+    syncMountainControlsUI();
+    updateHeroReadout(false);
+    if (nowMountain) {
+      terrainMetrics = { lastRenderMs: 0, firstFrameMs: 0, frameCount: 0 };
+      startTerrainGrowth();
+    } else {
+      cancelTerrainGrowth();
+      drawBentoChart();
+    }
+  }
+
+  document.getElementById('bento-mountain-toggle')?.addEventListener('click', () => {
+    setMountainPreference(!bentoState.mountainPref, true);
+  });
+  document.getElementById('bento-mountain-reset')?.addEventListener('click', () => {
+    resetTerrainCamera(true);
   });
 
   function toggleInactiveTools() {
@@ -1466,11 +1794,21 @@
     if (typeof openCreditEditor === 'function') openCreditEditor();
   });
 
-  // Canvas pointer & keyboard scrub
+  // Canvas pointer & keyboard scrub (+ 2.5D orbit drag in Mountain desktop mode)
   const chartStage = document.getElementById('bento-chart-stage');
+  let dragState = { active: false, moved: false, pointerId: null, startX: 0, startY: 0, startYaw: 0, startPitch: 0 };
+  let suppressNextClick = false;
+
+  function activeSeriesLength() {
+    return (currentAgg && Array.isArray(currentAgg.daily)) ? currentAgg.daily.length : 0;
+  }
+
   function nearestChartIndex(clientX) {
     const rect = chartStage.getBoundingClientRect();
     const x = clientX - rect.left;
+    if (isMountainActive()) {
+      return TerrainCore.nearestDayIndex(x, activeSeriesLength(), terrainGeom.mainCrestPts);
+    }
     let best = 0, bestDist = Infinity;
     chartGeom.pts.forEach((p, i) => {
       const dist = Math.abs(p.x - x);
@@ -1479,9 +1817,59 @@
     return best;
   }
 
+  function scheduleTerrainRedraw() {
+    if (terrainDragRaf) return;
+    terrainDragRaf = requestAnimationFrame(() => {
+      terrainDragRaf = 0;
+      drawBentoChart();
+    });
+  }
+
   if (chartStage) {
+    chartStage.addEventListener('pointerdown', e => {
+      if (!isMountainActive() || terrainGeom.staticVantage || e.button !== 0) return;
+      dragState = {
+        active: true,
+        moved: false,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startYaw: terrainCamera.yaw,
+        startPitch: terrainCamera.pitch,
+      };
+    });
+
     chartStage.addEventListener('pointermove', e => {
-      if (!chartGeom.pts.length) return;
+      if (dragState.active && isMountainActive() && !terrainGeom.staticVantage) {
+        const dx = e.clientX - dragState.startX;
+        const dy = e.clientY - dragState.startY;
+        if (!dragState.moved && Math.hypot(dx, dy) > 4) {
+          dragState.moved = true;
+          chartStage.classList.add('is-dragging');
+          try { chartStage.setPointerCapture(e.pointerId); } catch (_) {}
+          cancelTerrainGrowth();
+          terrainProgress = 1;
+          if (bentoState.hoverIdx !== null || bentoState.lockedIdx !== null) {
+            bentoState.hoverIdx = null;
+            bentoState.lockedIdx = null;
+            updateHeroReadout(false);
+          }
+        }
+        if (dragState.moved) {
+          const nextCam = TerrainCore.clampCamera(
+            dragState.startYaw + dx * 0.0042,
+            dragState.startPitch + dy * 0.0032
+          );
+          terrainCamera.yaw = nextCam.yaw;
+          terrainCamera.pitch = nextCam.pitch;
+          terrainCameraMoved = true;
+          scheduleTerrainRedraw();
+        }
+        return;
+      }
+
+      const n = isMountainActive() ? activeSeriesLength() : chartGeom.pts.length;
+      if (!n) return;
       const idx = nearestChartIndex(e.clientX);
       if (idx !== bentoState.hoverIdx) {
         bentoState.hoverIdx = idx;
@@ -1489,49 +1877,98 @@
         drawBentoChart();
       }
     });
+
+    const endDrag = e => {
+      if (!dragState.active) return;
+      if (dragState.moved) {
+        suppressNextClick = true;
+        chartStage.classList.remove('is-dragging');
+        if (e && e.pointerId !== undefined) {
+          try { chartStage.releasePointerCapture(e.pointerId); } catch (_) {}
+        }
+        syncMountainControlsUI();
+      }
+      dragState.active = false;
+      dragState.moved = false;
+    };
+    chartStage.addEventListener('pointerup', endDrag);
+    chartStage.addEventListener('pointercancel', endDrag);
+
     chartStage.addEventListener('pointerleave', () => {
+      if (dragState.active && dragState.moved) return;
+      dragState.active = false;
       if (bentoState.hoverIdx !== null) {
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
         drawBentoChart();
       }
     });
+
     chartStage.addEventListener('click', e => {
-      if (!chartGeom.pts.length) return;
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      const n = isMountainActive() ? activeSeriesLength() : chartGeom.pts.length;
+      if (!n) return;
       const idx = nearestChartIndex(e.clientX);
       bentoState.lockedIdx = (bentoState.lockedIdx === idx) ? null : idx;
       bentoState.hoverIdx = null;
       updateHeroReadout(false);
+      announceChartDay(bentoState.lockedIdx);
       drawBentoChart();
     });
+
+    chartStage.addEventListener('dblclick', () => {
+      if (isMountainActive() && !terrainGeom.staticVantage) {
+        resetTerrainCamera(true);
+      }
+    });
+
     chartStage.addEventListener('keydown', e => {
-      const n = chartGeom.pts.length;
+      const n = isMountainActive() ? activeSeriesLength() : chartGeom.pts.length;
       if (!n) return;
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault();
+        cancelTerrainGrowth();
+        terrainProgress = 1;
+        const step = e.shiftKey ? 7 : 1;
         if (bentoState.lockedIdx === null) {
           bentoState.lockedIdx = e.key === 'ArrowRight' ? 0 : n - 1;
         } else {
-          bentoState.lockedIdx = Math.max(0, Math.min(n - 1, bentoState.lockedIdx + (e.key === 'ArrowRight' ? 1 : -1)));
+          bentoState.lockedIdx = Math.max(0, Math.min(n - 1, bentoState.lockedIdx + (e.key === 'ArrowRight' ? step : -step)));
         }
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
+        announceChartDay(bentoState.lockedIdx);
         drawBentoChart();
       } else if (e.key === 'Home' || e.key === 'End') {
         e.preventDefault();
+        cancelTerrainGrowth();
+        terrainProgress = 1;
         bentoState.lockedIdx = e.key === 'Home' ? 0 : n - 1;
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
+        announceChartDay(bentoState.lockedIdx);
         drawBentoChart();
       } else if (e.key === 'Escape' && (bentoState.lockedIdx !== null || bentoState.hoverIdx !== null)) {
         e.preventDefault();
         bentoState.lockedIdx = null;
         bentoState.hoverIdx = null;
         updateHeroReadout(false);
+        announceChartDay(null);
         drawBentoChart();
       }
     });
   }
+
+  window.addEventListener('tk-motion-change', () => {
+    if (isReducedMotion() && terrainGrowRaf) {
+      cancelTerrainGrowth();
+      terrainProgress = 1;
+      drawBentoChart();
+    }
+  });
 
   window.addEventListener('resize', () => {
     updateRangeThumb();
@@ -1546,15 +1983,35 @@
   // Test & screenshot helper hooks (read/write UI state without changing data math)
   window.__BENTO__ = {
     state: bentoState,
-    setRange(r) { bentoState.range = r; bentoState.hoverIdx = null; bentoState.lockedIdx = null; renderBentoAll(false); },
+    setRange(r) {
+      bentoState.range = r;
+      bentoState.hoverIdx = null;
+      bentoState.lockedIdx = null;
+      renderBentoAll(false);
+    },
     setMetric(m) {
       bentoState.metric = m;
       document.querySelectorAll('#bento-metric-seg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.metric === m)));
       updateHeroReadout(false);
       drawBentoChart();
     },
-    setScrub(idx) { bentoState.hoverIdx = idx; updateHeroReadout(false); drawBentoChart(); },
-    clearScrub() { bentoState.hoverIdx = null; bentoState.lockedIdx = null; updateHeroReadout(false); drawBentoChart(); },
+    setMountain(on, persist) { setMountainPreference(!!on, persist !== false); },
+    isMountainActive,
+    resetCamera() { resetTerrainCamera(true); },
+    getTerrainMetrics() { return Object.assign({}, terrainMetrics, { camera: Object.assign({}, terrainCamera), progress: terrainProgress, staticVantage: terrainGeom.staticVantage }); },
+    setScrub(idx) {
+      bentoState.hoverIdx = idx;
+      updateHeroReadout(false);
+      announceChartDay(idx);
+      drawBentoChart();
+    },
+    clearScrub() {
+      bentoState.hoverIdx = null;
+      bentoState.lockedIdx = null;
+      updateHeroReadout(false);
+      announceChartDay(null);
+      drawBentoChart();
+    },
     render(instant) { renderBentoAll(!!instant); },
   };
 

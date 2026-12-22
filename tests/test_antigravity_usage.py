@@ -1245,3 +1245,106 @@ class AntigravityCwdTests(unittest.TestCase):
             project_ids = {item[2] for item in payload["top_cwds"]}
             self.assertTrue(project_ids)
             self.assertTrue(all(pid.startswith("Project-") for pid in project_ids))
+
+    def test_blobopen_matches_inmemory_path_for_large_blobs_and_corrupt_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp, "blob-repo")
+            target = os.path.join(repo, "app.py")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("# synthetic\n")
+            # Build a large (>20 KB) step_payload with non-140 filler, 140.2.7
+            # ignored output artifact, and 140.2.3.9.2.1 file link.
+            link = _pb_str(1, f"file://{target}#L1-L5")
+            view = _pb_bytes(9, _pb_bytes(2, link))
+            big_artifact = _pb_bytes(7, b"ignored-output-" * 1500)
+            f140 = _pb_bytes(140, _pb_bytes(2, big_artifact + _pb_bytes(3, view)))
+            big_payload = _pb_bytes(19, b"prose-" * 1500) + f140
+
+            # Build a large (>20 KB) gen_metadata.data with huge field 1.2 filler.
+            usage = _pb_varint(2, 123) + _pb_varint(3, 45) + _pb_varint(5, 678)
+            inner = (
+                _pb_bytes(2, b"prompt-context-" * 1500)
+                + _pb_bytes(4, usage)
+                + _pb_str(19, "gemini-4-hydrogen")
+                + _pb_bytes(20, _pb_str(1, "request_id") + _pb_str(2, "req-big"))
+                + _pb_bytes(20, _pb_str(1, "cascade_id") + _pb_str(2, "cas-big"))
+                + _pb_bytes(20, _pb_str(1, "last_step_index") + _pb_str(2, "0"))
+            )
+            big_gen = _pb_bytes(1, inner)
+            corrupt_big_gen = _pb_bytes(1, _pb_bytes(2, b"x" * 20000) + bytes([(4 << 3) | 3]))
+
+            db_path = os.path.join(tmp, "big.db")
+            con = _create_db(
+                db_path,
+                steps=[(0, _make_step_metadata(1794600000))],
+                gens=[(0, big_gen), (1, corrupt_big_gen)],
+                payloads={0: big_payload},
+            )
+            con.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (2, NULL, 0)")
+            con.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (3, 42, 1)")
+            con.commit()
+            con.close()
+
+            fast_recs, fast_partial = antigravity_usage.parse_state(db_path)
+            with mock.patch.object(antigravity_usage, "_BLOBOPEN_THRESHOLD", 10 ** 9):
+                slow_recs, slow_partial = antigravity_usage.parse_state(db_path)
+            self.assertEqual(slow_recs, fast_recs)
+            self.assertEqual(slow_partial, fast_partial)
+            self.assertEqual(1, len(fast_recs))
+            self.assertEqual(3, fast_partial)
+            self.assertEqual(os.path.realpath(repo), fast_recs[0]["cwd"])
+            self.assertEqual(123 + 45 + 678, fast_recs[0]["total"])
+
+    def test_early_conflict_short_circuit_preserves_timestamps_and_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_a = self._repo(tmp, "repo-a")
+            repo_b = self._repo(tmp, "repo-b")
+            file_a = os.path.join(repo_a, "a.py")
+            file_b = os.path.join(repo_b, "b.py")
+            for p in (file_a, file_b):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("x\n")
+            db_path = os.path.join(tmp, "conflict.db")
+            con = _create_db(
+                db_path,
+                steps=[
+                    (0, _make_step_metadata(1794600000, "read_file", {"Path": file_a})),
+                    (1, _make_step_metadata(1794600060, "read_file", {"Path": file_b})),
+                    (2, _make_step_metadata(1794600120)),
+                    (3, bytes([(1 << 3) | 3])),  # corrupt metadata after conflict
+                ],
+                gens=[
+                    (0, _make_gen_data(inp=50, outp=25, cache_read=0,
+                                       request_id="req-after-conflict",
+                                       last_step_index="2")),
+                ],
+            )
+            con.close()
+            recs, partial = antigravity_usage.parse_state(db_path)
+            self.assertEqual(1, len(recs))
+            self.assertIsNone(recs[0]["cwd"])
+            self.assertEqual("2026-11-13T20:02:00Z", recs[0]["ts"])
+            self.assertEqual(1, partial)
+
+    def test_scan_cache_matches_uncached_and_clears_on_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp, "cached-repo")
+            target = os.path.join(repo, "mod.py")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("x\n")
+            paths = []
+            for idx in (0, 1):
+                db_path = os.path.join(tmp, f"conv-{idx}.db")
+                con = _create_db(
+                    db_path,
+                    steps=[(0, _make_step_metadata(1794600000 + idx * 60, "read_file", {"Path": target}))],
+                    gens=[(0, _make_gen_data(request_id=f"r-{idx}", last_step_index="0"))],
+                )
+                con.close()
+                paths.append(db_path)
+            uncached = [antigravity_usage.parse_state(p) for p in paths]
+            with antigravity_usage.scan_cache():
+                self.assertIsNotNone(antigravity_usage._SCAN_CACHE)
+                cached = [antigravity_usage.parse_state(p) for p in paths]
+            self.assertIsNone(antigravity_usage._SCAN_CACHE)
+            self.assertEqual(uncached, cached)

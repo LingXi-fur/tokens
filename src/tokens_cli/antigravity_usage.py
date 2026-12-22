@@ -41,6 +41,7 @@ commits or lines), but the dashboard's project lens groups by it.
 """
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import json
 import os
@@ -110,12 +111,23 @@ def _iter_fields(buf: bytes):
     pos = 0
     end = len(buf)
     while pos < end:
-        key, pos = _read_varint(buf, pos)
+        byte = buf[pos]
+        if byte < 0x80:
+            key = byte
+            pos += 1
+        else:
+            key, pos = _read_varint(buf, pos)
         field_num = key >> 3
         wire_type = key & 7
         if field_num == 0:
             raise _BadProtobuf("invalid field number 0")
         if wire_type == _WIRE_VARINT:
+            if pos < end:
+                byte = buf[pos]
+                if byte < 0x80:
+                    pos += 1
+                    yield field_num, wire_type, byte
+                    continue
             val, pos = _read_varint(buf, pos)
             yield field_num, wire_type, val
         elif wire_type == _WIRE_FIXED64:
@@ -129,7 +141,15 @@ def _iter_fields(buf: bytes):
             yield field_num, wire_type, buf[pos : pos + 4]
             pos += 4
         elif wire_type == _WIRE_BYTES:
-            length, pos = _read_varint(buf, pos)
+            if pos < end:
+                byte = buf[pos]
+                if byte < 0x80:
+                    length = byte
+                    pos += 1
+                else:
+                    length, pos = _read_varint(buf, pos)
+            else:
+                raise _BadProtobuf("truncated or oversized varint")
             if length < 0 or pos + length > end:
                 raise _BadProtobuf("truncated length-delimited field")
             yield field_num, wire_type, buf[pos : pos + length]
@@ -191,26 +211,45 @@ def _iter_top_level_spans(buf: bytes):
     pos = 0
     end = len(buf)
     while pos < end:
-        key, pos = _read_varint(buf, pos)
+        byte = buf[pos]
+        if byte < 0x80:
+            key = byte
+            pos += 1
+        else:
+            key, pos = _read_varint(buf, pos)
         field_num = key >> 3
         wire_type = key & 7
         if field_num == 0:
             raise _BadProtobuf("invalid field number 0")
         if wire_type == _WIRE_VARINT:
+            if pos < end:
+                byte = buf[pos]
+                if byte < 0x80:
+                    pos += 1
+                    yield field_num, wire_type, byte
+                    continue
             value, pos = _read_varint(buf, pos)
             yield field_num, wire_type, value
         elif wire_type == _WIRE_FIXED64:
             if pos + 8 > end:
                 raise _BadProtobuf("truncated fixed64")
-            yield field_num, wire_type, buf[pos : pos + 8]
+            yield field_num, wire_type, None
             pos += 8
         elif wire_type == _WIRE_FIXED32:
             if pos + 4 > end:
                 raise _BadProtobuf("truncated fixed32")
-            yield field_num, wire_type, buf[pos : pos + 4]
+            yield field_num, wire_type, None
             pos += 4
         elif wire_type == _WIRE_BYTES:
-            length, pos = _read_varint(buf, pos)
+            if pos < end:
+                byte = buf[pos]
+                if byte < 0x80:
+                    length = byte
+                    pos += 1
+                else:
+                    length, pos = _read_varint(buf, pos)
+            else:
+                raise _BadProtobuf("truncated or oversized varint")
             if length < 0 or pos + length > end:
                 raise _BadProtobuf("truncated length-delimited field")
             yield field_num, wire_type, (pos, length)
@@ -219,19 +258,275 @@ def _iter_top_level_spans(buf: bytes):
             raise _BadProtobuf(f"unknown wire type {wire_type}")
 
 
+_IS_POSIX_SEP = os.sep == "/"
+# Protobuf wire tag for field 140, wire type 2 (length-delimited): (140 << 3) | 2 = 1122 -> 0xE2 0x08.
+_FIELD_140_TAG = b"\xe2\x08"
+# Above this size, use SQLite incremental BLOB I/O (Python 3.11+) so giant
+# ignored protobuf fields (e.g. gen_metadata field 1.2, step_payload 140.2.7)
+# are skipped with seek() instead of copied into Python bytes.
+_BLOBOPEN_THRESHOLD = 16384
+_BLOB_PEEK_BYTES = 256
+
+
+class _BlobReader:
+    """Small buffered reader over a SQLite Blob handle for fast protobuf varint skipping."""
+
+    __slots__ = ("bl", "end", "pos", "buf", "buf_start", "buf_end")
+
+    def __init__(self, bl, end: int):
+        self.bl = bl
+        self.end = end
+        self.pos = 0
+        self.buf = b""
+        self.buf_start = 0
+        self.buf_end = 0
+
+    def _fill(self, limit: int) -> None:
+        want = min(_BLOB_PEEK_BYTES, limit - self.pos)
+        if want <= 0:
+            raise _BadProtobuf("truncated or oversized varint")
+        self.bl.seek(self.pos)
+        data = self.bl.read(want)
+        if not data:
+            raise _BadProtobuf("truncated or oversized varint")
+        self.buf = data
+        self.buf_start = self.pos
+        self.buf_end = self.pos + len(data)
+
+    def read_varint(self, limit: int) -> int:
+        pos = self.pos
+        if pos >= limit:
+            raise _BadProtobuf("truncated or oversized varint")
+        if not (self.buf_start <= pos < self.buf_end):
+            self._fill(limit)
+        byte = self.buf[pos - self.buf_start]
+        pos += 1
+        if byte < 0x80:
+            self.pos = pos
+            return byte
+        result = byte & 0x7F
+        shift = 7
+        while True:
+            if pos >= limit or shift >= 70:
+                raise _BadProtobuf("truncated or oversized varint")
+            if pos >= self.buf_end:
+                self.pos = pos
+                self._fill(limit)
+            byte = self.buf[pos - self.buf_start]
+            pos += 1
+            result |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                self.pos = pos
+                return result
+            shift += 7
+
+    def read_bytes(self, length: int, limit: int) -> bytes:
+        pos = self.pos
+        new_pos = pos + length
+        if length < 0 or new_pos > limit:
+            raise _BadProtobuf("truncated length-delimited field")
+        if length == 0:
+            return b""
+        if self.buf_start <= pos and new_pos <= self.buf_end:
+            self.pos = new_pos
+            return self.buf[pos - self.buf_start : new_pos - self.buf_start]
+        self.bl.seek(pos)
+        data = self.bl.read(length)
+        if len(data) != length:
+            raise _BadProtobuf("truncated length-delimited field")
+        self.pos = new_pos
+        return data
+
+    def skip_wire(self, wire_type: int, limit: int) -> None:
+        if wire_type == _WIRE_VARINT:
+            self.read_varint(limit)
+        elif wire_type == _WIRE_FIXED64:
+            if self.pos + 8 > limit:
+                raise _BadProtobuf("truncated fixed64")
+            self.pos += 8
+        elif wire_type == _WIRE_FIXED32:
+            if self.pos + 4 > limit:
+                raise _BadProtobuf("truncated fixed32")
+            self.pos += 4
+        elif wire_type == _WIRE_BYTES:
+            length = self.read_varint(limit)
+            if length < 0 or self.pos + length > limit:
+                raise _BadProtobuf("truncated length-delimited field")
+            self.pos += length
+        else:
+            raise _BadProtobuf(f"unknown wire type {wire_type}")
+
+
+def _execution_texts_from_field140_part(part: int, part_value: bytes):
+    """Yield path-bearing strings from ``140.2.6`` (Any) or ``140.2.3`` (view)."""
+    if not _has_path_bytes(part_value):
+        return
+    if part == 6:
+        for any_field, any_wire, any_span in _iter_top_level_spans(part_value):
+            if any_field == 2 and any_wire == _WIRE_BYTES:
+                as_, al = any_span
+                any_value = part_value[as_ : as_ + al]
+                if _has_path_bytes(any_value):
+                    yield from _iter_nested_strings(any_value)
+    elif part == 3:
+        for view, view_wire, view_span in _iter_top_level_spans(part_value):
+            if view != 9 or view_wire != _WIRE_BYTES:
+                continue
+            vs, vl = view_span
+            view_value = part_value[vs : vs + vl]
+            if not _has_path_bytes(view_value):
+                continue
+            for link, link_wire, link_span in _iter_top_level_spans(view_value):
+                if link != 2 or link_wire != _WIRE_BYTES:
+                    continue
+                ls, ll = link_span
+                link_value = view_value[ls : ls + ll]
+                for item, item_wire, item_span in _iter_top_level_spans(link_value):
+                    if item == 1 and item_wire == _WIRE_BYTES:
+                        its, itl = item_span
+                        item_value = link_value[its : its + itl]
+                        if _has_path_bytes(item_value):
+                            decoded = _decode_utf8(item_value)
+                            if decoded is not None:
+                                yield decoded
+
+
+def _execution_texts_blob(bl, end: int):
+    """Yield path-bearing strings from a SQLite Blob handle on ``step_payload``.
+
+    Seeks past non-140 top-level fields and past ``140.2.7`` (system output
+    artifacts) without copying ignored megabytes into Python.
+    """
+    br = _BlobReader(bl, end)
+    while br.pos < end:
+        key = br.read_varint(end)
+        field_num = key >> 3
+        wire_type = key & 7
+        if field_num == 0:
+            raise _BadProtobuf("invalid field number 0")
+        if field_num != 140 or wire_type != _WIRE_BYTES:
+            br.skip_wire(wire_type, end)
+            continue
+        len140 = br.read_varint(end)
+        end140 = br.pos + len140
+        if len140 < 0 or end140 > end:
+            raise _BadProtobuf("truncated length-delimited field")
+        while br.pos < end140:
+            k1 = br.read_varint(end140)
+            f1 = k1 >> 3
+            wt1 = k1 & 7
+            if f1 == 0:
+                raise _BadProtobuf("invalid field number 0")
+            if f1 == 1 and wt1 == _WIRE_BYTES:
+                l1 = br.read_varint(end140)
+                sub_bytes = br.read_bytes(l1, end140)
+                if _has_path_bytes(sub_bytes):
+                    for k_arg, kw_arg, entry_span in _iter_top_level_spans(sub_bytes):
+                        if k_arg == 2 and kw_arg == _WIRE_BYTES:
+                            es, el = entry_span
+                            entry = sub_bytes[es : es + el]
+                            if _has_path_bytes(entry):
+                                decoded = _decode_utf8(entry)
+                                if decoded is not None:
+                                    yield decoded
+            elif f1 == 2 and wt1 == _WIRE_BYTES:
+                l2 = br.read_varint(end140)
+                end2 = br.pos + l2
+                if l2 < 0 or end2 > end140:
+                    raise _BadProtobuf("truncated length-delimited field")
+                while br.pos < end2:
+                    k2 = br.read_varint(end2)
+                    f2 = k2 >> 3
+                    wt2 = k2 & 7
+                    if f2 == 0:
+                        raise _BadProtobuf("invalid field number 0")
+                    if (f2 == 6 or f2 == 3) and wt2 == _WIRE_BYTES:
+                        lp = br.read_varint(end2)
+                        part_value = br.read_bytes(lp, end2)
+                        yield from _execution_texts_from_field140_part(f2, part_value)
+                    else:
+                        br.skip_wire(wt2, end2)
+            else:
+                br.skip_wire(wt1, end140)
+
+
+def _has_path_bytes(buf: bytes) -> bool:
+    """Fast ASCII precheck: valid UTF-8 for rooted paths or file: URLs must contain '/', '\\\\', or '%2'."""
+    if _IS_POSIX_SEP:
+        return b"/" in buf or b"%2" in buf
+    return b"/" in buf or b"\\" in buf or b"%2" in buf
+
+
+def _has_path_chars(text: str) -> bool:
+    if _IS_POSIX_SEP:
+        return "/" in text or "%2" in text
+    return "/" in text or "\\" in text or "%2" in text
+
+
 def _iter_nested_strings(buf: bytes, depth: int = 0):
-    """Yield UTF-8 strings from a protobuf message (bounded recursion)."""
+    """Yield UTF-8 strings from a protobuf message (iterative, bounded depth)."""
     if depth > 8:
         return
-    for _field, wire_type, value in _iter_fields(buf):
-        if wire_type != _WIRE_BYTES:
-            continue
-        decoded = _decode_utf8(value)
-        if decoded is not None:
-            if len(decoded) <= _MAX_EVIDENCE_TEXT:
-                yield decoded
-        else:
-            yield from _iter_nested_strings(value, depth + 1)
+    posix = _IS_POSIX_SEP
+    stack = [(buf, depth)]
+    while stack:
+        cur, cur_depth = stack.pop()
+        pos = 0
+        end = len(cur)
+        children = []
+        while pos < end:
+            byte = cur[pos]
+            if byte < 0x80:
+                key = byte
+                pos += 1
+            else:
+                key, pos = _read_varint(cur, pos)
+            field_num = key >> 3
+            wire_type = key & 7
+            if field_num == 0:
+                raise _BadProtobuf("invalid field number 0")
+            if wire_type == _WIRE_VARINT:
+                if pos < end and cur[pos] < 0x80:
+                    pos += 1
+                else:
+                    _, pos = _read_varint(cur, pos)
+            elif wire_type == _WIRE_FIXED64:
+                if pos + 8 > end:
+                    raise _BadProtobuf("truncated fixed64")
+                pos += 8
+            elif wire_type == _WIRE_FIXED32:
+                if pos + 4 > end:
+                    raise _BadProtobuf("truncated fixed32")
+                pos += 4
+            elif wire_type == _WIRE_BYTES:
+                if pos < end:
+                    byte = cur[pos]
+                    if byte < 0x80:
+                        length = byte
+                        pos += 1
+                    else:
+                        length, pos = _read_varint(cur, pos)
+                else:
+                    raise _BadProtobuf("truncated or oversized varint")
+                if length < 0 or pos + length > end:
+                    raise _BadProtobuf("truncated length-delimited field")
+                if length > 0:
+                    sub = cur[pos : pos + length]
+                    if b"/" in sub or b"%2" in sub or (not posix and b"\\" in sub):
+                        try:
+                            decoded = sub.decode("utf-8")
+                        except UnicodeDecodeError:
+                            if cur_depth < 8:
+                                children.append((sub, cur_depth + 1))
+                        else:
+                            if len(decoded) <= _MAX_EVIDENCE_TEXT:
+                                yield decoded
+                pos += length
+            else:
+                raise _BadProtobuf(f"unknown wire type {wire_type}")
+        if children:
+            for item in reversed(children):
+                stack.append(item)
 
 
 #: Argument-name fragments that can carry a path/command. File *content* and
@@ -256,61 +551,110 @@ def _iter_json_evidence(value, key: str | None = None):
             yield from _iter_json_evidence(item, key)
 
 
+def _tool_call_texts_from_field4(field4_bytes: bytes, *, skip_decode: bool = False):
+    """Yield tool-argument strings from a single ``steps.metadata`` field 4 message."""
+    for sub_field, sub_wire, sub_value in _iter_top_level_spans(field4_bytes):
+        if skip_decode or sub_field != 3 or sub_wire != _WIRE_BYTES:
+            continue
+        start, length = sub_value
+        if length == 0:
+            continue
+        raw_arg = field4_bytes[start : start + length]
+        if not _has_path_bytes(raw_arg):
+            continue
+        decoded = _decode_utf8(raw_arg)
+        if decoded is None:
+            continue
+        try:
+            parsed = json.loads(decoded)
+        except (TypeError, ValueError):
+            if len(decoded) <= _MAX_EVIDENCE_TEXT:
+                yield decoded
+        else:
+            for item in _iter_json_evidence(parsed):
+                if len(item) <= _MAX_EVIDENCE_TEXT:
+                    yield item
+
+
 def _tool_call_texts(meta: bytes):
     """Yield tool-argument strings from ``steps.metadata`` field 4.3."""
-    for field, wire_type, value in _iter_fields(meta):
+    for field, wire_type, value in _iter_top_level_spans(meta):
         if field != 4 or wire_type != _WIRE_BYTES:
             continue
-        for sub_field, sub_wire, sub_value in _iter_fields(value):
-            if sub_field == 3 and sub_wire == _WIRE_BYTES:
-                decoded = _decode_utf8(sub_value)
-                if decoded is None:
-                    continue
-                try:
-                    parsed = json.loads(decoded)
-                except (TypeError, ValueError):
-                    if len(decoded) <= _MAX_EVIDENCE_TEXT:
-                        yield decoded
-                else:
-                    for item in _iter_json_evidence(parsed):
-                        if len(item) <= _MAX_EVIDENCE_TEXT:
-                            yield item
+        start, length = value
+        yield from _tool_call_texts_from_field4(meta[start : start + length])
 
 
 def _execution_texts(payload: bytes):
     """Yield path-bearing strings from ``steps.step_payload`` field 140."""
+    if _FIELD_140_TAG not in payload or not _has_path_bytes(payload):
+        return
     for field, wire_type, value in _iter_top_level_spans(payload):
         if field != 140 or wire_type != _WIRE_BYTES:
             continue
         start, length = value
-        for sub_field, sub_wire, sub_value in _iter_fields(payload[start : start + length]):
+        f140 = payload[start : start + length]
+        if not _has_path_bytes(f140):
+            continue
+        for sub_field, sub_wire, sub_value in _iter_top_level_spans(f140):
             if sub_field == 1 and sub_wire == _WIRE_BYTES:
                 # 140.1 argument map: entries have key=1, value=2.
-                for key, key_wire, entry in _iter_fields(sub_value):
+                s1, l1 = sub_value
+                sub_bytes = f140[s1 : s1 + l1]
+                if not _has_path_bytes(sub_bytes):
+                    continue
+                for key, key_wire, entry_span in _iter_top_level_spans(sub_bytes):
                     if key == 2 and key_wire == _WIRE_BYTES:
-                        decoded = _decode_utf8(entry)
-                        if decoded is not None:
-                            yield decoded
+                        es, el = entry_span
+                        entry = sub_bytes[es : es + el]
+                        if _has_path_bytes(entry):
+                            decoded = _decode_utf8(entry)
+                            if decoded is not None:
+                                yield decoded
             elif sub_field == 2 and sub_wire == _WIRE_BYTES:
-                for part, part_wire, part_value in _iter_fields(sub_value):
+                s2, l2 = sub_value
+                sub_bytes = f140[s2 : s2 + l2]
+                if not _has_path_bytes(sub_bytes):
+                    continue
+                for part, part_wire, part_span in _iter_top_level_spans(sub_bytes):
                     if part == 6 and part_wire == _WIRE_BYTES:
                         # 140.2.6 google.protobuf.Any: payload at subfield 2.
-                        for any_field, any_wire, any_value in _iter_fields(part_value):
+                        ps, pl = part_span
+                        part_value = sub_bytes[ps : ps + pl]
+                        if not _has_path_bytes(part_value):
+                            continue
+                        for any_field, any_wire, any_span in _iter_top_level_spans(part_value):
                             if any_field == 2 and any_wire == _WIRE_BYTES:
-                                yield from _iter_nested_strings(any_value)
+                                as_, al = any_span
+                                any_value = part_value[as_ : as_ + al]
+                                if _has_path_bytes(any_value):
+                                    yield from _iter_nested_strings(any_value)
                     elif part == 3 and part_wire == _WIRE_BYTES:
                         # 140.2.3 result view: file link at 3.9.2.1.
-                        for view, view_wire, view_value in _iter_fields(part_value):
+                        ps, pl = part_span
+                        part_value = sub_bytes[ps : ps + pl]
+                        if not _has_path_bytes(part_value):
+                            continue
+                        for view, view_wire, view_span in _iter_top_level_spans(part_value):
                             if view != 9 or view_wire != _WIRE_BYTES:
                                 continue
-                            for link, link_wire, link_value in _iter_fields(view_value):
+                            vs, vl = view_span
+                            view_value = part_value[vs : vs + vl]
+                            if not _has_path_bytes(view_value):
+                                continue
+                            for link, link_wire, link_span in _iter_top_level_spans(view_value):
                                 if link != 2 or link_wire != _WIRE_BYTES:
                                     continue
-                                for item, item_wire, item_value in _iter_fields(link_value):
+                                ls, ll = link_span
+                                link_value = view_value[ls : ls + ll]
+                                for item, item_wire, item_span in _iter_top_level_spans(link_value):
                                     if item == 1 and item_wire == _WIRE_BYTES:
-                                        decoded = _decode_utf8(item_value)
-                                        if decoded is not None:
-                                            yield decoded
+                                        its, itl = item_span
+                                        item_value = link_value[its : its + itl]
+                                        if _has_path_bytes(item_value):
+                                            decoded = _decode_utf8(item_value)
+                                            if decoded is not None:
+                                                yield decoded
 
 
 def _path_candidates(text: str):
@@ -320,17 +664,19 @@ def _path_candidates(text: str):
     ``/srv/My Project/file.py`` keeps its spaces.
     """
     yield text
-    for match in _FILE_URL_RE.finditer(text):
-        yield match.group(0)
-    for match in _ABS_PATH_RE.finditer(text):
-        yield match.group(0)
+    if ":///" in text:
+        for match in _FILE_URL_RE.finditer(text):
+            yield match.group(0)
+    if "/" in text:
+        for match in _ABS_PATH_RE.finditer(text):
+            yield match.group(0)
 
 
 def _normalise_path(raw: str) -> str | None:
     """Decode/normalise a candidate; drop fragments and non-absolute input."""
     if not raw or "\x00" in raw:
         return None
-    if raw.lower().startswith("file:"):
+    if raw[:5].lower() == "file:":
         parsed = urlparse(raw)
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             return None  # remote/UNC file URLs are never local evidence
@@ -342,8 +688,8 @@ def _normalise_path(raw: str) -> str | None:
     path = path.strip()
     if not config._is_rooted_path(path):
         return None
-    if os.sep == "/":
-        path = re.sub(r"^/+", "/", path)
+    if os.sep == "/" and path.startswith("//"):
+        path = "/" + path.lstrip("/")
     return path
 
 
@@ -501,14 +847,69 @@ def _ignored_evidence_prefixes() -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-def _is_ignored_evidence(real: str, prefixes: tuple[str, ...]) -> bool:
-    norm_real = os.path.normcase(os.path.normpath(real))
+def _normalise_ignored_prefixes(
+    prefixes: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    out = []
     for prefix in prefixes:
         norm_prefix = os.path.normcase(os.path.normpath(prefix))
         sep_prefix = norm_prefix if norm_prefix.endswith(os.sep) else norm_prefix + os.sep
+        out.append((norm_prefix, sep_prefix))
+    return tuple(out)
+
+
+def _is_ignored_norm(real: str, norm_prefixes: tuple[tuple[str, str], ...]) -> bool:
+    if not norm_prefixes:
+        return False
+    norm_real = os.path.normcase(os.path.normpath(real))
+    for norm_prefix, sep_prefix in norm_prefixes:
         if norm_real == norm_prefix or norm_real.startswith(sep_prefix):
             return True
     return False
+
+
+def _is_ignored_evidence(real: str, prefixes: tuple[str, ...]) -> bool:
+    return _is_ignored_norm(real, _normalise_ignored_prefixes(prefixes))
+
+
+_SCAN_CACHE: dict | None = None
+
+
+@contextlib.contextmanager
+def scan_cache():
+    """Share filesystem/project-root lookup caches across DBs in one read_all() scan."""
+    global _SCAN_CACHE
+    if _SCAN_CACHE is not None:
+        yield
+        return
+    roots = sorted(config.project_roots(), key=len, reverse=True)
+    ignored = _ignored_evidence_prefixes()
+    state = {
+        "roots": roots,
+        "norm_ignored": _normalise_ignored_prefixes(ignored),
+        "path_cache": {},
+        "dir_cache": {},
+        "project_cache": {},
+        "child_cache": {},
+    }
+    _SCAN_CACHE = state
+    try:
+        yield
+    finally:
+        _SCAN_CACHE = None
+
+
+def _project_for_real(
+    real: str,
+    roots: list[str],
+    project_cache: dict[str, str | None],
+    child_cache: dict[str, bool],
+) -> str | None:
+    if real in project_cache:
+        return project_cache[real]
+    project = config.project_child(real, roots, child_cache)
+    project_cache[real] = project
+    return project
 
 
 def _candidate_targets(
@@ -535,8 +936,8 @@ def _candidate_targets(
     if _is_ignored_evidence(real, ignored):
         return None, None
     repo = _repo_root(real, is_dir, dir_cache)
-    project = (_project_for_candidate(
-        raw, roots, path_cache, project_cache, child_cache) if roots else None)
+    project = (_project_for_real(real, roots, project_cache, child_cache)
+               if roots else None)
     return repo, project
 
 
@@ -555,61 +956,136 @@ def _extract_steps(
     partial = 0
     repos: set[str] = set()
     projects: set[str] = set()
-    # Most-specific root wins when roots are nested.
-    roots = sorted(config.project_roots(), key=len, reverse=True)
-    ignored = _ignored_evidence_prefixes()
-    path_cache: dict[str, tuple[str, bool] | None] = {}
-    dir_cache: dict[str, str | None] = {}
-    project_cache: dict[str, str | None] = {}
-    child_cache: dict[str, bool] = {}
+    ambiguous = False
+    if _SCAN_CACHE is not None:
+        roots = _SCAN_CACHE["roots"]
+        norm_ignored = _SCAN_CACHE["norm_ignored"]
+        path_cache = _SCAN_CACHE["path_cache"]
+        dir_cache = _SCAN_CACHE["dir_cache"]
+        project_cache = _SCAN_CACHE["project_cache"]
+        child_cache = _SCAN_CACHE["child_cache"]
+    else:
+        # Most-specific root wins when roots are nested.
+        roots = sorted(config.project_roots(), key=len, reverse=True)
+        norm_ignored = _normalise_ignored_prefixes(_ignored_evidence_prefixes())
+        path_cache: dict[str, tuple[str, bool] | None] = {}
+        dir_cache: dict[str, str | None] = {}
+        project_cache: dict[str, str | None] = {}
+        child_cache: dict[str, bool] = {}
 
-    for idx, meta, payload in con.execute(
-        "SELECT idx, metadata, step_payload FROM steps"
-    ):
+    seen_texts: set[str] = set()
+    seen_raws: set[str] = set()
+
+    def record_text(text: str) -> None:
+        nonlocal ambiguous
+        if ambiguous or not _has_path_chars(text) or text in seen_texts:
+            return
+        seen_texts.add(text)
+        for raw in _path_candidates(text):
+            if raw in seen_raws:
+                continue
+            seen_raws.add(raw)
+            resolved = _resolve_path(raw, path_cache)
+            if resolved is None:
+                continue
+            real, is_dir = resolved
+            if _is_ignored_norm(real, norm_ignored):
+                continue
+            repo = _repo_root(real, is_dir, dir_cache)
+            if repo is not None:
+                repos.add(repo)
+                if len(repos) > 1:
+                    ambiguous = True
+                    return
+                if projects:
+                    repo_project = (
+                        _project_for_candidate(
+                            repo, roots, path_cache, project_cache, child_cache
+                        )
+                        if roots
+                        else None
+                    )
+                    if projects != {repo_project}:
+                        ambiguous = True
+                        return
+            elif roots:
+                project = _project_for_real(real, roots, project_cache, child_cache)
+                if project is not None:
+                    # Project children from files inside a repository
+                    # (including sibling worktrees of that repo) are
+                    # not independent project evidence; only non-git
+                    # paths can conflict with a single repository.
+                    projects.add(project)
+                    if len(projects) > 1:
+                        ambiguous = True
+                        return
+                    if len(repos) == 1:
+                        repo_only = next(iter(repos))
+                        repo_project = _project_for_candidate(
+                            repo_only, roots, path_cache, project_cache, child_cache
+                        )
+                        if projects != {repo_project}:
+                            ambiguous = True
+                            return
+
+    use_blobopen = hasattr(con, "blobopen")
+    if use_blobopen:
+        step_query = (
+            "SELECT rowid, idx, metadata, "
+            f"CASE WHEN typeof(step_payload)='blob' AND length(step_payload)<={_BLOBOPEN_THRESHOLD} "
+            "THEN step_payload ELSE NULL END, "
+            "CASE WHEN typeof(step_payload)='blob' THEN length(step_payload) ELSE 0 END "
+            "FROM steps"
+        )
+    else:
+        step_query = "SELECT NULL, idx, metadata, step_payload, 0 FROM steps"
+
+    for rowid, idx, meta, payload, pl_len in con.execute(step_query):
         if type(idx) is not int:
             continue
         if isinstance(meta, (bytes, bytearray)):
-            meta_bytes = bytes(meta)
+            meta_bytes = meta if type(meta) is bytes else bytes(meta)
             try:
-                for f1, wt1, val1 in _iter_fields(meta_bytes):
+                tool_spans: list[tuple[int, int]] = []
+                for f1, wt1, val1 in _iter_top_level_spans(meta_bytes):
                     if f1 == 1 and wt1 == _WIRE_BYTES:
-                        for f2, wt2, val2 in _iter_fields(val1):
+                        s1, l1 = val1
+                        for f2, wt2, val2 in _iter_top_level_spans(
+                            meta_bytes[s1 : s1 + l1]
+                        ):
                             if f2 == 1 and wt2 == _WIRE_VARINT and val2 > 0:
                                 step_ts[idx] = val2
                                 break
-                for text in _tool_call_texts(meta_bytes):
-                    for raw in _path_candidates(text):
-                        repo, project = _candidate_targets(
-                            raw, roots, path_cache, dir_cache, project_cache,
-                            child_cache, ignored)
-                        if repo is not None:
-                            repos.add(repo)
-                        elif project is not None:
-                            # Project children from files inside a repository
-                            # (including sibling worktrees of that repo) are
-                            # not independent project evidence; only non-git
-                            # paths can conflict with a single repository.
-                            projects.add(project)
+                    elif f1 == 4 and wt1 == _WIRE_BYTES:
+                        tool_spans.append(val1)
+                for s4, l4 in tool_spans:
+                    for text in _tool_call_texts_from_field4(
+                        meta_bytes[s4 : s4 + l4], skip_decode=ambiguous
+                    ):
+                        record_text(text)
             except _BadProtobuf:
                 partial += 1
-        if isinstance(payload, (bytes, bytearray)):
-            try:
-                for text in _execution_texts(bytes(payload)):
-                    for raw in _path_candidates(text):
-                        repo, project = _candidate_targets(
-                            raw, roots, path_cache, dir_cache, project_cache,
-                            child_cache, ignored)
-                        if repo is not None:
-                            repos.add(repo)
-                        elif project is not None:
-                            # Project children from files inside a repository
-                            # (including sibling worktrees of that repo) are
-                            # not independent project evidence; only non-git
-                            # paths can conflict with a single repository.
-                            projects.add(project)
-            except _BadProtobuf:
-                # Damaged execution payloads never affect usage accounting.
-                pass
+        if not ambiguous:
+            if isinstance(payload, (bytes, bytearray)):
+                try:
+                    pl_bytes = payload if type(payload) is bytes else bytes(payload)
+                    for text in _execution_texts(pl_bytes):
+                        record_text(text)
+                        if ambiguous:
+                            break
+                except _BadProtobuf:
+                    # Damaged execution payloads never affect usage accounting.
+                    pass
+            elif use_blobopen and pl_len > _BLOBOPEN_THRESHOLD and rowid is not None:
+                try:
+                    with con.blobopen("steps", "step_payload", rowid, readonly=True) as bl:
+                        for text in _execution_texts_blob(bl, pl_len):
+                            record_text(text)
+                            if ambiguous:
+                                break
+                except _BadProtobuf:
+                    # Damaged execution payloads never affect usage accounting.
+                    pass
 
     if len(repos) == 1:
         repo = next(iter(repos))
@@ -661,30 +1137,11 @@ def _parse_kv_entry(raw_kv: bytes) -> tuple[str | None, bytes | None]:
     return key, val
 
 
-def _parse_gen_row(raw_data: bytes) -> dict | None:
-    """Parse one gen_metadata.data blob. Returns None if malformed or lacking 1.4."""
-    outer_1: bytes | None = None
-    for f, wt, val in _iter_fields(raw_data):
-        if f == 1 and wt == _WIRE_BYTES:
-            outer_1 = val
-            break
-    if outer_1 is None:
-        return None
-
-    usage_bytes: bytes | None = None
-    model: str | None = None
-    kv: dict[str, bytes] = {}
-
-    for f, wt, val in _iter_fields(outer_1):
-        if f == 4 and wt == _WIRE_BYTES:
-            usage_bytes = val
-        elif f == 19 and wt == _WIRE_BYTES:
-            model = _decode_utf8(val)
-        elif f == 20 and wt == _WIRE_BYTES:
-            k, v = _parse_kv_entry(val)
-            if k is not None and v is not None:
-                kv[k] = v
-
+def _finish_gen_row(
+    usage_bytes: bytes | None,
+    model: str | None,
+    kv: dict[str, bytes],
+) -> dict | None:
     if usage_bytes is None:
         return None
 
@@ -711,6 +1168,85 @@ def _parse_gen_row(raw_data: bytes) -> dict | None:
         "cascade_id": cascade_id,
         "step_index": step_index,
     }
+
+
+def _parse_gen_row(raw_data: bytes) -> dict | None:
+    """Parse one gen_metadata.data blob. Returns None if malformed or lacking 1.4."""
+    outer_1: bytes | None = None
+    for f, wt, val in _iter_top_level_spans(raw_data):
+        if f == 1 and wt == _WIRE_BYTES:
+            s, l = val
+            outer_1 = raw_data[s : s + l]
+            break
+    if outer_1 is None:
+        return None
+
+    usage_bytes: bytes | None = None
+    model: str | None = None
+    kv: dict[str, bytes] = {}
+
+    for f, wt, val in _iter_top_level_spans(outer_1):
+        if f == 4 and wt == _WIRE_BYTES:
+            s, l = val
+            usage_bytes = outer_1[s : s + l]
+        elif f == 19 and wt == _WIRE_BYTES:
+            s, l = val
+            model = _decode_utf8(outer_1[s : s + l])
+        elif f == 20 and wt == _WIRE_BYTES:
+            s, l = val
+            k, v = _parse_kv_entry(outer_1[s : s + l])
+            if k is not None and v is not None:
+                kv[k] = v
+
+    return _finish_gen_row(usage_bytes, model, kv)
+
+
+def _parse_gen_row_blob(bl) -> dict | None:
+    """Parse one gen_metadata.data SQLite Blob handle, skipping ignored large fields."""
+    end = len(bl)
+    br = _BlobReader(bl, end)
+    inner_end: int | None = None
+    while br.pos < end:
+        key = br.read_varint(end)
+        f = key >> 3
+        wt = key & 7
+        if f == 0:
+            raise _BadProtobuf("invalid field number 0")
+        if f == 1 and wt == _WIRE_BYTES:
+            ln = br.read_varint(end)
+            inner_end = br.pos + ln
+            if ln < 0 or inner_end > end:
+                raise _BadProtobuf("truncated length-delimited field")
+            break
+        br.skip_wire(wt, end)
+    if inner_end is None:
+        return None
+
+    usage_bytes: bytes | None = None
+    model: str | None = None
+    kv: dict[str, bytes] = {}
+
+    while br.pos < inner_end:
+        key = br.read_varint(inner_end)
+        f = key >> 3
+        wt = key & 7
+        if f == 0:
+            raise _BadProtobuf("invalid field number 0")
+        if wt == _WIRE_BYTES and (f == 4 or f == 19 or f == 20):
+            ln = br.read_varint(inner_end)
+            val = br.read_bytes(ln, inner_end)
+            if f == 4:
+                usage_bytes = val
+            elif f == 19:
+                model = _decode_utf8(val)
+            else:
+                k, v = _parse_kv_entry(val)
+                if k is not None and v is not None:
+                    kv[k] = v
+        else:
+            br.skip_wire(wt, inner_end)
+
+    return _finish_gen_row(usage_bytes, model, kv)
 
 
 def _get_roots() -> tuple[str, ...]:
@@ -819,78 +1355,97 @@ def parse_state(path: str) -> tuple[list[dict], int]:
 
     try:
         step_ts, bad_steps, cwd = _extract_steps(con)
-        rows = con.execute("SELECT data FROM gen_metadata").fetchall()
+        partial += bad_steps
+        use_blobopen = hasattr(con, "blobopen")
+        if use_blobopen:
+            gen_query = (
+                "SELECT rowid, "
+                f"CASE WHEN typeof(data)='blob' AND length(data)>{_BLOBOPEN_THRESHOLD} "
+                "THEN NULL ELSE data END, "
+                "typeof(data)='blob' FROM gen_metadata"
+            )
+        else:
+            gen_query = "SELECT NULL, data, 0 FROM gen_metadata"
+        for rowid, raw_data, is_blob in con.execute(gen_query):
+            if raw_data is not None:
+                if not isinstance(raw_data, (bytes, bytearray)):
+                    partial += 1
+                    continue
+                try:
+                    parsed = _parse_gen_row(
+                        raw_data if type(raw_data) is bytes else bytes(raw_data)
+                    )
+                except _BadProtobuf:
+                    partial += 1
+                    continue
+            elif use_blobopen and is_blob and rowid is not None:
+                try:
+                    with con.blobopen("gen_metadata", "data", rowid, readonly=True) as bl:
+                        parsed = _parse_gen_row_blob(bl)
+                except _BadProtobuf:
+                    partial += 1
+                    continue
+            else:
+                partial += 1
+                continue
+            if parsed is None:
+                partial += 1
+                continue
+
+            inp, outp, cache_read = parsed["usage"]
+            if inp + outp + cache_read == 0:
+                continue
+
+            req_id = parsed["request_id"]
+            if req_id is not None:
+                if req_id in seen_requests:
+                    continue
+                seen_requests.add(req_id)
+
+            step_idx = parsed["step_index"]
+            unix_sec = step_ts.get(step_idx) if step_idx is not None else None
+            if unix_sec is None or unix_sec <= 0:
+                MISSING_TIME_COUNT += 1
+                continue
+
+            try:
+                ts = datetime.fromtimestamp(unix_sec, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+            except (OverflowError, OSError, ValueError):
+                MISSING_TIME_COUNT += 1
+                continue
+
+            date = readers._to_local_date(ts)
+            if not date:
+                MISSING_TIME_COUNT += 1
+                continue
+
+            billing = readers._antigravity_billing({
+                "input": inp,
+                "output": outp,
+                "cache_read": cache_read,
+            })
+            out.append({
+                "source": "antigravity",
+                "ts": ts,
+                "date": date,
+                "model": parsed["model"],
+                "input": inp,
+                "output": outp,
+                "cache_read": cache_read,
+                "cache_write": 0,
+                "total": inp + outp + cache_read,
+                "session": parsed["cascade_id"],
+                "cwd": cwd,
+                "billing": billing,
+            })
     except sqlite3.Error as exc:
         readers._raise_sqlite_failure(exc, "antigravity")
     finally:
         con.close()
-    partial += bad_steps
-
-    for (raw_data,) in rows:
-        if not isinstance(raw_data, (bytes, bytearray)):
-            partial += 1
-            continue
-        try:
-            parsed = _parse_gen_row(bytes(raw_data))
-        except _BadProtobuf:
-            partial += 1
-            continue
-        if parsed is None:
-            partial += 1
-            continue
-
-        inp, outp, cache_read = parsed["usage"]
-        if inp + outp + cache_read == 0:
-            continue
-
-        req_id = parsed["request_id"]
-        if req_id is not None:
-            if req_id in seen_requests:
-                continue
-            seen_requests.add(req_id)
-
-        step_idx = parsed["step_index"]
-        unix_sec = step_ts.get(step_idx) if step_idx is not None else None
-        if unix_sec is None or unix_sec <= 0:
-            MISSING_TIME_COUNT += 1
-            continue
-
-        try:
-            ts = datetime.fromtimestamp(unix_sec, tz=timezone.utc).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-        except (OverflowError, OSError, ValueError):
-            MISSING_TIME_COUNT += 1
-            continue
-
-        date = readers._to_local_date(ts)
-        if not date:
-            MISSING_TIME_COUNT += 1
-            continue
-
-        billing = readers._antigravity_billing({
-            "input": inp,
-            "output": outp,
-            "cache_read": cache_read,
-        })
-        out.append({
-            "source": "antigravity",
-            "ts": ts,
-            "date": date,
-            "model": parsed["model"],
-            "input": inp,
-            "output": outp,
-            "cache_read": cache_read,
-            "cache_write": 0,
-            "total": inp + outp + cache_read,
-            "session": parsed["cascade_id"],
-            "cwd": cwd,
-            "billing": billing,
-        })
     return out, partial
 
 
 def parse(path: str) -> list[dict]:
     return parse_state(path)[0]
-
-    return out

@@ -920,6 +920,65 @@ class CodexUsageTests(unittest.TestCase):
         self.assertEqual(1, len(records))
         self.assertFalse(stable)
 
+    def test_fast_path_matches_slow_projection_parser_exactly(self):
+        # Exercises prefilter skip, unknown extra usage keys, invalid UTF-8 in
+        # a turn_context line, and \u00XX-escaped ASCII event type names.
+        extra_modern = modern("r-extra", usage=dict(USAGE, output_tokens=51, total_tokens=151,
+                                                    service_tier="priority", extra_null=None))
+        extra_legacy = legacy(300, usage=dict(USAGE, extra_note="ignored"))
+        extra_legacy["payload"]["info"]["total_token_usage"]["extra_cum"] = "ignored"
+        response_item = event("response_item", {"content": "synthetic non-usage payload"})
+        path = Path(self.write(header() + [response_item, extra_modern, extra_legacy]))
+        with path.open("ab") as fh:
+            fh.write(b'{"type":"turn_context","timestamp":"2026-10-28T09:01:00Z","payload":{"model":"synthetic-utf8","note":"\xff"}}\n')
+            fh.write(
+                b'{"type":"token_usage_\\u0072ecord","timestamp":"2026-10-28T09:02:00Z",'
+                b'"payload":{"response_id":"r-esc","session_id":"synthetic-thread","thread_id":"synthetic-thread",'
+                b'"usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15}}}\n'
+            )
+        fast_records, fast_keys, _, fast_stable = codex_usage.parse_state(str(path))
+        with mock.patch.object(codex_usage, "PREFILTER_NON_USAGE", False), \
+                mock.patch.object(codex_usage, "FAST_JSON_BYTES", 0):
+            slow_records, slow_keys, _, slow_stable = codex_usage.parse_state(str(path))
+        self.assertEqual(slow_records, fast_records)
+        self.assertEqual(slow_keys, fast_keys)
+        self.assertEqual(slow_stable, fast_stable)
+        self.assertEqual(3, len(fast_records))
+        self.assertEqual("synthetic-utf8", fast_records[-1]["model"])
+
+    def test_giant_nonusage_line_drains_and_late_marker_reparse_matches_slow(self):
+        # Case 1: giant (>MAX_LINE_BYTES) non-usage line drains in O(1) memory
+        # without losing surrounding usage records.
+        path_plain = Path(self.write(header() + [modern("r1")]))
+        with path_plain.open("ab") as fh:
+            fh.write(b'{"type":"response_item","payload":{"content":"' + b"x" * 3000 + b'"}}\n')
+            fh.write((json.dumps(modern("r2")) + "\n").encode())
+        # Case 2: giant line whose relevant marker appears only after MAX_LINE_BYTES
+        # triggers _NeedsSlowReparse and still matches the slow parser identically.
+        path_late = Path(self.write(header()))
+        with path_late.open("ab") as fh:
+            fh.write(b'{"pad":"' + b"y" * 2500 + b'",' + json.dumps(modern("r-late"))[1:].encode() + b"\n")
+        for candidate in (path_plain, path_late):
+            with self.subTest(path=candidate.name), \
+                    mock.patch.object(codex_usage, "MAX_LINE_BYTES", 1024), \
+                    mock.patch.object(codex_usage, "FAST_JSON_BYTES", 512):
+                fast = readers.codex_parse(str(candidate))
+                with mock.patch.object(codex_usage, "PREFILTER_NON_USAGE", False), \
+                        mock.patch.object(codex_usage, "FAST_JSON_BYTES", 0):
+                    slow = readers.codex_parse(str(candidate))
+                self.assertEqual(slow, fast)
+                self.assertGreaterEqual(len(fast), 1)
+
+    def test_repeated_legacy_anchor_cache_matches_uncached(self):
+        events = header() + [legacy(), legacy(), legacy(300), legacy(300)]
+        path = self.write(events)
+        fast = readers.codex_parse(path)
+        with mock.patch.object(codex_usage, "PREFILTER_NON_USAGE", False), \
+                mock.patch.object(codex_usage, "FAST_JSON_BYTES", 0):
+            slow = readers.codex_parse(path)
+        self.assertEqual(slow, fast)
+        self.assertEqual(2, len(fast))
+
 
 if __name__ == "__main__":
     unittest.main()
