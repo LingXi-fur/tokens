@@ -24,7 +24,7 @@ WIDTH = 1200
 HEIGHT = 630
 DEFAULT_DAYS = 30
 SPARKLINE_MAX_DAYS = 30
-MAX_TOOLS = 4
+MAX_TOOLS = 5
 MAX_MODELS = 4
 DEFAULT_FILENAME = "tokens-card.svg"
 FOOTER_REPO = "github.com/LingXi-fur/tokens"
@@ -56,6 +56,9 @@ THEMES = {
         "text_tertiary": "#6E6E73",
         "text_on_accent": "#F5F5F7",
         "accent": "#0A84FF",
+        "demo": "#FF9F0A",
+        "demo_bg_opacity": "0.16",
+        "demo_border_opacity": "0.36",
         "savings": "#30D158",
         "savings_bg_opacity": "0.14",
         "savings_border_opacity": "0.28",
@@ -76,6 +79,9 @@ THEMES = {
         "text_tertiary": "#86868B",
         "text_on_accent": "#F6F6F8",
         "accent": "#0066CC",
+        "demo": "#B25000",
+        "demo_bg_opacity": "0.12",
+        "demo_border_opacity": "0.30",
         "savings": "#1D7E36",
         "savings_bg_opacity": "0.10",
         "savings_border_opacity": "0.24",
@@ -88,6 +94,9 @@ THEMES = {
 
 TEXT = {
     "en": {
+        "aria_label": "tokens usage summary card",
+        "aria_label_demo": "tokens synthetic demo usage summary card",
+        "demo_badge": "DEMO · Synthetic data",
         "subtitle": "Local-first AI Coding Usage",
         "period_days": "{days}d",
         "hero_spend": "Estimated spend",
@@ -97,7 +106,7 @@ TEXT = {
         "calls_many": "{n} calls",
         "unpriced_suffix": "{pct}% unpriced",
         "no_ref_price": "no reference price",
-        "cache_saved": "Saved ~{amount} via prompt cache",
+        "cache_saved": "Estimated cache savings {amount}",
         "cache_read_share": "Cache read {pct}%",
         "daily_activity": "Daily activity",
         "last_n_days": "Last {n}d",
@@ -108,13 +117,16 @@ TEXT = {
         "by_tokens": "by tokens",
         "other": "Other",
         "empty": "No usage in this period",
-        "footer_left": "tokens · 100% local · zero upload",
+        "footer_left": "tokens · generated locally · aggregate stats",
         "footer_ref": "official ref. rates",
         "saved": "Share card: {path}",
         "write_failed": "Could not write {path}: {error}",
         "incomplete": "Local log collection is incomplete; no share card was written.",
     },
     "zh": {
+        "aria_label": "tokens 用量摘要卡片",
+        "aria_label_demo": "tokens 合成演示用量摘要卡片",
+        "demo_badge": "演示 · 合成数据",
         "subtitle": "本地优先 AI 编程用量",
         "period_days": "{days} 天",
         "hero_spend": "估算花费",
@@ -124,7 +136,7 @@ TEXT = {
         "calls_many": "{n} 次调用",
         "unpriced_suffix": "{pct}% 待定价",
         "no_ref_price": "暂无官方参考价",
-        "cache_saved": "提示缓存约省 {amount}",
+        "cache_saved": "缓存估算价差 {amount}",
         "cache_read_share": "缓存读占比 {pct}%",
         "daily_activity": "每日活动",
         "last_n_days": "近 {n} 天",
@@ -135,7 +147,7 @@ TEXT = {
         "by_tokens": "按 token",
         "other": "其他",
         "empty": "此时间段内暂无用量",
-        "footer_left": "tokens · 100% 本地 · 零上传",
+        "footer_left": "tokens · 本地生成 · 仅聚合统计",
         "footer_ref": "按官方参考价估算",
         "saved": "分享卡片：{path}",
         "write_failed": "无法写入 {path}：{error}",
@@ -210,6 +222,28 @@ def _fmt_pct(ratio):
     if 0 < pct < 1:
         return "<1%"
     return f"{pct:.0f}%"
+
+
+def _format_full_share_pcts(shares):
+    """Round a complete tool breakdown by largest remainder, keeping <1% labels."""
+    if not shares or abs(sum(shares) - 1) > 1e-9:
+        return [_fmt_pct(s) for s in shares]
+
+    # Remove float noise before ranking equal remainders. Prefer the larger
+    # share on ties, then preserve the original order for identical shares.
+    raw = [Decimal(str(round(s * 100, 12))) for s in shares]
+    major = [i for i, pct in enumerate(raw) if pct >= 1]
+    units = [int(pct) for pct in raw]
+    tiny = any(0 < pct < 1 for pct in raw)
+    target = 100
+    if tiny:
+        # A visible positive slice must not sit next to a label of 100%.
+        subtotal = sum((raw[i] for i in major), Decimal(0))
+        target = min(99, int(subtotal.to_integral_value(rounding=ROUND_HALF_UP)))
+    order = sorted(major, key=lambda i: (raw[i] - units[i], raw[i]), reverse=True)
+    for i in order[:target - sum(units)]:
+        units[i] += 1
+    return ["<1%" if 0 < pct < 1 else f"{units[i]}%" for i, pct in enumerate(raw)]
 
 
 def _resolve_range(since=None, until=None, today=None, default_days=DEFAULT_DAYS):
@@ -355,44 +389,34 @@ def build_summary(records, since, until):
 
 
 def _collapse_tools(tools, other_label):
-    if len(tools) <= MAX_TOOLS:
-        return [
-            {
-                "label": _source_label(row["key"]),
-                "value": row["value"],
-                "share": row["share"],
-            }
-            for row in tools
-        ]
+    # Name all five supported tools. Only group actual overflow.
+    limit = MAX_TOOLS if len(tools) <= MAX_TOOLS else MAX_TOOLS - 1
     shown = [
-        {
-            "label": _source_label(row["key"]),
-            "value": row["value"],
-            "share": row["share"],
-        }
-        for row in tools[:MAX_TOOLS]
+        {"label": _source_label(row["key"]), "value": row["value"], "share": row["share"]}
+        for row in tools[:limit]
     ]
-    other_share = sum(row["share"] for row in tools[MAX_TOOLS:])
-    other_value = sum((row["value"] for row in tools[MAX_TOOLS:]), start=type(tools[0]["value"])(0))
-    if other_share > 0:
+    rest = tools[limit:]
+    if rest:
         shown.append({
             "label": other_label,
-            "value": other_value,
-            "share": other_share,
+            "value": sum(row["value"] for row in rest),
+            "share": sum(row["share"] for row in rest),
         })
     return shown
 
 
-def render_svg(summary, *, theme="dark", lang="en"):
+def render_svg(summary, *, theme="dark", lang="en", demo=False):
     """Render a crisp 1200x630 Apple-style SVG share card."""
     palette = THEMES["light" if theme == "light" else "dark"]
     copy = TEXT["zh" if lang == "zh" else "en"]
     has_pricing = summary["has_pricing"]
     is_empty = summary["total_calls"] == 0
+    is_demo = bool(demo)
+    aria_label = copy["aria_label_demo"] if is_demo else copy["aria_label"]
 
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" '
-        f'viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="tokens usage summary card">',
+        f'viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="{_esc(aria_label)}">',
         "<style>",
         f"  .t {{ font-family: {FONT_STACK}; }}",
         '  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }',
@@ -400,7 +424,7 @@ def render_svg(summary, *, theme="dark", lang="en"):
         f'<rect width="{WIDTH}" height="{HEIGHT}" fill="{palette["canvas"]}"/>',
     ]
 
-    # Top row: Brand mark + subtitle (left), period pill (right)
+    # Top row: Brand mark + subtitle (left), optional demo pill + period pill (right)
     parts.append(
         f'<rect x="48" y="36" width="40" height="40" rx="11" fill="{palette["accent"]}"/>'
     )
@@ -421,6 +445,23 @@ def render_svg(summary, *, theme="dark", lang="en"):
     period_text = f"{summary['since']} → {summary['until']}  ·  {days_label}"
     pill_w = max(216, min(460, int(_visual_px(period_text, 13) + 36)))
     pill_x = 1152 - pill_w
+    if is_demo:
+        demo_text = copy["demo_badge"]
+        demo_w = max(140, min(260, int(_visual_px(demo_text, 13) + 48)))
+        demo_x = pill_x - 12 - demo_w
+        parts.append(
+            f'<rect x="{demo_x}" y="39" width="{demo_w}" height="34" rx="17" '
+            f'fill="{palette["demo"]}" fill-opacity="{palette["demo_bg_opacity"]}" '
+            f'stroke="{palette["demo"]}" stroke-opacity="{palette["demo_border_opacity"]}" '
+            f'stroke-width="1"/>'
+        )
+        parts.append(
+            f'<circle cx="{demo_x + 18}" cy="56" r="4" fill="{palette["demo"]}"/>'
+        )
+        parts.append(
+            f'<text x="{demo_x + 30}" y="61" class="t" font-size="13" font-weight="600" '
+            f'fill="{palette["demo"]}">{_esc(demo_text)}</text>'
+        )
     parts.append(
         f'<rect x="{pill_x}" y="39" width="{pill_w}" height="34" rx="17" '
         f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
@@ -494,11 +535,11 @@ def render_svg(summary, *, theme="dark", lang="en"):
         f'fill="{palette["text_secondary"]}">{_esc(meta_text)}</text>'
     )
 
-    # Cache savings pill (shown when > $0.005) or subtle cache-read share pill
+    # Cache rate-difference pill (shown when >= $0.005) or subtle cache-read share pill
     savings = summary["cache_savings"]
     if savings >= Decimal("0.005"):
         pill_text = copy["cache_saved"].format(amount=f"${_fmt_money(savings)}")
-        cp_w = max(180, min(480, int(_visual_px(pill_text, 13) + 44)))
+        cp_w = max(200, min(488, int(_visual_px(pill_text, 13) + 56)))
         parts.append(
             f'<rect x="84" y="290" width="{cp_w}" height="32" rx="16" '
             f'fill="{palette["savings"]}" fill-opacity="{palette["savings_bg_opacity"]}" '
@@ -516,7 +557,7 @@ def render_svg(summary, *, theme="dark", lang="en"):
         pill_text = copy["cache_read_share"].format(
             pct=f"{summary['cache_read_share'] * 100:.1f}"
         )
-        cp_w = max(140, min(320, int(_visual_px(pill_text, 13) + 32)))
+        cp_w = max(148, min(360, int(_visual_px(pill_text, 13) + 40)))
         parts.append(
             f'<rect x="84" y="290" width="{cp_w}" height="32" rx="16" '
             f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
@@ -632,7 +673,9 @@ def render_svg(summary, *, theme="dark", lang="en"):
 
         # 2-column tool legend (up to 5 items: 3 left? -> 2x3 grid cleanly fits in 56px)
         series = palette["series"]
-        for idx, row in enumerate(tools[:5]):
+        shown_tools = tools[:MAX_TOOLS]
+        tool_pcts = _format_full_share_pcts([row["share"] for row in shown_tools])
+        for idx, row in enumerate(shown_tools):
             col = idx % 2
             r_idx = idx // 2
             lx = 660 + col * 240
@@ -646,7 +689,7 @@ def render_svg(summary, *, theme="dark", lang="en"):
             parts.append(
                 f'<text x="{lx + 220}" y="{ly}" text-anchor="end" class="t num" font-size="13" '
                 f'font-weight="500" fill="{palette["text_secondary"]}">'
-                f'{_esc(_fmt_pct(row["share"]))}</text>'
+                f'{_esc(tool_pcts[idx])}</text>'
             )
 
     # Divider before Top models
@@ -726,11 +769,12 @@ def build_card(
     theme="dark",
     lang="en",
     today=None,
+    demo=False,
 ):
     """Build and render the anonymized SVG card from ``records``."""
     start, end = _resolve_range(since=since, until=until, today=today)
     summary = build_summary(records, start, end)
-    return render_svg(summary, theme=theme, lang=lang)
+    return render_svg(summary, theme=theme, lang=lang, demo=demo)
 
 
 def run(args, sources, lang):
@@ -773,6 +817,7 @@ def run(args, sources, lang):
         theme=theme,
         lang=lang,
         today=today,
+        demo=use_demo,
     )
 
     if args.output == "-":
