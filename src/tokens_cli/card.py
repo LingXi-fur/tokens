@@ -1,0 +1,798 @@
+"""Generate a zero-dependency, anonymized 1200x630 Apple-style SVG share card.
+
+Only aggregate statistics ever enter the rendered SVG: period dates, total
+estimated USD spend (or total tokens when no records are priceable), token and
+call counts, estimated prompt-cache savings, daily activity bars, tool share
+breakdown, and the top 4 models. Project names, working directories, session
+IDs, session titles, and conversation text are never read or rendered.
+
+Zero network requests, zero external fonts, zero gradients, zero blur filters.
+"""
+from __future__ import annotations
+
+import collections
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+import os
+import sys
+import unicodedata
+from xml.sax.saxutils import escape as xml_escape
+
+from . import config, demo, outcomes, readers
+
+WIDTH = 1200
+HEIGHT = 630
+DEFAULT_DAYS = 30
+SPARKLINE_MAX_DAYS = 30
+MAX_TOOLS = 4
+MAX_MODELS = 4
+DEFAULT_FILENAME = "tokens-card.svg"
+FOOTER_REPO = "github.com/LingXi-fur/tokens"
+
+FONT_STACK = (
+    '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", '
+    '"PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Microsoft YaHei", '
+    'sans-serif'
+)
+
+SOURCE_LABELS = {
+    "claude": "Claude Code",
+    "gemini": "Gemini CLI",
+    "codex": "Codex",
+    "opencode": "OpenCode",
+    "antigravity": "Antigravity",
+}
+
+THEMES = {
+    "dark": {
+        "canvas": "#000000",
+        "card": "#1C1C1E",
+        "pill": "#2C2C2E",
+        "track": "#2C2C2E",
+        "hairline": "#FFFFFF",
+        "hairline_opacity": "0.08",
+        "text_primary": "#F5F5F7",
+        "text_secondary": "#98989D",
+        "text_tertiary": "#6E6E73",
+        "text_on_accent": "#F5F5F7",
+        "accent": "#0A84FF",
+        "savings": "#30D158",
+        "savings_bg_opacity": "0.14",
+        "savings_border_opacity": "0.28",
+        "spark_bar_opacity": "0.42",
+        "spark_peak_opacity": "0.95",
+        "spark_zero": "#2C2C2E",
+        "series": ("#0A84FF", "#8E8E93", "#636366", "#48484A", "#3A3A3C"),
+    },
+    "light": {
+        "canvas": "#E8E8ED",
+        "card": "#F6F6F8",
+        "pill": "#E2E2E8",
+        "track": "#E2E2E8",
+        "hairline": "#000000",
+        "hairline_opacity": "0.08",
+        "text_primary": "#1D1D1F",
+        "text_secondary": "#636366",
+        "text_tertiary": "#86868B",
+        "text_on_accent": "#F6F6F8",
+        "accent": "#0066CC",
+        "savings": "#1D7E36",
+        "savings_bg_opacity": "0.10",
+        "savings_border_opacity": "0.24",
+        "spark_bar_opacity": "0.38",
+        "spark_peak_opacity": "0.92",
+        "spark_zero": "#D8D8DF",
+        "series": ("#0066CC", "#6E6E73", "#8E8E93", "#AEAEB2", "#C7C7CC"),
+    },
+}
+
+TEXT = {
+    "en": {
+        "subtitle": "Local-first AI Coding Usage",
+        "period_days": "{days}d",
+        "hero_spend": "Estimated spend",
+        "hero_tokens": "Total tokens",
+        "tokens_unit": "tokens",
+        "calls_one": "{n} call",
+        "calls_many": "{n} calls",
+        "unpriced_suffix": "{pct}% unpriced",
+        "no_ref_price": "no reference price",
+        "cache_saved": "Saved ~{amount} via prompt cache",
+        "cache_read_share": "Cache read {pct}%",
+        "daily_activity": "Daily activity",
+        "last_n_days": "Last {n}d",
+        "peak": "peak {val}",
+        "tools": "Tool breakdown",
+        "models": "Top models",
+        "by_spend": "by spend",
+        "by_tokens": "by tokens",
+        "other": "Other",
+        "empty": "No usage in this period",
+        "footer_left": "tokens · 100% local · zero upload",
+        "footer_ref": "official ref. rates",
+        "saved": "Share card: {path}",
+        "write_failed": "Could not write {path}: {error}",
+        "incomplete": "Local log collection is incomplete; no share card was written.",
+    },
+    "zh": {
+        "subtitle": "本地优先 AI 编程用量",
+        "period_days": "{days} 天",
+        "hero_spend": "估算花费",
+        "hero_tokens": "总 token",
+        "tokens_unit": "token",
+        "calls_one": "{n} 次调用",
+        "calls_many": "{n} 次调用",
+        "unpriced_suffix": "{pct}% 待定价",
+        "no_ref_price": "暂无官方参考价",
+        "cache_saved": "提示缓存约省 {amount}",
+        "cache_read_share": "缓存读占比 {pct}%",
+        "daily_activity": "每日活动",
+        "last_n_days": "近 {n} 天",
+        "peak": "峰值 {val}",
+        "tools": "工具分布",
+        "models": "主力模型",
+        "by_spend": "按花费",
+        "by_tokens": "按 token",
+        "other": "其他",
+        "empty": "此时间段内暂无用量",
+        "footer_left": "tokens · 100% 本地 · 零上传",
+        "footer_ref": "按官方参考价估算",
+        "saved": "分享卡片：{path}",
+        "write_failed": "无法写入 {path}：{error}",
+        "incomplete": "本地日志采集不完整，未生成分享卡片。",
+    },
+}
+
+
+def _esc(value):
+    return xml_escape(str(value), {'"': "&quot;", "'": "&apos;"})
+
+
+def _clean_label(value, max_width=28):
+    """Strip control chars and truncate cleanly by estimated display width."""
+    cleaned = "".join(
+        ch for ch in str(value)
+        if ch >= " " and ch != "\x7f"
+    ).strip()
+    if not cleaned:
+        return "unknown"
+    width = 0.0
+    out = []
+    for ch in cleaned:
+        w = 1.8 if unicodedata.east_asian_width(ch) in ("W", "F") else 1.0
+        if width + w > max_width:
+            out.append("…")
+            break
+        out.append(ch)
+        width += w
+    return "".join(out)
+
+
+def _visual_px(text, font_size):
+    """Conservative SVG text width estimate in pixels without external fonts."""
+    total = 0.0
+    for ch in str(text):
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            total += 1.02 * font_size
+        elif ch in " .,|:;-·/\\()[]{}ilItfrj":
+            total += 0.36 * font_size
+        elif ch == "→":
+            total += 0.90 * font_size
+        elif ch.isupper() or ch in "MWmw@%":
+            total += 0.72 * font_size
+        else:
+            total += 0.56 * font_size
+    return total
+
+
+def _fmt_money(amount):
+    quantized = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{quantized:,.2f}"
+
+
+def _fmt_tokens(value):
+    value = int(value or 0)
+    if value >= 1_000_000_000:
+        return f"{value / 1_000_000_000:.2f}B"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}k"
+    return str(value)
+
+
+def _fmt_int(value):
+    return f"{int(value or 0):,}"
+
+
+def _fmt_pct(ratio):
+    pct = max(0.0, min(100.0, ratio * 100.0))
+    if 0 < pct < 1:
+        return "<1%"
+    return f"{pct:.0f}%"
+
+
+def _resolve_range(since=None, until=None, today=None, default_days=DEFAULT_DAYS):
+    """Return inclusive ``(since_iso, until_iso)`` dates."""
+    anchor = today or datetime.now(config.TZ).date()
+    end = date.fromisoformat(until) if until else anchor
+    start = (
+        date.fromisoformat(since)
+        if since
+        else end - timedelta(days=default_days - 1)
+    )
+    return start.isoformat(), end.isoformat()
+
+
+def _source_label(source):
+    return SOURCE_LABELS.get(source, source or "unknown")
+
+
+def build_summary(records, since, until):
+    """Aggregate strictly anonymized metrics from ``records`` in ``[since, until]``."""
+    rates_table = outcomes._reference_rates()
+
+    total_tokens = 0
+    total_calls = 0
+    total_cache_read = 0
+    priced_tokens = 0
+    total_cost = Decimal(0)
+    cache_savings = Decimal(0)
+
+    by_day_tokens = collections.defaultdict(int)
+    by_tool_tokens = collections.defaultdict(int)
+    by_tool_cost = collections.defaultdict(Decimal)
+    by_model_tokens = collections.defaultdict(int)
+    by_model_cost = collections.defaultdict(Decimal)
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        day = record.get("date")
+        if not isinstance(day, str) or not (since <= day <= until):
+            continue
+        source = str(record.get("source") or "unknown")
+        raw_model = str(record.get("model") or "unknown")
+        model = outcomes.canonical_model_name(raw_model) or raw_model
+
+        tokens = max(0, int(record.get("total") or 0))
+        cache_read = max(0, int(record.get("cache_read") or 0))
+
+        total_tokens += tokens
+        total_calls += 1
+        total_cache_read += cache_read
+        by_day_tokens[day] += tokens
+        by_tool_tokens[source] += tokens
+        by_model_tokens[model] += tokens
+
+        parts, rates = outcomes._model_rates(record, rates_table)
+        if parts is not None and rates is not None:
+            cost = sum(
+                Decimal(int(part or 0)) * rate
+                for part, rate in zip(parts, rates)
+                if rate is not None
+            ) / Decimal(1_000_000)
+            total_cost += cost
+            priced_tokens += tokens
+            by_tool_cost[source] += cost
+            by_model_cost[model] += cost
+
+        # Prompt-cache savings mirror CostCore.cacheSavings():
+        # only unflagged records with confirmed input and cache_read rates.
+        b_parts, uncertain = readers.billing_view(record)
+        if not uncertain and len(b_parts) >= 3:
+            b_cr = max(0, int(b_parts[2] or 0))
+            model_rates = rates_table.get(raw_model)
+            if (
+                b_cr > 0
+                and model_rates is not None
+                and model_rates[0] is not None
+                and model_rates[2] is not None
+            ):
+                diff = model_rates[0] - model_rates[2]
+                if diff > 0:
+                    cache_savings += Decimal(b_cr) * diff / Decimal(1_000_000)
+
+    has_pricing = priced_tokens > 0
+    metric = "spend" if has_pricing else "tokens"
+
+    start_d = date.fromisoformat(since)
+    end_d = date.fromisoformat(until)
+    period_days = max(1, (end_d - start_d).days + 1)
+
+    spark_days = min(period_days, SPARKLINE_MAX_DAYS)
+    spark_start = end_d - timedelta(days=spark_days - 1)
+    daily = []
+    for offset in range(spark_days):
+        d_iso = (spark_start + timedelta(days=offset)).isoformat()
+        daily.append((d_iso, int(by_day_tokens.get(d_iso, 0))))
+
+    def _ranked_rows(value_map, token_map, total_value):
+        keys = set(token_map) | set(value_map)
+        rows = []
+        for key in keys:
+            val = value_map[key]
+            share = float(val / total_value) if total_value > 0 else 0.0
+            rows.append({
+                "key": key,
+                "value": val,
+                "tokens": token_map[key],
+                "share": share,
+            })
+        rows.sort(key=lambda r: (-r["value"], -r["tokens"], r["key"]))
+        return rows
+
+    if has_pricing:
+        tools_all = _ranked_rows(by_tool_cost, by_tool_tokens, total_cost)
+        models_all = _ranked_rows(by_model_cost, by_model_tokens, total_cost)
+    else:
+        tools_all = _ranked_rows(by_tool_tokens, by_tool_tokens, total_tokens)
+        models_all = _ranked_rows(by_model_tokens, by_model_tokens, total_tokens)
+
+    unpriced_tokens = max(0, total_tokens - priced_tokens)
+    unpriced_share = (unpriced_tokens / total_tokens) if total_tokens > 0 else 0.0
+    cache_read_share = (total_cache_read / total_tokens) if total_tokens > 0 else 0.0
+
+    return {
+        "since": since,
+        "until": until,
+        "days": period_days,
+        "metric": metric,
+        "has_pricing": has_pricing,
+        "total_cost": total_cost,
+        "total_tokens": total_tokens,
+        "total_calls": total_calls,
+        "priced_tokens": priced_tokens,
+        "unpriced_tokens": unpriced_tokens,
+        "unpriced_share": unpriced_share,
+        "cache_read": total_cache_read,
+        "cache_read_share": cache_read_share,
+        "cache_savings": cache_savings,
+        "daily": daily,
+        "tools": tools_all,
+        "models": models_all,
+    }
+
+
+def _collapse_tools(tools, other_label):
+    if len(tools) <= MAX_TOOLS:
+        return [
+            {
+                "label": _source_label(row["key"]),
+                "value": row["value"],
+                "share": row["share"],
+            }
+            for row in tools
+        ]
+    shown = [
+        {
+            "label": _source_label(row["key"]),
+            "value": row["value"],
+            "share": row["share"],
+        }
+        for row in tools[:MAX_TOOLS]
+    ]
+    other_share = sum(row["share"] for row in tools[MAX_TOOLS:])
+    other_value = sum((row["value"] for row in tools[MAX_TOOLS:]), start=type(tools[0]["value"])(0))
+    if other_share > 0:
+        shown.append({
+            "label": other_label,
+            "value": other_value,
+            "share": other_share,
+        })
+    return shown
+
+
+def render_svg(summary, *, theme="dark", lang="en"):
+    """Render a crisp 1200x630 Apple-style SVG share card."""
+    palette = THEMES["light" if theme == "light" else "dark"]
+    copy = TEXT["zh" if lang == "zh" else "en"]
+    has_pricing = summary["has_pricing"]
+    is_empty = summary["total_calls"] == 0
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" '
+        f'viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="tokens usage summary card">',
+        "<style>",
+        f"  .t {{ font-family: {FONT_STACK}; }}",
+        '  .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }',
+        "</style>",
+        f'<rect width="{WIDTH}" height="{HEIGHT}" fill="{palette["canvas"]}"/>',
+    ]
+
+    # Top row: Brand mark + subtitle (left), period pill (right)
+    parts.append(
+        f'<rect x="48" y="36" width="40" height="40" rx="11" fill="{palette["accent"]}"/>'
+    )
+    parts.append(
+        f'<text x="68" y="62" text-anchor="middle" class="t" font-size="18" '
+        f'font-weight="700" fill="{palette["text_on_accent"]}">Tk</text>'
+    )
+    parts.append(
+        f'<text x="102" y="55" class="t" font-size="22" font-weight="700" '
+        f'letter-spacing="-0.02em" fill="{palette["text_primary"]}">tokens</text>'
+    )
+    parts.append(
+        f'<text x="102" y="74" class="t" font-size="13" font-weight="400" '
+        f'fill="{palette["text_secondary"]}">{_esc(copy["subtitle"])}</text>'
+    )
+
+    days_label = copy["period_days"].format(days=summary["days"])
+    period_text = f"{summary['since']} → {summary['until']}  ·  {days_label}"
+    pill_w = max(216, min(460, int(_visual_px(period_text, 13) + 36)))
+    pill_x = 1152 - pill_w
+    parts.append(
+        f'<rect x="{pill_x}" y="39" width="{pill_w}" height="34" rx="17" '
+        f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
+        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<text x="{pill_x + pill_w / 2:.1f}" y="61" text-anchor="middle" '
+        f'class="t num" font-size="13" font-weight="500" '
+        f'fill="{palette["text_primary"]}">{_esc(period_text)}</text>'
+    )
+
+    # Bento cards
+    left_x, left_y, left_w, card_h = 48, 108, 560, 432
+    right_x, right_y, right_w = 628, 108, 524
+    parts.append(
+        f'<rect x="{left_x}" y="{left_y}" width="{left_w}" height="{card_h}" rx="24" '
+        f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
+        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<rect x="{right_x}" y="{right_y}" width="{right_w}" height="{card_h}" rx="24" '
+        f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
+        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+    )
+
+    # ---- Left Hero Card ----
+    hero_label = copy["hero_spend"] if has_pricing else copy["hero_tokens"]
+    parts.append(
+        f'<text x="84" y="156" class="t" font-size="15" font-weight="500" '
+        f'fill="{palette["text_secondary"]}">{_esc(hero_label)}</text>'
+    )
+
+    if has_pricing:
+        money_str = _fmt_money(summary["total_cost"])
+        hero_size = 68 if len(money_str) <= 8 else 56
+        cur_size = int(hero_size * 0.62)
+        cur_dy = int(hero_size * 0.16)
+        parts.append(
+            f'<text x="84" y="232" class="t num" font-size="{hero_size}" font-weight="700" '
+            f'letter-spacing="-0.03em" fill="{palette["text_primary"]}">'
+            f'<tspan font-size="{cur_size}" dy="-{cur_dy}" '
+            f'fill="{palette["text_secondary"]}">$</tspan>'
+            f'<tspan dy="{cur_dy}">{_esc(money_str)}</tspan></text>'
+        )
+    else:
+        tok_str = _fmt_tokens(summary["total_tokens"])
+        parts.append(
+            f'<text x="84" y="232" class="t num" font-size="68" font-weight="700" '
+            f'letter-spacing="-0.03em" fill="{palette["text_primary"]}">'
+            f'{_esc(tok_str)}'
+            f'<tspan dx="10" font-size="22" font-weight="500" '
+            f'fill="{palette["text_secondary"]}">{_esc(copy["tokens_unit"])}</tspan></text>'
+        )
+
+    calls_label = (
+        copy["calls_one"] if summary["total_calls"] == 1 else copy["calls_many"]
+    ).format(n=_fmt_int(summary["total_calls"]))
+    if has_pricing:
+        meta_bits = [f"{_fmt_tokens(summary['total_tokens'])} {copy['tokens_unit']}", calls_label]
+        if summary["unpriced_share"] >= 0.05:
+            meta_bits.append(
+                copy["unpriced_suffix"].format(pct=f"{summary['unpriced_share'] * 100:.0f}")
+            )
+    else:
+        meta_bits = [calls_label]
+        if not is_empty:
+            meta_bits.append(copy["no_ref_price"])
+    meta_text = "  ·  ".join(meta_bits)
+    parts.append(
+        f'<text x="84" y="268" class="t num" font-size="15" font-weight="400" '
+        f'fill="{palette["text_secondary"]}">{_esc(meta_text)}</text>'
+    )
+
+    # Cache savings pill (shown when > $0.005) or subtle cache-read share pill
+    savings = summary["cache_savings"]
+    if savings >= Decimal("0.005"):
+        pill_text = copy["cache_saved"].format(amount=f"${_fmt_money(savings)}")
+        cp_w = max(180, min(480, int(_visual_px(pill_text, 13) + 44)))
+        parts.append(
+            f'<rect x="84" y="290" width="{cp_w}" height="32" rx="16" '
+            f'fill="{palette["savings"]}" fill-opacity="{palette["savings_bg_opacity"]}" '
+            f'stroke="{palette["savings"]}" stroke-opacity="{palette["savings_border_opacity"]}" '
+            f'stroke-width="1"/>'
+        )
+        parts.append(
+            f'<circle cx="102" cy="306" r="4" fill="{palette["savings"]}"/>'
+        )
+        parts.append(
+            f'<text x="114" y="311" class="t num" font-size="13" font-weight="600" '
+            f'fill="{palette["savings"]}">{_esc(pill_text)}</text>'
+        )
+    elif summary["cache_read"] > 0 and summary["total_tokens"] > 0:
+        pill_text = copy["cache_read_share"].format(
+            pct=f"{summary['cache_read_share'] * 100:.1f}"
+        )
+        cp_w = max(140, min(320, int(_visual_px(pill_text, 13) + 32)))
+        parts.append(
+            f'<rect x="84" y="290" width="{cp_w}" height="32" rx="16" '
+            f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
+            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{84 + cp_w / 2:.1f}" y="311" text-anchor="middle" '
+            f'class="t num" font-size="13" font-weight="500" '
+            f'fill="{palette["text_secondary"]}">{_esc(pill_text)}</text>'
+        )
+
+    # Mini bar sparkline
+    daily = summary["daily"]
+    peak_val = max((val for _, val in daily), default=0)
+    spark_title = copy["daily_activity"]
+    spark_meta = copy["last_n_days"].format(n=len(daily))
+    if peak_val > 0:
+        spark_meta = f"{spark_meta}  ·  {copy['peak'].format(val=_fmt_tokens(peak_val))}"
+    parts.append(
+        f'<line x1="84" y1="350" x2="572" y2="350" stroke="{palette["hairline"]}" '
+        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<text x="84" y="378" class="t" font-size="13" font-weight="500" '
+        f'fill="{palette["text_secondary"]}">{_esc(spark_title)}</text>'
+    )
+    parts.append(
+        f'<text x="572" y="378" text-anchor="end" class="t num" font-size="12" '
+        f'font-weight="400" fill="{palette["text_tertiary"]}">{_esc(spark_meta)}</text>'
+    )
+
+    chart_x, chart_y, chart_w, chart_h = 84, 396, 488, 84
+    baseline_y = chart_y + chart_h
+    count = max(1, len(daily))
+    gap = 4 if count >= 18 else 6
+    bar_w = max(4.0, (chart_w - gap * (count - 1)) / count)
+    total_bars_w = bar_w * count + gap * (count - 1)
+    start_x = chart_x + (chart_w - total_bars_w) / 2.0
+
+    for idx, (_d_iso, val) in enumerate(daily):
+        bx = start_x + idx * (bar_w + gap)
+        if peak_val <= 0 or val <= 0:
+            parts.append(
+                f'<rect x="{bx:.1f}" y="{baseline_y - 3}" width="{bar_w:.1f}" '
+                f'height="3" rx="1.5" fill="{palette["spark_zero"]}"/>'
+            )
+            continue
+        bh = max(6.0, (val / peak_val) * chart_h)
+        by = baseline_y - bh
+        is_peak = val == peak_val
+        opacity = palette["spark_peak_opacity"] if is_peak else palette["spark_bar_opacity"]
+        parts.append(
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" '
+            f'rx="{min(4.0, bar_w / 2):.1f}" fill="{palette["accent"]}" '
+            f'fill-opacity="{opacity}"/>'
+        )
+
+    if daily:
+        parts.append(
+            f'<text x="84" y="502" class="t num" font-size="12" font-weight="400" '
+            f'fill="{palette["text_tertiary"]}">{_esc(daily[0][0])}</text>'
+        )
+        parts.append(
+            f'<text x="572" y="502" text-anchor="end" class="t num" font-size="12" '
+            f'font-weight="400" fill="{palette["text_tertiary"]}">{_esc(daily[-1][0])}</text>'
+        )
+
+    # ---- Right Breakdown Card ----
+    metric_hint = copy["by_spend"] if has_pricing else copy["by_tokens"]
+    parts.append(
+        f'<text x="660" y="156" class="t" font-size="15" font-weight="500" '
+        f'fill="{palette["text_secondary"]}">{_esc(copy["tools"])}</text>'
+    )
+    parts.append(
+        f'<text x="1120" y="156" text-anchor="end" class="t" font-size="12" '
+        f'font-weight="400" fill="{palette["text_tertiary"]}">{_esc(metric_hint)}</text>'
+    )
+
+    tools = _collapse_tools(summary["tools"], copy["other"])
+    seg_x, seg_y, seg_w, seg_h = 660, 174, 460, 14
+    if not tools or is_empty:
+        parts.append(
+            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" '
+            f'rx="7" fill="{palette["track"]}"/>'
+        )
+    else:
+        parts.append(
+            f'<defs><clipPath id="seg-clip"><rect x="{seg_x}" y="{seg_y}" '
+            f'width="{seg_w}" height="{seg_h}" rx="7"/></clipPath></defs>'
+        )
+        parts.append(
+            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" '
+            f'rx="7" fill="{palette["track"]}"/>'
+        )
+        parts.append('<g clip-path="url(#seg-clip)">')
+        seg_gap = 2.0
+        usable_w = seg_w - seg_gap * max(0, len(tools) - 1)
+        cursor_x = float(seg_x)
+        series = palette["series"]
+        for idx, row in enumerate(tools):
+            sw = (
+                (seg_x + seg_w) - cursor_x
+                if idx == len(tools) - 1
+                else max(4.0, usable_w * row["share"])
+            )
+            color = series[min(idx, len(series) - 1)]
+            parts.append(
+                f'<rect x="{cursor_x:.1f}" y="{seg_y}" width="{sw:.1f}" '
+                f'height="{seg_h}" fill="{color}"/>'
+            )
+            cursor_x += sw + seg_gap
+        parts.append("</g>")
+
+        # 2-column tool legend (up to 5 items: 3 left? -> 2x3 grid cleanly fits in 56px)
+        series = palette["series"]
+        for idx, row in enumerate(tools[:5]):
+            col = idx % 2
+            r_idx = idx // 2
+            lx = 660 + col * 240
+            ly = 212 + r_idx * 24
+            color = series[min(idx, len(series) - 1)]
+            parts.append(f'<circle cx="{lx + 4}" cy="{ly - 4}" r="4" fill="{color}"/>')
+            parts.append(
+                f'<text x="{lx + 16}" y="{ly}" class="t" font-size="13" font-weight="500" '
+                f'fill="{palette["text_primary"]}">{_esc(_clean_label(row["label"], 18))}</text>'
+            )
+            parts.append(
+                f'<text x="{lx + 220}" y="{ly}" text-anchor="end" class="t num" font-size="13" '
+                f'font-weight="500" fill="{palette["text_secondary"]}">'
+                f'{_esc(_fmt_pct(row["share"]))}</text>'
+            )
+
+    # Divider before Top models
+    div_y = 282
+    parts.append(
+        f'<line x1="660" y1="{div_y}" x2="1120" y2="{div_y}" stroke="{palette["hairline"]}" '
+        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+    )
+    parts.append(
+        f'<text x="660" y="314" class="t" font-size="15" font-weight="500" '
+        f'fill="{palette["text_secondary"]}">{_esc(copy["models"])}</text>'
+    )
+    parts.append(
+        f'<text x="1120" y="314" text-anchor="end" class="t" font-size="12" '
+        f'font-weight="400" fill="{palette["text_tertiary"]}">{_esc(metric_hint)}</text>'
+    )
+
+    models = summary["models"][:MAX_MODELS]
+    if not models or is_empty:
+        parts.append(
+            f'<text x="890" y="424" text-anchor="middle" class="t" font-size="15" '
+            f'font-weight="400" fill="{palette["text_tertiary"]}">{_esc(copy["empty"])}</text>'
+        )
+    else:
+        max_share = max((row["share"] for row in models), default=1.0) or 1.0
+        series = palette["series"]
+        for idx, row in enumerate(models):
+            ry = 350 + idx * 46
+            label = _clean_label(row["key"], 28)
+            val_text = (
+                f"${_fmt_money(row['value'])}"
+                if has_pricing
+                else _fmt_tokens(row["tokens"])
+            )
+            right_label = f"{val_text}  ·  {_fmt_pct(row['share'])}"
+            parts.append(
+                f'<text x="660" y="{ry}" class="t" font-size="14" font-weight="500" '
+                f'fill="{palette["text_primary"]}">{_esc(label)}</text>'
+            )
+            parts.append(
+                f'<text x="1120" y="{ry}" text-anchor="end" class="t num" font-size="13" '
+                f'font-weight="500" fill="{palette["text_secondary"]}">{_esc(right_label)}</text>'
+            )
+            parts.append(
+                f'<rect x="660" y="{ry + 10}" width="460" height="6" rx="3" '
+                f'fill="{palette["track"]}"/>'
+            )
+            bar_fill_w = max(6.0, 460.0 * (row["share"] / max_share))
+            color = series[min(idx, len(series) - 1)]
+            parts.append(
+                f'<rect x="660" y="{ry + 10}" width="{bar_fill_w:.1f}" height="6" rx="3" '
+                f'fill="{color}"/>'
+            )
+
+    # Footer bar
+    footer_left = copy["footer_left"]
+    if has_pricing:
+        footer_left = f"{footer_left}  ·  {copy['footer_ref']}"
+    parts.append(
+        f'<text x="48" y="582" class="t" font-size="13" font-weight="400" '
+        f'fill="{palette["text_tertiary"]}">{_esc(footer_left)}</text>'
+    )
+    parts.append(
+        f'<text x="1152" y="582" text-anchor="end" class="t" font-size="13" '
+        f'font-weight="500" fill="{palette["text_secondary"]}">{_esc(FOOTER_REPO)}</text>'
+    )
+
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def build_card(
+    records,
+    *,
+    since=None,
+    until=None,
+    theme="dark",
+    lang="en",
+    today=None,
+):
+    """Build and render the anonymized SVG card from ``records``."""
+    start, end = _resolve_range(since=since, until=until, today=today)
+    summary = build_summary(records, start, end)
+    return render_svg(summary, theme=theme, lang=lang)
+
+
+def run(args, sources, lang):
+    """CLI entry point for ``tokens card``."""
+    copy = TEXT["zh" if lang == "zh" else "en"]
+    theme = getattr(args, "theme", None) or "dark"
+    use_demo = bool(getattr(args, "demo", False))
+    today = datetime.now(config.TZ).date()
+
+    if use_demo:
+        demo_sources = [
+            name for name in (getattr(args, "source", None) or []) if name != "auto"
+        ] or list(demo.DEMO_SOURCES)
+        bundle = demo.build_demo(today=today, sources=demo_sources)
+        records = bundle["records"]
+        since = args.since or bundle["since"]
+        until = args.until or bundle["until"]
+    else:
+        if not sources:
+            from . import cli
+            cli._no_records_message(sources, lang=lang)
+            return 1
+        try:
+            from . import cli
+            with cli._ColdStartHint(lang, enabled=args.output != "-"):
+                records = readers.read_all(sources=sources, use_cache=not args.no_cache)
+        except readers.CollectionIncompleteError:
+            print(copy["incomplete"], file=sys.stderr)
+            return 1
+        if not records:
+            from . import cli
+            cli._no_records_message(sources, lang=lang)
+            return 1
+        since, until = _resolve_range(since=args.since, until=args.until, today=today)
+
+    svg = build_card(
+        records,
+        since=since,
+        until=until,
+        theme=theme,
+        lang=lang,
+        today=today,
+    )
+
+    if args.output == "-":
+        sys.stdout.write(svg)
+        return 0
+
+    output_path = (
+        os.path.expanduser(args.output)
+        if args.output
+        else os.path.join(config.OUT_DIR, DEFAULT_FILENAME)
+    )
+    try:
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(svg)
+    except OSError as exc:
+        print(copy["write_failed"].format(path=output_path, error=exc), file=sys.stderr)
+        return 1
+
+    print(copy["saved"].format(path=output_path))
+    return 0
