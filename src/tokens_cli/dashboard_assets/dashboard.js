@@ -451,6 +451,7 @@ function toggleLanguage(){
   i18nRestoring=false;
   render();
   applyLanguage(next);
+  if(document.documentElement.dataset.demoLang==='zh')syncViewURL();
   if(next==='zh'&&typeof state!=='undefined'&&!livePrepare){
     renderLanguageViews();
     localizeKeyedElements(document);
@@ -2513,8 +2514,20 @@ function viewParams(){
   const theme=currentTheme();if(theme!=='dark'||new URLSearchParams(location.search).get('t')==='dark')p.set('t',theme);/* 默认主题为暗色，URL 只记录偏离默认的选择 */
   return p;
 }
-function viewURL(){const u=new URL(location.href);u.search=viewParams().toString();u.hash='';return u.toString();}
-function portableViewURL(){if(location.protocol!=='file:')return viewURL();const q=viewParams().toString(),name=location.pathname.split('/').pop()||'dashboard.html';return name+(q?'?'+q:'');}
+function viewURL(){
+  const u=new URL(location.href);
+  u.search=viewParams().toString();
+  // Only the public demo can carry its entry hint. Local reports never set this marker.
+  if(document.documentElement.dataset.demoLang==='zh'&&dashboardLanguage==='zh')u.searchParams.set('lang','zh');
+  u.hash='';
+  return u.toString();
+}
+function portableViewURL(){
+  const url=viewURL();
+  if(location.protocol!=='file:')return url;
+  const name=location.pathname.split('/').pop()||'dashboard.html';
+  return name+new URL(url).search;
+}
 function syncViewURL(replace=true){if(restoringView||!history.replaceState)return;const u=viewURL(),marker=achievementHistoryOwned&&auxView==='achievements'?{tokensAuxView:'achievements'}:history.state;history[replace?'replaceState':'pushState'](marker,'',u);}
 function restoreViewFromURL(){
   const p=new URLSearchParams(location.search),g=p.get('gran')||((location.hash||'').replace('#',''));

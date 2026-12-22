@@ -352,6 +352,14 @@ class DashboardRuntimeTests(unittest.TestCase):
         cls._playwright.stop()
         cls._tmp.cleanup()
 
+    def test_local_report_ignores_demo_language_hint(self):
+        page = self._browser.new_page()
+        self.addCleanup(page.close)
+        page.goto(self._path.as_uri() + "?lang=zh")
+        self.assertIsNone(page.locator("html").get_attribute("data-demo-lang"))
+        page.evaluate("applyLanguage('zh', false)")
+        self.assertNotIn("lang=zh", page.evaluate("portableViewURL()"))
+
     def test_demo_to_quickstart_in_browser(self):
         from scripts.build_docs_demo import build_docs_demo
 
@@ -369,6 +377,23 @@ class DashboardRuntimeTests(unittest.TestCase):
             page.locator("#lang-btn").evaluate("(button) => button.click()")
             self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             self.assertIn("占所选", page.locator("#brief-line").inner_text())
+            # A Chinese entry hint must survive URL normalization without
+            # becoming a saved preference or overriding the language button.
+            page.evaluate("localStorage.removeItem('tk-lang')")
+            page.goto(demo.as_uri() + "?lang=zh")
+            page.reload()
+            self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
+            self.assertIsNone(page.evaluate("localStorage.getItem('tk-lang')"))
+            self.assertFalse(page.evaluate("viewParams().has('lang')"))
+            self.assertIn("lang=zh", page.evaluate("portableViewURL()"))
+            page.locator("#lang-btn").evaluate("(button) => button.click()")
+            self.assertNotIn("lang=zh", page.evaluate("portableViewURL()"))
+            self.assertNotIn("lang=zh", page.url)
+            page.goto(demo.as_uri() + "?lang=zh")
+            page.reload()
+            self.assertNotIn("lang=zh", page.evaluate("portableViewURL()"))
+            self.assertEqual("../getting-started.html#quickstart", link.get_attribute("href"))
+            self.assertEqual("en", page.evaluate("localStorage.getItem('tk-lang')"))
             page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
                 value: {writeText: async text => {window.copied = text;}}
             });""")

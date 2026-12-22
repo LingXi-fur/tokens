@@ -53,7 +53,7 @@ tokens doctor
 tokens demo --open
 tokens serve --open</code></pre><p>Windows PowerShell 使用 <code>.venv\Scripts\Activate.ps1</code> 激活。本地 editable 安装也会自动解析 Windows 专用的 <code>tzdata</code> 依赖。</p>
 <h2 id="first-run">首次运行</h2><pre><code>./run doctor
-./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode 或 Antigravity 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
+./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode 或 Antigravity 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
 ./run week --source gemini
 ./run month --source codex
 ./run day --source opencode
