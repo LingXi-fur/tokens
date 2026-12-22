@@ -6,7 +6,6 @@ from datetime import date, datetime, time, timedelta, timezone
 import json
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import unittest
 
@@ -37,12 +36,8 @@ const result = (() => {{
 }})();
 process.stdout.write(JSON.stringify(result, (_, v) => typeof v === 'bigint' ? v.toString() : v));
 """
-    proc = _node.run_node(script, capture_output=True, text=True) if hasattr(_node, "run_node") else subprocess.run(
-        ["node", "-e", script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    # Node writes UTF-8 JSON, regardless of the Windows ANSI code page.
+    proc = _node.run_node(script, capture_output=True, encoding="utf-8")
     if proc.returncode != 0:
         raise AssertionError(f"node failed: {proc.stderr or proc.stdout}")
     return json.loads(proc.stdout)

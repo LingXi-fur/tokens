@@ -1,6 +1,6 @@
 # tokens 0.4.0 Release Notes
 
-> **Released: 2026-12-22.** `tokens` 0.4.0 brings the dark-first Apple Bento dashboard redesign, privacy-safe public price catalogs, `tokens setup claude-statusline`, `tokens card`, `tokens export`, `tokens top`, `tokens digest`, `tokens service`, and `tokens line`.
+> **Release candidate.** `tokens` 0.4.0 brings the dark-first Apple Bento dashboard redesign, privacy-safe public price catalogs, `tokens setup claude-statusline`, `tokens card`, `tokens export`, `tokens top`, `tokens digest`, `tokens service`, and `tokens line`.
 
 Which coding tool accounted for most of your estimated spend this week? Compare five tools on one dashboard, use `tokens top` to investigate individual sessions, or generate a weekly summary with `tokens digest`. The app reads local usage records. The public demo uses synthetic data.
 

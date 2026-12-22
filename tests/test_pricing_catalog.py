@@ -398,6 +398,8 @@ class PricingCatalogTests(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-c", code],
             env={
+                **({"SystemRoot": os.environ["SystemRoot"]} if "SystemRoot" in os.environ else {}),
+                "USERPROFILE": self._tmp.name,
                 "HOME": self._tmp.name,
                 "PYTHONPATH": str(SRC),
                 "TZ": "UTC",
@@ -441,6 +443,8 @@ class PricingCatalogTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
 
         def post(path, body=None, headers=None):
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)

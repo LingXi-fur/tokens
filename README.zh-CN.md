@@ -17,7 +17,7 @@
 
 </div>
 
-**[打开在线 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)，无需安装或登录**——使用纯合成数据展示各工具估算花费与四种套餐额度环状态。
+**[打开在线演示](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，用合成数据对比各工具的估算费用，无需安装或登录。
 
 或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
 
@@ -27,7 +27,7 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_
 
 [![tokens 暗色 Bento 合成数据看板预览：套餐额度双环与按模型明细](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
-> 预览由真实 Dashboard 使用合成记录生成，不含真实本地日志、私有路径、会话标识或路由配置。
+> 预览使用合成数据，不含真实本地日志。在线演示和上方下载链接对应稳定版 v0.3.0。要体验带额度环的新版看板，请按 [0.4.0 候选版试用说明](https://github.com/LingXi-fur/tokens/pull/9) 从源码启动。
 
 ## 快速开始
 
@@ -43,7 +43,7 @@ tokens doctor
 tokens serve --open
 ```
 
-> 0.4.0 发布说明见 [docs/release-notes-0.4.0.zh-CN.md](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md)。待 `v0.4.0` GitHub Release wheel 附件就绪后，将上方 `uvx` 命令中的版本号替换为 `v0.4.0` 即可。
+> [0.4.0 候选版说明](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.zh-CN.md)介绍了新版功能。正式安装包请以 [GitHub Releases](https://github.com/LingXi-fur/tokens/releases) 为准。
 
 ### 2. 克隆源码直接运行
 
@@ -132,7 +132,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（Bento 首屏、额度双环、深度分析、Token 山境、数据寻迹、双时段对比）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.4.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.4.0 发布说明](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 
