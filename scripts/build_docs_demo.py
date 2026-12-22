@@ -18,17 +18,38 @@ from tokens_cli import config, demo, report_dashboard
 DEMO_DATE = date(2026, 9, 24)
 DEMO_URL = "https://lingxi-fur.github.io/tokens/demo/"
 DEMO_IMAGE_URL = "https://lingxi-fur.github.io/tokens/assets/readme-preview.png"
+# Only the Pages build gets a link back to setup. The dashboard's language
+# switch already updates <html lang>, including on a returning user's first paint.
+DEMO_BAR = """<div class="demo-start" data-i18n-skip>
+  <div lang="en">
+    <span>Sample data <small>· No local logs read</small></span>
+    <a href="../getting-started.html#quickstart">Run locally <span aria-hidden="true">→</span></a>
+  </div>
+  <div lang="zh-CN">
+    <span>合成数据 <small>· 未读取本机日志</small></span>
+    <a href="../zh/getting-started.html#quickstart">在本机运行 <span aria-hidden="true">→</span></a>
+  </div>
+</div>"""
+DEMO_STYLE = """<style>
+.demo-start {background:var(--surface);border-bottom:1px solid var(--border);color:var(--ink)}
+.demo-start > div {display:flex;align-items:center;justify-content:center;gap:16px;padding:7px 12px;font-size:13px;font-weight:600}
+html:lang(zh) .demo-start [lang=en],html:lang(en) .demo-start [lang=zh-CN] {display:none}
+.demo-start small {color:var(--muted);font-size:inherit;font-weight:400}
+.demo-start a {padding:7px 13px;border-radius:18px;background:var(--ink);color:var(--bg);text-decoration:none}
+.demo-start a:hover {text-decoration:underline}
+@media(max-width:460px){.demo-start small {display:none}}
+</style>"""
 DEMO_META = "\n".join((
     '<meta name="description" content="Explore local-first AI CLI token analytics with generated sample data. No install, account, or log upload required.">',
     '<meta name="color-scheme" content="light dark">',
     '<meta property="og:type" content="website">',
     '<meta property="og:site_name" content="tokens">',
     '<meta property="og:title" content="tokens — Local-first AI CLI Token Dashboard">',
-    '<meta property="og:description" content="Try the real tokens Dashboard with synthetic Claude Code, Gemini CLI, and Codex usage data.">',
+    '<meta property="og:description" content="Try the real tokens Dashboard with synthetic Claude Code, Codex, Gemini CLI, OpenCode and Antigravity data.">',
     f'<meta property="og:url" content="{DEMO_URL}">',
     f'<meta property="og:image" content="{DEMO_IMAGE_URL}">',
-    '<meta property="og:image:width" content="1440">',
-    '<meta property="og:image:height" content="920">',
+    '<meta property="og:image:width" content="2880">',
+    '<meta property="og:image:height" content="1800">',
     '<meta name="twitter:card" content="summary_large_image">',
     '<meta name="twitter:title" content="tokens — Local-first AI CLI Token Dashboard">',
     '<meta name="twitter:description" content="Try the real Dashboard with generated sample data — no install or log upload.">',
@@ -82,10 +103,13 @@ def build_docs_demo(output=DEFAULT_OUTPUT, docs_root=DEFAULT_DOCS_ROOT):
             session_titles=bundle["session_titles"],
             demo=True,
             language="en",
-            head_meta=DEMO_META,
+            head_meta=DEMO_META + "\n" + DEMO_STYLE,
         )
     finally:
         config.TZ = previous_timezone
+    if html.count("<body>") != 1:
+        raise ValueError("expected one dashboard body for the demo setup link")
+    html = html.replace("<body>", "<body>\n" + DEMO_BAR, 1)
     _atomic_write(target, html)
     return target
 

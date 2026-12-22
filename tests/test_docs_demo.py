@@ -76,6 +76,8 @@ class DocsDemoTests(unittest.TestCase):
             "<html lang=en>",
             "const IS_DEMO = true",
             "Synthetic Demo",
+            'href="../getting-started.html#quickstart"',
+            'href="../zh/getting-started.html#quickstart"',
             "Star or clone on GitHub",
             "https://github.com/LingXi-fur/tokens",
             "const LIVE = {\"enabled\": false, \"interval\": 0}",
@@ -178,8 +180,8 @@ class DocsDemoTests(unittest.TestCase):
             '<meta property="og:description"',
             f'<meta property="og:url" content="{self.builder.DEMO_URL}">',
             f'<meta property="og:image" content="{self.builder.DEMO_IMAGE_URL}">',
-            '<meta property="og:image:width" content="1440">',
-            '<meta property="og:image:height" content="920">',
+            '<meta property="og:image:width" content="2880">',
+            '<meta property="og:image:height" content="1800">',
             '<meta name="twitter:card" content="summary_large_image">',
             '<meta name="twitter:title"',
             '<meta name="twitter:description"',
@@ -201,8 +203,25 @@ class DocsDemoTests(unittest.TestCase):
         )
         for html in (local_render, local_build):
             self.assertNotIn("__HEAD_META__", html)
+            self.assertNotIn("demo-start", html)
             self.assertNotIn("lingxi-fur.github.io", html)
             self.assertNotIn('property="og:', html)
+
+    def test_quickstart_release_command_matches_both_readmes(self):
+        command = (
+            "uvx --from https://github.com/LingXi-fur/tokens/releases/download/"
+            "v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0"
+        )
+        for locale, readme in (("", "README.md"), ("zh/", "README.zh-CN.md")):
+            with self.subTest(locale=locale):
+                docs = ROOT / "docs" / locale
+                page = (docs / "getting-started.html").read_text(encoding="utf-8")
+                text = (ROOT / readme).read_text(encoding="utf-8")
+                self.assertIn("<code>" + command + "</code>", page)
+                self.assertIn(command, text.split("readme-preview.png")[0])
+                self.assertIn(f"/tokens/{locale}getting-started.html#quickstart", text)
+                self.assertIn('href="getting-started.html#quickstart"',
+                              (docs / "index.html").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

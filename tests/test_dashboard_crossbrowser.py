@@ -18,6 +18,9 @@ class DashboardCrossBrowserTests(unittest.TestCase):
     new_page = runtime.DashboardRuntimeTests.new_page
     wait_for_flow = runtime.DashboardRuntimeTests.wait_for_flow
 
+    test_demo_to_quickstart_in_browser = (
+        runtime.DashboardRuntimeTests.test_demo_to_quickstart_in_browser
+    )
     test_table_sort_tri_state = (
         runtime.DashboardRuntimeTests.test_table_sort_cycles_three_states_and_returns_to_time_order
     )

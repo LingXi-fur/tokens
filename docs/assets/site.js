@@ -88,27 +88,84 @@
     });
   }
 
+  var quickstart = document.getElementById('quickstart');
+  if (quickstart) {
+    var options = quickstart.querySelector('.quick-options');
+    var command = quickstart.querySelector('pre code');
+    var uvPrefix = command.textContent.split(' serve ')[0];
+    var clone = 'git clone https://github.com/LingXi-fur/tokens.git';
+    function updateCommand() {
+      var method = options.querySelector('[name=method]').value;
+      var action = options.querySelector('[name=action]').value;
+      var source = options.querySelector('[name=source]').value;
+      var args = {serve: 'serve --open --port 0', demo: 'demo --open', doctor: 'doctor'}[action];
+      if (source !== 'auto') args += ' --source ' + source;
+      var prefixes = {
+        uv: uvPrefix,
+        unix: clone + ' &&\ncd tokens &&\n./run',
+        win: [
+          '& {',
+          "  $ErrorActionPreference = 'Stop'",
+          '  ' + clone,
+          "  if ($LASTEXITCODE) { throw 'git clone failed' }",
+          '  Set-Location -LiteralPath .\\tokens',
+          '  python -m venv .venv',
+          "  if ($LASTEXITCODE) { throw 'venv failed' }",
+          '  .\\.venv\\Scripts\\python.exe -m pip install -e .',
+          "  if ($LASTEXITCODE) { throw 'install failed' }",
+          '  .\\.venv\\Scripts\\tokens.exe'
+        ].join('\n')
+      };
+      command.textContent = prefixes[method] + ' ' + args + (method === 'win' ? '\n}' : '');
+      quickstart.querySelector('[data-method=uv]').hidden = method !== 'uv';
+      quickstart.querySelector('[data-method=git]').hidden = method === 'uv';
+      quickstart.querySelectorAll('[data-action]').forEach(function (note) {
+        note.hidden = note.dataset.action !== action;
+      });
+    }
+    options.addEventListener('change', updateCommand);
+    options.hidden = false;
+    updateCommand();
+  }
+
   document.querySelectorAll('pre').forEach(function (pre) {
     if (pre.querySelector('.copy-button')) return;
+    var code = pre.querySelector('code');
+    var original = pre.textContent;
     var button = document.createElement('button');
     button.className = 'copy-button';
     button.type = 'button';
     button.textContent = labels.copy;
     button.setAttribute('aria-label', isZh ? '复制代码' : 'Copy code');
+    button.setAttribute('aria-live', 'polite');
+    var reset;
     button.addEventListener('click', function () {
-      var text = pre.innerText.replace(new RegExp('^' + labels.copy + '\\s*'), '');
-      function done() {
-        button.textContent = labels.copied;
-        button.classList.add('copied');
-        setTimeout(function () { button.textContent = labels.copy; button.classList.remove('copied'); }, 1600);
+      var text = code ? code.textContent : original;
+      function feedback(ok) {
+        button.textContent = ok ? labels.copied : (isZh ? '请手动复制' : 'Copy manually');
+        button.classList.toggle('copied', ok);
+        clearTimeout(reset);
+        reset = setTimeout(function () {
+          button.textContent = labels.copy;
+          button.classList.remove('copied');
+        }, 1800);
+      }
+      function fallback() {
+        var area = document.createElement('textarea');
+        area.style.position = 'fixed';
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) {}
+        area.remove();
+        button.focus({preventScroll: true});
+        feedback(ok);
       }
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, function () {});
+        navigator.clipboard.writeText(text).then(function () { feedback(true); }, fallback);
       } else {
-        var area = document.createElement('textarea');
-        area.value = text; document.body.appendChild(area); area.select();
-        try { document.execCommand('copy'); done(); } catch (e) {}
-        area.remove();
+        fallback();
       }
     });
     pre.appendChild(button);
