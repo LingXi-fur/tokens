@@ -367,6 +367,8 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
             "LC_ALL": "C.UTF-8",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         }
+        if "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
         proc = subprocess.run(
             [sys.executable, "-m", "tokens_cli", "setup", "claude-statusline", "--json"],
             env=env,
@@ -403,6 +405,8 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
             "LANG": "C.UTF-8",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         }
+        if "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
         proc = subprocess.run(
             [sys.executable, "-c", code],
             env=env,

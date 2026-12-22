@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import posixpath
 import re
 import shlex
 import shutil
@@ -172,13 +173,16 @@ def build_program_arguments(serve_args=(), python_executable=None):
     symlinks keep their venv site-packages intact.
     """
     exe = sys.executable if python_executable is None else python_executable
-    return [os.path.abspath(exe), "-m", "tokens_cli", "serve", *list(serve_args)]
+    # Explicit absolute POSIX paths in launchd/systemd previews must not
+    # acquire a Windows drive letter on the host rendering the preview.
+    absolute = posixpath.normpath(exe) if posixpath.isabs(exe) else os.path.abspath(exe)
+    return [absolute, "-m", "tokens_cli", "serve", *list(serve_args)]
 
 
 def render_macos_plist(*, label=DEFAULT_MACOS_LABEL, serve_args=(), env=None,
                        python_executable=None, home=None):
     """Render launchd plist XML with the ownership marker comment."""
-    log_path = str(macos_log_path(home=home))
+    log_path = macos_log_path(home=home).as_posix()
     payload = {
         "KeepAlive": True,
         "Label": label,

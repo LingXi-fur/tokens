@@ -694,6 +694,16 @@ class LiveDashboardTests(unittest.TestCase):
                             connection = http.client.HTTPConnection(
                                 "127.0.0.1", server.server_port, timeout=_BLOCK_TIMEOUT)
                             try:
+                                # A busy Windows runner may exhaust local socket
+                                # buffers before the HTTP request is sent. Retry
+                                # only connection allocation, never a request.
+                                try:
+                                    connection.connect()
+                                except OSError as exc:
+                                    if getattr(exc, "winerror", None) != 10055:
+                                        raise
+                                    time.sleep(0.1)
+                                    connection.connect()
                                 connection.request("GET", path)
                                 response = connection.getresponse()
                                 response.read()

@@ -431,6 +431,11 @@ class AntigravityPathsAndRootsTests(unittest.TestCase):
             base_patches.enter_context(mock.patch.object(antigravity_usage, "ROOT", app_dir))
             base_patches.enter_context(mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir))
 
+            # Hold the code version constant while varying source roots.
+            # The live store's descriptor-based digest is POSIX-only.
+            if not live_snapshot._supported():
+                base_patches.enter_context(mock.patch.object(
+                    live_snapshot, "_code_digest", return_value="a" * 64))
             with base_patches:
                 # Scenario 1: only antigravity-cli/conversations/*.db exists.
                 os.makedirs(cli_dir)

@@ -15,6 +15,7 @@ from tests import _hermetic  # noqa: F401
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,8 +106,14 @@ if name == "line":
                               kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     try:
-        text = run(["line", "--json", "--port", str(server.server_port)],
-                   patch_readers=False)
+        # Exercise the successful HTTP payload independently of the 300 ms
+        # prompt deadline. LineCliTests covers the real timeout fallback.
+        from functools import partial
+        with mock.patch.object(line, "run_cli", partial(line.run_cli, timeout=3.0)):
+            text = run(["line", "--json", "--port", str(server.server_port)],
+                       patch_readers=False)
+        if "error" in json.loads(text):
+            raise AssertionError("line fixture request failed: " + text)
     finally:
         server.shutdown()
         server.server_close()
@@ -222,6 +229,12 @@ def run_isolated(name):
             "LC_ALL": "C.UTF-8",
             "PATH": "/usr/bin:/bin",
         }
+        if name == "outcomes":
+            # The no_repo fixture needs git available even on Windows, where
+            # the POSIX fallback PATH cannot locate the installed executable.
+            git = shutil.which("git")
+            if git:
+                env["PATH"] = os.path.dirname(git)
         for name_hint in ("SystemRoot", "PATHEXT"):
             if name_hint in os.environ:
                 env[name_hint] = os.environ[name_hint]
