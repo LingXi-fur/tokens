@@ -5,7 +5,8 @@ key names and value types, generated from a run over deterministic synthetic
 ``tokens demo`` data in an isolated temporary HOME (no real logs are read).
 Commands with support today: ``doctor``, ``doctor --models``, ``quota``,
 ``outcomes``, ``line --json`` (success payload), ``top``,
-``service status --json`` and ``setup claude-statusline --json``.
+``service status --json``, ``setup claude-statusline --json`` and
+``pricing status --json``.
 
 Consumer promise: every key present in the contract must still exist with a
 compatible type.  Extra keys are allowed, so new fields never break scripts.
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 CONTRACTS = Path(__file__).resolve().parent / "fixtures" / "json_contracts"
 COMMANDS = ("doctor", "doctor_models", "quota", "outcomes", "line", "top",
-            "service_status", "setup_claude_statusline")
+            "service_status", "setup_claude_statusline", "pricing_status")
 TYPE_NAMES = {"string", "integer", "number", "boolean", "null", "object",
               "array", "any"}
 
@@ -127,6 +128,9 @@ elif name == "service_status":
                patch_readers=False)
 elif name == "setup_claude_statusline":
     text = run(["setup", "claude-statusline", "--json"],
+               patch_readers=False)
+elif name == "pricing_status":
+    text = run(["pricing", "status", "--json"],
                patch_readers=False)
 else:
     argv = {

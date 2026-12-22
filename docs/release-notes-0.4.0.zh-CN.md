@@ -1,6 +1,6 @@
-# tokens 0.4.0 发布说明（草稿）
+# tokens 0.4.0 发布说明
 
-> **草稿，尚未发布。** 候选包版本已设为 0.4.0，供验收使用。公开安装指引仍使用 v0.3.0。
+> **发布日期：2026-12-22。** `tokens` 0.4.0 带来暗色优先苹果风 Bento 看板重设计、隐私无损的动态公开价目表、`tokens setup claude-statusline`、`tokens card`、`tokens export`、`tokens top`、`tokens digest`、`tokens service` 与 `tokens line`。
 
 这周哪个编程工具的估算费用最高？在看板上对比五种工具，用 `tokens top` 查看具体会话，或用 `tokens digest` 生成周报。应用读取本机用量记录，公开演示使用合成数据。
 
@@ -23,7 +23,8 @@
 - **`tokens digest`：** 一键生成可粘贴的周报——花费、token、主要工具与模型、与上期对比——中英文都有。
 - **`tokens service install | uninstall | status | print`：** 让 `tokens serve` 开机自启（macOS 用 launchd，Linux 用 systemd 用户单元）。只写入 `--env` 显式传入的变量，`--force` 覆盖手改过的文件前会先备份。
 - **`tokens setup claude-statusline`：** 安全、可逆地将 Claude Code 官方 `statusLine` 接到 `tokens line --stdin-session`，支持 `--dry-run` 差异预览、带时间戳的 `0600` 备份、原子写入、`--force` 覆盖自定义项、`--uninstall` 所有权守卫、`--command` 覆盖与 `--json` 输出。
-- **分享用量摘要。** 运行 `tokens card --demo --output sample.svg` 生成 1200 × 630 的示例卡片。真实用量卡片会省略项目名、路径、会话 ID 和对话正文，分享前仍请核对日期、模型名称和汇总数值。
+- **`tokens card`：** 零依赖生成始终匿名的 1200×630 SVG 用量摘要卡片（深色/柔光浅色主题、中英文、`--demo` 与 `--output -` 标准输出）。真实用量卡片会省略项目名、路径、会话 ID 和对话正文，分享前仍请核对日期、模型名称和汇总数值。
+- **`tokens pricing update | status | clear`：** 管理可选且默认零联网的本地公开价目表缓存（`pricing-catalog-v1.json`，权限 `0600`），优先拉取从 `cost_core.js` 导出的精选 `docs/pricing.json` 并兜底 LiteLLM/OpenRouter 静态 HTTPS JSON，支持 `TOKENS_OFFLINE=1` 总开关；实时看板新增一键拉取按钮、默认关闭的自动同步开关（`tk-pricing-sync-v1`）及「设置单价」弹窗离线相似模型一键填充草稿建议。
 - **相对日期：** `--since`、`--until` 支持 `today`、`yesterday`、`7d`、`2w`、`3m`、`this-week`、`last-month`、`2026-11` 以及中文别名 `今天`、`昨天`、`本周`、`上周`、`本月`、`上月`，按生效时区计算。
 - **按子命令精简的 `--help`：** `tokens <子命令> --help` 现在只列出该子命令实际支持的参数并附简短示例（支持 `--lang zh` 中文帮助），`tokens --help` 仍保留完整总览，`tokens line` 启动速度不变。
 - **更干净的参数报错：** 输错参数时不再刷出整段用法说明，而是输出一行本地化报错并以退出码 2 退出（涵盖 `--lang zh`、`line`、`service` 与 `TOKENS_LANG`），同时拦截过大的数字参数和无穷大间隔。
@@ -99,8 +100,8 @@
   - `tokens serve` 会拒绝浏览器跨站请求，超限或不允许的请求返回空的 `503`/`431`/`403`。看板本身和发普通 `GET` 请求的本机脚本不受影响；其他网站的网页不能再调用它。
   - `PATH` 中有 `agy` 时，`tokens quota` 会运行 `agy usage`（3 秒超时，缓存 5 分钟），`tokens doctor` 也会以同样的 3 秒超时做只读检查。设置 `TOKENS_QUOTA_DISABLE_CLI=1` 可关闭。
   - 仓库里有 `.taskboard/` 时，`tokens outcomes` 会运行 `atb export --json`（`TOKENS_ATB_CMD` 或 `PATH` 中的 `atb`，120 秒超时）。
-- **新增可选配置：** `TOKENS_PROJECT_ROOTS`、`TOKENS_ALERTS`、`TOKENS_ALERT_SESSION_USD`、`TOKENS_LINE_WARN_USD`、`TOKENS_ATB_CMD`、`TOKENS_ATB_REPOS`、`TOKENS_QUOTA_DISABLE_CLI`，默认都是关闭或为空。
-- **新增仅存浏览器的设置：** 看板把显示的工具（`tk-sources-v1`）、额度（`tk-credits-v1`）、订阅（`tk-subscriptions-v1`）以及「Token 山境」开关（`tk-mountain-v1`）按来源存在浏览器 `localStorage` 中，不会上传，也不会写进分享的报告。
+- **新增可选配置：** `TOKENS_PROJECT_ROOTS`、`TOKENS_ALERTS`、`TOKENS_ALERT_SESSION_USD`、`TOKENS_LINE_WARN_USD`、`TOKENS_ATB_CMD`、`TOKENS_ATB_REPOS`、`TOKENS_QUOTA_DISABLE_CLI` 与 `TOKENS_OFFLINE`，默认都是关闭或为空。
+- **新增仅存浏览器的设置：** 看板把显示的工具（`tk-sources-v1`）、额度（`tk-credits-v1`）、订阅（`tk-subscriptions-v1`）、「Token 山境」开关（`tk-mountain-v1`）以及默认关闭的公开价目表自动同步开关（`tk-pricing-sync-v1`）按来源存在浏览器 `localStorage` 中，不会上传，也不会写进分享的报告。
 - **重新生成离线 HTML 报告：** 0.3.0 生成的离线报告没有新版看板与新卡片，需要用新版本重新生成。
 
 ## 已知限制
@@ -111,4 +112,4 @@
 - **Windows 上的 `tokens service`** 只打印任务计划程序的设置说明，不会安装任何东西；非 macOS 系统上的烧钱提醒是日志，不是系统通知。
 - **任务成本依赖 agent-taskboard：** 没有 `atb` 或导出格式不兼容时，该区块会关闭并说明原因；与 atb 自身用量相差超过 5% 时报告 `atb_usage_mismatch`。
 - **归属保持保守：** 证据混杂或缺失的 Antigravity 对话仍然不归属任何项目。
-- **验收。** 请按候选提交核对对应的 CI 结果，确认目标平台的支持情况。
+- **已验证平台：** Linux（Ubuntu 24.04）、macOS 与 Windows；Python 3.9–3.13 及 Python 3.14 兼容性测试；Chromium、Firefox 与 WebKit 浏览器验证。请以最终发布 tag 提交对应的 CI 运行结果为准。

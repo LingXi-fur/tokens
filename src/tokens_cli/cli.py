@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "setup", "digest", "top", "export", "card"]
+            "outcomes", "line", "service", "setup", "pricing", "digest", "top", "export", "card"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -22,6 +22,7 @@ _LAZY_MODULES = {
     "export_cli": ".export_cli",
     "live_dashboard": ".live_dashboard",
     "outcomes": ".outcomes",
+    "pricing_catalog": ".pricing_catalog",
     "quota": ".quota",
     "readers": ".readers",
     "report_dashboard": ".report_dashboard",
@@ -324,6 +325,11 @@ def _is_service_argv(raw_argv):
 def _is_setup_argv(raw_argv):
     """Return True when argv invokes the `tokens setup` subcommand."""
     return _first_positional(raw_argv) == "setup"
+
+
+def _is_pricing_argv(raw_argv):
+    """Return True when argv invokes the `tokens pricing` subcommand."""
+    return _first_positional(raw_argv) == "pricing"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1061,6 +1067,9 @@ def main(argv=None):
     if _is_setup_argv(raw_argv):
         setup_module = globals().get("setup_cli") or __getattr__("setup_cli")
         return setup_module.run_cli(raw_argv)
+    if _is_pricing_argv(raw_argv):
+        pricing_module = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
+        return pricing_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1096,6 +1105,8 @@ def main(argv=None):
         # Abbreviated flags such as `--la zh setup` miss the fast path above;
         # `tokens setup` must still never fall back to scanning logs.
         return setup_cli.run_cli(raw_argv)
+    if args.range == "pricing":
+        return pricing_catalog.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(

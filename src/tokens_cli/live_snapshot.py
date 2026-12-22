@@ -38,7 +38,7 @@ _PAYLOAD_KEYS = frozenset((
     "day_details", "block", "top_cwds", "session_series", "session_context",
     "n_cwds", "n_sessions", "max_turns", "provenance", "achievement_stats",
     "achievement_daily", "reuse", "day", "week", "month", "cost",
-    "request_models", "source_labels", "outcomes", "quota",
+    "request_models", "source_labels", "outcomes", "quota", "pricing_catalog",
 ))
 _REF = re.compile(r"(?:0|[1-9a-z][0-9a-z]*)\Z")
 _TOP_SESSION_CONTEXT = frozenset(("p", "pm", "s", "d0", "d1"))
@@ -786,6 +786,18 @@ def _validate_payload(payload, sources, since, until, tz):
     _outcomes_shape(payload["outcomes"])
     _tasks_shape(payload["outcomes"]["tasks"])
     _quota_shape(payload["quota"], sources, tz)
+    if "pricing_catalog" in payload and payload["pricing_catalog"] is not None:
+        cat = payload["pricing_catalog"]
+        _require(type(cat) is dict and set(cat) == {"updated_at", "prices"})
+        _require(type(cat["updated_at"]) is str and len(cat["updated_at"]) <= 40)
+        _require(type(cat["prices"]) is dict and len(cat["prices"]) <= 4000)
+        for model_name, spec in cat["prices"].items():
+            _require(type(model_name) is str and bool(model_name) and len(model_name) <= 256)
+            _require(type(spec) is dict and set(spec) == {
+                "vendor", "rates", "catalog", "catalog_label", "date", "tier",
+            })
+            _require(type(spec["rates"]) is list and len(spec["rates"]) == 5
+                     and all(type(v) is str for v in spec["rates"]))
     provenance_sources = payload["provenance"].get("sources")
     achievement_sources = payload["achievement_stats"].get("source_totals")
     _require(type(provenance_sources) is dict and set(provenance_sources) <= set(sources))

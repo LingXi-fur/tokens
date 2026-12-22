@@ -1817,6 +1817,32 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
   .segmented-thumb,.reel-track,.ring-arc,.ctrl-btn,.tool-row,.ring-tile,.switch-knob,.bar-fill,.chev{transition-duration:.01ms!important;animation-duration:.01ms!important}
 }
 
+/* ---- Dynamic Public Price Catalog UI (Apple-style: flat, no gradients, dark-first + soft-light) ---- */
+.hero-pricing-action{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px}
+.hero-pricing-action[hidden]{display:none}
+.cost-pricing-prompt{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+.pricing-fetch-btn{appearance:none;font:inherit;font-size:12px;font-weight:600;line-height:1;padding:6px 12px;min-height:28px;border-radius:999px;border:1px solid var(--accent);background:var(--accent);color:#F5F5F7;cursor:pointer;transition:opacity .15s ease,transform .15s ease}
+.pricing-fetch-btn:hover:not(:disabled){opacity:.88}
+.pricing-fetch-btn:active:not(:disabled){transform:scale(.97)}
+.pricing-fetch-btn:disabled{opacity:.55;cursor:default}
+.pricing-fetch-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+:root[data-theme=light] .pricing-fetch-btn{color:#F6F6F8}
+.pricing-offline-hint{font-size:12px;line-height:1.45;color:var(--text-secondary,var(--muted))}
+.pricing-action-status,.cost-ed-pricing-status{font-size:12px;line-height:1.4;color:var(--text-secondary,var(--muted))}
+.pricing-action-status[data-kind="ok"],.cost-ed-pricing-status[data-kind="ok"]{color:var(--status-success,#30D158)}
+.pricing-action-status[data-kind="error"],.cost-ed-pricing-status[data-kind="error"]{color:var(--status-error,#FF453A)}
+.pricing-catalog-badge{display:inline-flex;align-items:center;padding:1px 6px;margin-left:4px;border-radius:999px;font-size:11px;font-weight:500;line-height:1.4;color:var(--accent);background:var(--accent-tint,rgba(10,132,255,.14));white-space:nowrap}
+:root[data-theme=light] .pricing-catalog-badge{color:#0066CC;background:rgba(0,102,204,.10)}
+.cost-ed-pricing-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-2)}
+.cost-ed-sync-label{margin-right:auto}
+#cost-pricing-sync{accent-color:var(--accent)}
+.cost-ed-pricing-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cost-ed-suggest-btn{font-size:11px;padding:4px 9px;color:var(--accent);border-color:var(--accent)}
+.pricing-sync-switch-wrap{display:inline-flex;align-items:center;cursor:pointer;position:relative}
+.pricing-sync-switch-wrap input{position:absolute;opacity:0;width:1px;height:1px}
+.pricing-sync-switch-wrap input:focus-visible+.switch{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:640px){.pricing-fetch-btn,.cost-ed-suggest-btn{min-height:40px;padding:8px 14px}}
+
 /* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */
 @media (prefers-color-scheme: dark){
   :root:not([data-theme=light]) .card{box-shadow:none}

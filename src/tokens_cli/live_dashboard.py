@@ -17,8 +17,12 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import alerts, dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
+from . import alerts, dashboard_payload, dashboard_wire, pricing_catalog, readers, report_dashboard, sources as source_registry
 from . import tasks as tasks_module
+
+
+PRICING_REFRESH_COOLDOWN_SECONDS = 60.0
+_MAX_POST_BODY_BYTES = 4096
 
 
 _SCAN_FAILED_ERROR = (
@@ -163,6 +167,8 @@ class LiveDashboard:
         # new scan request is dropped instead of queueing behind a running one.
         self._lock = threading.Lock()
         self._work_lock = threading.Lock()
+        self._pricing_lock = threading.Lock()
+        self._pricing_last_refresh_at = None
         self._stop_event = threading.Event()
         # Set by stop() and by a finished background atb export (#40): the
         # scan loop wakes early so the task-cost block does not stay in its
@@ -570,6 +576,82 @@ class LiveDashboard:
                 result["session_cost_source"] = None
         return result
 
+    def refresh_pricing(self, force=False, fetcher=None):
+        """Explicitly fetch the public pricing catalog and update snapshot in memory.
+
+        Never rescans local logs; only swaps ``pricing_catalog`` inside the
+        published wire payload and increments ``_revision`` / ETag.
+        """
+        if pricing_catalog.is_offline():
+            return {
+                "ok": False,
+                "error": "offline_disabled",
+                "message": "Public pricing fetch is disabled because TOKENS_OFFLINE=1 is set.",
+            }
+        if not self._pricing_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "error": "refresh_in_progress",
+                "message": "A pricing catalog refresh is already running.",
+            }
+        try:
+            now = time.monotonic()
+            if (not force and self._pricing_last_refresh_at is not None
+                    and (now - self._pricing_last_refresh_at) < PRICING_REFRESH_COOLDOWN_SECONDS):
+                return {
+                    "ok": False,
+                    "error": "cooldown",
+                    "message": "Pricing catalog was refreshed recently; wait before retrying.",
+                }
+            res = pricing_catalog.update_catalog(source="all", fetcher=fetcher)
+            if not res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": res.get("error") or "fetch_failed",
+                    "message": res.get("message") or "Could not fetch public pricing catalog.",
+                }
+            self._pricing_last_refresh_at = time.monotonic()
+            catalog = pricing_catalog.load_catalog()
+            matched_count = 0
+            revision = 0
+            for _attempt in range(2):
+                with self._lock:
+                    has_live = self._wire is not None
+                    wire = self._wire if has_live else self._placeholder_wire
+                payload = dashboard_wire.decode_payload(wire)
+                cost = payload.get("cost")
+                model_names = [
+                    entry.get("model")
+                    for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
+                    if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+                ]
+                filtered = pricing_catalog.filter_catalog_for_models(catalog, model_names)
+                matched_count = len(filtered["prices"]) if filtered else 0
+                payload["pricing_catalog"] = filtered
+                new_wire = dashboard_wire.encode_payload(payload)
+                with self._lock:
+                    current = self._wire if has_live else self._placeholder_wire
+                    if current is wire:
+                        if has_live:
+                            self._wire = new_wire
+                            self._line_cache = None
+                        else:
+                            self._placeholder_wire = new_wire
+                        self._revision += 1
+                        revision = self._revision
+                        break
+                    revision = self._revision
+            return {
+                "ok": True,
+                "updated_at": res["updated_at"],
+                "matched_count": matched_count,
+                "total_count": res["total_count"],
+                "sources": list(res["sources"]),
+                "revision": revision,
+            }
+        finally:
+            self._pricing_lock.release()
+
 
 class LiveDashboardServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -748,6 +830,62 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
                 raise
             _LOGGER.debug("client disconnected during request: %s", type(exc).__name__)
             return
+
+    def do_POST(self):
+        try:
+            self._handle_post()
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+            _LOGGER.debug("client disconnected during POST request: %s", type(exc).__name__)
+            return
+
+    def _handle_post(self):
+        if not self._allowed_request():
+            self._send_empty(403)
+            return
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/pricing/refresh":
+            self._send_empty(405)
+            return
+        if (self.headers.get("X-Tokens-Request") or "").strip() != "1":
+            self._send_empty(403)
+            return
+        force = False
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is not None:
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                self._send_empty(400)
+                return
+            if length < 0 or length > _MAX_POST_BODY_BYTES:
+                self._send_empty(400)
+                return
+            if length > 0:
+                raw_body = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_empty(400)
+                    return
+                if not isinstance(data, dict):
+                    self._send_empty(400)
+                    return
+                force = data.get("force") is True
+        result = self.server.dashboard.refresh_pricing(force=force)
+        if result.get("ok"):
+            status = 200
+        else:
+            err_code = result.get("error")
+            status = {
+                "cooldown": 429,
+                "refresh_in_progress": 409,
+                "offline_disabled": 503,
+            }.get(err_code, 502)
+        body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
 
     def finish(self):
         try:

@@ -1,6 +1,6 @@
-# tokens 0.4.0 Release Notes (draft)
+# tokens 0.4.0 Release Notes
 
-> **Draft — not released.** Package metadata is set to 0.4.0 for validation. The latest public installation instructions still use v0.3.0.
+> **Released: 2026-12-22.** `tokens` 0.4.0 brings the dark-first Apple Bento dashboard redesign, privacy-safe public price catalogs, `tokens setup claude-statusline`, `tokens card`, `tokens export`, `tokens top`, `tokens digest`, `tokens service`, and `tokens line`.
 
 Which coding tool accounted for most of your estimated spend this week? Compare five tools on one dashboard, use `tokens top` to investigate individual sessions, or generate a weekly summary with `tokens digest`. The app reads local usage records. The public demo uses synthetic data.
 
@@ -23,7 +23,8 @@ Which coding tool accounted for most of your estimated spend this week? Compare 
 - **`tokens digest`:** a paste-ready weekly summary — spend, tokens, top tools and models, and change versus the previous period — in English or Chinese.
 - **`tokens service install | uninstall | status | print`:** starts `tokens serve` at login (launchd on macOS, a systemd user unit on Linux). It writes only the variables you pass with `--env`, and backs up a hand-edited file before `--force` overwrites it.
 - **`tokens setup claude-statusline`:** wires Claude Code's `statusLine` to `tokens line --stdin-session` safely and reversibly, with `--dry-run` diff preview, timestamped `0600` backups, atomic writes, `--force` conflict override, `--uninstall` ownership guard, `--command` override, and `--json` output.
-- **Share a summary.** Run `tokens card --demo --output sample.svg` to create a 1200 × 630 sample card. Real cards omit project names, paths, session IDs and message text. Review dates, model names and totals before sharing.
+- **`tokens card`:** generates zero-dependency, always-anonymized 1200×630 SVG usage summary cards (`dark` and soft-`light` themes, English/Chinese, `--demo`, and `--output -` stdout). Real cards omit project names, paths, session IDs, and message text; review dates, model names, and totals before sharing.
+- **`tokens pricing update | status | clear`:** manages an optional, default-offline local public pricing catalog (`pricing-catalog-v1.json`, mode `0600`) exported from `cost_core.js` with LiteLLM/OpenRouter static HTTPS fallback and `TOKENS_OFFLINE=1` kill switch; live dashboards add a one-click refresh button, an opt-in auto-sync toggle (off by default in `tk-pricing-sync-v1`), and offline similar-model draft suggestions in the unit-price editor.
 - **Relative dates:** `--since` and `--until` accept `today`, `yesterday`, `7d`, `2w`, `3m`, `this-week`, `last-month`, `2026-11`, and the Chinese aliases `今天`, `昨天`, `本周`, `上周`, `本月`, `上月`, evaluated in the active timezone.
 - **Per-command `--help`:** `tokens <command> --help` now lists only the options accepted by that subcommand along with short usage examples (including `--lang zh` Chinese help), while `tokens --help` stays the full overview and `tokens line` keeps its fast startup.
 - **Clean bad-argument errors:** invalid CLI arguments now print a single localized error line and exit with code 2 (covering `--lang zh`, `line`, `service`, and `TOKENS_LANG`) instead of dumping the full usage text, and reject oversized numeric counts or infinite intervals.
@@ -99,8 +100,8 @@ Which coding tool accounted for most of your estimated spend this week? Compare 
   - `tokens serve` now rejects cross-site browser requests and returns empty `503`/`431`/`403` responses for over-limit or disallowed requests. The dashboard and local scripts that send ordinary `GET` requests are unaffected; a web page on another site can no longer call it.
   - When `agy` is on `PATH`, `tokens quota` runs `agy usage` (3-second timeout, cached for 5 minutes) and `tokens doctor` performs a read-only check with the same 3-second timeout. Set `TOKENS_QUOTA_DISABLE_CLI=1` to turn this off.
   - When a repository has a `.taskboard/`, `tokens outcomes` runs `atb export --json` (`TOKENS_ATB_CMD` or `atb` on `PATH`, 120-second timeout).
-- **New optional settings:** `TOKENS_PROJECT_ROOTS`, `TOKENS_ALERTS`, `TOKENS_ALERT_SESSION_USD`, `TOKENS_LINE_WARN_USD`, `TOKENS_ATB_CMD`, `TOKENS_ATB_REPOS`, and `TOKENS_QUOTA_DISABLE_CLI`. All are off or empty by default.
-- **New browser-only settings:** the dashboard stores shown tools (`tk-sources-v1`), credits (`tk-credits-v1`), subscriptions (`tk-subscriptions-v1`), and the Token Mountain toggle (`tk-mountain-v1`) in the browser's `localStorage` per origin; they are never uploaded or written into shared reports.
+- **New optional settings:** `TOKENS_PROJECT_ROOTS`, `TOKENS_ALERTS`, `TOKENS_ALERT_SESSION_USD`, `TOKENS_LINE_WARN_USD`, `TOKENS_ATB_CMD`, `TOKENS_ATB_REPOS`, `TOKENS_QUOTA_DISABLE_CLI`, and `TOKENS_OFFLINE`. All are off or empty by default.
+- **New browser-only settings:** the dashboard stores shown tools (`tk-sources-v1`), credits (`tk-credits-v1`), subscriptions (`tk-subscriptions-v1`), the Token Mountain toggle (`tk-mountain-v1`), and the optional public catalog auto-sync toggle (`tk-pricing-sync-v1`, off by default) in the browser's `localStorage` per origin; they are never uploaded or written into shared reports.
 - **Regenerate offline HTML reports** made with 0.3.0 to get the redesigned dashboard and new cards.
 
 ## Known Limitations
@@ -111,4 +112,4 @@ Which coding tool accounted for most of your estimated spend this week? Compare 
 - **`tokens service` on Windows** prints Task Scheduler setup instructions instead of installing anything; spend alerts on non-macOS systems are log lines, not notifications.
 - **Task cost needs agent-taskboard:** without `atb`, or with an incompatible export, the block is turned off with a reason; usage that differs from atb's own figures by more than 5% is reported as `atb_usage_mismatch`.
 - **Attribution stays conservative:** Antigravity conversations with mixed or missing evidence remain without a project.
-- **Validation.** Check the CI run for the exact candidate commit before relying on platform support.
+- **Verified platforms:** Linux (Ubuntu 24.04), macOS, and Windows; Python 3.9–3.13 plus Python 3.14 compatibility tests; browser verification across Chromium, Firefox, and WebKit. Check the release CI run for the final tag commit for exact per-job status.

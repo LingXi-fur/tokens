@@ -5994,6 +5994,28 @@ function initLiveDashboard(){
       schedule(backoff());
     }finally{clearTimeout(timeout);if(id===requestId)controller=null;}
   }
+  window.__liveRefreshPricingSnapshot=async function(){
+    const active=new AbortController();
+    const timeout=setTimeout(()=>active.abort(),10000);
+    try{
+      const response=await fetch('/api/snapshot',{cache:'no-store',signal:active.signal});
+      if(!response.ok)return false;
+      const headerEtag=response.headers.get('ETag');
+      const payload=await response.json();
+      if(!payload||typeof payload!=='object'||Array.isArray(payload))return false;
+      const decoded=payload.wire?decodeWire(payload.wire):null;
+      if(!decoded||typeof decoded!=='object'||!decoded.snapshot||typeof decoded.snapshot.id!=='string'||!Array.isArray(decoded.models)||!Array.isArray(decoded.day)||!Array.isArray(decoded.week)||!Array.isArray(decoded.month))return false;
+      acceptMetadata(payload);lastBody=payload;
+      reconcileLiveData(decoded);
+      current=payload.snapshot||decoded.snapshot.id;hasSnapshot=true;
+      if(headerEtag)etag=headerEtag;
+      failures=0;
+      applyLiveShell(false);
+      return true;
+    }catch(error){
+      return false;
+    }finally{clearTimeout(timeout);}
+  };
   refresh.addEventListener('change',()=>{clearTimeout(timer);cancelRequest();const seconds=Number(refresh.value);interval=seconds>0?seconds*1000:0;paused=seconds<=0;failures=0;if(interval===0)liveStatus('paused','刷新已暂停');else{statusFromBody(lastBody);check();}});
   document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);cancelRequest();}else if(interval>0&&!paused){if(wantFast())schedule(0);else check();}});
   statusFromBody(lastBody);
@@ -6007,6 +6029,150 @@ const costState={page:0,editorPage:0,pendingOpen:false};
 let costPriceRevision=0,costStorageMode='ok',costPrices=null,costDraft=null,costPendingCurrency=null;
 let costPendingFromReference=false;
 let costPendingRestoreKey=null,costEditorQuery='';
+const PRICING_SYNC_KEY='tk-pricing-sync-v1',PRICING_SYNC_COOLDOWN_MS=6*60*60*1000;
+let pricingRefreshInFlight=false,pricingAutoSyncLastAt=0;
+const pricingRefreshState={kind:'idle',text:'',matchedCount:null,errorCode:null};
+function pricingIsLive(){return !!(typeof LIVE!=='undefined'&&LIVE&&LIVE.enabled===true);}
+function pricingSyncEnabled(){
+  try{return localStorage.getItem(PRICING_SYNC_KEY)==='1';}catch(e){return false;}
+}
+function pricingSyncSetEnabled(next){
+  const flag=next?'1':'0';
+  try{localStorage.setItem(PRICING_SYNC_KEY,flag);}catch(e){}
+  pricingSyncToggleUi();
+}
+function pricingOfflineHintText(){
+  return costT(
+    '离线快照：运行 tokens pricing update 或在 tokens serve 中一键拉取公开价目表',
+    'Offline snapshot — run tokens pricing update or use tokens serve to fetch public catalog'
+  );
+}
+function pricingFetchBtnLabel(){
+  return pricingRefreshInFlight
+    ?costT('正在拉取…','Fetching…')
+    :costT('拉取公开价目表','Fetch latest prices');
+}
+function pricingFormatStateText(){
+  if(pricingRefreshState.kind==='loading')return costT('正在拉取公开价目表…','Fetching public price catalog…');
+  if(pricingRefreshState.kind==='ok'){
+    const n=pricingRefreshState.matchedCount;
+    return n!=null
+      ?costT('已更新公开价目表，命中 '+n+' 个模型','Catalog updated ('+n+' matched)')
+      :costT('已更新公开价目表','Catalog updated');
+  }
+  if(pricingRefreshState.kind==='offline')return costT('已启用离线模式（TOKENS_OFFLINE=1），未发起请求','Offline mode enabled (TOKENS_OFFLINE=1); no request sent');
+  if(pricingRefreshState.kind==='cooldown')return costT('刚刚已刷新，请稍后再试','Recently refreshed; please wait a moment');
+  if(pricingRefreshState.kind==='error')return pricingRefreshState.text||costT('公开价目表拉取失败，请稍后重试','Failed to fetch public catalog; retry later');
+  return '';
+}
+function pricingCatalogBadgeHtml(ref){
+  if(!ref||!ref.fromCatalog)return '';
+  const label=ref.catalog_label||ref.catalog||'Catalog';
+  return '<span class="pricing-catalog-badge">'+esc(costT('公开价目表 · '+label,'Catalog · '+label))+'</span>';
+}
+function pricingSyncToggleUi(){
+  const enabled=pricingSyncEnabled();
+  const popCb=document.getElementById('pop-pricing-sync');
+  const popSw=document.getElementById('pop-pricing-sync-sw');
+  const popLbl=document.getElementById('pop-pricing-sync-label');
+  const popSub=document.getElementById('pop-pricing-sync-sub');
+  if(popCb)popCb.checked=enabled;
+  if(popSw)popSw.classList.toggle('on',enabled);
+  if(popLbl)popLbl.textContent=costT('自动同步公开价目表','Auto-sync public catalog');
+  if(popSub)popSub.textContent=costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)');
+  const costCb=document.getElementById('cost-pricing-sync');
+  const costLbl=document.getElementById('cost-pricing-sync-label');
+  if(costCb)costCb.checked=enabled;
+  if(costLbl)costLbl.textContent=costT('发现未定价模型时自动同步公开价目表','Auto-sync public catalog when unpriced models appear');
+  const modalActions=document.getElementById('cost-pricing-actions');
+  const modalStatus=document.getElementById('cost-pricing-status');
+  if(modalActions){
+    if(pricingIsLive()){
+      modalActions.innerHTML='<button type="button" class="pricing-fetch-btn" id="cost-pricing-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>';
+    }else{
+      modalActions.innerHTML='<span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span>';
+    }
+  }
+  if(modalStatus){
+    const msg=pricingFormatStateText();
+    modalStatus.textContent=msg;
+    modalStatus.dataset.kind=pricingRefreshState.kind;
+  }
+}
+async function pricingFetchCatalog(options){
+  const opts=options||{};
+  if(!pricingIsLive())return {ok:false,error:'offline_snapshot'};
+  if(pricingRefreshInFlight)return {ok:false,error:'in_flight'};
+  pricingRefreshInFlight=true;
+  pricingRefreshState.kind='loading';
+  pricingRefreshState.text='';
+  pricingRefreshState.matchedCount=null;
+  pricingRefreshState.errorCode=null;
+  pricingSyncToggleUi();
+  if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
+  let result={ok:false,error:'fetch_failed'};
+  try{
+    const body=opts.force?JSON.stringify({force:true}):'{}';
+    const resp=await fetch('/api/pricing/refresh',{
+      method:'POST',
+      headers:{'X-Tokens-Request':'1','Content-Type':'application/json'},
+      body,
+    });
+    let payload=null;
+    try{payload=await resp.json();}catch(e){payload=null;}
+    if(resp.ok&&payload&&payload.ok===true){
+      result=payload;
+      pricingRefreshState.kind='ok';
+      pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
+      pricingRefreshState.errorCode=null;
+      if(typeof window.__liveRefreshPricingSnapshot==='function'){
+        await window.__liveRefreshPricingSnapshot();
+      }
+      costPriceRevision++;invalidateDerived();
+      if(costDraft)renderCostEditorList();
+      if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderLazy('cost',true);
+      if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+      if(!opts.auto)toast(pricingFormatStateText());
+    }else{
+      const code=(payload&&payload.error)||'fetch_failed';
+      result={ok:false,error:code,message:(payload&&payload.message)||''};
+      pricingRefreshState.errorCode=code;
+      pricingRefreshState.kind=code==='offline_disabled'?'offline':code==='cooldown'?'cooldown':'error';
+      pricingRefreshState.text=(payload&&payload.message)||'';
+    }
+  }catch(e){
+    pricingRefreshState.kind='error';
+    pricingRefreshState.errorCode='fetch_failed';
+    pricingRefreshState.text='';
+  }finally{
+    pricingRefreshInFlight=false;
+    pricingSyncToggleUi();
+    if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  }
+  return result;
+}
+function pricingMaybeAutoSync(pendingCount){
+  if(!pricingIsLive()||!pricingSyncEnabled()||!(pendingCount>0)||pricingRefreshInFlight)return false;
+  const now=Date.now();
+  if(pricingAutoSyncLastAt>0&&(now-pricingAutoSyncLastAt)<PRICING_SYNC_COOLDOWN_MS)return false;
+  pricingAutoSyncLastAt=now;
+  pricingFetchCatalog({auto:true});
+  return true;
+}
+window.__pricingUi={
+  isLive:pricingIsLive,
+  syncEnabled:pricingSyncEnabled,
+  setSyncEnabled:pricingSyncSetEnabled,
+  fetchCatalog:pricingFetchCatalog,
+  maybeAutoSync:pricingMaybeAutoSync,
+  offlineHintText:pricingOfflineHintText,
+  fetchBtnLabel:pricingFetchBtnLabel,
+  stateText:pricingFormatStateText,
+  getState:()=>Object.assign({inFlight:pricingRefreshInFlight},pricingRefreshState),
+  syncUi:pricingSyncToggleUi,
+};
 /* 唯一费用数学已抽到 cost_core.js（classic script 先于本文件加载，暴露 globalThis.CostCore）。
    本文件保留原函数名薄包装：签名、返回值与调用点不变；storage/memo/DOM/CSV/i18n 均留在此处。 */
 const COST_PARTS=CostCore.parts,COST_REFERENCE=CostCore.reference,COST_VERSION=CostCore.VERSION;
@@ -6018,7 +6184,7 @@ function costMoneyText(scaled,currency,precise){return CostCore.moneyText(scaled
 function costExactMoney(scaled){return CostCore.moneyExact(scaled);}
 function costModelKey(entry){return CostCore.modelKey(entry);}
 function costReferenceFor(model){return CostCore.referenceFor(model);}
-function costEffectivePrice(model,config){return CostCore.effectivePrice(model,config);}
+function costEffectivePrice(model,config,catalog){return CostCore.effectivePrice(model,config,catalog===undefined?DATA.pricing_catalog:catalog);}
 function costCacheSavings(view){return CostCore.cacheSavings(view);}
 const COST_CACHE_SAVINGS_COPY=Object.freeze({
   zh:{
@@ -6091,6 +6257,13 @@ const COST_TIER_EN = Object.freeze({
   'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
 });
 function costReferenceLabel(ref){
+  if(ref&&ref.fromCatalog){
+    const label=ref.catalog_label||ref.catalog||'Catalog';
+    const parts=[label];
+    if(ref.date)parts.push(ref.date);
+    if(ref.tier)parts.push(ref.tier);
+    return parts.join(' · ');
+  }
   let tier=ref.tier||'';
   if(dashboardLanguage==='en'){
     tier=COST_TIER_EN[tier]||(ref.vendor==='openai'?'Standard short-context tier ≤272K':ref.vendor==='deepseek'?'Peak-hour baseline; off-peak 50% discount':ref.vendor==='zai'?'Z.ai international USD reference; not domestic Zhipu pricing':tier);
@@ -7169,7 +7342,7 @@ function costComputeView(){
   const granRows=scopedGranRows();
   const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
   const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
-  const scope={days,models:effectiveActiveModelSet(),config:costPrices};
+  const scope={days,models:effectiveActiveModelSet(),config:costPrices,catalog:DATA.pricing_catalog};
   if(hasHiddenSources())scope.sources=visibleSourceSet();
   return CostCore.compute(DATA.cost,scope);
 }
@@ -7179,7 +7352,7 @@ function rawCostComputeView(){
   const granRows=rawScopedGranRows();
   const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
   const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
-  return CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices});
+  return CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices,catalog:DATA.pricing_catalog});
 }
 function costEntryStatus(e){
   if(e.hidden)return costT('隐藏 · 待定价','hidden · pending');
@@ -7193,7 +7366,7 @@ function costBarTitle(e,view){
     lines.push(costPartLabel(name)+': '+costGroup(e.partSums[c])+' tk × '+rate+' /M');
   });
   lines.push(costT('调用','calls')+': '+costGroup(e.calls)+' · '+costEntryStatus(e));
-  lines.push(e.reference?costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
+  lines.push(e.reference?(e.reference.fromCatalog?costT('公开价目表估算，非渠道实际扣费','Public catalog estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference)):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
   return lines.join('\n');
 }
 function costPendingItems(view){
@@ -7260,13 +7433,15 @@ function renderCostLedger(){
   const pendingListHtml=pendingOpen?'<div class="cost-pending-list" id="cost-pending-list" role="region" aria-label="'+esc(costT('待定价模型列表','Models pending pricing'))+'"><div class="cost-pending-head">'+esc(costT('待定价模型明细（按 Token 量降序）','Models pending pricing (sorted by tokens)'))+'</div><ul>'+pendingItems.map(({entry,tokens})=>'<li><span class="cost-pending-model">'+esc(entry.model.model)+'</span> · <span class="cost-pending-source">'+esc(costSourceLabel(entry.model.source))+'</span> · <b class="cost-pending-tokens">'+costGroup(tokens)+' tokens</b></li>').join('')+'</ul></div>':'';
   const notice=costStorageNoticeText();
   const cacheSavingsHtml=costCacheSavingsHtml(view);
-  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div>'+cacheSavingsHtml+'<div class="cost-chips">'+chipsHtml+'</div>'+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
+  const pricingPromptHtml=view.pendingCount>0?(pricingIsLive()?'<div class="cost-pricing-prompt"><button type="button" class="pricing-fetch-btn" id="cost-ledger-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>'+(pricingFormatStateText()?'<span class="cost-ed-pricing-status" data-kind="'+esc(pricingRefreshState.kind)+'">'+esc(pricingFormatStateText())+'</span>':'')+'</div>':'<div class="cost-pricing-prompt"><span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span></div>'):'';
+  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div>'+cacheSavingsHtml+'<div class="cost-chips">'+chipsHtml+'</div>'+pricingPromptHtml+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
   const bars=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
     const width=e.fullPriced&&view.maxCost>0n?Number(e.costScaled*10000n/view.maxCost)/100:0;
     const amount=e.fullPriced?esc(costMoneyText(e.costScaled,view.currency)):esc(costEntryStatus(e));
     const srcLabel=costSourceLabel(e.model.source);
-    return '<div class="cost-bar-row'+(e.fullPriced?'':' is-pending')+'" tabindex="0" role="img" title="'+esc(costBarTitle(e,view))+'"><span class="cost-bar-name"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-bar-model">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small></span><span class="cost-bar-track"><span class="cost-bar-fill" style="width:'+width.toFixed(2)+'%;background:'+color+'"></span></span><span class="cost-bar-amt">'+amount+'</span></div>';
+    const catBadge=e.fullPriced&&e.reference&&e.reference.fromCatalog?pricingCatalogBadgeHtml(e.reference):'';
+    return '<div class="cost-bar-row'+(e.fullPriced?'':' is-pending')+'" tabindex="0" role="img" title="'+esc(costBarTitle(e,view))+'"><span class="cost-bar-name"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-bar-model">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small>'+catBadge+'</span><span class="cost-bar-track"><span class="cost-bar-fill" style="width:'+width.toFixed(2)+'%;background:'+color+'"></span></span><span class="cost-bar-amt">'+amount+'</span></div>';
   }).join('');
   const barsHtml='<div class="cost-bars"><div class="cost-bars-head">'+costT('模型费用（每模型横条，固定 identity 色）','Model costs (bars use fixed identity colors)')+'</div>'+(view.entries.length?bars:'<div class="cost-empty-inline">'+costT('当前筛选下没有计价用量。','No priceable usage under the current filters.')+'</div>')+'<div class="dest-pager cost-pager" id="cost-pager"></div></div>';
   const referenceEnabled=costPrices.reference&&view.currency==='USD';
@@ -7279,14 +7454,17 @@ function renderCostLedger(){
   host.innerHTML='<div class="cost-hero-row">'+heroHtml+barsHtml+'</div>'+footHtml;
   const pendingToggle=document.getElementById('cost-pending-toggle');
   if(pendingToggle)pendingToggle.addEventListener('click',()=>{costState.pendingOpen=!costState.pendingOpen;renderCostLedger();document.getElementById('cost-pending-toggle')?.focus();});
+  const ledgerFetchBtn=document.getElementById('cost-ledger-fetch-btn');
+  if(ledgerFetchBtn)ledgerFetchBtn.addEventListener('click',()=>pricingFetchCatalog({force:true}));
   renderCostPagerInto(document.getElementById('cost-pager'),costState.page,pageCount,step=>{costState.page=Math.max(0,Math.min(costState.page+step,pageCount-1));renderCostLedger();},view.entries.length);
   const head=document.getElementById('cost-table-head'),bodyEl=document.getElementById('cost-table-body');
   if(head)head.innerHTML='<tr><th>'+costT('模型','Model')+'</th><th>'+costT('日志来源','source')+'</th>'+COST_PARTS.map(p=>'<th>'+costPartLabel(p)+'</th>').join('')+'<th>'+costT('调用','Calls')+'</th><th>'+costT('费用（更多小数）','Cost (more decimals)')+'</th><th>'+costT('状态','Status')+'</th></tr>';
   if(bodyEl)bodyEl.innerHTML=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
     const srcLabel=costSourceLabel(e.model.source);
+    const catBadge=e.fullPriced&&e.reference&&e.reference.fromCatalog?pricingCatalogBadgeHtml(e.reference):'';
     const parts=COST_PARTS.map((p,c)=>'<td class="num">'+(e.partSums[c]>0n?costGroup(e.partSums[c]):'—')+'</td>').join('');
-    return '<tr><td><span class="cost-table-model"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-table-model-name">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small></span></td><td>'+esc(srcLabel)+'</td>'+parts+'<td class="num">'+costGroup(e.calls)+'</td><td class="num">'+(e.fullPriced?esc(costMoneyText(e.costScaled,view.currency,true)):esc(costEntryStatus(e)))+'</td><td>'+esc(costEntryStatus(e))+'</td></tr>';
+    return '<tr><td><span class="cost-table-model"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-table-model-name">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small>'+catBadge+'</span></td><td>'+esc(srcLabel)+'</td>'+parts+'<td class="num">'+costGroup(e.calls)+'</td><td class="num">'+(e.fullPriced?esc(costMoneyText(e.costScaled,view.currency,true)):esc(costEntryStatus(e)))+'</td><td>'+esc(costEntryStatus(e))+'</td></tr>';
   }).join('');
   const costDetails=document.getElementById('cost-details');
   if(costDetails){const summary=costDetails.querySelector('summary');
@@ -7345,7 +7523,8 @@ function costDraftHasRates(){
 }
 /* 恢复官方参考：仅 draft 为 USD 且 reference 开、模型非 hidden、命中参考、该 source/model 存在用户覆盖（全空/显式零/仅备注均算）时可见 */
 function costDraftReferenceActive(){return !!costDraft&&costDraft.currency==='USD'&&costDraft.reference===true;}
-function costRestoreAvailable(m,key){return costDraftReferenceActive()&&!m.hidden&&costReferenceFor(m)&&Object.prototype.hasOwnProperty.call(costDraft.prices,key)?true:false;}
+function costEditorRefFor(m){return costReferenceFor(m)||CostCore.catalogFor(m,DATA.pricing_catalog);}
+function costRestoreAvailable(m,key){return costDraftReferenceActive()&&!m.hidden&&costEditorRefFor(m)&&Object.prototype.hasOwnProperty.call(costDraft.prices,key)?true:false;}
 function costRowModelByKey(key){const hit=costEditorModels().find(({m})=>costModelKey(m)===key);return hit?hit.m:null;}
 function costSelectorForKey(selector,key){return '#cost-editor-list '+selector+'[data-cost-key="'+(window.CSS&&CSS.escape?CSS.escape(key):key.replace(/"/g,'\\"'))+'"]';}
 function costFocusRowRate(key){
@@ -7367,18 +7546,23 @@ function renderCostEditorList(){
   list.innerHTML=slice.length?slice.map(({m})=>{
     const key=costModelKey(m);
     const entry=costDraft.prices[key]||{rates:['','','','',''],note:''};
-    const reference=costReferenceFor(m),effective=costEffectivePrice(m,costDraft);
+    const reference=costEditorRefFor(m),effective=costEffectivePrice(m,costDraft,DATA.pricing_catalog);
+    const hasCustom=Object.prototype.hasOwnProperty.call(costDraft.prices,key);
+    const isCatalogRef=!!(reference&&reference.fromCatalog);
     const canRestore=costRestoreAvailable(m,key);
-    const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(costT('恢复官方参考','Restore official reference'))+'</button>';
+    const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(isCatalogRef?costT('恢复公开价目表','Restore catalog price'):costT('恢复官方参考','Restore official reference'))+'</button>';
+    const suggestion=(!m.hidden&&!reference&&!hasCustom)?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+    const suggestBtn=suggestion?'<button type="button" class="ghostbtn cost-ed-suggest-btn" data-cost-suggest="'+esc(key)+'" data-cost-suggest-target="'+esc(suggestion.target)+'">'+esc(costT('套用相似价 ('+suggestion.target+')','Apply similar ('+suggestion.target+')'))+'</button>':'';
     const restoreConfirm=costPendingRestoreKey===key?'<div class="cost-confirm cost-ed-restore-confirm" role="group" aria-label="'+esc(costT('确认恢复官方参考','Confirm reference restore'))+'"><span>'+esc(costT('确认恢复官方参考？将删除该模型的手填单价与备注（仅此条，其他模型不变）；保存后生效，取消无损。','Restore the official reference? This deletes the custom rates and note for this model only; other models stay unchanged. Applies on save; cancelling is lossless.'))+'</span><div><button type="button" class="ghostbtn strong" data-cost-restore-ok="'+esc(key)+'">'+esc(costT('删除并恢复','Delete and restore'))+'</button> <button type="button" class="ghostbtn" data-cost-restore-cancel="'+esc(key)+'">'+esc(costT('取消','Cancel'))+'</button></div></div>':'';
-    const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(costT('只读官方参考（USD／M）','Read-only official reference (USD / M)')+' · '+costReferenceLabel(reference))+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
+    const refKindLabel=isCatalogRef?costT('只读公开价目表（USD／M）','Read-only public catalog (USD / M)'):costT('只读官方参考（USD／M）','Read-only official reference (USD / M)');
+    const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(refKindLabel+' · '+costReferenceLabel(reference))+(isCatalogRef?' '+pricingCatalogBadgeHtml(reference):'')+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
     const disabled=m.hidden?' disabled':'';
     const hint=m.hidden?'<div class="cost-ed-hint">'+costT('匿名快照隐藏了原始模型名，不能定价；只能显示为待定价。','The anonymized snapshot hides the original model name; it can only stay pending, never priced.')+'</div>':'';
     const inputs=COST_PARTS.map((p,c)=>{
       const value=entry.rates[c]||'',invalid=!costParseRate(value).ok;
       return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+costT('待定价','pending')+'"'+disabled+'></label>';
     }).join('');
-    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
+    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
   }).join(''):'<div class="cost-empty-inline">'+(costEditorQuery.trim()?costT('没有匹配的模型；可清除搜索查看全部。','No matching models; clear search to show all.'):costT('没有可配置的模型。','No configurable models.'))+'</div>';
   renderCostPagerInto(document.getElementById('cost-editor-pager'),costState.editorPage,pageCount,step=>{costState.editorPage=Math.max(0,Math.min(costState.editorPage+step,pageCount-1));renderCostEditorList();},models.length);
 }
@@ -7391,6 +7575,7 @@ function openCostEditor(){
   select.value=costDraft.currency;
   document.getElementById('cost-reference').checked=costDraft.reference&&costDraft.currency==='USD';
   document.getElementById('cost-currency-confirm').hidden=true;
+  pricingSyncToggleUi();
   renderCostEditorList();
   const status=document.getElementById('cost-editor-status');
   if(status)status.textContent=costStorageNoticeText();
@@ -7546,8 +7731,38 @@ function costSaveDraft(){
     input.setAttribute('aria-invalid',parsed.ok?'false':'true');
   });
   // 恢复官方参考：点击→行内 inline 确认（不叠加新 modal）；确认仅删该条 draft 覆盖，取消无损；期间保存受阻
+  const popSync=document.getElementById('pop-pricing-sync');
+  if(popSync)popSync.addEventListener('change',()=>{
+    pricingSyncSetEnabled(popSync.checked);
+    if(popSync.checked&&typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
+  const costSync=document.getElementById('cost-pricing-sync');
+  if(costSync)costSync.addEventListener('change',()=>{
+    pricingSyncSetEnabled(costSync.checked);
+    if(costSync.checked&&typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
+  const pricingBar=document.getElementById('cost-pricing-bar');
+  if(pricingBar)pricingBar.addEventListener('click',e=>{
+    const btn=e.target.closest('button[data-pricing-refresh]');
+    if(btn&&!btn.disabled)pricingFetchCatalog({force:true});
+  });
+  pricingSyncToggleUi();
   if(list)list.addEventListener('click',e=>{
     if(!costDraft)return;
+    const suggestBtn=e.target.closest('button[data-cost-suggest]');
+    if(suggestBtn){
+      const key=suggestBtn.dataset.costSuggest;
+      const m=costRowModelByKey(key);
+      const suggestion=m?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+      if(suggestion){
+        costDraft.prices[key]={rates:suggestion.rates.slice(),note:(costDraft.prices[key]&&costDraft.prices[key].note)||''};
+        renderCostEditorList();
+        costFocusRowRate(key);
+        const status=document.getElementById('cost-editor-status');
+        if(status)status.textContent=costT('已将相似模型 '+suggestion.target+' 的参考单价填入草稿；请核对后点击「保存并生效」。','Filled draft rates from similar model '+suggestion.target+'; review and click Save and apply.');
+      }
+      return;
+    }
     const restoreBtn=e.target.closest('button[data-cost-restore]');
     if(restoreBtn&&!restoreBtn.hidden){
       const key=restoreBtn.dataset.costRestore;
@@ -7583,6 +7798,7 @@ function costSaveDraft(){
   });
   // 语言切换后重渲染账本/编辑器，保证动态字符串即时双语
   new MutationObserver(()=>{
+    pricingSyncToggleUi();
     if(lazyState.cost&&(lazyState.cost.rendered||lazyState.cost.visible))renderLazy('cost',true);
     if(costDraft)renderCostEditorList();
   }).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});

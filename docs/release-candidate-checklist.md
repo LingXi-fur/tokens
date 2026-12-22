@@ -10,7 +10,7 @@
 
 ## 源码白名单暂存区（clean staging）：
 
-- [ ] 从干净的候选提交构建。用受控清单逐项比较源码与包内全部 `src/tokens_cli` 模块，包含 `card.py` 和 `setup_cli.py`。
+- [ ] 从干净的候选提交构建。用受控清单逐项比较源码与包内全部 `src/tokens_cli` 模块，包含 `card.py`、`setup_cli.py` 和 `pricing_catalog.py`。
 - [ ] 核对内联资产 `bento_main.js`, `budget_core.js`, `calendar_core.js`, `cost_core.js`, `credit_core.js`, `dashboard.css`, `dashboard.js`, `insight_core.js`, `period_core.js`, `subscription_core.js`, `template.html`, `terrain_core.js`。
 - [ ] 按 `MANIFEST.in` 验证源码发行包。排除测试、开发工具、本机配置、未跟踪文件和日志。拒绝绝对路径、越界路径、符号链接及敏感内容。
 
@@ -18,7 +18,7 @@
 
 - [ ] 先在独立环境备齐 `setuptools>=77`、`wheel`、`build`、`twine`，并按锁文件安装浏览器测试依赖。构建和安装检查使用隔离 HOME 与临时目录。
 - [ ] 运行 `python -m build --no-isolation`、`python -m twine check --strict dist/*`，核对两个包的 SHA256SUMS。用新环境分别从 wheel 和 sdist 安装，确认入口和资产一致。
-- [ ] 用合成数据检查 `tokens demo`、`tokens card --demo`、`tokens setup claude-statusline --dry-run`。不修改真实配置。
+- [ ] 用合成数据检查 `tokens demo`、`tokens card --demo`、`tokens setup claude-statusline --dry-run`、`tokens pricing status`。不修改真实配置。
 - [ ] 在 UTC 与 Asia/Shanghai 分别运行全量测试。核对 Linux、macOS、Windows、各 Python 版本和浏览器 CI。失败、取消或未执行的任务应单列。
 - [ ] 验证手机和桌面中英文入口、复制链接、安装页、离线演示。确认示例金额为估算值，公开图片仅含合成数据。
 - [ ] 正式发布前复核标签对应的提交、GitHub Release 草稿及附件，不从本机候选包推断已上线。
