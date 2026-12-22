@@ -21,14 +21,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_TESTS = (
+    "tests.test_card",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",
     "tests.test_quota", "tests.test_readers", "tests.test_hermetic_guard",
     "tests.test_finite_tokens",
     "tests.test_sources", "tests.test_antigravity_usage",
     "tests.test_claude_json", "tests.test_codex_usage", "tests.test_collection_integrity",
-    "tests.test_large_claude_logs", "tests.test_dashboard_range", "tests.test_budget_core", "tests.test_period_core", "tests.test_opencode_reader",
+    "tests.test_large_claude_logs", "tests.test_dashboard_range", "tests.test_budget_core", "tests.test_credit_core", "tests.test_subscription_core", "tests.test_period_core", "tests.test_opencode_reader",
     "tests.test_insight_core",
     "tests.test_dashboard_budget.BudgetIntegrationContracts",
+    "tests.test_dashboard_credits.CreditIntegrationContracts",
+    "tests.test_dashboard_subscriptions.SubscriptionIntegrationContracts",
     "tests.test_cost_core", "tests.test_cost_payload",
     "tests.test_cost_end_to_end.PipelineTests", "tests.test_dashboard",
     "tests.test_dashboard_exports", "tests.test_dashboard_model_colors",
@@ -39,14 +42,32 @@ LOGIC_TESTS = (
     "tests.test_outcomes", "tests.test_tasks",
     "tests.test_release_contracts", "tests.test_report_term_sorting",
     "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle",
+    "tests.test_audit_opencode",
+    "tests.test_json_contracts",
+    "tests.test_compare_outputs",
+    "tests.test_cross_platform_paths",
+    "tests.test_crossplatform_paths",
+    "tests.test_privacy_canary",
+    "tests.test_i18n_parity.PythonI18nParityTests",
+    "tests.test_dashboard_mountain.TerrainCorePureTests",
+    "tests.test_pricing_catalog",
+    "tests.test_pricing_ui.PricingCorePureTests",
+    "tests.test_setup",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
     "tests.test_dashboard_live_runtime", "tests.test_dashboard_cost",
     "tests.test_dashboard_cost_actions",
     "tests.test_dashboard_insights_runtime",
+    "tests.test_dashboard_source_visibility",
     "tests.test_dashboard_budget.DashboardBudgetTests",
+    "tests.test_dashboard_credits.DashboardCreditsTests",
+    "tests.test_dashboard_subscriptions.DashboardSubscriptionsTests",
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
+    "tests.test_i18n_parity.DashboardI18nParityTests",
+    "tests.test_dashboard_bento_redesign",
+    "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
+    "tests.test_pricing_ui.PricingUiBrowserTests",
 )
 TIMEOUTS = {"logic": 900, "browser": 1800}
 # Tests that can only run on one platform. Skipping them elsewhere is expected

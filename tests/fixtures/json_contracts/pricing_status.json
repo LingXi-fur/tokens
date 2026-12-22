@@ -1,0 +1,8 @@
+{
+  "exists": "boolean",
+  "path": "string",
+  "updated_at": "string|null",
+  "sources": ["string"],
+  "total_count": "integer",
+  "offline": "boolean"
+}

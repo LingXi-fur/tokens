@@ -1,0 +1,14 @@
+{
+  "has_snapshot": "boolean",
+  "day": "string",
+  "timezone": "string",
+  "cost_usd": "number|null",
+  "tokens": "integer",
+  "top_source": "string",
+  "top_source_label": "string",
+  "top_share": "number",
+  "unpriced_share": "number",
+  "delta_pct": "number",
+  "baseline_days": "integer",
+  "generated_at": "string"
+}

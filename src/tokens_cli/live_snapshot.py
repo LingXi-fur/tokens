@@ -28,8 +28,8 @@ _DIRFD_CAPABLE = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_f
 _CODE_MAX_BYTES = 8 * 1024 * 1024
 _CODE_FILES = tuple(os.path.join(os.path.dirname(__file__), name) for name in (
     "config.py", "sources.py", "readers.py", "_claude_json.py", "codex_usage.py",
-    "aggregate.py", "quota.py", "dashboard_payload.py", "dashboard_wire.py",
-    "live_snapshot.py",
+    "antigravity_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
+    "dashboard_wire.py", "live_snapshot.py",
 ))
 _ALLOWED_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
 _PAYLOAD_KEYS = frozenset((
@@ -38,7 +38,7 @@ _PAYLOAD_KEYS = frozenset((
     "day_details", "block", "top_cwds", "session_series", "session_context",
     "n_cwds", "n_sessions", "max_turns", "provenance", "achievement_stats",
     "achievement_daily", "reuse", "day", "week", "month", "cost",
-    "request_models", "source_labels", "outcomes", "quota",
+    "request_models", "source_labels", "outcomes", "quota", "pricing_catalog",
 ))
 _REF = re.compile(r"(?:0|[1-9a-z][0-9a-z]*)\Z")
 _TOP_SESSION_CONTEXT = frozenset(("p", "pm", "s", "d0", "d1"))
@@ -479,7 +479,7 @@ _VALUE_FIELDS = (
     "surviving", "pending_added", "rework_tax", "retained_per_dollar",
     "low_sample",
 )
-_OUTCOMES_MODEL = frozenset(("model",) + _VALUE_FIELDS)
+_OUTCOMES_MODEL = frozenset(("model", "aliases") + _VALUE_FIELDS)
 _OUTCOMES_SOURCE = frozenset(("source",) + _VALUE_FIELDS)
 _OUTCOMES_NO_COMMIT = frozenset((
     "session", "project", "repo", "cost", "tokens", "duration_min",
@@ -488,6 +488,7 @@ _OUTCOMES_NO_REPO = frozenset(_OUTCOMES_NO_COMMIT - {"repo"})
 
 
 _QUOTA_TOP = frozenset(("generated_at", "timezone", "codex", "claude"))
+_QUOTA_TOP_WITH_ENTRIES = _QUOTA_TOP | {"entries"}
 _QUOTA_CODEX = frozenset((
     "plan", "limit", "window", "window_minutes", "used_percent", "resets_at",
     "observed_at", "status", "velocity_per_hour", "projection",
@@ -496,6 +497,13 @@ _QUOTA_CLAUDE = frozenset((
     "safe_windows", "basis", "used_percent", "capacity_tokens", "window_start",
     "window_end", "velocity_per_hour", "has_hit", "window_too_new", "projection",
 ))
+_QUOTA_CLAUDE_OPTIONAL = frozenset(("window_minutes", "observed_at", "status"))
+_QUOTA_ENTRY = frozenset((
+    "source", "group", "window", "window_minutes", "used_percent", "resets_at",
+    "signal", "status", "observed_at", "reason",
+))
+_QUOTA_SIGNALS = frozenset(("official", "estimate", "event", "none"))
+_QUOTA_ENTRY_STATUS = frozenset(("current", "expired", "hit", "unavailable"))
 _QUOTA_PROJECTION = frozenset(("status", "projected_at"))
 _QUOTA_STATUS = frozenset((
     "hit", "safe", "flat", "insufficient", "expired", "past_floor",
@@ -519,13 +527,32 @@ def _quota_projection(value):
     _optional_time(value["projected_at"])
 
 
+def _quota_entry_shape(row, sources):
+    _require(type(row) is dict and set(row) == _QUOTA_ENTRY)
+    _require(row["source"] in _ALLOWED_SOURCES and row["source"] in sources)
+    _require(row["group"] is None
+             or (type(row["group"]) is str and 0 < len(row["group"]) <= 128))
+    _require(row["window"] is None
+             or (type(row["window"]) is str and 0 < len(row["window"]) <= 16))
+    _require(row["window_minutes"] is None
+             or (type(row["window_minutes"]) is int and row["window_minutes"] > 0))
+    _require(_optional_number(row["used_percent"]))
+    _optional_time(row["resets_at"])
+    _optional_time(row["observed_at"])
+    _require(row["signal"] in _QUOTA_SIGNALS)
+    _require(row["status"] in _QUOTA_ENTRY_STATUS)
+    _require(row["reason"] is None
+             or (type(row["reason"]) is str and 0 < len(row["reason"]) <= 64))
+
+
 def _quota_shape(quota, sources, tz):
     """Whitelist the quota HUD block; no paths, ids, or message bodies."""
     if quota is None:
         # Null is valid whenever neither source has data (the ordinary case
         # for an empty/hermetic scan), regardless of which sources are selected.
         return
-    _require(type(quota) is dict and set(quota) == _QUOTA_TOP)
+    _require(type(quota) is dict
+             and set(quota) in (_QUOTA_TOP, _QUOTA_TOP_WITH_ENTRIES))
     _checked_at(quota["generated_at"])
     _require(quota["timezone"] == tz["name"])
     _require(type(quota["codex"]) is list)
@@ -546,7 +573,9 @@ def _quota_shape(quota, sources, tz):
     claude = quota["claude"]
     _require("claude" in sources or claude is None)
     if claude is not None:
-        _require(type(claude) is dict and set(claude) == _QUOTA_CLAUDE)
+        _require(type(claude) is dict)
+        claude_keys = set(claude)
+        _require(_QUOTA_CLAUDE <= claude_keys <= (_QUOTA_CLAUDE | _QUOTA_CLAUDE_OPTIONAL))
         _require(type(claude["safe_windows"]) is int and claude["safe_windows"] >= 0)
         _require(claude["basis"] is None
                  or (type(claude["basis"]) is str and 0 < len(claude["basis"]) <= 32))
@@ -554,10 +583,23 @@ def _quota_shape(quota, sources, tz):
             _require(_optional_number(claude[key]))
         for key in ("window_start", "window_end"):
             _optional_time(claude[key])
+        if "window_minutes" in claude:
+            _require(claude["window_minutes"] is None
+                     or (type(claude["window_minutes"]) is int and claude["window_minutes"] > 0))
+        if "observed_at" in claude:
+            _optional_time(claude["observed_at"])
+        if "status" in claude:
+            _require(claude["status"] in ("current", "expired"))
         _require(type(claude["has_hit"]) is bool)
         _require(type(claude["window_too_new"]) is bool)
         _quota_projection(claude["projection"])
-    _require(bool(quota["codex"]) or claude is not None)
+    entries = quota.get("entries")
+    if entries is not None:
+        _require(type(entries) is list and len(entries) <= 64)
+        for row in entries:
+            _quota_entry_shape(row, sources)
+    has_entry_signal = bool(entries and any(row["signal"] != "none" for row in entries))
+    _require(bool(quota["codex"]) or claude is not None or has_entry_signal)
 
 
 _TASKS_TOP = frozenset((
@@ -664,8 +706,13 @@ def _outcomes_shape(outcomes):
             _require(type(row) is dict and set(row) == row_shape)
             _require(type(row[label]) is str and 0 < len(row[label]) <= 4096)
             _require(type(row["low_sample"]) is bool)
+            if key == "models":
+                aliases = row["aliases"]
+                _require(type(aliases) is list and len(aliases) <= 64)
+                _require(all(type(name) is str and 0 < len(name) <= 4096
+                             for name in aliases))
             for field, value in row.items():
-                if field not in (label, "low_sample"):
+                if field not in (label, "low_sample", "aliases"):
                     _require(type(value) in (int, float) and value >= 0)
     for row in outcomes["no_commit_sessions"]:
         _require(type(row) is dict and set(row) == _OUTCOMES_NO_COMMIT)
@@ -739,6 +786,18 @@ def _validate_payload(payload, sources, since, until, tz):
     _outcomes_shape(payload["outcomes"])
     _tasks_shape(payload["outcomes"]["tasks"])
     _quota_shape(payload["quota"], sources, tz)
+    if "pricing_catalog" in payload and payload["pricing_catalog"] is not None:
+        cat = payload["pricing_catalog"]
+        _require(type(cat) is dict and set(cat) == {"updated_at", "prices"})
+        _require(type(cat["updated_at"]) is str and len(cat["updated_at"]) <= 40)
+        _require(type(cat["prices"]) is dict and len(cat["prices"]) <= 4000)
+        for model_name, spec in cat["prices"].items():
+            _require(type(model_name) is str and bool(model_name) and len(model_name) <= 256)
+            _require(type(spec) is dict and set(spec) == {
+                "vendor", "rates", "catalog", "catalog_label", "date", "tier",
+            })
+            _require(type(spec["rates"]) is list and len(spec["rates"]) == 5
+                     and all(type(v) is str for v in spec["rates"]))
     provenance_sources = payload["provenance"].get("sources")
     achievement_sources = payload["achievement_stats"].get("source_totals")
     _require(type(provenance_sources) is dict and set(provenance_sources) <= set(sources))
@@ -957,13 +1016,18 @@ class SnapshotStore:
     def _fingerprint(self):
         tz = _timezone()
         _require(tz is not None)
+        roots = {name: os.path.abspath(os.fspath(getattr(config, name))) for name in (
+            "CLAUDE_PROJECTS", "GEMINI_TMP", "CODEX_SESSIONS", "CODEX_ARCHIVED_SESSIONS",
+            "OPENCODE_DB",
+        )}
+        roots["ANTIGRAVITY_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["antigravity"])
+        ]
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,
             "timezone": tz,
-            "roots": {name: os.path.abspath(os.fspath(getattr(config, name))) for name in (
-                "CLAUDE_PROJECTS", "GEMINI_TMP", "CODEX_SESSIONS", "CODEX_ARCHIVED_SESSIONS",
-                "OPENCODE_DB",
-            )},
+            "roots": roots,
             "router": _path_signature(config.CCR_ROUTER_FILE),
             "title_sidecar": _path_signature(config.SESSION_SUMMARY_FILE),
             "schemas": [STORAGE_SCHEMA, dashboard_wire.WIRE_VERSION,

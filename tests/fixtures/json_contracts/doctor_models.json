@@ -1,0 +1,51 @@
+{
+  "timezone": "string",
+  "since": "null",
+  "until": "null",
+  "sources": [
+    "string"
+  ],
+  "router": {
+    "path": "string",
+    "exists": "boolean",
+    "rules": []
+  },
+  "totals": {
+    "groups": "integer",
+    "records": "integer",
+    "tokens": "integer"
+  },
+  "source_totals": {
+    "claude": {
+      "groups": "integer",
+      "records": "integer",
+      "tokens": "integer"
+    },
+    "opencode": {
+      "groups": "integer",
+      "records": "integer",
+      "tokens": "integer"
+    }
+  },
+  "groups": [
+    {
+      "source": "string",
+      "request": "string",
+      "model": "string",
+      "basis": "string",
+      "records": "integer",
+      "tokens": "integer",
+      "first": "string",
+      "last": "string"
+    }
+  ],
+  "opencode_health": {
+    "path": "string",
+    "exists": "boolean",
+    "status": "string",
+    "assistant_messages": "integer",
+    "invalid_json": "integer",
+    "no_tokens": "integer",
+    "records": "integer"
+  }
+}

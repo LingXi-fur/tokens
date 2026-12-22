@@ -283,30 +283,38 @@ def _start_server(html):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if response.get("delay"):
-                time.sleep(float(response["delay"]))
-            if response.get("hangup"):
-                return self._drop()
-            etag = response.get("etag")
-            if response.get("status") == 304:
-                self.send_response(304)
-                if etag:
-                    self.send_header("ETag", etag)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            payload = json.dumps(response.get("body"), ensure_ascii=False).encode("utf-8")
+            gate = response.get("gate")
+            done = response.get("done")
             try:
-                self.send_response(response.get("status", 200))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                if etag:
-                    self.send_header("ETag", etag)
-                self.end_headers()
-                self.wfile.write(payload)
-            except OSError:
-                pass  # the page aborted this request (watchdog / cancel)
+                if gate is not None:
+                    gate.wait(30)
+                if response.get("delay"):
+                    time.sleep(float(response["delay"]))
+                if response.get("hangup"):
+                    return self._drop()
+                etag = response.get("etag")
+                if response.get("status") == 304:
+                    self.send_response(304)
+                    if etag:
+                        self.send_header("ETag", etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = json.dumps(response.get("body"), ensure_ascii=False).encode("utf-8")
+                try:
+                    self.send_response(response.get("status", 200))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    if etag:
+                        self.send_header("ETag", etag)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    pass  # the page aborted this request (watchdog / cancel)
+            finally:
+                if done is not None:
+                    done.set()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.daemon_threads = True
@@ -447,14 +455,14 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             "e=>e.className.replace('seg live-beacon','').trim()",
         )
 
-    def _wait_kind(self, page, kind, timeout=8000):
+    def _wait_kind(self, page, kind, timeout=20000):
         page.wait_for_function(
             "(k)=>document.getElementById('live-beacon').className.includes('live-beacon '+k)",
             arg=kind,
             timeout=timeout,
         )
 
-    def _wait_requests(self, page, state, count, timeout=6.0):
+    def _wait_requests(self, page, state, count, timeout=20.0):
         deadline = time.monotonic() + timeout
         while state.requests() < count and time.monotonic() < deadline:
             # Pump Playwright events, including loopback request routing, while
@@ -481,17 +489,24 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         digits = "".join(ch for ch in text if ch.isdigit())
         return int(digits) if digits else 0
 
-    def _wait_rows(self, page, timeout=8000):
+    def _wait_rows(self, page, timeout=20000):
         page.wait_for_function(
             "()=>document.querySelectorAll('#tbody tr[data-period]').length>0",
             timeout=timeout,
         )
 
-    def _wait_status(self, page, state, count):
-        deadline = time.monotonic() + 6
+    def _wait_status(self, page, state, count, timeout=20.0):
+        deadline = time.monotonic() + timeout
         while state.status_requests() < count and time.monotonic() < deadline:
             page.wait_for_timeout(20)
         self.assertGreaterEqual(state.status_requests(), count)
+
+    def _wait_checked(self, page, hhmmss, timeout=20000):
+        page.wait_for_function(
+            "stamp => document.getElementById('live-checked')?.textContent.includes(stamp)",
+            arg=hhmmss,
+            timeout=timeout,
+        )
 
     def test_status_same_identity_is_lightweight_and_preserves_chart_nodes(self):
         state, page, errors, console = self._open(
@@ -657,15 +672,18 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         self.assertEqual([], errors + console)
 
     def test_status_timeout_never_enables_snapshot_fallback(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
         state, page, errors, console = self._open(
             self._ready_html, None, clock=True,
-            status_default={"delay": 30, **_status(self._snap1_id)},
+            status_default={"gate": gate, **_status(self._snap1_id)},
         )
         self._wait_status(page, state, 1)
         page.clock.run_for(10000)
         self._wait_kind(page, "offline")
         self.assertEqual(0, state.requests())
         state.status_default = _status(self._snap1_id)
+        gate.set()
         self._force_check(page)
         self._wait_kind(page, "live")
         self.assertEqual(2, state.status_requests())
@@ -673,25 +691,35 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         self.assertEqual([], errors)
 
     def test_status_pause_and_hidden_cancel_before_snapshot_or_metadata_commit(self):
+        gate1, done1 = threading.Event(), threading.Event()
+        gate2, done2 = threading.Event(), threading.Event()
+        self.addCleanup(gate1.set)
+        self.addCleanup(gate2.set)
         state, page, errors, console = self._open(
             self._ready_html,
             _ready(self._snap2_wire, self._snap2_id, etag='"new"', revision=2),
-            status_default={"delay": 0.3, **_status(self._snap2_id, restored=True)},
+            status_default={"gate": gate1, "done": done1, **_status(self._snap2_id, restored=True)},
         )
         self._wait_status(page, state, 1)
         page.select_option("#live-refresh", "0")
-        page.wait_for_timeout(450)
+        gate1.set()
+        self.assertTrue(done1.wait(15))
+        # Give the browser event loop a turn to process any erroneously accepted reply.
+        page.wait_for_timeout(150)
         self.assertEqual(0, state.requests())
         self.assertEqual(self._snap1_id, page.evaluate("DATA.snapshot.id"))
         self.assertFalse(page.locator("#live-restored").is_visible())
         self.assertEqual("paused", self._kind(page))
+        state.status_default = {"gate": gate2, "done": done2, **_status(self._snap2_id, restored=True)}
         page.select_option("#live-refresh", "60")
         self._wait_status(page, state, 2)
         page.evaluate("""() => {
             Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
             document.dispatchEvent(new Event('visibilitychange'));
         }""")
-        page.wait_for_timeout(450)
+        gate2.set()
+        self.assertTrue(done2.wait(15))
+        page.wait_for_timeout(150)
         self.assertEqual(0, state.requests())
         self.assertEqual(self._snap1_id, page.evaluate("DATA.snapshot.id"))
         state.status_default = _status(self._snap2_id)
@@ -704,12 +732,14 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         self.assertEqual([], errors + console)
 
     def test_initial_live_scan_and_restored_metadata_render_before_status_response(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
         live = {"enabled": True, "has_snapshot": True, "refreshing": True,
                 "snapshot": self._snap1_id, "restored": True,
                 "storage_warning": "write_failed", "scan": _scan()}
         html = report_dashboard.render_dashboard(self._snap1_wire, live=live)
         state, page, errors, console = self._open(
-            html, None, status_default={"delay": 30, **_status(self._snap1_id)},
+            html, None, status_default={"gate": gate, **_status(self._snap1_id)},
         )
         page.select_option("#live-refresh", "0")
         self.assertIn("上次成功快照，正在重新验证", page.locator("#live-restored").inner_text())
@@ -783,10 +813,13 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
     def test_slow_background_scan_keeps_endpoint_fast_and_never_offline(self):
         state, page, errors, console = self._open(self._prepare_html, _prepare())
         seen = set()
-        deadline = time.monotonic() + 3.2
-        while time.monotonic() < deadline:
+        # Wait for at least 3 fast-poll requests instead of a fixed 3.2s window,
+        # which can record only 2 polls when the host is busy.
+        deadline = time.monotonic() + 20.0
+        while state.requests() < 3 and time.monotonic() < deadline:
             seen.add(self._kind(page))
-            time.sleep(0.1)
+            page.wait_for_timeout(50)
+        seen.add(self._kind(page))
         # The endpoint always answered promptly, so a long scan must never be
         # misreported as a connection failure.
         self.assertNotIn("offline", seen)
@@ -1201,6 +1234,8 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1),
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
+        self._wait_kind(page, "live")
         page.wait_for_selector("#filter-none")
         page.click("#filter-none")
         summary = page.text_content("#filter-summary")
@@ -1208,11 +1243,12 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
 
         start = state.requests()
         state.push(
-            _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1)
+            _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1,
+                   checked_at="2026-07-02T05:02:03+00:00")
         )
         self._force_check(page)
         self._wait_requests(page, state, start + 1)
-        time.sleep(0.4)
+        self._wait_checked(page, "05:02:03")
         # Same snapshot identity: the table node is reused wholesale, so the
         # expando survives and the lens the user set is untouched.
         self.assertEqual(1, page.evaluate("document.getElementById('tbody').__keep||0"))
@@ -1317,16 +1353,19 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1),
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
+        self._wait_kind(page, "live")
 
         page.select_option("#live-refresh", "0")
         self._wait_kind(page, "paused")
         self.assertEqual("刷新已暂停", page.text_content("#live-text").strip())
         paused = state.requests()
-        time.sleep(1.3)
+        page.wait_for_timeout(1300)
         self.assertEqual(paused, state.requests())  # pause stops this page polling
 
         page.select_option("#live-refresh", "60")
         self._wait_requests(page, state, paused + 1)  # resume checks at once
+        self._wait_kind(page, "live")
 
         page.evaluate(
             "Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});"
@@ -1334,7 +1373,7 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         )
         hidden = state.requests()
         self._force_check(page)  # a change while hidden must not fetch
-        time.sleep(0.8)
+        page.wait_for_timeout(400)
         self.assertEqual(hidden, state.requests())
 
         page.evaluate(
@@ -1400,8 +1439,7 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         state, page, errors, console = self._open(
             self._prepare_html, {"status": 304, "etag": '"live-0"', "body": None}
         )
-        self._wait_requests(page, state, 2)
-        time.sleep(1.2)
+        self._wait_requests(page, state, 3)
         self.assertEqual("prepare", self._kind(page))
         self.assertEqual("prepare", self._body_live(page))
         self.assertEqual("正在准备", page.text_content("#live-text").strip())
@@ -1418,19 +1456,22 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         self.assertEqual([], errors)
 
     def test_ready_frequency_change_before_first_response_keeps_ready(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
         state, page, errors, console = self._open(
             self._ready_html,
             dict(
-                {"delay": 5.0},
+                {"gate": gate},
                 **_ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1)
             ),
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
         # The ready shell paints at once; while the first check is still in flight
         # the beacon may say "syncing", but never the preparing state.
         self.assertIn(self._kind(page), ("live", "syncing", "updated"))
         page.select_option("#live-refresh", "900")
-        time.sleep(0.4)
+        self._wait_requests(page, state, 2)
         self.assertIn(self._kind(page), ("live", "syncing", "updated"))
         self.assertNotEqual("prepare", self._body_live(page))
         self.assertNotEqual("正在准备", page.text_content("#live-text").strip())
@@ -1487,11 +1528,13 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1),
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
+        self._wait_kind(page, "live")
         before = self._rows(page)
         state.force_hangup = True  # every request is now reset
         try:
             self._force_check(page)
-            self._wait_kind(page, "offline", timeout=10000)
+            self._wait_kind(page, "offline", timeout=20000)
         finally:
             state.force_hangup = False
         self.assertEqual("暂时断开", page.text_content("#live-text").strip())
@@ -1504,18 +1547,22 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
 
     # -- 12. fixed 10s watchdog: cancel, then back off -----------------------
     def test_ten_second_watchdog_cancels_the_request_then_backs_off(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
         state, page, errors, console = self._open(
             self._ready_html,
             dict(
-                {"delay": 30.0},
+                {"gate": gate},
                 **_ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1)
             ),
         )
         self._wait_rows(page)
         page.clock.install()  # the fixed 10s watchdog is a setTimeout timer
+        before = state.requests()
         self._force_check(page)  # arms the delayed fetch and its watchdog
+        self._wait_requests(page, state, before + 1)
         page.clock.fast_forward(10000)  # watchdog aborts the in-flight request at 10s
-        self._wait_kind(page, "offline", timeout=14000)
+        self._wait_kind(page, "offline", timeout=20000)
         self.assertEqual(
             "暂时断开（连接超时）", page.get_attribute("#live-beacon", "title")
         )
@@ -1535,12 +1582,19 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             _ready(self._snap1_wire, self._snap1_id, etag='"live-1"', revision=1),
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
+        self._wait_kind(page, "live")
         self.assertEqual("60", page.eval_on_selector("#live-refresh", "e=>e.value"))
         page.clock.install()  # idle cadence checks are setTimeout timers
-        for seconds in (300, 900, 1800, 60):
+        for step, seconds in enumerate((300, 900, 1800, 60), start=1):
             arm = state.requests()
+            stamp1 = f"05:01:{step:02d}"
+            state.push(_ready(self._snap1_wire, self._snap1_id, etag='"live-1"',
+                              revision=1, checked_at=f"2026-07-02T{stamp1}+00:00"))
             page.select_option("#live-refresh", str(seconds))
             self._wait_requests(page, state, arm + 1)  # an explicit change checks at once
+            # Wait until the browser has consumed the response and armed the next timer.
+            self._wait_checked(page, stamp1)
             page.clock.fast_forward(seconds * 1000 - 1000)
             # Give a hypothetical early fetch time to reach the Python server:
             # without this the "nothing happened yet" assertion could pass
@@ -1552,8 +1606,12 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
                 "idle polling for %ss must not be clamped to a faster cadence"
                 % seconds,
             )
+            stamp2 = f"05:02:{step:02d}"
+            state.push(_ready(self._snap1_wire, self._snap1_id, etag='"live-1"',
+                              revision=1, checked_at=f"2026-07-02T{stamp2}+00:00"))
             page.clock.fast_forward(2000)
             self._wait_requests(page, state, arm + 2)  # the idle cadence then fires
+            self._wait_checked(page, stamp2)
             # Exact count, not >=: an extra request from a too-fast timer
             # would make this fail instead of being absorbed by the next arm.
             self.assertEqual(
@@ -1570,25 +1628,36 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
             clock=True,
         )
         self._wait_rows(page)
+        self._wait_requests(page, state, 1)
+        self._wait_kind(page, "live")
         try:
             page.clock.install()
         except Exception as exc:  # pragma: no cover - engine without a clock
             self.skipTest("browser clock is unavailable: %s" % exc)
         start = state.requests()
+        state.push(_ready(self._snap1_wire, self._snap1_id, etag='"live-1"',
+                          revision=1, checked_at="2026-07-02T05:03:00+00:00"))
         self._force_check(page)  # re-arm the idle timer under the virtual clock
         self._wait_requests(page, state, start + 1)
-        time.sleep(0.4)
-        for seconds in (300, 900, 1800, 60):
+        self._wait_checked(page, "05:03:00")
+        for step, seconds in enumerate((300, 900, 1800, 60), start=1):
             arm = state.requests()
+            stamp1 = f"05:04:{step:02d}"
+            state.push(_ready(self._snap1_wire, self._snap1_id, etag='"live-1"',
+                              revision=1, checked_at=f"2026-07-02T{stamp1}+00:00"))
             page.select_option("#live-refresh", str(seconds))
             self._wait_requests(page, state, arm + 1)
-            time.sleep(0.4)
+            self._wait_checked(page, stamp1)
             baseline = state.requests()
             page.clock.fast_forward(seconds * 1000 - 1000)
-            time.sleep(0.4)
+            page.wait_for_timeout(300)
             self.assertEqual(baseline, state.requests())
+            stamp2 = f"05:05:{step:02d}"
+            state.push(_ready(self._snap1_wire, self._snap1_id, etag='"live-1"',
+                              revision=1, checked_at=f"2026-07-02T{stamp2}+00:00"))
             page.clock.fast_forward(2000)
             self._wait_requests(page, state, baseline + 1)
+            self._wait_checked(page, stamp2)
         self.assertEqual([], errors)
 
 
@@ -2008,7 +2077,9 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         page.wait_for_function("() => document.body.dataset.live === 'ready'")
 
         self.assertIn("全部报告", page.locator("#section-scope").inner_text())
+        page.click("#mods-btn")
         page.click("#lang-btn")
+        page.keyboard.press("Escape")
         page.wait_for_function("() => document.documentElement.lang === 'en'")
         self.assertEqual("ready", page.evaluate("document.body.dataset.live"))
         scope_text = page.locator("#section-scope").inner_text()

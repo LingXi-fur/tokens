@@ -176,19 +176,24 @@ class DashboardTests(unittest.TestCase):
     @mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={})
     @mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value="")
     @mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={})
-    def test_single_pass_payload_matches_facade(self, _summaries, _title, _index):
+    @mock.patch("tokens_cli.dashboard_payload.quota.scan_rate_limits", return_value={})
+    def test_single_pass_payload_matches_facade(self, _scan, _summaries, _title, _index):
+        # Both entry points must see the same instant and no local quota history.
+        now = datetime(2026, 7, 2, 12, 0, tzinfo=timezone.utc)
         records = self.synthetic_records()
         direct = tokens_cli.dashboard_payload.build_payload(
             records,
             since="2026-07-01",
             until="2026-07-02",
             sources=["claude"],
+            generated_at=now,
         )
         facade = report_dashboard.build_payload(
             records,
             since="2026-07-01",
             until="2026-07-02",
             sources=["claude"],
+            generated_at=now,
         )
         self.assertEqual(direct, facade)
 
@@ -432,8 +437,10 @@ class DashboardTests(unittest.TestCase):
     @mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={})
     @mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value="")
     @mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={})
+    @mock.patch("tokens_cli.dashboard_payload.quota.scan_rate_limits", return_value={})
     def test_snapshot_identity_is_deterministic_and_identity_free(
-            self, _summaries, _title, _index):
+            self, _scan, _summaries, _title, _index):
+        # Vary the report clock without introducing a live quota observation.
         records = self.sensitive_records()
         with mock.patch("tokens_cli.dashboard_payload.datetime") as clock:
             clock.now.side_effect = [
@@ -514,10 +521,10 @@ class DashboardTests(unittest.TestCase):
         # 默认暗色：无 URL 参数、无保存偏好时首帧即为暗色
         self.assertIn("(localStorage.getItem('tk-theme')||'dark')", template)
         self.assertIn("let saved='dark';try{saved=localStorage.getItem('tk-theme')||'dark';}", template)
-        # backdrop-filter 只出现在外壳选择器上（≤5 个元素），图表卡片保持不透明
+        # backdrop-filter 只出现在 Spec 5.1 白名单外壳选择器上（≤3 个元素），常规数据卡片保持不透明
         rules = re.findall(r"([^{}]+)\{[^{}]*(?<!-webkit-)backdrop-filter:(?!none)[^{}]*\}", css)
         selectors = {sel.strip() for rule in rules for sel in rule.split(",")}
-        self.assertLessEqual(selectors, {".section-dock", "#toast", ".popover", ".palette", ".hud"})
+        self.assertLessEqual(selectors, {"header.topbar", ".popover", ".chart-tooltip"})
         self.assertIn(".card{background:var(--surface);", css)
         # 光斑层：固定、置底、不接收指针；只用 transform 动画；减少动效时静止
         aurora = re.search(r"body::before\{[^}]*\}", css).group(0)
@@ -532,6 +539,132 @@ class DashboardTests(unittest.TestCase):
         # 渐变只用于描边/装饰，不用于文字
         self.assertNotIn("background-clip:text", css)
         self.assertIn("aria-controls=hud-body", template)
+
+    def test_dark_theme_apple_tokens_parity_and_light_unchanged(self):
+        css_raw = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        css = re.sub(r"/\*.*?\*/", "", css_raw, flags=re.S)
+
+        def parse_vars(block):
+            decls = {}
+            for chunk in block.split(";"):
+                chunk = chunk.strip()
+                if not chunk or ":" not in chunk:
+                    continue
+                name, value = chunk.split(":", 1)
+                name = name.strip()
+                if name.startswith("--"):
+                    decls[name] = value.strip()
+            return decls
+
+        light_match = re.search(r"(?:^|\n)\s*:root\s*\{([^}]*)\}", css)
+        auto_dark_match = re.search(
+            r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{\s*:root:not\(\[data-theme=light\]\)\s*\{([^}]*)\}",
+            css,
+        )
+        explicit_dark_match = re.search(
+            r"(?:^|\n)\s*:root\[data-theme=dark\]\s*\{([^}]*)\}",
+            css,
+        )
+        self.assertIsNotNone(light_match, "light :root block missing")
+        self.assertIsNotNone(auto_dark_match, "prefers-color-scheme dark block missing")
+        self.assertIsNotNone(explicit_dark_match, ":root[data-theme=dark] block missing")
+
+        light_vars = parse_vars(light_match.group(1))
+        auto_dark_vars = parse_vars(auto_dark_match.group(1))
+        explicit_dark_vars = parse_vars(explicit_dark_match.group(1))
+
+        # 1) 两处暗色变量块必须逐项完全一致
+        self.assertEqual(auto_dark_vars, explicit_dark_vars)
+
+        # 2) 暗色中性灰阶、主色、状态色、毛玻璃与去装饰约束（Spec 1.2–1.4）
+        expected_dark_subset = {
+            "--bg-page": "#000000",
+            "--bg-surface": "#1C1C1E",
+            "--bg-surface-alt": "#2C2C2E",
+            "--bg": "#000000",
+            "--surface": "#1C1C1E",
+            "--surface-2": "#2C2C2E",
+            "--ink": "#F5F5F7",
+            "--muted": "#98989D",
+            "--faint": "#8E8E93",
+            "--border": "rgba(84,84,88,.58)",
+            "--border-2": "rgba(84,84,88,.85)",
+            "--accent": "#0A84FF",
+            "--accent-2": "#0A84FF",
+            "--accent-solid": "#0A84FF",
+            "--accent-soft": "rgba(10,132,255,.14)",
+            "--track": "#3A3A3C",
+            "--good": "#30D158",
+            "--bad": "#FF453A",
+            "--shadow": "none",
+            "--chrome": "rgba(28,28,30,.72)",
+            "--chrome-brd": "rgba(255,255,255,.12)",
+            "--chrome-blur": "blur(20px) saturate(180%)",
+            "--aurora-a": "transparent",
+            "--aurora-b": "transparent",
+            "--aurora-c": "transparent",
+            "--ring": "#0A84FF",
+        }
+        for key, expected in expected_dark_subset.items():
+            self.assertEqual(expected, explicit_dark_vars.get(key), key)
+        self.assertNotIn("gradient(", explicit_dark_vars["--ring"])
+        self.assertNotIn("122,162,247", explicit_dark_vars["--shadow-lift"])
+
+        # 3) 柔和浅色变量块对齐 Spec 1.2–1.4（零大面积 #FFFFFF，零 monospace）
+        expected_light_subset = {
+            "--bg-page": "#E8E8ED",
+            "--bg-surface": "#F6F6F8",
+            "--bg-surface-alt": "#E2E2E8",
+            "--bg-elevated": "#F8F8FA",
+            "--fill-control": "#FAFAFC",
+            "--bg": "#E8E8ED",
+            "--surface": "#F6F6F8",
+            "--surface-2": "#E2E2E8",
+            "--ink": "#1D1D1F",
+            "--muted": "#5A5A5F",
+            "--faint": "#5A5A5F",
+            "--accent": "#0066CC",
+            "--accent-2": "#0066CC",
+            "--accent-solid": "#0066CC",
+            "--good": "#1D7E36",
+            "--bad": "#C91224",
+            "--font-mono": "var(--font-sans)",
+        }
+        for key, expected in expected_light_subset.items():
+            self.assertEqual(expected, light_vars.get(key), key)
+        self.assertNotIn("monospace", css_raw.lower())
+
+        # 4) 底部暗色组件覆写块在自动暗色与手动暗色两处保持逐条一致
+        tail_marker = "/* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */"
+        self.assertIn(tail_marker, css_raw)
+        tail = css_raw.split(tail_marker, 1)[1].strip()
+        media_end = tail.find("\n}")
+        self.assertGreater(media_end, 0)
+        auto_overrides = tail[:media_end].split("{", 1)[1].strip()
+        explicit_overrides = tail[media_end + 2:].strip()
+        norm = lambda s: re.sub(r"\s+", " ", s.replace(":root:not([data-theme=light])", ":root[data-theme=dark]")).strip()
+        self.assertEqual(norm(auto_overrides), norm(explicit_overrides))
+        for snippet in (
+            ":root[data-theme=dark] .passport{background:var(--surface);color:var(--ink);",
+            ":root[data-theme=dark] .hud::before{background:none}",
+            ":root[data-theme=dark] .kpi.is-primary::before,",
+            ":root[data-theme=dark] .badge.tier-prismatic.on .ring{background:var(--surface-2);border-color:var(--accent)}",
+            ":root[data-theme=dark] .almanac-modal{background:rgba(0,0,0,.72)}",
+            ":root[data-theme=dark] .mode-explore{--mode-color:#BF5AF2}",
+            ":root[data-theme=dark] .signal-hot{filter:brightness(1.12)!important}",
+            ":root[data-theme=dark] .signal-related{filter:brightness(1.08)!important}",
+        ):
+            self.assertIn(snippet, explicit_overrides)
+
+        js_raw = (ASSETS / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn(
+            "TCOL=darkTheme?{bronze:'#AC8E68',silver:'#98989D',gold:'#FF9F0A',prismatic:'#0A84FF'}",
+            js_raw,
+        )
+        self.assertIn(
+            "['project','reuse','flow','almanac','badges','cost'].forEach",
+            js_raw,
+        )
 
     def test_template_filters_flow_and_keeps_mobile_targets_and_status_cases(self):
         template = report_dashboard._TEMPLATE
@@ -551,18 +684,22 @@ class DashboardTests(unittest.TestCase):
         def contrast(a, b):
             hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
             return (hi + 0.05) / (lo + 0.05)
-        # 柔光亮色：底/表面都不是纯白，峰值亮度明显低于 #fff；暗色为蓝紫调深底
-        self.assertIn("--bg:#e6e4df; --surface:#efede8; --surface-2:#e7e5e0;", template)
-        self.assertIn("--bg:#0b0b12; --surface:#12121b; --surface-2:#191923;", template)
-        self.assertLess(luminance("#efede8"), 0.9)
-        for ink in ("#25252b", "#4b4b54", "#5c5c66", "#2559c9"):
-            for surface in ("#e6e4df", "#efede8", "#e7e5e0"):
+        # 柔和浅色（Spec 1.2）：底/表面都不是纯白，暗色为苹果中性灰阶
+        self.assertIn("--bg:#E8E8ED; --surface:#F6F6F8; --surface-2:#E2E2E8;", template)
+        self.assertIn("--bg:#000000; --surface:#1C1C1E; --surface-2:#2C2C2E;", template)
+        self.assertLess(luminance("#F6F6F8"), 0.94)
+        for ink in ("#1D1D1F", "#5A5A5F", "#0066CC"):
+            for surface in ("#E8E8ED", "#F6F6F8"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
-        for ink in ("#ebebf2", "#a4a4b4", "#8c8c9c", "#6f9cf5"):
-            for surface in ("#0b0b12", "#12121b", "#191923"):
+        for ink in ("#F5F5F7", "#98989D"):
+            for surface in ("#000000", "#1C1C1E", "#2C2C2E"):
                 self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
-        self.assertIn("--faint:#5c5c66", template)
-        self.assertIn("--faint:#8c8c9c", template)
+        for ink in ("#8E8E93", "#0A84FF"):
+            for surface in ("#000000", "#1C1C1E"):
+                self.assertGreaterEqual(contrast(ink, surface), 4.5, (ink, surface))
+            self.assertGreaterEqual(contrast(ink, "#2C2C2E"), 3.0, (ink, "#2C2C2E"))
+        self.assertIn("--faint:#5A5A5F", template)
+        self.assertIn("--faint:#8E8E93", template)
         self.assertIn("dest-viewswitch", template)
         self.assertIn("project_model", template)
         self.assertIn("model_session", template)
@@ -817,7 +954,7 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("查看快捷键与交互说明", template)
         self.assertIn("function saveFlowSVG()", template)
         self.assertIn('<svg xmlns="http://www.w3.org/2000/svg"', template)
-        self.assertIn("'#0f1524':'#ffffff'", template)
+        self.assertIn("themeToken('--bg','#000000'):'#ffffff'", template)
         self.assertIn("let barCursor=0", template)
         self.assertIn('role="button" aria-label="\'+esc(aria+', template)
         self.assertIn("e.key==='ArrowRight'||e.key==='ArrowLeft'", template)
@@ -1263,7 +1400,7 @@ if(!all.rows.every(row=>row.evidence&&typeof row.evidence==='string'))throw new 
     def test_reuse_parts_are_exact_and_sum_to_total(self):
         cases = [
             ("claude", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
-            ("gemini", 150, 100, 30, 20, 0, [100, 30, 20, 0, 0]),
+            ("gemini", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("codex", 150, 120, 30, 20, 0, [100, 30, 20, 0, 0]),
             ("unknown", 10, 5, 3, 0, 0, [5, 3, 0, 0, 2]),
         ]
@@ -2327,7 +2464,7 @@ if(!editableTarget({tagName:'INPUT'})||!editableTarget({tagName:'select'})||!edi
         storage_keys = set(re.findall(r"tk-[a-z0-9-]+", report_dashboard._TEMPLATE))
         storage_keys.discard("tk-motion-change")
         self.assertEqual(
-            {"tk-theme", "tk-motion", "tk-mods", "tk-achievements-v2", "tk-almanac-v1", "tk-lang", "tk-cost-v1", "tk-budget-v1", "tk-hud-v1", "tk-dig-v1", "tk-sub-v1"},
+            {"tk-theme", "tk-motion", "tk-mods", "tk-sources-v1", "tk-achievements-v2", "tk-almanac-v1", "tk-lang", "tk-cost-v1", "tk-budget-v1", "tk-credits-v1", "tk-subscriptions-v1", "tk-hud-v1", "tk-dig-v1", "tk-sub-v1", "tk-mountain-v1", "tk-pricing-sync-v1"},
             storage_keys,
         )
         self.assertIn("JSON.stringify({c:hudPrefs.c,r:Math.round(hudPrefs.r),b:Math.round(hudPrefs.b)})", script)

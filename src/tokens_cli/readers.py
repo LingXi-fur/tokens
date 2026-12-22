@@ -16,7 +16,7 @@
 
 total 口径说明：
   claude : input + output + cache_read + cache_write
-  gemini : tokens.total（= input + output + cached + thoughts + tool）
+  gemini : tokens.total（= input + output + thoughts + tool；input 已含 cached，故不重复加）
   opencode: input + output + reasoning + cache.read + cache.write（output 不含 reasoning）
   codex  : total_tokens（input_tokens 已含 cached_input_tokens，故不重复加）
 """
@@ -70,7 +70,17 @@ from . import sources as _source_registry
 #         记为路由后端；原生 ID 归一为点号版本（claude-opus-5-5 → claude-opus-5.5）
 #   v22 = Gemini/OpenCode/Antigravity 的缓存条目记录 partial（局部损坏消息数），
 #         整文件损坏不再写空缓存；升级后首次读取会重算健康计数
-CACHE_VERSION = 24
+#   v25 = Antigravity 按工具调用文件证据归项目（record.cwd），旧缓存需重读
+#   v26 = OpenCode 的 compaction 消息（上下文压缩时的摘要模型调用）计入用量，
+#         旧缓存只含 assistant，需重读才能补上这几次调用
+#   v27 = Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd；配置值也进缓存签名
+#   v28 = 项目根嵌套时取最具体的根；根目录下的文件不算项目（旧 cwd 作废）
+#   v29 = Antigravity 忽略自身数据目录（~/.gemini），Cwd/文件证据或多项目冲突时留空
+#   v30 = Gemini CLI 的 tokens.input（promptTokenCount）已含 tokens.cached
+#         （cachedContentTokenCount），修正 _gemini_billing 计费输入扣 cached 及
+#         total = input + output + thoughts + tool 守恒校验，并修正缺省 total
+#         回退不再重复累加 cached
+CACHE_VERSION = 30
 
 # ---------- Billing evidence (schema 1) ----------
 # 独立计费证据：只读源头分量、字段是否实际存在及口径异常原因，绝不改写既有
@@ -219,9 +229,11 @@ def _codex_billing(usage):
     return _billing_result(present, values, parts, reasons)
 
 
-# Gemini tokens：六个字段全部必填；thoughts 单列计费分量，tool 无法归属到任何
-# 可定价分量（tool>0 整条 unknown，不硬摊给输出）；分量与 total 不一致整条
-# unknown。input 不含 cached；无 cache write 概念（schema 级 0）。
+# Gemini tokens：六个字段全部必填；与 Google GenAI usageMetadata / Codex 一致，
+# input（promptTokenCount）已含 cached（cachedContentTokenCount），计费输入扣
+# cached（cached > input 整条 unknown）；thoughts 单列计费分量，tool 无法归属到
+# 任何可定价分量（tool>0 整条 unknown，不硬摊给输出）；total 须等于 input +
+# output + thoughts + tool，不一致整条 unknown。无 cache write 概念（schema 级 0）。
 _GEMINI_BILLING_KEYS = {
     "input": "input",
     "output": "output",
@@ -246,12 +258,14 @@ def _gemini_billing(tokens):
         thoughts = values["thoughts"]
         tool = values["tool"]
         total = values["total"]
+        if cached > inp:
+            reasons.append("cache_exceeds_input")
         if tool > 0:
             reasons.append("unattributed_tool")
-        if total != inp + outp + cached + thoughts + tool:
+        if total != inp + outp + thoughts + tool:
             reasons.append("total_mismatch")
         if not reasons:
-            parts = [inp, outp, cached, 0, thoughts]
+            parts = [inp - cached, outp, cached, 0, thoughts]
     return _billing_result(present, values, parts, reasons)
 
 
@@ -716,10 +730,10 @@ def sanitize_session_title(raw, max_len=TITLE_MAX_LEN):
     if any(marker in lowered for marker in _TITLE_CONTINUATION_MARKERS):
         return ""
     # 取首个非空行；代码围栏 / 纯命令块在裁剪前判定（裁剪会吃掉前导反引号）。
-    first_line = re.split(r"[\r\n]+", text, 1)[0].lstrip()
+    first_line = re.split(r"[\r\n]+", text, maxsplit=1)[0].lstrip()
     if first_line.startswith("```") or first_line.startswith("$ ") or first_line.startswith("> "):
         return ""
-    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, 1)[0]).strip()
+    first = re.sub(r"\s+", " ", re.split(r"[\r\n]+", text, maxsplit=1)[0]).strip()
     first = first.strip(_TITLE_TRIM_CHARS)
     if not first:
         return ""
@@ -1124,7 +1138,7 @@ def _claude_projected_lines(reader):
             bad = False
 
 
-def _claude_parse_state(path, *, _memo_proof=None, _change=None):
+def _claude_parse_state(path, *, _memo_proof=None, _change=None, _sizes=None):
     out, keys, seen_ids = [], [], set()
     retained = 0
     try:
@@ -1150,6 +1164,8 @@ def _claude_parse_state(path, *, _memo_proof=None, _change=None):
                 retained += record_bytes + key_bytes
                 seen_ids.add(dkey)
                 keys.append(saved_key)
+                if _sizes is not None:
+                    _sizes[id(record)] = record_bytes
                 out.append(record)
             stable = reader.finish()
             if _change is not None:
@@ -1277,7 +1293,7 @@ def _gemini_projects():
         entries = raw.get("projects") if isinstance(raw, dict) else None
         if isinstance(entries, dict):
             for project, name in entries.items():
-                if isinstance(project, str) and os.path.isabs(project):
+                if config.is_recorded_abs(project):
                     projects[project] = name if isinstance(name, str) else None
     except (OSError, ValueError, RecursionError):
         projects = {}
@@ -1289,12 +1305,19 @@ def _gemini_project_cwd(path):
     """Working directory recorded by Gemini's tmp project folder, or None.
 
     Older Gemini layouts name the folder after sha256(cwd); newer ones use the
-    project name from projects.json.  Only exact, registered mappings count:
-    an unknown folder stays unknown instead of being guessed.
+    project name from projects.json.  Main sessions live at
+    ``<tmp>/<project>/chats/session-*.json[l]`` and subagent sessions at
+    ``<tmp>/<project>/chats/<parentId>/*.jsonl``.  Only exact, registered
+    mappings count: an unknown folder stays unknown instead of being guessed.
     """
     try:
-        folder = os.path.basename(
-            os.path.dirname(os.path.dirname(os.path.abspath(path))))
+        parent = os.path.dirname(os.path.abspath(path))
+        if os.path.basename(parent) == "chats":
+            folder = os.path.basename(os.path.dirname(parent))
+        elif os.path.basename(os.path.dirname(parent)) == "chats":
+            folder = os.path.basename(os.path.dirname(os.path.dirname(parent)))
+        else:
+            folder = os.path.basename(os.path.dirname(parent))
     except (OSError, ValueError):
         return None
     projects = _gemini_projects()
@@ -1306,40 +1329,68 @@ def _gemini_project_cwd(path):
                 return project
         return None
     for project, name in projects.items():
-        if folder == name or folder == os.path.basename(project):
+        if folder == name or folder == config.recorded_pathmod(project).basename(project):
             return project
     return None
 
 
 def gemini_files():
+    """Discover Gemini CLI main and subagent chat logs (.jsonl and legacy .json).
+
+    Gemini CLI writes main sessions to ``*/chats/session-*.jsonl`` (previously
+    ``session-*.json``) and subagent sessions to ``*/chats/<parentId>/*.jsonl``.
+    Resuming a legacy ``.json`` session migrates its messages into a sibling
+    ``.jsonl`` without deleting the old ``.json`` file, so whenever both exist
+    for the same stem in the same directory we keep only the ``.jsonl`` file.
+    """
     if not os.path.isdir(config.GEMINI_TMP):
         return []
-    return glob.glob(os.path.join(config.GEMINI_TMP, "*", "chats", "session-*.json"))
+    base = glob.escape(config.GEMINI_TMP)
+    patterns = (
+        os.path.join(base, "*", "chats", "session-*.jsonl"),
+        os.path.join(base, "*", "chats", "session-*.json"),
+        os.path.join(base, "*", "chats", "*", "*.jsonl"),
+        os.path.join(base, "*", "chats", "*", "*.json"),
+    )
+    # Resolve the root separately: even the temp directory can be a symlink.
+    # Prefer the actual project name over an alias regardless of glob order.
+    root = os.path.realpath(config.GEMINI_TMP)
+    candidates = {}
+    for pattern in patterns:
+        for path in glob.glob(pattern):
+            if not os.path.isfile(path):
+                continue
+            try:
+                key = os.path.normcase(os.path.realpath(path))
+            except OSError:
+                key = os.path.normcase(os.path.abspath(path))
+            relative = os.path.relpath(path, config.GEMINI_TMP)
+            alias = os.path.normcase(os.path.join(root, relative)) != key
+            rank = (alias, path)
+            if key not in candidates or rank < candidates[key]:
+                candidates[key] = rank
+    jsonl_paths = []
+    json_paths = []
+    for _, path in candidates.values():
+        if path.lower().endswith(".jsonl"):
+            jsonl_paths.append(path)
+        else:
+            json_paths.append(path)
+    jsonl_keys = {os.path.normcase(os.path.abspath(path)) for path in jsonl_paths}
+    jsonl_keys.update(
+        os.path.normcase(os.path.realpath(path)) for path in jsonl_paths
+    )
+    deduped = list(jsonl_paths)
+    for path in json_paths:
+        sibling_jsonl = os.path.splitext(path)[0] + ".jsonl"
+        if (os.path.normcase(os.path.abspath(sibling_jsonl)) not in jsonl_keys
+                and os.path.normcase(os.path.realpath(sibling_jsonl)) not in jsonl_keys):
+            deduped.append(path)
+    return sorted(deduped)
 
 
-def gemini_parse_state(path):
-    """Return (records, partial) for one Gemini JSON file.
-
-    A file that is not JSON or has the wrong top-level shape is corrupt; one
-    malformed message only increments ``partial`` and keeps its siblings.
-    """
+def _gemini_extract_records(messages, session, cwd):
     out, partial = [], 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except OSError:
-        raise
-    except (json.JSONDecodeError, RecursionError):
-        raise CorruptSourceFile("gemini") from None
-    if not isinstance(data, dict):
-        raise CorruptSourceFile("gemini")
-    messages = data.get("messages")
-    if messages is None:
-        messages = []
-    if not isinstance(messages, list):
-        raise CorruptSourceFile("gemini")
-    session = data.get("sessionId")
-    cwd = _gemini_project_cwd(path)
     for m in messages:
         if not isinstance(m, dict):
             partial += 1
@@ -1347,7 +1398,9 @@ def gemini_parse_state(path):
         if m.get("type") != "gemini":
             continue
         try:
-            tk = m.get("tokens") or {}
+            tk = m.get("tokens")
+            if tk is None:
+                tk = {}
             if not isinstance(tk, dict):
                 partial += 1
                 continue
@@ -1366,11 +1419,11 @@ def gemini_parse_state(path):
                 "ts": ts,
                 "date": date,
                 "model": m.get("model") or "gemini-unknown",
-                "input": inp,           # input 不含 cached
+                "input": inp,           # input 已含 cached（promptTokenCount）
                 "output": outp + thoughts,
                 "cache_read": cached,
                 "cache_write": 0,
-                "total": tk.get("total") or (inp + outp + cached + thoughts + tool),
+                "total": tk.get("total") or (inp + outp + thoughts + tool),
                 "session": session,
                 "billing": _gemini_billing(tk),
             }
@@ -1384,6 +1437,140 @@ def gemini_parse_state(path):
     return out, partial
 
 
+def _gemini_merge_message(messages_by_id, extra_messages, message):
+    """Store one Gemini message, deduplicating re-appended lines by ``id``.
+
+    Gemini CLI's ``ChatRecordingService`` appends the same message ``id`` again
+    when ``recordMessageTokens`` attaches token counts or ``recordToolCalls``
+    updates tool results. Keep the latest record per ``id`` while preserving
+    already-recorded ``tokens``/``model`` if a later line omits them.
+    """
+    msg_id = message.get("id")
+    if isinstance(msg_id, str) and msg_id:
+        prev = messages_by_id.get(msg_id)
+        if prev is not None:
+            merged = dict(message)
+            if merged.get("tokens") is None and isinstance(prev.get("tokens"), dict):
+                merged["tokens"] = prev["tokens"]
+            if not merged.get("model") and prev.get("model"):
+                merged["model"] = prev["model"]
+            if not merged.get("timestamp") and prev.get("timestamp"):
+                merged["timestamp"] = prev["timestamp"]
+            messages_by_id[msg_id] = merged
+        else:
+            messages_by_id[msg_id] = message
+    else:
+        extra_messages.append(message)
+
+
+def _gemini_parse_jsonl_state(path):
+    """Parse one Gemini CLI append-only JSONL session log.
+
+    Official format (``chatRecordingService.ts`` / ``chatRecordingTypes.ts``):
+    - initial/partial metadata line: ``{sessionId, projectHash, ...}``
+    - message line: ``{id, timestamp, type, tokens?, model?, ...}`` (re-appended
+      with the same ``id`` when tokens or tool calls update; deduplicated by ``id``)
+    - metadata update line: ``{"$set": {...}}``
+    - patch / rewind lines: ``{"$patch": {...}}`` and ``{"$rewindTo": "<id>"}``
+
+    Rewinds and ``$patch.removeIds`` (also emitted on history compression) do
+    not erase already-recorded usage because those API calls already ran and
+    incurred token cost.
+    """
+    session = None
+    messages_by_id = {}
+    extra_messages = []
+    valid_objects = 0
+    bad_lines = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    bad_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    bad_lines += 1
+                    continue
+                valid_objects += 1
+                if isinstance(rec.get("$rewindTo"), str):
+                    continue
+                if isinstance(rec.get("$patch"), dict):
+                    continue
+                if isinstance(rec.get("id"), str) and "$patch" not in rec:
+                    _gemini_merge_message(messages_by_id, extra_messages, rec)
+                    continue
+                if isinstance(rec.get("$set"), dict):
+                    updates = rec["$set"]
+                    if isinstance(updates.get("sessionId"), str):
+                        session = updates["sessionId"]
+                    set_messages = updates.get("messages")
+                    if isinstance(set_messages, list):
+                        for item in set_messages:
+                            if isinstance(item, dict):
+                                _gemini_merge_message(messages_by_id, extra_messages, item)
+                            else:
+                                bad_lines += 1
+                    elif set_messages is not None:
+                        bad_lines += 1
+                    continue
+                if isinstance(rec.get("sessionId"), str):
+                    session = rec["sessionId"]
+                    inline_messages = rec.get("messages")
+                    if isinstance(inline_messages, list):
+                        for item in inline_messages:
+                            if isinstance(item, dict):
+                                _gemini_merge_message(messages_by_id, extra_messages, item)
+                            else:
+                                bad_lines += 1
+                    elif inline_messages is not None:
+                        bad_lines += 1
+                    continue
+                if rec.get("type") == "gemini":
+                    extra_messages.append(rec)
+    except OSError:
+        raise
+    if valid_objects == 0 and bad_lines > 0:
+        raise CorruptSourceFile("gemini")
+    cwd = _gemini_project_cwd(path)
+    out, partial = _gemini_extract_records(
+        list(messages_by_id.values()) + extra_messages, session, cwd
+    )
+    return out, partial + bad_lines
+
+
+def gemini_parse_state(path):
+    """Return (records, partial) for one Gemini JSON or JSONL session file.
+
+    A file that is not valid JSON/JSONL or has the wrong top-level shape is
+    corrupt; one malformed line or message only increments ``partial`` and
+    keeps its siblings.
+    """
+    if os.fspath(path).lower().endswith(".jsonl"):
+        return _gemini_parse_jsonl_state(path)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except OSError:
+        raise
+    except (json.JSONDecodeError, RecursionError):
+        raise CorruptSourceFile("gemini") from None
+    if not isinstance(data, dict):
+        raise CorruptSourceFile("gemini")
+    messages = data.get("messages")
+    if messages is None:
+        messages = []
+    if not isinstance(messages, list):
+        raise CorruptSourceFile("gemini")
+    session = data.get("sessionId")
+    cwd = _gemini_project_cwd(path)
+    return _gemini_extract_records(messages, session, cwd)
+
+
 def gemini_parse(path):
     return gemini_parse_state(path)[0]
 
@@ -1391,6 +1578,11 @@ def gemini_parse(path):
 # ---------- OpenCode ----------
 # 只读打开 SQLite（mode=ro），用 json_extract 只取 tokens/model/time，不把消息
 # 正文载入 Python；库处于 WAL 模式，新写入先落 -wal，缓存签名需同时覆盖它。
+#
+# compaction 也要读：OpenCode 做上下文压缩时会发一次真实的模型调用生成摘要，
+# 结果存成 type='compaction' 的消息，带完整的 model/time/tokens，和 assistant
+# 的 JSON 结构一致。只读 assistant 会把这次调用整条漏掉，低估输入、输出和
+# 缓存读；它同样是一次计费调用，因此两者一起解析、同样计价。
 
 _OPENCODE_QUERY = """
 SELECT m.id, m.session_id, s.directory,
@@ -1400,7 +1592,7 @@ SELECT m.id, m.session_id, s.directory,
        json_extract(m.data, '$.time.created')
 FROM session_message AS m
 LEFT JOIN session_v2 AS s ON s.id = m.session_id
-WHERE m.type = 'assistant' AND json_valid(m.data)
+WHERE m.type IN ('assistant', 'compaction') AND json_valid(m.data)
   AND json_type(m.data, '$.tokens') = 'object'
 ORDER BY m.time_created, m.id
 """
@@ -1437,7 +1629,7 @@ def _opencode_tokens(raw):
 
 _OPENCODE_BAD_JSON_QUERY = """
 SELECT COUNT(*) FROM session_message
-WHERE type = 'assistant' AND NOT json_valid(data)
+WHERE type IN ('assistant', 'compaction') AND NOT json_valid(data)
 """
 
 
@@ -1445,8 +1637,9 @@ def opencode_parse_state(path):
     """Return (records, partial) for the OpenCode SQLite database.
 
     A non-SQLite file or a foreign schema is corrupt; locks and WAL/busy errors
-    stay retryable read failures.  Assistant rows with invalid JSON or unusable
-    timestamps are counted as partial instead of silently disappearing.
+    stay retryable read failures.  Assistant and compaction rows with invalid
+    JSON or unusable timestamps are counted as partial instead of silently
+    disappearing.
     """
     out, partial = [], 0
     try:
@@ -1725,10 +1918,12 @@ def _cached_billing_valid(billing, source):
     return billing == build_billing(evidence)
 
 
-def _cached_records_valid(records, source):
+def _cached_records_valid(records, source, sizes=None):
     if not isinstance(records, list):
         return False
-    fields = _RECORD_FIELDS | {"cwd"} if source in ("claude", "opencode") else _RECORD_FIELDS
+    fields = (_RECORD_FIELDS | {"cwd"}
+              if source in ("claude", "opencode", "antigravity")
+              else _RECORD_FIELDS)
     if source == "claude":
         fields = fields | {"request_model"}
     if source == "codex":
@@ -1746,11 +1941,25 @@ def _cached_records_valid(records, source):
                 record["billing"], source):
             return False
         # 类型/编码坏 cache 重新解析，不把畸形 cache 当作源头采集失败。
-        try:
-            _record_retained_bytes(record)
-        except (TypeError, ValueError, RecursionError, OverflowError):
-            return False
+        size = sizes.get(id(record)) if sizes is not None else None
+        if size is None:
+            try:
+                size = _record_retained_bytes(record)
+            except (TypeError, ValueError, RecursionError, OverflowError):
+                return False
+        if sizes is not None:
+            # The same record is budgeted again by _extend_records; hand the
+            # byte count over instead of running json.dumps a second time.
+            sizes[id(record)] = size
     return True
+
+
+def _record_size(record, sizes):
+    if sizes is not None:
+        size = sizes.get(id(record))
+        if size is not None:
+            return size
+    return _record_retained_bytes(record)
 
 
 def _cached_codex_keys_valid(records, keys):
@@ -1791,12 +2000,12 @@ def _cached_claude_keys_valid(records, keys):
     return True
 
 
-def _check_claude_budget(records, keys=None):
+def _check_claude_budget(records, keys=None, sizes=None):
     retained = 0
     for index, record in enumerate(records):
         if index >= MAX_CLAUDE_RECORDS:
             raise CollectionIncompleteError("claude", "record_limit")
-        retained += _record_retained_bytes(record)
+        retained += _record_size(record, sizes)
         if keys is not None:
             kind, value = keys[index]
             retained += _dedup_retained_bytes(tuple(value) if kind == "fallback" else value)
@@ -1804,12 +2013,12 @@ def _check_claude_budget(records, keys=None):
             raise CollectionIncompleteError("claude", "retained_bytes_limit")
 
 
-def _extend_records(out, records, retained):
+def _extend_records(out, records, retained, sizes=None):
     """cold / warm 同一路径逐项检查，在保留下一条之前阻止超预算。"""
     for record in records:
         if len(out) >= MAX_TOTAL_RECORDS:
             raise CollectionIncompleteError("all", "total_record_limit")
-        cost = _record_retained_bytes(record)
+        cost = _record_size(record, sizes)
         if retained + cost > MAX_TOTAL_RETAINED_BYTES:
             raise CollectionIncompleteError("all", "total_retained_bytes_limit")
         out.append(record)
@@ -1926,7 +2135,9 @@ def _memo_namespace_unchecked(source, files_fn, parse_fn):
         specific = (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS,
                     codex_usage.MAX_RECORDS, codex_usage.MAX_RETAINED_BYTES,
                     codex_usage.MAX_DECOMPRESSED_BYTES, codex_usage.ARCHIVE_TIMEOUT,
-                    codex_usage.CHUNK_BYTES, tuple(codex_usage.USAGE_FIELDS),
+                    codex_usage.CHUNK_BYTES, codex_usage.MAX_LINE_BYTES,
+                    codex_usage.FAST_JSON_BYTES, codex_usage.PREFILTER_NON_USAGE,
+                    tuple(codex_usage.USAGE_FIELDS),
                     tuple(codex_usage.ANCHOR_FIELDS),
                     tuple(sorted(_CODEX_BILLING_KEYS.items())))
     return common, specific
@@ -2058,11 +2269,14 @@ class _ParseMemo:
             cost = 1024 + _encoded_retained_bytes(key)
             if cost > ceiling:
                 return
+            record_sizes = {}
             for record, token in zip(records, dedup):
-                cost += _record_retained_bytes(record) + _dedup_retained_bytes(token)
+                size = _record_retained_bytes(record)
+                record_sizes[id(record)] = size
+                cost += size + _dedup_retained_bytes(token)
                 if cost > ceiling:
                     return
-            if (not _cached_records_valid(records, key[0])
+            if (not _cached_records_valid(records, key[0], record_sizes)
                     or not (_cached_claude_keys_valid(records, dedup) if key[0] == "claude"
                             else _cached_codex_keys_valid(records, dedup))):
                 return
@@ -2172,6 +2386,10 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if use_cache and cache.get("_router") != router_sig:
         cache = {}
         changed = True
+    project_roots_key = config.project_roots_signature()
+    if use_cache and cache.get("_project_roots") != project_roots_key:
+        cache = {}
+        changed = True
 
     for src in sources:
         if src not in SOURCES:
@@ -2189,6 +2407,11 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
             if src in ("claude", "codex"):
                 raise CollectionIncompleteError(src, "discovery_failed") from None
             files = []
+        antigravity_ctx = None
+        if src == "antigravity":
+            from . import antigravity_usage
+            antigravity_ctx = antigravity_usage.scan_cache()
+            antigravity_ctx.__enter__()
         try:
             for path in files:
                 active_memo_key = (src, path)
@@ -2227,6 +2450,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                 # A controlled safety/budget exception propagates immediately;
                 # only a normal miss may try the optional RAM fallback.
                 for cache_kind in ("disk", "memo"):
+                    record_sizes = {}
                     if cache_kind == "memo":
                         memo_entry = (memo_round.peek(active_memo_key)
                                       if memo_round else None)
@@ -2239,7 +2463,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                                   "identity": list(_stat_identity(st)),
                                   "version": list(memo_version)}
                     warm = (use_cache and isinstance(cached, dict) and cached.get("key") == key
-                            and _cached_records_valid(cached.get("records"), src))
+                            and _cached_records_valid(cached.get("records"), src, record_sizes))
                     # The version is compared on the handle opened below, so
                     # warm scans keep exactly one open per claude/codex file.
                     if warm and src == "claude":
@@ -2264,7 +2488,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             except OSError:
                                 raise CollectionIncompleteError(src, "read_failed") from None
                         if src == "claude":
-                            _check_claude_budget(recs, cached["dedup"])
+                            _check_claude_budget(recs, cached["dedup"], record_sizes)
                             try:
                                 # Warm path still safely opens/fstats/finishes.
                                 with _SafeReader(path) as reader:
@@ -2293,10 +2517,11 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             if memo_round is not None and memo_round.base is not None:
                                 memo_proof = [True]  # This file/call only; never stored.
                                 recs, dedup, opened, stable = _claude_parse_state(
-                                    path, _memo_proof=memo_proof, _change=change)
+                                    path, _memo_proof=memo_proof, _change=change,
+                                    _sizes=record_sizes)
                             else:
                                 recs, dedup, opened, stable = _claude_parse_state(
-                                    path, _change=change)
+                                    path, _change=change, _sizes=record_sizes)
                             # pre-stat 到 open 的追加也不能缓存为 pre-stat 版本。
                             stable = stable and (_stat_version_cross_api(opened)
                                                  == _stat_version_cross_api(st))
@@ -2378,7 +2603,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             codex_seen[token] = record
                         selected.append(record)
                     recs = selected
-                retained = _extend_records(out, recs, retained)
+                retained = _extend_records(out, recs, retained, record_sizes)
                 if memo_round is not None and not disk_warm:
                     if src == "claude" and not warm and memo_proof != [True]:
                         parse_memo.discard(active_memo_key)
@@ -2404,6 +2629,9 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
             if src in ("claude", "codex"):
                 raise CollectionIncompleteError(src, "discovery_failed") from None
             raise
+        finally:
+            if antigravity_ctx is not None:
+                antigravity_ctx.__exit__(None, None, None)
 
     stale = [k for k in cache if k.split("::", 1)[0] in sources and k not in seen_keys]
     for k in stale:
@@ -2412,5 +2640,6 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     if changed and use_cache:
         cache["_router"] = router_sig
         cache["_timezone"] = timezone_key
+        cache["_project_roots"] = project_roots_key
         _save_cache(cache)
     return out

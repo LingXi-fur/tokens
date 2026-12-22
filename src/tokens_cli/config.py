@@ -1,5 +1,8 @@
 """Runtime paths and user-facing defaults."""
+import ntpath
 import os
+import posixpath
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -7,15 +10,108 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HOME = os.path.expanduser("~")
 
-CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
-GEMINI_TMP = os.path.join(HOME, ".gemini", "tmp")
-CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
-CODEX_ARCHIVED_SESSIONS = os.path.join(HOME, ".codex", "archived_sessions")
+
+def _env(env):
+    return os.environ if env is None else env
+
+
+def _home(home):
+    return os.path.expanduser("~") if home is None else home
+
+
+def resolve_claude_projects(env=None, home=None):
+    """Official Claude Code transcript root: $CLAUDE_CONFIG_DIR/projects."""
+    value = _env(env).get("CLAUDE_CONFIG_DIR")
+    base = value if value else _home(home)
+    return os.path.join(base, "projects") if value else os.path.join(base, ".claude", "projects")
+
+
+def _codex_home(env, home):
+    value = _env(env).get("CODEX_HOME")
+    return value if value else os.path.join(_home(home), ".codex")
+
+
+def resolve_codex_sessions(env=None, home=None):
+    return os.path.join(_codex_home(env, home), "sessions")
+
+
+def resolve_codex_archived_sessions(env=None, home=None):
+    return os.path.join(_codex_home(env, home), "archived_sessions")
+
+
+def resolve_gemini_tmp(env=None, home=None):
+    """$GEMINI_CLI_HOME is a home-like root, so keep the extra .gemini layer."""
+    value = _env(env).get("GEMINI_CLI_HOME")
+    base = value if value else _home(home)
+    return os.path.join(base, ".gemini", "tmp")
+
+
+def _is_rooted_path(value, pathmod=None):
+    """Return True for absolute paths and drive-less Windows rooted paths.
+
+    Python 3.13+ changed ``ntpath.isabs('/xxx')`` and ``ntpath.isabs('\\\\xxx')``
+    from True to False because they lack a drive letter. Treating leading path
+    separators consistently prevents ``OPENCODE_DB='/xxx'`` from being joined
+    onto ``data_root``'s drive on Python 3.13+.
+    """
+    mod = os.path if pathmod is None else pathmod
+    if mod.isabs(value):
+        return True
+    if getattr(mod, "__name__", "") == "ntpath" and value.startswith(("/", "\\")):
+        return True
+    return False
+
+
+_WIN_DRIVE_RE = re.compile(r"[A-Za-z]:")
+
+
+def recorded_pathmod(value):
+    """Path module matching how *another tool* wrote ``value``, not the host.
+
+    Session logs and project registries may come from WSL, a devcontainer or
+    another OS, so their shape decides: a drive letter or a leading backslash
+    means Windows rules, anything else POSIX rules.
+    """
+    if _WIN_DRIVE_RE.match(value) or value.startswith("\\"):
+        return ntpath
+    return posixpath
+
+
+def is_recorded_abs(value):
+    """True for an absolute path recorded by another tool, POSIX or Windows.
+
+    Accepts ``/x``, ``C:\\x``, ``c:/x``, ``\\\\server\\share\\x`` and the
+    drive-less ``\\x`` on every host and Python version; relative, drive-
+    relative (``C:x``), empty, NUL-containing and non-string values are not.
+    Only use it to decide whether to *keep* a recorded path; anything that
+    touches the local filesystem must still check :func:`_is_rooted_path`.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    return _is_rooted_path(value, recorded_pathmod(value))
+
+
+def resolve_opencode_db(env=None, home=None):
+    """OpenCode data dir plus optional OPENCODE_DB (absolute or file name)."""
+    env = _env(env)
+    is_win = getattr(os.path, "__name__", "") == "ntpath"
+    norm = os.path.normpath if is_win else (lambda p: p)
+    data_root = env.get("XDG_DATA_HOME") or os.path.join(
+        _home(home), ".local", "share")
+    value = env.get("OPENCODE_DB")
+    if value and value != ":memory:":
+        if _is_rooted_path(value, os.path):
+            return norm(value)
+        return norm(os.path.join(data_root, "opencode", value))
+    return norm(os.path.join(data_root, "opencode", "opencode.db"))
+
+
+CLAUDE_PROJECTS = resolve_claude_projects(home=HOME)
+GEMINI_TMP = resolve_gemini_tmp(home=HOME)
+CODEX_SESSIONS = resolve_codex_sessions(home=HOME)
+CODEX_ARCHIVED_SESSIONS = resolve_codex_archived_sessions(home=HOME)
 # OpenCode（sst/opencode）把会话与逐条助手消息用量存进 XDG 数据目录下的 SQLite。
-OPENCODE_DB = os.path.join(
-    os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
-    "opencode", "opencode.db",
-)
+OPENCODE_DB = resolve_opencode_db(home=HOME)
 
 
 def _cache_root():
@@ -93,12 +189,89 @@ def _system_timezone():
 
 
 CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
-# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 24），旧文件不删除。
+# records-v8：文件名沿用 v8 结构；records 内 _v 独立演进（当前 30：v26 起 OpenCode 的
+# compaction 摘要调用计入用量，v27 起 Antigravity 按 TOKENS_PROJECT_ROOTS 为非 git 项目补 cwd，
+# v28 起嵌套根目录取最具体的那个且根目录下的文件不算项目，v29 起忽略 Antigravity
+# 自身数据目录并在 Cwd/多项目冲突时留空，v30 起修正 Gemini CLI 的 input 含 cached 语义与
+# total 守恒校验；旧版本缓存作废重读），旧文件不删除。
 CACHE_FILE = os.path.join(CACHE_DIR, "records-v8.json")
 OUT_DIR = os.path.abspath(os.path.join(os.getcwd(), "out"))
 SESSION_SUMMARY_FILE = os.path.join(OUT_DIR, "session_summaries.json")
 TZ = _system_timezone()
 DEFAULT_SOURCES = ["auto"]
+
+#: Environment variable listing directories whose first-level children are
+#: treated as projects (used when a session has no single git repository).
+PROJECT_ROOTS_ENV = "TOKENS_PROJECT_ROOTS"
+
+
+def project_roots():
+    """Absolute, existing directories from ``TOKENS_PROJECT_ROOTS``.
+
+    Entries are separated by :data:`os.pathsep`. Relative paths, missing
+    directories, empty entries and duplicates are ignored, so an invalid
+    configuration behaves exactly like an unset one.
+    """
+    raw = os.environ.get(PROJECT_ROOTS_ENV, "")
+    roots = []
+    seen = set()
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if not entry or not _is_rooted_path(entry):
+            continue
+        try:
+            if not os.path.isdir(entry):
+                continue
+            root = os.path.realpath(entry)
+        except (OSError, ValueError):
+            continue
+        if root in seen:
+            continue
+        seen.add(root)
+        roots.append(root)
+    return roots
+
+
+def project_roots_signature():
+    """Cache signature: the effective roots, empty when none are configured."""
+    return os.pathsep.join(project_roots())
+
+
+def project_child(path, roots=None, child_cache=None):
+    """First-level project directory under a configured root, if any.
+
+    ``path`` is a resolved absolute path and ``roots`` are absolute, existing
+    directories (defaulting to :func:`project_roots`). Nested roots use the
+    most specific (longest) match. A path outside every root, equal to a root
+    itself, or directly inside a root without a first-level directory (a
+    root-level file) returns ``None``.
+    """
+    if not path:
+        return None
+    if roots is None:
+        roots = project_roots()
+    if not roots:
+        return None
+    ordered = sorted(roots, key=len, reverse=True)
+    real_key = os.path.normcase(path)
+    for root in ordered:
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if not real_key.startswith(os.path.normcase(prefix)):
+            continue
+        relative = path[len(prefix):]
+        first = relative.split(os.sep, 1)[0]
+        if first:
+            child = os.path.join(root, first)
+            if child_cache is None:
+                is_dir = os.path.isdir(child)
+            else:
+                if child not in child_cache:
+                    child_cache[child] = os.path.isdir(child)
+                is_dir = child_cache[child]
+            if is_dir:
+                return child
+        break
+    return None
 
 # Optional CCR (claude-code-router) configuration. When present, readers can
 # resolve request aliases using this user's current router. A missing router

@@ -20,6 +20,17 @@ from tokens_cli import readers
 
 
 class ReadersTests(unittest.TestCase):
+    def test_budget_helpers_reuse_a_known_record_size(self):
+        record = {"ts": "2026-11-19T00:00:00Z"}
+        sizes = {id(record): 123}
+        with mock.patch.object(readers, "_record_retained_bytes",
+                               side_effect=AssertionError("size must be reused")):
+            out = []
+            readers._extend_records(out, [record], 0, sizes)
+        self.assertEqual([record], out)
+        self.assertEqual(123, readers._record_size(record, sizes))
+        # A missing entry falls back to the encoder.
+        self.assertGreater(readers._record_size({}, {}), 0)
     def test_session_title_uses_supplied_index_without_glob(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session-a.jsonl"
@@ -652,6 +663,193 @@ if (model.includes('opus')) { return 'provider-b,backend-large'; }
             self.assertEqual(str(repo), first["cwd"])
             self.assertEqual(str(repo), second["cwd"])
             self.assertNotIn("cwd", third)
+
+    def test_gemini_jsonl_dedup_subagent_and_legacy_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".gemini"
+            tmpdir = root / "tmp"
+            tmpdir.mkdir(parents=True)
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (root / "projects.json").write_text(
+                json.dumps({"projects": {str(repo): "myproj"}}),
+                encoding="utf-8",
+            )
+            chats = tmpdir / "myproj" / "chats"
+            chats.mkdir(parents=True)
+
+            # 1. Migrated pair: session-migrated.json + session-migrated.jsonl coexist.
+            #    gemini_files() must keep only .jsonl so turns are not double-counted.
+            legacy_migrated = chats / "session-migrated.json"
+            legacy_migrated.write_text(json.dumps({
+                "sessionId": "sess-1",
+                "messages": [{
+                    "id": "m1",
+                    "type": "gemini",
+                    "model": "gemini-2.5-pro",
+                    "timestamp": "2026-07-01T00:00:00Z",
+                    "tokens": {"input": 100, "output": 20, "cached": 50, "thoughts": 10, "total": 180},
+                }],
+            }), encoding="utf-8")
+
+            migrated_jsonl = chats / "session-migrated.jsonl"
+            migrated_jsonl.write_text("\n".join([
+                json.dumps({"sessionId": "sess-1", "projectHash": "h1",
+                            "startTime": "2026-07-01T00:00:00Z"}),
+                json.dumps({"id": "u1", "type": "user",
+                            "timestamp": "2026-07-01T00:00:00Z", "content": "hi"}),
+                # Initial write before recordMessageTokens attaches tokens.
+                json.dumps({"id": "m1", "type": "gemini", "model": "gemini-2.5-pro",
+                            "timestamp": "2026-07-01T00:00:00Z", "tokens": None}),
+                # recordMessageTokens appends same id with tokens.
+                json.dumps({"id": "m1", "type": "gemini", "model": "gemini-2.5-pro",
+                            "timestamp": "2026-07-01T00:00:00Z",
+                            "tokens": {"input": 100, "output": 20, "cached": 50, "thoughts": 10, "total": 180}}),
+                # recordToolCalls appends same id again; must NOT double-count.
+                json.dumps({"id": "m1", "type": "gemini", "model": "gemini-2.5-pro",
+                            "timestamp": "2026-07-01T00:00:00Z",
+                            "tokens": {"input": 100, "output": 20, "cached": 50, "thoughts": 10, "total": 180},
+                            "toolCalls": [{"id": "tc1", "name": "read_file"}]}),
+                # Second turn followed by $rewindTo and $patch(removeIds) — billed usage stays.
+                json.dumps({"id": "m2", "type": "gemini", "model": "gemini-2.5-flash",
+                            "timestamp": "2026-07-01T00:05:00Z",
+                            "tokens": {"input": 40, "output": 10, "cached": 0, "total": 50}}),
+                json.dumps({"$rewindTo": "m2"}),
+                json.dumps({"$patch": {"removeIds": ["m1"]}}),
+                json.dumps({"$set": {"sessionId": "sess-1-resumed"}}),
+            ]) + "\n", encoding="utf-8")
+
+            # 2. Unmigrated legacy .json session stays discovered.
+            legacy_only = chats / "session-old.json"
+            legacy_only.write_text(json.dumps({
+                "sessionId": "sess-old",
+                "messages": [{
+                    "type": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "timestamp": "2026-07-01T01:00:00Z",
+                    "tokens": {"input": 10, "output": 5, "cached": 0, "total": 15},
+                }],
+            }), encoding="utf-8")
+
+            # 3. Subagent session nested at chats/<parentId>/<subId>.jsonl
+            #    plus a legacy sibling .json that must be deduplicated away.
+            sub_dir = chats / "sess-1"
+            sub_dir.mkdir()
+            sub_legacy = sub_dir / "subagent-abc.json"
+            sub_legacy.write_text(json.dumps({
+                "sessionId": "subagent-abc",
+                "messages": [{
+                    "id": "sm1", "type": "gemini", "model": "gemini-2.5-flash",
+                    "timestamp": "2026-07-01T02:00:00Z",
+                    "tokens": {"input": 30, "output": 12, "cached": 8, "total": 50},
+                }],
+            }), encoding="utf-8")
+            sub_jsonl = sub_dir / "subagent-abc.jsonl"
+            sub_jsonl.write_text("\n".join([
+                json.dumps({"sessionId": "subagent-abc", "projectHash": "h1",
+                            "kind": "subagent",
+                            "subagentMetadata": {"agentName": "helper", "parentSessionId": "sess-1"}}),
+                json.dumps({"id": "sm1", "type": "gemini", "model": "gemini-2.5-flash",
+                            "timestamp": "2026-07-01T02:00:00Z",
+                            "tokens": {"input": 30, "output": 12, "cached": 8, "total": 50}}),
+            ]) + "\n", encoding="utf-8")
+
+            # Symlinked project alias must not double-count sessions either.
+            alias_proj = tmpdir / "myproj-alias"
+            try:
+                os.symlink(tmpdir / "myproj", alias_proj, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+
+            # Unrelated temp/backup files must be ignored.
+            (chats / "session-migrated.jsonl.tmp-123").write_text("{}\n", encoding="utf-8")
+            (chats / "session-migrated.jsonl.unreadable-999").write_text("{}\n", encoding="utf-8")
+
+            with mock.patch.object(readers.config, "GEMINI_TMP", str(tmpdir)), \
+                    mock.patch.object(readers, "_GEMINI_PROJECT_CACHE", (None, {})):
+                found = readers.gemini_files()
+                self.assertEqual(
+                    sorted([str(migrated_jsonl), str(legacy_only), str(sub_jsonl)]),
+                    found,
+                )
+                self.assertNotIn(str(legacy_migrated), found)
+                glob_files = readers.glob.glob
+                with mock.patch.object(readers.glob, "glob", side_effect=lambda pattern: sorted(
+                        glob_files(pattern), key=lambda path: "myproj-alias" not in path)):
+                    self.assertEqual(found, readers.gemini_files())
+
+                recs_main, partial_main = readers.gemini_parse_state(str(migrated_jsonl))
+                self.assertEqual(0, partial_main)
+                self.assertEqual(2, len(recs_main))
+                self.assertEqual("sess-1-resumed", recs_main[0]["session"])
+                self.assertEqual(str(repo), recs_main[0]["cwd"])
+                self.assertEqual(100, recs_main[0]["input"])
+                self.assertEqual(30, recs_main[0]["output"])  # output 20 + thoughts 10
+                self.assertEqual(50, recs_main[0]["cache_read"])
+                self.assertEqual(180, recs_main[0]["total"])
+                self.assertEqual(50, recs_main[1]["total"])
+
+                recs_sub, partial_sub = readers.gemini_parse_state(str(sub_jsonl))
+                self.assertEqual(0, partial_sub)
+                self.assertEqual(1, len(recs_sub))
+                self.assertEqual("subagent-abc", recs_sub[0]["session"])
+                self.assertEqual(str(repo), recs_sub[0]["cwd"])
+                self.assertEqual(50, recs_sub[0]["total"])
+
+                all_records = readers.read_all(sources=["gemini"], use_cache=False)
+                self.assertEqual(4, len(all_records))
+                self.assertEqual(180 + 50 + 15 + 50, sum(r["total"] for r in all_records))
+
+    def test_gemini_cached_included_in_input_and_total_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session-cached.json"
+            path.write_text(json.dumps({
+                "sessionId": "gem-cache-sess",
+                "messages": [
+                    {
+                        "id": "m1",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2025-12-14T10:00:00Z",
+                        "tokens": {
+                            "input": 10000,
+                            "output": 400,
+                            "cached": 8000,
+                            "thoughts": 100,
+                            "tool": 0,
+                            "total": 10500,
+                        },
+                    },
+                    {
+                        "id": "m2",
+                        "type": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "timestamp": "2025-12-14T10:05:00Z",
+                        "tokens": {
+                            "input": 5000,
+                            "output": 200,
+                            "cached": 4000,
+                            "thoughts": 50,
+                            "tool": 0,
+                            "total": 0,
+                        },
+                    },
+                ],
+            }), encoding="utf-8")
+            recs = readers.gemini_parse(str(path))
+            self.assertEqual(2, len(recs))
+            first = recs[0]
+            self.assertEqual(10500, first["total"])
+            self.assertFalse(first["billing"]["uncertain"])
+            self.assertEqual([2000, 400, 8000, 0, 100], first["billing"]["parts"])
+            parts, uncertain = readers.billing_view(first)
+            self.assertFalse(uncertain)
+            self.assertEqual([2000, 400, 8000, 0, 100], parts)
+            # When tokens.total is omitted/0, fallback must not double-count cached.
+            second = recs[1]
+            self.assertEqual(5250, second["total"])
+            self.assertTrue(second["billing"]["uncertain"])
+            self.assertIn("total_mismatch", second["billing"]["reasons"])
 
     def test_pretty_model_preserves_logged_and_router_backend_names(self):
         names = (

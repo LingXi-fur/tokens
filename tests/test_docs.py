@@ -19,6 +19,7 @@ ENGLISH_PAGES = {
     "data-and-privacy.html",
     "architecture.html",
     "faq.html",
+    "billing-basics.html",
 }
 REQUIRED_PAGES = ENGLISH_PAGES | {"404.html"}
 CHINESE_PAGES = {f"zh/{name}" for name in ENGLISH_PAGES}
@@ -118,12 +119,35 @@ class DocsTests(unittest.TestCase):
         for path, parser in self.parsers.items():
             with self.subTest(page=path.name):
                 self.assertTrue(parser.title, "缺少非空 title")
-                expected = "zh" if path.parent == DOCS / "zh" else "en"
+                if path.parent == DOCS / "design":
+                    # Internal design artifacts (spec prototypes) are single-language
+                    # and not part of the bilingual site; any declared en/zh lang is fine.
+                    expected = ("en", "zh")
+                else:
+                    expected = ("zh",) if path.parent == DOCS / "zh" else ("en",)
                 self.assertTrue(
                     parser.lang and parser.lang.lower().startswith(expected),
-                    f"lang should start with {expected}",
+                    f"lang should start with {' or '.join(expected)}",
                 )
                 self.assertTrue(parser.has_viewport, "缺少 viewport meta")
+
+    def test_every_cli_command_is_documented(self):
+        from tokens_cli import cli, service
+
+        commands = list(cli.RANGES)
+        parser = service.build_parser()
+        action = next(item for item in parser._actions if item.dest == "action")
+        commands.extend(f"service {name}" for name in action.choices)
+        for path in (DOCS / "cli.html", DOCS / "zh" / "cli.html"):
+            text = path.read_text(encoding="utf-8")
+            missing = []
+            for command in commands:
+                if command.startswith("service "):
+                    if command not in text and command.replace("service ", "tokens service ", 1) not in text:
+                        missing.append(command)
+                elif f"<code>{command}</code>" not in text:
+                    missing.append(command)
+            self.assertEqual([], missing, f"{path.name} 缺少命令说明: {missing}")
 
     def test_language_switches_are_reciprocal(self):
         for name in sorted(ENGLISH_PAGES):
@@ -708,6 +732,217 @@ class DocsTests(unittest.TestCase):
                 if parts.scheme in {"http", "https"} or parts.netloc:
                     remote.append(f"{path.name}: {ref}")
         self.assertEqual([], remote, "检测到远程运行时资源:\n" + "\n".join(remote))
+
+    def test_site_css_matches_apple_dark_and_soft_light_spec(self):
+        css = (DOCS / "assets" / "site.css").read_text(encoding="utf-8")
+        css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        lowered_all = css_no_comments.lower()
+
+        def iter_top_level_blocks(source):
+            blocks = []
+            i = 0
+            n = len(source)
+            while i < n:
+                while i < n and source[i].isspace():
+                    i += 1
+                if i >= n:
+                    break
+                brace = source.find("{", i)
+                if brace == -1:
+                    break
+                header = " ".join(source[i:brace].split())
+                depth = 1
+                j = brace + 1
+                while j < n and depth > 0:
+                    if source[j] == "{":
+                        depth += 1
+                    elif source[j] == "}":
+                        depth -= 1
+                    j += 1
+                blocks.append((header, source[brace + 1 : j - 1]))
+                i = j
+            return blocks
+
+        def parse_declarations(body):
+            decls = {}
+            for chunk in body.split(";"):
+                chunk = chunk.strip()
+                if not chunk or ":" not in chunk:
+                    continue
+                name, value = chunk.split(":", 1)
+                decls[name.strip()] = " ".join(value.split())
+            return decls
+
+        top_blocks = iter_top_level_blocks(css_no_comments)
+
+        root_blocks = [body for header, body in top_blocks if header == ":root"]
+        self.assertEqual(1, len(root_blocks), "site.css 应包含唯一默认暗色 :root 块")
+        dark_vars = parse_declarations(root_blocks[0])
+
+        explicit_light_blocks = [
+            body for header, body in top_blocks if header == ':root[data-theme="light"]'
+        ]
+        self.assertEqual(1, len(explicit_light_blocks), "site.css 应包含显式柔和浅色主题块")
+
+        media_light_blocks = [
+            body
+            for header, body in top_blocks
+            if header == "@media (prefers-color-scheme: light)"
+        ]
+        self.assertEqual(1, len(media_light_blocks), "site.css 应包含系统浅色媒体查询块")
+        media_light_inner = iter_top_level_blocks(media_light_blocks[0])
+        self.assertEqual(
+            [(':root:not([data-theme="dark"])',)],
+            [(header,) for header, _ in media_light_inner],
+        )
+
+        # 1. 全站不含渐变、外部字体或远程 CDN
+        for forbidden in ("linear-gradient", "radial-gradient", "conic-gradient", "@import", "http://", "https://"):
+            self.assertNotIn(forbidden, lowered_all, f"site.css 不应包含 {forbidden}")
+
+        # 2. 默认暗色变量对齐 spec.md
+        expected_dark = {
+            "--bg-page": "#000000",
+            "--bg-surface": "#1C1C1E",
+            "--bg-surface-alt": "#2C2C2E",
+            "--bg-elevated": "#2C2C2E",
+            "--fill-control": "#3A3A3C",
+            "--text-primary": "#F5F5F7",
+            "--text-secondary": "#98989D",
+            "--text-tertiary": "#6E6E73",
+            "--text-on-accent": "#FFFFFF",
+            "--separator": "rgba(84, 84, 88, 0.58)",
+            "--separator-strong": "rgba(84, 84, 88, 0.85)",
+            "--accent": "#0A84FF",
+            "--accent-tint": "rgba(10, 132, 255, 0.14)",
+            "--status-success": "#30D158",
+            "--status-warning": "#FF9F0A",
+            "--status-error": "#FF453A",
+            "--glass-bg": "rgba(28, 28, 30, 0.72)",
+            "color-scheme": "dark",
+        }
+        for key, expected_value in expected_dark.items():
+            with self.subTest(dark_var=key):
+                self.assertEqual(expected_value, dark_vars.get(key))
+
+        # 3. 柔和浅色变量对齐 spec.md，大面积表面不使用纯白 #FFFFFF
+        expected_light = {
+            "--bg-page": "#E8E8ED",
+            "--bg-surface": "#F6F6F8",
+            "--bg-surface-alt": "#E2E2E8",
+            "--bg-elevated": "#F8F8FA",
+            "--fill-control": "#FAFAFC",
+            "--text-primary": "#1D1D1F",
+            "--text-secondary": "#5A5A5F",
+            "--text-tertiary": "#6E6E73",
+            "--text-on-accent": "#FFFFFF",
+            "--separator": "rgba(60, 60, 67, 0.16)",
+            "--separator-strong": "rgba(60, 60, 67, 0.28)",
+            "--accent": "#0066CC",
+            "--accent-tint": "rgba(0, 102, 204, 0.10)",
+            "--status-success": "#1D7E36",
+            "--status-warning": "#A84A00",
+            "--status-error": "#C91224",
+            "--glass-bg": "rgba(246, 246, 248, 0.78)",
+            "color-scheme": "light",
+        }
+        explicit_light_vars = parse_declarations(explicit_light_blocks[0])
+        media_light_vars = parse_declarations(media_light_inner[0][1])
+        self.assertEqual(explicit_light_vars, media_light_vars)
+        for key, expected_value in expected_light.items():
+            with self.subTest(light_var=key):
+                self.assertEqual(expected_value, explicit_light_vars.get(key))
+        for surface_var in ("--bg-page", "--bg-surface", "--bg-surface-alt", "--bg-elevated", "--fill-control"):
+            self.assertNotIn(
+                explicit_light_vars.get(surface_var, "").lower(),
+                {"#fff", "#ffffff", "white"},
+                f"柔和浅色 {surface_var} 不应使用纯白",
+            )
+
+        # 4. 毛玻璃、无障碍减少动效与无障碍减少透明均生效
+        self.assertIn("backdrop-filter: blur(20px) saturate(180%)", css_no_comments)
+        self.assertIn("@media (prefers-reduced-motion: reduce)", css_no_comments)
+        self.assertIn("@media (prefers-reduced-transparency: reduce)", css_no_comments)
+
+    def test_billing_basics_pages_parity_links_and_sitemap(self):
+        en_path = DOCS / "billing-basics.html"
+        zh_path = DOCS / "zh" / "billing-basics.html"
+        self.assertTrue(en_path.is_file(), "缺少英文 billing-basics.html")
+        self.assertTrue(zh_path.is_file(), "缺少中文 zh/billing-basics.html")
+
+        h2_id_re = re.compile(r'<h2\b[^>]*\bid="([^"]+)"')
+        en_h2_ids = h2_id_re.findall(en_path.read_text(encoding="utf-8"))
+        zh_h2_ids = h2_id_re.findall(zh_path.read_text(encoding="utf-8"))
+        self.assertTrue(en_h2_ids, "billing-basics.html 缺少带 id 的 h2 标题")
+        self.assertEqual(
+            en_h2_ids,
+            zh_h2_ids,
+            "中英 billing-basics.html 的 <h2 id> 必须一一对应",
+        )
+
+        # Verify every internal link and target anchor (in-page and cross-page).
+        broken = []
+        for page_path in (en_path, zh_path):
+            parser = self.parsers[page_path]
+            for raw_href in parser.links:
+                parts = urlsplit(raw_href)
+                if parts.scheme or parts.netloc or raw_href.startswith(("mailto:", "tel:", "javascript:")):
+                    continue
+                target_path = unquote(parts.path)
+                fragment = unquote(parts.fragment)
+                if target_path:
+                    target = (page_path.parent / target_path).resolve()
+                    try:
+                        target.relative_to(DOCS.resolve())
+                    except ValueError:
+                        broken.append(f"{page_path.relative_to(DOCS)}: 链接越出 docs: {raw_href}")
+                        continue
+                    if target_path.endswith("/"):
+                        target = target / "index.html"
+                    if not target.is_file():
+                        broken.append(f"{page_path.relative_to(DOCS)}: 目标不存在: {raw_href}")
+                        continue
+                else:
+                    target = page_path
+                if fragment:
+                    target_parser = self.parsers.get(target)
+                    if target_parser is None or fragment not in set(target_parser.ids):
+                        broken.append(f"{page_path.relative_to(DOCS)}: 锚点不存在: {raw_href}")
+        self.assertEqual([], broken, "billing-basics 存在无效链接或锚点:\n" + "\n".join(broken))
+
+        # Entry links from FAQ and homepages.
+        for entry_page in (
+            DOCS / "faq.html",
+            DOCS / "zh" / "faq.html",
+            DOCS / "index.html",
+            DOCS / "zh" / "index.html",
+        ):
+            self.assertIn(
+                "billing-basics.html",
+                self.parsers[entry_page].links,
+                f"{entry_page.relative_to(DOCS)} 缺少 billing-basics.html 入口链接",
+            )
+
+        # Sitemap includes both English and Chinese billing-basics pages.
+        sitemap = ET.parse(DOCS / "sitemap.xml")
+        namespace = {
+            "sm": "http://www.sitemaps.org/schemas/sitemap/0.9",
+            "xhtml": "http://www.w3.org/1999/xhtml",
+        }
+        locations = [
+            element.text
+            for element in sitemap.findall("sm:url/sm:loc", namespace)
+        ]
+        alternates = [
+            element.attrib.get("href")
+            for element in sitemap.findall("sm:url/xhtml:link", namespace)
+        ]
+        en_url = "https://lingxi-fur.github.io/tokens/billing-basics.html"
+        zh_url = "https://lingxi-fur.github.io/tokens/zh/billing-basics.html"
+        self.assertIn(en_url, locations)
+        self.assertIn(zh_url, locations)
+        self.assertIn(en_url, alternates)
+        self.assertIn(zh_url, alternates)
 
 
 if __name__ == "__main__":

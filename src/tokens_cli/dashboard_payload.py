@@ -8,7 +8,7 @@ import secrets
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from . import aggregate, config, outcomes, quota, readers, sources as source_registry
+from . import aggregate, config, outcomes, pricing_catalog, quota, readers, sources as source_registry
 
 
 LIGHT_PALETTE = [
@@ -249,7 +249,11 @@ def _flow_add(buckets, left, right, total):
 
 def _reuse_parts(source, total, input_value, output_value, cache_read, cache_write):
     total = max(0, total)
-    fresh_input = max(0, input_value - cache_read) if source == "codex" else max(0, input_value)
+    fresh_input = (
+        max(0, input_value - cache_read)
+        if source in ("codex", "gemini")
+        else max(0, input_value)
+    )
     candidates = [fresh_input, max(0, output_value), max(0, cache_read), max(0, cache_write)]
     parts = []
     remaining = total
@@ -262,7 +266,7 @@ def _reuse_parts(source, total, input_value, output_value, cache_read, cache_wri
 
 
 def _period_add(buckets, period, model, total, input_value=0, output_value=0,
-                cache_read=0, cache_write=0, source="unknown"):
+                cache_read=0, cache_write=0, source="unknown", parts=None):
     item = buckets.get(period)
     if item is None:
         item = {
@@ -277,10 +281,14 @@ def _period_add(buckets, period, model, total, input_value=0, output_value=0,
     item["calls"] += 1
     item["models"][model] = item["models"].get(model, 0) + total
     item["model_calls"][model] = item["model_calls"].get(model, 0) + 1
-    parts = item["reuse_models"].setdefault(model, [0, 0, 0, 0, 0])
-    for index, value in enumerate(_reuse_parts(
-            source, total, input_value, output_value, cache_read, cache_write)):
-        parts[index] += value
+    reuse = item["reuse_models"].setdefault(model, [0, 0, 0, 0, 0])
+    if parts is None:
+        parts = _reuse_parts(
+            source, total, input_value, output_value, cache_read, cache_write)
+    # The same record feeds day/week/month buckets; callers pass one shared
+    # parts tuple instead of recomputing it three times.
+    for index, value in enumerate(parts):
+        reuse[index] += value
 
 
 
@@ -606,9 +614,17 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         parsed_day = date.fromisoformat(day)
         week = aggregate.week_start(parsed_day).isoformat()
         month = aggregate.month_start(parsed_day).isoformat()
-        _period_add(day_periods, day, model, total, input_value, output_value, cache_value, cache_write, source)
-        _period_add(week_periods, week, model, total, input_value, output_value, cache_value, cache_write, source)
-        _period_add(month_periods, month, model, total, input_value, output_value, cache_value, cache_write, source)
+        reuse_parts = _reuse_parts(
+            source, total, input_value, output_value, cache_value, cache_write)
+        _period_add(day_periods, day, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
+        _period_add(week_periods, week, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
+        _period_add(month_periods, month, model, total,
+                    input_value, output_value, cache_value, cache_write, source,
+                    reuse_parts)
         raw_request = record.get("request_model")
         if not anonymize and isinstance(raw_request, str) and raw_request != raw_model:
             day_request[day][model][raw_request] += total
@@ -849,8 +865,8 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
     # 与 payload.source 保持一致：来源未声明时不做额度扫描，避免出现
     # source=[] 却带 Codex 数据的矛盾快照。
     quota_selected = set(sources or ())
-    if include_quota and quota_selected & {"claude", "codex"}:
-        quota_scan = quota.scan_rate_limits(quota_selected, use_cache=True)
+    if include_quota and quota_selected & set(quota.DEFAULT_SOURCES):
+        quota_scan = quota.scan_rate_limits(quota_selected, use_cache=True, now=generated_at)
         quota_block = quota.dashboard_snapshot(quota_selected, quota_scan,
                                                records, generated_at)
     else:
@@ -898,6 +914,16 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         # 额度燃尽预测（#41）：与 tokens quota 同一口径；静态报告是生成时
         # 的快照，serve 每次刷新都会重建。没有 Codex/Claude 数据时为 null。
         "quota": quota_block,
+        # 可选的本地公开价目表缓存（#130）：默认未缓存时为 null；存在时
+        # 仅保留本报告中用到且不在内置 COST_REFERENCE 中的模型条目。
+        "pricing_catalog": pricing_catalog.filter_catalog_for_models(
+            pricing_catalog.load_catalog(),
+            [
+                entry.get("model")
+                for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
+                if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+            ],
+        ),
         # 投入产出（只读 git）：金额用看板费用账本同一份官方参考价；
         # 结构由 live_snapshot 白名单校验，#32 的"今日简报"读这里。
         # 与其余块同样先按报告范围过滤，范围外记录不参与窗口与会话统计。

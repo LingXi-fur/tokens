@@ -1,0 +1,46 @@
+{
+  "schema": "integer",
+  "range": {
+    "since": "string",
+    "until": "string",
+    "is_today": "boolean",
+    "timezone": "string"
+  },
+  "limit": "integer",
+  "anonymized": "boolean",
+  "totals": {
+    "sessions": "integer",
+    "shown": "integer",
+    "cost_usd": "number",
+    "top_cost_usd": "number",
+    "top_share": "number",
+    "tokens": "integer",
+    "cache_read": "integer",
+    "cache_read_share": "number",
+    "unpriced_tokens": "integer",
+    "unpriced_models": [
+      "string"
+    ]
+  },
+  "sessions": [
+    {
+      "rank": "integer",
+      "session": "string",
+      "source": "string",
+      "source_label": "string",
+      "model": "string",
+      "project": "string",
+      "cost_usd": "number",
+      "cost_share": "number",
+      "tokens": "integer",
+      "cache_read": "integer",
+      "cache_read_share": "number",
+      "low_cache_read": "boolean",
+      "unpriced_tokens": "integer",
+      "calls": "integer",
+      "start": "string",
+      "last": "string",
+      "time_span": "string"
+    }
+  ]
+}

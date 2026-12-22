@@ -219,12 +219,28 @@ GLM_GEMINI_2026_11_19 = {
     "zhipu/glm-5": ["1", "3.20", "0.20", "0", "3.20"],
     "gemini-4-neon": ["3", "15", "0.15", "", "15"],
     "gemini-4-hydrogen": ["1.50", "7.50", "0.075", "", "7.50"],
+    # 2026-12-11 复核：官网称 2026-12-01 起路由至 gemini-3.8-flash 并按其计价；表内单价不分日期，
+    # 本机该模型记录全部早于 2026-12-01，故保留路由前原价。
     "gemini-2.5-pro": ["1.25", "10", "0.125", "", "10"],
     "gemini-2.5-flash": ["0.30", "2.50", "0.03", "", "2.50"],
     "gemini-3-flash-preview": ["0.50", "3", "0.05", "", "3"],
 }
+# 2026-12-02 对照 Z.ai 官网核对的 GLM-5.4 条目（USD／百万 token；顺序同 COST_PARTS）。
+GLM_5_4_2026_12_02 = {
+    "glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
+    "zhipu/glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
+}
+# 2026-12-15 对照 StepFun 国际站美元价核对的 step-5 条目（USD／百万 token；顺序同 COST_PARTS）。
+STEP_5_2026_12_15 = {
+    "step-5": ["1", "2.70", "0.10", "", "2.70"],
+}
 # 官网未列出的精确名：保持待定价，不得出现在参考表里。
-UNLISTED_GEMINI = ["gemini-3-pro-preview", "gemini-3.8-flash-n", "gemini-4-argon-trial"]
+UNLISTED_GEMINI = [
+    "gemini-3-pro-preview",
+    "gemini-3.8-flash-n",
+    "gemini-4-argon-trial",
+    "gemini-4-hydrogen-tiered-high",
+]
 
 VIEW_KEYS = ["supported", "currency", "referenceCount", "totalIncomplete", "entries",
              "subtotal", "anyPriced", "fullEstimate", "pricedCount", "pendingCount",
@@ -241,7 +257,7 @@ vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(process.argv[2],'utf8'),ctx,{filename:'cost_core.js'});
 const Core=ctx.CostCore;
 const out={api:{},views:{},helpers:{},shape:{}};
-for(const k of ['parts','reference','defaultConfig','sanitizeConfig','parseRate','modelKey','effectivePrice','moneyText','moneyExact','compute','sanitizeEntryRates','referenceFor'])
+for(const k of ['parts','reference','defaultConfig','sanitizeConfig','parseRate','modelKey','effectivePrice','moneyText','moneyExact','compute','cacheSavings','sanitizeEntryRates','referenceFor'])
   out.api[k]=typeof Core[k];
 const bi=(k,v)=>typeof v==='bigint'?'BigInt:'+v.toString():v;
 const cases=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));
@@ -331,10 +347,11 @@ class CostCoreAssetAssemblyTests(unittest.TestCase):
     def test_dashboard_keeps_thin_wrappers_and_expands_scope_itself(self):
         script = DASHBOARD.read_text(encoding="utf-8")
         self.assertIn("function costComputeView", script)
-        self.assertIn("CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices})", script)
+        self.assertIn("CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices,catalog:DATA.pricing_catalog})", script)
         for name in ("costParseRate", "costSanitizeEntryRates", "costSanitizeConfig",
                      "costDefaultConfig", "costMoneyText", "costExactMoney",
-                     "costModelKey", "costReferenceFor", "costEffectivePrice"):
+                     "costModelKey", "costReferenceFor", "costEffectivePrice",
+                     "costCacheSavings"):
             self.assertIn("function " + name + "(", script)
         # storage keys and memo stay in the production shell, not the core
         self.assertIn("tk-cost-v1", script)
@@ -374,7 +391,8 @@ class CostCoreContractTests(unittest.TestCase):
     def test_api_surface(self):
         expected = {k: "function" for k in
                     ("defaultConfig", "sanitizeConfig", "parseRate", "modelKey", "effectivePrice",
-                     "moneyText", "moneyExact", "compute", "sanitizeEntryRates", "referenceFor")}
+                     "moneyText", "moneyExact", "compute", "cacheSavings", "sanitizeEntryRates",
+                     "referenceFor")}
         expected.update({"parts": "object", "reference": "object"})
         self.assertEqual(expected, self.result["api"])
         self.assertEqual(1, self.result["helpers"]["version"])
@@ -387,7 +405,7 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual(["input", "output", "cache_read", "cache_write", "thoughts"],
                          json.loads(self.result["helpers"]["parts"]))
         self.assertEqual("2026-11-19", self.result["helpers"]["referenceDate"])
-        self.assertEqual("anthropic,openai,google,deepseek,zai,moonshot", self.result["helpers"]["referenceVendors"])
+        self.assertEqual("anthropic,openai,google,deepseek,zai,moonshot,stepfun", self.result["helpers"]["referenceVendors"])
 
     def test_default_config(self):
         self.assertEqual({"v": 1, "currency": "USD", "reference": True, "prices": {}},
@@ -554,7 +572,7 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual(0, view["pendingCount"])
         self.assertTrue(view["fullEstimate"])
         by_id = {e["model"]["identity"]: e for e in view["entries"]}
-        # gemini-2.5-pro: 1.25 + 10 + 0.125 + 0.5*10 = $16.375
+        # gemini-2.5-pro: 1.25 + 10 + 0.125 + 0.5*10 = $16.375（保留路由前原价）
         self.assertEqual("BigInt:16375000000000", by_id["gpro"]["costScaled"])
         self.assertEqual("google", by_id["gpro"]["reference"]["vendor"])
         self.assertEqual("2026-11-19", by_id["gpro"]["reference"]["date"])
@@ -619,9 +637,9 @@ class CostCoreContractTests(unittest.TestCase):
     def test_glm_gemini_reference_entries_match_official_2026_11_19(self):
         table = json.loads(self.result["helpers"]["referenceTable"])
         self.assertEqual("https://docs.z.ai/guides/overview/pricing", table["vendors"]["zai"]["url"])
-        self.assertEqual("https://ai.google.dev/gemini-api/docs/pricing", table["vendors"]["google"]["url"])
+        self.assertEqual("https://aistudio.google.com/docs/pricing", table["vendors"]["google"]["url"])
         self.assertEqual("2026-11-19", table["vendors"]["zai"]["date"])
-        self.assertEqual("2026-11-19", table["vendors"]["google"]["date"])
+        self.assertEqual("2026-12-11", table["vendors"]["google"]["date"])
         for name, rates in GLM_GEMINI_2026_11_19.items():
             entry = table["prices"][name]
             self.assertEqual(rates, entry["rates"], name)
@@ -640,11 +658,34 @@ class CostCoreContractTests(unittest.TestCase):
                 self.assertEqual("", entry["rates"][3], name)  # 官网只列按小时存储价，不折算
                 self.assertEqual(entry["rates"][1], entry["rates"][4], name)  # 输出价含思考 token
                 self.assertIn("Standard", entry["tier"], name)
+        for name, rates in GLM_5_4_2026_12_02.items():
+            entry = table["prices"][name]
+            self.assertEqual(rates, entry["rates"], name)
+            self.assertEqual("2026-12-02", entry["date"], name)
+            self.assertEqual(5, len(entry["rates"]), name)
+            for rate in entry["rates"]:
+                self.assertRegex(rate, r"^(|\d{1,12}(\.\d{1,6})?)$", name)
+            self.assertEqual("zai", entry["vendor"], name)
+            self.assertIn("Z.ai 国际美元价，非国内智谱同价", entry["tier"], name)
+            self.assertIn("缓存存储限时免费", entry["tier"], name)
+            self.assertEqual("0", entry["rates"][3], name)
+        for name, rates in STEP_5_2026_12_15.items():
+            entry = table["prices"][name]
+            self.assertEqual(rates, entry["rates"], name)
+            self.assertEqual("2026-12-15", entry["date"], name)
+            self.assertEqual("stepfun", entry["vendor"], name)
+            self.assertEqual("", entry["rates"][3], name)  # 写缓存已含在未命中输入价内
+            self.assertEqual(entry["rates"][1], entry["rates"][4], name)  # 输出含思考
+        self.assertEqual("https://platform.stepfun.ai/docs/en/guides/pricing/details",
+                         table["vendors"]["stepfun"]["url"])
         for name in UNLISTED_GEMINI:
             self.assertNotIn(name, table["prices"], name)
         # 所有 GLM / Gemini 条目都必须已在上表中逐一核对过，避免漏核
         audited = {k for k in table["prices"] if k.startswith(("glm", "zhipu/", "gemini"))}
-        self.assertEqual(set(GLM_GEMINI_2026_11_19), audited)
+        self.assertEqual(
+            set(GLM_GEMINI_2026_11_19) | set(GLM_5_4_2026_12_02),
+            audited,
+        )
 
     def test_official_pricing_2026_11_19_glm_gemini(self):
         view = self.result["views"]["official-pricing-2026-11-19-glm-gemini"]
@@ -669,6 +710,183 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual("BigInt:5050000000000", by_id["g3flash"]["costScaled"])
         # 合计：8.26 + 1.695 + 5.20 + 6.06 + 18.15 + 5.05 = $44.415
         self.assertEqual("BigInt:44415000000000", view["subtotal"])
+
+    def test_source_scope_filters_rows(self):
+        script = r'''
+const fs=require('fs'),vm=require('vm'),ctx={};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx,{filename:'cost_core.js'});
+const cost={
+  schema:1,
+  components:['input','output','cache_read','cache_write','thoughts'],
+  models:[
+    {source:'claude',model:'claude-sonnet-5.5',identity:'claude-sonnet-5.5',hidden:false},
+    {source:'codex',model:'claude-sonnet-5.5',identity:'claude-sonnet-5.5',hidden:false},
+  ],
+  rows:[
+    ['2026-07-01',0,[1000000,0,0,0,0],1000000,2,false],
+    ['2026-07-01',1,[2000000,0,0,0,0],2000000,3,false],
+  ],
+};
+const days=new Set(['2026-07-01']),models=new Set(['claude-sonnet-5.5']);
+const cfg={v:1,currency:'USD',reference:true,prices:{}};
+const all=ctx.CostCore.compute(cost,{days,models,config:cfg});
+const claudeOnly=ctx.CostCore.compute(cost,{days,models,sources:new Set(['claude']),config:cfg});
+const bi=(k,v)=>typeof v==='bigint'?'BigInt:'+v.toString():v;
+process.stdout.write(JSON.stringify({all,claudeOnly},bi));
+'''
+        proc = subprocess.run(
+            ["node", "-e", script, str(CORE)],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(2, len(data["all"]["entries"]))
+        self.assertEqual("BigInt:3000000", data["all"]["totalTokens"])
+        self.assertEqual("BigInt:5", data["all"]["totalCalls"])
+        self.assertEqual(1, len(data["claudeOnly"]["entries"]))
+        self.assertEqual("claude", data["claudeOnly"]["entries"][0]["model"]["source"])
+        self.assertEqual("BigInt:1000000", data["claudeOnly"]["totalTokens"])
+        self.assertEqual("BigInt:2", data["claudeOnly"]["totalCalls"])
+
+    def test_cache_savings_contracts(self):
+        script = r'''
+const fs=require('fs'),vm=require('vm'),ctx={};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx,{filename:'cost_core.js'});
+const Core=ctx.CostCore;
+const bi=(k,v)=>typeof v==='bigint'?'BigInt:'+v.toString():v;
+const usd=Core.defaultConfig();
+
+// 1. Known reference models + partial empty rate + unlisted + zero-cache unpriced + uncertain
+const mixedCost={
+  schema:1,
+  components:['input','output','cache_read','cache_write','thoughts'],
+  models:[
+    {source:'claude',model:'claude-opus-5.5',identity:'opus',hidden:false},
+    {source:'codex',model:'gpt-6.1-sol',identity:'gpt61',hidden:false},
+    {source:'antigravity',model:'gemini-4-neon',identity:'neon',hidden:false},
+    {source:'antigravity',model:'gemini-4-argon-trial',identity:'argon',hidden:false},
+    {source:'synthetic',model:'partial-rate',identity:'partial',hidden:false},
+    {source:'synthetic',model:'unpriced-no-cache',identity:'nocache',hidden:false},
+    {source:'synthetic',model:'hidden-model',identity:'hid',hidden:true},
+    {source:'gemini',model:'gemini-2.5-pro',identity:'gpro',hidden:false},
+  ],
+  rows:[
+    ['2026-07-01',0,[100000,50000,1000000,0,0],1150000,2,false], // opus: 1M * (4 - 0.20) = $3.80
+    ['2026-07-01',1,[200000,50000,2000000,0,0],2250000,2,false], // gpt-6.1-sol: 2M * (2 - 0.10) = $3.80
+    ['2026-07-01',2,[100000,50000,1000000,50000,0],1200000,1,false], // neon: cache_write '' still computes 1M * (3 - 0.15) = $2.85
+    ['2026-07-01',3,[100000,10000,500000,0,0],610000,1,false], // unlisted -> excluded
+    ['2026-07-01',4,[100000,10000,300000,0,0],410000,1,false], // input set, cache_read '' -> excluded
+    ['2026-07-01',5,[100000,10000,0,0,0],110000,1,false], // unpriced with 0 cache_read -> NOT excluded
+    ['2026-07-01',6,[100000,10000,200000,0,0],310000,1,false], // hidden -> excluded
+    ['2026-07-01',7,[0,0,0,0,0],5735,1,true], // uncertain (e.g. gemini total_mismatch) -> ignored
+    ['2026-07-02',0,[100000,50000,1000000,0,0],1150000,1,false], // day 2 for scope test
+  ],
+};
+const partialCfg={
+  v:1,currency:'USD',reference:true,
+  prices:{'["synthetic","partial-rate"]':{rates:['5','10','','',''],note:''}}
+};
+const allIds=new Set(['opus','gpt61','neon','argon','partial','nocache','hid','gpro']);
+const day1=new Set(['2026-07-01']);
+const viewDay1=Core.compute(mixedCost,{days:day1,models:allIds,config:partialCfg});
+const fromView=Core.cacheSavings(viewDay1);
+const fromScope=Core.cacheSavings(mixedCost,{days:day1,models:allIds,config:partialCfg});
+
+// 2. User custom price priority (override reference + empty override excludes)
+const overrideCfg={
+  v:1,currency:'USD',reference:true,
+  prices:{
+    '["claude","claude-opus-5.5"]':{rates:['10','20','1','',''],note:'custom'},
+    '["codex","gpt-6.1-sol"]':{rates:['','','','',''],note:'cleared'},
+  }
+};
+const customOverride=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['opus','gpt61']),config:overrideCfg});
+
+// 3. BigInt precision beyond 2^53 - 1
+const bigCost={
+  schema:1,
+  components:['input','output','cache_read','cache_write','thoughts'],
+  models:[{source:'codex',model:'gpt-6.1-sol',identity:'gpt61',hidden:false}],
+  rows:[
+    ['2026-07-01',0,[10,10,9007199254740991,0,0],9007199254740991,1,false],
+    ['2026-07-02',0,[10,10,9007199254740991,0,0],9007199254740991,1,false],
+  ],
+};
+const big=Core.cacheSavings(bigCost,{days:new Set(['2026-07-01','2026-07-02']),models:new Set(['gpt61']),config:usd});
+
+// 4. Zero savings cases: no cache_read / equal rates / unsupported schema
+const zeroNoCache=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['nocache']),config:usd});
+const equalRateCfg={v:1,currency:'USD',reference:false,prices:{'["claude","claude-opus-5.5"]':{rates:['2','5','2','',''],note:''}}};
+const zeroEqualRate=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['opus']),config:equalRateCfg});
+const unsupported=Core.cacheSavings({schema:2,components:[],models:[],rows:[]},{days:day1,models:allIds,config:usd});
+const negativeCfg={v:1,currency:'USD',reference:true,prices:{'["claude","claude-opus-5.5"]':{rates:['2','5','5','',''],note:''}}};
+const negativeRate=Core.cacheSavings(mixedCost,{days:day1,models:new Set(['opus','gpt61']),config:negativeCfg});
+
+// 5. Scope filters: source filter + day filter
+const claudeOnly=Core.cacheSavings(mixedCost,{days:new Set(['2026-07-01','2026-07-02']),models:allIds,sources:new Set(['claude']),config:partialCfg});
+
+process.stdout.write(JSON.stringify({fromView,fromScope,customOverride,big,zeroNoCache,zeroEqualRate,unsupported,claudeOnly,negativeRate},bi));
+'''
+        proc = subprocess.run(
+            ["node", "-e", script, str(CORE)],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        data = json.loads(proc.stdout)
+
+        # 1. Mixed known + excluded models; view form equals scope form
+        fv = data["fromView"]
+        self.assertEqual(fv, data["fromScope"])
+        self.assertTrue(fv["supported"])
+        self.assertEqual("USD", fv["currency"])
+        # opus $3.80 + gpt-6.1-sol $3.80 + neon $2.85 = $10.45
+        self.assertEqual("BigInt:10450000000000", fv["savingsScaled"])
+        self.assertEqual(3, fv["pricedCount"])
+        self.assertEqual(3, fv["referenceCount"])
+        self.assertEqual(0, fv["customCount"])
+        self.assertEqual("BigInt:4000000", fv["pricedTokens"])
+        # argon (500k) + partial-rate (300k) + hidden-model (200k) = 3 models, 1,000,000 tokens
+        # unpriced-no-cache (0 cache_read) and uncertain gemini are NOT excluded
+        self.assertEqual(3, fv["excludedCount"])
+        self.assertEqual("BigInt:1000000", fv["excludedTokens"])
+        self.assertEqual({"gemini-4-argon-trial", "partial-rate", "hidden-model"}, set(fv["excludedModels"]))
+
+        # 2. User override beats reference; all-empty user override turns reference model into excluded
+        ov = data["customOverride"]
+        # opus custom: 1M * (10 - 1) = $9.00; gpt-6.1-sol cleared -> excluded (2M)
+        self.assertEqual("BigInt:9000000000000", ov["savingsScaled"])
+        self.assertEqual(1, ov["pricedCount"])
+        self.assertEqual(0, ov["referenceCount"])
+        self.assertEqual(1, ov["customCount"])
+        self.assertEqual(1, ov["excludedCount"])
+        self.assertEqual("BigInt:2000000", ov["excludedTokens"])
+        self.assertEqual(["gpt-6.1-sol"], ov["excludedModels"])
+
+        # 3. BigInt exactness beyond 2^53 - 1
+        big = data["big"]
+        self.assertEqual("BigInt:18014398509481982", big["pricedTokens"])
+        # 18014398509481982 * (2000000 - 100000) = 34227357168015765800000
+        self.assertEqual("BigInt:34227357168015765800000", big["savingsScaled"])
+
+        # 4. Zero savings & unsupported schema
+        self.assertEqual("BigInt:0", data["zeroNoCache"]["savingsScaled"])
+        self.assertEqual(0, data["zeroNoCache"]["pricedCount"])
+        self.assertEqual(0, data["zeroNoCache"]["excludedCount"])
+        self.assertEqual("BigInt:0", data["zeroEqualRate"]["savingsScaled"])
+        self.assertEqual(1, data["zeroEqualRate"]["pricedCount"])
+        # A user cache_read rate above the input rate counts as 0 for that model and
+        # must not cancel gpt-6.1-sol's 2M * (2 - 0.10) = $3.80.
+        self.assertEqual("BigInt:3800000000000", data["negativeRate"]["savingsScaled"])
+        self.assertEqual(2, data["negativeRate"]["pricedCount"])
+        self.assertEqual({"supported": False}, data["unsupported"])
+
+        # 5. Source & day scoping: claude across day1 + day2 = 2M * $3.80 = $7.60
+        cl = data["claudeOnly"]
+        self.assertEqual("BigInt:7600000000000", cl["savingsScaled"])
+        self.assertEqual(1, cl["pricedCount"])
+        self.assertEqual(0, cl["excludedCount"])
 
 
 if __name__ == "__main__":

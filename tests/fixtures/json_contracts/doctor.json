@@ -1,0 +1,166 @@
+{
+  "timezone": "string",
+  "output": "string",
+  "output_parent_writable": "boolean",
+  "cache": "string",
+  "cache_parent_writable": "boolean",
+  "alerts": {
+    "enabled": "boolean",
+    "absolute_usd": "null",
+    "p99_multiplier": "integer",
+    "minimum_usd": "number",
+    "baseline_days": "integer",
+    "window_minutes": "integer",
+    "cooldown_hours": "integer"
+  },
+  "claude_quota_signal": {
+    "state": "string",
+    "settings_status": "string",
+    "configured": "boolean",
+    "observed_at": "null"
+  },
+  "sources": [
+    {
+      "source": "string",
+      "root": "string",
+      "roots": [
+        "string"
+      ],
+      "exists": "boolean",
+      "files": "integer",
+      "readable": "integer"
+    }
+  ],
+  "discovery": [
+    {
+      "source": "string",
+      "label": "string",
+      "root": "string",
+      "roots": [
+        "string"
+      ],
+      "exists": "boolean",
+      "readable": "boolean",
+      "files": "integer"
+    }
+  ],
+  "pricing_coverage": {
+    "days": "integer",
+    "since": "string",
+    "until": "string",
+    "timezone": "string",
+    "totals": {
+      "tokens": "integer",
+      "priced_tokens": "integer",
+      "unpriced_tokens": "integer",
+      "calls": "integer",
+      "unpriced_calls": "integer",
+      "priced_ratio": "number"
+    },
+    "sources": [
+      {
+        "source": "string",
+        "label": "string",
+        "tokens": "integer",
+        "priced_tokens": "integer",
+        "unpriced_tokens": "integer",
+        "calls": "integer",
+        "unpriced_calls": "integer",
+        "priced_ratio": "number"
+      }
+    ],
+    "unpriced_model_count": "integer",
+    "unpriced_models": [
+      {
+        "source": "string",
+        "label": "string",
+        "model": "string",
+        "calls": "integer",
+        "tokens": "integer",
+        "first": "string",
+        "last": "string",
+        "reason": "string",
+        "missing_rates": []
+      }
+    ]
+  },
+  "attribution_coverage": {
+    "days": "integer",
+    "since": "string",
+    "until": "string",
+    "timezone": "string",
+    "totals": {
+      "sessions": "integer",
+      "tokens": "integer",
+      "cost": "number",
+      "in_repo": {
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number"
+      },
+      "cwd_only": {
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number"
+      },
+      "no_cwd": {
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number"
+      },
+      "undetermined": {
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number"
+      },
+      "attributed": {
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number"
+      },
+      "attributed_ratio": "number",
+      "attributed_session_ratio": "number",
+      "attributed_cost_ratio": "number|null"
+    },
+    "sources": [
+      {
+        "source": "string",
+        "label": "string",
+        "sessions": "integer",
+        "tokens": "integer",
+        "cost": "number",
+        "in_repo": {
+          "sessions": "integer",
+          "tokens": "integer",
+          "cost": "number"
+        },
+        "cwd_only": {
+          "sessions": "integer",
+          "tokens": "integer",
+          "cost": "number"
+        },
+        "no_cwd": {
+          "sessions": "integer",
+          "tokens": "integer",
+          "cost": "number"
+        },
+        "undetermined": {
+          "sessions": "integer",
+          "tokens": "integer",
+          "cost": "number"
+        },
+        "attributed": {
+          "sessions": "integer",
+          "tokens": "integer",
+          "cost": "number"
+        },
+        "attributed_ratio": "number",
+        "attributed_session_ratio": "number",
+        "attributed_cost_ratio": "number|null"
+      }
+    ],
+    "no_cwd_model_count": "integer",
+    "no_cwd_models": [],
+    "undetermined_reasons": {}
+  }
+}

@@ -1,0 +1,5 @@
+# Run the complete test suite from the repository. Test fixtures and browser
+# harnesses are not runtime inputs and do not belong in the distribution.
+prune tests
+include README.zh-CN.md
+include CHANGELOG.md

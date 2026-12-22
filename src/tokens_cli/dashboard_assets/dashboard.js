@@ -34,6 +34,7 @@ function decodeWire(wire){
   return decode(wire.d);
 }
 let DATA = decodeWire(WIRE);
+if (WIRE && typeof WIRE === 'object') { WIRE.d = null; WIRE.s = null; }
 // LIVE 归一化：兼容旧后端（缺 has_snapshot/refreshing/checked_at/revision 时按旧语义兜底）。
 const liveConfig=(()=>{
   if(!LIVE||!LIVE.enabled)return {enabled:false};
@@ -61,6 +62,10 @@ const liveConfig=(()=>{
 // 后台页首轮无快照：渲染准备空壳，不显示任何伪造 0 值。
 let livePrepare = liveConfig.enabled && !liveConfig.hasSnapshot;
 const I18N_EXACT = Object.freeze({
+  '显示的工具':'Visible Tools','跳至主内容':'Skip to main content','设置':'Settings','设置与模块开关':'Settings & module toggles','显示设置':'Display settings','界面语言':'Language','切换中英文':'Switch zh / en','单价、预算与额度':'Pricing & budgets','环境动效':'Ambient motion','深度分析与数据体检':'Deep analysis & diagnostics','近 6 个小时桶分布':'Last 6 hourly buckets distribution','会话回放逐轮 Token 波形':'Session replay per-turn token waveform','含全部工具':'All tools','点击恢复显示全部工具':'Click to show all tools','至少保留一个工具':'Keep at least one tool visible','已恢复显示全部工具':'All tools shown',
+  '下载当前明细为 CSV（始终包含全部工具）':'Download current details as CSV (always includes all tools)',
+  '导出每日模型用量为 CSV（始终包含全部工具）':'Export daily model usage as CSV (always includes all tools)',
+  '导出费用明细为 CSV（始终包含全部工具）':'Export cost details as CSV (always includes all tools)',
   '模型对比 · 谁最划算':'Model comparison · Best value',
   '花费按会话内各模型的实际用量精确拆分；提交与行数按花费占比分摊；样本少（会话 < 3 或已定案花费 < $1）不参与排名。':'Spend is split exactly by each model’s usage in the session; commits and lines follow that spend share. Low sample (fewer than 3 sessions or under $1 settled spend) is not ranked.',
   '模型对比':'Model comparison','任务成本':'Task cost','按模型':'By model','按工具':'By tool',
@@ -273,7 +278,11 @@ const I18N_FEATURE_EXACT = Object.freeze({
   '赛季与跨快照时间胶囊只由本地聚合数据生成；这是个人历史，不是全球排名。':'Seasons and cross-snapshot time capsules use local aggregates only; this is personal history, not a global leaderboard.',
   '使用官方参考价（USD）':'Use official reference prices (USD)',
   '官方参考为只读美元基准，不是渠道实际扣费。未改动的空输入使用参考；一旦手填，整条模型价格优先，清空并保存仍保留待定价覆盖。关闭参考可自行填写；CNY 不套 USD，不自动换算。开启参考并确认换币会移除旧手填条目和备注。':'Official references are read-only USD baselines, not actual channel charges. Untouched empty inputs use references; a custom entry takes priority as a whole, even when cleared and saved. Disable references for custom pricing; CNY never uses USD rates or auto conversion. Enabling references and confirming a currency change removes old custom entries and notes.',
-  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
+  '费用':'Cost','费用账本':'Cost Ledger','费用账本 · Cost Ledger':'Cost Ledger','月度预算':'Monthly budget','设置预算':'Set budget','已存预算':'Saved budgets','清除本月预算':'Clear this month’s budget','设置额度':'Manage credits','额度到期追踪':'Credit expiry tracking','添加额度':'Add credit','编辑额度':'Edit credit','保存额度':'Save credit','订阅':'Subscriptions','订阅回本':'Subscription value','添加订阅':'Add subscription','管理订阅':'Manage subscriptions','编辑订阅':'Edit subscription','新建订阅':'New subscription','保存订阅':'Save subscription','未回本':'not paid back','按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。':'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits.','按官方参考或手填单价估算所选区间费用；非实际扣费，私人手填价不嵌入报告':'Estimated from official reference or custom unit prices for the selected range; not actual charges. Private custom prices are never embedded in reports.','设置单价':'Set unit prices','导出费用 CSV':'Export cost CSV','费用明细表':'Cost detail table','费用明细，可横向滚动':'Cost details; scrolls horizontally','设置单价 · 每百万 Token':'Set unit prices · per million tokens','币种':'Currency','CNY 人民币':'CNY (Chinese Yuan)','USD 美元':'USD (US Dollar)','单币种；切换会先清空当前表单价格（需确认，不自动换算），保存后生效':'Single currency; switching first clears the form prices (confirmation required, no auto conversion) and applies only after saving.','切换币种会清空当前已填价格，不会自动换算。确定？':'Switching currency clears the entered prices without auto conversion. Continue?','清空并切换':'Clear and switch','取消':'Cancel','保存并生效':'Save and apply','取消删除':'Cancel deletion','确认删除':'Confirm deletion','搜索模型或来源':'Search models or sources','清除搜索':'Clear search','暂无本地预算设置。':'No local budget settings.','source 是日志来源标签，不是计费渠道，可留短渠道备注；价格为用户确认的当前统一有效价，不自动识别多渠道或历史变化。Claude 缓存写为合并统计，只能配置统一有效单价（不区分 5m/1h 分档）；订阅 Token 额度不能折算为实际花费。留空＝待定价，显式 0＝免费；仅有实际用量的分量需要价格。':'source is a log-source label, not a billing channel; an optional short channel note is allowed. Prices are your confirmed current effective unit rates; multi-channel or historical changes are not auto-detected. Claude cache writes are merged stats, so only one uniform effective price can be configured (no 5m/1h tiers). Subscription token quotas cannot be converted into real spend. Empty means pending; explicit 0 means free. Only components with actual usage need a price.',
+  '进入时光探针':'Enter time probe','报告范围':'Report scope','已返回当前粒度全景':'Returned to current granularity overview','⌁ 返回寻迹':'⌁ Return to Trail',
+  '周期 Pin 继续使用 state.focusPeriod；上一期是同粒度中紧邻的上一条聚合记录。':'Period Pin continues to use state.focusPeriod; the prior period is the immediately preceding aggregate record at the same granularity.',
+  '项目信号来自完整筛选项目聚合及真实项目→模型流向，不会推断项目与会话的配对关系。':'Project signals come from full filtered project aggregates and actual project → model flow; no project-to-session pairing is inferred.',
+  '会话信号来自完整筛选会话聚合及真实模型→会话流向；它与项目证据保持平行，不构造配对关系。':'Session signals come from full filtered session aggregates and actual model → session flow; they stay parallel to project evidence without inferring a pairing.',
 });
 const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^([\d,]+) Token · 点击 Pin 到 Signal Dock$/,(_,v)=>`${v} Tokens · Click to Pin in Signal Dock`],
@@ -290,6 +299,16 @@ const I18N_FEATURE_PATTERNS = Object.freeze([
   [/^峰值剖面 · (.+)$/,(_,period)=>`Peak profile · ${period}`],
   [/^报告范围最近记录后端：(.+)$/,(_,backend)=>`Latest recorded backend in report range: ${backend}`],
   [/^日内最高小时 (\d\d:\d\d) · ([\d,.]+) Token（按日期聚合）$/,(_,hour,total)=>`Busiest recorded hour ${hour} · ${total} Tokens (aggregated by date)`],
+  [/^(\d{2}-\d{2}|\d{4}-\d{2}-\d{2}) Token 构成$/,(_,period)=>`${period} Token composition`],
+  [/^(模型|周期|项目|会话|信号) · (.+)$/,(_,type,rest)=>`${{'模型':'Model','周期':'Period','项目':'Project','会话':'Session','信号':'Signal'}[type]||type} · ${englishText(rest)}`],
+  [/^([\d,]+) 个模型分量$/,(_,count)=>`${count} model components`],
+  [/^分子 ([\d,]+) \/ 当前范围 ([\d,]+)$/,(_,num,den)=>`Numerator ${num} / current scope ${den}`],
+  [/^周期 (.+)$/,(_,period)=>`Period ${period}`],
+  [/^时光探针 (.+)$/,(_,period)=>`Time probe ${period}`],
+  [/^正在回看 (.+)$/,(_,period)=>`Inspecting ${period}`],
+  [/^日期范围已更新 · (.+)$/,(_,range)=>`Date range updated · ${range}`],
+  [/^时光探针已锁定 (.+)$/,(_,period)=>`Time probe pinned to ${period}`],
+  [/^只看 (.+)$/,(_,label)=>`Showing only ${label}`],
 ]);
 const I18N_FEATURE_REPLACEMENTS = Object.freeze([
   ['已聚焦','Focused '],
@@ -304,6 +323,7 @@ const I18N_FEATURE_REPLACEMENTS = Object.freeze([
   ['状态 ','Status '],['升温','Rising'],['平稳','Steady'],['降温','Cooling'],['按日','Daily'],['按周','Weekly'],['按月','Monthly'],['；变化 ','; change '],['变化 ','Change '],[' · 全景',' · Overview'],[' · 全部模型',' · All models'],
   [' · 本页装载了',' · This page holds'],['· 本页装载了','· This page holds'],['时区 ','Time zone '],['报告范围最近记录后端：','Latest recorded backend in report range: '],
   ['你的缓存替你记住了','Your cache remembered it for you'],['按模型拆解的 Token 变化','Token change by model'],[' · 聚焦该期 →',' · Focus this period →'],[' · 查看项目证据',' · View project evidence'],[' Token 模型总量',' Tokens model total'],['打开项目透镜 →','Open project lens →'],['调用','Calls'],['总 token','Total tokens'],['缓存占比','Cache share'],['输出占比','Output share'],['未命名会话','Untitled session'],
+  [' · Esc 返回全景',' · Esc to exit'],[' · 点击或按 Enter 提交',' · Click or press Enter to commit'],
 ]);
 const I18N_LIVE_EXACT = Object.freeze({
   '静态快照':'Static snapshot',
@@ -432,6 +452,9 @@ function applyLanguage(language,persist=true){
   localizeTree();
   i18nRestoring=false;
   syncLanguageControl();
+  if(typeof syncThemeButtonLabel==='function')syncThemeButtonLabel();
+  const sm=document.getElementById('signal-main');if(sm)sm.setAttribute('aria-label',dashboardLanguage==='en'?'Signal Dock':'Signal Dock 信号坞');
+  if(typeof applyMotion==='function'&&document.getElementById('motion-select'))applyMotion(document.getElementById('motion-select').value,false);
   renderLiveChrome();
   if(previousLanguage!==dashboardLanguage&&typeof state!=='undefined'){
     if(livePrepare){applyLiveShell(true);}else{
@@ -460,12 +483,248 @@ function toggleLanguage(){
 }
 
 const state = { gran: 'month', models: new Set(DATA.models), otherModels: new Set(), focusPeriod:null, compare:false, range:'all', rangeDate:'', renderedRangeStateKey:null };
-function allOtherSubModels(){
-  const totals=Object.create(null);
-  (DATA.other_models||[]).forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
-  return Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name);
+
+/* ---- 显示的工具（来源可见性，只存本机浏览器 tk-sources-v1） ---- */
+const SOURCES_KEY='tk-sources-v1';
+const ATB_AGENT_SOURCES=Object.freeze({'claude-code':'claude','codex':'codex','gemini-cli':'gemini','opencode':'opencode'});
+function atbAgentSource(agent){
+  if(typeof agent!=='string'||!agent)return null;
+  if(Object.prototype.hasOwnProperty.call(ATB_AGENT_SOURCES,agent))return ATB_AGENT_SOURCES[agent];
+  if(DATA.source_labels&&Object.prototype.hasOwnProperty.call(DATA.source_labels,agent))return agent;
+  return null;
 }
-if(state.models.has('other'))allOtherSubModels().forEach(name=>state.otherModels.add(name));
+function sourceDisplayName(src){
+  const labels=DATA.source_labels||{};
+  return labels[src]||src;
+}
+function availableSources(){
+  const seen=new Set(),ordered=[],present=new Set();
+  const add=src=>{if(typeof src==='string'&&src&&!seen.has(src)){seen.add(src);ordered.push(src);}};
+  const provSources=DATA.provenance&&DATA.provenance.sources&&typeof DATA.provenance.sources==='object'?DATA.provenance.sources:{};
+  Object.entries(provSources).forEach(([src,info])=>{
+    if(info&&(Number(info.records)>0||Number(info.total)>0))present.add(src);
+  });
+  (DATA.cost&&Array.isArray(DATA.cost.models)?DATA.cost.models:[]).forEach(entry=>{
+    if(entry&&typeof entry.source==='string'&&entry.source)present.add(entry.source);
+  });
+  const achSources=DATA.achievement_stats&&DATA.achievement_stats.source_totals&&typeof DATA.achievement_stats.source_totals==='object'?DATA.achievement_stats.source_totals:{};
+  Object.entries(achSources).forEach(([src,val])=>{if(Number(val)>0)present.add(src);});
+  if(DATA.quota&&typeof DATA.quota==='object'){
+    if(Array.isArray(DATA.quota.codex)&&DATA.quota.codex.length)present.add('codex');
+    if(DATA.quota.claude&&typeof DATA.quota.claude==='object')present.add('claude');
+  }
+  if(DATA.outcomes&&typeof DATA.outcomes==='object'){
+    (Array.isArray(DATA.outcomes.sources)?DATA.outcomes.sources:[]).forEach(row=>{
+      if(row&&typeof row.source==='string'&&row.source)present.add(row.source);
+    });
+    const taskAgents=DATA.outcomes.tasks&&Array.isArray(DATA.outcomes.tasks.agents)?DATA.outcomes.tasks.agents:[];
+    taskAgents.forEach(row=>{const src=atbAgentSource(row&&row.agent);if(src)present.add(src);});
+  }
+  (Array.isArray(DATA.request_models)?DATA.request_models:[]).forEach(item=>{
+    if(item&&typeof item.source==='string'&&item.source)present.add(item.source);
+  });
+  if(!present.size&&Array.isArray(DATA.source)){
+    DATA.source.forEach(src=>{if(typeof src==='string'&&src)present.add(src);});
+  }
+  (Array.isArray(DATA.source)?DATA.source:[]).forEach(src=>{if(present.has(src))add(src);});
+  [...present].sort().forEach(add);
+  return ordered;
+}
+function loadHiddenSources(){
+  try{
+    const raw=localStorage.getItem(SOURCES_KEY);
+    if(!raw)return new Set();
+    const parsed=JSON.parse(raw);
+    if(!parsed||typeof parsed!=='object'||Array.isArray(parsed)||parsed.v!==1||!Array.isArray(parsed.hidden))return new Set();
+    return new Set(parsed.hidden.filter(s=>typeof s==='string'&&s.length>0));
+  }catch(e){
+    return new Set();
+  }
+}
+function saveHiddenSources(hiddenSet){
+  try{
+    localStorage.setItem(SOURCES_KEY,JSON.stringify({v:1,hidden:[...hiddenSet]}));
+  }catch(e){}
+}
+let rawHiddenSources=loadHiddenSources();
+function effectiveHiddenSources(){
+  const avail=availableSources();
+  if(avail.length<=1)return new Set();
+  const hidden=new Set();
+  avail.forEach(src=>{if(rawHiddenSources.has(src))hidden.add(src);});
+  if(hidden.size>=avail.length)return new Set();
+  return hidden;
+}
+function visibleSourceSet(){
+  const avail=availableSources(),hidden=effectiveHiddenSources();
+  return new Set(avail.filter(s=>!hidden.has(s)));
+}
+function hasHiddenSources(){return effectiveHiddenSources().size>0;}
+function isSourceHidden(src){return typeof src==='string'&&effectiveHiddenSources().has(src);}
+function sourceFilterKey(){return [...effectiveHiddenSources()].sort().join(',');}
+
+function sourceFilteredView(){
+  if(!hasHiddenSources())return null;
+  return memoDerived('srcview|'+sourceFilterKey(),()=>{
+    const cost=DATA.cost;
+    if(!cost||cost.schema!==1||!Array.isArray(cost.models)||!Array.isArray(cost.rows))return null;
+    const hidden=effectiveHiddenSources();
+    const origDayMap=Object.create(null);
+    (DATA.day||[]).forEach(r=>{if(r&&r.period)origDayMap[r.period]=r;});
+    const origReuseDayMap=Object.create(null);
+    ((DATA.reuse&&DATA.reuse.day)||[]).forEach(pair=>{if(Array.isArray(pair)&&pair[0])origReuseDayMap[pair[0]]=pair[1]||{};});
+    const costParts=Array.isArray(cost.components)?cost.components:['input','output','cache_read','cache_write','thoughts'];
+    const pIdx=['input','output','cache_read','cache_write','thoughts'].map(n=>costParts.indexOf(n));
+    const hiddenDayModels=new Set();
+    const visibleIdentities=new Set();
+    const costDayTotals=Object.create(null);
+    const costDayCalls=Object.create(null);
+    const costDayCacheRead=Object.create(null);
+    const costDayReuse=Object.create(null);
+    const otherByDay=Object.create(null);
+    const daysSet=new Set();
+    for(const row of cost.rows){
+      if(!Array.isArray(row)||row.length<5)continue;
+      const day=row[0],idx=row[1],parts=row[2],reported=Number(row[3])||0,calls=Number(row[4])||0,uncertain=row[5]===true;
+      const cm=Number.isInteger(idx)&&idx>=0?cost.models[idx]:null;
+      if(!cm||typeof day!=='string'||typeof cm.source!=='string'||typeof cm.identity!=='string')continue;
+      const identity=cm.identity,dmKey=day+'\0'+identity;
+      if(hidden.has(cm.source)){hiddenDayModels.add(dmKey);continue;}
+      visibleIdentities.add(identity);
+      daysSet.add(day);
+      const dt=costDayTotals[day]||(costDayTotals[day]=Object.create(null));
+      dt[identity]=(dt[identity]||0)+reported;
+      const dc=costDayCalls[day]||(costDayCalls[day]=Object.create(null));
+      dc[identity]=(dc[identity]||0)+calls;
+      if(identity==='other'&&!cm.hidden&&cm.model&&cm.model!=='other'){
+        const ob=otherByDay[day]||(otherByDay[day]=Object.create(null));
+        ob[cm.model]=(ob[cm.model]||0)+reported;
+      }
+      if(!uncertain&&Array.isArray(parts)){
+        const crVal=pIdx[2]>=0?(Number(parts[pIdx[2]])||0):0;
+        const dcr=costDayCacheRead[day]||(costDayCacheRead[day]=Object.create(null));
+        dcr[identity]=(dcr[identity]||0)+crVal;
+        const inpVal=pIdx[0]>=0?(Number(parts[pIdx[0]])||0):0;
+        const outVal=(pIdx[1]>=0?(Number(parts[pIdx[1]])||0):0)+(pIdx[4]>=0?(Number(parts[pIdx[4]])||0):0);
+        const cwVal=pIdx[3]>=0?(Number(parts[pIdx[3]])||0):0;
+        const remVal=Math.max(0,reported-inpVal-outVal-crVal-cwVal);
+        const dr=costDayReuse[day]||(costDayReuse[day]=Object.create(null));
+        const arr=dr[identity]||(dr[identity]=[0,0,0,0,0]);
+        arr[0]+=inpVal;arr[1]+=outVal;arr[2]+=crVal;arr[3]+=cwVal;arr[4]+=remVal;
+      }
+    }
+    const dayRows=[],reuseDay=[],dayCacheRead=Object.create(null);
+    const sortedDays=[...daysSet].sort();
+    for(const day of sortedDays){
+      const orig=origDayMap[day]||null;
+      const origDet=DATA.day_details&&DATA.day_details[day]?DATA.day_details[day]:null;
+      const origReuse=origReuseDayMap[day]||null;
+      const dt=costDayTotals[day]||{},dc=costDayCalls[day]||{},dcr=costDayCacheRead[day]||{},dr=costDayReuse[day]||{};
+      const models={},model_calls={},reuseModels={},cacheMap={};
+      let total=0,calls=0;
+      const ids=new Set([...Object.keys(dt),...Object.keys(dc)]);
+      ids.forEach(identity=>{
+        const mixed=hiddenDayModels.has(day+'\0'+identity);
+        const mTok=(!mixed&&orig&&orig.models&&Object.prototype.hasOwnProperty.call(orig.models,identity))?(Number(orig.models[identity])||0):(dt[identity]||0);
+        const mCal=(!mixed&&orig&&orig.model_calls&&Object.prototype.hasOwnProperty.call(orig.model_calls,identity))?(Number(orig.model_calls[identity])||0):(dc[identity]||0);
+        if(mTok||mCal){
+          if(mTok){models[identity]=mTok;total+=mTok;}
+          if(mCal){model_calls[identity]=mCal;calls+=mCal;}
+        }
+        const cr=(!mixed&&origDet&&origDet.cache_read_models&&Object.prototype.hasOwnProperty.call(origDet.cache_read_models,identity))?(Number(origDet.cache_read_models[identity])||0):(dcr[identity]||0);
+        if(cr)cacheMap[identity]=cr;
+        const rv=(!mixed&&origReuse&&Array.isArray(origReuse[identity]))?origReuse[identity].slice():(dr[identity]?dr[identity].slice():null);
+        if(rv&&rv.some(v=>v>0))reuseModels[identity]=rv;
+      });
+      if(total>0||calls>0){
+        const reqs={};
+        if(orig&&orig.request_models&&typeof orig.request_models==='object'){
+          Object.entries(orig.request_models).forEach(([backend,aliases])=>{
+            if(visibleIdentities.has(backend))reqs[backend]=aliases;
+          });
+        }
+        dayRows.push({period:day,total,calls,models,model_calls,request_models:reqs});
+        dayCacheRead[day]=cacheMap;
+        if(Object.keys(reuseModels).length)reuseDay.push([day,reuseModels]);
+      }
+    }
+    const aggGran=gran=>{
+      const buckets=new Map();
+      dayRows.forEach(row=>{
+        const period=projectPeriod(row.period,gran);
+        let b=buckets.get(period);
+        if(!b){b={period,total:0,calls:0,models:{},model_calls:{}};buckets.set(period,b);}
+        b.total+=row.total;b.calls+=row.calls;
+        Object.entries(row.models).forEach(([m,v])=>{b.models[m]=(b.models[m]||0)+v;});
+        Object.entries(row.model_calls).forEach(([m,v])=>{b.model_calls[m]=(b.model_calls[m]||0)+v;});
+      });
+      return [...buckets.values()].sort((a,b)=>a.period.localeCompare(b.period));
+    };
+    const aggReuse=gran=>{
+      const buckets=new Map();
+      reuseDay.forEach(([day,byModel])=>{
+        const period=projectPeriod(day,gran);
+        let b=buckets.get(period);
+        if(!b){b=[period,{}];buckets.set(period,b);}
+        Object.entries(byModel).forEach(([m,vals])=>{
+          const t=b[1][m]||(b[1][m]=[0,0,0,0,0]);
+          vals.forEach((v,i)=>{t[i]=(t[i]||0)+(Number(v)||0);});
+        });
+      });
+      return [...buckets.values()].sort((a,b)=>a[0].localeCompare(b[0]));
+    };
+    const other_models=Object.keys(otherByDay).sort().map(day=>({day,models:otherByDay[day]})).filter(r=>Object.keys(r.models).length>0);
+    const models=(DATA.models||[]).filter(m=>visibleIdentities.has(m));
+    return {
+      models,
+      day:dayRows,
+      week:aggGran('week'),
+      month:aggGran('month'),
+      other_models,
+      dayCacheRead,
+      reuse:{day:reuseDay,week:aggReuse('week'),month:aggReuse('month')},
+    };
+  });
+}
+function effectiveModels(){const v=sourceFilteredView();return v?v.models:(DATA.models||[]);}
+function effectiveActiveModelSet(){const allowed=new Set(effectiveModels());return new Set([...state.models].filter(m=>allowed.has(m)));}
+function effectiveGranRows(gran){const v=sourceFilteredView();return v?v[gran]:(DATA[gran]||[]);}
+function effectiveOtherModelsList(){const v=sourceFilteredView();return v?v.other_models:(DATA.other_models||[]);}
+function effectiveReuseRows(gran){const v=sourceFilteredView();return v?v.reuse[gran]:((DATA.reuse||{})[gran]||[]);}
+function effectiveDayCacheRead(day,model){
+  const v=sourceFilteredView();
+  if(v)return (v.dayCacheRead[day]&&v.dayCacheRead[day][model])||0;
+  return (DATA.day_details&&DATA.day_details[day]&&DATA.day_details[day].cache_read_models&&DATA.day_details[day].cache_read_models[model])||0;
+}
+
+let dataRevision=0,stateRevision=0,derivedRevision=-1,derivedCache={};
+const refIds=new WeakMap();let nextRefId=1;
+function refId(obj){if(!obj||typeof obj!=='object')return 0;let id=refIds.get(obj);if(!id){id=nextRefId++;refIds.set(obj,id);}return id;}
+function invalidateDerived(){stateRevision++;derivedCache={};derivedRevision=stateRevision;}
+function memoDerived(key,build){if(derivedRevision!==stateRevision){derivedCache={};derivedRevision=stateRevision;}if(!Object.prototype.hasOwnProperty.call(derivedCache,key))derivedCache[key]=build();return derivedCache[key];}
+function otherModelsKey(){
+  if(!state.otherModels)return '*';
+  let out='';
+  for(const name of state.otherModels)out+='\0'+name;
+  return out;
+}
+function rawAllOtherSubModels(){
+  const src=DATA.other_models||[];
+  return memoDerived('rawOtherSubs|'+dataRevision+'|'+refId(src),()=>{
+    const totals=Object.create(null);
+    src.forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
+    return Object.freeze(Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name));
+  });
+}
+function allOtherSubModels(){
+  const src=effectiveOtherModelsList();
+  return memoDerived('otherSubs|'+dataRevision+'|'+sourceFilterKey()+'|'+refId(src),()=>{
+    const totals=Object.create(null);
+    src.forEach(row=>Object.entries(row?.models||{}).forEach(([name,value])=>{totals[name]=(totals[name]||0)+Number(value||0);}));
+    return Object.freeze(Object.entries(totals).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).map(([name])=>name));
+  });
+}
+if(state.models.has('other'))rawAllOtherSubModels().forEach(name=>state.otherModels.add(name));
 let previousOtherModels=null;
 const intervalState = {active:false,start:null,end:null,bStart:null,dragStart:-1,dragEnd:-1};
 const deltaEvidenceState = {model:null,scope:null};
@@ -478,10 +737,7 @@ Object.defineProperties(signalState,{preview:{get(){return this.peek;},set(value
 const calendarState={month:null,manual:false,baseKey:null,base:null,stripEnd:null,stripFocusDay:null,stripCellsByDay:null,readoutSource:'strip',focusDay:null,cellsByDay:null,monthOffset:0,monthDays:0,renderedMonth:null};
 let selectedProject=null;
 let lastTotal = 0;
-let stateRevision=0,derivedRevision=-1,derivedCache={};
-function invalidateDerived(){stateRevision++;derivedCache={};derivedRevision=stateRevision;}
-function memoDerived(key,build){if(derivedRevision!==stateRevision){derivedCache={};derivedRevision=stateRevision;}if(!Object.prototype.hasOwnProperty.call(derivedCache,key))derivedCache[key]=build();return derivedCache[key];}
-function stateKey(){return state.gran+'|'+[...state.models].sort().join(',')+'|'+[...(state.otherModels||[])].sort().join(',')+'|'+(state.focusPeriod||'')+'|'+(typeof rangeStateKey==='function'?rangeStateKey():'legacy');}
+function stateKey(){return state.gran+'|'+[...state.models].sort().join(',')+'|'+[...(state.otherModels||[])].sort().join(',')+'|'+(state.focusPeriod||'')+'|'+(typeof rangeStateKey==='function'?rangeStateKey():'legacy')+'|src:'+(typeof sourceFilterKey==='function'?sourceFilterKey():'');}
 const LABEL = {day:'日期', week:'周(始)', month:'月份'};
 const RANGE_PRESETS=Object.freeze(['all','today','yesterday','last7','custom']);
 const ISO_DAY_RE=/^\d{4}-\d{2}-\d{2}$/;
@@ -494,11 +750,29 @@ function addISODays(day,delta){
   const [y,m,d]=day.split('-').map(Number),dt=new Date(Date.UTC(y,m-1,d+delta));
   return dt.getUTCFullYear()+'-'+String(dt.getUTCMonth()+1).padStart(2,'0')+'-'+String(dt.getUTCDate()).padStart(2,'0');
 }
+const reportTzCache=new Map();
+let reportTodayCache=null,rangeInfoCache=null,renderRangeDepth=0,renderRangeCache=null;
+function withRenderRangeScope(fn){
+  renderRangeDepth++;
+  try{return fn();}
+  finally{renderRangeDepth--;if(renderRangeDepth===0)renderRangeCache=null;}
+}
 function reportTimeZone(){const tz=DATA.snapshot?.timezone;return typeof tz==='string'?tz:'';}
+function reportTimeZoneEntry(tz){
+  if(!tz||tz==='system local time')return {iana:false,fmt:null};
+  let entry=reportTzCache.get(tz);
+  if(entry)return entry;
+  entry={iana:false,fmt:null};
+  try{
+    const fmt=new Intl.DateTimeFormat('en-US',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'});
+    fmt.formatToParts(new Date());
+    entry={iana:true,fmt};
+  }catch(e){}
+  reportTzCache.set(tz,entry);
+  return entry;
+}
 function reportTimeZoneIsIana(){
-  const tz=reportTimeZone();
-  if(!tz||tz==='system local time')return false;
-  try{new Intl.DateTimeFormat('en-US',{timeZone:tz}).format(new Date());return true;}catch(e){return false;}
+  return reportTimeZoneEntry(reportTimeZone()).iana;
 }
 function generatedDay(){
   const explicit=typeof DATA.calendar_day==='string'?DATA.calendar_day.slice(0,10):'';
@@ -507,26 +781,54 @@ function generatedDay(){
   return isoDayValid(fallback)?fallback:null;
 }
 function reportToday(){
-  if(reportTimeZoneIsIana()){
+  const tz=reportTimeZone(),gen=generatedDay()||'';
+  const entry=reportTimeZoneEntry(tz);
+  if(entry.iana&&entry.fmt){
+    const now=new Date(),minuteBucket=Math.floor(now.getTime()/60000);
+    const key=tz+'|'+minuteBucket;
+    if(reportTodayCache&&reportTodayCache.key===key)return reportTodayCache.value;
     try{
-      const parts=new Intl.DateTimeFormat('en-US',{timeZone:reportTimeZone(),year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
-      const get=type=>{const part=parts.find(item=>item.type===type);return part?part.value:'';};
-      const day=get('year')+'-'+get('month')+'-'+get('day');
-      if(isoDayValid(day))return {day,anchored:false};
+      const parts=entry.fmt.formatToParts(now);
+      let y='',m='',d='';
+      for(let i=0;i<parts.length;i++){
+        const item=parts[i];
+        if(item.type==='year')y=item.value;
+        else if(item.type==='month')m=item.value;
+        else if(item.type==='day')d=item.value;
+      }
+      const day=y+'-'+m+'-'+d;
+      if(isoDayValid(day)){
+        const value=Object.freeze({day,anchored:false});
+        reportTodayCache={key,value};
+        return value;
+      }
     }catch(e){}
   }
-  return {day:generatedDay(),anchored:true};
+  return {day:gen||null,anchored:true};
 }
 function rangeInfo(){
+  const tz=reportTimeZone(),gen=generatedDay()||'',req=state.range,rd=state.rangeDate||'';
+  if(renderRangeDepth>0&&renderRangeCache&&renderRangeCache.tz===tz&&renderRangeCache.gen===gen&&renderRangeCache.req===req&&renderRangeCache.rd===rd){
+    return renderRangeCache.info;
+  }
   const today=reportToday();
-  let preset=RANGE_PRESETS.includes(state.range)?state.range:'all';
-  let since=null,until=null,days=null;
-  if(preset==='today'&&today.day){since=until=today.day;days=[today.day];}
-  else if(preset==='yesterday'&&today.day){since=until=addISODays(today.day,-1);days=[since];}
-  else if(preset==='last7'&&today.day){until=today.day;since=addISODays(today.day,-6);days=Array.from({length:7},(_,i)=>addISODays(since,i));}
-  else if(preset==='custom'&&isoDayValid(state.rangeDate)){since=until=state.rangeDate;days=[since];}
-  else preset='all';
-  return {preset,requested:state.range,since,until,days,anchor:today.day,anchored:today.anchored,timeZone:reportTimeZone()||'system local time'};
+  const cacheKey=tz+'|'+gen+'|'+(today.day||'')+'|'+(today.anchored?'1':'0')+'|'+(req===undefined?'':String(req))+'|'+rd;
+  let info;
+  if(rangeInfoCache&&rangeInfoCache.key===cacheKey){
+    info=rangeInfoCache.info;
+  }else{
+    let preset=RANGE_PRESETS.includes(req)?req:'all';
+    let since=null,until=null,days=null;
+    if(preset==='today'&&today.day){since=until=today.day;days=Object.freeze([today.day]);}
+    else if(preset==='yesterday'&&today.day){since=until=addISODays(today.day,-1);days=Object.freeze([since]);}
+    else if(preset==='last7'&&today.day){until=today.day;since=addISODays(today.day,-6);days=Object.freeze(Array.from({length:7},(_,i)=>addISODays(since,i)));}
+    else if(preset==='custom'&&isoDayValid(rd)){since=until=rd;days=Object.freeze([since]);}
+    else preset='all';
+    info=Object.freeze({preset,requested:req,since,until,days,anchor:today.day,anchored:today.anchored,timeZone:tz||'system local time'});
+    rangeInfoCache={key:cacheKey,info};
+  }
+  if(renderRangeDepth>0)renderRangeCache={tz,gen,req,rd,info};
+  return info;
 }
 function rangeActive(){return !!rangeInfo().since;}
 function dayInRange(day,info=rangeInfo()){return !info.since||(typeof day==='string'&&day>=info.since&&day<=info.until);}
@@ -551,11 +853,11 @@ function rangeLabel(info=rangeInfo()){
   const span=info.since===info.until?info.since:info.since+' → '+info.until;
   return (info.anchored?(dashboardLanguage==='en'?'Generated day ':'生成日 '):'')+span;
 }
-function periodScopeDays(period,gran=state.gran){
-  const info=rangeInfo(),days=periodDays(period,gran);
+function periodScopeDays(period,gran=state.gran,info=rangeInfo()){
+  const days=periodDays(period,gran);
   return info.since?days.filter(day=>day>=info.since&&day<=info.until):days;
 }
-function periodTouchesRange(period,gran=state.gran){return periodScopeDays(period,gran).length>0;}
+function periodTouchesRange(period,gran=state.gran,info=rangeInfo()){return periodScopeDays(period,gran,info).length>0;}
 
 function compareActive(){return state.compare||signalState.compareHeld;}
 function exactnessActive(){return signalState.exactHeld||signalState.exactPinned;}
@@ -601,29 +903,39 @@ const pretty = m => DATA.pretty[m] || m;
 const pct = (a,b) => b? ((a/b*100).toFixed(1)+'%') : '0%';
 const otherModelTotals=days=>{
   const totals=Object.create(null),selected=new Set(days);
-  (DATA.other_models||[]).forEach(row=>{if(!selected.has(row.day))return;Object.entries(row.models||{}).forEach(([name,value])=>totals[name]=(totals[name]||0)+value);});
+  effectiveOtherModelsList().forEach(row=>{if(!selected.has(row.day))return;Object.entries(row.models||{}).forEach(([name,value])=>totals[name]=(totals[name]||0)+value);});
   return totals;
 };
 const otherByDayMap=(()=>{
   let cachedSrc=null,cachedMap=null;
   return ()=>{
-    if(cachedSrc===DATA.other_models&&cachedMap)return cachedMap;
-    cachedSrc=DATA.other_models;
+    const src=effectiveOtherModelsList();
+    if(cachedSrc===src&&cachedMap)return cachedMap;
+    cachedSrc=src;
     cachedMap=Object.create(null);
-    (DATA.other_models||[]).forEach(row=>{
+    src.forEach(row=>{
       if(row&&row.day)cachedMap[row.day]=row.models||{};
     });
     return cachedMap;
   };
 })();
-function allOtherModelsSelected(){
-  const all=allOtherSubModels();
-  return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+function rawOtherByDayMap(){
+  const map=Object.create(null);
+  (DATA.other_models||[]).forEach(row=>{if(row&&row.day)map[row.day]=row.models||{};});
+  return map;
 }
-function effectiveOtherValue(period,gran,rawOther){
+function rawAllOtherModelsSelected(){
+  const src=DATA.other_models||[];
+  const key='rawAllOtherSel|'+dataRevision+'|'+refId(src)+'|'+(state.models.has('other')?'1':'0')+'|'+otherModelsKey();
+  return memoDerived(key,()=>{
+    const all=rawAllOtherSubModels();
+    return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  });
+}
+function rawEffectiveOtherValue(period,gran,rawOther,info){
   if(!state.models.has('other'))return 0;
-  if(allOtherModelsSelected())return rawOther||0;
-  const byDay=otherByDayMap(),days=periodScopeDays(period,gran);
+  if(rawAllOtherModelsSelected())return rawOther||0;
+  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran,info);
   let sum=0;
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -631,8 +943,41 @@ function effectiveOtherValue(period,gran,rawOther){
   });
   return sum;
 }
-function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
-  const byDay=otherByDayMap(),days=periodScopeDays(period,gran);
+function rawOtherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true,info){
+  const byDay=rawOtherByDayMap(),days=periodScopeDays(period,gran,info);
+  const totals=Object.create(null);
+  days.forEach(day=>{
+    const models=byDay[day];if(!models)return;
+    Object.entries(models).forEach(([name,value])=>{
+      if(!onlySelected||state.otherModels.has(name))totals[name]=(totals[name]||0)+Number(value||0);
+    });
+  });
+  const named=sortedModels(totals,true).filter(([,v])=>v>0);
+  const namedSum=sumWhere(named,entry=>entry[1]);
+  const residual=rawAllOtherModelsSelected()?Math.max(0,(rawOther||0)-namedSum):0;
+  return {named,residual};
+}
+function allOtherModelsSelected(){
+  const src=effectiveOtherModelsList();
+  const key='allOtherSel|'+dataRevision+'|'+sourceFilterKey()+'|'+refId(src)+'|'+(state.models.has('other')?'1':'0')+'|'+otherModelsKey();
+  return memoDerived(key,()=>{
+    const all=allOtherSubModels();
+    return !all.length||(state.models.has('other')&&(!state.otherModels||all.every(name=>state.otherModels.has(name))));
+  });
+}
+function effectiveOtherValue(period,gran,rawOther,info){
+  if(!state.models.has('other'))return 0;
+  if(allOtherModelsSelected())return rawOther||0;
+  const byDay=otherByDayMap(),days=periodScopeDays(period,gran,info);
+  let sum=0;
+  days.forEach(day=>{
+    const models=byDay[day];if(!models)return;
+    (state.otherModels||[]).forEach(name=>{sum+=Number(models[name]||0);});
+  });
+  return sum;
+}
+function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true,info){
+  const byDay=otherByDayMap(),days=periodScopeDays(period,gran,info);
   const totals=Object.create(null);
   days.forEach(day=>{
     const models=byDay[day];if(!models)return;
@@ -646,8 +991,9 @@ function otherSubBreakdownForPeriod(period,gran,rawOther,onlySelected=true){
   return {named,residual};
 }
 function otherModelBreakdown(onlySelected=false){
+  const info=rangeInfo();
   const rows=scopedGranRows().filter(row=>!state.focusPeriod||row.period===state.focusPeriod);
-  const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran));
+  const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran,info));
   const rawTotals=otherModelTotals(days);
   const totals=onlySelected?Object.fromEntries(Object.entries(rawTotals).filter(([name])=>state.otherModels.has(name))):rawTotals;
   const named=sortedModels(totals,true);
@@ -655,11 +1001,21 @@ function otherModelBreakdown(onlySelected=false){
   const residual=Math.max(0,sumWhere(rows,row=>row.models?.other||0)-rawNamedSum);
   return {named,residual};
 }
-function otherModelSources(name){
-  const labels=DATA.source_labels||{claude:'Claude Code',codex:'Codex',gemini:'Gemini CLI',opencode:'OpenCode',antigravity:'Antigravity'};
+function rawOtherModelSources(name){
+  const labels=DATA.source_labels||{};
   const set=new Set();
   (DATA.cost?.models||[]).forEach(entry=>{
     if(entry&&!entry.hidden&&entry.model===name&&entry.source){
+      set.add(labels[entry.source]||entry.source);
+    }
+  });
+  return [...set].sort();
+}
+function otherModelSources(name){
+  const labels=DATA.source_labels||{};
+  const set=new Set();
+  (DATA.cost?.models||[]).forEach(entry=>{
+    if(entry&&!entry.hidden&&entry.model===name&&entry.source&&!isSourceHidden(entry.source)){
       set.add(labels[entry.source]||entry.source);
     }
   });
@@ -684,13 +1040,13 @@ function otherModelList({named,residual}){
 }
 function renderOtherModelSummary(){
   const box=document.getElementById('other-model-summary');if(!box)return;
-  box.hidden=!DATA.models.includes('other');
+  box.hidden=!effectiveModels().includes('other');
   if(box.hidden){box.replaceChildren();return;}
   const breakdown=otherModelBreakdown(),english=dashboardLanguage==='en';
   box.innerHTML='<h3>'+(english?'Models within Other':'Other 中的具体模型')+'</h3><p class=other-model-note>'+(english?'These models share the Other color and filter; totals follow the current time range, regardless of model selection.':'以下模型共用 Other 颜色和筛选；用量按当前时段统计，不受模型筛选影响。')+'</p>'+(!state.models.has('other')?'<p class=other-model-note>'+(english?'Other group is not selected.':'Other 分组未选中。')+'</p>':'')+(breakdown.named.length?otherModelList(breakdown):'<p class=other-model-note>'+(english?'Specific names are unavailable for this Other bucket.':'这个 Other 分组暂无可展示的具体模型名。')+'</p>');
 }
 function otherModelDetails(){
-  if(!DATA.models.includes('other'))return '';
+  if(!effectiveModels().includes('other'))return '';
   const breakdown=otherModelBreakdown();
   if(!breakdown.named.length)return '<p class=other-model-note>'+(dashboardLanguage==='en'?'Specific names are unavailable for this Other bucket.':'这个 Other 分组暂无可展示的具体模型名。')+'</p>';
   return '<details class=other-model-details><summary>'+(dashboardLanguage==='en'?'Show models within Other':'查看 Other 中的具体模型')+' · '+breakdown.named.length+'</summary><p class=other-model-note>'+(dashboardLanguage==='en'?'Names share the Other chart color; totals follow the current time range, regardless of model selection.':'这些名称共用 Other 图表颜色；用量按当前时段统计，不受模型筛选影响。')+'</p>'+otherModelList(breakdown)+'</details>';
@@ -709,7 +1065,7 @@ function periodDays(period, gran){return PeriodCore.periodDays(period,gran);}
 function localISO(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function focusDays(){
   const info=rangeInfo();
-  if(state.focusPeriod)return new Set(periodScopeDays(state.focusPeriod,state.gran));
+  if(state.focusPeriod)return new Set(periodScopeDays(state.focusPeriod,state.gran,info));
   return info.days?new Set(info.days):null;
 }
 function filteredHourly(){
@@ -724,12 +1080,18 @@ function aggregateEntities(days,kind,limit=6){const buckets={};days.forEach(day=
 function scopedEntities(kind){return aggregateEntities(focusDays()||Object.keys(DATA.day_details||{}),kind,null);}
 function focusDetail(){
   const fd=focusDays(); if(!fd)return null;
-  let cache_read=0;fd.forEach(day=>{const x=DATA.day_details[day];if(!x)return;Object.entries(x.cache_read_models||{}).forEach(([m,v])=>{if(state.models.has(m))cache_read+=v||0;});});
+  const active=effectiveActiveModelSet(),v=sourceFilteredView();
+  let cache_read=0;
+  fd.forEach(day=>{
+    const map=v?(v.dayCacheRead[day]||null):(DATA.day_details&&DATA.day_details[day]?DATA.day_details[day].cache_read_models:null);
+    if(!map)return;
+    Object.entries(map).forEach(([m,val])=>{if(active.has(m))cache_read+=val||0;});
+  });
   return {cache_read,top_cwds:aggregateEntities(fd,'project'),top_sessions:aggregateEntities(fd,'session')};
 }
 function selectedTopEntities(kind){return aggregateEntities(focusDays()||Object.keys(DATA.day_details||{}),kind);}
 
-function spanYears(gran){ const ys=[...new Set(DATA[gran].map(r=>(r.period||'').slice(0,4)))]; return ys.length>1; }
+function spanYears(gran){ const ys=[...new Set(effectiveGranRows(gran).map(r=>(r.period||'').slice(0,4)))]; return ys.length>1; }
 function fmtLabel(period, gran){
   const p=(period||'').split('-');
   if(gran==='month') return p[0]+'-'+(p[1]||'');
@@ -737,18 +1099,55 @@ function fmtLabel(period, gran){
   return period;
 }
 function selectedCacheRead(){
-  const fd=focusDays();let total=0;
-  Object.entries(DATA.day_details||{}).forEach(([day,detail])=>{if(fd&&!fd.has(day))return;Object.entries(detail.cache_read_models||{}).forEach(([m,v])=>{if(state.models.has(m))total+=v||0;});});
+  const fd=focusDays(),active=effectiveActiveModelSet(),v=sourceFilteredView();let total=0;
+  if(v){
+    Object.entries(v.dayCacheRead).forEach(([day,map])=>{if(fd&&!fd.has(day))return;Object.entries(map||{}).forEach(([m,val])=>{if(active.has(m))total+=val||0;});});
+    return total;
+  }
+  Object.entries(DATA.day_details||{}).forEach(([day,detail])=>{if(fd&&!fd.has(day))return;Object.entries(detail.cache_read_models||{}).forEach(([m,val])=>{if(active.has(m))total+=val||0;});});
   return total;
+}
+
+function rawScopedGranRows(){
+  const info=rangeInfo();
+  if(!info.since)return DATA[state.gran]||[];
+  const buckets=new Map();
+  (DATA.day||[]).forEach(row=>{
+    if(!dayInRange(row.period,info))return;
+    const period=projectPeriod(row.period,state.gran);
+    let bucket=buckets.get(period);
+    if(!bucket){bucket={period,total:0,calls:0,models:{},model_calls:{}};buckets.set(period,bucket);}
+    bucket.total+=Number(row.total)||0;
+    bucket.calls+=Number(row.calls)||0;
+    Object.keys(row.models||{}).forEach(model=>{bucket.models[model]=(bucket.models[model]||0)+(Number(row.models[model])||0);});
+    Object.keys(row.model_calls||{}).forEach(model=>{bucket.model_calls[model]=(bucket.model_calls[model]||0)+(Number(row.model_calls[model])||0);});
+  });
+  return [...buckets.values()].sort((a,b)=>a.period.localeCompare(b.period));
+}
+function rawSelectedRowsForExport(){
+  const info=rangeInfo();
+  let src=rawScopedGranRows();
+  if(state.focusPeriod)src=src.filter(r=>r.period===state.focusPeriod);
+  return src.map(r=>{
+    const models={},modelCalls={};let total=0,calls=0;
+    state.models.forEach(m=>{
+      const v=m==='other'?rawEffectiveOtherValue(r.period,state.gran,r.models[m]||0,info):(r.models[m]||0);
+      if(v){models[m]=v;total+=v;}
+      const c=(r.model_calls||{})[m]||0;
+      if(c&&(m!=='other'||v>0||rawAllOtherModelsSelected())){modelCalls[m]=c;calls+=c;}
+    });
+    return {period:r.period,calls,models,modelCalls,total};
+  });
 }
 
 function scopedGranRows(){
   const key='granrows|'+stateKey();
   return memoDerived(key,()=>{
     const info=rangeInfo();
-    if(!info.since)return DATA[state.gran]||[];
+    const getGran=g=>typeof effectiveGranRows==='function'?effectiveGranRows(g):(DATA[g]||[]);
+    if(!info.since)return getGran(state.gran);
     const buckets=new Map();
-    (DATA.day||[]).forEach(row=>{
+    getGran('day').forEach(row=>{
       if(!dayInRange(row.period,info))return;
       const period=projectPeriod(row.period,state.gran);
       let bucket=buckets.get(period);
@@ -765,12 +1164,14 @@ function scopedGranRows(){
 function selectedRows(all=false){
   const key='rows|'+stateKey()+'|'+(all?'all':'focus');
   return memoDerived(key,()=>{
-    let src=typeof scopedGranRows==='function'?scopedGranRows():(DATA[state.gran]||[]);
+    const info=typeof rangeInfo==='function'?rangeInfo():undefined;
+    let src=typeof scopedGranRows==='function'?scopedGranRows():(typeof effectiveGranRows==='function'?effectiveGranRows(state.gran):(DATA[state.gran]||[]));
     if(state.focusPeriod&&!all) src=src.filter(r=>r.period===state.focusPeriod);
+    const active=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
     return src.map(r=>{
       const models={},modelCalls={}; let total=0,calls=0;
-      state.models.forEach(m=>{
-        const v=m==='other'?effectiveOtherValue(r.period,state.gran,r.models[m]||0):(r.models[m]||0);
+      active.forEach(m=>{
+        const v=m==='other'?effectiveOtherValue(r.period,state.gran,r.models[m]||0,info):(r.models[m]||0);
         if(v){models[m]=v;total+=v;}
         const c=(r.model_calls||{})[m]||0;
         if(c&&(m!=='other'||v>0||allOtherModelsSelected())){modelCalls[m]=c;calls+=c;}
@@ -794,11 +1195,14 @@ function animateNum(el, to, dur, formatter=fmt){
 }
 
 function selectedDayModelTotals(day){
-  const totals={};DATA.models.forEach(model=>totals[model]=0);
-  const daily=DATA.day?.find(row=>row.period===day)?.models;
-  if(daily){DATA.models.forEach(model=>{if(state.models.has(model))totals[model]=model==='other'?effectiveOtherValue(day,'day',daily[model]||0):(daily[model]||0);});return totals;}
+  const totals={},models=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]),active=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
+  models.forEach(model=>totals[model]=0);
+  const dayRows=typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[]);
+  const daily=dayRows.find(row=>row.period===day)?.models;
+  if(daily){models.forEach(model=>{if(active.has(model))totals[model]=model==='other'&&typeof effectiveOtherValue==='function'?effectiveOtherValue(day,'day',daily[model]||0):(daily[model]||0);});return totals;}
+  if(typeof hasHiddenSources==='function'&&hasHiddenSources())return totals;
   const detail=DATA.day_details?.[day];
-  Object.entries(detail?.hourly_models||{}).forEach(([model,hours])=>{if(state.models.has(model))totals[model]=sumList(hours);});return totals;
+  Object.entries(detail?.hourly_models||{}).forEach(([model,hours])=>{if(active.has(model))totals[model]=sumList(hours);});return totals;
 }
 function selectedDayTotal(day){return sumList(Object.values(selectedDayModelTotals(day)));}
 function deltaWindowInfo(rows){
@@ -814,7 +1218,7 @@ function deltaWindowInfo(rows){
   }else{
     if(!rows.length)return null;
     current=rows[rows.length-1];
-    const full=DATA[state.gran]||[],index=full.findIndex(row=>row.period===current.period);
+    const full=typeof effectiveGranRows==='function'?effectiveGranRows(state.gran):(DATA[state.gran]||[]),index=full.findIndex(row=>row.period===current.period);
     previous=index>0?full[index-1]:null;
     if(!previous)return null;
   }
@@ -835,7 +1239,9 @@ function windowModelTotals(row,days){
 }
 function attributionFor(rows){
   const window=deltaWindowInfo(rows);if(!window||window.prevTotal<=0)return null;
-  const parts=PeriodCore.attributionParts(windowModelTotals(window.current,window.currentDays),windowModelTotals(window.previous,window.previousDays),DATA.models.filter(model=>state.models.has(model)));
+  const active=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
+  const models=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]);
+  const parts=PeriodCore.attributionParts(windowModelTotals(window.current,window.currentDays),windowModelTotals(window.previous,window.previousDays),models.filter(model=>active.has(model)));
   return {label:window.label,currTotal:window.currTotal,prevTotal:window.prevTotal,parts};
 }
 function dominantShift(rows){
@@ -883,8 +1289,8 @@ function intervalResult(){
   if(i<0||j<i||k<=j||k+j-i>=rows.length)return null;
   const a=rows.slice(i,j+1),b=rows.slice(k,k+a.length);
   if(!consecutivePeriods(a)||!consecutivePeriods(b))return null;
-  const aModels=modelTotals(a),bModels=modelTotals(b);
-  return {a,b,aTotal:sumBy(a,'total'),bTotal:sumBy(b,'total'),parts:DATA.models.filter(model=>state.models.has(model)).map(model=>({model,prev:aModels[model]||0,curr:bModels[model]||0,delta:(bModels[model]||0)-(aModels[model]||0)})).sort((x,y)=>Math.abs(y.delta)-Math.abs(x.delta)||x.model.localeCompare(y.model))};
+  const aModels=modelTotals(a),bModels=modelTotals(b),active=effectiveActiveModelSet();
+  return {a,b,aTotal:sumBy(a,'total'),bTotal:sumBy(b,'total'),parts:effectiveModels().filter(model=>active.has(model)).map(model=>({model,prev:aModels[model]||0,curr:bModels[model]||0,delta:(bModels[model]||0)-(aModels[model]||0)})).sort((x,y)=>Math.abs(y.delta)-Math.abs(x.delta)||x.model.localeCompare(y.model))};
 }
 function intervalPrompt(){
   if(!intervalState.active)return '';
@@ -917,7 +1323,8 @@ function renderIntervalUI(){
   const button=document.getElementById('interval-btn');button.classList.toggle('on',intervalState.active);button.setAttribute('aria-pressed',String(intervalState.active));
   document.getElementById('interval-guide').hidden=!intervalState.active;
   document.getElementById('interval-prompt').textContent=intervalPrompt();
-  document.getElementById('delta-title').textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
+  const deltaTitle=document.querySelector('#delta-title .dig-label')||document.getElementById('delta-title');
+  if(deltaTitle)deltaTitle.textContent=intervalState.active?'两个时段，变化从哪里来':'这一期，变化从哪里来';
 }
 
 function attributionScope(pair){
@@ -1077,9 +1484,16 @@ function trendPreviewCopy(row){
 }
 function scrubRow(){return scrubState.index<0?null:selectedRows(true)[scrubState.index]||null;}
 function renderScrubPreview(announce=false){
-  const rows=selectedRows(true),row=scrubRow(),stacks=[...document.querySelectorAll('#bar .barstack')],previewPeriod=row?.period||null;
-  stacks.forEach((el,index)=>{const preview=index===scrubState.index;el.classList.toggle('scrub-preview',preview);el.classList.toggle('scrub-away',!!row&&!preview);if(preview)el.setAttribute('aria-current','true');else el.removeAttribute('aria-current');});
-  document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>tr.classList.toggle('row-linked',tr.dataset.period===previewPeriod));
+  const rows=selectedRows(true),row=scrubRow(),previewPeriod=row?.period||null;
+  if(row){
+    const stacks=document.querySelectorAll('#bar .barstack');
+    stacks.forEach((el,index)=>{const preview=index===scrubState.index;el.classList.toggle('scrub-preview',preview);el.classList.toggle('scrub-away',!preview);if(preview)el.setAttribute('aria-current','true');else el.removeAttribute('aria-current');});
+    document.querySelectorAll('#tbody tr.row-linked').forEach(tr=>{if(tr.dataset.period!==previewPeriod)tr.classList.remove('row-linked');});
+    document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>{if(tr.dataset.period===previewPeriod)tr.classList.add('row-linked');});
+  }else{
+    document.querySelectorAll('#bar .barstack.scrub-preview,#bar .barstack.scrub-away,#bar .barstack[aria-current]').forEach(el=>{el.classList.remove('scrub-preview','scrub-away');el.removeAttribute('aria-current');});
+    document.querySelectorAll('#tbody tr.row-linked').forEach(tr=>tr.classList.remove('row-linked'));
+  }
   const readout=document.getElementById('trend-readout');
   const hint=document.getElementById('bar-hint'),status=document.getElementById('scrub-status'),probe=document.getElementById('time-probe');
   if(row){const copy=trendPreviewCopy(row),action=intervalState.active?' · Enter / Space / 点击选择区间':' · Enter / Space / 点击提交';hint.textContent=copy+action;if(readout)readout.textContent=copy;status.textContent=announce?'预览 '+copy+(intervalState.active?'。按提示选择 A/B 周期。':'。提交后进入时光探针。'):'';probe.classList.add('scrubbing');probe.dataset.scrubPeriod=previewPeriod;document.getElementById('probe-copy').innerHTML='<b>正在预览 '+esc(fmtLabel(row.period,state.gran))+'</b> · '+human(row.total)+(intervalState.active?' tk · 点柱或按 Enter 选择时段':' tk · 松开仍为预览，点击或按 Enter 提交');const pulse=document.getElementById('status-pulse'),pulseText=document.getElementById('status-text');pulse.classList.remove('warming','steady','cooling');pulse.classList.add('scrub-preview');pulseText.textContent='预览 '+fmtLabel(row.period,state.gran);pulse.title=copy+' · 尚未提交';}
@@ -1087,7 +1501,7 @@ function renderScrubPreview(announce=false){
 }
 function setScrubPreview(index,source='pointer',focus=false,announce=false){
   if(tableFocus.suppressPreview)return false;
-  const rows=selectedRows(true);if(!rows.length)return false;index=Math.max(0,Math.min(rows.length-1,Number(index)||0));const changed=scrubState.index!==index||scrubState.source!==source;scrubState.index=index;scrubState.period=rows[index].period;scrubState.source=source;barCursor=index;document.querySelectorAll('#bar .barstack').forEach((el,i)=>el.setAttribute('tabindex',i===index?'0':'-1'));renderScrubPreview(announce&&changed);if(focus)document.querySelector('#bar .barstack[data-index="'+index+'"]')?.focus({preventScroll:true});return changed;
+  const rows=selectedRows(true);if(!rows.length)return false;index=Math.max(0,Math.min(rows.length-1,Number(index)||0));const changed=scrubState.index!==index||scrubState.source!==source;scrubState.index=index;scrubState.period=rows[index].period;scrubState.source=source;barCursor=index;document.querySelectorAll('#bar .barstack[tabindex="0"]').forEach(el=>el.setAttribute('tabindex','-1'));const activeStack=document.querySelector('#bar .barstack[data-index="'+index+'"]');if(activeStack)activeStack.setAttribute('tabindex','0');renderScrubPreview(announce&&changed);if(focus)activeStack?.focus({preventScroll:true});return changed;
 }
 function clearScrub(reason='',announce=false){
   const had=!!scrubState.period;if(scrubState.raf){cancelAnimationFrame(scrubState.raf);scrubState.raf=0;}scrubState.pendingIndex=null;scrubState.period=null;scrubState.index=-1;scrubState.source=null;scrubState.pointerId=null;scrubState.intent=null;scrubState.dragged=false;renderScrubPreview(false);if(had)renderStatusPulse();if(announce&&reason)document.getElementById('scrub-status').textContent=reason;
@@ -1110,7 +1524,8 @@ function renderPeakProfile(){
   if(!open)return;
   const previous=index>0&&consecutivePeriods(rows.slice(index-1,index+1))&&completeIntervalRows().some(r=>r.period===rows[index-1].period)?rows[index-1]:null;
   const prevDelta=previous?row.total-previous.total:null,models=sortedModels(row.models,true),days=periodDays(row.period,state.gran),hours=Array(24).fill(0);
-  days.forEach(day=>{const detail=DATA.day_details?.[day];Object.entries(detail?.hourly_models||{}).forEach(([model,values])=>{if(state.models.has(model))values.forEach((value,h)=>hours[h]+=value||0);});});
+  const activeModels=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
+  days.forEach(day=>{const detail=DATA.day_details?.[day];Object.entries(detail?.hourly_models||{}).forEach(([model,values])=>{if(activeModels.has(model))values.forEach((value,h)=>hours[h]+=value||0);});});
   const hour=peakHourOf(hours),hourTotal=hour>=0?hours[hour]:0,projects=aggregateEntities(days,'project',3),modelRows=models.map(([model,value])=>'<li><i class=peak-dot style="background:'+esc(modelColor(model))+'"></i>'+esc(pretty(model))+' <b>'+fmt(value)+'</b> Token</li>').join('');
   const projectRows=projects.map(item=>'<li>'+esc(item[0])+' · '+fmt(item[1])+' Token</li>').join('');
   document.getElementById('peak-heading').textContent='峰值剖面 · '+fmtLabel(row.period,state.gran);
@@ -1126,7 +1541,8 @@ function renderBar(){
   const W=1040,H=340,padL=56,padR=18,padT=34;
   const plotW=W-padL-padR;
   const n=Math.max(1,rows.length), step=plotW/n;
-  // 每根柱都标日期：少→横排，中→斜排(-45)，密→竖排(-90)，永不抽稀、不重叠
+  // 每根柱都标日期：少→横排，中→斜排(-45)，密→竖排(-90)；超长序列(>180)抽稀不可见 x 轴标签并改用共享 tooltip，避免 SVG DOM 爆炸
+  const dense=rows.length>180;
   const ang = n<=10 ? 0 : step>=26 ? -45 : -90;
   const labelPad = ang===0 ? 40 : ang===-90 ? 48 : 56;
   const railH=moments.length?20:0,padB=labelPad+railH;
@@ -1140,6 +1556,7 @@ function renderBar(){
   const bw=Math.max(3,Math.min(40,step*0.46));
   const showVal = n<=12;
   const p=['<svg viewBox="0 0 '+W+' '+H+'" class="chart" preserveAspectRatio="xMidYMid meet">'];
+  if(dense) p.push('<title id="bar-shared-title"></title>');
   for(let i=0;i<=4;i++){
     const frac=i/4, y=padT+plotH*(1-frac), val=Math.round(vmax*frac);
     p.push('<line class="grid-l" x1="'+padL+'" y1="'+y.toFixed(1)+'" x2="'+(W-padR)+'" y2="'+y.toFixed(1)+'"/>');
@@ -1152,15 +1569,18 @@ function renderBar(){
   const mean=sumList(_vals)/_vals.length;
   const markedPeak=peakPeriod();
   const peakI=rows.findIndex(row=>row.period===markedPeak);
+  const activeModels=effectiveActiveModelSet();
+  const labelStride=dense?Math.max(1,Math.ceil(rows.length/Math.max(2,Math.floor(plotW/48)))):1;
+  let lastLabelI=-1;
   rows.forEach((r,i)=>{
     const x=padL+step*i+(step-bw)/2;
     p.push('<rect class="bar-track" x="'+x.toFixed(1)+'" y="'+padT.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+plotH.toFixed(1)+'" rx="4"/>');
     if(compareActive()&&i>0){
       const pv=rows[i-1].total, gh=(pv/vmax)*plotH, gy=padT+plotH-gh;
-      p.push('<rect class="ghostbar" x="'+(x-3).toFixed(1)+'" y="'+gy.toFixed(1)+'" width="'+(bw+6).toFixed(1)+'" height="'+gh.toFixed(1)+'" rx="5"><title>'+(en?'Prior period ':'上一期 ')+esc(rows[i-1].period)+' · '+fmt(pv)+' tk</title></rect>');
+      p.push('<rect class="ghostbar" x="'+(x-3).toFixed(1)+'" y="'+gy.toFixed(1)+'" width="'+(bw+6).toFixed(1)+'" height="'+gh.toFixed(1)+'" rx="5"'+(dense?'/>':('><title>'+(en?'Prior period ':'上一期 ')+esc(rows[i-1].period)+' · '+fmt(pv)+' tk</title></rect>')));
     }
     let segs=''; let y0=padT+plotH;
-    state.models.forEach(m=>{ const v=r.models[m]||0; if(v<=0) return;
+    activeModels.forEach(m=>{ const v=r.models[m]||0; if(v<=0) return;
       if(m==='other'){
         const {named,residual}=otherSubBreakdownForPeriod(r.period,state.gran,v,true);
         const parts=[...named.map(([name,val])=>({name,val,isResidual:false}))];
@@ -1171,9 +1591,13 @@ function renderBar(){
           parts.forEach((part,idx)=>{
             const partH=Math.max(0.8,(part.val/v)*availH);
             const py=curY-partH;
-            const sources=part.isResidual?[]:otherModelSources(part.name);
-            const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
-            segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"><title>'+esc(r.period)+' · '+esc(part.name+srcLabel)+': '+fmt(part.val)+' ('+pct(part.val,r.total)+')</title></rect>';
+            if(dense){
+              segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"/>';
+            }else{
+              const sources=part.isResidual?[]:otherModelSources(part.name);
+              const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
+              segs+='<rect class="seg model-mark other-sub-seg" data-model="other" data-other-model="'+esc(part.name)+'"'+dataSignalAttrs('model','other',part.name,part.val,'trend',false)+' x="'+x.toFixed(1)+'" y="'+py.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+partH.toFixed(1)+'" rx="2" fill="'+modelColor('other')+'"><title>'+esc(r.period)+' · '+esc(part.name+srcLabel)+': '+fmt(part.val)+' ('+pct(part.val,r.total)+')</title></rect>';
+            }
             curY=py-(idx<parts.length-1?gap:0);
           });
           y0-=fullH;
@@ -1181,7 +1605,7 @@ function renderBar(){
         }
       }
       const h=(v/vmax)*plotH, y=y0-h;
-      segs+='<rect class="seg model-mark" data-model="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),v,'trend',false)+' x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+modelColor(m)+'"><title>'+esc(r.period)+' · '+esc(pretty(m))+': '+fmt(v)+' ('+pct(v,r.total)+')</title></rect>';
+      segs+='<rect class="seg model-mark" data-model="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),v,'trend',false)+' x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+modelColor(m)+'"'+(dense?'/>':('><title>'+esc(r.period)+' · '+esc(pretty(m))+': '+fmt(v)+' ('+pct(v,r.total)+')</title></rect>'));
       y0-=h;
     });
     const barTop=padT+plotH-r.total/vmax*plotH;
@@ -1204,12 +1628,16 @@ function renderBar(){
     }
     const lx=padL+step*i+step/2;
     const moment=momentByPeriod[r.period];
-    let ly, anchor, tr;
-    if(ang===0){ ly=H-labelPad+18; anchor='middle'; tr=''; }
-    else if(ang===-45){ ly=H-labelPad+30; anchor='end'; tr='transform="rotate(-45 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
-    else { ly=H-8; anchor='start'; tr='transform="rotate(-90 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
-    p.push('<text x="'+lx.toFixed(1)+'" y="'+ly.toFixed(1)+'" text-anchor="'+anchor+'" class="xlabel" '+tr+'>'+esc(fmtLabel(r.period,state.gran))+'</text>');
-    p.push('<rect class="bar-hit" data-period="'+esc(r.period)+'" data-index="'+i+'" x="'+(padL+step*i).toFixed(1)+'" y="'+padT+'" width="'+step.toFixed(1)+'" height="'+(plotH+padB).toFixed(1)+'"><title>'+(en?'Click to inspect ':'点击提交回看 ')+esc(r.period)+'</title></rect>');
+    const showXLabel=!dense||i%labelStride===0||(i===rows.length-1&&(i-lastLabelI)*step>=24);
+    if(showXLabel){
+      lastLabelI=i;
+      let ly, anchor, tr;
+      if(ang===0){ ly=H-labelPad+18; anchor='middle'; tr=''; }
+      else if(ang===-45){ ly=H-labelPad+30; anchor='end'; tr='transform="rotate(-45 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
+      else { ly=H-8; anchor='start'; tr='transform="rotate(-90 '+lx.toFixed(1)+' '+ly.toFixed(1)+')"'; }
+      p.push('<text x="'+lx.toFixed(1)+'" y="'+ly.toFixed(1)+'" text-anchor="'+anchor+'" class="xlabel" '+tr+'>'+esc(fmtLabel(r.period,state.gran))+'</text>');
+    }
+    p.push('<rect class="bar-hit" data-period="'+esc(r.period)+'" data-index="'+i+'" x="'+(padL+step*i).toFixed(1)+'" y="'+padT+'" width="'+step.toFixed(1)+'" height="'+(plotH+padB).toFixed(1)+'"'+(dense?'/>':('><title>'+(en?'Click to inspect ':'点击提交回看 ')+esc(r.period)+'</title></rect>')));
     if(moment){const mi=moments.indexOf(moment),hitW=Math.min(step,44),hitX=lx-hitW/2; p.push('<rect class="moment-target" data-moment-day="'+esc(moment.day)+'" x="'+hitX.toFixed(1)+'" y="'+(padT+plotH).toFixed(1)+'" width="'+hitW.toFixed(1)+'" height="20" rx="6"/><g class="moment-marker'+(moment.events.length>1?' merged':'')+'" data-i18n-skip data-moment-period="'+esc(r.period)+'" data-moment-day="'+esc(moment.day)+'" tabindex="'+(mi===Math.min(momentCursor,moments.length-1)?'0':'-1')+'" '+(en?'role="button" aria-label="Data moment, '+esc(moment.label)+'; press Enter to inspect '+esc(moment.day)+'"':'role="button" aria-label="数据时刻，'+esc(moment.label)+'，按 Enter 回看 '+esc(moment.day)+'"')+'><line x1="'+lx.toFixed(1)+'" y1="'+(padT+plotH+4).toFixed(1)+'" x2="'+lx.toFixed(1)+'" y2="'+(padT+plotH+12).toFixed(1)+'"/><circle cx="'+lx.toFixed(1)+'" cy="'+(padT+plotH+8).toFixed(1)+'" r="'+(moment.events.length>1?'4':'3')+'"><title>'+esc(moment.description)+'</title></circle></g>');}
   });
   if(rows.length>1 && mean>0){
@@ -1220,6 +1648,33 @@ function renderBar(){
   p.push('</svg>');
   const box=document.getElementById('bar');box.innerHTML=p.join('');renderScrubPreview(false);
   const trendTarget=target=>target?.closest?.('.barstack,.bar-hit'),periodFromTarget=target=>trendTarget(target)?.dataset.period||null,indexFromTarget=target=>{const el=trendTarget(target);if(!el)return -1;if(el.dataset.index!=null)return Number(el.dataset.index);return rows.findIndex(row=>row.period===el.dataset.period);};
+  const sharedTitle=dense?box.querySelector('#bar-shared-title'):null;
+  box.onpointerover=dense&&sharedTitle?e=>{
+    const el=trendTarget(e.target);if(!el){sharedTitle.textContent='';return;}
+    const idx=indexFromTarget(el);if(idx<0||idx>=rows.length){sharedTitle.textContent='';return;}
+    const row=rows[idx];
+    const seg=e.target?.closest?.('.seg');
+    if(seg){
+      const m=seg.dataset.model,otherName=seg.dataset.otherModel;
+      if(m==='other'&&otherName){
+        const val=Number(seg.dataset.signalValue||0);
+        const sources=otherModelSources(otherName);
+        const srcLabel=sources.length?' ('+sources.join(', ')+')':'';
+        sharedTitle.textContent=row.period+' · '+otherName+srcLabel+': '+fmt(val)+' ('+pct(val,row.total)+')';
+        return;
+      }
+      if(m){
+        const val=row.models[m]||0;
+        sharedTitle.textContent=row.period+' · '+pretty(m)+': '+fmt(val)+' ('+pct(val,row.total)+')';
+        return;
+      }
+    }
+    const dom=topModelOf(row.models);
+    sharedTitle.textContent=en
+      ?(fmtLabel(row.period,state.gran)+' · '+fmt(row.total)+' Tokens'+(dom?' · Top '+pretty(dom[0])+' '+pct(dom[1],row.total):''))
+      :(fmtLabel(row.period,state.gran)+' · '+fmt(row.total)+' Token'+(dom?' · 主力 '+pretty(dom[0])+' '+pct(dom[1],row.total):''));
+  }:null;
+  box.onpointerout=dense&&sharedTitle?e=>{if(!box.contains(e.relatedTarget))sharedTitle.textContent='';}:null;
   box.onfocusin=e=>{const stack=e.target.closest('.barstack');if(stack)setScrubPreview(Number(stack.dataset.index||0),'keyboard',false,true);};
   box.onfocusout=e=>{if(e.relatedTarget&&!box.contains(e.relatedTarget))clearScrub('预览已清除',true);};
   box.onkeydown=e=>{const stack=e.target.closest('.barstack');if(!stack)return;const current=scrubState.index>=0?scrubState.index:Number(stack.dataset.index||0);if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();setScrubPreview(current+(e.key==='ArrowRight'?1:-1),'keyboard',true,true);}else if(e.key==='Home'||e.key==='End'){e.preventDefault();setScrubPreview(e.key==='Home'?0:rows.length-1,'keyboard',true,true);}else if((e.key==='p'||e.key==='P')&&stack.dataset.period===peakPeriod()){e.preventDefault();openPeakProfile(stack.dataset.period,stack);}else if(e.key==='Enter'||e.key===' '){e.preventDefault();const period=scrubState.source==='keyboard'?scrubState.period||stack.dataset.period:stack.dataset.period;if(intervalState.active)chooseInterval(period);else commitScrub(period,true);}};
@@ -1261,16 +1716,17 @@ function renderDonut(){
   /* 图例由全模型驱动：全不选时仍能从这里勾回（切片 pin=true 委托不动，图例按钮 pin=false 避免双触发） */
   const legendValue=Object.fromEntries(entries);
   const legend=document.getElementById('donut-legend');
-  const namedModels=DATA.models.filter(m=>m!=='other');
+  const effModels=effectiveModels(),activeSet=effectiveActiveModelSet();
+  const namedModels=effModels.filter(m=>m!=='other');
   const legendRows=namedModels.map(m=>{
     const on=state.models.has(m),value=legendValue[m]||0,sources=otherModelSources(m),label=pretty(m);
     const tip=label+(sources.length?' ('+sources.join(', ')+')':'')+': '+fmt(value)+' ('+pct(value,total)+')';
     return '<li class="model-mark" data-model="'+esc(m)+'"><button type="button" class="dl-item'+(on?'':' off')+'" aria-pressed="'+on+'" data-model-toggle="'+esc(m)+'" title="'+esc(tip)+'"'+dataSignalAttrs('model',m,label,value,'composition',false)+'>'+renderLegendModelInner(label,sources,value,total,'ldot',modelColor(m))+'</button></li>';
   });
-  if(DATA.models.includes('other')){
+  if(effModels.includes('other')){
     const {named,residual}=otherModelBreakdown(false);
     const otherAllRows=scopedGranRows().filter(row=>!state.focusPeriod||row.period===state.focusPeriod);
-    const allTotal=sumWhere(otherAllRows,r=>sumWhere(Object.entries(r.models||{}),([m,v])=>m==='other'?effectiveOtherValue(r.period,state.gran,v):(state.models.has(m)?v:0)))||total;
+    const allTotal=sumWhere(otherAllRows,r=>sumWhere(Object.entries(r.models||{}),([m,v])=>m==='other'?effectiveOtherValue(r.period,state.gran,v):(activeSet.has(m)?v:0)))||total;
     if(named.length){
       named.forEach(([name,value])=>{
         legendRows.push(renderOtherLegendRow(name,value,allTotal||total,state.models.has('other')&&state.otherModels.has(name),'donut'));
@@ -1303,7 +1759,7 @@ function renderDonut(){
     }
     donutSlices.push({model:m,otherModel:null,label:pretty(m),value:v,sources:[]});
   });
-  let angle=-Math.PI/2; const p=['<svg viewBox="0 0 '+size+' '+size+'" class="pie">'];
+  let angle=-Math.PI/2; const p=['<svg viewBox="0 0 '+size+' '+size+'" class="pie" role="img" aria-label="'+esc(dashboardLanguage==='en'?'Model token share donut chart':'模型 Token 占比环形图')+'">'];
   const gapRad=2/r;
   donutSlices.forEach((slice,idx)=>{
     const frac=slice.value/total, span=frac*2*Math.PI;
@@ -1334,11 +1790,12 @@ function renderDonut(){
 
 function renderTrendLegend(){
   const box=document.getElementById('trend-legend');if(!box)return;
-  const rows=scopedGranRows(),all=sumBy(rows,'total');
-  const namedModels=DATA.models.filter(m=>m!=='other');
+  const rows=scopedGranRows(),all=sumBy(rows,'total'),effModels=effectiveModels();
+  const namedModels=effModels.filter(m=>m!=='other');
   const items=namedModels.map(m=>{const on=state.models.has(m),value=sumWhere(rows,r=>(r.models||{})[m]||0);return '<button type="button" class="tl-item'+(on?'':' off')+'" aria-pressed="'+on+'" data-model-toggle="'+esc(m)+'"'+dataSignalAttrs('model',m,pretty(m),value,'legend',false)+'><span class="tldot" style="background:'+modelColor(m)+'"></span><span>'+esc(pretty(m))+'</span><em>'+pct(value,all)+'</em></button>';});
-  if(DATA.models.includes('other')){
-    const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran));
+  if(effModels.includes('other')){
+    const info=rangeInfo();
+    const days=rows.flatMap(row=>periodScopeDays(row.period,state.gran,info));
     const totals=otherModelTotals(days),named=sortedModels(totals,true);
     const rawOther=sumWhere(rows,r=>(r.models||{}).other||0),namedSum=sumWhere(named,e=>e[1]),residual=Math.max(0,rawOther-namedSum);
     if(named.length){
@@ -1399,12 +1856,51 @@ tableBody.addEventListener('keydown',event=>{
   }else return;
   event.preventDefault();tableFocus.suppressPreview=false;rows[next].focus();
 });
+let tableRenderMeta={byPeriod:new Map(),cols:[],hasOtherCol:false,hasOtherSubs:false,shares:{}};
+function buildTableRowDetailHTML(r,cols,hasOtherCol,hasOtherSubs,share,en){
+  const otherBreakdown=(hasOtherCol&&r.models.other)?otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true):{named:[],residual:0};
+  const detailItems=[];
+  cols.forEach(m=>{
+    if(m==='other'&&hasOtherSubs){
+      otherBreakdown.named.forEach(([name,val])=>{
+        const srcs=otherModelSources(name);
+        detailItems.push('<div class="dl-item-detail"><dt>'+esc(name+(srcs.length?' ('+srcs.join(', ')+')':''))+'</dt><dd>'+fmt(val)+'</dd></div>');
+      });
+      if(otherBreakdown.residual>0)detailItems.push('<div class="dl-item-detail"><dt>'+esc(en?'Unidentified remainder':'未识别的剩余量')+'</dt><dd>'+fmt(otherBreakdown.residual)+'</dd></div>');
+      return;
+    }
+    detailItems.push('<div class="dl-item-detail"><dt>'+esc(pretty(m))+'</dt><dd>'+(r.models[m]?fmt(r.models[m]):'—')+'</dd></div>');
+  });
+  return '<dl class="dl-grid"><div class="dl-item-detail"><dt>'+(en?'Cache share':'缓存占比')+'</dt><dd>'+(share?(share.cache*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Output share':'输出占比')+'</dt><dd>'+(share?(share.output*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Calls':'调用')+'</dt><dd>'+fmt(r.calls)+'</dd></div>'+detailItems.join('')+'</dl>';
+}
 tableBody.addEventListener('click',event=>{
   const button=event.target.closest('.row-toggle');if(!button)return;
   event.preventDefault();event.stopPropagation();
   const detail=document.getElementById(button.getAttribute('aria-controls'));if(!detail)return;
-  const open=button.getAttribute('aria-expanded')!=='true';button.setAttribute('aria-expanded',String(open));detail.hidden=!open;
+  const open=button.getAttribute('aria-expanded')!=='true';
+  if(open){
+    const td=detail.firstElementChild;
+    const period=detail.dataset.detailPeriod||button.closest('tr[data-period]')?.dataset.period;
+    const r=period?tableRenderMeta.byPeriod.get(period):null;
+    if(td&&!td.firstChild&&r){
+      td.innerHTML=buildTableRowDetailHTML(r,tableRenderMeta.cols,tableRenderMeta.hasOtherCol,tableRenderMeta.hasOtherSubs,tableRenderMeta.shares[r.period]||null,dashboardLanguage==='en');
+    }
+  }
+  button.setAttribute('aria-expanded',String(open));detail.hidden=!open;
 });
+/* 趋势↔明细联动：在 #tbody 上做捕获阶段事件委托，替代逐行绑定 pointerenter/pointerleave */
+tableBody.addEventListener('pointerenter',event=>{
+  const tr=event.target;
+  if(!tr||tr.nodeType!==1||tr.tagName!=='TR'||!tr.hasAttribute('data-period'))return;
+  const allRows=selectedRows(true);
+  const index=allRows.findIndex(r=>r.period===tr.dataset.period);
+  if(index>=0)setScrubPreview(index,'pointer',false,false);
+},true);
+tableBody.addEventListener('pointerleave',event=>{
+  const tr=event.target;
+  if(!tr||tr.nodeType!==1||tr.tagName!=='TR'||!tr.hasAttribute('data-period'))return;
+  clearScrub();
+},true);
 
 /* 明细表排序：纯展示态，不进 state/stateKey/URL；导出与柱体仍按规范时间序 */
 const tableSort={key:null,dir:null,model:null};
@@ -1471,7 +1967,7 @@ function tableHeaderHTML(cols,hasOtherSubs,selectedOtherSubs){
   return '<tr><th>'+(en?{day:'Date',week:'Week',month:'Month'}[state.gran]:LABEL[state.gran])+'</th>'+thSort('total',en?'Total tokens':'总 token')+th+thSort('cache','缓存占比','Cache share')+thSort('output','输出占比','Output share')+thSort('calls',en?'Calls':'调用')+'</tr>';
 }
 function localizeTableInPlace(){
-  const en=dashboardLanguage==='en',cols=DATA.models.filter(m=>state.models.has(m));
+  const en=dashboardLanguage==='en',cols=effectiveModels().filter(m=>state.models.has(m));
   const hasOtherCol=cols.includes('other')&&typeof allOtherSubModels==='function';
   const selectedOtherSubs=hasOtherCol?allOtherSubModels().filter(name=>!state.otherModels||state.otherModels.has(name)):[];
   const thead=document.getElementById('thead');
@@ -1494,7 +1990,7 @@ function localizeTableInPlace(){
 function renderTable(){
   if(preserveTableRows){localizeTableInPlace();return;}
   const rows=selectedRows(),en=dashboardLanguage==='en';
-  const cols=DATA.models.filter(m=>state.models.has(m));
+  const cols=effectiveModels().filter(m=>state.models.has(m));
   if(tableSort.key==='m'&&!cols.includes(tableSort.model)){tableSort.key=null;tableSort.dir=null;tableSort.model=null;}
   const shares=reuseShares(),ordered=sortedRows(rows),intervalSelection=intervalResult();
   const hasOtherCol=cols.includes('other')&&typeof allOtherSubModels==='function';
@@ -1506,9 +2002,13 @@ function renderTable(){
   const shareCell=share=>share==null?'<td class=num><span class=dim>·</span></td>':'<td class=num>'+(share*100).toFixed(1)+'%</td>';
   const anchor=ordered.some(r=>r.period===tableFocus.period)?tableFocus.period:null;
   const extraCols=(hasOtherSubs&&tableOtherExpanded?selectedOtherSubs.length:0);
+  const byPeriod=new Map();
+  const intervalASet=intervalSelection?new Set(intervalSelection.a.map(item=>item.period)):null;
+  const intervalBSet=intervalSelection?new Set(intervalSelection.b.map(item=>item.period)):null;
   const body=ordered.map((r,i)=>{
+    byPeriod.set(r.period,r);
     const otherBreakdown=(hasOtherCol&&r.models.other)?otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true):{named:[],residual:0};
-    const otherMap=Object.fromEntries(otherBreakdown.named);
+    const otherMap=tableOtherExpanded?Object.fromEntries(otherBreakdown.named):null;
     const otherTipLines=otherBreakdown.named.map(([name,val])=>{
       const srcs=otherModelSources(name);
       return name+(srcs.length?' ('+srcs.join(', ')+')':'')+': '+fmt(val);
@@ -1528,24 +2028,12 @@ function renderTable(){
     }).join('');
     const share=shares[r.period]||null,label=esc(fmtLabel(r.period,state.gran));
     const roving=(r.period===anchor||(anchor===null&&i===0))?0:-1;
-    const detailItems=[];
-    cols.forEach(m=>{
-      if(m==='other'&&hasOtherSubs){
-        otherBreakdown.named.forEach(([name,val])=>{
-          const srcs=otherModelSources(name);
-          detailItems.push('<div class="dl-item-detail"><dt>'+esc(name+(srcs.length?' ('+srcs.join(', ')+')':''))+'</dt><dd>'+fmt(val)+'</dd></div>');
-        });
-        if(otherBreakdown.residual>0)detailItems.push('<div class="dl-item-detail"><dt>'+esc(en?'Unidentified remainder':'未识别的剩余量')+'</dt><dd>'+fmt(otherBreakdown.residual)+'</dd></div>');
-        return;
-      }
-      detailItems.push('<div class="dl-item-detail"><dt>'+esc(pretty(m))+'</dt><dd>'+(r.models[m]?fmt(r.models[m]):'—')+'</dd></div>');
-    });
-    const detail='<dl class="dl-grid"><div class="dl-item-detail"><dt>'+(en?'Cache share':'缓存占比')+'</dt><dd>'+(share?(share.cache*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Output share':'输出占比')+'</dt><dd>'+(share?(share.output*100).toFixed(1)+'%':'—')+'</dd></div><div class="dl-item-detail"><dt>'+(en?'Calls':'调用')+'</dt><dd>'+fmt(r.calls)+'</dd></div>'+detailItems.join('')+'</dl>';
-    const periodClass=intervalSelection?.a.some(item=>item.period===r.period)?' interval-row-a':intervalSelection?.b.some(item=>item.period===r.period)?' interval-row-b':'';
+    const periodClass=intervalASet?.has(r.period)?' interval-row-a':intervalBSet?.has(r.period)?' interval-row-b':'';
     const intervalTag=periodClass?'<span class=interval-row-tag aria-label="'+(periodClass===' interval-row-a'?'A 时段':'B 时段')+'">'+(periodClass===' interval-row-a'?'A':'B')+'</span>':'';
     return '<tr data-period="'+esc(r.period)+'" tabindex="'+roving+'"'+(state.focusPeriod===r.period||periodClass?' class="'+(state.focusPeriod===r.period?'row-focused':'')+periodClass+'"':'')+'><td><button type="button" class="row-toggle" aria-expanded="false" aria-controls="row-detail-'+i+'" aria-label="'+label+(periodClass?'，'+(periodClass===' interval-row-a'?'A':'B')+' 时段':'')+'，点击展开详情"><span>'+label+'</span></button><span class="row-label">'+label+'</span>'+intervalTag+'</td><td class=num>'+fmt(r.total)+'</td>'+tds+shareCell(share?share.cache:null)+shareCell(share?share.output:null)+'<td class=num>'+fmt(r.calls)+'</td></tr>'
-      +'<tr class="row-detail" id="row-detail-'+i+'" hidden><td colspan="'+(cols.length+extraCols+5)+'">'+detail+'</td></tr>';
+      +'<tr class="row-detail" id="row-detail-'+i+'" data-detail-period="'+esc(r.period)+'" hidden><td colspan="'+(cols.length+extraCols+5)+'"></td></tr>';
   }).join('');
+  tableRenderMeta={byPeriod,cols,hasOtherCol,hasOtherSubs,shares};
   document.getElementById('thead').innerHTML=tableHeaderHTML(cols,hasOtherSubs,selectedOtherSubs);
   document.getElementById('tbody').innerHTML=body || '<tr><td colspan="' +(cols.length+extraCols+5)+ '" class="hint">'+(en?'No data':'无数据')+'</td></tr>';
   const otherToggle=document.getElementById('table-other-toggle');
@@ -1554,12 +2042,6 @@ function renderTable(){
     const restored=document.querySelector('#tbody tr[data-period="'+focusBefore+'"]');
     if(restored){restored.tabIndex=0;tableFocus.suppressPreview=false;restored.focus({preventScroll:true});}
   }
-  /* 趋势↔明细联动：行悬停只预览柱体，不改筛选、不播报 */
-  const allRows=selectedRows(true);
-  document.querySelectorAll('#tbody tr[data-period]').forEach(tr=>{
-    tr.addEventListener('pointerenter',()=>{const index=allRows.findIndex(r=>r.period===tr.dataset.period);if(index>=0)setScrubPreview(index,'pointer',false,false);});
-    tr.addEventListener('pointerleave',()=>clearScrub());
-  });
   const trendDetails=document.getElementById('trend-table-details');
   if(trendDetails){const summary=trendDetails.querySelector('summary');
     if(summary){const granLabel=dashboardLanguage==='en'?{day:'Date',week:'Week',month:'Month'}[state.gran]:LABEL[state.gran];
@@ -1568,21 +2050,64 @@ function renderTable(){
 
 const DAILY_COST_PARTS=Object.freeze(['input','output','cache_read','cache_write','thoughts']);
 const DAILY_COST_MAX=9007199254740991;
+let dailyCostIndexCache={cost:null,rows:null,length:-1,byDay:null};
+let dailyCostRateCache={rev:null,prices:null,models:null,currency:null,reference:null,map:null};
 function dailySafeInt(value){return typeof value==='number'&&Number.isInteger(value)&&value>=0&&value<=DAILY_COST_MAX?value:null;}
 function dailyCostIndexes(cost){const components=Array.isArray(cost?.components)?cost.components:DAILY_COST_PARTS;return DAILY_COST_PARTS.map(name=>components.indexOf(name));}
+function dailyCostRowsByDay(cost){
+  const rows=cost.rows;
+  if(dailyCostIndexCache.cost===cost&&dailyCostIndexCache.rows===rows&&dailyCostIndexCache.length===rows.length){
+    return dailyCostIndexCache.byDay;
+  }
+  const byDay=new Map();
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];
+    if(!Array.isArray(row))continue;
+    const d=row[0];
+    let bucket=byDay.get(d);
+    if(!bucket){bucket=[];byDay.set(d,bucket);}
+    bucket.push(row);
+  }
+  dailyCostIndexCache={cost,rows,length:rows.length,byDay};
+  return byDay;
+}
+function dailyCostParsedRates(cost,idx,model){
+  const rev=typeof costPriceRevision==='number'?costPriceRevision:0;
+  const currency=costPrices?.currency,reference=costPrices?.reference;
+  if(!dailyCostRateCache.map||dailyCostRateCache.rev!==rev||dailyCostRateCache.prices!==costPrices||dailyCostRateCache.models!==cost.models||dailyCostRateCache.currency!==currency||dailyCostRateCache.reference!==reference){
+    dailyCostRateCache={rev,prices:costPrices,models:cost.models,currency,reference,map:new Map()};
+  }
+  const cached=dailyCostRateCache.map.get(idx);
+  const priceMap=costPrices?.prices;
+  if(cached&&cached.model===model&&(priceMap?priceMap[cached.key]:undefined)===cached.customEntry){
+    return cached.rates;
+  }
+  const key=JSON.stringify([model.source,model.model]);
+  const customEntry=priceMap?priceMap[key]:undefined;
+  const effective=CostCore.effectivePrice(model,costPrices);
+  const rates=DAILY_COST_PARTS.map((name,c)=>{
+    if(!effective.entry)return null;
+    const parsed=CostCore.parseRate(effective.entry.rates[c]);
+    return parsed.ok&&!parsed.empty?parsed.scaled:null;
+  });
+  dailyCostRateCache.map.set(idx,{model,key,customEntry,rates});
+  return rates;
+}
 /* 日×模型费用：只汇总可信 parts 行；uncertain/非法/缺失绝不冒 0。
    多 chunk 同 key 行全部按 BigInt 累加；定价复用 CostCore 的有效价规则。 */
-function dailyCostFor(day,identity){
+function dailyCostFor(day,identity,ignoreSourceFilter=false){
   const cost=DATA.cost;
   if(!cost||cost.schema!==1||!Array.isArray(cost.rows)||!Array.isArray(cost.models))return {status:'unsupported',scaled:0n,trusted:0};
   const partIndexes=dailyCostIndexes(cost);
   const schemaValid=Array.isArray(cost.components)&&cost.components.length===5&&partIndexes.every(i=>i>=0)&&new Set(partIndexes).size===5;
   let any=false,trusted=0,uncertain=0,invalid=0,pricedRows=0,pricedSome=false,pricedAll=true,hidden=false;
   const partSums=DAILY_COST_PARTS.map(()=>0n);let calls=0n,tokens=0n,scaled=0n;
-  for(const row of cost.rows){
+  const dayRows=dailyCostRowsByDay(cost).get(day);
+  if(dayRows)for(const row of dayRows){
     if(!Array.isArray(row)||row[0]!==day)continue;
     const idx=row[1],model=Number.isInteger(idx)&&idx>=0?cost.models[idx]:null;
     if(!model||model.identity!==identity)continue;
+    if(!ignoreSourceFilter&&typeof isSourceHidden==='function'&&isSourceHidden(model.source))continue;
     any=true;
     const parts=row[2],safeReported=dailySafeInt(row[3]),safeCalls=dailySafeInt(row[4]);
     if(safeCalls===null||safeReported===null){invalid++;pricedAll=false;continue;}
@@ -1594,12 +2119,7 @@ function dailyCostFor(day,identity){
     trusted++;
     const rowParts=partIndexes.map(i=>BigInt(parts[i]));
     rowParts.forEach((value,c)=>{partSums[c]+=value;});
-    const effective=CostCore.effectivePrice(model,costPrices);
-    const rates=DAILY_COST_PARTS.map((name,c)=>{
-      if(!effective.entry)return null;
-      const parsed=CostCore.parseRate(effective.entry.rates[c]);
-      return parsed.ok&&!parsed.empty?parsed.scaled:null;
-    });
+    const rates=dailyCostParsedRates(cost,idx,model);
     const active=rowParts.map(value=>value>0n);
     if(!active.every((on,c)=>!on||rates[c]!==null)){pricedAll=false;continue;}
     scaled+=rowParts.reduce((sum,value,c)=>sum+(active[c]?value*rates[c]:0n),0n);pricedRows++;
@@ -1646,9 +2166,26 @@ function safeCountCell(value){
 const {calendarMonthParse,calendarWeekdayMonday,calendarMonthShift,calendarBase,
   calendarRangeKey,calendarMonthData,calendarStripDays,calendarPreviewData}=
   CalendarCore.create({isoDayValid,addISODays,dailySafeInt});
-function dailyModelRows(){
-  const info=rangeInfo(),models=DATA.models.filter(model=>state.models.has(model)),out=[];
+function rawDailyModelRowsForExport(){
+  const info=rangeInfo(),models=(DATA.models||[]).filter(model=>state.models.has(model)),out=[];
   (DATA.day||[]).forEach(row=>{
+    if(!dayInRange(row.period,info))return;
+    models.forEach(model=>{
+      const hasTokens=Object.prototype.hasOwnProperty.call(row.models||{},model),hasCalls=Object.prototype.hasOwnProperty.call(row.model_calls||{},model);
+      if(!hasTokens&&!hasCalls)return;
+      const tokens=hasTokens?row.models[model]:null,calls=hasCalls?row.model_calls[model]:null;
+      const cost=dailyCostFor(row.period,model,true);
+      const reqs=(row.request_models||{})[model]||null;
+      out.push({day:row.period,model,tokens,calls,cost,reqs,components:dailyComponents(cost,tokens,calls)});
+    });
+  });
+  out.sort((a,b)=>b.day.localeCompare(a.day)||a.model.localeCompare(b.model));
+  return out;
+}
+function dailyModelRows(){
+  const info=rangeInfo(),catalog=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]),models=catalog.filter(model=>state.models.has(model)),out=[];
+  const dayRows=typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[]);
+  dayRows.forEach(row=>{
     if(!dayInRange(row.period,info))return;
     models.forEach(model=>{
       const hasTokens=Object.prototype.hasOwnProperty.call(row.models||{},model),hasCalls=Object.prototype.hasOwnProperty.call(row.model_calls||{},model);
@@ -1664,9 +2201,10 @@ function dailyModelRows(){
 }
 const GLM_SEATS=Object.freeze([{model:'glm-5.3',label:'GLM-5.3'},{model:'glm-5.3-flash',label:'GLM-5.3 Flash'}]);
 function glmSeatStats(seat){
-  const catalog=Array.isArray(DATA.models)&&DATA.models.includes(seat.model),selected=catalog&&state.models.has(seat.model);
+  const effModels=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]),catalog=Array.isArray(effModels)&&effModels.includes(seat.model),selected=catalog&&state.models.has(seat.model);
   let tokens=0n,calls=0n,days=0,exact=true;const costs=[],info=rangeInfo();
-  if(selected)(DATA.day||[]).forEach(row=>{
+  const dayRows=typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[]);
+  if(selected)dayRows.forEach(row=>{
     if(!dayInRange(row.period,info))return;
     if(!Object.prototype.hasOwnProperty.call(row.models||{},seat.model)&&!Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.model))return;
     const t=Object.prototype.hasOwnProperty.call(row.models||{},seat.model)?row.models[seat.model]:null,c=Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.model)?row.model_calls[seat.model]:null;
@@ -1691,12 +2229,39 @@ function mergeDailyCosts(items){
   if(missing)return {status:priced?'partial':'missing',scaled};
   return {status:'priced',scaled};
 }
-function renderDailyModels(){
+let dailyTableRenderKey=null,dailyTableRenderRefs={cost:null,costPrices:null};
+function dailyTableCurrentKey(){
+  const rev=typeof costPriceRevision==='number'?costPriceRevision:0;
+  const tz=DATA?.snapshot?.timezone||'';
+  const sid=DATA?.snapshot?.id||'';
+  const th=typeof effectiveTheme==='function'?effectiveTheme():'';
+  const sk=typeof stateKey==='function'?stateKey():'';
+  const clen=Array.isArray(DATA?.cost?.rows)?DATA.cost.rows.length:-1;
+  return sk+'|r'+rev+'|'+dashboardLanguage+'|'+th+'|'+tz+'|'+sid+'|c'+clen;
+}
+function dailyModelSummary(){
+  const info=rangeInfo(),catalog=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]),models=catalog.filter(model=>state.models.has(model));
+  const dayRows=typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[]);
+  let count=0,tokens=0;
+  dayRows.forEach(row=>{
+    if(!dayInRange(row.period,info))return;
+    models.forEach(model=>{
+      const hasTokens=Object.prototype.hasOwnProperty.call(row.models||{},model),hasCalls=Object.prototype.hasOwnProperty.call(row.model_calls||{},model);
+      if(!hasTokens&&!hasCalls)return;
+      count++;
+      if(hasTokens)tokens+=row.models[model]||0;
+    });
+  });
+  return {count,tokens};
+}
+function renderDailyTableContent(precomputedRows=null){
   const en=dashboardLanguage==='en';
-  const region=document.getElementById('daily-table-region');if(region)region.setAttribute('aria-label',en?'Daily model details, horizontally scrollable':'每日模型明细，可横向滚动');
-  const scope=document.getElementById('daily-scope');
-  if(scope)scope.innerHTML='<span class=scope-tag>'+esc(rangeLabel())+' · '+(en?'Selected '+state.models.size+'/'+DATA.models.length+' models':'已选 '+state.models.size+'/'+DATA.models.length+' 模型')+'</span>';
-  const rows=dailyModelRows(),showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
+  const key=dailyTableCurrentKey();
+  if(!precomputedRows&&dailyTableRenderKey===key&&dailyTableRenderRefs.cost===DATA.cost&&dailyTableRenderRefs.costPrices===costPrices){
+    return;
+  }
+  const rows=precomputedRows||dailyModelRows();
+  const showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
   const head=document.getElementById('daily-thead'),body=document.getElementById('daily-tbody');
   const headers=[en?'Date':'日期',en?'Model':'模型',en?'Request name':'请求名',en?'Tokens (day)':'Token（day）',en?'Recorded calls (day)':'已记录调用（day）','Input','Output','Cache read','Cache write',...(showThoughts?['Thoughts']:[]),en?'Component coverage':'分量完整性',en?'Cost (trusted parts)':'费用（可信 parts 聚合）'];
   if(head)head.innerHTML='<tr>'+headers.map(label=>'<th>'+esc(label)+'</th>').join('')+'</tr>';
@@ -1705,24 +2270,55 @@ function renderDailyModels(){
     return Object.entries(row.reqs).sort((a,b)=>b[1]-a[1]).map(([alias,total])=>esc(alias)+' · '+fmt(total)).join('<br>');
   };
   if(body)body.innerHTML=rows.length?rows.map(row=>'<tr><td>'+esc(row.day)+'</td><td><span class=cost-table-model><i class=cost-dot style="background:'+modelColor(row.model)+'"></i>'+esc(pretty(row.model))+'</span></td><td>'+reqCell(row)+'</td><td class=num>'+safeCountCell(row.tokens)+'</td><td class=num>'+safeCountCell(row.calls)+'</td>'+[0,1,2,3,...(showThoughts?[4]:[])].map(i=>'<td class=num>'+dailyPartCell(row.components,i)+'</td>').join('')+'<td>'+esc(componentStatusLabel(row.components.status))+'</td><td class=num>'+dailyCostCell(row.cost)+'</td></tr>').join(''):'<tr><td colspan='+headers.length+' class=hint>'+(en?'No recorded day-level usage under this date range and model filter; missing records do not prove zero actual usage.':'当前日期范围与模型筛选下无已记录日级用量；无记录不等于实际未使用。')+'</td></tr>';
+  dailyTableRenderKey=key;
+  dailyTableRenderRefs={cost:DATA.cost,costPrices};
+}
+function renderDailyModels(){
+  const en=dashboardLanguage==='en';
+  const region=document.getElementById('daily-table-region');if(region)region.setAttribute('aria-label',en?'Daily model details, horizontally scrollable':'每日模型明细，可横向滚动');
+  const scope=document.getElementById('daily-scope');
+  const effModels=effectiveModels(),activeCount=effectiveActiveModelSet().size;
+  if(scope)scope.innerHTML='<span class=scope-tag>'+esc(rangeLabel())+' · '+(en?'Selected '+activeCount+'/'+effModels.length+' models':'已选 '+activeCount+'/'+effModels.length+' 模型')+'</span>';
   const note=document.getElementById('daily-note');
   if(note)note.textContent=en?'Daily rows cover the selected date range and models, independently of the time probe. Recorded calls count normalized log records, not necessarily API requests. Components sum trusted rows with BigInt; partial values are known subtotals, missing values stay blank. Component coverage does not depend on prices; unsafe source totals cannot be verified as exact.':'每日行按日期范围和模型筛选，不随时光探针缩窄。已记录调用是归一化日志记录数，不保证等于 API 请求数。可信分量以 BigInt 累加；部分值为已知小计，缺失留空。分量完整性与价格无关；不安全主数不能验证为精确值。';
   const exportButton=document.getElementById('daily-csv-btn');if(exportButton)exportButton.textContent=en?'Export model usage CSV':'导出模型用量 CSV';
   const dailyDetails=document.getElementById('daily-table-details');
+  const isOpen=!dailyDetails||dailyDetails.open;
+  let rowCount=0,totalTokens=0;
+  if(isOpen){
+    const rows=dailyModelRows();
+    rowCount=rows.length;
+    totalTokens=rows.reduce((sum,r)=>sum+(r.tokens||0),0);
+    renderDailyTableContent(rows);
+  }else{
+    const summaryStats=dailyModelSummary();
+    rowCount=summaryStats.count;
+    totalTokens=summaryStats.tokens;
+    const body=document.getElementById('daily-tbody');
+    if(body&&body.childNodes&&body.childNodes.length)body.innerHTML='';
+    dailyTableRenderKey=null;
+  }
   if(dailyDetails){const summary=dailyDetails.querySelector('summary');
-    if(summary)summary.textContent=en?'Daily model table · '+rows.length+' rows · '+fmt(rows.reduce((sum,r)=>sum+(r.tokens||0),0))+' Token':'每日模型表 · '+rows.length+' 行 · '+fmt(rows.reduce((sum,r)=>sum+(r.tokens||0),0))+' Token';}
-  renderRequestModels();
-  renderRouteMap();
+    if(summary)summary.textContent=en?'Daily model table · '+rowCount+' rows · '+fmt(totalTokens)+' Token':'每日模型表 · '+rowCount+' 行 · '+fmt(totalTokens)+' Token';}
   renderGLMCompare();
   renderCalendar();
 }
+(function bindDailyTableDetails(){
+  if(typeof document==='undefined'||typeof document.getElementById!=='function')return;
+  const dailyDetails=document.getElementById('daily-table-details');
+  if(dailyDetails&&typeof dailyDetails.addEventListener==='function'){
+    dailyDetails.addEventListener('toggle',()=>{
+      if(dailyDetails.open)renderDailyTableContent();
+    });
+  }
+})();
 /* ---- 请求名对照面板：路由别名 → 后端名（信息性，不参与任何统计口径） ---- */
 function renderRequestModels(){
   const en=dashboardLanguage==='en';
   const panel=document.getElementById('request-model-details');
   const chips=document.getElementById('request-model-chips');
   if(!panel||!chips)return;
-  const entries=(DATA.request_models||[]).filter(item=>item&&item.request&&item.model);
+  const entries=(DATA.request_models||[]).filter(item=>item&&item.request&&item.model&&!isSourceHidden(item.source));
   if(!entries.length){panel.hidden=true;chips.innerHTML='';return;}
   panel.hidden=false;
   chips.innerHTML=entries.map(item=>'<span class=request-chip>'+esc(item.request)+' → '+esc(pretty(item.model))+' · '+fmt(item.total)+'</span>').join('');
@@ -1736,7 +2332,7 @@ function renderRouteMap(){
   const svg=document.getElementById('route-map-svg');
   const note=document.getElementById('route-map-note');
   if(!details||!svg)return;
-  const entries=(DATA.request_models||[]).filter(item=>item&&item.request&&item.model);
+  const entries=(DATA.request_models||[]).filter(item=>item&&item.request&&item.model&&!isSourceHidden(item.source));
   if(!entries.length){details.hidden=true;svg.innerHTML='';return;}
   details.hidden=false;
   // 聚合同一 (request, model) 只画一条流;backend 聚求和后取总量排序。
@@ -1788,7 +2384,7 @@ function renderRouteMap(){
   });
   svg.querySelectorAll('g.rm-node.rm-backend').forEach(g=>{
     const model=g.getAttribute('data-model');
-    const pick=()=>{if(model&&DATA.models&&DATA.models.indexOf(model)>=0)setModels([model]);};
+    const pick=()=>{if(model&&effectiveModels().indexOf(model)>=0)setModels([model]);};
     g.addEventListener('click',pick);
     g.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();pick();}});
   });
@@ -1800,7 +2396,7 @@ function calCountText(value){
   try{return BigInt(value).toLocaleString('en-US');}catch(error){return String(value);}
 }
 function selectedCalendarModels(){
-  const catalog=Array.isArray(DATA.models)?DATA.models:[];
+  const catalog=effectiveModels();
   return catalog.filter(model=>state.models.has(model));
 }
 function calMonthLabel(month,en){
@@ -1903,7 +2499,8 @@ function renderCalendar(){
   const activeStripDay=activeInside&&active.dataset?active.dataset.stripDay||null:null;
   const activeDay=activeInside&&active.dataset?active.dataset.calendarDay||null:null;
   const activeId=activeInside?active.id||null:null,scrollLeft=strip?strip.scrollLeft:0;
-  const info=rangeInfo(),base=calendarBase(info,DATA.day||[],generatedDay()),key=calendarRangeKey(info);
+  const effDayRows=effectiveGranRows('day');
+  const info=rangeInfo(),base=calendarBase(info,effDayRows,generatedDay()),key=calendarRangeKey(info);
   const reanchor=key!==calendarState.baseKey||(!calendarState.stripEnd&&!!base.day);
   if(reanchor){
     calendarState.stripEnd=base.day;calendarState.stripFocusDay=base.day;
@@ -1914,7 +2511,7 @@ function renderCalendar(){
   if(!expanded)calendarState.readoutSource='strip';
   const en=dashboardLanguage==='en',month=calendarState.month,models=selectedCalendarModels();
   const coverage=DATA.snapshot&&DATA.snapshot.coverage?DATA.snapshot.coverage:null;
-  const preview=calendarPreviewData(DATA.day||[],models,calendarState.stripEnd,month,coverage,{since:info.since,until:info.until},expanded);
+  const preview=calendarPreviewData(effDayRows,models,calendarState.stripEnd,month,coverage,{since:info.since,until:info.until},expanded);
   const data=preview.monthData;
   calendarState.stripCellsByDay=new Map(preview.days.map(cell=>[cell.day,cell]));
   if(!calendarState.stripCellsByDay.has(calendarState.stripFocusDay))calendarState.stripFocusDay=calendarState.stripCellsByDay.has(state.rangeDate)?state.rangeDate:(preview.days[preview.days.length-1]||{}).day||null;
@@ -2011,7 +2608,7 @@ function renderCalendar(){
     if(applyRange('custom',day)){
       if(picker)picker.open=false;
       calendarState.readoutSource='strip';updateCalendarReadout();
-      const details=document.getElementById('daily-table-details');if(details)details.open=true;
+      const details=document.getElementById('daily-table-details');if(details){details.open=true;renderDailyTableContent();}
       const region=document.getElementById('daily-table-region');if(region)region.focus();
     }
   };
@@ -2063,24 +2660,26 @@ function renderCalendar(){
   });
 })();
 function glmCompareHintText(){
-  const seats=GLM_SEATS.filter(seat=>Array.isArray(DATA.models)&&DATA.models.includes(seat.model)&&state.models.has(seat.model));
+  const effModels=typeof effectiveModels==='function'?effectiveModels():(DATA.models||[]);
+  const seats=GLM_SEATS.filter(seat=>Array.isArray(effModels)&&effModels.includes(seat.model)&&state.models.has(seat.model));
   return seats.map(seat=>esc(seat.label)+'（'+esc(seat.model)+'）').join(' / ');
 }
 function renderGLMCompare(){
   const host=document.getElementById('glm-compare');if(!host)return;
+  const info=rangeInfo();
   const en=dashboardLanguage==='en',button=document.getElementById('glm-compare-btn');
   const stats=GLM_SEATS.map(glmSeatStats);
   const catalogSeats=stats.filter(item=>item.catalog);
   if(button)button.textContent=en?'Compare GLM':'GLM 对比';
   if(!catalogSeats.length){
     if(button)button.hidden=true;
-    host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel())+'</span></div><p class=glm-empty>'+(en?'Neither the report catalog nor day rows contain ':'本报告目录与日级记录均未出现 ')+GLM_SEATS.map(s=>esc(s.label)).join(' / ')+(en?'; missing models are not added to DATA.models or the filter.':'；不会把缺失模型加入 DATA.models 或筛选。')+'</p>';
+    host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel(info))+'</span></div><p class=glm-empty>'+(en?'Neither the report catalog nor day rows contain ':'本报告目录与日级记录均未出现 ')+GLM_SEATS.map(s=>esc(s.label)).join(' / ')+(en?'; missing models are not added to DATA.models or the filter.':'；不会把缺失模型加入 DATA.models 或筛选。')+'</p>';
     return;
   }
   if(button)button.hidden=false;
   const activeSeats=catalogSeats.filter(item=>item.selected);
   const missingCards=stats.filter(item=>!item.catalog).map(item=>'<div class="glm-card is-missing"><b>'+esc(item.seat.label)+'</b><p>'+(en?'No independent label / no recorded usage; not added to the model catalog.':'无独立标签／无已记录用量；不加入模型目录。')+'</p></div>').join('');
-  const dayRows=(DATA.day||[]).filter(row=>dayInRange(row.period)).filter(row=>activeSeats.some(seat=>Object.prototype.hasOwnProperty.call(row.models||{},seat.seat.model)||Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.seat.model)));
+  const dayRows=(typeof effectiveGranRows==='function'?effectiveGranRows('day'):(DATA.day||[])).filter(row=>dayInRange(row.period,info)).filter(row=>activeSeats.some(seat=>Object.prototype.hasOwnProperty.call(row.models||{},seat.seat.model)||Object.prototype.hasOwnProperty.call(row.model_calls||{},seat.seat.model)));
   const cards=activeSeats.map(item=>{
     const noRows=!item.days;
     const cost=mergeDailyCosts(item.costs);
@@ -2098,7 +2697,7 @@ function renderGLMCompare(){
       return '<td class=num>'+(hasT?safeCountCell(t):'<span class=dim>·</span>')+'</td><td class=num>'+(hasC?safeCountCell(c):'<span class=dim>·</span>')+'</td>';
     }).join('')+'</tr>';
   }).join('')+'</tbody></table></div></details>':'';
-  host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel())+' · '+seatsLabel+'</span></div><p class=glm-note>'+(en?'Only identities actually present in DATA.models are compared; a seat with no day rows in this range shows "no recorded usage" — absence of records is not proof of zero actual usage.':'仅对比 DATA.models 中实际存在的身份；范围内无日记录的席位显示“无已记录用量”——无记录不等于实际未使用。')+'</p>'+(activeSeats.length?'<div class=glm-grid>'+cards+missingCards+'</div>'+detail:missingCards+'<p class=glm-empty>'+(en?'No recorded GLM identities are selected in the current model filter; tick them (or use Compare GLM) to see this range.':'当前模型筛选未选中已记录的 GLM 身份；勾选模型（或点 GLM 对比）后查看本范围。')+'</p>');
+  host.innerHTML='<div class=glm-head><b>'+(en?'GLM comparison · two-step lookup':'GLM 对比 · 两步查数')+'</b><span class=scope-tag>'+esc(rangeLabel(info))+' · '+seatsLabel+'</span></div><p class=glm-note>'+(en?'Only identities actually present in DATA.models are compared; a seat with no day rows in this range shows "no recorded usage" — absence of records is not proof of zero actual usage.':'仅对比 DATA.models 中实际存在的身份；范围内无日记录的席位显示“无已记录用量”——无记录不等于实际未使用。')+'</p>'+(activeSeats.length?'<div class=glm-grid>'+cards+missingCards+'</div>'+detail:missingCards+'<p class=glm-empty>'+(en?'No recorded GLM identities are selected in the current model filter; tick them (or use Compare GLM) to see this range.':'当前模型筛选未选中已记录的 GLM 身份；勾选模型（或点 GLM 对比）后查看本范围。')+'</p>');
 }
 
 let previousModels=null;
@@ -2109,7 +2708,7 @@ function announceViewChange(message,targets=[]){
 }
 function signalVisible(signal){
   if(!signal)return false;
-  if(signal.type==='model')return DATA.models.includes(signal.id)&&state.models.has(signal.id);
+  if(signal.type==='model')return effectiveModels().includes(signal.id)&&state.models.has(signal.id);
   if(signal.type==='period')return validFocus(signal.id,state.gran);
   if(signal.type==='project')return scopedEntities('project').some(item=>item[2]===signal.id);
   if(signal.type==='session')return scopedEntities('session').some(item=>item[2]===signal.id);
@@ -2134,24 +2733,28 @@ function setModels(next,label){clearScrub();resetInterval();peakState.period=nul
   announceViewChange(label||('模型筛选已更新 · '+selectedModelDisplayCount().selected+'/'+selectedModelDisplayCount().total+' 个模型'),['section-overview','section-trend','section-top']);
 }
 function selectedModelDisplayCount(){
-  const named=DATA.models.filter(m=>m!=='other'),subs=allOtherSubModels();
-  if(!DATA.models.includes('other')||!subs.length)return {selected:state.models.size,total:DATA.models.length};
+  const effModels=effectiveModels(),named=effModels.filter(m=>m!=='other'),subs=allOtherSubModels();
+  if(!effModels.includes('other')||!subs.length){
+    const active=effectiveActiveModelSet();
+    return {selected:active.size,total:effModels.length};
+  }
   const selected=named.filter(m=>state.models.has(m)).length+subs.filter(m=>state.models.has('other')&&state.otherModels.has(m)).length;
   return {selected,total:named.length+subs.length};
 }
 function renderFilterLedger(){
-  const rows=scopedGranRows(),all=sumBy(rows,'total'),en=dashboardLanguage==='en';
-  const selected=sumWhere(rows,r=>sumWhere(Object.entries(r.models||{}),([m,v])=>m==='other'?effectiveOtherValue(r.period,state.gran,v):(state.models.has(m)?v:0)));
+  const rows=scopedGranRows(),all=sumBy(rows,'total'),en=dashboardLanguage==='en',active=effectiveActiveModelSet();
+  const selected=sumWhere(rows,r=>sumWhere(Object.entries(r.models||{}),([m,v])=>m==='other'?effectiveOtherValue(r.period,state.gran,v):(active.has(m)?v:0)));
   const count=selectedModelDisplayCount();
   document.getElementById('filter-summary').innerHTML=en?'Selected <b>'+count.selected+'/'+count.total+'</b> models · covering <b>'+pct(selected,all)+'</b> Token · <span class=scope-tag>'+esc(rangeLabel())+'</span>':'已选 <b>'+count.selected+'/'+count.total+'</b> 个模型 · 覆盖 <b>'+pct(selected,all)+'</b> Token · <span class=scope-tag>'+esc(rangeLabel())+'</span>';
   document.getElementById('filter-undo').disabled=!previousModels;
 }
 function renderFilters(){
   const box=document.getElementById('filters');
-  if(DATA.models.length===0){ box.innerHTML='<span class=hint>无模型数据</span>'; return; }
+  const effModels=effectiveModels();
+  if(effModels.length===0){ box.innerHTML='<span class=hint>'+(dashboardLanguage==='en'?'No model data':'无模型数据')+'</span>'; renderFilterLedger(); return; }
   const wasOpen=!!box.querySelector('#more-models-dropdown[open]');
-  const subs=DATA.models.includes('other')?allOtherSubModels():[];
-  const namedModels=DATA.models.filter(m=>m!=='other'||!subs.length);
+  const subs=effModels.includes('other')?allOtherSubModels():[];
+  const namedModels=effModels.filter(m=>m!=='other'||!subs.length);
   const en=dashboardLanguage==='en';
   let html=namedModels.map(m=>{
     const on=state.models.has(m);
@@ -2284,7 +2887,7 @@ document.getElementById('range-date-picker')?.addEventListener('change',event=>{
   const details=document.getElementById('daily-table-details');if(details)details.open=true;
   applyRange('custom',value);
 });
-document.getElementById('filter-all').addEventListener('click',()=>setModels(DATA.models,'已选择全部模型',allOtherSubModels()));
+document.getElementById('filter-all').addEventListener('click',()=>setModels(DATA.models,'已选择全部模型',rawAllOtherSubModels()));
 document.getElementById('filter-none').addEventListener('click',()=>setModels([],'已清空模型筛选',[]));
 document.getElementById('filter-undo').addEventListener('click',()=>{if(!previousModels)return;clearScrub();const prevO=previousOtherModels;state.models=new Set(previousModels);state.otherModels=prevO?new Set(prevO):new Set(state.models.has('other')?allOtherSubModels():[]);previousModels=null;previousOtherModels=null;reconcileTrailState();invalidateDerived();reconcileSignalState();renderFilters();renderDataViews();announceViewChange('已撤销上一次模型筛选',['section-overview','section-trend','section-top']);});
 
@@ -2347,7 +2950,7 @@ function openShare(type){
 }
 function closeShare(){closeModal(document.getElementById('share-modal'));}
 document.getElementById('passport-btn').addEventListener('click',()=>openShare('passport'));document.getElementById('receipt-btn').addEventListener('click',()=>openShare('receipt'));document.getElementById('share-close').addEventListener('click',closeShare);document.getElementById('share-modal').addEventListener('click',e=>{if(e.target.id==='share-modal')closeShare();});document.getElementById('share-modal').addEventListener('keydown',e=>trapModalFocus(e,e.currentTarget));
-document.getElementById('share-save').addEventListener('click',()=>{const card=document.getElementById('share-card'),style=[...document.querySelectorAll('style')].map(x=>x.textContent).join('\n'),html='<!doctype html><meta charset=utf-8><style>'+style+'body{display:grid;place-items:center;min-height:100vh;background:#080b12;padding:30px}</style>'+card.outerHTML;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}));a.download='token-'+document.getElementById('share-modal').dataset.type+'.html';a.click();toast('分享卡已保存为 HTML');});
+document.getElementById('share-save').addEventListener('click',()=>{const card=document.getElementById('share-card'),style=[...document.querySelectorAll('style')].map(x=>x.textContent).join('\n'),shareBg=effectiveTheme()==='dark'?themeToken('--bg','#000000'):'#080b12',html='<!doctype html><meta charset=utf-8><style>'+style+'body{display:grid;place-items:center;min-height:100vh;background:'+shareBg+';padding:30px}</style>'+card.outerHTML;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([html],{type:'text/html;charset=utf-8'}));a.download='token-'+document.getElementById('share-modal').dataset.type+'.html';a.click();toast('分享卡已保存为 HTML');});
 
 function renderProbe(){
   const el=document.getElementById('time-probe'),trailButton=document.getElementById('trail-open');
@@ -2389,7 +2992,8 @@ function trailEvidenceAvailability(kind){
   const reuse=trailReuseEvidence();return {available:reuse.total>0,reuse,reason:reuse.total?'':capabilityReason('reuse')};
 }
 function reconcileTrailState(message=''){
-  if(trailState.model&&!state.models.has(trailState.model)){trailState.model=null;trailState.branch=null;trailState.destination=null;trailState.step='model';trailState.reached=1;message=message||'原寻迹模型已不在全局筛选中，已返回模型线索。';}
+  const activeModels=typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models;
+  if(trailState.model&&!activeModels.has(trailState.model)){trailState.model=null;trailState.branch=null;trailState.destination=null;trailState.step='model';trailState.reached=1;message=message||'原寻迹模型已不在全局筛选中，已返回模型线索。';}
   if(!TRAIL_STEPS.includes(trailState.step))trailState.step='scope';
   if(!trailState.model&&['evidence','destination'].includes(trailState.step)){trailState.step='model';trailState.reached=Math.min(trailState.reached,1);}
   if(!trailState.branch&&trailState.step==='destination'){trailState.step='evidence';trailState.reached=Math.min(trailState.reached,2);}
@@ -2402,7 +3006,7 @@ function openDataTrail(opener=document.activeElement){if(!trailState.open||!trai
 function closeDataTrail(restore=true){const opener=trailState.opener;trailState.open=false;trailState.destination=null;renderProbe();renderDataTrail();if(restore)setTimeout(()=>{if(opener&&document.contains(opener))opener.focus();else document.getElementById('trail-open')?.focus();},0);}
 function trailBack(){const index=TRAIL_STEPS.indexOf(trailState.step);if(index<=0){closeDataTrail();return;}trailState.step=TRAIL_STEPS[index-1];if(trailState.step==='model'){trailState.branch=null;trailState.destination=null;}else if(trailState.step==='evidence')trailState.destination=null;renderDataTrail();trailAnnounce('已返回'+TRAIL_LABELS[trailState.step]+'。');}
 function trailStepHTML(){const current=TRAIL_STEPS.indexOf(trailState.step);return TRAIL_STEPS.map((step,index)=>'<li class="trail-step '+(index<current?'done ':index===current?'on ':'')+'"><button type=button data-trail-step="'+step+'"'+(index>trailState.reached?' disabled':'')+(index===current?' aria-current="step"':'')+'><i>'+(index<current?'✓':index+1)+'</i><span>'+TRAIL_LABELS[step]+'</span></button></li>').join('');}
-function trailScopeHTML(scope){const selected=state.models.size+'/'+DATA.models.length,delta=trailDeltaText(scope.delta,scope.previous);return '<div class=trail-scope-grid><div class=trail-metric><span>范围</span><b>'+esc(trailScopeLabel(scope))+'</b></div><div class=trail-metric><span>粒度</span><b>'+esc({day:'日',week:'周',month:'月'}[state.gran])+'</b></div><div class=trail-metric><span>模型覆盖</span><b>'+selected+'</b></div><div class=trail-metric><span>Token</span><b>'+fmt(scope.total)+'</b></div><div class=trail-metric><span>调用记录</span><b>'+fmt(scope.calls)+'</b></div></div><div class=trail-note><b>'+esc(delta)+'</b>。上一期指同一粒度中紧邻的上一条可用聚合记录；Token 增减不代表更好或更差。</div><div class=trail-controls><p>下一步会选择临时模型线索，不会偷偷修改页面筛选。</p><button class=ghostbtn type=button data-trail-action="models">查看模型线索 →</button></div>';}
+function trailScopeHTML(scope){const effCount=(typeof effectiveActiveModelSet==='function'?effectiveActiveModelSet():state.models).size,effTotal=(typeof effectiveModels==='function'?effectiveModels():(DATA.models||[])).length,selected=effCount+'/'+effTotal,delta=trailDeltaText(scope.delta,scope.previous);return '<div class=trail-scope-grid><div class=trail-metric><span>范围</span><b>'+esc(trailScopeLabel(scope))+'</b></div><div class=trail-metric><span>粒度</span><b>'+esc({day:'日',week:'周',month:'月'}[state.gran])+'</b></div><div class=trail-metric><span>模型覆盖</span><b>'+selected+'</b></div><div class=trail-metric><span>Token</span><b>'+fmt(scope.total)+'</b></div><div class=trail-metric><span>调用记录</span><b>'+fmt(scope.calls)+'</b></div></div><div class=trail-note><b>'+esc(delta)+'</b>。上一期指同一粒度中紧邻的上一条可用聚合记录；Token 增减不代表更好或更差。</div><div class=trail-controls><p>下一步会选择临时模型线索，不会偷偷修改页面筛选。</p><button class=ghostbtn type=button data-trail-action="models">查看模型线索 →</button></div>';}
 function trailModelHTML(scope){
   if(!scope.models.length)return '<div class=trail-note><b>当前范围没有已选模型数据。</b> 恢复模型后才能继续寻迹。 <button class=ghostbtn type=button data-trail-action="restore-models">恢复全部模型</button></div>';
   const options=scope.models.map((item,index)=>{const previous=trailModelPrevious(item.model,scope),delta=previous?item.total-previous.total:null,on=trailState.model===item.model;return '<button type=button class="trail-option '+(on?'on':'')+'" data-trail-model="'+esc(item.model)+'" data-trail-roving="'+(index===0?'0':'-1')+'" tabindex="'+(index===0?'0':'-1')+'" style="--trail-color:'+modelColor(item.model)+'"><i class=trail-dot></i><b>'+esc(pretty(item.model))+'</b><strong>'+human(item.total)+' tk</strong><small>'+fmt(item.calls)+' 条调用记录 · '+esc(trailDeltaText(delta,previous))+'</small></button>';}).join('');
@@ -2413,7 +3017,7 @@ function trailEvidenceHTML(){const project=trailEvidenceAvailability('project'),
 }
 function trailDestinationHTML(){
   const branch=trailState.branch;if(branch==='project'||branch==='session'){const data=trailEvidenceAvailability(branch),items=data.items||[],noun=branch==='project'?'项目':'会话',rows=items.slice(0,6).map(item=>'<button type=button class=trail-evidence-item data-trail-'+branch+'="'+esc(item.id)+'" data-trail-label="'+esc(item.label)+'"><b>'+esc(item.label)+'</b><strong>'+human(item.total)+' tk</strong><small>'+(branch==='project'?'打开项目透镜':'打开报告内实际保留的完整会话序列')+'</small></button>').join('');const caveat=branch==='project'?'项目证据遵守当前范围与寻迹模型。':'回放不会按寻迹模型或时光探针周期裁剪；每会话最多保留最近 200 轮。';return '<div class=trail-evidence><div class=trail-evidence-list>'+rows+'</div><div class=trail-note><b>'+noun+'证据边界</b><br>'+esc(caveat)+'<br><br>项目和会话是平行聚合，不是已证明的关联。</div></div>';}
-  const data=trailEvidenceAvailability('reuse').reuse,labels=['Fresh Input','Output','Cache Read','Cache Write','Other'],colors=['#5b8def','#f472b6','#14b8a6','#a78bfa','#94a3b8'],max=Math.max(1,...data.parts),parts=data.parts.map((value,index)=>'<div class=trail-part><span>'+labels[index]+'</span><i style="width:'+Math.max(2,value/max*100).toFixed(1)+'%;--trail-color:'+colors[index]+'"></i><b>'+fmt(value)+'</b></div>').join('');return '<div class=trail-evidence><div class=trail-composition>'+parts+'</div><div class=trail-note><b>合计 '+fmt(data.total)+' Token</b><br>Cache Read 是缓存 Token 读取量，不等于已确认的货币节省。Other 是标准化分量与来源 total 对齐后的剩余量，非零时不会隐藏。<br><br><button class=ghostbtn type=button data-trail-reuse>前往复用之河 →</button></div></div>';
+  const data=trailEvidenceAvailability('reuse').reuse,labels=['Fresh Input','Output','Cache Read','Cache Write','Other'],colors=effectiveTheme()==='dark'?['#0A84FF','#5E5CE6','#64D2FF','#BF5AF2','#48484A']:['#5b8def','#f472b6','#14b8a6','#a78bfa','#94a3b8'],max=Math.max(1,...data.parts),parts=data.parts.map((value,index)=>'<div class=trail-part><span>'+labels[index]+'</span><i style="width:'+Math.max(2,value/max*100).toFixed(1)+'%;--trail-color:'+colors[index]+'"></i><b>'+fmt(value)+'</b></div>').join('');return '<div class=trail-evidence><div class=trail-composition>'+parts+'</div><div class=trail-note><b>合计 '+fmt(data.total)+' Token</b><br>Cache Read 是缓存 Token 读取量，不等于已确认的货币节省。Other 是标准化分量与来源 total 对齐后的剩余量，非零时不会隐藏。<br><br><button class=ghostbtn type=button data-trail-reuse>前往复用之河 →</button></div></div>';
 }
 function renderDataTrail(){
   const rail=document.getElementById('data-trail');if(!rail)return;reconcileTrailState();document.getElementById('trail-open').setAttribute('aria-expanded',String(trailState.open));if(!trailState.open){rail.hidden=true;rail.setAttribute('aria-hidden','true');rail.classList.remove('open');return;}rail.hidden=false;rail.setAttribute('aria-hidden','false');rail.classList.add('open');rail.classList.toggle('motion-static',motionDisabled()||document.documentElement.dataset.motion==='low');document.getElementById('trail-steps').innerHTML=trailStepHTML();document.getElementById('trail-back').disabled=trailState.step==='scope';const scope=trailScope(),body=document.getElementById('trail-body');body.innerHTML=trailState.step==='scope'?trailScopeHTML(scope):trailState.step==='model'?trailModelHTML(scope):trailState.step==='evidence'?trailEvidenceHTML():trailDestinationHTML();
@@ -2502,7 +3106,7 @@ function effectiveTheme(){const selected=currentTheme();return selected==='light
 function modelColor(model){const palettes=DATA.colors||{},active=palettes[effectiveTheme()]||palettes.light||palettes.dark||{};return active[model]||'var(--accent)';}
 function activeModelColors(){return (DATA.models||[]).map(modelColor);}
 function themeToken(name,fallback){const value=getComputedStyle(document.documentElement).getPropertyValue(name).trim();return value||fallback;}
-function validFocus(period,gran){return !!period&&DATA[gran].some(r=>r.period===period);}
+function validFocus(period,gran){return !!period&&effectiveGranRows(gran).some(r=>r.period===period);}
 function viewParams(){
   const p=new URLSearchParams();p.set('gran',state.gran);
   if(state.models.size!==DATA.models.length)DATA.models.filter(m=>state.models.has(m)).forEach(m=>p.append('model',m));
@@ -2552,21 +3156,22 @@ function granularityLabel(gran=state.gran,short=false){
 }
 function viewDescription(){
   const en=dashboardLanguage==='en';
-  const gran=granularityLabel(state.gran,false),modelCount=state.models.size,focus=state.focusPeriod?fmtLabel(state.focusPeriod,state.gran):(en?'Overview':'全景'),range=rangeLabel(),compare=state.compare?(en?'Pinned':'已固定'):signalState.compareHeld?(en?'Preview':'临时预览'):(en?'Off':'关闭');
-  return {gran,modelCount,focus,range,compare};
+  const effModels=effectiveModels(),modelCount=effectiveActiveModelSet().size;
+  const gran=granularityLabel(state.gran,false),focus=state.focusPeriod?fmtLabel(state.focusPeriod,state.gran):(en?'Overview':'全景'),range=rangeLabel(),compare=state.compare?(en?'Pinned':'已固定'):signalState.compareHeld?(en?'Preview':'临时预览'):(en?'Off':'关闭');
+  return {gran,modelCount,modelTotal:effModels.length,focus,range,compare};
 }
 function syncGranControls(){document.querySelectorAll('#tabs button').forEach(x=>{const on=x.dataset.gran===state.gran;x.classList.toggle('on',on);x.setAttribute('aria-pressed',String(on));});}
 function renderViewCapsule(){
   const en=dashboardLanguage==='en';
   const d=viewDescription(),label=document.getElementById('view-label'),capsule=document.getElementById('view-capsule');
   const shortGran=granularityLabel(state.gran,true);
-  const modelText=en?(d.modelCount===DATA.models.length?'All models':d.modelCount+'/'+DATA.models.length+' models'):(d.modelCount===DATA.models.length?'全部模型':d.modelCount+'/'+DATA.models.length+' 模型');
+  const modelText=en?(d.modelCount===d.modelTotal?'All models':d.modelCount+'/'+d.modelTotal+' models'):(d.modelCount===d.modelTotal?'全部模型':d.modelCount+'/'+d.modelTotal+' 模型');
   label.textContent=shortGran+' · '+modelText+' · '+d.range+' · '+d.focus;
-  capsule.classList.toggle('dirty',!!state.focusPeriod||state.models.size!==DATA.models.length||state.compare||state.range!=='all'||intervalState.active||!!peakState.period);
+  capsule.classList.toggle('dirty',!!state.focusPeriod||d.modelCount!==d.modelTotal||state.compare||state.range!=='all'||intervalState.active||!!peakState.period);
   const offText=en?'Off':'关闭';
   document.getElementById('view-summary').innerHTML=en
-    ?'<b>'+d.gran+'</b> · '+d.modelCount+' / '+DATA.models.length+' models<br><b>Date range</b> · '+esc(d.range)+'<br><b>'+(state.focusPeriod?'Time Probe':'Time scope')+'</b> · '+esc(d.focus)+'<br><b>Prior-period comparison</b> · '+d.compare+'<br><b>Interval lens</b> · '+esc(intervalPrompt()||offText)+'<br><b>Peak profile</b> · '+esc(peakState.period||offText)
-    :'<b>'+d.gran+'</b> · '+d.modelCount+' / '+DATA.models.length+' 个模型<br><b>日期范围</b> · '+esc(d.range)+'<br><b>'+(state.focusPeriod?'时光探针':'时间范围')+'</b> · '+esc(d.focus)+'<br><b>幻影对比</b> · '+d.compare+'<br><b>区间透镜</b> · '+esc(intervalPrompt()||offText)+'<br><b>峰值剖面</b> · '+esc(peakState.period||offText);
+    ?'<b>'+d.gran+'</b> · '+d.modelCount+' / '+d.modelTotal+' models<br><b>Date range</b> · '+esc(d.range)+'<br><b>'+(state.focusPeriod?'Time Probe':'Time scope')+'</b> · '+esc(d.focus)+'<br><b>Prior-period comparison</b> · '+d.compare+'<br><b>Interval lens</b> · '+esc(intervalPrompt()||offText)+'<br><b>Peak profile</b> · '+esc(peakState.period||offText)
+    :'<b>'+d.gran+'</b> · '+d.modelCount+' / '+d.modelTotal+' 个模型<br><b>日期范围</b> · '+esc(d.range)+'<br><b>'+(state.focusPeriod?'时光探针':'时间范围')+'</b> · '+esc(d.focus)+'<br><b>幻影对比</b> · '+d.compare+'<br><b>区间透镜</b> · '+esc(intervalPrompt()||offText)+'<br><b>峰值剖面</b> · '+esc(peakState.period||offText);
   syncGranControls();const compare=document.getElementById('compare-btn');compare.classList.toggle('on',compareActive());compare.classList.toggle('held',signalState.compareHeld&&!state.compare);compare.setAttribute('aria-pressed',String(state.compare));
 }
 function resetView(){clearScrub();resetInterval();peakState.period=null;state.gran='month';state.models=new Set(DATA.models);state.focusPeriod=null;state.compare=false;state.range='all';state.rangeDate='';signalState.peek=null;signalState.pinnedSignal=null;signalState.compareHeld=false;previousModels=null;trailState.step='scope';trailState.reached=0;trailState.model=null;trailState.branch=null;trailState.destination=null;invalidateDerived();renderFilters();renderDataViews();announceViewChange('已恢复月度全景',['section-overview','section-trend','section-top']);renderRangeUI();}
@@ -2574,8 +3179,8 @@ async function copyText(text){try{if(navigator.clipboard&&window.isSecureContext
 function copyViewLink(){copyText(portableViewURL()).then(ok=>toast(ok?'当前视图链接已复制':'复制失败，请从地址栏复制'));}
 function viewSummaryText(){
   const en=dashboardLanguage==='en',rows=selectedRows(),dom=topModelOf(modelTotals(rows));
-  const gran=granularityLabel(state.gran,false);
-  const models=en?(state.models.size===DATA.models.length?'All models':state.models.size+' / '+DATA.models.length+' models'):(state.models.size===DATA.models.length?'全部模型':state.models.size+' / '+DATA.models.length+' 个模型');
+  const gran=granularityLabel(state.gran,false),effTotal=effectiveModels().length,effCount=effectiveActiveModelSet().size;
+  const models=en?(effCount===effTotal?'All models':effCount+' / '+effTotal+' models'):(effCount===effTotal?'全部模型':effCount+' / '+effTotal+' 个模型');
   const parts=[(en?'Token Usage Dashboard':'Token 用量 Dashboard'),gran,models,rangeLabel(),(en?'Total':'总')+' '+human(sumBy(rows,'total'))+' tk',(en?'Calls':'调用')+' '+fmt(sumBy(rows,'calls')),dom?(en?'Top model ':'主力 ')+pretty(dom[0]):''];
   const win=deltaWindowInfo(rows);
   const deltaText=win?insightDeltaText(win.currTotal,win.prevTotal,false):null;
@@ -2583,7 +3188,7 @@ function viewSummaryText(){
   return parts.filter(Boolean).join(' · ');
 }
 function copyViewSummary(){copyText(viewSummaryText()).then(ok=>toast(ok?(dashboardLanguage==='en'?'View summary copied':'视图摘要已复制'):(dashboardLanguage==='en'?'Copy failed':'复制失败')));}
-document.getElementById('view-capsule').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('view-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));});
+document.getElementById('view-capsule').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('view-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open)setTimeout(()=>document.getElementById('view-copy')?.focus(),0);});
 document.getElementById('view-copy').addEventListener('click',copyViewLink);document.getElementById('view-summary-copy').addEventListener('click',copyViewSummary);document.getElementById('view-reset').addEventListener('click',resetView);document.addEventListener('click',e=>{if(!e.target.closest('.view-wrap')){document.getElementById('view-pop').classList.remove('open');document.getElementById('view-capsule').setAttribute('aria-expanded','false');}if(!e.target.closest('#signal-dock')){document.getElementById('signal-pop').classList.remove('open');document.getElementById('signal-main').setAttribute('aria-expanded','false');}});
 document.getElementById('signal-main').addEventListener('click',event=>{event.stopPropagation();const pop=document.getElementById('signal-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);event.currentTarget.setAttribute('aria-expanded',String(open));if(open){renderSignalDock();setTimeout(()=>{const action=document.getElementById('signal-action');(action&&!action.disabled?action:document.getElementById('exact-btn'))?.focus();},0);}});
 document.getElementById('signal-pop').addEventListener('click',event=>event.stopPropagation());document.getElementById('signal-clear').addEventListener('click',()=>clearSignal());document.getElementById('signal-action').addEventListener('click',event=>{const run=event.currentTarget.__signalRun;if(run)run();});document.getElementById('exact-btn').addEventListener('click',()=>{signalState.exactPinned=!signalState.exactPinned;syncExactness();renderSignalDock();document.getElementById('signal-status').textContent=signalState.exactPinned?'精确层已固定':'精确层已取消固定';});
@@ -2621,43 +3226,42 @@ function renderLazy(name,force=false){
   if(!force&&!lazyState[name]?.visible){ensureLazyPlaceholder(card);card.classList.add('lazy-pending');card.setAttribute('aria-busy','true');lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false,status:'pending'});return false;}
   card.classList.remove('lazy-pending');card.setAttribute('aria-busy','true');clearLazyError(card);
   try{
-    LAZY_RENDERERS[name]();
+    withRenderRangeScope(()=>LAZY_RENDERERS[name]());
     lazyState[name]=Object.assign({},lazyState[name],{dirty:false,rendered:true,error:false,status:'ready'});card.setAttribute('aria-busy','false');return true;
   }catch(error){
     lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false,error:true,status:'error'});card.setAttribute('aria-busy','false');showLazyError(card,name);console.error('[tokens] lazy renderer failed:',name);return false;
   }
 }
-function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;renderBar();renderPeakProfile();renderAttribution();renderTable();renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','flow','almanac','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();}
-function markLazyDirty(){['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible)renderLazy(name,true);});}
+function refreshThemeVisuals(){if(!themeVisualsReady||!document.getElementById('bar'))return;invalidateDerived();withRenderRangeScope(()=>{renderBar();renderPeakProfile();renderAttribution();renderTable();const dailyDetails=document.getElementById('daily-table-details');if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}renderTrendLegend();renderDonut();renderFilters();renderTop();renderDataTrail();['project','reuse','flow','almanac','badges','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);});applySignalLens();renderCalendar();if(insightState)renderShareStream();});}
+function markLazyDirty(){const deep=document.body.classList.contains('deep-mode');['project','reuse','flow','modes','cost'].forEach(name=>{lazyState[name]=Object.assign({},lazyState[name],{dirty:true});if(lazyState[name].visible||(deep&&name==='cost'&&lazyState[name].rendered))renderLazy(name,true);});}
 function markStaticLazyDirty(){['almanac','badges'].forEach(name=>{if(!lazyState[name]?.rendered)lazyState[name]=Object.assign({},lazyState[name],{dirty:true});});}
 function initLazyRendering(){
   document.querySelectorAll('[data-lazy]').forEach(card=>{const name=card.dataset.lazy;lazyState[name]={visible:false,dirty:true,rendered:false};ensureLazyPlaceholder(card);card.classList.add('lazy-pending');});
-  ['badges','cost'].forEach(name=>{if(lazyState[name]){lazyState[name].visible=true;renderLazy(name,true);}});
   if(!('IntersectionObserver'in window)){Object.keys(LAZY_RENDERERS).forEach(name=>{lazyState[name].visible=true;if(!lazyState[name].rendered)renderLazy(name,true);});return;}
   const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{const name=entry.target.dataset.lazy;lazyState[name]=Object.assign({},lazyState[name],{visible:entry.isIntersecting});if(entry.isIntersecting&&(lazyState[name].dirty||!lazyState[name].rendered))renderLazy(name,true);}),{rootMargin:'500px 0px'});
-  document.querySelectorAll('[data-lazy]:not([data-lazy="badges"]):not([data-lazy="cost"])').forEach(card=>observer.observe(card));
+  document.querySelectorAll('[data-lazy]').forEach(card=>observer.observe(card));
 }
 /* ---- 首屏洞察：今日赛跑 / 模型份额流 / 活跃日历 ----
    数学全部在 InsightCore；这里只负责取数（DATA/state）、双语文案与 SVG 绘制。
    三个容器都带 data-i18n-skip，所有文案在此按 dashboardLanguage 直接生成。 */
-var insightState={streamMode:'share',streamIndex:null,stream:null,streamArmed:null,race:null,cal:null,calDay:null,calArmed:null,calLayout:null,width:{}};
+var insightState={streamMode:'share',streamIndex:null,stream:null,streamArmed:null,race:null,cal:null,calDay:null,calArmed:null,calLayout:null,width:{},paceKey:null,streamKey:null,calKey:null,dirty:false};
 function insightEn(){return dashboardLanguage==='en';}
-function insightSelected(){return (DATA.models||[]).filter(model=>state.models.has(model));}
-function insightRowsByDay(){const out={};(DATA.day||[]).forEach(row=>{if(row&&isoDayValid(row.period))out[row.period]=row;});return out;}
+function insightSelected(){return effectiveModels().filter(model=>state.models.has(model));}
+function insightRowsByDay(){const out={};effectiveGranRows('day').forEach(row=>{if(row&&isoDayValid(row.period))out[row.period]=row;});return out;}
 function insightDayTotals(){
   const selected=insightSelected(),out={};
-  (DATA.day||[]).forEach(row=>{if(!row||!isoDayValid(row.period))return;let total=0;selected.forEach(model=>{total+=model==='other'?effectiveOtherValue(row.period,'day',row.models?.[model]||0):(Number(row.models?.[model])||0);});out[row.period]=total;});
+  effectiveGranRows('day').forEach(row=>{if(!row||!isoDayValid(row.period))return;let total=0;selected.forEach(model=>{total+=model==='other'?effectiveOtherValue(row.period,'day',row.models?.[model]||0):(Number(row.models?.[model])||0);});out[row.period]=total;});
   return out;
 }
 /* 当天按模型筛选的 24 小时桶；无记录日视为全零，有记录但缺小时明细时返回 null（不能伪造）。 */
 function insightHours(day,rows){
-  const detail=DATA.day_details?.[day],row=rows[day];
+  const detail=DATA.day_details?.[day],row=rows[day],active=effectiveActiveModelSet();
   if(detail&&detail.hourly_models&&typeof detail.hourly_models==='object'){
     const out=new Array(24).fill(0);
-    Object.entries(detail.hourly_models).forEach(([model,values])=>{if(state.models.has(model)&&Array.isArray(values))values.forEach((value,hour)=>{if(hour<24)out[hour]+=Number(value)||0;});});
+    Object.entries(detail.hourly_models).forEach(([model,values])=>{if(active.has(model)&&Array.isArray(values))values.forEach((value,hour)=>{if(hour<24)out[hour]+=Number(value)||0;});});
     return out;
   }
-  if(detail&&Array.isArray(detail.hourly)&&state.models.size===(DATA.models||[]).length)return detail.hourly.slice(0,24).map(value=>Number(value)||0);
+  if(detail&&Array.isArray(detail.hourly)&&!hasHiddenSources()&&state.models.size===(DATA.models||[]).length)return detail.hourly.slice(0,24).map(value=>Number(value)||0);
   return row&&Number(row.total)>0?null:new Array(24).fill(0);
 }
 function insightWeekday(day){const index=InsightCore.weekdayMonday(day);return insightEn()?['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][index]:'周'+'一二三四五六日'[index];}
@@ -2781,22 +3385,50 @@ function paceHover(event){
 
 /* 2) 模型份额流：完整报告日序列；日期范围以高亮表示，点击某天设为统计范围。 */
 function insightStreamDays(){
-  const periods=(DATA.day||[]).map(row=>row&&row.period).filter(isoDayValid).sort();
+  const periods=effectiveGranRows('day').map(row=>row&&row.period).filter(isoDayValid).sort();
   const since=isoDayValid(DATA.range?.since)?DATA.range.since:periods[0],until=isoDayValid(DATA.range?.until)?DATA.range.until:periods[periods.length-1];
   return since&&until?InsightCore.continuousDays(since,until):[];
 }
+function insightBaseKey(){
+  const sel=insightSelected().join(',');
+  const hid=[...effectiveHiddenSources()].sort().join(',');
+  return sel+'|'+hid+'|'+dashboardLanguage+'|'+(DATA.generated||'')+'|'+(DATA.day?.length||0)+'|'+currentTheme();
+}
+function updateShareStreamRangeOverlay(){
+  const svg=document.getElementById('share-stream-svg'),stream=insightState.stream,g=insightState.streamGeom;
+  if(!svg||!stream||!g)return false;
+  const host=svg.querySelector('#ss-range-overlay');if(!host)return false;
+  const info=rangeInfo(),n=stream.days.length;
+  let overlay='';
+  if(info.since){
+    const first=stream.days.findIndex(day=>day>=info.since),lastIdx=stream.days.length-1-[...stream.days].reverse().findIndex(day=>day<=info.until);
+    if(first>=0&&lastIdx>=first){
+      const half=(g.W-g.pl-g.pr)/Math.max(1,n-1)/2,left=Math.max(g.pl,g.x(first)-half),right=Math.min(g.W-g.pr,g.x(lastIdx)+half);
+      if(left>g.pl)overlay+='<rect class=ss-dim x="'+g.pl+'" y="'+g.pt+'" width="'+(left-g.pl).toFixed(1)+'" height="'+(g.H-g.pt-g.pb)+'"/>';
+      if(right<g.W-g.pr)overlay+='<rect class=ss-dim x="'+right.toFixed(1)+'" y="'+g.pt+'" width="'+(g.W-g.pr-right).toFixed(1)+'" height="'+(g.H-g.pt-g.pb)+'"/>';
+      overlay+='<rect class=ss-range x="'+left.toFixed(1)+'" y="'+(g.pt-1)+'" width="'+Math.max(2,right-left).toFixed(1)+'" height="'+(g.H-g.pt-g.pb+2)+'"/>';
+    }
+  }
+  host.innerHTML=overlay;
+  return true;
+}
 function renderShareStream(){
   const box=document.getElementById('share-stream');if(!box)return;
+  const mode=insightState.streamMode==='volume'?'volume':'share';
+  const sk=insightBaseKey()+'|'+mode;
+  const plotW=insightPlotWidth(document.getElementById('share-stream-plot'),720);
+  if(insightState.streamKey===sk&&insightState.stream&&insightState.width.stream===plotW&&!box.hidden&&updateShareStreamRangeOverlay()){
+    return;
+  }
   const days=insightStreamDays(),selected=insightSelected(),en=insightEn();
   const rowsByDay={};Object.entries(insightRowsByDay()).forEach(([day,row])=>{
     const m=Object.assign({},row.models||{});
     if(Object.prototype.hasOwnProperty.call(m,'other'))m.other=effectiveOtherValue(day,'day',m.other||0);
     rowsByDay[day]=m;
   });
-  const mode=insightState.streamMode==='volume'?'volume':'share';
   const stream=days.length>=2&&selected.length?InsightCore.shareStream({days,rows:rowsByDay,models:selected,mode,smooth:mode==='share'?7:3}):null;
-  if(!stream||!stream.layers.length||stream.max<=0){box.hidden=true;insightState.stream=null;return;}
-  box.hidden=false;insightState.stream=stream;
+  if(!stream||!stream.layers.length||stream.max<=0){box.hidden=true;insightState.stream=null;insightState.streamKey=null;return;}
+  box.hidden=false;insightState.stream=stream;insightState.streamKey=sk;
   if(insightState.streamIndex!==null&&insightState.streamIndex>=days.length)insightState.streamIndex=null;
   document.getElementById('share-stream-title').textContent=en?'Model share stream':'模型份额流';
   document.getElementById('share-stream-sub').textContent=mode==='share'
@@ -2820,6 +3452,7 @@ function drawShareStream(stream){
     const top=layer.y1.map(y),bottom=layer.y0.map(y).reverse();
     html+='<path class=ss-layer data-model="'+esc(layer.model)+'" style="fill:'+esc(modelColor(layer.model))+'" d="'+insightSmoothPath(xs,top,true)+insightSmoothPath(rev,bottom,false)+'Z"/>';
   });
+  html+='<g id=ss-range-overlay>';
   const info=rangeInfo();
   if(info.since){
     const first=stream.days.findIndex(day=>day>=info.since),lastIdx=stream.days.length-1-[...stream.days].reverse().findIndex(day=>day<=info.until);
@@ -2830,6 +3463,7 @@ function drawShareStream(stream){
       html+='<rect class=ss-range x="'+left.toFixed(1)+'" y="'+(pt-1)+'" width="'+Math.max(2,right-left).toFixed(1)+'" height="'+(H-pt-pb+2)+'"/>';
     }
   }
+  html+='</g>';
   const labels=[];let lastX=-99;
   stream.days.forEach((day,i)=>{if((day.slice(8)==='01'||i===0)&&x(i)-lastX>=44){labels.push([i,day]);lastX=x(i);}});
   if(labels.length<2)labels.push([n-1,stream.days[n-1]]);
@@ -2898,15 +3532,23 @@ function insightCommitDay(day){if(isoDayValid(day))applyRange('custom',day);}
 /* 3) 活跃日历：最近若干周的每日 Token 与连续天数；点击某天设为统计范围。 */
 function renderActivityCalendar(){
   const box=document.getElementById('activity-cal');if(!box)return;
-  const periods=(DATA.day||[]).map(row=>row&&row.period).filter(isoDayValid).sort();
+  const ck=insightBaseKey(),availW=insightPlotWidth(box,720);
+  if(insightState.calKey===ck&&insightState.cal&&insightState.width.cal===availW&&!box.hidden){
+    const info=rangeInfo();
+    const svg=document.getElementById('activity-svg');
+    if(svg){svg.querySelectorAll('.ac-cell').forEach(el=>{const d=el.dataset.day;el.classList.toggle('is-range',!!(info.since&&d>=info.since&&d<=info.until));});}
+    calReadout(info.since&&info.since===info.until?calCell(info.since):null);
+    return;
+  }
+  const periods=effectiveGranRows('day').map(row=>row&&row.period).filter(isoDayValid).sort();
   const end=isoDayValid(DATA.range?.until)?DATA.range.until:(periods[periods.length-1]||null);
   if(!end||!periods.length){box.hidden=true;insightState.cal=null;return;}
   const first=isoDayValid(DATA.range?.since)?DATA.range.since:periods[0];
   const span=InsightCore.continuousDays(first,end).length||periods.length;
   const weeks=Math.max(13,Math.min(53,Math.ceil(span/7)+1));
   const cal=InsightCore.activityCalendar({totals:insightDayTotals(),endDay:end,weeks,first});
-  if(!cal){box.hidden=true;insightState.cal=null;return;}
-  box.hidden=false;insightState.cal=cal;
+  if(!cal){box.hidden=true;insightState.cal=null;insightState.calKey=null;return;}
+  box.hidden=false;insightState.cal=cal;insightState.calKey=ck;
   const info=rangeInfo();
   if(!insightState.calDay||insightState.calDay<cal.start||insightState.calDay>end)insightState.calDay=info.since&&info.since===info.until?info.since:end;
   const en=insightEn(),s=cal.stats;
@@ -2980,7 +3622,16 @@ function calShow(day,announce){
 }
 function calCommit(day){const c=calCell(day);if(c&&!c.outside)insightCommitDay(day);}
 
-function renderInsights(){if(!insightState)return;renderPaceRace();renderShareStream();renderActivityCalendar();renderHud();}
+function renderInsights(force=false){
+  if(!insightState)return;
+  if(!force&&!document.body.classList.contains('deep-mode')){insightState.dirty=true;return;}
+  insightState.dirty=false;
+  const pk=insightBaseKey(),pw=insightPlotWidth(document.getElementById('pace-plot'),520);
+  if(force||insightState.paceKey!==pk||insightState.width.pace!==pw){renderPaceRace();insightState.paceKey=pk;}
+  renderShareStream();
+  renderActivityCalendar();
+  renderHud();
+}
 /* ---- 今日 HUD：右下角玻璃浮窗。口径全部复用已有计算：
    token 来自 selectedDayModelTotals（跟随模型筛选），对比来自 renderPaceRace 的 insightState.race。
    localStorage 只存折叠状态与位置，不存任何用量数据。 */
@@ -3040,6 +3691,7 @@ function renderHud(){
   if(hudDelta){deltaEl.dataset.lead=race.lead;deltaEl.textContent=hudDelta+(en?' vs yesterday, same time':' 较昨日同一时刻');}
   else{delete deltaEl.dataset.lead;deltaEl.textContent=race?insightAlmostNothing(en):'';}
   renderHudQuota(en);
+  if(typeof renderHudCredits==='function')renderHudCredits(en);
   setHudCollapsed(hudPrefs.c,false);
 }
 
@@ -3068,17 +3720,43 @@ function quotaProjectionText(row,en,refIso){
   if(status==='beyond_estimate')return en?'past the estimate, no limit hit yet':'已超过历史估算，仍未撞线';
   return en?'no estimate yet':'暂无法估算';
 }
+/* 额度行过期自动隐藏条件（默认生效，与工具隐藏设置无关）：
+ * 1. 页面显示"窗口已重置，等新快照"，即 projection.status === 'expired'（或 status === 'expired'）；
+ * 2. 且最新快照时间 observed_at 早于参考"现在"（quota.generated_at，缺失或非法时回退 Date.now()）减去窗口长度 window_minutes：
+ *    observedMs < nowMs - window_minutes * 60 * 1000。
+ * 字段来源（见 src/tokens_cli/quota.py:dashboard_snapshot）：
+ *   - quota.generated_at: 本次额度快照生成时间（ISO 8601）
+ *   - window.projection.status / window.status: 'expired' 表示重置时间已过、尚无新快照
+ *   - window.observed_at: 该窗口最新官方 rate_limits 快照的观测时间（ISO 8601）
+ *   - window.window_minutes: 该额度窗口长度（分钟，例如 300=5h、10080=week）
+ * 仅在字段合法且同时满足两项条件时自动隐藏；任一字段缺失或非法时保守显示。 */
+function quotaReferenceMs(quota){
+  const parsed=quota&&quota.generated_at?Date.parse(quota.generated_at):NaN;
+  return Number.isFinite(parsed)?parsed:Date.now();
+}
+function isQuotaWindowStaleExpired(window,nowMs){
+  if(!window||typeof window!=='object')return false;
+  const expired=(window.projection&&window.projection.status==='expired')||window.status==='expired';
+  if(!expired)return false;
+  const minutes=Number(window.window_minutes);
+  const observedMs=window.observed_at?Date.parse(window.observed_at):NaN;
+  if(!Number.isFinite(nowMs)||!Number.isFinite(observedMs)||!Number.isFinite(minutes)||minutes<=0)return false;
+  return observedMs<nowMs-minutes*60*1000;
+}
 function quotaHudRows(){
   const quota=DATA.quota;
   if(!quota||typeof quota!=='object')return [];
-  const rows=[];
-  (Array.isArray(quota.codex)?quota.codex:[]).forEach(window=>{
-    const name='Codex'+(window.limit&&window.limit!=='codex'?' '+window.limit:'')+(window.window?' '+window.window:'');
-    rows.push({kind:'codex',name,badge:'官方',pct:window.used_percent,reset:window.resets_at,
-      projection:window.projection,plan:window.plan,limit:window.limit,windowTooNew:false});
-  });
+  const rows=[],nowMs=quotaReferenceMs(quota);
+  if(!isSourceHidden('codex')){
+    (Array.isArray(quota.codex)?quota.codex:[]).forEach(window=>{
+      if(isQuotaWindowStaleExpired(window,nowMs))return;
+      const name='Codex'+(window.limit&&window.limit!=='codex'?' '+window.limit:'')+(window.window?' '+window.window:'');
+      rows.push({kind:'codex',name,badge:'官方',pct:window.used_percent,reset:window.resets_at,
+        projection:window.projection,plan:window.plan,limit:window.limit,windowTooNew:false});
+    });
+  }
   const claude=quota.claude;
-  if(claude&&typeof claude==='object'){
+  if(!isSourceHidden('claude')&&claude&&typeof claude==='object'&&!isQuotaWindowStaleExpired(claude,nowMs)){
     rows.push({kind:'claude',name:'Claude 5h',badge:'估算',pct:claude.used_percent,
       reset:claude.window_end,projection:claude.projection,
       safe:claude.safe_windows,start:claude.window_start,end:claude.window_end,
@@ -3113,14 +3791,17 @@ function renderHudQuota(en){
 }
 function briefQuotaTip(en){
   const quota=DATA.quota;if(!quota||typeof quota!=='object')return null;
-  const reference=quota.generated_at?new Date(quota.generated_at).getTime():Date.now();
+  const reference=quotaReferenceMs(quota);
   if(!Number.isFinite(reference))return null;
   const hits=[];
-  (Array.isArray(quota.codex)?quota.codex:[]).forEach(window=>{
-    if(window.projection&&window.projection.status==='hit'&&window.projection.projected_at)
-      hits.push({label:'Codex'+(window.window?' '+window.window:''),projected:window.projection.projected_at,reset:window.resets_at});
-  });
-  if(quota.claude&&quota.claude.projection&&quota.claude.projection.status==='hit'&&quota.claude.projection.projected_at)
+  if(!isSourceHidden('codex')){
+    (Array.isArray(quota.codex)?quota.codex:[]).forEach(window=>{
+      if(isQuotaWindowStaleExpired(window,reference))return;
+      if(window.projection&&window.projection.status==='hit'&&window.projection.projected_at)
+        hits.push({label:'Codex'+(window.window?' '+window.window:''),projected:window.projection.projected_at,reset:window.resets_at});
+    });
+  }
+  if(!isSourceHidden('claude')&&quota.claude&&!isQuotaWindowStaleExpired(quota.claude,reference)&&quota.claude.projection&&quota.claude.projection.status==='hit'&&quota.claude.projection.projected_at)
     hits.push({label:'Claude 5h',projected:quota.claude.projection.projected_at,reset:quota.claude.window_end});
   for(const hit of hits){
     const projected=new Date(hit.projected).getTime(),reset=hit.reset?new Date(hit.reset).getTime():null;
@@ -3221,12 +3902,15 @@ function briefQuotaTip(en){
   },140);},{passive:true});
 })();
 
-function renderCoreViews(){renderRangeUI();renderKPI();renderBrief();renderBar();renderPeakProfile();renderTrendLegend();renderAttribution();renderDonut();renderOtherModelSummary();renderTable();renderDailyModels();renderTop();renderStatusPulse();renderViewCapsule();renderRequestModels();renderRouteMap();renderInsights();}
+function renderCoreViews(){renderRangeUI();renderKPI();renderBrief();renderBar();renderPeakProfile();renderTrendLegend();renderAttribution();renderDonut();renderOtherModelSummary();renderTable();renderDailyModels();renderTop();renderStatusPulse();renderViewCapsule();renderRequestModels();renderRouteMap();renderInsights();renderHiddenSourcesPill();syncAllToolsBadges();syncCsvExportTitles();}
 function renderTimeViews(){renderProbe();renderRhythm();renderBlock();}
 function renderModelViews(){markLazyDirty();markStaticLazyDirty();}
-function renderDataViews(){renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();}
-function renderLanguageViews(){
+function renderDataViews(){withRenderRangeScope(()=>{renderTaskCost();renderCoreViews();renderTimeViews();renderModelViews();renderProvenance();renderFooter();renderDataTrail();applySignalLens();syncViewURL();if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();});}
+function renderLanguageViews(){if(typeof window.__bentoOnLanguage==='function')window.__bentoOnLanguage();
+  withRenderRangeScope(()=>{
   renderSnapshotMeta();
+  renderSourceToggles();
+  renderHiddenSourcesPill();
   renderCaliberNotes();
   renderFilters();
   preserveTableRows=true;
@@ -3237,6 +3921,10 @@ function renderLanguageViews(){
   renderDominantShift();
   renderDelta();
   renderBudget();
+  renderCredits();
+  renderSubscriptions();
+  syncAllToolsBadges();
+  syncCsvExportTitles();
   const blockNow=document.getElementById('block-now');
   if(blockNow)blockNow.textContent=dashboardLanguage==='en'?'Fixed window · six hourly buckets ending at generation time; not filtered by the date range':'固定窗口 · 生成时刻往前 6 个小时桶；不受日期范围筛选';
   const achScope=document.getElementById('ach-scope');
@@ -3251,6 +3939,7 @@ function renderLanguageViews(){
   }
   if(rp.sid)renderReplaySeries();
   if(_almanac&&document.getElementById('almanac-modal')?.classList.contains('open'))renderCapsuleStory();
+  });
 }
 function render(){renderDataViews();}
 
@@ -3287,27 +3976,52 @@ function renderSnapshotMeta(){
 }
 renderSnapshotMeta();
 
-/* 主题：自动 / 亮 / 暗 三态，localStorage 记忆，覆盖系统 */
+/* 主题：暗色 / 柔和浅色 / 跟随系统 三态，localStorage 记忆，首次默认暗色（Spec 1.1） */
+const THEME_ICONS={
+  dark:'<path d="M13 10.2A5.5 5.5 0 0 1 5.8 3a5.5 5.5 0 1 0 7.2 7.2Z"/>',
+  light:'<circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>',
+  auto:'<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none"/>'
+};
+function syncThemeButtonLabel(){
+  const t=currentTheme(),b=document.getElementById('theme-btn');if(!b)return;
+  const en=dashboardLanguage==='en';
+  const labels=en?{dark:'Dark',light:'Soft Light',auto:'System'}:{dark:'暗色',light:'柔和浅色',auto:'跟随系统'};
+  const lbl=labels[t]||labels.dark;
+  const icon=document.getElementById('theme-icon'),text=document.getElementById('theme-label');
+  if(icon)icon.innerHTML=THEME_ICONS[t]||THEME_ICONS.dark;
+  if(text)text.textContent=lbl;
+  else b.textContent=lbl;
+  b.title=en?'Theme: '+lbl+' (click to switch)':'主题：'+lbl+'（点击切换）';
+  b.setAttribute('aria-label',en?'Switch theme ('+lbl+')':'切换主题（当前：'+lbl+'）');
+}
 function applyTheme(t,persist=true){
   if(t==='light'||t==='dark') document.documentElement.setAttribute('data-theme',t);
   else document.documentElement.removeAttribute('data-theme');
-  const c=THEMES.find(x=>x[0]===t)||THEMES[0];
-  const b=document.getElementById('theme-btn');
-  const tLabels=dashboardLanguage==='en'?{auto:'Auto',light:'Light',dark:'Dark'}:{auto:'自动',light:'亮色',dark:'暗色'};
-  b.textContent=c[1]; b.title=dashboardLanguage==='en'?'Theme: '+(tLabels[c[0]]||c[2])+' (click to switch)':'主题：'+c[2]+'（点击切换）';
+  syncThemeButtonLabel();
   if(persist)try{localStorage.setItem('tk-theme',t);}catch(e){}
   refreshThemeVisuals();
+  if(typeof window.__bentoRefreshTheme==='function')window.__bentoRefreshTheme();
   if(typeof restoringView!=='undefined')syncViewURL();
 }
-const refreshAutoTheme=()=>{if(currentTheme()==='auto')refreshThemeVisuals();};
+const refreshAutoTheme=()=>{if(currentTheme()==='auto'){refreshThemeVisuals();if(typeof window.__bentoRefreshTheme==='function')window.__bentoRefreshTheme();}};
 if(themeMedia.addEventListener)themeMedia.addEventListener('change',refreshAutoTheme);
 else if(themeMedia.addListener)themeMedia.addListener(refreshAutoTheme);
 document.getElementById('theme-btn').addEventListener('click',()=>{
-  const order=['auto','light','dark'], cur=currentTheme();
+  const order=['dark','light','auto'], cur=currentTheme();
   applyTheme(order[(order.indexOf(cur)+1)%order.length]);
 });
 function defaultMotion(){if(window.matchMedia('(prefers-reduced-motion: reduce)').matches)return 'off';if(window.matchMedia('(pointer: coarse)').matches||innerWidth<760)return 'low';const mem=navigator.deviceMemory||8,cores=navigator.hardwareConcurrency||8;return mem<=4||cores<=4?'low':'full';}
-function applyMotion(choice,persist=true){if(!['auto','full','low','off'].includes(choice))choice='auto';const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches,effective=reduce?'off':choice==='auto'?defaultMotion():choice;document.documentElement.setAttribute('data-motion',effective);document.getElementById('motion-select').value=choice;if(persist)try{localStorage.setItem('tk-motion',choice);}catch(e){}window.dispatchEvent(new CustomEvent('tk-motion-change',{detail:{choice,effective}}));}
+function applyMotion(choice,persist=true){
+  if(!['auto','full','low','off'].includes(choice))choice='auto';
+  const reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches,effective=reduce?'off':choice==='auto'?defaultMotion():choice;
+  document.documentElement.setAttribute('data-motion',effective);
+  const sel=document.getElementById('motion-select');
+  if(sel){sel.value=reduce?'off':choice;sel.disabled=reduce;}
+  const note=document.getElementById('motion-system-note');
+  if(note){note.hidden=!reduce;if(reduce)note.textContent=dashboardLanguage==='en'?'System reduced-motion preference is active; animations are off.':'系统已开启减弱动效，当前自动关闭动画。';}
+  if(persist)try{localStorage.setItem('tk-motion',choice);}catch(e){}
+  window.dispatchEvent(new CustomEvent('tk-motion-change',{detail:{choice,effective}}));
+}
 document.getElementById('motion-select').addEventListener('change',e=>applyMotion(e.target.value));
 let motionChoice='auto';try{motionChoice=localStorage.getItem('tk-motion')||'auto';}catch(e){}applyMotion(motionChoice,false);
 const motionMedia=window.matchMedia('(prefers-reduced-motion: reduce)');if(motionMedia.addEventListener)motionMedia.addEventListener('change',()=>applyMotion(document.getElementById('motion-select').value,false));
@@ -3324,7 +4038,7 @@ function copyExactValue(label,value){return copyText(String(value)).then(ok=>toa
 function downloadBlob(content,type,filename){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),0);}
 /* 共享 CSV 单元格转义：防公式前缀（含前导空白/控制字符/Unicode 空白如 NBSP、U+FEFF 后的 = + - @，前置单引号），再标准双引号转义（逗号/引号/CR/LF） */
 function csvCell(value){
-  let s=String(value===null||value===undefined?'':value);
+  let s=String(value===null||value===undefined?'':value).replace(/\u0000/g,'');
   if(/^[ \t\r\n\u0000-\u001f\u007f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]*[=+\-@]/.test(s))s="'"+s;
   return /["\r\n,]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;
 }
@@ -3342,7 +4056,7 @@ function usageCSVCount(value){
   return Number.isSafeInteger(value)?String(value):'not_exact:'+String(value);
 }
 function exportDailyCSV(){
-  const rows=dailyModelRows(),showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
+  const rows=(typeof rawDailyModelRowsForExport==='function')?rawDailyModelRowsForExport():dailyModelRows(),showThoughts=rows.some(row=>row.components.parts&&row.components.parts[4]>0n);
   const indexes=[0,1,2,3,...(showThoughts?[4]:[])];
   const head=['date','model','total_tokens','recorded_calls',...indexes.map(i=>DAILY_COST_PARTS[i]),'component_coverage','token_precision','call_precision','scope'];
   const body=rows.map(row=>[row.day,pretty(row.model),usageCSVCount(row.tokens),usageCSVCount(row.calls),...indexes.map(i=>row.components.parts?row.components.parts[i].toString():''),row.components.status,Number.isSafeInteger(row.tokens)?'exact':'unverified',Number.isSafeInteger(row.calls)?'exact':'unverified',rangeLabel()]);
@@ -3350,25 +4064,28 @@ function exportDailyCSV(){
 }
 document.getElementById('daily-csv-btn').addEventListener('click',exportDailyCSV);
 document.getElementById('glm-compare-btn').addEventListener('click',()=>{
-  const models=GLM_SEATS.map(seat=>seat.model).filter(model=>DATA.models.includes(model));
+  const models=GLM_SEATS.map(seat=>seat.model).filter(model=>effectiveModels().includes(model));
   if(!models.length)return;
   setModels(models,dashboardLanguage==='en'?'Selected recorded GLM identities':'已选择已记录 GLM 身份');
 });
-function exportPeriodColumns(rows,cols){
+function exportPeriodColumns(rows,cols,useRaw=false){
   const out=[];
   const english=typeof dashboardLanguage!=='undefined'&&dashboardLanguage==='en';
-  const hasOtherHelper=typeof allOtherSubModels==='function'&&typeof otherSubBreakdownForPeriod==='function'&&typeof otherModelSources==='function';
+  const getSubs=useRaw&&typeof rawAllOtherSubModels==='function'?rawAllOtherSubModels:(typeof allOtherSubModels==='function'?allOtherSubModels:null);
+  const getBreakdown=useRaw&&typeof rawOtherSubBreakdownForPeriod==='function'?rawOtherSubBreakdownForPeriod:(typeof otherSubBreakdownForPeriod==='function'?otherSubBreakdownForPeriod:null);
+  const getSources=useRaw&&typeof rawOtherModelSources==='function'?rawOtherModelSources:(typeof otherModelSources==='function'?otherModelSources:null);
+  const hasOtherHelper=!!(getSubs&&getBreakdown&&getSources);
   cols.forEach(m=>{
     if(m==='other'&&hasOtherHelper){
-      const subs=allOtherSubModels().filter(name=>!state.otherModels||state.otherModels.has(name));
+      const subs=getSubs().filter(name=>!state.otherModels||state.otherModels.has(name));
       if(subs.length){
-        const hasResidual=rows.some(r=>r.models.other&&otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true).residual>0);
+        const hasResidual=rows.some(r=>r.models.other&&getBreakdown(r.period,state.gran,r.models.other,true).residual>0);
         subs.forEach(sub=>{
-          const srcs=otherModelSources(sub);
+          const srcs=getSources(sub);
           const label=sub+(srcs.length?' ('+srcs.join(', ')+')':'');
           out.push({label,valueOf:r=>{
             if(!r.models.other)return 0;
-            const b=otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true);
+            const b=getBreakdown(r.period,state.gran,r.models.other,true);
             const hit=b.named.find(([n])=>n===sub);
             return hit?hit[1]:0;
           }});
@@ -3376,7 +4093,7 @@ function exportPeriodColumns(rows,cols){
         if(hasResidual){
           out.push({label:english?'Unidentified remainder':'未识别的剩余量',valueOf:r=>{
             if(!r.models.other)return 0;
-            return otherSubBreakdownForPeriod(r.period,state.gran,r.models.other,true).residual;
+            return getBreakdown(r.period,state.gran,r.models.other,true).residual;
           }});
         }
         return;
@@ -3386,10 +4103,10 @@ function exportPeriodColumns(rows,cols){
   });
   return out;
 }
-// CSV 导出（当前粒度 + 所选模型）
+// CSV 导出（始终包含全部工具数据，不受"显示的工具"隐藏影响）
 function exportCSV(){
-  const rows=selectedRows(), cols=DATA.models.filter(m=>state.models.has(m));
-  const expCols=exportPeriodColumns(rows,cols);
+  const rows=(typeof rawSelectedRowsForExport==='function')?rawSelectedRowsForExport():selectedRows(), cols=DATA.models.filter(m=>state.models.has(m));
+  const expCols=exportPeriodColumns(rows,cols,true);
   const head=['period','total_tokens',...expCols.map(c=>c.label),'calls'];
   const body=rows.map(r=>[r.period,usageCSVCount(r.total),...expCols.map(c=>usageCSVCount(c.valueOf(r))),usageCSVCount(r.calls)]);
   const csv=[head,...body].map(r=>r.map(csvCell).join(',')).join('\n');
@@ -3397,8 +4114,8 @@ function exportCSV(){
 }
 document.getElementById('csv-btn').addEventListener('click', exportCSV);
 function exportMarkdown(){
-  const rows=selectedRows(), cols=DATA.models.filter(m=>state.models.has(m));
-  const expCols=exportPeriodColumns(rows,cols);
+  const rows=selectedRows(), cols=(typeof effectiveModels==='function'?effectiveModels():DATA.models).filter(m=>state.models.has(m));
+  const expCols=exportPeriodColumns(rows,cols,false);
   const english=dashboardLanguage==='en';
   const labels=english?{day:'Date',week:'Week (start)',month:'Month'}:LABEL;
   const head=[labels[state.gran],english?'Total tokens':'总 token',...expCols.map(c=>c.label),english?'Calls':'调用'];
@@ -3441,7 +4158,7 @@ function toast(msg, ms=2600){
 }
 function confetti(){
   if(motionDisabled())return;
-  const cs=['#5b8def','#a78bfa','#f472b6','#14b8a6','#f59e0b','#7aa2f7'];
+  const cs=effectiveTheme()==='dark'?['#0A84FF','#5E5CE6','#64D2FF','#BF5AF2','#FF9F0A','#30D158']:['#5b8def','#a78bfa','#f472b6','#14b8a6','#f59e0b','#7aa2f7'];
   for(let i=0;i<90;i++){
     const d=document.createElement('div');d.className='confetti';
     d.style.left=(Math.random()*100)+'vw';d.style.background=cs[i%cs.length];
@@ -3496,11 +4213,118 @@ function applyMods(){
     const cb=document.querySelector('input[data-mod="'+sw.dataset.sw+'"]'); if(cb) cb.checked=on;
   });
 }
-document.getElementById('mods-btn').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('mods-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open)setTimeout(()=>pop.querySelector('input')?.focus(),0);});
+document.getElementById('mods-btn').addEventListener('click',e=>{e.stopPropagation();const pop=document.getElementById('mods-pop'),open=!pop.classList.contains('open');pop.classList.toggle('open',open);e.currentTarget.setAttribute('aria-expanded',String(open));if(open){const adv=document.getElementById('mods-advanced');if(adv&&document.body.classList.contains('deep-mode'))adv.open=true;setTimeout(()=>pop.querySelector('button,input,select')?.focus(),0);}});
 document.addEventListener('click',e=>{if(!e.target.closest('#mods-pop')&&!e.target.closest('#mods-btn')){document.getElementById('mods-pop').classList.remove('open');document.getElementById('mods-btn').setAttribute('aria-expanded','false');}});
 document.querySelectorAll('#mods-pop input[data-mod]').forEach(cb=>{
   cb.addEventListener('change',()=>{const k=cb.dataset.mod,m=Object.assign({},MOD_DEFAULT,loadMods());m[k]=cb.checked;try{localStorage.setItem(MODS_KEY,JSON.stringify(m));}catch(e){}applyMods();});
 });
+
+/* ---- 显示的工具 UI 控制（⚙ 弹层 + 页头已隐藏标签 + 含全部工具标记） ---- */
+function renderSourceToggles(){
+  const sec=document.getElementById('sources-section'),list=document.getElementById('sources-list');
+  if(!sec||!list)return;
+  const activeEl=document.activeElement;
+  const activeSource=(activeEl&&list.contains(activeEl)&&activeEl.dataset)?activeEl.dataset.source:null;
+  const en=dashboardLanguage==='en';
+  const heading=document.getElementById('sources-heading');
+  if(heading)heading.textContent=en?'Visible Tools':'显示的工具';
+  const avail=availableSources();
+  if(!avail.length){sec.hidden=true;list.innerHTML='';return;}
+  sec.hidden=false;
+  const hidden=effectiveHiddenSources(),visibleCount=avail.length-hidden.size;
+  const lockTip=en?'Keep at least one tool visible':'至少保留一个工具';
+  list.innerHTML=avail.map(src=>{
+    const on=!hidden.has(src),locked=on&&visibleCount<=1;
+    const label=sourceDisplayName(src);
+    return '<div class="mrow'+(locked?' is-locked':'')+'"'+(locked?' title="'+esc(lockTip)+'"':'')+'>'
+      +'<label><input type="checkbox" data-source="'+esc(src)+'"'+(on?' checked':'')+(locked?' disabled':'')+'>'
+      +'<span>'+esc(label)+'</span>'
+      +'<span class="switch'+(on?' on':'')+'" aria-hidden="true" data-src-sw="'+esc(src)+'"></span></label></div>';
+  }).join('');
+  list.querySelectorAll('input[data-source]').forEach(cb=>{
+    cb.addEventListener('change',()=>setSourceHidden(cb.dataset.source,!cb.checked));
+  });
+  if(activeSource&&document.getElementById('mods-pop')?.classList.contains('open')){
+    const restored=list.querySelector('input[data-source="'+CSS.escape(activeSource)+'"]');
+    if(restored&&!restored.disabled)restored.focus({preventScroll:true});
+    else list.querySelector('input[data-source]:not(:disabled)')?.focus({preventScroll:true});
+  }
+}
+function renderHiddenSourcesPill(){
+  const pill=document.getElementById('hidden-sources-pill');
+  if(!pill)return;
+  const en=dashboardLanguage==='en';
+  const tip=en?'Click to show all tools':'点击恢复显示全部工具';
+  pill.title=tip;
+  const hidden=[...effectiveHiddenSources()];
+  if(!hidden.length){pill.hidden=true;pill.textContent='';pill.removeAttribute('aria-label');return;}
+  const names=hidden.map(sourceDisplayName).join(en?', ':'、');
+  const text=(en?'Hidden: ':'已隐藏：')+names;
+  pill.hidden=false;
+  pill.textContent=text;
+  pill.setAttribute('aria-label',text+(en?' — ':'，')+tip);
+}
+function syncAllToolsBadges(){
+  const show=hasHiddenSources(),en=dashboardLanguage==='en';
+  const label=en?'All tools':'含全部工具';
+  const tip=en?'Aggregated across all tools at generation time; not filtered by hidden tools':'此区块在生成时按全部工具汇总，不受“显示的工具”隐藏影响';
+  document.querySelectorAll('[data-all-tools-badge]').forEach(el=>{
+    if(el.dataset.allToolsBadge==='value'){
+      const mixed=show&&typeof valueComparisonHasMixedSourceModel==='function'&&valueComparisonHasMixedSourceModel();
+      el.hidden=!mixed;
+    }else{
+      el.hidden=!show;
+    }
+    el.textContent=label;
+    el.title=tip;
+  });
+}
+function syncCsvExportTitles(){
+  const en=dashboardLanguage==='en';
+  const csv=document.getElementById('csv-btn');
+  if(csv)csv.title=en?'Download current details as CSV (always includes all tools)':'下载当前明细为 CSV（始终包含全部工具）';
+  const daily=document.getElementById('daily-csv-btn');
+  if(daily)daily.title=en?'Export daily model usage as CSV (always includes all tools)':'导出每日模型用量为 CSV（始终包含全部工具）';
+  const cost=document.getElementById('cost-csv-btn');
+  if(cost)cost.title=en?'Export cost details as CSV (always includes all tools)':'导出费用明细为 CSV（始终包含全部工具）';
+}
+function applySourceVisibilityChange(announceText){
+  if(state.focusPeriod&&!validFocus(state.focusPeriod,state.gran))state.focusPeriod=null;
+  clearScrub();resetInterval();peakState.period=null;
+  invalidateDerived();
+  reconcileTrailState();reconcileSignalState();
+  renderSourceToggles();
+  renderFilters();
+  renderDataViews();
+  ['cost','value','reuse'].forEach(name=>{
+    if(lazyState[name]){
+      lazyState[name]=Object.assign({},lazyState[name],{dirty:true});
+      if(lazyState[name].visible||lazyState[name].rendered)renderLazy(name,true);
+    }
+  });
+  if(announceText)toast(announceText);
+}
+function setSourceHidden(src,hide){
+  const avail=availableSources();
+  if(!avail.includes(src))return;
+  const current=effectiveHiddenSources();
+  if(hide){
+    if(avail.length-current.size<=1){renderSourceToggles();return;}
+    current.add(src);
+  }else{
+    current.delete(src);
+  }
+  rawHiddenSources=new Set(current);
+  saveHiddenSources(rawHiddenSources);
+  applySourceVisibilityChange();
+}
+function restoreAllSources(){
+  if(!hasHiddenSources())return;
+  rawHiddenSources=new Set();
+  saveHiddenSources(rawHiddenSources);
+  applySourceVisibilityChange(dashboardLanguage==='en'?'All tools shown':'已恢复显示全部工具');
+}
+document.getElementById('hidden-sources-pill')?.addEventListener('click',restoreAllSources);
 
 /* ---- 5h 计费窗口 ---- */
 function renderBlock(){
@@ -3631,16 +4455,21 @@ function renderWorkModes(){
 
 function emptyStateReason(kind){
   const p=DATA.provenance||{};if(!(p.records>0)||!DATA.models.length)return {title:'当前范围没有记录',detail:'调整日期范围或来源后重新生成报告。',action:'provenance'};
-  if(!state.models.size)return {title:'没有选择模型',detail:'恢复模型后可重新计算当前视图。',action:'models'};
+  if(!effectiveActiveModelSet().size)return {title:'没有选择模型',detail:'恢复模型后可重新计算当前视图。',action:'models'};
   if(state.focusPeriod&&!selectedRows().some(r=>r.total>0))return {title:'当前时光探针没有活动',detail:'退出回看后查看完整范围。',action:'focus'};
   const cap=capabilityInfo().find(x=>x.key===kind);if(cap&&cap.status==='off')return {title:'当前日志缺少所需字段',detail:capabilityReason(kind),action:'provenance'};
   return {title:'当前范围没有可显示数据',detail:'尝试调整日期范围、来源或模型筛选。',action:'provenance'};
 }
 function contextEmptyHTML(kind){const x=emptyStateReason(kind),label=x.action==='models'?'恢复全部模型':x.action==='focus'?'退出时光探针':'查看数据体检';return '<div class=context-empty><b>'+esc(x.title)+'</b><span>'+esc(x.detail)+'</span><button type=button data-empty-action="'+x.action+'">'+label+'</button></div>';}
-function handleEmptyAction(action){if(action==='models')setModels(DATA.models,'已恢复全部模型');else if(action==='focus')clearFocus();else scrollToSection('section-provenance');}
+function handleEmptyAction(action){if(action==='models')setModels(DATA.models,'已恢复全部模型',rawAllOtherSubModels());else if(action==='focus')clearFocus();else scrollToSection('section-provenance');}
 
 function snapshotEndDate(){return DATA.range?.until||String(DATA.generated||'').slice(0,10)||(DATA.day||[]).map(d=>d.period).filter(Boolean).sort().slice(-1)[0]||null;}
-function selectedDailyRows(){return (DATA.day||[]).filter(row=>dayInRange(row.period)).map(row=>{const models={};let total=0;state.models.forEach(m=>{const value=row.models[m]||0;if(value){models[m]=value;total+=value;}});return {period:row.period,total,models};});}
+function selectedDailyRows(){
+  const info=rangeInfo();
+  const key='dailyRows|'+dataRevision+'|'+rangeStateKeyFor(info)+'|'+[...state.models].sort().join(',');
+  const compute=()=>(DATA.day||[]).filter(row=>dayInRange(row.period,info)).map(row=>{const models={};let total=0;state.models.forEach(m=>{const value=row.models[m]||0;if(value){models[m]=value;total+=value;}});return {period:row.period,total,models};});
+  return typeof memoDerived==='function'?memoDerived(key,compute):compute();
+}
 function continuousCalendar(rows,end,count){if(!end)return [];const by=Object.fromEntries(rows.map(r=>[r.period,r])),p=end.split('-').map(Number),last=new Date(p[0],p[1]-1,p[2]);return Array.from({length:count},(_,i)=>{const d=new Date(last);d.setDate(last.getDate()-(count-1-i));const period=localISO(d);return by[period]||{period,total:0,models:{},synthetic:true};});}
 function currentActiveStreak(rows,end){if(!end)return 0;const by=Object.fromEntries(rows.map(r=>[r.period,r.total||0])),p=end.split('-').map(Number),day=new Date(p[0],p[1]-1,p[2]);let streak=0;while(true){const period=localISO(day);if(!(by[period]>0))break;streak++;day.setDate(day.getDate()-1);}return streak;}
 function activeStreakDays(rows,end){return currentActiveStreak(rows,end);}
@@ -3649,15 +4478,21 @@ function trailingQuietDays(rows,end){if(!state.models.size)return {kind:'no-obse
 function latestMilestone(rows){const thresholds=[1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12];let total=0,latest=null;rows.forEach(r=>{const before=total;total+=r.total;const reached=thresholds.filter(value=>before<value&&total>=value).slice(-1)[0];if(reached)latest={day:r.period,value:reached,total};});return latest;}
 function dominantModel(row){let best=null,bestValue=0,tied=false;DATA.models.forEach(m=>{if(!state.models.has(m))return;const value=row.models[m]||0;if(value>bestValue){best=m;bestValue=value;tied=false;}else if(value>0&&value===bestValue)tied=true;});return bestValue>0&&!tied?best:null;}
 function latestModelRelay(rows){let previous=null,previousDay=null,latest=null;[...rows].sort((a,b)=>a.period.localeCompare(b.period)).forEach(row=>{const current=dominantModel(row),p=row.period.split('-').map(Number),day=new Date(p[0],p[1]-1,p[2]);let consecutive=false;if(previousDay){const next=new Date(previousDay);next.setDate(next.getDate()+1);consecutive=localISO(next)===row.period;}if(current&&previous&&consecutive&&previous!==current)latest={day:row.period,from:previous,to:current};previous=current;previousDay=day;if(!current){previous=null;previousDay=day;}});return latest;}
-function projectFirstSeenInRange(projectId){let first=null;Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>{const row=(detail.cwds||detail.top_cwds||[]).find(x=>(x[2]||x[0])===projectId);if(!row)return;const total=modelSum(row[3],state.models);if(total>0&&!first)first={day,label:row[0]};});return first;}
-function newestProjectMoment(){const seen={};Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>(detail.cwds||detail.top_cwds||[]).forEach(row=>{const id=row[2]||row[0],total=modelSum(row[3],state.models);if(total>0&&!seen[id])seen[id]={day,id,label:row[0]};}));return Object.values(seen).sort((a,b)=>b.day.localeCompare(a.day))[0]||null;}
+function projectFirstSeenInRange(projectId){const info=rangeInfo();let first=null;Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day,info)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>{const row=(detail.cwds||detail.top_cwds||[]).find(x=>(x[2]||x[0])===projectId);if(!row)return;const total=modelSum(row[3],state.models);if(total>0&&!first)first={day,label:row[0]};});return first;}
+function newestProjectMoment(){const info=rangeInfo();const seen={};Object.entries(DATA.day_details||{}).filter(([day])=>dayInRange(day,info)).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([day,detail])=>(detail.cwds||detail.top_cwds||[]).forEach(row=>{const id=row[2]||row[0],total=modelSum(row[3],state.models);if(total>0&&!seen[id])seen[id]={day,id,label:row[0]};}));return Object.values(seen).sort((a,b)=>b.day.localeCompare(a.day))[0]||null;}
 function focusMomentDay(day){if(!day)return;clearScrub();state.gran='day';state.focusPeriod=day;trailState.step='scope';trailState.reached=0;trailState.model=null;trailState.branch=null;trailState.destination=null;invalidateDerived();renderDataViews();setTimeout(()=>{scrollToSection('section-trend');const marker=[...document.querySelectorAll('#bar .moment-marker')].find(x=>x.dataset.momentDay===day);if(marker){marker.classList.add('moment-active');marker.focus();setTimeout(()=>marker.classList.remove('moment-active'),900);return;}const el=[...document.querySelectorAll('#bar .barstack')].find(x=>x.dataset.period===day);if(el)el.focus();},0);}
 function buildMomentEvents(){
-  const en=typeof dashboardLanguage!=='undefined'&&dashboardLanguage==='en',rows=selectedDailyRows(),milestone=latestMilestone(rows),relay=latestModelRelay(rows),project=newestProjectMoment(),events=[];
-  if(milestone){const v=human(milestone.value);events.push({kind:'milestone',day:milestone.day,label:(en?'Reached ':'达到 ')+v,description:en?milestone.day+': First reached '+v+' cumulative Tokens in this report range under current model filters.':milestone.day+' 在本报告范围、当前模型筛选的累计中首次达到 '+v+' Token。',icon:'◆'});}
-  if(project)events.push({kind:'project',day:project.day,label:(en?'Newly observed project ':'新观察项目 ')+project.label,description:en?project.day+': Project '+project.label+' was first observed within this report and current model filters.':project.day+' 在本报告范围、当前模型筛选中首次观察到项目 '+project.label+'。',icon:'◇'});
-  if(relay)events.push({kind:'relay',day:relay.day,label:pretty(relay.from)+' → '+pretty(relay.to),description:en?relay.day+' is consecutive with the prior calendar day, and the sole daily primary model changed from '+pretty(relay.from)+' to '+pretty(relay.to)+'.':relay.day+' 与前一自然日连续，且每日唯一主力模型由 '+pretty(relay.from)+' 变为 '+pretty(relay.to)+'。',icon:'↗'});
-  return events.sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind));
+  const info=rangeInfo();
+  const lang=typeof dashboardLanguage!=='undefined'?dashboardLanguage:'zh';
+  const key='moments|'+dataRevision+'|'+lang+'|'+rangeStateKeyFor(info)+'|'+[...state.models].sort().join(',');
+  const compute=()=>{
+    const en=lang==='en',rows=selectedDailyRows(),milestone=latestMilestone(rows),relay=latestModelRelay(rows),project=newestProjectMoment(),events=[];
+    if(milestone){const v=human(milestone.value);events.push({kind:'milestone',day:milestone.day,label:(en?'Reached ':'达到 ')+v,description:en?milestone.day+': First reached '+v+' cumulative Tokens in this report range under current model filters.':milestone.day+' 在本报告范围、当前模型筛选的累计中首次达到 '+v+' Token。',icon:'◆'});}
+    if(project)events.push({kind:'project',day:project.day,label:(en?'Newly observed project ':'新观察项目 ')+project.label,description:en?project.day+': Project '+project.label+' was first observed within this report and current model filters.':project.day+' 在本报告范围、当前模型筛选中首次观察到项目 '+project.label+'。',icon:'◇'});
+    if(relay)events.push({kind:'relay',day:relay.day,label:pretty(relay.from)+' → '+pretty(relay.to),description:en?relay.day+' is consecutive with the prior calendar day, and the sole daily primary model changed from '+pretty(relay.from)+' to '+pretty(relay.to)+'.':relay.day+' 与前一自然日连续，且每日唯一主力模型由 '+pretty(relay.from)+' 变为 '+pretty(relay.to)+'。',icon:'↗'});
+    return Object.freeze(events.sort((a,b)=>a.day.localeCompare(b.day)||a.kind.localeCompare(b.kind)));
+  };
+  return typeof memoDerived==='function'?memoDerived(key,compute):compute();
 }
 
 const SOURCE_NOTES={claude:'Claude total 由 input、output、cache read/write 组成；通常保留 cwd 与 session。',gemini:'Gemini total 以日志报告值为准；通常有 session，但缺少 cwd。',codex:'Codex input 通常包含 cached input；当前记录通常缺少 cwd 与 session。',opencode:'OpenCode total = input + output + reasoning + cache read/write；input 不含缓存，reasoning 单列；保留 cwd 与 session。'};
@@ -3781,9 +4616,71 @@ document.getElementById('project-select').addEventListener('change',e=>{selected
 let valueMode='model';
 function valueNum(value,digits=1){const n=Number(value)||0;return n.toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:digits});}
 function valueMoney(value){const n=Number(value)||0;return '$'+n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function outcomesCanonicalModel(name){
+  if(typeof name!=='string'||!name)return name;
+  const ref=(CostCore.reference&&CostCore.reference.prices)||{};
+  const alias=m=>{const r=CostCore.referenceFor({model:m,hidden:false});return r&&r.alias?r.alias:m;};
+  const a=alias(name);
+  if(a!==name)return a;
+  const i=name.indexOf('/');
+  if(i>0&&name.indexOf('/',i+1)<0){
+    const tail=name.slice(i+1),ta=alias(tail);
+    if(Object.prototype.hasOwnProperty.call(ref,ta))return ta;
+  }
+  return name;
+}
+function valueModelSourcesMap(){
+  const map=Object.create(null);
+  const add=(key,src)=>{if(!key||!src)return;(map[key]||(map[key]=new Set())).add(src);};
+  (DATA.cost&&Array.isArray(DATA.cost.models)?DATA.cost.models:[]).forEach(entry=>{
+    if(!entry||typeof entry.source!=='string'||!entry.source)return;
+    if(typeof entry.model==='string'&&entry.model){
+      add(entry.model,entry.source);
+      add(outcomesCanonicalModel(entry.model),entry.source);
+    }
+    if(typeof entry.identity==='string'&&entry.identity)add(entry.identity,entry.source);
+  });
+  return map;
+}
+function valueRowSources(row,map){
+  const srcs=new Set();
+  if(row&&typeof row.model==='string'){
+    (map[row.model]||[]).forEach(s=>srcs.add(s));
+    (map[outcomesCanonicalModel(row.model)]||[]).forEach(s=>srcs.add(s));
+  }
+  if(row&&Array.isArray(row.aliases)){
+    row.aliases.forEach(a=>{
+      (map[a]||[]).forEach(s=>srcs.add(s));
+      (map[outcomesCanonicalModel(a)]||[]).forEach(s=>srcs.add(s));
+    });
+  }
+  return srcs;
+}
+function valueComparisonHasMixedSourceModel(){
+  if(valueMode!=='model'||!hasHiddenSources())return false;
+  const o=briefO(),rows=o&&Array.isArray(o.models)?o.models:[];
+  if(!rows.length)return false;
+  const map=valueModelSourcesMap(),hidden=effectiveHiddenSources();
+  return rows.some(row=>{
+    const srcs=valueRowSources(row,map);
+    if(!srcs.size)return false;
+    let hasVis=false,hasHid=false;
+    srcs.forEach(s=>{if(hidden.has(s))hasHid=true;else hasVis=true;});
+    return hasVis&&hasHid;
+  });
+}
 function valueComparisonRows(){
   const o=briefO(),rows=o?(valueMode==='source'?o.sources:o.models):null;
-  return Array.isArray(rows)?rows:[];
+  if(!Array.isArray(rows))return [];
+  if(!hasHiddenSources())return rows;
+  if(valueMode==='source')return rows.filter(row=>row&&!isSourceHidden(row.source));
+  const map=valueModelSourcesMap(),hidden=effectiveHiddenSources();
+  return rows.filter(row=>{
+    if(!row)return false;
+    const srcs=valueRowSources(row,map);
+    if(!srcs.size)return true;
+    return ![...srcs].every(s=>hidden.has(s));
+  });
 }
 function renderValueComparison(){
   const en=dashboardLanguage==='en',thead=document.getElementById('value-thead'),tbody=document.getElementById('value-tbody');
@@ -3814,8 +4711,12 @@ function renderValueComparison(){
       const low=!!row.low_sample;
       const per=Number(row.settled_cost)>0?valueNum(row.retained_per_dollar,1):'—';
       const badge=low?' <span class=value-badge>'+(en?'low sample':'样本少')+'</span>':'';
+      const aliases=valueMode==='source'||!Array.isArray(row.aliases)?[]:row.aliases.filter(a=>typeof a==='string'&&a);
+      const merged=aliases.length?(en?'Includes other spellings of the same model: ':'包含同一模型的其他写法：')+aliases.join(', '):'';
+      const cellTitle=merged?tooltip+'\n'+merged:tooltip;
+      const mergedMark=aliases.length?' <span class=value-merged data-aliases="'+esc(aliases.join(', '))+'">+'+aliases.length+'</span>':'';
       return '<tr'+(low?' class=value-low':'')+'>'
-        +'<td title="'+esc(tooltip)+'">'+esc(name)+badge+'</td>'
+        +'<td title="'+esc(cellTitle)+'">'+esc(name)+mergedMark+badge+'</td>'
         +'<td class=num>'+fmt(row.sessions)+'</td>'
         +'<td class=num>'+valueMoney(row.cost)+'</td>'
         +'<td class=num>'+valueNum(row.commits)+'</td>'
@@ -3833,6 +4734,7 @@ function renderValueComparison(){
     :'按每 $1 已定案留存行排序；样本少（少于 3 个会话或已定案花费低于 $1）的行排在排名之外。不属于任何会话的手工提交无法归到模型或工具。';
   const foot=document.getElementById('value-foot');
   if(foot)foot.textContent=tooltip;
+  syncAllToolsBadges();
 }
 document.querySelectorAll('[data-value-mode]').forEach(button=>{
   button.addEventListener('click',()=>{const mode=button.dataset.valueMode;if(mode!==valueMode){valueMode=mode;renderValueComparison();}});
@@ -3864,11 +4766,16 @@ function renderTaskCost(){
   const head=en?['Agent','Tasks','Merged','Avg spend','Median','Rework','Avg tokens','No session']
               :['Agent','任务','已合并','均花费','中位','返工率','均 token','无会话'];
   thead.innerHTML='<tr>'+head.map((label,index)=>'<th'+(index?' class=num':'')+'>'+esc(label)+'</th>').join('')+'</tr>';
-  if(!block.available||!Array.isArray(block.agents)||!block.agents.length){
+  const visibleAgents=(Array.isArray(block.agents)?block.agents:[]).filter(row=>{
+    if(!row)return false;
+    const src=atbAgentSource(row.agent);
+    return !src||!isSourceHidden(src);
+  });
+  if(!block.available||!visibleAgents.length){
     tbody.innerHTML='<tr><td colspan=8 class=dim>'+(en?'No atb task data in this range.':'该范围没有 atb 任务数据。')+'</td></tr>';
     top.innerHTML='';foot.textContent='';return;
   }
-  tbody.innerHTML=block.agents.map(row=>'<tr>'
+  tbody.innerHTML=visibleAgents.map(row=>'<tr>'
     +'<td>'+esc(row.agent)+'</td>'
     +'<td class=num>'+fmt(row.tasks)+'</td>'
     +'<td class=num>'+fmt(row.merged_tasks)+'</td>'
@@ -3878,7 +4785,12 @@ function renderTaskCost(){
     +'<td class=num>'+human(row.avg_tokens)+'</td>'
     +'<td class=num>'+fmt(row.unmatched_tasks)+'</td>'
     +'</tr>').join('');
-  const tasks=Array.isArray(block.top_tasks)?block.top_tasks:[];
+  const rawTasks=Array.isArray(block.tasks)&&block.tasks.length?block.tasks:(Array.isArray(block.top_tasks)?block.top_tasks:[]);
+  const tasks=rawTasks.filter(task=>{
+    if(!task)return false;
+    const src=atbAgentSource(task.agent);
+    return !src||!isSourceHidden(src);
+  }).slice(0,5);
   top.innerHTML=tasks.length
     ?'<div class=task-top-head>'+(en?'Top 5 tasks by spend':'花费最高的 5 个任务')+'</div>'
       +tasks.map((task,index)=>'<div class=task-top-row>'
@@ -3899,9 +4811,14 @@ function renderTaskCost(){
 function briefTaskTip(en){
   const block=DATA.outcomes&&DATA.outcomes.tasks;
   if(!block||!block.available||!Array.isArray(block.agents))return null;
-  const merged=block.agents.reduce((sum,row)=>sum+(Number(row.merged_tasks)||0),0);
+  const agents=block.agents.filter(row=>{
+    if(!row)return false;
+    const src=atbAgentSource(row.agent);
+    return !src||!isSourceHidden(src);
+  });
+  const merged=agents.reduce((sum,row)=>sum+(Number(row.merged_tasks)||0),0);
   if(merged<3)return null;
-  const ranked=block.agents.filter(row=>Number(row.merged_tasks)>0)
+  const ranked=agents.filter(row=>Number(row.merged_tasks)>0)
     .slice().sort((a,b)=>Number(b.avg_rework)-Number(a.avg_rework)
       ||Number(b.rework_rate)-Number(a.rework_rate));
   const worst=ranked[0];
@@ -3947,9 +4864,9 @@ function scopedReuseRows(){
   const key='reuserows|'+stateKey();
   return memoDerived(key,()=>{
     const info=rangeInfo();
-    if(!info.since)return (DATA.reuse||{})[state.gran]||[];
+    if(!info.since)return effectiveReuseRows(state.gran);
     const buckets=new Map();
-    ((DATA.reuse||{}).day||[]).forEach(([day,byModel])=>{
+    effectiveReuseRows('day').forEach(([day,byModel])=>{
       if(!dayInRange(day,info))return;
       const period=projectPeriod(day,state.gran);
       let bucket=buckets.get(period);
@@ -3963,13 +4880,14 @@ function scopedReuseRows(){
   });
 }
 function selectedReuseRows(){
-  return scopedReuseRows().map(([period,byModel])=>{const parts=[0,0,0,0,0];Object.entries(byModel||{}).forEach(([m,v])=>{if(state.models.has(m))v.forEach((n,i)=>parts[i]+=n||0);});return [period,...parts];});
+  const activeModels=effectiveActiveModelSet();
+  return scopedReuseRows().map(([period,byModel])=>{const parts=[0,0,0,0,0];Object.entries(byModel||{}).forEach(([m,v])=>{if(activeModels.has(m))v.forEach((n,i)=>parts[i]+=n||0);});return [period,...parts];});
 }
 function renderReuseRiver(){
   const rows=selectedReuseRows(),svg=document.getElementById('reuse-chart'),panel=document.getElementById('reuse-panel'),selectedTotal=sumWhere(rows,r=>sumList(r.slice(1)));
   if(!rows.length||!selectedTotal){svg.innerHTML='';document.getElementById('reuse-summary').textContent='0 Token';panel.innerHTML=contextEmptyHTML('reuse');return;}
   let data=state.focusPeriod?rows.filter(r=>r[0]===state.focusPeriod):rows;if(data.length===1)data=[data[0],data[0]];
-  const W=1080,H=300,pad=34,plotW=W-pad*2,plotH=H-60,series=[1,2,3,4,5],colors=['#5b8def','#f472b6','#14b8a6','#a78bfa','#94a3b8'],labels=['Fresh Input','Output','Cache Read','Cache Write','Other'];
+  const W=1080,H=300,pad=34,plotW=W-pad*2,plotH=H-60,series=[1,2,3,4,5],colors=effectiveTheme()==='dark'?['#0A84FF','#5E5CE6','#64D2FF','#BF5AF2','#48484A']:['#5b8def','#f472b6','#14b8a6','#a78bfa','#94a3b8'],labels=['Fresh Input','Output','Cache Read','Cache Write','Other'];
   const totals=data.map(r=>series.reduce((a,i)=>a+(r[i]||0),0)),max=Math.max(1,...totals),step=plotW/Math.max(1,data.length-1);let lower=Array(data.length).fill(0),parts=['<defs>'];colors.forEach((c,i)=>parts.push('<linearGradient id="reuse-g-'+i+'" x1="0" y1="0" x2="0" y2="1"><stop stop-color="'+c+'" stop-opacity=".72"/><stop offset="1" stop-color="'+c+'" stop-opacity=".16"/></linearGradient>'));parts.push('</defs>');
   for(let g=0;g<=3;g++){const y=24+plotH*g/3;parts.push('<line class="reuse-grid" x1="'+pad+'" y1="'+y+'" x2="'+(W-pad)+'" y2="'+y+'"/>');}
   series.forEach((idx,si)=>{const upper=data.map((r,i)=>lower[i]+(r[idx]||0)),top=upper.map((v,i)=>(pad+i*step).toFixed(1)+','+(24+plotH-v/max*plotH).toFixed(1)),bottom=lower.map((v,i)=>(pad+i*step).toFixed(1)+','+(24+plotH-v/max*plotH).toFixed(1)).reverse(),d='M'+top.join(' L')+' L'+bottom.join(' L')+' Z';parts.push('<path class="reuse-area" d="'+d+'" fill="url(#reuse-g-'+si+')" opacity=".86"><title>'+labels[si]+'</title></path>');lower=upper;});
@@ -4026,8 +4944,24 @@ function updateDestPanel(){
   if(sig){const ev=resolveSignalEvidence(sig),type=signalTypeLabel(sig.type);panel.innerHTML='<b>'+esc(type)+' · '+esc(sig.label)+'</b><span>'+(Number.isFinite(ev.total)?fmt(ev.total)+' Token · 点击 Pin 到 Signal Dock':'本地上下文')+'</span>';return;}
   panel.innerHTML='<b>'+esc('用量去向')+'</b><span>'+esc('悬停或聚焦项目/模型/会话查看证据；点击可锁定到 Signal Dock，或打开会话回放。')+'</span>';
 }
+function bindFlowRoving(container){
+  if(!container||container.dataset.rovingBound)return;
+  container.dataset.rovingBound='1';
+  container.addEventListener('keydown',e=>{
+    if(!['ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+    const items=[...container.querySelectorAll('.dest-row, .dest-chip, button[data-signal-type]')].filter(el=>!el.disabled&&el.offsetParent!==null);
+    const idx=items.indexOf(document.activeElement);
+    if(idx<0||!items.length)return;
+    let next=idx;
+    if(e.key==='ArrowDown'||e.key==='ArrowRight')next=(idx+1)%items.length;
+    else if(e.key==='ArrowUp'||e.key==='ArrowLeft')next=(idx-1+items.length)%items.length;
+    else if(e.key==='Home')next=0;
+    else if(e.key==='End')next=items.length-1;
+    if(next!==idx){e.preventDefault();items[next].focus();}
+  });
+}
 function renderFlow(){
-  const root=document.getElementById('flow-map');
+  const root=document.getElementById('flow-map');bindFlowRoving(root);
   if(!root)throw new Error('destinations: #flow-map container missing');
   const c=computeDestinations(),d=c.data;
   root.classList.toggle('dest-view-table',c.view==='table');
@@ -4064,7 +4998,7 @@ function destTheme(){const t=document.documentElement.dataset.theme||'auto';retu
 function saveFlowSVG(){
   const c=computeDestinations(),d=c.data,L=(zh,en)=>dashboardLanguage==='en'?en:zh;
   if(!d.projects.length&&!d.sessions.length){toast('当前筛选没有可导出的会话');return;}
-  const dark=destTheme(),bg=dark?'#0f1524':'#ffffff',fg=dark?'#e8eefc':'#1b2333',mut=dark?'#93a1bd':'#5a6478';
+  const dark=destTheme(),bg=dark?themeToken('--bg','#000000'):'#ffffff',fg=dark?themeToken('--ink','#F5F5F7'):'#1b2333',mut=dark?themeToken('--muted','#98989D'):'#5a6478';
   const W=960,pad=26,lineH=17;let y=pad;const out=[];
   const line=(t,o={})=>{const fs=o.fs||12,max=o.max||Math.max(8,Math.floor((W-pad*2)/(fs*0.62)));let v=String(t==null?'':t);do{out.push('<text x="'+(o.x!=null?o.x:pad)+'" y="'+y+'" font-size="'+fs+'" font-weight="'+(o.bold?700:400)+'" fill="'+(o.fill||fg)+'">'+esc(v.slice(0,max))+'</text>');v=v.slice(max);if(v)y+=lineH;}while(v);y+=lineH;};
   line(L('用量去向 · 项目 / 模型 / 会话','Token destinations · Projects / Models / Sessions'),{fs:16,bold:true});
@@ -4120,7 +5054,7 @@ function scrollToSection(id){
 }
 function initSectionDock(){
   const dock=document.getElementById('section-dock');dock.addEventListener('click',e=>{const b=e.target.closest('button[data-target]');if(b)scrollToSection(b.dataset.target);});
-  const mark=id=>dock.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.target===id));
+  const mark=id=>dock.querySelectorAll('button[data-target]').forEach(b=>{const on=b.dataset.target===id;b.classList.toggle('on',on);if(on)b.setAttribute('aria-current','location');else b.removeAttribute('aria-current');});
   if('IntersectionObserver'in window){const obs=new IntersectionObserver(entries=>{const hit=entries.filter(x=>x.isIntersecting).sort((a,b)=>b.intersectionRatio-a.intersectionRatio)[0];if(hit)mark(hit.target.id);},{rootMargin:'-18% 0px -65% 0px',threshold:[0,.15,.4]});dock.querySelectorAll('button[data-target]').forEach(b=>{const el=document.getElementById(b.dataset.target);if(el)obs.observe(el);});}
 }
 initSectionDock();
@@ -4206,6 +5140,14 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){const modal=activeModal();if(modal){e.preventDefault();if(modal.id==='replay-modal')closeReplay();else if(modal.id==='help-modal')closeHelp();else if(modal.id==='share-modal')closeShare();else if(modal.id==='almanac-modal')closeAlmanacCapsule();else if(modal.id==='ach-modal')closeAchievements();else if(modal.id==='cost-modal')closeCostEditor();return;}}
   const palette=document.getElementById('scrim');if(palette.classList.contains('open')){if(e.key==='Tab'){e.preventDefault();document.getElementById('palette-q').focus();}else if(e.key==='Escape'){e.preventDefault();closePalette();}else if(e.key==='ArrowDown'){e.preventDefault();pal.i=(pal.i+1)%Math.max(1,pal.items.length);syncPal();}else if(e.key==='ArrowUp'){e.preventDefault();pal.i=(pal.i-1+Math.max(1,pal.items.length))%Math.max(1,pal.items.length);syncPal();}else if(e.key==='Enter'){e.preventDefault();runPalette(pal.i);}return;}
   if(e.key==='Escape'&&e.defaultPrevented)return;
+  if(e.key==='Escape'){
+    const modsPop=document.getElementById('mods-pop');
+    if(modsPop&&modsPop.classList.contains('open')){e.preventDefault();modsPop.classList.remove('open');const btn=document.getElementById('mods-btn');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+    const viewPop=document.getElementById('view-pop');
+    if(viewPop&&viewPop.classList.contains('open')){e.preventDefault();viewPop.classList.remove('open');const btn=document.getElementById('view-capsule');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+    const sigPop=document.getElementById('signal-pop');
+    if(sigPop&&sigPop.classList.contains('open')){e.preventDefault();sigPop.classList.remove('open');const btn=document.getElementById('signal-main');btn?.setAttribute('aria-expanded','false');btn?.focus();return;}
+  }
   if(e.key==='Escape'&&intervalState.active){e.preventDefault();clearScrub();resetInterval();renderBar();renderAttribution();renderTable();renderViewCapsule();syncViewURL();document.getElementById('interval-btn').focus({preventScroll:true});return;}
   if(e.key==='Escape'&&peakState.period){e.preventDefault();closePeakProfile(true);return;}
   if(e.key==='Escape'&&scrubState.period){e.preventDefault();clearScrub('预览已清除',true);return;}
@@ -4645,9 +5587,9 @@ function renderBadges(){
   const previewById=new Map(earned.slice(0,4).map(b=>[b.id,b]));preview.querySelectorAll('.badge').forEach(el=>el.addEventListener('click',()=>{const b=previewById.get(el.dataset.achId);if(b)openAchievementsFor(b,el);}));
   document.getElementById('ach-timeline').innerHTML=timeline.slice(0,5).map(b=>'<li><span class=ati>'+b.e+'</span><span><b>'+esc(achievementNameText(b))+'</b><small>'+esc(achievementPrestigeText(b))+(b.crossed>1?' · '+achievementCopy('同日跨越 '+b.crossed+' 个门槛','Crossed '+b.crossed+' thresholds on the same day'):'')+'</small></span><time datetime="'+b.unlockDay+'">'+b.unlockDay+'</time></li>').join('')||'<li class=ach-empty>当前聚合快照无法还原精确达成日期。</li>';
   document.getElementById('ach-goals').innerHTML=goals.map(b=>'<article class=ach-goal><div class=ach-goal-head><b>'+b.e+' '+esc(achievementNameText(b))+'</b><span>'+esc(achievementPrestigeText(b))+'</span></div><div class=ach-goal-track aria-label="'+esc(achievementNameText(b)+' '+achievementCopy('进度 ','progress ')+Math.round(b.progress*100)+'%')+'"><i style="width:'+Math.max(2,b.progress*100).toFixed(1)+'%"></i></div><div class=ach-goal-foot><span>'+fmt(Math.round(b.current))+' / '+fmt(Math.round(b.target))+'</span><strong>还差 '+fmt(Math.ceil(b.remaining))+'</strong></div></article>').join('')||'<div class=ach-empty>当前没有适合推荐的单调目标。</div>';
-  const TCOL={bronze:'#c08457',silver:'#b8c0cc',gold:'#f0b429',prismatic:'linear-gradient(90deg,#5b8def,#a78bfa,#f472b6,#14b8a6)'},TLB={bronze:'青铜',silver:'白银',gold:'黄金',prismatic:'彩钻'},TORD=['prismatic','gold','silver','bronze'],trows=TORD.map(t=>{const bs=a.all.filter(b=>b.tier===t),g=bs.filter(b=>b.ok).length;return {t,g,n:bs.length,pct:bs.length?g/bs.length:0};}),top=TORD.find(t=>trows.find(r=>r.t===t&&r.g>0))||'bronze';
+  const darkTheme=effectiveTheme()==='dark',TCOL=darkTheme?{bronze:'#AC8E68',silver:'#98989D',gold:'#FF9F0A',prismatic:'#0A84FF'}:{bronze:'#c08457',silver:'#b8c0cc',gold:'#f0b429',prismatic:'linear-gradient(90deg,#5b8def,#a78bfa,#f472b6,#14b8a6)'},TLB={bronze:'青铜',silver:'白银',gold:'黄金',prismatic:'彩钻'},TORD=['prismatic','gold','silver','bronze'],trows=TORD.map(t=>{const bs=a.all.filter(b=>b.tier===t),g=bs.filter(b=>b.ok).length;return {t,g,n:bs.length,pct:bs.length?g/bs.length:0};}),top=TORD.find(t=>trows.find(r=>r.t===t&&r.g>0))||'bronze';
   document.getElementById('ach-collection-summary').innerHTML='<div><b>'+fmt(a.got)+'</b>已解锁</div><div><b>'+TLB[top]+'</b>最高阶位</div><div><b>'+fmt(a.all.length)+'</b>图鉴总数</div>';
-  document.getElementById('ach-tiers').innerHTML=trows.map(r=>'<div class=trow><span class=tl><i style="background:'+(r.t==='prismatic'?'#a78bfa':TCOL[r.t])+'"></i>'+TLB[r.t]+'</span><span class=tbar><j style="width:'+(r.pct*100).toFixed(1)+'%;background:'+TCOL[r.t]+'"></j></span><span class=tv>'+r.g+'/'+r.n+'</span></div>').join('');
+  document.getElementById('ach-tiers').innerHTML=trows.map(r=>'<div class=trow><span class=tl><i style="background:'+(darkTheme?TCOL[r.t]:(r.t==='prismatic'?'#a78bfa':TCOL[r.t]))+'"></i>'+TLB[r.t]+'</span><span class=tbar><j style="width:'+(r.pct*100).toFixed(1)+'%;background:'+TCOL[r.t]+'"></j></span><span class=tv>'+r.g+'/'+r.n+'</span></div>').join('');
   document.getElementById('ach-prestige-note').textContent='图鉴阶位与“该阶梯前 X% 门槛”只描述本地目录中的门槛位置，不是全球用户稀有度。';
   if(_newAchievements.size){const strongest=a.all.filter(b=>_newAchievements.has(b.id)).sort((x,y)=>({prismatic:3,gold:2,silver:1,bronze:0}[y.tier]-{prismatic:3,gold:2,silver:1,bronze:0}[x.tier]))[0],card=document.getElementById('section-achievements');card.classList.remove('ach-celebrate');void card.offsetWidth;card.classList.add('ach-celebrate');toast(dashboardLanguage==='en'?'🏆 '+_newAchievements.size+' new achievement'+(_newAchievements.size===1?'':'s')+' observed on this device':'🏆 本设备新观察到 '+_newAchievements.size+' 枚成就');if(strongest&&['gold','prismatic'].includes(strongest.tier)&&document.documentElement.dataset.motion==='full')confetti();}
 }
@@ -4767,7 +5709,7 @@ document.getElementById('replay-play').addEventListener('click',function(){
 (function(){
   document.addEventListener('dblclick',e=>{
     if(e.target.closest('button,input,label,a,.card,svg'))return;
-    const cs=activeModelColors();for(let i=0;i<38;i++){const d=document.createElement('i');d.style.cssText='position:fixed;z-index:110;pointer-events:none;left:'+e.clientX+'px;top:'+e.clientY+'px;width:'+(3+i%4)+'px;height:'+(3+i%4)+'px;border-radius:50%;background:'+(cs[i%Math.max(1,cs.length)]||'#7aa2f7')+';transition:transform .85s cubic-bezier(.15,.7,.2,1),opacity .85s';document.body.appendChild(d);requestAnimationFrame(()=>{const a=i/38*Math.PI*2,r=40+(i%9)*9;d.style.transform='translate('+Math.cos(a)*r+'px,'+Math.sin(a)*r+'px) scale(.2)';d.style.opacity='0';});setTimeout(()=>d.remove(),900);}
+    const cs=activeModelColors(),fallbackColor=effectiveTheme()==='dark'?themeToken('--accent','#0A84FF'):'#7aa2f7';for(let i=0;i<38;i++){const d=document.createElement('i');d.style.cssText='position:fixed;z-index:110;pointer-events:none;left:'+e.clientX+'px;top:'+e.clientY+'px;width:'+(3+i%4)+'px;height:'+(3+i%4)+'px;border-radius:50%;background:'+(cs[i%Math.max(1,cs.length)]||fallbackColor)+';transition:transform .85s cubic-bezier(.15,.7,.2,1),opacity .85s';document.body.appendChild(d);requestAnimationFrame(()=>{const a=i/38*Math.PI*2,r=40+(i%9)*9;d.style.transform='translate('+Math.cos(a)*r+'px,'+Math.sin(a)*r+'px) scale(.2)';d.style.opacity='0';});setTimeout(()=>d.remove(),900);}
   });
 })();
 
@@ -4777,7 +5719,7 @@ document.getElementById('replay-play').addEventListener('click',function(){
   function release(){if(raf)cancelAnimationFrame(raf);raf=0;particles.forEach(p=>p.life=0);canvas.width=1;canvas.height=1;allocated=false;}
   function resize(){if(document.documentElement.dataset.motion!=='full'){release();return;}const dpr=Math.min(1.5,devicePixelRatio||1),maxPixels=8000000,scale=Math.min(dpr,Math.sqrt(maxPixels/Math.max(1,innerWidth*innerHeight)));canvas.width=Math.max(1,Math.round(innerWidth*scale));canvas.height=Math.max(1,Math.round(innerHeight*scale));canvas.style.width=innerWidth+'px';canvas.style.height=innerHeight+'px';ctx.setTransform(scale,0,0,scale,0,0);allocated=true;}
   function tick(){raf=0;ctx.clearRect(0,0,innerWidth,innerHeight);let alive=false;particles.forEach(p=>{if(p.life<=0)return;p.life-=.055;p.x+=p.vx;p.y+=p.vy;p.vy+=.015;const a=Math.max(0,p.life);ctx.globalAlpha=a;ctx.fillStyle=p.color;ctx.shadowColor=p.color;ctx.shadowBlur=8;ctx.beginPath();ctx.arc(p.x,p.y,p.size*a,0,Math.PI*2);ctx.fill();alive=true;});ctx.globalAlpha=1;ctx.shadowBlur=0;if(alive&&!document.hidden)raf=requestAnimationFrame(tick);}
-  function spawn(e){if(document.documentElement.dataset.motion!=='full'||document.hidden)return;const now=performance.now();if(now-last<38)return;last=now;const colors=activeModelColors(),p=particles[cursor++%particles.length];p.x=e.clientX;p.y=e.clientY;p.vx=-.6+(cursor%5)*.3;p.vy=.7+(cursor%7)*.18;p.size=2+(cursor%4)*.55;p.life=1;p.color=colors.length?colors[cursor%colors.length]:'#7aa2f7';if(!raf)raf=requestAnimationFrame(tick);}
+  function spawn(e){if(document.documentElement.dataset.motion!=='full'||document.hidden)return;const now=performance.now();if(now-last<38)return;last=now;const colors=activeModelColors(),fallbackColor=effectiveTheme()==='dark'?themeToken('--accent','#0A84FF'):'#7aa2f7',p=particles[cursor++%particles.length];p.x=e.clientX;p.y=e.clientY;p.vx=-.6+(cursor%5)*.3;p.vy=.7+(cursor%7)*.18;p.size=2+(cursor%4)*.55;p.life=1;p.color=colors.length?colors[cursor%colors.length]:fallbackColor;if(!raf)raf=requestAnimationFrame(tick);}
   resize();addEventListener('resize',resize,{passive:true});addEventListener('tk-motion-change',e=>e.detail.effective==='full'?resize():release());document.addEventListener('pointermove',spawn,{passive:true});document.addEventListener('visibilitychange',()=>{if(document.hidden){release();}else if(document.documentElement.dataset.motion==='full')resize();});
 })();
 document.addEventListener('visibilitychange',()=>{if(document.hidden){if(rp.timer){clearInterval(rp.timer);rp.timer=null;document.getElementById('replay-play').textContent='▶ 播放';}}});
@@ -4789,6 +5731,7 @@ function reconcileLiveData(next){
   liveConfig.hasSnapshot=true;livePrepare=false;
   const oldModels=(DATA.models||[]).slice(),oldModelSet=new Set(oldModels),allPreviouslySelected=state.models.size===oldModelSet.size&&[...oldModelSet].every(model=>state.models.has(model));
   DATA=next;
+  dataRevision++;
   /* 快照刷新时保持既有模型目录顺序，只把新出现的模型追加到末尾；避免 UI 与筛选顺序跳动。 */
   const incoming=Array.isArray(DATA.models)?DATA.models.slice():[],incomingSet=new Set(incoming);
   DATA.models=[...oldModels.filter(model=>incomingSet.has(model)),...incoming.filter(model=>!oldModelSet.has(model))];
@@ -4806,7 +5749,7 @@ function reconcileLiveData(next){
   }
   _almanac=null;_ach=null;previousModels=null;
   Object.keys(lazyState).forEach(name=>lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false}));
-  invalidateDerived();reconcileTrailState();reconcileSignalState();renderSnapshotMeta();renderFilters();render();Object.keys(LAZY_RENDERERS).forEach(name=>{if(lazyState[name]?.visible)renderLazy(name,true);});applyLanguage(dashboardLanguage,false);
+  invalidateDerived();reconcileTrailState();reconcileSignalState();renderSnapshotMeta();renderSourceToggles();renderFilters();render();Object.keys(LAZY_RENDERERS).forEach(name=>{if(lazyState[name]?.visible)renderLazy(name,true);});applyLanguage(dashboardLanguage,false);
 }
 const liveUi={kind:'static',text:'静态快照',title:'静态离线快照',checkedAt:null,errorDetails:null,restored:false,storageWarning:null,scan:null};
 const LIVE_SCAN_STAGES=new Set(['discovery','collection','payload','encoding']);
@@ -4888,6 +5831,8 @@ function renderLiveProgress(){
   text('live-progress-cache',(en?'Cache hits (warm) ':'缓存命中 (warm) ')+count(scan.cache_hits)+' · '+(en?'Parsed (cold) ':'本次解析 (cold) ')+count(scan.parsed)+' · '+(en?'Skipped (skip) ':'跳过 (skip) ')+count(scan.skipped));
 }
 function renderLiveChrome(){
+  const liveBar=document.getElementById('live-bar');
+  if(liveBar)liveBar.hidden=!liveConfig.enabled;
   renderLiveProgress();
   const tr=value=>dashboardLanguage==='en'?englishText(value):value;
   const en=dashboardLanguage==='en',notice=document.getElementById('live-prepare');
@@ -5049,6 +5994,28 @@ function initLiveDashboard(){
       schedule(backoff());
     }finally{clearTimeout(timeout);if(id===requestId)controller=null;}
   }
+  window.__liveRefreshPricingSnapshot=async function(){
+    const active=new AbortController();
+    const timeout=setTimeout(()=>active.abort(),10000);
+    try{
+      const response=await fetch('/api/snapshot',{cache:'no-store',signal:active.signal});
+      if(!response.ok)return false;
+      const headerEtag=response.headers.get('ETag');
+      const payload=await response.json();
+      if(!payload||typeof payload!=='object'||Array.isArray(payload))return false;
+      const decoded=payload.wire?decodeWire(payload.wire):null;
+      if(!decoded||typeof decoded!=='object'||!decoded.snapshot||typeof decoded.snapshot.id!=='string'||!Array.isArray(decoded.models)||!Array.isArray(decoded.day)||!Array.isArray(decoded.week)||!Array.isArray(decoded.month))return false;
+      acceptMetadata(payload);lastBody=payload;
+      reconcileLiveData(decoded);
+      current=payload.snapshot||decoded.snapshot.id;hasSnapshot=true;
+      if(headerEtag)etag=headerEtag;
+      failures=0;
+      applyLiveShell(false);
+      return true;
+    }catch(error){
+      return false;
+    }finally{clearTimeout(timeout);}
+  };
   refresh.addEventListener('change',()=>{clearTimeout(timer);cancelRequest();const seconds=Number(refresh.value);interval=seconds>0?seconds*1000:0;paused=seconds<=0;failures=0;if(interval===0)liveStatus('paused','刷新已暂停');else{statusFromBody(lastBody);check();}});
   document.addEventListener('visibilitychange',()=>{if(document.hidden){clearTimeout(timer);cancelRequest();}else if(interval>0&&!paused){if(wantFast())schedule(0);else check();}});
   statusFromBody(lastBody);
@@ -5062,6 +6029,150 @@ const costState={page:0,editorPage:0,pendingOpen:false};
 let costPriceRevision=0,costStorageMode='ok',costPrices=null,costDraft=null,costPendingCurrency=null;
 let costPendingFromReference=false;
 let costPendingRestoreKey=null,costEditorQuery='';
+const PRICING_SYNC_KEY='tk-pricing-sync-v1',PRICING_SYNC_COOLDOWN_MS=6*60*60*1000;
+let pricingRefreshInFlight=false,pricingAutoSyncLastAt=0;
+const pricingRefreshState={kind:'idle',text:'',matchedCount:null,errorCode:null};
+function pricingIsLive(){return !!(typeof LIVE!=='undefined'&&LIVE&&LIVE.enabled===true);}
+function pricingSyncEnabled(){
+  try{return localStorage.getItem(PRICING_SYNC_KEY)==='1';}catch(e){return false;}
+}
+function pricingSyncSetEnabled(next){
+  const flag=next?'1':'0';
+  try{localStorage.setItem(PRICING_SYNC_KEY,flag);}catch(e){}
+  pricingSyncToggleUi();
+}
+function pricingOfflineHintText(){
+  return costT(
+    '离线快照：运行 tokens pricing update 或在 tokens serve 中一键拉取公开价目表',
+    'Offline snapshot — run tokens pricing update or use tokens serve to fetch public catalog'
+  );
+}
+function pricingFetchBtnLabel(){
+  return pricingRefreshInFlight
+    ?costT('正在拉取…','Fetching…')
+    :costT('拉取公开价目表','Fetch latest prices');
+}
+function pricingFormatStateText(){
+  if(pricingRefreshState.kind==='loading')return costT('正在拉取公开价目表…','Fetching public price catalog…');
+  if(pricingRefreshState.kind==='ok'){
+    const n=pricingRefreshState.matchedCount;
+    return n!=null
+      ?costT('已更新公开价目表，命中 '+n+' 个模型','Catalog updated ('+n+' matched)')
+      :costT('已更新公开价目表','Catalog updated');
+  }
+  if(pricingRefreshState.kind==='offline')return costT('已启用离线模式（TOKENS_OFFLINE=1），未发起请求','Offline mode enabled (TOKENS_OFFLINE=1); no request sent');
+  if(pricingRefreshState.kind==='cooldown')return costT('刚刚已刷新，请稍后再试','Recently refreshed; please wait a moment');
+  if(pricingRefreshState.kind==='error')return pricingRefreshState.text||costT('公开价目表拉取失败，请稍后重试','Failed to fetch public catalog; retry later');
+  return '';
+}
+function pricingCatalogBadgeHtml(ref){
+  if(!ref||!ref.fromCatalog)return '';
+  const label=ref.catalog_label||ref.catalog||'Catalog';
+  return '<span class="pricing-catalog-badge">'+esc(costT('公开价目表 · '+label,'Catalog · '+label))+'</span>';
+}
+function pricingSyncToggleUi(){
+  const enabled=pricingSyncEnabled();
+  const popCb=document.getElementById('pop-pricing-sync');
+  const popSw=document.getElementById('pop-pricing-sync-sw');
+  const popLbl=document.getElementById('pop-pricing-sync-label');
+  const popSub=document.getElementById('pop-pricing-sync-sub');
+  if(popCb)popCb.checked=enabled;
+  if(popSw)popSw.classList.toggle('on',enabled);
+  if(popLbl)popLbl.textContent=costT('自动同步公开价目表','Auto-sync public catalog');
+  if(popSub)popSub.textContent=costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)');
+  const costCb=document.getElementById('cost-pricing-sync');
+  const costLbl=document.getElementById('cost-pricing-sync-label');
+  if(costCb)costCb.checked=enabled;
+  if(costLbl)costLbl.textContent=costT('发现未定价模型时自动同步公开价目表','Auto-sync public catalog when unpriced models appear');
+  const modalActions=document.getElementById('cost-pricing-actions');
+  const modalStatus=document.getElementById('cost-pricing-status');
+  if(modalActions){
+    if(pricingIsLive()){
+      modalActions.innerHTML='<button type="button" class="pricing-fetch-btn" id="cost-pricing-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>';
+    }else{
+      modalActions.innerHTML='<span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span>';
+    }
+  }
+  if(modalStatus){
+    const msg=pricingFormatStateText();
+    modalStatus.textContent=msg;
+    modalStatus.dataset.kind=pricingRefreshState.kind;
+  }
+}
+async function pricingFetchCatalog(options){
+  const opts=options||{};
+  if(!pricingIsLive())return {ok:false,error:'offline_snapshot'};
+  if(pricingRefreshInFlight)return {ok:false,error:'in_flight'};
+  pricingRefreshInFlight=true;
+  pricingRefreshState.kind='loading';
+  pricingRefreshState.text='';
+  pricingRefreshState.matchedCount=null;
+  pricingRefreshState.errorCode=null;
+  pricingSyncToggleUi();
+  if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
+  let result={ok:false,error:'fetch_failed'};
+  try{
+    const body=opts.force?JSON.stringify({force:true}):'{}';
+    const resp=await fetch('/api/pricing/refresh',{
+      method:'POST',
+      headers:{'X-Tokens-Request':'1','Content-Type':'application/json'},
+      body,
+    });
+    let payload=null;
+    try{payload=await resp.json();}catch(e){payload=null;}
+    if(resp.ok&&payload&&payload.ok===true){
+      result=payload;
+      pricingRefreshState.kind='ok';
+      pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
+      pricingRefreshState.errorCode=null;
+      if(typeof window.__liveRefreshPricingSnapshot==='function'){
+        await window.__liveRefreshPricingSnapshot();
+      }
+      costPriceRevision++;invalidateDerived();
+      if(costDraft)renderCostEditorList();
+      if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderLazy('cost',true);
+      if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+      if(!opts.auto)toast(pricingFormatStateText());
+    }else{
+      const code=(payload&&payload.error)||'fetch_failed';
+      result={ok:false,error:code,message:(payload&&payload.message)||''};
+      pricingRefreshState.errorCode=code;
+      pricingRefreshState.kind=code==='offline_disabled'?'offline':code==='cooldown'?'cooldown':'error';
+      pricingRefreshState.text=(payload&&payload.message)||'';
+    }
+  }catch(e){
+    pricingRefreshState.kind='error';
+    pricingRefreshState.errorCode='fetch_failed';
+    pricingRefreshState.text='';
+  }finally{
+    pricingRefreshInFlight=false;
+    pricingSyncToggleUi();
+    if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  }
+  return result;
+}
+function pricingMaybeAutoSync(pendingCount){
+  if(!pricingIsLive()||!pricingSyncEnabled()||!(pendingCount>0)||pricingRefreshInFlight)return false;
+  const now=Date.now();
+  if(pricingAutoSyncLastAt>0&&(now-pricingAutoSyncLastAt)<PRICING_SYNC_COOLDOWN_MS)return false;
+  pricingAutoSyncLastAt=now;
+  pricingFetchCatalog({auto:true});
+  return true;
+}
+window.__pricingUi={
+  isLive:pricingIsLive,
+  syncEnabled:pricingSyncEnabled,
+  setSyncEnabled:pricingSyncSetEnabled,
+  fetchCatalog:pricingFetchCatalog,
+  maybeAutoSync:pricingMaybeAutoSync,
+  offlineHintText:pricingOfflineHintText,
+  fetchBtnLabel:pricingFetchBtnLabel,
+  stateText:pricingFormatStateText,
+  getState:()=>Object.assign({inFlight:pricingRefreshInFlight},pricingRefreshState),
+  syncUi:pricingSyncToggleUi,
+};
 /* 唯一费用数学已抽到 cost_core.js（classic script 先于本文件加载，暴露 globalThis.CostCore）。
    本文件保留原函数名薄包装：签名、返回值与调用点不变；storage/memo/DOM/CSV/i18n 均留在此处。 */
 const COST_PARTS=CostCore.parts,COST_REFERENCE=CostCore.reference,COST_VERSION=CostCore.VERSION;
@@ -5073,7 +6184,28 @@ function costMoneyText(scaled,currency,precise){return CostCore.moneyText(scaled
 function costExactMoney(scaled){return CostCore.moneyExact(scaled);}
 function costModelKey(entry){return CostCore.modelKey(entry);}
 function costReferenceFor(model){return CostCore.referenceFor(model);}
-function costEffectivePrice(model,config){return CostCore.effectivePrice(model,config);}
+function costEffectivePrice(model,config,catalog){return CostCore.effectivePrice(model,config,catalog===undefined?DATA.pricing_catalog:catalog);}
+function costCacheSavings(view){return CostCore.cacheSavings(view);}
+const COST_CACHE_SAVINGS_COPY=Object.freeze({
+  zh:{
+    prefix:'提示缓存约少付 ',
+    basisRef:'按官方参考价估算',
+    basisCustom:'按当前配置单价估算',
+    basisMixed:'按当前单价与官方参考价估算',
+    excluded:n=>'，'+n+' 个模型未计入',
+    wrap:(basis,ex)=>'（'+basis+ex+'）',
+    formula:(pricedTokens,exCount,exTokens)=>'估算公式：按模型累加 cache_read × (输入单价 − 缓存读单价)，仅计入输入与缓存读单价均已确认的模型（已计 '+pricedTokens+' cache_read token'+(exCount>0?'；未计入 '+exCount+' 个模型，共 '+exTokens+' cache_read token':'')+'）。口径未确认记录不计入。'
+  },
+  en:{
+    prefix:'Prompt caching saved approx. ',
+    basisRef:'estimated at official reference rates',
+    basisCustom:'estimated at configured unit prices',
+    basisMixed:'estimated at configured and official reference rates',
+    excluded:n=>'; '+n+(n===1?' model':' models')+' excluded',
+    wrap:(basis,ex)=>' ('+basis+ex+')',
+    formula:(pricedTokens,exCount,exTokens)=>'Formula: sum of cache_read × (input rate − cache-read rate) per model, counting only models with both input and cache-read rates confirmed ('+pricedTokens+' cache_read tokens counted'+(exCount>0?'; '+exCount+(exCount===1?' model':' models')+' excluded, '+exTokens+' cache_read tokens':'')+'). Unverified records are excluded.'
+  }
+});
 /* 官方公开参考价数值/日期/来源冻结在 cost_core.js 的 CostCore.reference，未重新定价。 */
 function costT(zh,en){return dashboardLanguage==='en'?en:zh;}
 function costSourceLabel(source){const labels=DATA.source_labels||{};return labels[source]||source||'';}
@@ -5121,9 +6253,17 @@ const COST_TIER_EN = Object.freeze({
   'Standard Paid 文本/图像/视频档（音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.5-flash-lite 计价':'Standard Paid text/image/video tier (audio input $1.00); output price includes thinking tokens; cache storage $1.00 per 1M tokens/hour not counted; deprecated, from 2026-12-01 billed as gemini-3.5-flash-lite',
   'Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计':'Standard Paid text/image/video tier (Legacy preview; audio input $1.00); output price includes thinking tokens; cache storage $1.00 per 1M tokens/hour not counted',
   'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计':'Z.ai international USD rate, not domestic Zhipu pricing; cache write recorded as 0 (cache storage is limited-time free); the price sheet lists only output and reasoning is counted in completion_tokens, billed at the output rate',
+  '官方国际站美元价；缓存写含在未命中输入价内；思考内容按输出计':'Official international USD rate; cache write included in cache-miss input rate; reasoning billed at the output rate',
   'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
 });
 function costReferenceLabel(ref){
+  if(ref&&ref.fromCatalog){
+    const label=ref.catalog_label||ref.catalog||'Catalog';
+    const parts=[label];
+    if(ref.date)parts.push(ref.date);
+    if(ref.tier)parts.push(ref.tier);
+    return parts.join(' · ');
+  }
   let tier=ref.tier||'';
   if(dashboardLanguage==='en'){
     tier=COST_TIER_EN[tier]||(ref.vendor==='openai'?'Standard short-context tier ≤272K':ref.vendor==='deepseek'?'Peak-hour baseline; off-peak 50% discount':ref.vendor==='zai'?'Z.ai international USD reference; not domestic Zhipu pricing':tier);
@@ -5331,14 +6471,889 @@ function confirmBudgetDeletion(){
   modal?.addEventListener('click',event=>{if(event.target===modal)closeBudgetManager();});
   modal?.addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();if(budgetManager.pending)cancelBudgetDeletion();else closeBudgetManager();}else trapModalFocus(event,modal);});
 })();
+/* ---- 额度到期追踪（#55）：纯计算在 credit_core.js，配置仅存本机浏览器 ---- */
+const CREDITS_KEY='tk-credits-v1',CREDITS_MAX_JSON=32768;
+const creditCore=CreditCore.create({CostCore,isoDayValid,addISODays});
+let creditStorageMode='ok',creditConfig={v:1,credits:[]},creditDraft=null,creditPendingDeleteId=null;
+function creditLoadConfig(){
+  let stored;
+  try{stored=localStorage.getItem(CREDITS_KEY);}catch(e){creditStorageMode='unavailable';return {v:1,credits:[]};}
+  if(stored===null)return {v:1,credits:[]};
+  let clean=null;
+  if(stored.length<=CREDITS_MAX_JSON)try{clean=creditCore.sanitizeConfig(JSON.parse(stored));}catch(e){}
+  if(!clean){creditStorageMode='corrupt';return {v:1,credits:[]};}
+  return clean;
+}
+creditConfig=creditLoadConfig();
+function creditStorageNotice(en){
+  if(creditStorageMode==='corrupt')return en?'Local credit config is corrupt and was ignored without overwriting; saving replaces the unusable config.':'本地额度配置损坏，已忽略且未覆盖；显式保存将替换不可用配置。';
+  if(creditStorageMode==='unavailable')return en?'Browser storage unavailable; credits apply to this page session only.':'浏览器存储不可用，额度仅本次页面有效。';
+  return '';
+}
+function creditToday(){
+  const d=generatedDay();
+  if(d)return d;
+  const b=typeof briefToday==='function'?briefToday():'';
+  return isoDayValid(b)?b:null;
+}
+function creditAvailableSources(extra){
+  const seen=new Set(),ordered=[];
+  const add=s=>{if(typeof s==='string'&&s&&!seen.has(s)){seen.add(s);ordered.push(s);}};
+  availableSources().forEach(add);
+  (DATA.cost&&Array.isArray(DATA.cost.models)?DATA.cost.models:[]).forEach(m=>{if(m&&typeof m.source==='string')add(m.source);});
+  (Array.isArray(extra)?extra:[]).forEach(add);
+  if(!ordered.length)Object.keys(DATA.source_labels||{}).forEach(add);
+  return ordered;
+}
+function creditTokenText(bi,en){
+  const v=typeof bi==='bigint'?bi:BigInt(Math.max(0,Math.round(Number(bi)||0)));
+  if(v<1000n)return v.toString();
+  const num=Number(v);
+  if(!Number.isFinite(num)||v>9007199254740991n)return costGroup(v);
+  const trim=s=>s.replace(/\.0+$/,'').replace(/(\.\d*[1-9])0+$/,'$1');
+  if(en){
+    if(num>=1e9)return trim((num/1e9).toFixed(2))+'B';
+    if(num>=1e6)return trim((num/1e6).toFixed(2))+'M';
+    if(num>=1e3)return trim((num/1e3).toFixed(1))+'K';
+    return costGroup(v);
+  }
+  if(num>=1e8)return trim((num/1e8).toFixed(2))+' 亿';
+  if(num>=1e4)return trim((num/1e4).toFixed(1))+' 万';
+  return costGroup(v);
+}
+function creditFormatValue(unit,val,en){
+  if(unit==='usd')return CostCore.moneyText(val,'USD');
+  return creditTokenText(val,en)+(en?' tokens':' token');
+}
+function creditFormatRational(unit,rat,en){
+  if(!rat)return unit==='usd'?'$0.00':(en?'0 tokens':'0 token');
+  if(unit==='usd')return creditCore.rationalMoneyText(rat.num,rat.den);
+  return creditTokenText(creditCore.rationalTokensRound(rat.num,rat.den),en)+(en?' tokens':' token');
+}
+function creditComputedViews(){
+  if(typeof creditCore==='undefined')return [];
+  const today=creditToday();
+  if(!today)return [];
+  return creditCore.computeAll({credits:creditConfig.credits,today,cost:DATA.cost,config:costPrices});
+}
+function creditAlertItems(){
+  return creditComputedViews().filter(r=>r.shouldAlert);
+}
+function creditConclusionText(r,en){
+  if(r.status==='upcoming'){
+    return en?('Not started yet (starts '+r.credit.startDate+')'):('尚未开始（'+r.credit.startDate+' 生效）');
+  }
+  if(r.status==='expired'){
+    if(r.outcome==='exhausted')return en?'Expired (exhausted)':'已过期（已用完）';
+    const rem=creditFormatValue(r.unit,r.remainingClamped,en);
+    return en?('Expired: '+rem+' unused'):('已过期：剩余 '+rem+' 未用完');
+  }
+  if(r.outcome==='exhausted')return en?'Exhausted':'已用完';
+  if(r.outcome==='early'){
+    const mmdd=r.depletionDate?r.depletionDate.slice(5):'—';
+    return en?('Will run out early on '+mmdd):('会在 '+mmdd+' 提前用完');
+  }
+  if(r.outcome==='on_track')return en?'On track to finish right on time':'按当前速度刚好用完';
+  const proj=creditFormatRational(r.unit,r.projectedRemaining,en);
+  const extra=creditFormatRational(r.unit,r.extraPerDay,en);
+  if(r.daysLeft===0){
+    return en
+      ?("Won't finish before expiry: est. "+proj+' left, need ~'+extra+' today')
+      :('到期前用不完：预计剩 '+proj+'，今天还需用约 '+extra);
+  }
+  return en
+    ?("Won't finish before expiry: est. "+proj+' left, need ~'+extra+'/day more')
+    :('到期前用不完：预计剩 '+proj+'，需要每天多用约 '+extra);
+}
+function briefCreditTips(en){
+  return creditAlertItems().map(r=>{
+    const daysText=r.daysLeft===0
+      ?(en?'expires today':'今天到期')
+      :(en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天'));
+    const proj=creditFormatRational(r.unit,r.projectedRemaining,en);
+    const extra=creditFormatRational(r.unit,r.extraPerDay,en);
+    const text=r.daysLeft===0
+      ?(en
+        ?('Credit "'+r.credit.name+'" ('+daysText+'): projected '+proj+' left; use ~'+extra+' today.')
+        :('额度「'+r.credit.name+'」'+daysText+'，预计剩 '+proj+'，今天还需用约 '+extra+'。'))
+      :(en
+        ?('Credit "'+r.credit.name+'" ('+daysText+'): projected '+proj+' left at expiry; use ~'+extra+'/day more.')
+        :('额度「'+r.credit.name+'」'+daysText+'，到期前预计剩 '+proj+'，需要每天多用约 '+extra+'。'));
+    return {amount:null,creditId:r.credit.id,text};
+  });
+}
+function renderHudCredits(en){
+  const box=document.getElementById('hud-credits');if(!box)return;
+  const alerts=creditAlertItems();
+  box.hidden=!alerts.length;
+  if(!alerts.length){box.innerHTML='';return;}
+  box.innerHTML=alerts.map(r=>{
+    const pct=Math.max(0,Math.min(100,Number(r.usedPctTenths)/10));
+    const badge=en?'credit':'额度';
+    const leftText=r.daysLeft===0?(en?'expires today':'今日到期'):(en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天'));
+    const projShort=r.unit==='usd'
+      ?creditCore.rationalMoneyText(r.projectedRemaining.num,r.projectedRemaining.den)
+      :creditTokenText(creditCore.rationalTokensRound(r.projectedRemaining.num,r.projectedRemaining.den),en)+' tk';
+    const note=en?('est. '+projShort+' left'):('预计剩 '+projShort);
+    const tip=r.credit.name+' · '+creditConclusionText(r,en);
+    return '<div class=hq-row data-kind="credit" data-warn="true" data-credit-id="'+esc(r.credit.id)+'" title="'+esc(tip)+'">'
+      +'<div class=hq-top><span class=hq-name>'+esc(r.credit.name)+'</span><span class=hq-badge>'+badge+'</span><span class=hq-pct>'+Math.round(pct)+'%</span></div>'
+      +'<div class=hq-track><i style="width:'+pct.toFixed(1)+'%"></i></div>'
+      +'<div class=hq-meta><span>'+esc(leftText)+'</span><span class=hq-note>'+esc(note)+'</span></div>'
+      +'</div>';
+  }).join('');
+}
+function creditPersistConfig(next){
+  creditConfig=next;
+  try{localStorage.setItem(CREDITS_KEY,JSON.stringify(next));creditStorageMode='ok';}
+  catch(e){creditStorageMode='unavailable';}
+  renderCredits();
+  renderBriefTipsNow();
+  renderHud();
+}
+function renderCredits(){
+  const host=document.getElementById('credit-body');if(!host)return;
+  const en=dashboardLanguage==='en';
+  const topBtn=document.getElementById('cost-credit-btn');
+  if(topBtn)topBtn.textContent=en?'Manage credits':'设置额度';
+  const titleEl=document.getElementById('credit-title');
+  if(titleEl)titleEl.textContent=en?'Credit expiry tracking':'额度到期追踪';
+  const addBtn=document.getElementById('credit-add-btn');
+  if(addBtn)addBtn.textContent=en?'Add credit':'添加额度';
+  const views=creditComputedViews();
+  let html='';
+  if(!views.length){
+    html='<p class=credit-empty>'+esc(en
+      ?'No prepaid or promotional credits tracked yet. Click "Add credit" or "Manage credits" to enter an allowance, scope, and expiry date, and forecast burn rate from the last 7 days. Stored in this browser only; never written to static reports.'
+      :'尚未添加预付或赠送额度。点击“添加额度”或“设置额度”录入额度、适用范围与到期日，按近 7 日速度预测是否用得完。仅存本机浏览器，不写入静态报告。')+'</p>';
+  }else{
+    html='<div class=credit-list>'+views.map(r=>{
+      const c=r.credit;
+      const pctNum=Math.max(0,Math.min(100,Number(r.usedPctTenths)/10));
+      const pctText=(r.usedPctTenths/10n).toString()+'.'+(r.usedPctTenths%10n).toString()+'%';
+      const scopeSources=c.sources.map(sourceDisplayName).join(en?', ':'、');
+      const scopeText=c.prefixes.length?scopeSources+' · '+c.prefixes.join(', '):scopeSources;
+      const unitBadge=c.unit==='usd'?'USD':'Token';
+      let statusBadge='',statusCls='';
+      if(r.status==='expired'){statusBadge=en?'Expired':'已过期';}
+      else if(r.status==='upcoming'){statusBadge=en?('Starts in '+r.daysUntilStart+'d'):(r.daysUntilStart+' 天后开始');}
+      else if(r.daysLeft===0){statusBadge=en?'Expires today':'今日到期';statusCls=r.shouldAlert?' is-alert':'';}
+      else{statusBadge=en?(r.daysLeft+'d left'):('剩 '+r.daysLeft+' 天');statusCls=r.shouldAlert?' is-alert':r.outcome==='on_track'?' is-ok':'';}
+      const usedText=creditFormatValue(r.unit,r.used,en);
+      const limitText=creditFormatValue(r.unit,r.limit,en);
+      const remText=creditFormatValue(r.unit,r.remainingClamped,en);
+      const rateText=creditFormatRational(r.unit,r.dailyRate,en);
+      const rateLabel=r.rateWindowDays>0
+        ?(en?('Last '+r.rateWindowDays+'d avg '+rateText+'/day'):('近 '+r.rateWindowDays+' 日均 '+rateText+'/天'))
+        :(en?'Not started':'尚未开始');
+      const verdict=creditConclusionText(r,en);
+      const unpricedHtml=(r.unit==='usd'&&r.unpricedTokens>0n)
+        ?'<p class=credit-unpriced>'+esc(en
+          ?(creditTokenText(r.unpricedTokens,true)+' unpriced tokens excluded')
+          :('另有 '+creditTokenText(r.unpricedTokens,false)+' token 未定价，未计入'))+'</p>'
+        :'';
+      const fallbackHtml=r.currencyFallback
+        ?'<p class=credit-subnote>'+esc(en
+          ?('Cost ledger is in '+costPrices.currency+'; this USD credit uses official USD reference prices.')
+          :('当前账本币种为 '+costPrices.currency+'，此 USD 额度按官方 USD 参考价估算。'))+'</p>'
+        :'';
+      const confirmHtml=creditPendingDeleteId===c.id
+        ?'<div class=credit-delete-confirm role=region aria-label="'+esc(en?'Confirm deletion':'确认删除')+'"><span>'+esc(en?('Delete credit "'+c.name+'"?'):('删除额度「'+c.name+'」？'))+'</span><div><button class=ghostbtn type=button data-credit-cancel-delete>'+esc(en?'Cancel':'取消')+'</button><button class="ghostbtn strong" type=button data-credit-confirm-delete="'+esc(c.id)+'">'+esc(en?'Confirm delete':'确认删除')+'</button></div></div>'
+        :'';
+      return '<article class=credit-row data-credit-id="'+esc(c.id)+'" data-credit-status="'+esc(r.status)+'" data-credit-outcome="'+esc(r.outcome)+'" data-credit-alert="'+String(r.shouldAlert)+'">'
+        +'<div class=credit-row-top>'
+          +'<div class=credit-row-title><span class=credit-name>'+esc(c.name)+'</span><span class=credit-tag>'+esc(unitBadge)+'</span><span class="credit-tag'+statusCls+'">'+esc(statusBadge)+'</span></div>'
+          +'<div class=credit-row-actions><button class=ghostbtn type=button data-credit-edit="'+esc(c.id)+'">'+esc(en?'Edit':'编辑')+'</button><button class=ghostbtn type=button data-credit-delete="'+esc(c.id)+'">'+esc(en?'Delete':'删除')+'</button></div>'
+        +'</div>'
+        +'<div class=credit-meta><span>'+esc(scopeText)+'</span><span>·</span><span>'+esc(c.startDate+' → '+c.endDate)+'</span></div>'
+        +'<div class=credit-bar-wrap>'
+          +'<div class=credit-bar-numbers><span><strong>'+esc(usedText)+'</strong> / '+esc(limitText)+' ('+esc(pctText)+')</span><span>'+esc((en?'Left ':'剩 ')+remText+' · '+rateLabel)+'</span></div>'
+          +'<div class=credit-bar-track role=progressbar aria-valuemin=0 aria-valuemax=100 aria-valuenow="'+Math.round(pctNum)+'" aria-label="'+esc(c.name)+'"><i class=credit-bar-fill style="width:'+pctNum.toFixed(1)+'%"></i></div>'
+        +'</div>'
+        +'<p class=credit-verdict>'+esc(verdict)+'</p>'
+        +unpricedHtml+fallbackHtml+confirmHtml
+        +'</article>';
+    }).join('')+'</div>';
+  }
+  const notice=creditStorageNotice(en);
+  const foot=en
+    ?'Calculated across all tools (unaffected by Visible Tools or date/model filters). Stored in this browser only; never embedded in static or shared reports.'
+    :'按全部工具真实用量计算，不受“显示的工具”隐藏或日期 / 模型筛选影响；仅存本机浏览器，不写入静态报告或分享卡。';
+  host.innerHTML=html+'<p class=budget-note>'+esc(foot)+'</p>'+(notice?'<p class=budget-storage id=credit-storage role=status>'+esc(notice)+'</p>':'');
+  syncCreditEditorText();
+}
+function creditSelectedUnit(){
+  const tok=document.getElementById('credit-unit-tokens');
+  return tok&&tok.checked?'tokens':'usd';
+}
+function syncCreditUnitUI(){
+  const en=dashboardLanguage==='en',unit=creditSelectedUnit();
+  const label=document.getElementById('credit-amount-label');
+  const help=document.getElementById('credit-amount-help');
+  const input=document.getElementById('credit-amount');
+  if(unit==='usd'){
+    if(label)label.textContent=en?'Credit amount (USD)':'额度金额（USD）';
+    if(help)help.textContent=en?'Positive USD amount, up to 2 decimal places, max 1,000,000 (e.g. 500 or 500.00).':'正数美元金额，最多两位小数，上限 1,000,000（如 500 或 500.00）。';
+    if(input)input.placeholder='500.00';
+  }else{
+    if(label)label.textContent=en?'Credit token allowance':'额度 Token 数';
+    if(help)help.textContent=en?'Positive integer; supports K / M / B suffixes (e.g. 50000000 or 50M).':'正整数，支持 K / M / B 后缀（如 50000000 或 50M）。';
+    if(input)input.placeholder='50M';
+  }
+}
+function syncCreditEditorText(){
+  const modal=document.getElementById('credit-modal');if(!modal)return;
+  const en=dashboardLanguage==='en',editing=!!(creditDraft&&creditDraft.id);
+  const set=(id,zh,enText)=>{const el=document.getElementById(id);if(el)el.textContent=en?enText:zh;};
+  set('credit-modal-title',editing?'编辑额度':'添加额度',editing?'Edit credit':'Add credit');
+  set('credit-modal-note','按费用账本口径（USD）或 Token 总量追踪预付/赠送额度；仅保存在本机浏览器，不进入静态报告。','Track prepaid or promotional credits by Cost Ledger USD spend or total tokens. Stored in this browser only; never written to static reports.');
+  set('credit-name-label','名称','Name');
+  set('credit-sources-label','适用来源（多选）','Applicable sources (multi-select)');
+  set('credit-prefixes-label','模型名前缀（可选，逗号分隔）','Model name prefixes (optional, comma-separated)');
+  set('credit-unit-label','额度口径','Credit unit');
+  set('credit-unit-usd-label','金额（USD，按费用账本口径）','Amount (USD, Cost Ledger rates)');
+  set('credit-unit-tokens-label','Token 数','Token count');
+  set('credit-start-label','开始日期','Start date');
+  set('credit-end-label','到期日期','Expiry date');
+  set('credit-save','保存额度','Save credit');
+  set('credit-cancel','取消','Cancel');
+  const x=document.getElementById('credit-x');if(x)x.setAttribute('aria-label',en?'Close':'关闭');
+  const nameIn=document.getElementById('credit-name');
+  if(nameIn)nameIn.placeholder=en?'e.g. OpenCode promo $500':'例如：OpenCode 赠送额度';
+  const prefIn=document.getElementById('credit-prefixes');
+  if(prefIn)prefIn.placeholder=en?'e.g. deepseek-, glm- (blank = all models)':'例如：deepseek-, glm-（留空表示所选来源的全部模型）';
+  syncCreditUnitUI();
+}
+function openCreditEditor(editId){
+  if(activeModal())return;
+  const existing=editId?creditConfig.credits.find(c=>c.id===editId)||null:null;
+  const today=creditToday()||'2026-01-01';
+  creditDraft={id:existing?existing.id:null};
+  const nameIn=document.getElementById('credit-name');
+  const prefIn=document.getElementById('credit-prefixes');
+  const amountIn=document.getElementById('credit-amount');
+  const startIn=document.getElementById('credit-start');
+  const endIn=document.getElementById('credit-end');
+  const usdRadio=document.getElementById('credit-unit-usd');
+  const tokRadio=document.getElementById('credit-unit-tokens');
+  const srcHost=document.getElementById('credit-sources-list');
+  const status=document.getElementById('credit-editor-status');
+  const sources=creditAvailableSources(existing?existing.sources:[]);
+  const checkedSet=new Set(existing?existing.sources:(sources.length===1?[sources[0]]:[]));
+  if(srcHost){
+    srcHost.innerHTML=sources.map(src=>'<label class=credit-src-opt><input type=checkbox name=credit-source value="'+esc(src)+'"'+(checkedSet.has(src)?' checked':'')+'><span>'+esc(sourceDisplayName(src))+'</span></label>').join('');
+  }
+  if(nameIn){nameIn.value=existing?existing.name:'';nameIn.removeAttribute('aria-invalid');}
+  if(prefIn)prefIn.value=existing?existing.prefixes.join(', '):'';
+  if(usdRadio)usdRadio.checked=!existing||existing.unit==='usd';
+  if(tokRadio)tokRadio.checked=!!(existing&&existing.unit==='tokens');
+  if(amountIn){amountIn.value=existing?existing.amount:'';amountIn.removeAttribute('aria-invalid');}
+  if(startIn){startIn.value=existing?existing.startDate:today;startIn.removeAttribute('aria-invalid');}
+  if(endIn){endIn.value=existing?existing.endDate:addISODays(today,30);endIn.removeAttribute('aria-invalid');}
+  if(status)status.textContent=creditStorageNotice(dashboardLanguage==='en');
+  syncCreditEditorText();
+  openModal(document.getElementById('credit-modal'),nameIn);
+}
+function closeCreditEditor(){
+  creditDraft=null;
+  closeModal(document.getElementById('credit-modal'));
+}
+function saveCredit(){
+  if(!creditDraft)return;
+  const en=dashboardLanguage==='en';
+  const status=document.getElementById('credit-editor-status');
+  const nameIn=document.getElementById('credit-name');
+  const prefIn=document.getElementById('credit-prefixes');
+  const amountIn=document.getElementById('credit-amount');
+  const startIn=document.getElementById('credit-start');
+  const endIn=document.getElementById('credit-end');
+  [nameIn,amountIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  const name=(nameIn?nameIn.value:'').replace(/[\u0000-\u001f\u007f]/g,'').trim().slice(0,80);
+  if(!name){
+    if(nameIn){nameIn.setAttribute('aria-invalid','true');nameIn.focus();}
+    if(status)status.textContent=en?'Please enter a credit name.':'请输入额度名称。';
+    return;
+  }
+  const selectedSources=[...document.querySelectorAll('#credit-sources-list input[name=credit-source]:checked')].map(el=>el.value);
+  if(!selectedSources.length){
+    if(status)status.textContent=en?'Select at least one source.':'请至少选择一个适用来源。';
+    document.querySelector('#credit-sources-list input[name=credit-source]')?.focus();
+    return;
+  }
+  const unit=creditSelectedUnit();
+  const rawAmount=(amountIn?amountIn.value:'').trim();
+  const parsedAmount=unit==='usd'?creditCore.parseUsdAmount(rawAmount):creditCore.parseTokenInput(rawAmount);
+  if(!parsedAmount.ok){
+    if(amountIn){amountIn.setAttribute('aria-invalid','true');amountIn.focus();}
+    if(status)status.textContent=unit==='usd'
+      ?(en?'Enter a positive USD amount (up to 2 decimals, max 1,000,000).':'请输入正数美元金额（最多两位小数，上限 1,000,000）。')
+      :(en?'Enter a positive token count (integer or K/M/B suffix, max 1e15).':'请输入正整数 Token 数（支持 K/M/B 后缀，上限 1e15）。');
+    return;
+  }
+  const startDate=(startIn?startIn.value:'').trim();
+  const endDate=(endIn?endIn.value:'').trim();
+  if(!isoDayValid(startDate)){
+    if(startIn){startIn.setAttribute('aria-invalid','true');startIn.focus();}
+    if(status)status.textContent=en?'Enter a valid start date.':'请输入有效的开始日期。';
+    return;
+  }
+  if(!isoDayValid(endDate)){
+    if(endIn){endIn.setAttribute('aria-invalid','true');endIn.focus();}
+    if(status)status.textContent=en?'Enter a valid expiry date.':'请输入有效的到期日期。';
+    return;
+  }
+  if(endDate<startDate){
+    if(endIn){endIn.setAttribute('aria-invalid','true');endIn.focus();}
+    if(status)status.textContent=en?'Expiry date cannot be earlier than start date.':'到期日期不能早于开始日期。';
+    return;
+  }
+  const prefixes=creditCore.parsePrefixesInput(prefIn?prefIn.value:'');
+  const id=creditDraft.id||('cr-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
+  const candidate={id,name,sources:selectedSources,prefixes,unit,amount:parsedAmount.text,startDate,endDate};
+  const nextCredits=creditDraft.id
+    ?creditConfig.credits.map(c=>c.id===creditDraft.id?candidate:c)
+    :[...creditConfig.credits,candidate];
+  const clean=creditCore.sanitizeConfig({v:1,credits:nextCredits});
+  if(!clean||JSON.stringify(clean).length>CREDITS_MAX_JSON){
+    if(status)status.textContent=en?'Local credit capacity reached; not saved.':'本地额度数量或容量已达上限，未保存。';
+    return;
+  }
+  creditPendingDeleteId=null;
+  creditPersistConfig(clean);
+  closeCreditEditor();
+  toast(en?'Credit saved.':'额度已保存。');
+}
+(function bindCredits(){
+  document.getElementById('cost-credit-btn')?.addEventListener('click',()=>openCreditEditor(null));
+  document.getElementById('credit-add-btn')?.addEventListener('click',()=>openCreditEditor(null));
+  document.getElementById('credit-save')?.addEventListener('click',saveCredit);
+  for(const id of ['credit-x','credit-cancel'])document.getElementById(id)?.addEventListener('click',closeCreditEditor);
+  for(const id of ['credit-unit-usd','credit-unit-tokens'])document.getElementById(id)?.addEventListener('change',syncCreditUnitUI);
+  const modal=document.getElementById('credit-modal');
+  modal?.addEventListener('click',event=>{if(event.target===modal)closeCreditEditor();});
+  modal?.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeCreditEditor();}
+    else trapModalFocus(event,modal);
+  });
+  document.getElementById('credit-body')?.addEventListener('click',event=>{
+    const editBtn=event.target.closest('[data-credit-edit]');
+    if(editBtn){openCreditEditor(editBtn.dataset.creditEdit);return;}
+    const delBtn=event.target.closest('[data-credit-delete]');
+    if(delBtn){creditPendingDeleteId=delBtn.dataset.creditDelete;renderCredits();return;}
+    const cancelDel=event.target.closest('[data-credit-cancel-delete]');
+    if(cancelDel){creditPendingDeleteId=null;renderCredits();return;}
+    const confirmDel=event.target.closest('[data-credit-confirm-delete]');
+    if(confirmDel){
+      const targetId=confirmDel.dataset.creditConfirmDelete;
+      creditPendingDeleteId=null;
+      const next=creditCore.sanitizeConfig({v:1,credits:creditConfig.credits.filter(c=>c.id!==targetId)});
+      if(next){
+        creditPersistConfig(next);
+        toast(dashboardLanguage==='en'?'Credit deleted.':'额度已删除。');
+      }
+    }
+  });
+})();
+/* ---- 订阅回本计算器（#70）：纯计算在 subscription_core.js，配置仅存本机浏览器 ---- */
+const SUBSCRIPTIONS_KEY='tk-subscriptions-v1',SUBSCRIPTIONS_MAX_JSON=16384;
+const subscriptionCore=SubscriptionCore.create({CostCore,isoDayValid,addISODays});
+const SUBSCRIPTION_COPY=Object.freeze({
+  zh:{
+    sectionTitle:'订阅回本',
+    popHeading:'订阅',
+    addBtn:'添加订阅',
+    manageBtn:'管理订阅',
+    manageCount:n=>'管理订阅（'+n+'）',
+    modalAddTitle:'添加订阅',
+    modalEditTitle:'编辑订阅',
+    modalManageTitle:'订阅设置',
+    newBtn:'新建订阅',
+    savedHeading:n=>'已保存的订阅（'+n+' / 20）',
+    nameLabel:'名称',
+    namePlaceholder:'例如：月度订阅',
+    feeLabel:'月费（USD）',
+    feePlaceholder:'0.00',
+    billingDayLabel:'计费日（每月 1–28 号）',
+    billingDayPlaceholder:'1',
+    sourcesLabel:'覆盖的工具（多选）',
+    prefixesLabel:'模型名前缀（可选，逗号分隔）',
+    prefixesPlaceholder:'例如：claude-opus-, claude-sonnet-（留空表示所选工具全部模型）',
+    startLabel:'开始日期',
+    endLabel:'结束日期（可选）',
+    saveBtn:'保存订阅',
+    cancelBtn:'关闭',
+    editBtn:'编辑',
+    deleteBtn:'删除',
+    cancelDeleteBtn:'取消',
+    confirmDeleteBtn:'确认删除',
+    deletePrompt:name=>'删除订阅「'+name+'」？',
+    closeAria:'关闭',
+    note:'按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。',
+    modalNote:'按官方 API 参考价折算，只用来判断订阅值不值，不是实际扣费，也不代表订阅的用量上限。仅保存在本机浏览器，不进入静态报告。',
+    perMonth:'/月',
+    billingDayTag:d=>'每月 '+d+' 号计费',
+    apiEquiv:v=>'本期按 API 价约 '+v,
+    endedApiEquiv:v=>'末期按 API 价约 '+v,
+    unpaid:'未回本',
+    dailyAvg:v=>'日均 '+v,
+    projected:v=>'预计 '+v,
+    daysLeft:n=>n===0?'今日结账':'还剩 '+n+' 天',
+    upcoming:d=>'尚未开始（'+d+' 生效）',
+    ended:d=>'已结束（'+d+'）',
+    unpriced:t=>'另有 '+t+(/[万亿]$/.test(t)?'':' 个')+'待定价 token 未计入',
+    savedToast:'订阅已保存。',
+    deletedToast:'订阅已删除。',
+    errName:'请输入订阅名称（不超过 80 字）。',
+    errFee:'请输入正数美元月费（最多两位小数，上限 1,000,000）。',
+    errBillingDay:'请输入 1 到 28 之间的整数计费日。',
+    errSources:'请至少选择一个覆盖的工具。',
+    errPrefixes:'每条模型前缀不超过 64 个字符，最多 32 条。',
+    errStart:'请输入有效的开始日期。',
+    errEnd:'请输入有效的结束日期，或留空。',
+    errEndOrder:'结束日期不能早于开始日期。',
+    errCap:'本地订阅已达 20 条上限或容量限制，未保存。',
+    storageCorrupt:'本地订阅配置损坏，已忽略且未覆盖；显式保存将替换不可用配置。',
+    storageUnavailable:'浏览器存储不可用，订阅仅本次页面有效。'
+  },
+  en:{
+    sectionTitle:'Subscription value',
+    popHeading:'Subscriptions',
+    addBtn:'Add subscription',
+    manageBtn:'Manage subscriptions',
+    manageCount:n=>'Manage subscriptions ('+n+')',
+    modalAddTitle:'Add subscription',
+    modalEditTitle:'Edit subscription',
+    modalManageTitle:'Subscription settings',
+    newBtn:'New subscription',
+    savedHeading:n=>'Saved subscriptions ('+n+' / 20)',
+    nameLabel:'Name',
+    namePlaceholder:'e.g. Monthly plan',
+    feeLabel:'Monthly fee (USD)',
+    feePlaceholder:'0.00',
+    billingDayLabel:'Billing day (1–28)',
+    billingDayPlaceholder:'1',
+    sourcesLabel:'Covered tools (multi-select)',
+    prefixesLabel:'Model prefixes (optional, comma-separated)',
+    prefixesPlaceholder:'e.g. claude-opus-, claude-sonnet- (blank = all models)',
+    startLabel:'Start date',
+    endLabel:'End date (optional)',
+    saveBtn:'Save subscription',
+    cancelBtn:'Close',
+    editBtn:'Edit',
+    deleteBtn:'Delete',
+    cancelDeleteBtn:'Cancel',
+    confirmDeleteBtn:'Confirm delete',
+    deletePrompt:name=>'Delete subscription "'+name+'"?',
+    closeAria:'Close',
+    note:'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits.',
+    modalNote:'Estimated at official API reference rates to gauge whether a subscription pays off; not actual billing and does not represent subscription usage limits. Stored in this browser only; never written to static reports.',
+    perMonth:'/mo',
+    billingDayTag:d=>'Day '+d+' monthly',
+    apiEquiv:v=>'~'+v+' at API rates',
+    endedApiEquiv:v=>'~'+v+' at API rates (final cycle)',
+    unpaid:'not paid back',
+    dailyAvg:v=>v+'/day',
+    projected:v=>'est. '+v,
+    daysLeft:n=>n===0?'ends today':n+'d left',
+    upcoming:d=>'Not started (starts '+d+')',
+    ended:d=>'Ended '+d,
+    unpriced:t=>t+' unpriced tokens excluded',
+    savedToast:'Subscription saved.',
+    deletedToast:'Subscription deleted.',
+    errName:'Please enter a subscription name (max 80 characters).',
+    errFee:'Enter a positive USD monthly fee (up to 2 decimals, max 1,000,000).',
+    errBillingDay:'Enter a whole billing day between 1 and 28.',
+    errSources:'Select at least one covered tool.',
+    errPrefixes:'Each model prefix must be at most 64 characters (up to 32 prefixes).',
+    errStart:'Enter a valid start date.',
+    errEnd:'Enter a valid end date, or leave blank.',
+    errEndOrder:'End date cannot be earlier than start date.',
+    errCap:'Local subscription limit (20) or storage cap reached; not saved.',
+    storageCorrupt:'Local subscription config is corrupt and was ignored without overwriting; saving replaces the unusable config.',
+    storageUnavailable:'Browser storage unavailable; subscriptions apply to this page session only.'
+  }
+});
+let subscriptionStorageMode='ok',subscriptionConfig={v:1,subscriptions:[]},subscriptionDraft=null,subscriptionPendingDeleteId=null;
+function subCopy(){return SUBSCRIPTION_COPY[dashboardLanguage==='en'?'en':'zh'];}
+function subscriptionLoadConfig(){
+  let stored;
+  try{stored=localStorage.getItem(SUBSCRIPTIONS_KEY);}catch(e){subscriptionStorageMode='unavailable';return {v:1,subscriptions:[]};}
+  if(stored===null)return {v:1,subscriptions:[]};
+  let clean=null;
+  if(stored.length<=SUBSCRIPTIONS_MAX_JSON)try{clean=subscriptionCore.sanitizeConfig(JSON.parse(stored));}catch(e){}
+  if(!clean){subscriptionStorageMode='corrupt';return {v:1,subscriptions:[]};}
+  return clean;
+}
+subscriptionConfig=subscriptionLoadConfig();
+function subscriptionStorageNotice(){
+  const t=subCopy();
+  if(subscriptionStorageMode==='corrupt')return t.storageCorrupt;
+  if(subscriptionStorageMode==='unavailable')return t.storageUnavailable;
+  return '';
+}
+function subscriptionToday(){return creditToday();}
+function subscriptionComputedViews(){
+  if(typeof subscriptionCore==='undefined')return [];
+  const today=subscriptionToday();
+  if(!today)return [];
+  return subscriptionCore.computeAll({subscriptions:subscriptionConfig.subscriptions,today,cost:DATA.cost});
+}
+function ensureSubscriptionDOM(){
+  const costSection=document.getElementById('section-cost');
+  if(costSection&&!document.getElementById('sub-panel')){
+    const panel=document.createElement('section');
+    panel.className='sub-panel';
+    panel.id='sub-panel';
+    panel.setAttribute('data-i18n-skip','');
+    const details=document.getElementById('cost-details');
+    if(details&&details.parentNode===costSection)costSection.insertBefore(panel,details);
+    else costSection.appendChild(panel);
+  }
+  const modsPop=document.getElementById('mods-pop');
+  if(modsPop&&!document.getElementById('subs-pop-section')){
+    const sec=document.createElement('div');
+    sec.className='pop-section sub-pop-section';
+    sec.id='subs-pop-section';
+    sec.setAttribute('data-i18n-skip','');
+    sec.innerHTML='<h3 id=subs-pop-heading></h3><button class=sub-pop-btn id=subs-pop-manage type=button></button>';
+    modsPop.appendChild(sec);
+  }
+  if(!document.getElementById('sub-modal')){
+    const modal=document.createElement('div');
+    modal.className='modal cost-modal sub-modal';
+    modal.id='sub-modal';
+    modal.setAttribute('aria-hidden','true');
+    modal.innerHTML='<div class="sheet sub-sheet" role=dialog aria-modal=true aria-labelledby=sub-modal-title data-i18n-skip>'
+      +'<button class=x id=sub-x type=button aria-label=关闭>×</button>'
+      +'<h3 id=sub-modal-title></h3>'
+      +'<p id=sub-modal-note class=sub-modal-note></p>'
+      +'<div id=sub-saved-wrap class=sub-saved-wrap hidden>'
+        +'<div class=sub-saved-head><span id=sub-saved-heading class=sub-saved-heading></span><button class=sub-text-btn id=sub-new-btn type=button hidden></button></div>'
+        +'<div id=sub-saved-list class=sub-saved-list></div>'
+      +'</div>'
+      +'<div class=sub-form>'
+        +'<label class=sub-field for=sub-name><span id=sub-name-label></span><input id=sub-name type=text maxlength=80 autocomplete=off></label>'
+        +'<div class=sub-grid2>'
+          +'<label class=sub-field for=sub-fee><span id=sub-fee-label></span><input id=sub-fee type=text inputmode=decimal maxlength=32 autocomplete=off></label>'
+          +'<label class=sub-field for=sub-billing-day><span id=sub-billing-day-label></span><input id=sub-billing-day type=number min=1 max=28 step=1 inputmode=numeric autocomplete=off></label>'
+        +'</div>'
+        +'<fieldset class=sub-fieldset><legend id=sub-sources-label></legend><div class=sub-sources-box><div class=sub-sources id=sub-sources-list role=group aria-labelledby=sub-sources-label></div></div></fieldset>'
+        +'<label class=sub-field for=sub-prefixes><span id=sub-prefixes-label></span><input id=sub-prefixes type=text autocomplete=off spellcheck=false></label>'
+        +'<div class=sub-grid2>'
+          +'<label class=sub-field for=sub-start><span id=sub-start-label></span><input id=sub-start type=date></label>'
+          +'<label class=sub-field for=sub-end><span id=sub-end-label></span><input id=sub-end type=date></label>'
+        +'</div>'
+      +'</div>'
+      +'<div id=sub-editor-status class=sub-editor-status role=alert aria-live=polite></div>'
+      +'<div class=sub-modal-actions><button class=sub-btn-primary id=sub-save type=button></button><button class=sub-btn-secondary id=sub-cancel type=button></button></div>'
+    +'</div>';
+    document.body.appendChild(modal);
+  }
+}
+function subscriptionPersistConfig(next){
+  subscriptionConfig=next;
+  try{localStorage.setItem(SUBSCRIPTIONS_KEY,JSON.stringify(next));subscriptionStorageMode='ok';}
+  catch(e){subscriptionStorageMode='unavailable';}
+  renderSubscriptions();
+  renderSubscriptionModalList();
+}
+function renderSubscriptionPop(){
+  const t=subCopy();
+  const heading=document.getElementById('subs-pop-heading');
+  if(heading)heading.textContent=t.popHeading;
+  const btn=document.getElementById('subs-pop-manage');
+  if(btn){
+    const n=subscriptionConfig.subscriptions.length;
+    btn.textContent=n>0?t.manageCount(n):t.manageBtn;
+  }
+}
+function subscriptionRowHtml(r){
+  const t=subCopy(),en=dashboardLanguage==='en',s=r.subscription;
+  const feeStr=subscriptionCore.feeText(r.fee)+t.perMonth;
+  const sep='<span class=sub-sep aria-hidden=true> · </span>';
+  const unpricedHtml=r.unpricedTokens>0n
+    ?sep+'<span class=sub-meta>'+esc(t.unpriced(creditTokenText(r.unpricedTokens,en)))+'</span>'
+    :'';
+  if(r.status==='upcoming'){
+    return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=upcoming>'
+      +'<span class=sub-name>'+esc(s.name)+'</span>'
+      +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+      +sep+'<span class=sub-meta>'+esc(t.upcoming(s.startDate))+'</span>'
+      +'</div>';
+  }
+  const eqText=CostCore.moneyText(r.equivalent,'USD');
+  const multStr=subscriptionCore.multipleText(r.multiple.num,r.multiple.den);
+  const multHtml=r.paidBack
+    ?'<span class="sub-mult is-paid">'+esc(multStr)+'</span>'
+    :'<span class="sub-mult is-unpaid">'+esc(multStr+' '+t.unpaid)+'</span>';
+  const dailyStr=subscriptionCore.rationalMoneyText(r.dailyAvg.num,r.dailyAvg.den);
+  if(r.status==='ended'){
+    return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=ended data-sub-paid="'+String(r.paidBack)+'">'
+      +'<span class=sub-name>'+esc(s.name)+'</span>'
+      +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+      +sep+'<span class=sub-equiv>'+esc(t.endedApiEquiv(eqText))+'</span>'
+      +sep+multHtml
+      +sep+'<span class=sub-meta>'+esc(t.dailyAvg(dailyStr))+'</span>'
+      +sep+'<span class=sub-meta>'+esc(t.ended(s.endDate))+'</span>'
+      +unpricedHtml
+      +'</div>';
+  }
+  const projHtml=r.daysLeft>0
+    ?sep+'<span class=sub-meta>'+esc(t.projected(subscriptionCore.multipleText(r.projectedMultiple.num,r.projectedMultiple.den)))+'</span>'
+    :'';
+  return '<div class=sub-row role=listitem data-sub-id="'+esc(s.id)+'" data-sub-status=active data-sub-paid="'+String(r.paidBack)+'">'
+    +'<span class=sub-name>'+esc(s.name)+'</span>'
+    +sep+'<span class=sub-num>'+esc(feeStr)+'</span>'
+    +sep+'<span class=sub-equiv>'+esc(t.apiEquiv(eqText))+'</span>'
+    +sep+multHtml
+    +sep+'<span class=sub-meta>'+esc(t.dailyAvg(dailyStr))+'</span>'
+    +projHtml
+    +sep+'<span class=sub-meta>'+esc(t.daysLeft(r.daysLeft))+'</span>'
+    +unpricedHtml
+    +'</div>';
+}
+function renderSubscriptions(){
+  ensureSubscriptionDOM();
+  renderSubscriptionPop();
+  const panel=document.getElementById('sub-panel');if(!panel)return;
+  const t=subCopy();
+  const views=subscriptionComputedViews();
+  const notice=subscriptionStorageNotice();
+  const noticeHtml=notice?'<p class=sub-storage id=sub-storage role=status>'+esc(notice)+'</p>':'';
+  if(!views.length){
+    panel.classList.add('is-empty');
+    panel.removeAttribute('aria-labelledby');
+    panel.innerHTML='<div class=sub-empty-bar><button class=sub-text-btn id=sub-add-btn type=button>'+esc(t.addBtn)+'</button></div>'+noticeHtml;
+  }else{
+    panel.classList.remove('is-empty');
+    panel.setAttribute('aria-labelledby','sub-title');
+    panel.innerHTML='<div class=sub-head><h3 class=sub-title id=sub-title>'+esc(t.sectionTitle)+'</h3><button class=sub-text-btn id=sub-manage-btn type=button>'+esc(t.manageBtn)+'</button></div>'
+      +'<div class=sub-list role=list>'+views.map(subscriptionRowHtml).join('')+'</div>'
+      +'<p class=sub-note>'+esc(t.note)+'</p>'
+      +noticeHtml;
+  }
+  syncSubscriptionEditorText();
+}
+function renderSubscriptionModalList(){
+  const wrap=document.getElementById('sub-saved-wrap');
+  const list=document.getElementById('sub-saved-list');
+  const heading=document.getElementById('sub-saved-heading');
+  const newBtn=document.getElementById('sub-new-btn');
+  if(!wrap||!list)return;
+  const t=subCopy(),en=dashboardLanguage==='en';
+  const items=subscriptionConfig.subscriptions;
+  wrap.hidden=!items.length;
+  if(heading)heading.textContent=t.savedHeading(items.length);
+  if(newBtn){
+    newBtn.textContent=t.newBtn;
+    newBtn.hidden=!(subscriptionDraft&&subscriptionDraft.id);
+  }
+  if(!items.length){list.innerHTML='';return;}
+  list.innerHTML=items.map(s=>{
+    const fee=subscriptionCore.feeText(subscriptionCore.parseUsdAmount(s.monthlyFee).scaled)+t.perMonth;
+    const scope=s.sources.map(sourceDisplayName).join(en?', ':'、')+(s.prefixes.length?' · '+s.prefixes.join(', '):'');
+    const isEditing=subscriptionDraft&&subscriptionDraft.id===s.id;
+    const confirmHtml=subscriptionPendingDeleteId===s.id
+      ?'<div class=sub-delete-confirm role=region aria-label="'+esc(t.confirmDeleteBtn)+'"><span>'+esc(t.deletePrompt(s.name))+'</span><div class=sub-delete-confirm-actions><button class=sub-row-btn type=button data-sub-cancel-delete>'+esc(t.cancelDeleteBtn)+'</button><button class="sub-row-btn is-accent" type=button data-sub-confirm-delete="'+esc(s.id)+'">'+esc(t.confirmDeleteBtn)+'</button></div></div>'
+      :'';
+    return '<div class="sub-saved-item'+(isEditing?' is-editing':'')+'" data-sub-saved-id="'+esc(s.id)+'">'
+      +'<div class=sub-saved-main><span class=sub-saved-name>'+esc(s.name)+'</span><span class=sub-saved-meta>'+esc(fee+' · '+t.billingDayTag(s.billingDay)+' · '+scope)+'</span></div>'
+      +'<div class=sub-saved-actions><button class=sub-row-btn type=button data-sub-edit="'+esc(s.id)+'">'+esc(t.editBtn)+'</button><button class=sub-row-btn type=button data-sub-delete="'+esc(s.id)+'">'+esc(t.deleteBtn)+'</button></div>'
+      +confirmHtml
+      +'</div>';
+  }).join('');
+}
+function syncSubscriptionEditorText(){
+  const modal=document.getElementById('sub-modal');if(!modal)return;
+  const t=subCopy(),editing=!!(subscriptionDraft&&subscriptionDraft.id);
+  const set=(id,text)=>{const el=document.getElementById(id);if(el)el.textContent=text;};
+  set('sub-modal-title',editing?t.modalEditTitle:(subscriptionConfig.subscriptions.length?t.modalManageTitle:t.modalAddTitle));
+  set('sub-modal-note',t.modalNote);
+  set('sub-name-label',t.nameLabel);
+  set('sub-fee-label',t.feeLabel);
+  set('sub-billing-day-label',t.billingDayLabel);
+  set('sub-sources-label',t.sourcesLabel);
+  set('sub-prefixes-label',t.prefixesLabel);
+  set('sub-start-label',t.startLabel);
+  set('sub-end-label',t.endLabel);
+  set('sub-save',t.saveBtn);
+  set('sub-cancel',t.cancelBtn);
+  const x=document.getElementById('sub-x');if(x)x.setAttribute('aria-label',t.closeAria);
+  const nameIn=document.getElementById('sub-name');if(nameIn)nameIn.placeholder=t.namePlaceholder;
+  const feeIn=document.getElementById('sub-fee');if(feeIn)feeIn.placeholder=t.feePlaceholder;
+  const dayIn=document.getElementById('sub-billing-day');if(dayIn)dayIn.placeholder=t.billingDayPlaceholder;
+  const prefIn=document.getElementById('sub-prefixes');if(prefIn)prefIn.placeholder=t.prefixesPlaceholder;
+  renderSubscriptionModalList();
+}
+function populateSubscriptionForm(existing){
+  const today=subscriptionToday()||'2026-01-01';
+  const defaultDay=Math.min(28,Math.max(1,Number(today.slice(8,10))||1));
+  subscriptionDraft={id:existing?existing.id:null};
+  const nameIn=document.getElementById('sub-name');
+  const feeIn=document.getElementById('sub-fee');
+  const dayIn=document.getElementById('sub-billing-day');
+  const prefIn=document.getElementById('sub-prefixes');
+  const startIn=document.getElementById('sub-start');
+  const endIn=document.getElementById('sub-end');
+  const srcHost=document.getElementById('sub-sources-list');
+  const status=document.getElementById('sub-editor-status');
+  const sources=creditAvailableSources(existing?existing.sources:[]);
+  const checkedSet=new Set(existing?existing.sources:(sources.length===1?[sources[0]]:[]));
+  if(srcHost){
+    srcHost.innerHTML=sources.map(src=>'<label class=sub-src-opt><input type=checkbox name=sub-source value="'+esc(src)+'"'+(checkedSet.has(src)?' checked':'')+'><span>'+esc(sourceDisplayName(src))+'</span></label>').join('');
+  }
+  [nameIn,feeIn,dayIn,prefIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  if(nameIn)nameIn.value=existing?existing.name:'';
+  if(feeIn)feeIn.value=existing?existing.monthlyFee:'';
+  if(dayIn)dayIn.value=String(existing?existing.billingDay:defaultDay);
+  if(prefIn)prefIn.value=existing?existing.prefixes.join(', '):'';
+  if(startIn)startIn.value=existing?existing.startDate:today;
+  if(endIn)endIn.value=existing?existing.endDate:'';
+  if(status){status.textContent=subscriptionStorageNotice();status.classList.toggle('is-error',false);}
+  syncSubscriptionEditorText();
+}
+function openSubscriptionEditor(editId){
+  ensureSubscriptionDOM();
+  if(activeModal())return;
+  subscriptionPendingDeleteId=null;
+  const existing=editId?subscriptionConfig.subscriptions.find(s=>s.id===editId)||null:null;
+  populateSubscriptionForm(existing);
+  openModal(document.getElementById('sub-modal'),document.getElementById('sub-name'));
+}
+function closeSubscriptionEditor(){
+  subscriptionDraft=null;
+  subscriptionPendingDeleteId=null;
+  closeModal(document.getElementById('sub-modal'));
+}
+function saveSubscription(){
+  if(!subscriptionDraft)return;
+  const t=subCopy();
+  const status=document.getElementById('sub-editor-status');
+  const nameIn=document.getElementById('sub-name');
+  const feeIn=document.getElementById('sub-fee');
+  const dayIn=document.getElementById('sub-billing-day');
+  const prefIn=document.getElementById('sub-prefixes');
+  const startIn=document.getElementById('sub-start');
+  const endIn=document.getElementById('sub-end');
+  [nameIn,feeIn,dayIn,prefIn,startIn,endIn].forEach(el=>el&&el.removeAttribute('aria-invalid'));
+  const fail=(el,msg)=>{
+    if(el){el.setAttribute('aria-invalid','true');el.focus();}
+    if(status){status.textContent=msg;status.classList.add('is-error');}
+  };
+  const rawName=(nameIn?nameIn.value:'').replace(/[\u0000-\u001f\u007f]/g,'').trim();
+  if(!rawName||rawName.length>subscriptionCore.MAX_NAME_LEN){fail(nameIn,t.errName);return;}
+  const parsedFee=subscriptionCore.parseUsdAmount((feeIn?feeIn.value:'').trim());
+  if(!parsedFee.ok){fail(feeIn,t.errFee);return;}
+  const parsedDay=subscriptionCore.parseBillingDay((dayIn?dayIn.value:'').trim());
+  if(!parsedDay.ok){fail(dayIn,t.errBillingDay);return;}
+  const selectedSources=[...document.querySelectorAll('#sub-sources-list input[name=sub-source]:checked')].map(el=>el.value);
+  if(!selectedSources.length){
+    fail(document.querySelector('#sub-sources-list input[name=sub-source]'),t.errSources);
+    return;
+  }
+  const rawPrefText=prefIn?prefIn.value:'';
+  const rawPrefParts=rawPrefText.split(/[,，;\n]+/).map(s=>s.replace(/[\u0000-\u001f\u007f]/g,'').trim()).filter(Boolean);
+  if(rawPrefParts.some(p=>p.length>subscriptionCore.MAX_PREFIX_LEN)||rawPrefParts.length>subscriptionCore.MAX_PREFIXES){
+    fail(prefIn,t.errPrefixes);return;
+  }
+  const prefixes=subscriptionCore.parsePrefixesInput(rawPrefParts);
+  const startDate=(startIn?startIn.value:'').trim();
+  const endDate=(endIn?endIn.value:'').trim();
+  if(!isoDayValid(startDate)){fail(startIn,t.errStart);return;}
+  if(endDate&&!isoDayValid(endDate)){fail(endIn,t.errEnd);return;}
+  if(endDate&&endDate<startDate){fail(endIn,t.errEndOrder);return;}
+  const id=subscriptionDraft.id||('sub-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7));
+  const candidate={
+    id,
+    name:rawName,
+    monthlyFee:parsedFee.text,
+    billingDay:parsedDay.value,
+    sources:selectedSources,
+    prefixes,
+    startDate,
+    endDate
+  };
+  const nextSubs=subscriptionDraft.id
+    ?subscriptionConfig.subscriptions.map(s=>s.id===subscriptionDraft.id?candidate:s)
+    :[...subscriptionConfig.subscriptions,candidate];
+  const clean=subscriptionCore.sanitizeConfig({v:1,subscriptions:nextSubs});
+  if(!clean||JSON.stringify(clean).length>SUBSCRIPTIONS_MAX_JSON){
+    fail(null,t.errCap);
+    return;
+  }
+  subscriptionPendingDeleteId=null;
+  subscriptionPersistConfig(clean);
+  closeSubscriptionEditor();
+  toast(t.savedToast);
+}
+(function bindSubscriptions(){
+  ensureSubscriptionDOM();
+  renderSubscriptionPop();
+  document.getElementById('sub-panel')?.addEventListener('click',event=>{
+    if(event.target.closest('#sub-add-btn,#sub-manage-btn'))openSubscriptionEditor(null);
+  });
+  document.getElementById('subs-pop-manage')?.addEventListener('click',()=>{
+    const pop=document.getElementById('mods-pop');
+    if(pop)pop.classList.remove('open');
+    document.getElementById('mods-btn')?.setAttribute('aria-expanded','false');
+    openSubscriptionEditor(null);
+  });
+  document.getElementById('sub-save')?.addEventListener('click',saveSubscription);
+  for(const id of ['sub-x','sub-cancel'])document.getElementById(id)?.addEventListener('click',closeSubscriptionEditor);
+  document.getElementById('sub-new-btn')?.addEventListener('click',()=>{
+    subscriptionPendingDeleteId=null;
+    populateSubscriptionForm(null);
+    document.getElementById('sub-name')?.focus();
+  });
+  const modal=document.getElementById('sub-modal');
+  modal?.addEventListener('click',event=>{
+    if(event.target===modal){closeSubscriptionEditor();return;}
+    const editBtn=event.target.closest('[data-sub-edit]');
+    if(editBtn){
+      const target=subscriptionConfig.subscriptions.find(s=>s.id===editBtn.dataset.subEdit)||null;
+      if(target){subscriptionPendingDeleteId=null;populateSubscriptionForm(target);document.getElementById('sub-name')?.focus();}
+      return;
+    }
+    const delBtn=event.target.closest('[data-sub-delete]');
+    if(delBtn){subscriptionPendingDeleteId=delBtn.dataset.subDelete;renderSubscriptionModalList();return;}
+    const cancelDel=event.target.closest('[data-sub-cancel-delete]');
+    if(cancelDel){subscriptionPendingDeleteId=null;renderSubscriptionModalList();return;}
+    const confirmDel=event.target.closest('[data-sub-confirm-delete]');
+    if(confirmDel){
+      const targetId=confirmDel.dataset.subConfirmDelete;
+      subscriptionPendingDeleteId=null;
+      const next=subscriptionCore.sanitizeConfig({v:1,subscriptions:subscriptionConfig.subscriptions.filter(s=>s.id!==targetId)});
+      if(next){
+        if(subscriptionDraft&&subscriptionDraft.id===targetId)populateSubscriptionForm(null);
+        subscriptionPersistConfig(next);
+        syncSubscriptionEditorText();
+        toast(subCopy().deletedToast);
+      }
+    }
+  });
+  modal?.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSubscriptionEditor();}
+    else trapModalFocus(event,modal);
+  });
+})();
 function costComputeView(){
   // 日期 scope 在此外壳展开（gran/focusPeriod→day 集合），核心 compute 保持纯函数
+  const info=rangeInfo();
   const granRows=scopedGranRows();
   const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
-  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran).forEach(d=>days.add(d)));
-  return CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices});
+  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
+  const scope={days,models:effectiveActiveModelSet(),config:costPrices,catalog:DATA.pricing_catalog};
+  if(hasHiddenSources())scope.sources=visibleSourceSet();
+  return CostCore.compute(DATA.cost,scope);
 }
 function costView(){return memoDerived('cost|'+stateKey()+'|r'+costPriceRevision+'|'+costSnapshotTag(),costComputeView);}
+function rawCostComputeView(){
+  const info=rangeInfo();
+  const granRows=rawScopedGranRows();
+  const scopeRows=state.focusPeriod?granRows.filter(r=>r.period===state.focusPeriod):granRows;
+  const days=new Set();scopeRows.forEach(r=>periodScopeDays(r.period,state.gran,info).forEach(d=>days.add(d)));
+  return CostCore.compute(DATA.cost,{days,models:state.models,config:costPrices,catalog:DATA.pricing_catalog});
+}
 function costEntryStatus(e){
   if(e.hidden)return costT('隐藏 · 待定价','hidden · pending');
   return e.fullPriced?costT('已定价','priced'):costT('待定价','pending');
@@ -5351,7 +7366,7 @@ function costBarTitle(e,view){
     lines.push(costPartLabel(name)+': '+costGroup(e.partSums[c])+' tk × '+rate+' /M');
   });
   lines.push(costT('调用','calls')+': '+costGroup(e.calls)+' · '+costEntryStatus(e));
-  lines.push(e.reference?costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
+  lines.push(e.reference?(e.reference.fromCatalog?costT('公开价目表估算，非渠道实际扣费','Public catalog estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference)):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
   return lines.join('\n');
 }
 function costPendingItems(view){
@@ -5367,8 +7382,20 @@ function renderCostPagerInto(pager,page,pageCount,onStep,total){
   pager.innerHTML='<button type="button" class="ghostbtn" data-step="-1"'+(page===0?' disabled':'')+'>'+costT('上一页','Prev')+'</button><span class="pager-info">'+(page+1)+' / '+pageCount+totalText+'</span><button type="button" class="ghostbtn" data-step="1"'+(page>=pageCount-1?' disabled':'')+'>'+costT('下一页','Next')+'</button>';
   pager.querySelectorAll('button[data-step]').forEach(b=>b.addEventListener('click',()=>onStep(Number(b.dataset.step))));
 }
+function costCacheSavingsHtml(view){
+  const s=costCacheSavings(view);
+  if(!s.supported||s.pricedCount===0||s.savingsScaled<=0n)return '';
+  const copy=COST_CACHE_SAVINGS_COPY[dashboardLanguage==='en'?'en':'zh'];
+  const basis=s.referenceCount>0&&s.customCount>0?copy.basisMixed:s.referenceCount>0?copy.basisRef:copy.basisCustom;
+  const ex=s.excludedCount>0?copy.excluded(s.excludedCount):'';
+  const text=copy.prefix+costMoneyText(s.savingsScaled,s.currency)+copy.wrap(basis,ex);
+  const title=copy.formula(costGroup(s.pricedTokens),s.excludedCount,costGroup(s.excludedTokens));
+  return '<div class="cost-cache-savings" id="cost-cache-savings" title="'+esc(title)+'">'+esc(text)+'</div>';
+}
 function renderCostLedger(){
   renderBudget();
+  renderCredits();
+  renderSubscriptions();
   const host=document.getElementById('cost-body');if(!host)return;
   const button=document.getElementById('cost-price-btn'),details=document.getElementById('cost-details');
   const csvButton=document.getElementById('cost-csv-btn');
@@ -5402,16 +7429,19 @@ function renderCostLedger(){
   if(view.invalidRows>0)chips.push({text:costT('非法数据行','invalid rows')+': '+view.invalidRows});
   const pendingItems=view.pendingCount>0?costPendingItems(view):[];
   const pendingOpen=!!(costState.pendingOpen&&pendingItems.length);
-  const chipsHtml=chips.map(c=>c.pendingToggle?'<button type="button" class="cost-chip cost-chip-toggle" id="cost-pending-toggle" aria-expanded="'+String(pendingOpen)+'" aria-controls="cost-pending-list" title="'+esc(costT('点击展开或收起待定价模型列表','Click to expand or collapse pending pricing models'))+'">'+esc(c.text)+'</button>':'<span class="cost-chip">'+esc(c.text)+'</span>').join('');
+  const chipsHtml=chips.map(c=>c.pendingToggle?'<button type="button" class="cost-chip cost-chip-toggle" id="cost-pending-toggle" aria-expanded="'+String(pendingOpen)+'"'+(pendingOpen?' aria-controls="cost-pending-list"':'')+' title="'+esc(costT('点击展开或收起待定价模型列表','Click to expand or collapse pending pricing models'))+'">'+esc(c.text)+'</button>':'<span class="cost-chip">'+esc(c.text)+'</span>').join('');
   const pendingListHtml=pendingOpen?'<div class="cost-pending-list" id="cost-pending-list" role="region" aria-label="'+esc(costT('待定价模型列表','Models pending pricing'))+'"><div class="cost-pending-head">'+esc(costT('待定价模型明细（按 Token 量降序）','Models pending pricing (sorted by tokens)'))+'</div><ul>'+pendingItems.map(({entry,tokens})=>'<li><span class="cost-pending-model">'+esc(entry.model.model)+'</span> · <span class="cost-pending-source">'+esc(costSourceLabel(entry.model.source))+'</span> · <b class="cost-pending-tokens">'+costGroup(tokens)+' tokens</b></li>').join('')+'</ul></div>':'';
   const notice=costStorageNoticeText();
-  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div><div class="cost-chips">'+chipsHtml+'</div>'+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
+  const cacheSavingsHtml=costCacheSavingsHtml(view);
+  const pricingPromptHtml=view.pendingCount>0?(pricingIsLive()?'<div class="cost-pricing-prompt"><button type="button" class="pricing-fetch-btn" id="cost-ledger-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>'+(pricingFormatStateText()?'<span class="cost-ed-pricing-status" data-kind="'+esc(pricingRefreshState.kind)+'">'+esc(pricingFormatStateText())+'</span>':'')+'</div>':'<div class="cost-pricing-prompt"><span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span></div>'):'';
+  const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div>'+cacheSavingsHtml+'<div class="cost-chips">'+chipsHtml+'</div>'+pricingPromptHtml+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
   const bars=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
     const width=e.fullPriced&&view.maxCost>0n?Number(e.costScaled*10000n/view.maxCost)/100:0;
     const amount=e.fullPriced?esc(costMoneyText(e.costScaled,view.currency)):esc(costEntryStatus(e));
     const srcLabel=costSourceLabel(e.model.source);
-    return '<div class="cost-bar-row'+(e.fullPriced?'':' is-pending')+'" tabindex="0" role="img" title="'+esc(costBarTitle(e,view))+'"><span class="cost-bar-name"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-bar-model">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small></span><span class="cost-bar-track"><span class="cost-bar-fill" style="width:'+width.toFixed(2)+'%;background:'+color+'"></span></span><span class="cost-bar-amt">'+amount+'</span></div>';
+    const catBadge=e.fullPriced&&e.reference&&e.reference.fromCatalog?pricingCatalogBadgeHtml(e.reference):'';
+    return '<div class="cost-bar-row'+(e.fullPriced?'':' is-pending')+'" tabindex="0" role="img" title="'+esc(costBarTitle(e,view))+'"><span class="cost-bar-name"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-bar-model">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small>'+catBadge+'</span><span class="cost-bar-track"><span class="cost-bar-fill" style="width:'+width.toFixed(2)+'%;background:'+color+'"></span></span><span class="cost-bar-amt">'+amount+'</span></div>';
   }).join('');
   const barsHtml='<div class="cost-bars"><div class="cost-bars-head">'+costT('模型费用（每模型横条，固定 identity 色）','Model costs (bars use fixed identity colors)')+'</div>'+(view.entries.length?bars:'<div class="cost-empty-inline">'+costT('当前筛选下没有计价用量。','No priceable usage under the current filters.')+'</div>')+'<div class="dest-pager cost-pager" id="cost-pager"></div></div>';
   const referenceEnabled=costPrices.reference&&view.currency==='USD';
@@ -5424,14 +7454,17 @@ function renderCostLedger(){
   host.innerHTML='<div class="cost-hero-row">'+heroHtml+barsHtml+'</div>'+footHtml;
   const pendingToggle=document.getElementById('cost-pending-toggle');
   if(pendingToggle)pendingToggle.addEventListener('click',()=>{costState.pendingOpen=!costState.pendingOpen;renderCostLedger();document.getElementById('cost-pending-toggle')?.focus();});
+  const ledgerFetchBtn=document.getElementById('cost-ledger-fetch-btn');
+  if(ledgerFetchBtn)ledgerFetchBtn.addEventListener('click',()=>pricingFetchCatalog({force:true}));
   renderCostPagerInto(document.getElementById('cost-pager'),costState.page,pageCount,step=>{costState.page=Math.max(0,Math.min(costState.page+step,pageCount-1));renderCostLedger();},view.entries.length);
   const head=document.getElementById('cost-table-head'),bodyEl=document.getElementById('cost-table-body');
   if(head)head.innerHTML='<tr><th>'+costT('模型','Model')+'</th><th>'+costT('日志来源','source')+'</th>'+COST_PARTS.map(p=>'<th>'+costPartLabel(p)+'</th>').join('')+'<th>'+costT('调用','Calls')+'</th><th>'+costT('费用（更多小数）','Cost (more decimals)')+'</th><th>'+costT('状态','Status')+'</th></tr>';
   if(bodyEl)bodyEl.innerHTML=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
     const srcLabel=costSourceLabel(e.model.source);
+    const catBadge=e.fullPriced&&e.reference&&e.reference.fromCatalog?pricingCatalogBadgeHtml(e.reference):'';
     const parts=COST_PARTS.map((p,c)=>'<td class="num">'+(e.partSums[c]>0n?costGroup(e.partSums[c]):'—')+'</td>').join('');
-    return '<tr><td><span class="cost-table-model"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-table-model-name">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small></span></td><td>'+esc(srcLabel)+'</td>'+parts+'<td class="num">'+costGroup(e.calls)+'</td><td class="num">'+(e.fullPriced?esc(costMoneyText(e.costScaled,view.currency,true)):esc(costEntryStatus(e)))+'</td><td>'+esc(costEntryStatus(e))+'</td></tr>';
+    return '<tr><td><span class="cost-table-model"><i class="cost-dot" style="background:'+color+'"></i><span class="cost-table-model-name">'+esc(e.model.model)+'</span><small class="cost-source-tag">'+esc(srcLabel)+'</small>'+catBadge+'</span></td><td>'+esc(srcLabel)+'</td>'+parts+'<td class="num">'+costGroup(e.calls)+'</td><td class="num">'+(e.fullPriced?esc(costMoneyText(e.costScaled,view.currency,true)):esc(costEntryStatus(e)))+'</td><td>'+esc(costEntryStatus(e))+'</td></tr>';
   }).join('');
   const costDetails=document.getElementById('cost-details');
   if(costDetails){const summary=costDetails.querySelector('summary');
@@ -5441,7 +7474,7 @@ function renderCostLedger(){
    不含会话/标题/项目路径/备注；uncertain 不在 entries，由 summary 行汇总，不造完整总额 */
 const COST_CSV_COLUMNS=['row_type','granularity','period','source','model','source_label','currency','status','input_tokens','output_tokens','cache_read_tokens','cache_write_tokens','thoughts_tokens','input_rate','output_rate','cache_read_rate','cache_write_rate','thoughts_rate','estimated_cost','total_calls','unknown_calls','unknown_tokens','invalid_rows','total_incomplete','full_estimate','priced_subtotal'];
 function exportCostCSV(){
-  const info=rangeInfo(),view=costView(),gran=state.gran,period=state.focusPeriod||(info.since?info.since+'..'+info.until:'ALL');
+  const info=rangeInfo(),view=hasHiddenSources()?rawCostComputeView():costView(),gran=state.gran,period=state.focusPeriod||(info.since?info.since+'..'+info.until:'ALL');
   const rows=[COST_CSV_COLUMNS.slice()];
   const blanks=n=>Array(n).fill('');
   if(!view.supported){
@@ -5490,7 +7523,8 @@ function costDraftHasRates(){
 }
 /* 恢复官方参考：仅 draft 为 USD 且 reference 开、模型非 hidden、命中参考、该 source/model 存在用户覆盖（全空/显式零/仅备注均算）时可见 */
 function costDraftReferenceActive(){return !!costDraft&&costDraft.currency==='USD'&&costDraft.reference===true;}
-function costRestoreAvailable(m,key){return costDraftReferenceActive()&&!m.hidden&&costReferenceFor(m)&&Object.prototype.hasOwnProperty.call(costDraft.prices,key)?true:false;}
+function costEditorRefFor(m){return costReferenceFor(m)||CostCore.catalogFor(m,DATA.pricing_catalog);}
+function costRestoreAvailable(m,key){return costDraftReferenceActive()&&!m.hidden&&costEditorRefFor(m)&&Object.prototype.hasOwnProperty.call(costDraft.prices,key)?true:false;}
 function costRowModelByKey(key){const hit=costEditorModels().find(({m})=>costModelKey(m)===key);return hit?hit.m:null;}
 function costSelectorForKey(selector,key){return '#cost-editor-list '+selector+'[data-cost-key="'+(window.CSS&&CSS.escape?CSS.escape(key):key.replace(/"/g,'\\"'))+'"]';}
 function costFocusRowRate(key){
@@ -5512,18 +7546,23 @@ function renderCostEditorList(){
   list.innerHTML=slice.length?slice.map(({m})=>{
     const key=costModelKey(m);
     const entry=costDraft.prices[key]||{rates:['','','','',''],note:''};
-    const reference=costReferenceFor(m),effective=costEffectivePrice(m,costDraft);
+    const reference=costEditorRefFor(m),effective=costEffectivePrice(m,costDraft,DATA.pricing_catalog);
+    const hasCustom=Object.prototype.hasOwnProperty.call(costDraft.prices,key);
+    const isCatalogRef=!!(reference&&reference.fromCatalog);
     const canRestore=costRestoreAvailable(m,key);
-    const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(costT('恢复官方参考','Restore official reference'))+'</button>';
+    const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(isCatalogRef?costT('恢复公开价目表','Restore catalog price'):costT('恢复官方参考','Restore official reference'))+'</button>';
+    const suggestion=(!m.hidden&&!reference&&!hasCustom)?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+    const suggestBtn=suggestion?'<button type="button" class="ghostbtn cost-ed-suggest-btn" data-cost-suggest="'+esc(key)+'" data-cost-suggest-target="'+esc(suggestion.target)+'">'+esc(costT('套用相似价 ('+suggestion.target+')','Apply similar ('+suggestion.target+')'))+'</button>':'';
     const restoreConfirm=costPendingRestoreKey===key?'<div class="cost-confirm cost-ed-restore-confirm" role="group" aria-label="'+esc(costT('确认恢复官方参考','Confirm reference restore'))+'"><span>'+esc(costT('确认恢复官方参考？将删除该模型的手填单价与备注（仅此条，其他模型不变）；保存后生效，取消无损。','Restore the official reference? This deletes the custom rates and note for this model only; other models stay unchanged. Applies on save; cancelling is lossless.'))+'</span><div><button type="button" class="ghostbtn strong" data-cost-restore-ok="'+esc(key)+'">'+esc(costT('删除并恢复','Delete and restore'))+'</button> <button type="button" class="ghostbtn" data-cost-restore-cancel="'+esc(key)+'">'+esc(costT('取消','Cancel'))+'</button></div></div>':'';
-    const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(costT('只读官方参考（USD／M）','Read-only official reference (USD / M)')+' · '+costReferenceLabel(reference))+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
+    const refKindLabel=isCatalogRef?costT('只读公开价目表（USD／M）','Read-only public catalog (USD / M)'):costT('只读官方参考（USD／M）','Read-only official reference (USD / M)');
+    const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(refKindLabel+' · '+costReferenceLabel(reference))+(isCatalogRef?' '+pricingCatalogBadgeHtml(reference):'')+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
     const disabled=m.hidden?' disabled':'';
     const hint=m.hidden?'<div class="cost-ed-hint">'+costT('匿名快照隐藏了原始模型名，不能定价；只能显示为待定价。','The anonymized snapshot hides the original model name; it can only stay pending, never priced.')+'</div>':'';
     const inputs=COST_PARTS.map((p,c)=>{
       const value=entry.rates[c]||'',invalid=!costParseRate(value).ok;
       return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+costT('待定价','pending')+'"'+disabled+'></label>';
     }).join('');
-    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
+    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
   }).join(''):'<div class="cost-empty-inline">'+(costEditorQuery.trim()?costT('没有匹配的模型；可清除搜索查看全部。','No matching models; clear search to show all.'):costT('没有可配置的模型。','No configurable models.'))+'</div>';
   renderCostPagerInto(document.getElementById('cost-editor-pager'),costState.editorPage,pageCount,step=>{costState.editorPage=Math.max(0,Math.min(costState.editorPage+step,pageCount-1));renderCostEditorList();},models.length);
 }
@@ -5536,6 +7575,7 @@ function openCostEditor(){
   select.value=costDraft.currency;
   document.getElementById('cost-reference').checked=costDraft.reference&&costDraft.currency==='USD';
   document.getElementById('cost-currency-confirm').hidden=true;
+  pricingSyncToggleUi();
   renderCostEditorList();
   const status=document.getElementById('cost-editor-status');
   if(status)status.textContent=costStorageNoticeText();
@@ -5574,10 +7614,17 @@ function costSaveDraft(){
   const saved=costPersistConfig();
   costPriceRevision++;invalidateDerived();
   closeCostEditor();
-  if(lazyState.cost){
-    if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
-    else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
-  }
+  withRenderRangeScope(()=>{
+    if(lazyState.cost){
+      if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
+      else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
+    }
+    const dailyDetails=document.getElementById('daily-table-details');
+    if(dailyDetails&&dailyDetails.open)renderDailyTableContent();else{const dailyBody=document.getElementById('daily-tbody');if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';dailyTableRenderKey=null;}
+    renderBriefTipsNow();
+    renderHud();
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
   toast(saved?costT('单价已保存并生效。','Prices saved and applied.'):costT('保存失败：浏览器存储不可用或已满，本次配置仅内存生效。','Save failed: browser storage unavailable or full; the config applies in-memory only.'));
 }
 (function(){
@@ -5684,8 +7731,38 @@ function costSaveDraft(){
     input.setAttribute('aria-invalid',parsed.ok?'false':'true');
   });
   // 恢复官方参考：点击→行内 inline 确认（不叠加新 modal）；确认仅删该条 draft 覆盖，取消无损；期间保存受阻
+  const popSync=document.getElementById('pop-pricing-sync');
+  if(popSync)popSync.addEventListener('change',()=>{
+    pricingSyncSetEnabled(popSync.checked);
+    if(popSync.checked&&typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
+  const costSync=document.getElementById('cost-pricing-sync');
+  if(costSync)costSync.addEventListener('change',()=>{
+    pricingSyncSetEnabled(costSync.checked);
+    if(costSync.checked&&typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
+  const pricingBar=document.getElementById('cost-pricing-bar');
+  if(pricingBar)pricingBar.addEventListener('click',e=>{
+    const btn=e.target.closest('button[data-pricing-refresh]');
+    if(btn&&!btn.disabled)pricingFetchCatalog({force:true});
+  });
+  pricingSyncToggleUi();
   if(list)list.addEventListener('click',e=>{
     if(!costDraft)return;
+    const suggestBtn=e.target.closest('button[data-cost-suggest]');
+    if(suggestBtn){
+      const key=suggestBtn.dataset.costSuggest;
+      const m=costRowModelByKey(key);
+      const suggestion=m?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+      if(suggestion){
+        costDraft.prices[key]={rates:suggestion.rates.slice(),note:(costDraft.prices[key]&&costDraft.prices[key].note)||''};
+        renderCostEditorList();
+        costFocusRowRate(key);
+        const status=document.getElementById('cost-editor-status');
+        if(status)status.textContent=costT('已将相似模型 '+suggestion.target+' 的参考单价填入草稿；请核对后点击「保存并生效」。','Filled draft rates from similar model '+suggestion.target+'; review and click Save and apply.');
+      }
+      return;
+    }
     const restoreBtn=e.target.closest('button[data-cost-restore]');
     if(restoreBtn&&!restoreBtn.hidden){
       const key=restoreBtn.dataset.costRestore;
@@ -5721,6 +7798,7 @@ function costSaveDraft(){
   });
   // 语言切换后重渲染账本/编辑器，保证动态字符串即时双语
   new MutationObserver(()=>{
+    pricingSyncToggleUi();
     if(lazyState.cost&&(lazyState.cost.rendered||lazyState.cost.visible))renderLazy('cost',true);
     if(costDraft)renderCostEditorList();
   }).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
@@ -6108,9 +8186,11 @@ function renderBriefTips(en,o,tot,status){
   if(quotaTip)tips.unshift({amount:null,text:quotaTip});
   const taskTip=briefTaskTip(en);
   if(taskTip)tips.unshift({amount:null,text:taskTip});
-  const top=tips.slice(0,3);
+  const creditTips=typeof briefCreditTips==='function'?briefCreditTips(en):[];
+  for(let i=creditTips.length-1;i>=0;i--)tips.unshift(creditTips[i]);
+  const top=tips.slice(0,Math.max(3,creditTips.length));
   box.hidden=!top.length;
-  box.innerHTML=top.map(tip=>`<div class="brief-tip"><b class=tip-tag>${tip.amount!==null?(en?'can save ≈ ':'可省约 ')+briefMoney(tip.amount):(en?'watch':'关注')}</b>${esc(tip.text)}</div>`).join('');
+  box.innerHTML=top.map(tip=>`<div class="brief-tip"${tip.creditId?' data-credit-tip="'+esc(tip.creditId)+'"':''}><b class=tip-tag>${tip.amount!==null?(en?'can save ≈ ':'可省约 ')+briefMoney(tip.amount):(en?'watch':'关注')}</b>${esc(tip.text)}</div>`).join('');
 }
 
 function renderBriefTipsNow(){renderBriefTips(dashboardLanguage==='en',briefO(),briefTotals(briefO()||{}),(briefO()||{}).status);}
@@ -6122,32 +8202,58 @@ function digSections(){
 }
 function digRead(){try{return JSON.parse(localStorage.getItem(DIG_KEY)||'{}')||{};}catch(e){return{};}}
 function digWrite(store){try{localStorage.setItem(DIG_KEY,JSON.stringify(store));}catch(e){}}
+function setDeepAnalysisOpen(open,focusBack=false){
+  const deep=document.getElementById('deep-analysis-view');
+  const bento=document.getElementById('bento-view');
+  if(!deep||!bento)return;
+  const wasOpen=document.body.classList.contains('deep-mode');
+  document.body.classList.toggle('deep-mode',!!open);
+  deep.hidden=!open;
+  bento.hidden=!!open;
+  try{sessionStorage.setItem('tk-dig-v1',open?'1':'0');}catch(e){}
+  if(open&&!wasOpen){
+    try{renderInsights(true);}catch(e){}
+    if(typeof placeHud==='function')placeHud();
+    digSections().forEach(sec=>{
+      if(!sec.classList.contains('dig-collapsed')){
+        const name=sec.dataset&&sec.dataset.lazy;
+        if(name){lazyState[name]=Object.assign({},lazyState[name],{visible:true});if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);}
+      }
+    });
+  }else if(!open&&wasOpen){
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+    if(focusBack)document.getElementById('open-deep-analysis-btn')?.focus();
+  }
+}
 function digApply(id,collapsed){
   const sec=document.getElementById(id);if(!sec)return;
   sec.classList.toggle('dig-collapsed',collapsed);
+  const btn=sec.querySelector('.dig-h2 > .dig-toggle');
   const h2=sec.querySelector('.dig-h2');
-  if(h2){
+  if(btn){
+    btn.setAttribute('aria-expanded',collapsed?'false':'true');
+    const chev=btn.querySelector('.dig-chev');
+    if(chev)chev.textContent=collapsed?'▸':'▾';
+  }else if(h2){
     h2.setAttribute('aria-expanded',collapsed?'false':'true');
     const chev=h2.querySelector('.dig-chev');
     if(chev)chev.textContent=collapsed?'▸':'▾';
   }
 }
 function digRefreshSized(section){
-  // Sections that were display:none have no layout yet; charts sized from
-  // clientWidth (activity calendar, pace race, share stream) must re-render
-  // after the section becomes visible, otherwise they stay at their initial
-  // zero-width position.
   if(!section)return;
   const sized=['section-overview','section-daily-models','section-rhythm'];
   if(!sized.includes(section.id))return;
-  try{if(typeof renderInsights==='function')renderInsights();}catch(e){}
+  try{if(typeof renderInsights==='function')renderInsights(true);}catch(e){}
 }
 function digOpen(id){
+  setDeepAnalysisOpen(true);
   const sec=document.getElementById(id);
   if(sec&&sec.classList.contains('dig-collapsed')){
     const store=digRead();store[id]='open';digWrite(store);
     digApply(id,false);
-    // The lazy renderer reacts to visibility; nudge it so the section fills.
+  }
+  if(sec){
     const name=sec.dataset&&sec.dataset.lazy;
     if(name){lazyState[name]=Object.assign({},lazyState[name],{visible:true});if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);}
     digRefreshSized(sec);
@@ -6165,11 +8271,19 @@ function digToggle(id){
   }
 }
 function setDigAll(open){
+  if(open)setDeepAnalysisOpen(true);
   const store=digRead();
   digSections().forEach(sec=>{
     store[sec.id]=open?'open':'closed';
     digApply(sec.id,!open);
-    if(open)digRefreshSized(sec);
+    if(open){
+      const name=sec.dataset&&sec.dataset.lazy;
+      if(name&&(name==='badges'||name==='cost'||lazyState[name]?.visible)){
+        lazyState[name]=Object.assign({},lazyState[name],{visible:true});
+        if(lazyState[name].dirty||!lazyState[name].rendered)renderLazy(name,true);
+      }
+      digRefreshSized(sec);
+    }
   });
   digWrite(store);
 }
@@ -6181,16 +8295,27 @@ function initDigCollapse(){
     head.classList.add('dig-head-row');
     const h2=head.tagName==='H2'?head:head.querySelector('h2');
     if(!h2)return;
-    if(!h2.querySelector('.dig-chev')){
+    h2.classList.add('dig-h2');
+    h2.removeAttribute('role');
+    h2.removeAttribute('tabindex');
+    if(!h2.querySelector(':scope > .dig-toggle')){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='dig-toggle';
       const chev=document.createElement('span');
       chev.className='dig-chev';chev.setAttribute('aria-hidden','true');
-      h2.prepend(chev);
+      const label=document.createElement('span');
+      label.className='dig-label';
+      if(h2.hasAttribute('data-i18n-key')){
+        label.setAttribute('data-i18n-key',h2.getAttribute('data-i18n-key'));
+        h2.removeAttribute('data-i18n-key');
+      }
+      while(h2.firstChild){label.appendChild(h2.firstChild);}
+      btn.appendChild(chev);
+      btn.appendChild(label);
+      h2.appendChild(btn);
+      btn.addEventListener('click',()=>digToggle(sec.id));
     }
-    h2.classList.add('dig-h2');
-    h2.setAttribute('role','button');
-    h2.tabIndex=0;
-    h2.addEventListener('click',()=>digToggle(sec.id));
-    h2.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();digToggle(sec.id);}});
     const store=digRead();
     digApply(sec.id,store[sec.id]!=='open'); // default: collapsed
   });
@@ -6204,6 +8329,7 @@ document.getElementById('lang-btn').addEventListener('click',toggleLanguage);
 applyLanguage(dashboardLanguage,false);
 bindSignalLens();
 applyMods();
+renderSourceToggles();
 initLazyRendering();
-if(livePrepare){themeVisualsReady=true;applyLiveShell(true);}else{restoringView=true;restoreViewFromURL();invalidateDerived();renderFilters();renderCaliberNotes();render();syncAuxViewFromState();themeVisualsReady=true;restoringView=false;syncViewURL();}
+if(livePrepare){themeVisualsReady=true;applyLiveShell(true);}else{restoringView=true;restoreViewFromURL();let _deepSess=false;try{_deepSess=sessionStorage.getItem('tk-dig-v1')==='1';}catch(e){}if(_deepSess||/^#(section-|ach=)/.test(location.hash||''))setDeepAnalysisOpen(true);invalidateDerived();renderFilters();renderCaliberNotes();render();syncAuxViewFromState();themeVisualsReady=true;restoringView=false;syncViewURL();}
 initLiveDashboard();

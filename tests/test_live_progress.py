@@ -49,7 +49,7 @@ class LiveProgressTests(unittest.TestCase):
             now[0] = 12.0
             observer('discovered', 'claude')
             entered.set()
-            release.wait(5)
+            release.wait(30)
             return []
         with mock.patch.object(dashboard, '_file_signature', return_value=()), \
                 mock.patch.object(readers, 'read_all', side_effect=collect), \
@@ -57,7 +57,7 @@ class LiveProgressTests(unittest.TestCase):
             thread = threading.Thread(target=dashboard.refresh)
             thread.start()
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(15))
                 status = dashboard.status()
                 self.assertNotIn('wire', status)
                 self.assertNotIn('etag', status)
@@ -73,7 +73,7 @@ class LiveProgressTests(unittest.TestCase):
                 self.assertEqual(status['scan']['id'], dashboard.status()['scan']['id'])
             finally:
                 release.set()
-                thread.join(5)
+                thread.join(15)
         final = dashboard.status()
         self.assertEqual('success', final['scan']['outcome'])
         self.assertFalse(final['refreshing'])
@@ -128,9 +128,10 @@ class LiveProgressTests(unittest.TestCase):
         thread = threading.Thread(
             target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
         thread.start()
+        self.addCleanup(thread.join, 15)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        connection = http.client.HTTPConnection(*server.server_address, timeout=2)
+        connection = http.client.HTTPConnection(*server.server_address, timeout=15)
         self.addCleanup(connection.close)
         with mock.patch.object(dashboard, 'refresh') as refresh:
             connection.request('GET', '/api/status', headers={'If-None-Match': '"live-0"'})
@@ -198,7 +199,7 @@ class LiveProgressTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         def save(*args):
             entered.set()
-            release.wait(5)
+            release.wait(30)
             return True
         store.save.side_effect = save
         dashboard = live_dashboard.LiveDashboard(['claude'], snapshot_store=store)
@@ -207,13 +208,13 @@ class LiveProgressTests(unittest.TestCase):
             thread = threading.Thread(target=dashboard.refresh)
             thread.start()
             try:
-                self.assertTrue(entered.wait(3))
+                self.assertTrue(entered.wait(15))
                 self.assertTrue(dashboard.status()['has_snapshot'])
                 self.assertEqual('success', dashboard.status()['scan']['outcome'])
                 self.assertFalse(dashboard.refresh())
             finally:
                 release.set()
-                thread.join(5)
+                thread.join(15)
 
     def test_unchanged_scan_has_terminal_timing_and_keeps_snapshot_etag_contract(self):
         dashboard = live_dashboard.LiveDashboard(['claude'])

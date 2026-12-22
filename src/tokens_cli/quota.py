@@ -1,29 +1,66 @@
-"""Subscription quota snapshots and crash projections.
+"""Subscription quota snapshots, local limit events, and crash projections.
 
-Codex exposes official rate-limit snapshots. Claude exposes only rate-limit
-events, so its capacity is an explicitly labelled estimate built from direct
-Anthropic usage inside the five hours before each event. OpenCode has no quota
-signal. Only timestamps, quota fields, model names, and token totals leave the
-scanners; message bodies are never read.
+Signal priority by tool (local-first; tokens itself never sends network requests):
+- Claude Code: prefers official ``rate_limits`` cached by ``tokens line --stdin-session``
+  in ``claude-quota-v1.json`` (mode 0600); falls back to an explicitly labelled
+  5-hour capacity estimate from Anthropic-direct usage and 429 events only when
+  no official cache is present.
+- Codex: reads official ``rate_limits`` snapshots from local session JSONL logs.
+- Antigravity: optionally runs ``agy usage`` (timeout <= 3s, 5-min cache, skipped
+  if ``agy`` is not on PATH, disabled via ``TOKENS_QUOTA_DISABLE_CLI=1``);
+  Antigravity Desktop stores no local quota file on disk.
+- OpenCode: reads structured 429 / limit-hit events from ``opencode.db``
+  (read-only) when present; reports no local percentage because quotas depend on
+  the upstream provider.
+- Gemini CLI: reports no local quota signal (Gemini CLI queries daily quota in
+  memory for interactive ``/stats`` and does not persist it to disk).
+
+Only timestamps, quota metadata, provider/group labels, model names, and token
+totals leave the scanners; message bodies, paths, and session IDs are never read.
 """
 import json
+import math
 import os
+import re
+import shutil
+import sqlite3
 import statistics
+import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
+from urllib.parse import quote
 
-from . import codex_usage, config, readers, sources as source_registry
+from . import config, quota_official, readers, codex_usage, line as line_module, sources as source_registry
 
 DEFAULT_SOURCES = tuple(source.name for source in source_registry.SOURCES
                         if source.quota_supported)
 CLAUDE_WINDOW_SECONDS = 5 * 60 * 60
-WEEK_WINDOW_MINUTES = 10080
-SHORT_WINDOW_MINUTES = 300
+DAILY_WINDOW_MINUTES = 1440
+WEEK_WINDOW_MINUTES = quota_official.WEEK_WINDOW_MINUTES
+SHORT_WINDOW_MINUTES = quota_official.SHORT_WINDOW_MINUTES
 VELOCITY_WINDOW_SECONDS = 60 * 60
 MIN_VELOCITY_SPAN_SECONDS = 5 * 60
 MIN_WINDOW_AGE_SECONDS = 15 * 60
 RECENT_EVENTS = 5
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2
+
+CLAUDE_OFFICIAL_WINDOWS = quota_official.CLAUDE_OFFICIAL_WINDOWS
+
+DISABLE_CLI_ENV = "TOKENS_QUOTA_DISABLE_CLI"
+ANTIGRAVITY_CLI_TIMEOUT = 3.0
+ANTIGRAVITY_CLI_CACHE_TTL = 300.0
+ANTIGRAVITY_CACHE_NAME = "antigravity-quota-v1.json"
+ANTIGRAVITY_CACHE_SCHEMA = 1
+
+_SOURCE_ORDER = ("claude", "codex", "antigravity", "gemini", "opencode")
+_SOURCE_LABELS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "gemini": "Gemini CLI",
+    "opencode": "OpenCode",
+}
 
 
 # ---------- time and value parsing ----------
@@ -33,10 +70,15 @@ def _epoch(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
         return float(value)
     if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return None
         if parsed.tzinfo is None:
@@ -47,6 +89,8 @@ def _epoch(value):
 
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
         return None
     return float(value)
 
@@ -63,10 +107,37 @@ def _iso(epoch):
     return None if epoch is None else _local(epoch).isoformat()
 
 
+def _cli_disabled():
+    raw = os.environ.get(DISABLE_CLI_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _atomic_write_json(path, payload, prefix=".quota-"):
+    temporary = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=prefix, dir=os.path.dirname(path))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        if os.name == "posix":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
 # ---------- file scanning ----------
 
 def _cache_path():
     return os.path.join(config.CACHE_DIR, "quota-v1.json")
+
+
+def _antigravity_cache_path():
+    return os.path.join(config.CACHE_DIR, ANTIGRAVITY_CACHE_NAME)
 
 
 def _prefiltered_lines(path, needle):
@@ -94,10 +165,10 @@ def _scan_claude_file(path):
         at = _epoch(obj.get("timestamp"))
         if at is None:
             continue
-        quota = obj.get("quotaLimits") if isinstance(obj.get("quotaLimits"), dict) else {}
+        quota_obj = obj.get("quotaLimits") if isinstance(obj.get("quotaLimits"), dict) else {}
         params = obj.get("apiErrorParams") if isinstance(obj.get("apiErrorParams"), dict) else {}
         info = params.get("rate_limit_info") if isinstance(params.get("rate_limit_info"), dict) else {}
-        source = quota or info
+        source = quota_obj or info
         limit_type = _text(source.get("rateLimitType")) or _text(info.get("rateLimitType"))
         status = _text(source.get("status")) or _text(info.get("status"))
         resets_at = _epoch(source.get("resetsAt"))
@@ -153,9 +224,450 @@ def _scan_codex_file(path):
     return snapshots
 
 
-def _valid_cache_entry(entry, size, mtime_ns, kind):
+def _connect_sqlite_ro(path):
+    uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
+    try:
+        return sqlite3.connect(uri, uri=True, timeout=2)
+    except sqlite3.Error:
+        return sqlite3.connect(uri + "&immutable=1", uri=True, timeout=2)
+
+
+def _is_opencode_limit_error(err):
+    if not isinstance(err, dict):
+        return False
+    status = err.get("status")
+    status_code = err.get("statusCode")
+    data = err.get("data") if isinstance(err.get("data"), dict) else {}
+    if status == 429 or status_code == 429 or data.get("statusCode") == 429:
+        return True
+    err_type = (_text(err.get("type")) or _text(err.get("name")) or "").lower()
+    if err_type in ("provider.go-limit", "rate_limit", "rate-limit",
+                    "rate_limit_error", "quota_exceeded"):
+        return True
+    if err_type.endswith("-limit") or err_type.endswith("_limit"):
+        return True
+    return False
+
+
+def _scan_opencode_db(path):
+    """Read structured 429 / limit-hit events from OpenCode SQLite (read-only)."""
+    if not path or not os.path.isfile(path):
+        return []
+    events = []
+    con = None
+    try:
+        con = _connect_sqlite_ro(path)
+        tables = {
+            row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('session_message', 'message')"
+            )
+        }
+        table = "session_message" if "session_message" in tables else (
+            "message" if "message" in tables else None
+        )
+        if table is None:
+            return []
+        cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+        if "data" not in cols:
+            return []
+        ts_expr = "time_created" if "time_created" in cols else "NULL"
+        query = f"SELECT {ts_expr}, data FROM {table} WHERE data LIKE '%\"error\"%'"
+        for raw_ts, raw_data in con.execute(query):
+            if not isinstance(raw_data, str):
+                continue
+            try:
+                obj = json.loads(raw_data)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            err = obj.get("error")
+            if not _is_opencode_limit_error(err):
+                continue
+            ts_val = _number(raw_ts)
+            if ts_val is None and isinstance(obj.get("time"), dict):
+                ts_val = _number(obj["time"].get("created"))
+            if ts_val is None:
+                continue
+            at = ts_val / 1000.0 if ts_val > 1e11 else ts_val
+            retry_ms = _number(err.get("retryAfterMs"))
+            if retry_ms is None and isinstance(err.get("data"), dict):
+                retry_ms = _number(err["data"].get("retryAfterMs"))
+            resets_at = (at + retry_ms / 1000.0) if (retry_ms is not None and retry_ms > 0) else None
+            err_type = _text(err.get("type")) or _text(err.get("name")) or "rate_limit"
+            model_obj = obj.get("model") if isinstance(obj.get("model"), dict) else {}
+            provider = _text(model_obj.get("providerID")) or _text(obj.get("providerID"))
+            events.append({
+                "at": at,
+                "type": err_type,
+                "provider": provider,
+                "resets_at": resets_at,
+            })
+    except (sqlite3.Error, OSError):
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    return events
+
+
+def load_claude_official_cache(cache_dir=None):
+    """Load official Claude rate_limits cached by ``tokens line --stdin-session``."""
+    path = line_module.claude_quota_cache_path(cache_dir=cache_dir or config.CACHE_DIR)
+    return quota_official.load_claude_official_cache(path)
+
+
+# ---------- Antigravity optional CLI (`agy usage`) ----------
+
+def _normalize_window_name(raw_window, fallback_text=""):
+    text = f"{raw_window or ''} {fallback_text or ''}".strip().lower()
+    if any(token in text for token in ("5h", "5-hour", "5 hour", "five_hour", "five hour", "300m")):
+        return "5h", SHORT_WINDOW_MINUTES
+    if any(token in text for token in ("week", "weekly", "7d", "7-day", "seven_day")):
+        return "week", WEEK_WINDOW_MINUTES
+    if any(token in text for token in ("daily", "day", "24h", "1d")):
+        return "daily", DAILY_WINDOW_MINUTES
+    match = re.search(r"\b(\d+)\s*(h|hr|hour|hours|d|day|days|m|min)\b", text)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        if amount > 0:
+            if unit.startswith("d"):
+                minutes = amount * 1440
+            elif unit.startswith("h"):
+                minutes = amount * 60
+            else:
+                minutes = amount
+            return window_label(minutes), minutes
+    return None, None
+
+
+def _extract_agy_used_percent(bucket):
+    for key in ("used_percentage", "usedPercentage", "used_percent", "usedPercent"):
+        val = _number(bucket.get(key))
+        if val is not None and val >= 0:
+            return round(min(100.0, val), 2)
+    for key in ("remainingFraction", "remaining_fraction"):
+        frac = _number(bucket.get(key))
+        if frac is not None and 0.0 <= frac <= 1.0:
+            return round(max(0.0, min(100.0, (1.0 - frac) * 100.0)), 2)
+    for key in ("remainingPercentage", "remaining_percentage", "remainingPercent", "remaining_percent"):
+        rem = _number(bucket.get(key))
+        if rem is not None and 0.0 <= rem <= 100.0:
+            return round(max(0.0, min(100.0, 100.0 - rem)), 2)
+    return None
+
+
+def _parse_agy_json(obj, now_ts):
+    windows = []
+    if not isinstance(obj, dict):
+        return windows
+
+    def add_bucket(group_name, bucket):
+        if not isinstance(bucket, dict):
+            return
+        used = _extract_agy_used_percent(bucket)
+        if used is None:
+            return
+        win_name, win_minutes = _normalize_window_name(
+            bucket.get("window") or bucket.get("windowType"),
+            f"{bucket.get('displayName') or ''} {bucket.get('bucketId') or ''}",
+        )
+        resets_raw = (bucket.get("resetTime") or bucket.get("resets_at")
+                      or bucket.get("resetsAt") or bucket.get("reset_time"))
+        resets_at = _epoch(resets_raw)
+        expired = resets_at is not None and resets_at <= now_ts
+        group = (group_name
+                 or _text(bucket.get("group"))
+                 or _text(bucket.get("modelId"))
+                 or _text(bucket.get("model"))
+                 or _text(bucket.get("bucketId")))
+        windows.append({
+            "group": group,
+            "window": win_name,
+            "window_minutes": win_minutes,
+            "status": "expired" if expired else "current",
+            "used_percent": None if expired else used,
+            "resets_at": _iso(resets_at),
+            "observed_at": _iso(now_ts),
+            "signal": "official",
+        })
+
+    groups = obj.get("groups")
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            gname = (_text(group.get("displayName"))
+                     or _text(group.get("name"))
+                     or _text(group.get("id")))
+            for bucket in group.get("buckets") or ():
+                add_bucket(gname, bucket)
+
+    for list_key in ("buckets", "models", "quotas"):
+        items = obj.get(list_key)
+        if isinstance(items, list):
+            for bucket in items:
+                add_bucket(None, bucket)
+
+    return windows
+
+
+_AGY_TEXT_PCT_RE = re.compile(
+    r"(?P<pct>\d+(?:\.\d+)?)\s*%\s*(?P<dir>used|remaining|left)?",
+    re.IGNORECASE,
+)
+_AGY_TEXT_ISO_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+
+
+def _parse_agy_text(text, now_ts):
+    windows = []
+    current_group = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        pct_match = _AGY_TEXT_PCT_RE.search(line)
+        win_name, win_minutes = _normalize_window_name(line)
+        if pct_match is None and win_name is None:
+            if len(line) <= 80 and not line.startswith(("-", "─", "=")):
+                current_group = line.rstrip(":")
+            continue
+        if pct_match is None:
+            continue
+        pct_val = _number(float(pct_match.group("pct")))
+        if pct_val is None or pct_val < 0 or pct_val > 100:
+            continue
+        direction = (pct_match.group("dir") or "").lower()
+        if direction in ("remaining", "left") or ("remaining" in line.lower() and "used" not in line.lower()):
+            used = round(max(0.0, min(100.0, 100.0 - pct_val)), 2)
+        else:
+            used = round(max(0.0, min(100.0, pct_val)), 2)
+        iso_match = _AGY_TEXT_ISO_RE.search(line)
+        resets_at = _epoch(iso_match.group(0)) if iso_match else None
+        expired = resets_at is not None and resets_at <= now_ts
+        windows.append({
+            "group": current_group,
+            "window": win_name,
+            "window_minutes": win_minutes,
+            "status": "expired" if expired else "current",
+            "used_percent": None if expired else used,
+            "resets_at": _iso(resets_at),
+            "observed_at": _iso(now_ts),
+            "signal": "official",
+        })
+    return windows
+
+
+def parse_agy_usage(stdout, now):
+    """Parse ``agy usage --json`` or plain-text ``agy usage`` output."""
+    if not isinstance(stdout, str) or not stdout.strip():
+        return []
+    now_ts = now.timestamp()
+    stripped = stdout.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            obj = json.loads(stripped)
+        except (TypeError, ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict):
+            parsed = _parse_agy_json(obj, now_ts)
+            if parsed:
+                return parsed
+        elif isinstance(obj, list):
+            parsed = _parse_agy_json({"buckets": obj}, now_ts)
+            if parsed:
+                return parsed
+    return _parse_agy_text(stripped, now_ts)
+
+
+def _load_antigravity_cache(now):
+    path = _antigravity_cache_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, TypeError, ValueError, RecursionError):
+        return None
+    if (not isinstance(payload, dict)
+            or payload.get("v") != ANTIGRAVITY_CACHE_SCHEMA
+            or not isinstance(payload.get("windows"), list)):
+        return None
+    observed_at = _epoch(payload.get("observed_at"))
+    now_ts = now.timestamp()
+    if observed_at is None or now_ts - observed_at < 0 or now_ts - observed_at >= ANTIGRAVITY_CLI_CACHE_TTL:
+        return None
+    windows = []
+    for row in payload["windows"]:
+        if not isinstance(row, dict):
+            continue
+        used = _number(row.get("used_percent"))
+        resets_at = _epoch(row.get("resets_at"))
+        expired = resets_at is not None and resets_at <= now_ts
+        if not expired and (used is None or used < 0 or used > 100.0):
+            continue
+        raw_minutes = row.get("window_minutes")
+        win_minutes = (raw_minutes
+                       if (not isinstance(raw_minutes, bool)
+                           and isinstance(raw_minutes, int)
+                           and raw_minutes > 0)
+                       else None)
+        windows.append({
+            "group": _text(row.get("group")),
+            "window": _text(row.get("window")),
+            "window_minutes": win_minutes,
+            "status": "expired" if expired else "current",
+            "used_percent": None if expired else used,
+            "resets_at": _iso(resets_at),
+            "observed_at": _iso(observed_at),
+            "signal": "official",
+        })
+    if not windows:
+        return None
+    return {
+        "kind": "official",
+        "available": True,
+        "reason": None,
+        "windows": windows,
+        "observed_at": _iso(observed_at),
+        "cached": True,
+    }
+
+
+def _save_antigravity_cache(windows, observed_ts):
+    compact = [{
+        "group": row.get("group"),
+        "window": row.get("window"),
+        "window_minutes": row.get("window_minutes"),
+        "used_percent": row.get("used_percent"),
+        "resets_at": _epoch(row.get("resets_at")),
+    } for row in windows]
+    _atomic_write_json(
+        _antigravity_cache_path(),
+        {"v": ANTIGRAVITY_CACHE_SCHEMA, "observed_at": observed_ts, "windows": compact},
+        prefix=".agy-quota-",
+    )
+
+
+def collect_antigravity_quota(now, use_cache=True, save_cache=True):
+    """Query local ``agy usage`` CLI if installed and enabled, with <=3s timeout and cache."""
+    if _cli_disabled():
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "external_cli_disabled",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }
+    if use_cache:
+        cached = _load_antigravity_cache(now)
+        if cached is not None:
+            return cached
+    agy_path = shutil.which("agy")
+    if not agy_path:
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "agy_cli_not_found",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }
+    deadline = time.monotonic() + ANTIGRAVITY_CLI_TIMEOUT
+    try:
+        proc = subprocess.run(
+            [agy_path, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=ANTIGRAVITY_CLI_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "agy_cli_timeout",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }
+    except OSError:
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "agy_cli_error",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }
+
+    windows = parse_agy_usage(proc.stdout or "", now) if proc.returncode == 0 else []
+    if not windows and proc.returncode != 0:
+        err_low = (proc.stderr or "").lower()
+        remaining = deadline - time.monotonic()
+        if remaining > 0.2 and ("unknown" in err_low or "unrecognized" in err_low) and "--json" in err_low:
+            try:
+                proc2 = subprocess.run(
+                    [agy_path, "usage"],
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "kind": "none",
+                    "available": False,
+                    "reason": "agy_cli_timeout",
+                    "windows": [],
+                    "observed_at": None,
+                    "cached": False,
+                }
+            except OSError:
+                return {
+                    "kind": "none",
+                    "available": False,
+                    "reason": "agy_cli_error",
+                    "windows": [],
+                    "observed_at": None,
+                    "cached": False,
+                }
+            windows = parse_agy_usage(proc2.stdout or "", now) if proc2.returncode == 0 else []
+
+    if not windows:
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "agy_cli_unavailable",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }
+    now_ts = now.timestamp()
+    if save_cache:
+        _save_antigravity_cache(windows, now_ts)
+    return {
+        "kind": "official",
+        "available": True,
+        "reason": None,
+        "windows": windows,
+        "observed_at": _iso(now_ts),
+        "cached": False,
+    }
+
+
+# ---------- scan cache ----------
+
+def _valid_cache_entry(entry, size, mtime_ns, kind, extra=None):
     return (isinstance(entry, dict) and entry.get("size") == size
             and entry.get("mtime_ns") == mtime_ns and entry.get("kind") == kind
+            and entry.get("extra") == extra
             and isinstance(entry.get("items"), list))
 
 
@@ -172,34 +684,34 @@ def _load_cache():
 
 
 def _save_cache(entries):
-    path = _cache_path()
-    temporary = None
+    _atomic_write_json(
+        _cache_path(),
+        {"v": CACHE_SCHEMA, "files": entries},
+        prefix=".quota-",
+    )
+
+
+def _wal_signature(db_path):
+    wal = db_path + "-wal"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".quota-", dir=os.path.dirname(path))
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"v": CACHE_SCHEMA, "files": entries}, handle,
-                      ensure_ascii=False, separators=(",", ":"))
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        st = os.stat(wal)
+        return [st.st_size, st.st_mtime_ns]
     except OSError:
-        if temporary:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+        return None
 
 
-def scan_rate_limits(sources, use_cache=True):
-    """Scan Claude/Codex files with a per-file cache keyed by size and mtime."""
+def scan_rate_limits(sources, use_cache=True, now=None):
+    """Scan local quota signals with a per-file cache keyed by size and mtime."""
     selected = set(sources)
+    now = now or datetime.now(config.TZ)
     claude_files = readers.SOURCES["claude"][0]() if "claude" in selected else []
     codex_files = codex_usage.discover() if "codex" in selected else []
     codex_files = [path for path in codex_files if path.endswith(".jsonl")]
+    opencode_db = config.OPENCODE_DB if ("opencode" in selected and os.path.isfile(config.OPENCODE_DB)) else None
 
     cache = _load_cache() if use_cache else {}
     entries = {}
-    claude_events, codex_snapshots = [], []
+    claude_events, codex_snapshots, opencode_events = [], [], []
     scanned = 0
     for kind, files, parser, sink in (
         ("claude", claude_files, _scan_claude_file, claude_events),
@@ -224,14 +736,50 @@ def scan_rate_limits(sources, use_cache=True):
                 "size": stat.st_size,
                 "mtime_ns": stat.st_mtime_ns,
                 "kind": kind,
+                "extra": None,
                 "items": items,
             }
             sink.extend(items)
-    if entries:
+
+    if opencode_db is not None:
+        try:
+            stat = os.stat(opencode_db)
+        except OSError:
+            stat = None
+        if stat is not None:
+            key = os.path.abspath(opencode_db)
+            extra = _wal_signature(opencode_db)
+            entry = cache.get(key)
+            if use_cache and _valid_cache_entry(entry, stat.st_size, stat.st_mtime_ns, "opencode", extra=extra):
+                items = entry["items"]
+            else:
+                items = _scan_opencode_db(opencode_db)
+                scanned += 1
+            entries[key] = {
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "kind": "opencode",
+                "extra": extra,
+                "items": items,
+            }
+            opencode_events.extend(items)
+
+    # A warm rescan rebuilds identical entries; rewriting the multi-megabyte
+    # cache then costs more than the whole scan.  Only write when a file was
+    # parsed or the file set changed (a removed file has to leave the cache).
+    if entries and (scanned or set(entries) != set(cache)):
         _save_cache(entries)
+
+    claude_official = load_claude_official_cache() if "claude" in selected else None
+    antigravity = (collect_antigravity_quota(now, use_cache=use_cache)
+                   if "antigravity" in selected else None)
+
     return {
         "claude_events": claude_events,
+        "claude_official": claude_official,
         "codex_snapshots": codex_snapshots,
+        "opencode_events": opencode_events,
+        "antigravity": antigravity,
         "claude_files": len(claude_files),
         "codex_files": len(codex_files),
         "parsed_files": scanned,
@@ -264,6 +812,8 @@ def direct_claude_records(records):
 def window_label(minutes):
     if minutes == SHORT_WINDOW_MINUTES:
         return "5h"
+    if minutes == DAILY_WINDOW_MINUTES:
+        return "daily"
     if minutes == WEEK_WINDOW_MINUTES:
         return "week"
     if minutes % 1440 == 0:
@@ -420,6 +970,41 @@ def _dedupe_events(events):
     return unique
 
 
+def _dedupe_opencode_events(events):
+    """Collapse rapid OpenCode 429 retries within 60s while preserving provider/reset."""
+    ordered = sorted(
+        (ev for ev in events if isinstance(ev, dict) and _number(ev.get("at")) is not None),
+        key=lambda row: row["at"],
+    )
+    merged = []
+    for ev in ordered:
+        at = float(ev["at"])
+        kind = ev.get("type")
+        provider = ev.get("provider")
+        resets_at = _epoch(ev.get("resets_at"))
+        if merged:
+            prev = merged[-1]
+            same_provider = (
+                not provider
+                or not prev.get("provider")
+                or prev.get("provider") == provider
+            )
+            if prev["type"] == kind and same_provider and at - prev["at"] < 60:
+                prev["at"] = at
+                if provider and not prev.get("provider"):
+                    prev["provider"] = provider
+                if resets_at is not None and prev.get("resets_at") is None:
+                    prev["resets_at"] = resets_at
+                continue
+        merged.append({
+            "at": at,
+            "type": kind,
+            "provider": provider,
+            "resets_at": resets_at,
+        })
+    return merged
+
+
 def _claude_windows(direct, until=None):
     """Split direct records into five-hour windows, starting at first record."""
     windows = []
@@ -562,7 +1147,11 @@ def _claude_current(direct, capacity, events, now_ts, basis):
     }
 
 
-def summarize_claude(events, direct, now):
+def summarize_claude_official(official_cache, now):
+    """Evaluate cached Claude statusLine official windows against ``now``."""
+    return quota_official.summarize_claude_official(official_cache, now, tz=config.TZ)
+
+def summarize_claude(events, direct, now, official_cache=None):
     now_ts = now.timestamp()
     events = _dedupe_events(events)
     samples, capacity = _claude_capacity(events, direct, now_ts)
@@ -573,17 +1162,251 @@ def summarize_claude(events, direct, now):
     current = _claude_current(direct, capacity_value, events, now_ts,
                               capacity["basis"])
     history = sorted(events, key=lambda event: event["at"], reverse=True)[:RECENT_EVENTS]
+    formatted_events = [{
+        "at": _iso(event["at"]),
+        "type": event.get("type"),
+        "status": event.get("status"),
+        "resets_at": _iso(event.get("resets_at")),
+    } for event in history]
+
+    official_windows = summarize_claude_official(official_cache, now)
+    if official_windows:
+        obs_epochs = [ep for ep in (_epoch(w.get("observed_at")) for w in official_windows) if ep is not None]
+        latest_obs = max(obs_epochs) if obs_epochs else _epoch(official_cache.get("observed_at"))
+        return {
+            "kind": "official",
+            "signal": "official",
+            "observed_at": _iso(latest_obs),
+            "windows": official_windows,
+            "samples": capacity,
+            "current": current,
+            "events": formatted_events,
+        }
+
     return {
         "kind": "estimate",
+        "signal": "estimate",
+        "observed_at": _iso(now_ts) if current is not None else None,
+        "windows": [],
         "samples": capacity,
         "current": current,
-        "events": [{
-            "at": _iso(event["at"]),
-            "type": event.get("type"),
-            "status": event.get("status"),
-            "resets_at": _iso(event.get("resets_at")),
-        } for event in history],
+        "events": formatted_events,
     }
+
+
+def summarize_opencode(events, now):
+    deduped = _dedupe_opencode_events(events or [])
+    if not deduped:
+        return {
+            "kind": "none",
+            "available": False,
+            "reason": "provider_dependent_no_local_quota",
+            "events": [],
+        }
+    recent = sorted(deduped, key=lambda ev: ev["at"], reverse=True)[:RECENT_EVENTS]
+    return {
+        "kind": "event",
+        "available": True,
+        "reason": "limit_events_only",
+        "events": [{
+            "at": _iso(ev["at"]),
+            "type": ev.get("type"),
+            "provider": ev.get("provider"),
+            "resets_at": _iso(ev.get("resets_at")),
+        } for ev in recent],
+    }
+
+
+def summarize_gemini():
+    return {
+        "kind": "none",
+        "available": False,
+        "reason": "no_local_quota_signal",
+        "windows": [],
+        "events": [],
+    }
+
+
+# ---------- unified entries ----------
+
+def _entry(source, *, group=None, window=None, window_minutes=None,
+           used_percent=None, resets_at=None, signal="none",
+           status="unavailable", observed_at=None, reason=None):
+    return {
+        "source": source,
+        "group": group,
+        "window": window,
+        "window_minutes": window_minutes,
+        "used_percent": used_percent,
+        "resets_at": resets_at,
+        "signal": signal,
+        "status": status,
+        "observed_at": observed_at,
+        "reason": reason,
+    }
+
+
+def build_entries(report, now):
+    """Build unified quota rows across all selected sources."""
+    now_ts = now.timestamp()
+    entries = []
+    selected = set(report.get("sources") or ())
+
+    for source in _SOURCE_ORDER:
+        if source not in selected:
+            continue
+
+        if source == "claude":
+            claude = report.get("claude") or {}
+            if claude.get("kind") == "official" and claude.get("windows"):
+                for win in claude["windows"]:
+                    entries.append(_entry(
+                        "claude",
+                        window=win.get("window"),
+                        window_minutes=win.get("window_minutes"),
+                        used_percent=win.get("used_percent"),
+                        resets_at=win.get("resets_at"),
+                        signal="official",
+                        status=win.get("status") or "current",
+                        observed_at=win.get("observed_at"),
+                        reason=win.get("expired_reason"),
+                    ))
+            elif claude.get("current"):
+                cur = claude["current"]
+                entries.append(_entry(
+                    "claude",
+                    window="5h",
+                    window_minutes=SHORT_WINDOW_MINUTES,
+                    used_percent=cur.get("estimated_percent"),
+                    resets_at=cur.get("end"),
+                    signal="estimate",
+                    status="hit" if cur.get("has_hit") else "current",
+                    observed_at=report.get("generated_at"),
+                    reason=(claude.get("samples") or {}).get("basis"),
+                ))
+            elif claude.get("events"):
+                latest = claude["events"][0]
+                reset_ep = _epoch(latest.get("resets_at"))
+                active = reset_ep is not None and reset_ep > now_ts
+                entries.append(_entry(
+                    "claude",
+                    window="5h" if latest.get("type") == "five_hour" else (
+                        "week" if latest.get("type") == "seven_day" else None
+                    ),
+                    window_minutes=(SHORT_WINDOW_MINUTES if latest.get("type") == "five_hour" else (
+                        WEEK_WINDOW_MINUTES if latest.get("type") == "seven_day" else None
+                    )),
+                    used_percent=None,
+                    resets_at=latest.get("resets_at"),
+                    signal="event",
+                    status="hit" if active else "expired",
+                    observed_at=latest.get("at"),
+                    reason="limit_events_only",
+                ))
+            else:
+                entries.append(_entry(
+                    "claude",
+                    signal="none",
+                    status="unavailable",
+                    reason="no_claude_quota_data",
+                ))
+
+        elif source == "codex":
+            codex = report.get("codex") or {}
+            plans = codex.get("plans") or []
+            added = False
+            for plan in plans:
+                plan_type = plan.get("plan_type")
+                for limit in plan.get("limits") or ():
+                    limit_label = limit.get("limit_name") or limit.get("limit_id")
+                    if limit_label in (None, "codex"):
+                        group = plan_type
+                    elif plan_type:
+                        group = f"{plan_type} · {limit_label}"
+                    else:
+                        group = limit_label
+                    for win in limit.get("windows") or ():
+                        added = True
+                        entries.append(_entry(
+                            "codex",
+                            group=group,
+                            window=win.get("window"),
+                            window_minutes=win.get("window_minutes"),
+                            used_percent=win.get("used_percent"),
+                            resets_at=win.get("resets_at"),
+                            signal="official",
+                            status=win.get("status") or "current",
+                            observed_at=win.get("observed_at"),
+                        ))
+            if not added:
+                entries.append(_entry(
+                    "codex",
+                    signal="none",
+                    status="unavailable",
+                    reason="no_snapshots",
+                ))
+
+        elif source == "antigravity":
+            agy = report.get("antigravity") or {}
+            windows = agy.get("windows") or []
+            if agy.get("kind") == "official" and windows:
+                for win in windows:
+                    entries.append(_entry(
+                        "antigravity",
+                        group=win.get("group"),
+                        window=win.get("window"),
+                        window_minutes=win.get("window_minutes"),
+                        used_percent=win.get("used_percent"),
+                        resets_at=win.get("resets_at"),
+                        signal="official",
+                        status=win.get("status") or "current",
+                        observed_at=win.get("observed_at") or agy.get("observed_at"),
+                    ))
+            else:
+                entries.append(_entry(
+                    "antigravity",
+                    signal="none",
+                    status="unavailable",
+                    reason=agy.get("reason") or "no_local_quota_signal",
+                ))
+
+        elif source == "gemini":
+            gem = report.get("gemini") or {}
+            entries.append(_entry(
+                "gemini",
+                signal="none",
+                status="unavailable",
+                reason=gem.get("reason") or "no_local_quota_signal",
+            ))
+
+        elif source == "opencode":
+            oc = report.get("opencode") or {}
+            oc_events = oc.get("events") or []
+            if oc.get("kind") == "event" and oc_events:
+                latest = oc_events[0]
+                reset_ep = _epoch(latest.get("resets_at"))
+                active = reset_ep is not None and reset_ep > now_ts
+                entries.append(_entry(
+                    "opencode",
+                    group=latest.get("provider"),
+                    window=None,
+                    window_minutes=None,
+                    used_percent=None,
+                    resets_at=latest.get("resets_at"),
+                    signal="event",
+                    status="hit" if active else "expired",
+                    observed_at=latest.get("at"),
+                    reason="limit_events_only",
+                ))
+            else:
+                entries.append(_entry(
+                    "opencode",
+                    signal="none",
+                    status="unavailable",
+                    reason=oc.get("reason") or "provider_dependent_no_local_quota",
+                ))
+
+    return entries
 
 
 # ---------- collection ----------
@@ -592,50 +1415,81 @@ def summarize_sources(sources, scan, records, now):
     """Summarise one rate-limit scan; used by the CLI and the dashboard.
 
     ``records`` are the already-collected reader records; only direct
-    Anthropic usage feeds the Claude estimate.  The return shape is the
-    unchanged ``tokens quota`` report (and ``--json``) contract.
+    Anthropic usage feeds the Claude fallback estimate.
     """
     selected = list(sources)
     direct = direct_claude_records(records)
 
-    return {
+    claude_official = scan.get("claude_official") if "claude" in selected else None
+    claude_block = {
+        "selected": "claude" in selected,
+        "files": scan.get("claude_files", 0),
+        **(summarize_claude(scan.get("claude_events") or [], direct, now,
+                            official_cache=claude_official)
+           if "claude" in selected else
+           {"kind": "estimate", "signal": "estimate", "observed_at": None,
+            "windows": [],
+            "samples": {"count": 0, "median": None, "min": None, "max": None,
+                        "safe_floor": None, "safe_windows": 0, "basis": "none"},
+            "current": None, "events": []}),
+    }
+
+    codex_snapshots = scan.get("codex_snapshots") or []
+    codex_block = {
+        "selected": "codex" in selected,
+        "kind": "official",
+        "snapshot_count": len(codex_snapshots),
+        "files": scan.get("codex_files", 0),
+        "plans": (summarize_codex(codex_snapshots, now)
+                  if "codex" in selected else []),
+    }
+
+    opencode_block = {
+        "selected": "opencode" in selected,
+        **(summarize_opencode(scan.get("opencode_events") or [], now)
+           if "opencode" in selected else
+           {"kind": "none", "available": False,
+            "reason": "provider_dependent_no_local_quota", "events": []}),
+    }
+
+    agy_scan = scan.get("antigravity") if isinstance(scan.get("antigravity"), dict) else None
+    antigravity_block = {
+        "selected": "antigravity" in selected,
+        **(agy_scan if ("antigravity" in selected and agy_scan is not None) else {
+            "kind": "none",
+            "available": False,
+            "reason": "no_local_quota_signal",
+            "windows": [],
+            "observed_at": None,
+            "cached": False,
+        }),
+    }
+
+    gemini_block = {
+        "selected": "gemini" in selected,
+        **summarize_gemini(),
+    }
+
+    report = {
         "generated_at": now.isoformat(),
         "timezone": config.timezone_name(),
         "sources": selected,
         "unsupported": sorted(set(selected) - set(DEFAULT_SOURCES)),
-        "codex": {
-            "selected": "codex" in selected,
-            "kind": "official",
-            "snapshot_count": len(scan["codex_snapshots"]),
-            "files": scan["codex_files"],
-            "plans": (summarize_codex(scan["codex_snapshots"], now)
-                      if "codex" in selected else []),
-        },
-        "claude": {
-            "selected": "claude" in selected,
-            "files": scan["claude_files"],
-            **(summarize_claude(scan["claude_events"], direct, now)
-               if "claude" in selected else
-               {"kind": "estimate", "samples": {"count": 0, "median": None,
-                                                "min": None, "max": None,
-                                                "safe_floor": None, "safe_windows": 0,
-                                                "basis": "none"},
-                "current": None, "events": []}),
-        },
-        "opencode": {
-            "selected": "opencode" in selected,
-            "kind": "none",
-            "available": False,
-            "reason": "no_official_quota_data",
-        },
-        "parsed_files": scan["parsed_files"],
+        "codex": codex_block,
+        "claude": claude_block,
+        "antigravity": antigravity_block,
+        "gemini": gemini_block,
+        "opencode": opencode_block,
+        "parsed_files": scan.get("parsed_files", 0),
     }
+    report["entries"] = build_entries(report, now)
+    return report
 
 
 def collect(sources=None, use_cache=True, now=None):
     selected = list(sources) if sources is not None else list(DEFAULT_SOURCES)
     now = now or datetime.now(config.TZ)
-    scan = scan_rate_limits(selected, use_cache=use_cache)
+    scan = scan_rate_limits(selected, use_cache=use_cache, now=now)
     claude_records = (readers.read_all(sources=["claude"], use_cache=use_cache)
                       if "claude" in selected else [])
     return summarize_sources(selected, scan, claude_records, now)
@@ -649,15 +1503,15 @@ DASHBOARD_FRESH_SECONDS = 7 * 86400
 def dashboard_snapshot(sources, scan, records, now):
     """Compact quota block for the dashboard HUD, or None when empty.
 
-    Reuses summarize_codex/summarize_claude, so statuses and projections are
-    exactly those of ``tokens quota``.  Only display fields are copied; no
-    paths, session ids, or message bodies enter the payload.
+    Reuses summarize_codex/summarize_claude/build_entries so statuses and
+    numbers match ``tokens quota``. Only display fields are copied; no paths,
+    session IDs, or message bodies enter the payload.
     """
     selected = set(sources)
+    now_ts = now.timestamp()
     codex = []
     if "codex" in selected:
-        now_ts = now.timestamp()
-        for plan in summarize_codex(scan["codex_snapshots"], now):
+        for plan in summarize_codex(scan.get("codex_snapshots") or [], now):
             for limit in plan["limits"]:
                 name = limit.get("limit_name") or limit.get("limit_id") or ""
                 for window in limit["windows"]:
@@ -677,31 +1531,89 @@ def dashboard_snapshot(sources, scan, records, now):
                         "projection": dict(window["projection"]),
                     })
     codex.sort(key=lambda row: (row["window_minutes"], row["limit"], row["plan"] or ""))
+
     claude = None
+    claude_summary = None
     if "claude" in selected:
-        summary = summarize_claude(scan["claude_events"],
-                                   direct_claude_records(records), now)
-        current = summary.get("current")
-        if current:
+        claude_summary = summarize_claude(
+            scan.get("claude_events") or [],
+            direct_claude_records(records),
+            now,
+            official_cache=scan.get("claude_official"),
+        )
+        if claude_summary["kind"] == "official" and claude_summary.get("windows"):
+            primary = next(
+                (w for w in claude_summary["windows"] if w.get("window_key") == "five_hour"),
+                claude_summary["windows"][0],
+            )
+            reset_ep = _epoch(primary.get("resets_at"))
+            win_mins = primary.get("window_minutes") or SHORT_WINDOW_MINUTES
+            start_iso = _iso(reset_ep - win_mins * 60) if reset_ep is not None else None
+            expired = primary.get("status") == "expired"
+            used = primary.get("used_percent")
+            has_hit = bool(used is not None and used >= 100)
+            if expired:
+                proj = {"status": "expired", "projected_at": None}
+            elif has_hit:
+                proj = {"status": "hit", "projected_at": now.isoformat()}
+            else:
+                proj = {"status": "insufficient", "projected_at": None}
             claude = {
-                "safe_windows": summary["samples"].get("safe_windows", 0),
-                "basis": summary["samples"].get("basis"),
-                "used_percent": current.get("estimated_percent"),
-                "capacity_tokens": current.get("capacity_tokens"),
-                "window_start": current.get("start"),
-                "window_end": current.get("end"),
-                "velocity_per_hour": current.get("velocity_per_hour"),
-                "has_hit": current.get("has_hit"),
-                "window_too_new": current.get("window_too_new"),
-                "projection": dict(current["projection"]),
+                "safe_windows": 0,
+                "basis": "official",
+                "used_percent": used,
+                "capacity_tokens": None,
+                "window_start": start_iso,
+                "window_end": primary.get("resets_at"),
+                "window_minutes": win_mins,
+                "observed_at": primary.get("observed_at"),
+                "status": primary.get("status"),
+                "velocity_per_hour": None,
+                "has_hit": has_hit,
+                "window_too_new": False,
+                "projection": proj,
             }
-    if not codex and claude is None:
+        else:
+            current = claude_summary.get("current")
+            if current:
+                claude = {
+                    "safe_windows": claude_summary["samples"].get("safe_windows", 0),
+                    "basis": claude_summary["samples"].get("basis"),
+                    "used_percent": current.get("estimated_percent"),
+                    "capacity_tokens": current.get("capacity_tokens"),
+                    "window_start": current.get("start"),
+                    "window_end": current.get("end"),
+                    "velocity_per_hour": current.get("velocity_per_hour"),
+                    "has_hit": current.get("has_hit"),
+                    "window_too_new": current.get("window_too_new"),
+                    "projection": dict(current["projection"]),
+                }
+
+    full_report = summarize_sources(
+        [s for s in _SOURCE_ORDER if s in selected],
+        scan,
+        records,
+        now,
+    )
+    entries = []
+    for item in full_report.get("entries") or ():
+        if item["source"] == "codex" and item["signal"] == "official":
+            obs = _epoch(item.get("observed_at"))
+            if obs is not None and now_ts - obs > DASHBOARD_FRESH_SECONDS:
+                continue
+        entries.append(dict(item))
+
+    has_signal = bool(codex) or claude is not None or any(
+        entry.get("signal") != "none" for entry in entries
+    )
+    if not has_signal:
         return None
     return {
         "generated_at": now.isoformat(),
         "timezone": config.timezone_name(),
         "codex": codex,
         "claude": claude,
+        "entries": entries,
     }
 
 
@@ -712,13 +1624,28 @@ _TEXT = {
         "title": "tokens quota",
         "timezone": "Timezone",
         "generated": "Generated",
+        "col_source": "Source",
+        "col_window": "Window",
+        "col_used": "Used %",
+        "col_reset": "Resets",
+        "col_signal": "Signal",
+        "col_sampled": "Sampled",
+        "signal_official": "official",
+        "signal_estimate": "estimate",
+        "signal_event": "limit event",
+        "signal_none": "no signal",
+        "status_expired_short": "expired",
         "codex": "Codex · {plan} (official)",
         "unknown_plan": "unknown",
         "window_5h": "5h window",
+        "window_daily": "daily window",
         "window_week": "week window",
         "window_other": "{window} window",
         "reset": "reset {time}",
+        "sampled": "sampled {time}",
         "expired": "window reset; waiting for a new snapshot",
+        "expired_official": "expired (reset {time}, sampled {sampled})",
+        "expired_official_no_reset": "expired (stale snapshot, sampled {sampled})",
         "no_snapshots": "no official rate-limit snapshots",
         "no_velocity": "velocity: insufficient data",
         "flat": "velocity not increasing",
@@ -727,9 +1654,11 @@ _TEXT = {
         "past_floor": "ℹ at this pace, passes the highest no-limit usage around {time} (not a predicted limit hit)",
         "insufficient_new": "insufficient data (window just started)",
         "reached": "already at 100%",
+        "claude_official": "Claude Code (official, via statusLine cache)",
         "claude": "Claude (estimate, based on {count} rate-limit windows)",
         "claude_floor": "Claude (estimate, capacity floor from {safe} safe windows)",
         "claude_none": "Claude (estimate): no rate-limit samples yet; cannot estimate",
+        "claude_official_hint": "tip: configure `tokens line --stdin-session` in ~/.claude/settings.json statusLine for official percentages",
         "current": "current 5h window {start} → {end}  direct tokens {used} / estimated capacity {capacity} ({low}–{high}) ≈ {percent}%",
         "current_floor": "current 5h window {start} → {end}  direct tokens {used} / capacity at least {capacity} (highest recorded safe window) ≈ {percent}% (hit samples are stale)",
         "current_no_capacity": "current 5h window {start} → {end}  direct tokens {used}",
@@ -740,20 +1669,44 @@ _TEXT = {
         "recent": "recent rate limits:",
         "recent_item": "  {at} {type} (reset {reset})",
         "recent_item_no_reset": "  {at} {type} (reset unknown)",
-        "opencode": "OpenCode: no official quota data",
-        "unsupported": "{source}: no quota data",
+        "antigravity_official": "Antigravity (official, via `agy usage`)",
+        "antigravity_official_cached": "Antigravity (official, cached `agy usage`)",
+        "antigravity_none_cli_missing": "Antigravity: no local quota signal (Antigravity Desktop writes no local quota file; `agy` CLI not found on PATH)",
+        "antigravity_none_cli_disabled": "Antigravity: no local quota signal (external CLI disabled via TOKENS_QUOTA_DISABLE_CLI)",
+        "antigravity_none_cli_timeout": "Antigravity: no local quota signal (`agy usage` timed out)",
+        "antigravity_none_cli_unavailable": "Antigravity: no local quota signal (`agy usage` returned no quota data)",
+        "antigravity_none_generic": "Antigravity: no local quota signal (Antigravity Desktop writes no local quota file)",
+        "gemini_none": "Gemini CLI: no local quota signal (Gemini CLI queries daily quota in memory only; nothing is written to disk)",
+        "opencode_events": "OpenCode (limit events only; quota depends on upstream provider)",
+        "opencode_none": "OpenCode: no local quota signal (quota depends on upstream provider; no local percentage or recent 429 events)",
+        "unsupported": "{source}: no local quota signal",
     },
     "zh": {
         "title": "tokens quota",
         "timezone": "时区",
         "generated": "生成于",
+        "col_source": "来源",
+        "col_window": "窗口",
+        "col_used": "已用 %",
+        "col_reset": "重置时间",
+        "col_signal": "数据来源",
+        "col_sampled": "采样时间",
+        "signal_official": "官方",
+        "signal_estimate": "估算",
+        "signal_event": "撞限事件",
+        "signal_none": "无信号",
+        "status_expired_short": "已过期",
         "codex": "Codex · {plan}（官方）",
         "unknown_plan": "未知",
         "window_5h": "5h 窗口",
+        "window_daily": "每日窗口",
         "window_week": "周窗口",
         "window_other": "{window} 窗口",
         "reset": "重置 {time}",
+        "sampled": "采样 {time}",
         "expired": "窗口已重置，等待新快照",
+        "expired_official": "已过期（重置 {time}，采样 {sampled}）",
+        "expired_official_no_reset": "已过期（快照过旧，采样 {sampled}）",
         "no_snapshots": "没有官方额度快照",
         "no_velocity": "速度：数据不足",
         "flat": "速度未增长",
@@ -762,9 +1715,11 @@ _TEXT = {
         "past_floor": "ℹ 按当前速度约 {time} 超过历史最高未撞线用量（不代表会撞线）",
         "insufficient_new": "数据不足（窗口刚开始）",
         "reached": "已达 100%",
+        "claude_official": "Claude Code（官方，来自 statusLine 缓存）",
         "claude": "Claude（估算，依据 {count} 个撞线窗口）",
         "claude_floor": "Claude（估算，容量下限来自 {safe} 个安全窗口）",
         "claude_none": "Claude（估算）：尚无撞线样本，无法估算",
+        "claude_official_hint": "提示：在 ~/.claude/settings.json 的 statusLine 中配置 `tokens line --stdin-session` 即可获取官方百分比",
         "current": "当前 5h 窗口 起 {start} → 止 {end}   直连 token {used} / 估算容量 {capacity}（{low}–{high}）≈ {percent}%",
         "current_floor": "当前 5h 窗口 起 {start} → 止 {end}   直连 token {used} / 容量至少 {capacity}（历史最高未撞线用量）≈ {percent}%（撞线样本已过时）",
         "current_no_capacity": "当前 5h 窗口 起 {start} → 止 {end}   直连 token {used}",
@@ -775,8 +1730,17 @@ _TEXT = {
         "recent": "最近撞线：",
         "recent_item": "  {at} {type}（重置 {reset}）",
         "recent_item_no_reset": "  {at} {type}（重置时间未知）",
-        "opencode": "OpenCode：无官方额度数据",
-        "unsupported": "{source}：无额度数据",
+        "antigravity_official": "Antigravity（官方，来自 `agy usage`）",
+        "antigravity_official_cached": "Antigravity（官方，来自缓存的 `agy usage`）",
+        "antigravity_none_cli_missing": "Antigravity：该工具没有本地额度信号（Antigravity 桌面版不落盘额度文件，且 PATH 中未找到 `agy` CLI）",
+        "antigravity_none_cli_disabled": "Antigravity：该工具没有本地额度信号（已通过 TOKENS_QUOTA_DISABLE_CLI 关闭外部 CLI 查询）",
+        "antigravity_none_cli_timeout": "Antigravity：该工具没有本地额度信号（`agy usage` 查询超时）",
+        "antigravity_none_cli_unavailable": "Antigravity：该工具没有本地额度信号（`agy usage` 未返回额度数据）",
+        "antigravity_none_generic": "Antigravity：该工具没有本地额度信号（Antigravity 桌面版不落盘额度文件）",
+        "gemini_none": "Gemini CLI：该工具没有本地额度信号（Gemini CLI 仅在交互会话内存查询每日额度，不写入本地文件）",
+        "opencode_events": "OpenCode（仅撞限事件，无官方百分比；额度取决于所用服务商）",
+        "opencode_none": "OpenCode：该工具没有本地额度信号（额度取决于所用服务商，本地无额度百分比或近期 429 撞限记录）",
+        "unsupported": "{source}：该工具没有本地额度信号",
     },
 }
 
@@ -820,12 +1784,50 @@ def _fmt_time(epoch, now, text):
     return value.strftime("%m-%d %H:%M")
 
 
-def _window_text(minutes, text):
-    if minutes == SHORT_WINDOW_MINUTES:
+def _window_text(minutes, text, window_name=None):
+    if minutes == SHORT_WINDOW_MINUTES or window_name == "5h":
         return text["window_5h"]
-    if minutes == WEEK_WINDOW_MINUTES:
+    if minutes == DAILY_WINDOW_MINUTES or window_name == "daily":
+        return text["window_daily"]
+    if minutes == WEEK_WINDOW_MINUTES or window_name == "week":
         return text["window_week"]
-    return text["window_other"].format(window=window_label(minutes))
+    if minutes is not None:
+        return text["window_other"].format(window=window_label(minutes))
+    if window_name:
+        return text["window_other"].format(window=window_name)
+    return "—"
+
+
+def _signal_text(signal, text):
+    return text.get(f"signal_{signal}", text["signal_none"])
+
+
+def _print_summary_table(entries, text, now):
+    if not entries:
+        return
+    print()
+    header = (
+        f"  {text['col_source']} | {text['col_window']} | {text['col_used']} | "
+        f"{text['col_reset']} | {text['col_signal']} | {text['col_sampled']}"
+    )
+    print(header)
+    for item in entries:
+        src_label = _SOURCE_LABELS.get(item.get("source"), str(item.get("source") or ""))
+        group = item.get("group")
+        if group:
+            src_label = f"{src_label} ({group})"
+        win_label = _window_text(item.get("window_minutes"), text, item.get("window"))
+        used = item.get("used_percent")
+        if item.get("status") == "expired" and item.get("signal") == "official":
+            used_text = text["status_expired_short"]
+        elif used is not None:
+            used_text = f"{_fmt_number(used)}%"
+        else:
+            used_text = "—"
+        reset_text = _fmt_time(_epoch(item.get("resets_at")), now, text)
+        sig_text = _signal_text(item.get("signal"), text)
+        sampled_text = _fmt_time(_epoch(item.get("observed_at")), now, text)
+        print(f"  {src_label} | {win_label} | {used_text} | {reset_text} | {sig_text} | {sampled_text}")
 
 
 def _print_codex(report, text, lang, now):
@@ -845,13 +1847,17 @@ def _print_codex(report, text, lang, now):
                 prefix += " "
             for window in limit["windows"]:
                 label_window = _window_text(window["window_minutes"], text)
+                sampled = _fmt_time(_epoch(window.get("observed_at")), now, text)
                 if window["status"] == "expired":
-                    print(f"  {prefix}{label_window}  {text['expired']}")
+                    print(f"  {prefix}{label_window}  {text['expired']}  {text['sampled'].format(time=sampled)}")
                     continue
                 used = window["used_percent"]
                 used_text = "—" if used is None else f"{_fmt_number(used)}%"
                 reset = _fmt_time(_epoch(window["resets_at"]), now, text)
-                line = f"  {prefix}{label_window}  {used_text}  {text['reset'].format(time=reset)}"
+                line = (
+                    f"  {prefix}{label_window}  {used_text}  "
+                    f"{text['reset'].format(time=reset)}  {text['sampled'].format(time=sampled)}"
+                )
                 velocity = window.get("velocity_per_hour")
                 if velocity is None:
                     line += f"  {text['no_velocity']}"
@@ -875,66 +1881,89 @@ def _print_codex(report, text, lang, now):
 def _print_claude(report, text, lang, now):
     claude = report["claude"]
     print()
-    samples = claude["samples"]
-    basis = samples.get("basis", "none")
-    if basis == "safe_floor":
-        print(text["claude_floor"].format(safe=samples.get("safe_windows", 0)))
-    elif samples["count"]:
-        print(text["claude"].format(count=samples["count"]))
-    else:
-        print(text["claude_none"])
-    current = claude.get("current")
-    if not current:
-        print(f"  {text['no_current']}")
-    else:
-        start = _fmt_time(_epoch(current["start"]), now, text)
-        end = _fmt_time(_epoch(current["end"]), now, text)
-        human = _human if lang == "zh" else _human_en
-        if current.get("capacity_tokens"):
-            if basis == "safe_floor":
-                print("  " + text["current_floor"].format(
-                    start=start, end=end, used=human(current["direct_tokens"]),
-                    capacity=human(current["capacity_tokens"]),
-                    percent=f"{current['estimated_percent']:.0f}",
-                ))
-            else:
-                print("  " + text["current"].format(
-                    start=start, end=end, used=human(current["direct_tokens"]),
-                    capacity=human(current["capacity_tokens"]),
-                    low=human(samples["min"]), high=human(samples["max"]),
-                    percent=f"{current['estimated_percent']:.0f}",
-                ))
-        else:
-            print("  " + text["current_no_capacity"].format(
-                start=start, end=end, used=human(current["direct_tokens"])))
-        velocity = current.get("velocity_per_hour")
-        projection = current["projection"]
-        if velocity is None:
-            print("  " + (text["insufficient_new"] if current.get("window_too_new")
-                          else text["no_velocity"]))
-            if projection["status"] == "hit":
-                print("  " + text["hit"].format(
-                    time=_fmt_time(_epoch(projection["projected_at"]), now, text)))
-            elif projection["status"] == "beyond_estimate":
-                print("  " + text["beyond_estimate"])
-        else:
-            line = "  " + text["claude_velocity"].format(rate=human(velocity))
-            if projection["status"] == "hit":
-                line += "  " + text["hit"].format(
-                    time=_fmt_time(_epoch(projection["projected_at"]), now, text))
-            elif projection["status"] == "safe":
-                line += "  " + text["safe"].format(
-                    time=_fmt_time(_epoch(projection["projected_at"]), now, text))
-            elif projection["status"] == "past_floor":
-                line += "  " + text["past_floor"].format(
-                    time=_fmt_time(_epoch(projection["projected_at"]), now, text))
-            elif projection["status"] == "flat":
-                line += "  " + text["flat"]
-            elif projection["status"] == "insufficient":
-                line += "  " + text["no_velocity"]
-            elif projection["status"] == "beyond_estimate":
-                line += "  " + text["beyond_estimate"]
+    if claude.get("kind") == "official" and claude.get("windows"):
+        print(text["claude_official"])
+        for win in claude["windows"]:
+            label_window = _window_text(win.get("window_minutes"), text, win.get("window"))
+            reset = _fmt_time(_epoch(win.get("resets_at")), now, text)
+            sampled = _fmt_time(_epoch(win.get("observed_at")), now, text)
+            if win.get("status") == "expired":
+                if win.get("resets_at"):
+                    print(f"  {label_window}  " + text["expired_official"].format(time=reset, sampled=sampled))
+                else:
+                    print(f"  {label_window}  " + text["expired_official_no_reset"].format(sampled=sampled))
+                continue
+            used = win.get("used_percent")
+            used_text = "—" if used is None else f"{_fmt_number(used)}%"
+            line = (
+                f"  {label_window}  {used_text}  "
+                f"{text['reset'].format(time=reset)}  {text['sampled'].format(time=sampled)}"
+            )
+            if used is not None and used >= 100:
+                line += "  " + text["reached"]
             print(line)
+    else:
+        samples = claude["samples"]
+        basis = samples.get("basis", "none")
+        if basis == "safe_floor":
+            print(text["claude_floor"].format(safe=samples.get("safe_windows", 0)))
+        elif samples["count"]:
+            print(text["claude"].format(count=samples["count"]))
+        else:
+            print(text["claude_none"])
+        current = claude.get("current")
+        if not current:
+            print(f"  {text['no_current']}")
+        else:
+            start = _fmt_time(_epoch(current["start"]), now, text)
+            end = _fmt_time(_epoch(current["end"]), now, text)
+            human = _human if lang == "zh" else _human_en
+            if current.get("capacity_tokens"):
+                if basis == "safe_floor":
+                    print("  " + text["current_floor"].format(
+                        start=start, end=end, used=human(current["direct_tokens"]),
+                        capacity=human(current["capacity_tokens"]),
+                        percent=f"{current['estimated_percent']:.0f}",
+                    ))
+                else:
+                    print("  " + text["current"].format(
+                        start=start, end=end, used=human(current["direct_tokens"]),
+                        capacity=human(current["capacity_tokens"]),
+                        low=human(samples["min"]), high=human(samples["max"]),
+                        percent=f"{current['estimated_percent']:.0f}",
+                    ))
+            else:
+                print("  " + text["current_no_capacity"].format(
+                    start=start, end=end, used=human(current["direct_tokens"])))
+            velocity = current.get("velocity_per_hour")
+            projection = current["projection"]
+            if velocity is None:
+                print("  " + (text["insufficient_new"] if current.get("window_too_new")
+                              else text["no_velocity"]))
+                if projection["status"] == "hit":
+                    print("  " + text["hit"].format(
+                        time=_fmt_time(_epoch(projection["projected_at"]), now, text)))
+                elif projection["status"] == "beyond_estimate":
+                    print("  " + text["beyond_estimate"])
+            else:
+                line = "  " + text["claude_velocity"].format(rate=human(velocity))
+                if projection["status"] == "hit":
+                    line += "  " + text["hit"].format(
+                        time=_fmt_time(_epoch(projection["projected_at"]), now, text))
+                elif projection["status"] == "safe":
+                    line += "  " + text["safe"].format(
+                        time=_fmt_time(_epoch(projection["projected_at"]), now, text))
+                elif projection["status"] == "past_floor":
+                    line += "  " + text["past_floor"].format(
+                        time=_fmt_time(_epoch(projection["projected_at"]), now, text))
+                elif projection["status"] == "flat":
+                    line += "  " + text["flat"]
+                elif projection["status"] == "insufficient":
+                    line += "  " + text["no_velocity"]
+                elif projection["status"] == "beyond_estimate":
+                    line += "  " + text["beyond_estimate"]
+                print(line)
+        print(f"  {text['claude_official_hint']}")
     events = claude.get("events") or []
     if events:
         print(f"  {text['recent']}")
@@ -949,19 +1978,86 @@ def _print_claude(report, text, lang, now):
                 print(text["recent_item_no_reset"].format(at=at, type=kind))
 
 
+def _print_antigravity(report, text, now):
+    agy = report.get("antigravity") or {}
+    print()
+    if agy.get("kind") == "official" and agy.get("windows"):
+        header = (text["antigravity_official_cached"]
+                  if agy.get("cached") else text["antigravity_official"])
+        print(header)
+        for win in agy["windows"]:
+            prefix = f"{win['group']}  " if win.get("group") else ""
+            label_window = _window_text(win.get("window_minutes"), text, win.get("window"))
+            reset = _fmt_time(_epoch(win.get("resets_at")), now, text)
+            sampled = _fmt_time(_epoch(win.get("observed_at") or agy.get("observed_at")), now, text)
+            if win.get("status") == "expired":
+                print(f"  {prefix}{label_window}  " + text["expired_official"].format(
+                    time=reset, sampled=sampled))
+                continue
+            used = win.get("used_percent")
+            used_text = "—" if used is None else f"{_fmt_number(used)}%"
+            print(
+                f"  {prefix}{label_window}  {used_text}  "
+                f"{text['reset'].format(time=reset)}  {text['sampled'].format(time=sampled)}"
+            )
+        return
+    reason = agy.get("reason")
+    reason_key = {
+        "agy_cli_not_found": "antigravity_none_cli_missing",
+        "external_cli_disabled": "antigravity_none_cli_disabled",
+        "agy_cli_timeout": "antigravity_none_cli_timeout",
+        "agy_cli_unavailable": "antigravity_none_cli_unavailable",
+        "agy_cli_error": "antigravity_none_cli_unavailable",
+    }.get(reason, "antigravity_none_generic")
+    print(text[reason_key])
+
+
+def _print_gemini(text):
+    print()
+    print(text["gemini_none"])
+
+
+def _print_opencode(report, text, now):
+    oc = report.get("opencode") or {}
+    print()
+    events = oc.get("events") or []
+    if oc.get("kind") == "event" and events:
+        print(text["opencode_events"])
+        print(f"  {text['recent']}")
+        for event in events:
+            at = _fmt_time(_epoch(event["at"]), now, text)
+            parts = [p for p in (event.get("provider"), event.get("type")) if p]
+            kind = " · ".join(parts) or "rate_limit"
+            if event.get("resets_at"):
+                print(text["recent_item"].format(
+                    at=at, type=kind,
+                    reset=_fmt_time(_epoch(event["resets_at"]), now, text)))
+            else:
+                print(text["recent_item_no_reset"].format(at=at, type=kind))
+        return
+    print(text["opencode_none"])
+
+
 def print_report(report, lang="en"):
     text = _TEXT.get(lang, _TEXT["en"])
     now = datetime.fromisoformat(report["generated_at"])
     print(text["title"])
     print(f"  {text['timezone']}: {report['timezone']}")
     print(f"  {text['generated']}: {now.strftime('%Y-%m-%d %H:%M')}")
-    if report["codex"]["selected"]:
-        _print_codex(report, text, lang, now)
-    if report["claude"]["selected"]:
+    entries = report.get("entries")
+    if entries is None:
+        entries = build_entries(report, now)
+    _print_summary_table(entries, text, now)
+    if (report.get("claude") or {}).get("selected"):
         _print_claude(report, text, lang, now)
-    if report["opencode"]["selected"]:
-        print()
-        print(text["opencode"])
+    if (report.get("codex") or {}).get("selected"):
+        _print_codex(report, text, lang, now)
+    if (report.get("antigravity") or {}).get("selected"):
+        _print_antigravity(report, text, now)
+    if (report.get("gemini") or {}).get("selected"):
+        _print_gemini(text)
+    if (report.get("opencode") or {}).get("selected"):
+        _print_opencode(report, text, now)
     for source in report.get("unsupported", []):
         print()
         print(text["unsupported"].format(source=source.title()))

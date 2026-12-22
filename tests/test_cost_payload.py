@@ -181,7 +181,10 @@ class CodexBillingTests(unittest.TestCase):
 
 
 class GeminiBillingTests(unittest.TestCase):
-    TOKENS = {"input": 10, "output": 20, "cached": 5, "thoughts": 8,
+    # Gemini CLI / Google GenAI usageMetadata: input (promptTokenCount) includes
+    # cached (cachedContentTokenCount), so billable input is input - cached and
+    # total = input + output + thoughts + tool (15 + 20 + 8 + 0 = 43).
+    TOKENS = {"input": 15, "output": 20, "cached": 5, "thoughts": 8,
               "tool": 0, "total": 43}
 
     def _parse(self, tokens):
@@ -191,19 +194,55 @@ class GeminiBillingTests(unittest.TestCase):
 
     def test_thoughts_separate_and_stats_unchanged(self):
         record = self._parse(dict(self.TOKENS))
-        # 既有统计：output 含 thoughts、total 用源值。
-        self.assertEqual(10, record["input"])
+        # 既有统计：input 保留源值（含 cached）、output 含 thoughts、total 用源值。
+        self.assertEqual(15, record["input"])
         self.assertEqual(28, record["output"])
         self.assertEqual(5, record["cache_read"])
         self.assertEqual(43, record["total"])
         billing = record["billing"]
         self.assertFalse(billing["uncertain"])
-        # thoughts 单列分量；无 cache write 概念（schema 级 0）。
+        # 计费输入扣 cached，thoughts 单列分量；无 cache write 概念（schema 级 0）。
         self.assertEqual([10, 20, 5, 0, 8], billing["parts"])
         self.assertEqual([], billing["reasons"])
 
+    def test_cache_exceeds_input_is_uncertain(self):
+        record = self._parse({"input": 10, "output": 20, "cached": 15,
+                              "thoughts": 8, "tool": 0, "total": 38})
+        billing = record["billing"]
+        self.assertTrue(billing["uncertain"])
+        self.assertEqual([0, 0, 0, 0, 0], billing["parts"])
+        self.assertIn("cache_exceeds_input", billing["reasons"])
+
+    def test_hypothetical_exclusive_input_format_never_overcounts(self):
+        # Even if a non-standard/hypothetical log stored input excluding cached
+        # (total = input + output + cached + thoughts + tool), conservation
+        # rejects it as uncertain instead of double-counting or misattributing.
+        for label, tokens, expected_reasons in (
+            (
+                "exclusive_cached_le_input",
+                {"input": 10, "output": 20, "cached": 5, "thoughts": 8,
+                 "tool": 0, "total": 43},
+                {"total_mismatch"},
+            ),
+            (
+                "exclusive_cached_gt_input",
+                {"input": 10, "output": 20, "cached": 15, "thoughts": 8,
+                 "tool": 0, "total": 53},
+                {"cache_exceeds_input", "total_mismatch"},
+            ),
+        ):
+            with self.subTest(case=label):
+                record = self._parse(tokens)
+                billing = record["billing"]
+                self.assertTrue(billing["uncertain"])
+                self.assertEqual([0, 0, 0, 0, 0], billing["parts"])
+                self.assertTrue(expected_reasons.issubset(set(billing["reasons"])))
+                parts, uncertain = readers.billing_view(record)
+                self.assertTrue(uncertain)
+                self.assertEqual([0, 0, 0, 0, 0], parts)
+
     def test_tool_tokens_make_whole_record_uncertain(self):
-        record = self._parse({"input": 10, "output": 20, "cached": 5,
+        record = self._parse({"input": 15, "output": 20, "cached": 5,
                               "thoughts": 8, "tool": 3, "total": 46})
         billing = record["billing"]
         self.assertTrue(billing["uncertain"])
@@ -691,7 +730,7 @@ class CostPayloadTests(unittest.TestCase):
 
 class CacheVersionTests(unittest.TestCase):
     def test_cache_version_and_filename(self):
-        self.assertEqual(24, readers.CACHE_VERSION)
+        self.assertEqual(30, readers.CACHE_VERSION)
         self.assertTrue(config.CACHE_FILE.endswith("records-v8.json"))
 
     def test_v5_cache_left_in_place_and_v6_rebuilds(self):

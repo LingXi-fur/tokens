@@ -5,17 +5,24 @@ daemon thread owns the periodic scan; the HTTP handlers only read the most
 recently published in-memory snapshot under a short state lock, so ``/`` and
 ``/api/snapshot`` stay fast even while a scan is running or blocked.
 """
+import errno
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from . import dashboard_payload, dashboard_wire, readers, report_dashboard, sources as source_registry
+from . import alerts, dashboard_payload, dashboard_wire, pricing_catalog, readers, report_dashboard, sources as source_registry
+from . import tasks as tasks_module
+
+
+PRICING_REFRESH_COOLDOWN_SECONDS = 60.0
+_MAX_POST_BODY_BYTES = 4096
 
 
 _SCAN_FAILED_ERROR = (
@@ -24,11 +31,32 @@ _SCAN_FAILED_ERROR = (
 _SCAN_THREAD_NAME = "tokens-live-scan"
 _STOP_JOIN_TIMEOUT = 5.0
 _MAX_CLIENT_POLL_SECONDS = 60
+#: Waiting for a client to send a request, never for server-side data.
+REQUEST_TIMEOUT_SECONDS = 10.0
+#: Maximum simultaneously handled connections; excess gets an empty 503.
+MAX_CONCURRENT_CONNECTIONS = 32
+#: Total request-line + header bytes accepted for one request.
+MAX_HEADER_BYTES = 64 * 1024
+TASKBOARD_POLL_SECONDS = 15
 _SCAN_STAGES = ("discovery", "collection", "payload", "encoding")
 _PROGRESS_PUBLISH_SECONDS = 0.25
 _PROGRESS_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
 _LOGGER = logging.getLogger("tokens.live")
 _CLIENT_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+# macOS can also surface a torn-down client socket as a plain OSError
+# (EPROTOTYPE from send() during teardown, ENOTCONN/ESHUTDOWN on flush), not
+# as a ConnectionError subclass; those are disconnects too, not server bugs.
+_DISCONNECT_ERRNOS = frozenset(
+    code for code in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED,
+                      errno.ENOTCONN, errno.ESHUTDOWN,
+                      getattr(errno, "EPROTOTYPE", None))
+    if code is not None
+)
+
+
+def _is_client_disconnect(exc):
+    return isinstance(exc, _CLIENT_DISCONNECTS) or (
+        isinstance(exc, OSError) and exc.errno in _DISCONNECT_ERRNOS)
 
 
 class _ScanProgress:
@@ -96,6 +124,18 @@ def _utc_timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _last_taskboard_signature(dashboard):
+    lock = getattr(dashboard, "_lock", None)
+    if lock is not None:
+        with lock:
+            signature = getattr(dashboard, "_signature", None)
+    else:
+        signature = getattr(dashboard, "_signature", None)
+    if isinstance(signature, tuple) and len(signature) >= 2:
+        return True, signature[1]
+    return False, None
+
+
 class LiveDashboard:
     def __init__(self, sources, since=None, until=None, anonymize=False, use_cache=True,
                  snapshot_store=None):
@@ -107,6 +147,7 @@ class LiveDashboard:
         self._aliases = dashboard_payload._ReportAliases() if anonymize else None
         self._signature = None
         self._wire = None
+        self._session_costs = None
         self._snapshot_id = None
         self._error = None
         self._error_details = None
@@ -119,13 +160,20 @@ class LiveDashboard:
         self._scan_sampled_at = None
         self._restored = False
         self._storage_warning = None
+        self._alerts = []
         self._snapshot_store = snapshot_store if use_cache and not anonymize else None
         # ``_lock`` only guards the atomic publish/read of the small state above.
         # ``_work_lock`` serializes the heavy scan and is taken non-blocking so a
         # new scan request is dropped instead of queueing behind a running one.
         self._lock = threading.Lock()
         self._work_lock = threading.Lock()
+        self._pricing_lock = threading.Lock()
+        self._pricing_last_refresh_at = None
         self._stop_event = threading.Event()
+        # Set by stop() and by a finished background atb export (#40): the
+        # scan loop wakes early so the task-cost block does not stay in its
+        # "refreshing" state for a whole interval.
+        self._wake_event = threading.Event()
         self._scan_thread = None
         # Render shell for the very first page before any real scan succeeded.
         # Built with explicit empty records and an explicit empty title map, so
@@ -182,6 +230,8 @@ class LiveDashboard:
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
+        tasks_module.add_refresh_listener(self._wake_event.set)
         self._scan_thread = threading.Thread(
             target=self._scan_loop,
             args=(float(interval),),
@@ -198,6 +248,8 @@ class LiveDashboard:
         another scan once the in-flight one returns.
         """
         self._stop_event.set()
+        self._wake_event.set()
+        tasks_module.remove_refresh_listener(self._wake_event.set)
         thread = self._scan_thread
         if thread is not None:
             thread.join(timeout)
@@ -207,10 +259,40 @@ class LiveDashboard:
                 self._scan_thread = None
 
     def _scan_loop(self, interval):
+        # The atb signature that already triggered an early rescan.  If that
+        # rescan failed, `_signature` keeps the old value and every poll would
+        # see a "change" again, turning a 600 s retry into a full scan every
+        # 15 s; one trigger per distinct signature avoids that.
+        triggered_for = None
         while not self._stop_event.is_set():
             self.refresh()
-            if self._stop_event.wait(interval):
-                break
+            deadline = time.monotonic() + max(0.0, interval)
+            while not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._wake_event.clear()
+                    break
+                poll = TASKBOARD_POLL_SECONDS
+                step = min(remaining, poll) if poll > 0 else remaining
+                if self._wake_event.wait(step):
+                    self._wake_event.clear()
+                    break
+                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                    self._wake_event.clear()
+                    break
+                # Cheaply stat `.taskboard/` during long intervals without
+                # invoking `_file_signature()` over hundreds of log files (#48).
+                has_sig, last_taskboard = _last_taskboard_signature(self)
+                if not has_sig:
+                    continue
+                try:
+                    current = tasks_module.refresh_signature()
+                except Exception:
+                    continue
+                if current != last_taskboard and current != triggered_for:
+                    triggered_for = current
+                    self._wake_event.clear()
+                    break
 
     # -- scanning -------------------------------------------------------------
     def _file_signature(self):
@@ -277,7 +359,10 @@ class LiveDashboard:
                 # stat / read / build / encode all happen outside the state
                 # lock, and any failure here (not just OSError) is contained so
                 # the background loop can never die on a bad signature.
-                signature = self._file_signature()
+                # atb state rides along (#40): a finished background export
+                # or a changed `.taskboard/` must rebuild the task-cost block
+                # even when no usage log changed.
+                signature = (self._file_signature(), tasks_module.refresh_signature())
                 with self._lock:
                     unchanged = (not force and self._error is None
                                  and signature == self._signature and self._wire is not None)
@@ -298,6 +383,13 @@ class LiveDashboard:
                 records = readers.read_all(sources=self.sources, use_cache=self.use_cache,
                                            observer=progress.observe,
                                            collection_report=collection_report)
+                # Opt-in spend alerts (#67).  A failure here must never fail the
+                # scan itself; only aggregate cost fields are used.
+                try:
+                    recent_alerts = alerts.process_scan(
+                        records, datetime.now(timezone.utc))
+                except Exception:
+                    recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
                 payload = dashboard_payload.build_payload(
@@ -316,6 +408,13 @@ class LiveDashboard:
                 progress.transition(stage)
                 wire = dashboard_wire.encode_payload(payload)
                 snapshot_id = payload["snapshot"]["id"]
+                from . import line as line_module
+                session_costs = line_module.summarize_session_costs(
+                    records,
+                    since=self.since,
+                    until=self.until,
+                    anonymize=self.anonymize,
+                )
             except Exception as exc:
                 # Only fixed stage names and validated collection codes cross
                 # the HTTP boundary; exception text may contain private data.
@@ -360,9 +459,11 @@ class LiveDashboard:
                 self._has_snapshot = True
                 self._restored = False
                 self._storage_warning = None
+                self._alerts = recent_alerts
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
+                self._session_costs = session_costs
                 published_wire = self._wire
                 self._refreshing = False
                 self._revision += 1
@@ -432,8 +533,124 @@ class LiveDashboard:
                 "revision": self._revision,
                 "restored": self._restored,
                 "storage_warning": self._storage_warning,
+                "alerts": [dict(item) for item in self._alerts],
                 "scan": self._scan_state_locked(),
             }
+
+    def line(self, session_id=None):
+        """Tiny today summary derived solely from the published in-memory snapshot."""
+        from . import line as line_module
+        with self._lock:
+            wire = self._wire
+            has_snapshot = self._has_snapshot
+            checked_at = self._checked_at
+            cached = getattr(self, "_line_cache", None)
+            session_costs = getattr(self, "_session_costs", None)
+        if not has_snapshot or wire is None:
+            result = line_module.empty_summary()
+            if session_id is not None:
+                result["session_cost_usd"] = None
+                result["session_cost_source"] = None
+            return result
+        if cached is not None and cached[0] is wire:
+            result = line_module.with_checked_at(cached[1], checked_at)
+        else:
+            summary = line_module.summarize_wire(wire, checked_at=checked_at)
+            with self._lock:
+                if self._wire is wire:
+                    self._line_cache = (wire, summary)
+            result = dict(summary)
+        if session_id is not None:
+            valid_sid = line_module.validate_session_id(session_id)
+            entry = (
+                session_costs.get(valid_sid)
+                if valid_sid is not None and isinstance(session_costs, dict)
+                else None
+            )
+            cost_usd = entry.get("cost_usd") if isinstance(entry, dict) else None
+            if cost_usd is not None:
+                result["session_cost_usd"] = cost_usd
+                result["session_cost_source"] = "tokens"
+            else:
+                result["session_cost_usd"] = None
+                result["session_cost_source"] = None
+        return result
+
+    def refresh_pricing(self, force=False, fetcher=None):
+        """Explicitly fetch the public pricing catalog and update snapshot in memory.
+
+        Never rescans local logs; only swaps ``pricing_catalog`` inside the
+        published wire payload and increments ``_revision`` / ETag.
+        """
+        if pricing_catalog.is_offline():
+            return {
+                "ok": False,
+                "error": "offline_disabled",
+                "message": "Public pricing fetch is disabled because TOKENS_OFFLINE=1 is set.",
+            }
+        if not self._pricing_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "error": "refresh_in_progress",
+                "message": "A pricing catalog refresh is already running.",
+            }
+        try:
+            now = time.monotonic()
+            if (not force and self._pricing_last_refresh_at is not None
+                    and (now - self._pricing_last_refresh_at) < PRICING_REFRESH_COOLDOWN_SECONDS):
+                return {
+                    "ok": False,
+                    "error": "cooldown",
+                    "message": "Pricing catalog was refreshed recently; wait before retrying.",
+                }
+            res = pricing_catalog.update_catalog(source="all", fetcher=fetcher)
+            if not res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": res.get("error") or "fetch_failed",
+                    "message": res.get("message") or "Could not fetch public pricing catalog.",
+                }
+            self._pricing_last_refresh_at = time.monotonic()
+            catalog = pricing_catalog.load_catalog()
+            matched_count = 0
+            revision = 0
+            for _attempt in range(2):
+                with self._lock:
+                    has_live = self._wire is not None
+                    wire = self._wire if has_live else self._placeholder_wire
+                payload = dashboard_wire.decode_payload(wire)
+                cost = payload.get("cost")
+                model_names = [
+                    entry.get("model")
+                    for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
+                    if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+                ]
+                filtered = pricing_catalog.filter_catalog_for_models(catalog, model_names)
+                matched_count = len(filtered["prices"]) if filtered else 0
+                payload["pricing_catalog"] = filtered
+                new_wire = dashboard_wire.encode_payload(payload)
+                with self._lock:
+                    current = self._wire if has_live else self._placeholder_wire
+                    if current is wire:
+                        if has_live:
+                            self._wire = new_wire
+                            self._line_cache = None
+                        else:
+                            self._placeholder_wire = new_wire
+                        self._revision += 1
+                        revision = self._revision
+                        break
+                    revision = self._revision
+            return {
+                "ok": True,
+                "updated_at": res["updated_at"],
+                "matched_count": matched_count,
+                "total_count": res["total_count"],
+                "sources": list(res["sources"]),
+                "revision": revision,
+            }
+        finally:
+            self._pricing_lock.release()
 
 
 class LiveDashboardServer(ThreadingHTTPServer):
@@ -444,12 +661,57 @@ class LiveDashboardServer(ThreadingHTTPServer):
     def __init__(self, port, dashboard, interval):
         self.dashboard = dashboard
         self.interval = interval
+        self._connections = threading.BoundedSemaphore(
+            max(1, MAX_CONCURRENT_CONNECTIONS))
         super().__init__(("127.0.0.1", port), LiveDashboardHandler)
         dashboard.start(interval)
 
+    def process_request_thread(self, request, client_address):
+        if not self._connections.acquire(blocking=False):
+            self._send_busy(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
+
+    @staticmethod
+    def _send_busy(request):
+        body = (
+            "HTTP/1.1 503 Service Unavailable\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: 0\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            "Cross-Origin-Resource-Policy: same-origin\r\n"
+            "Content-Security-Policy: frame-ancestors 'none'\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        try:
+            request.settimeout(REQUEST_TIMEOUT_SECONDS)
+            request.sendall(body)
+            # Closing a socket with unread request bytes can reset the peer
+            # before it receives the 503. Send FIN, then drain a bounded amount.
+            request.shutdown(socket.SHUT_WR)
+            started = time.monotonic()
+            remaining = MAX_HEADER_BYTES
+            while remaining > 0:
+                budget = 0.1 - (time.monotonic() - started)
+                if budget <= 0:
+                    break
+                request.settimeout(budget)
+                data = request.recv(min(4096, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+        except OSError:
+            pass
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
-        if isinstance(exc, _CLIENT_DISCONNECTS):
+        if _is_client_disconnect(exc):
             _LOGGER.debug("client disconnected: %s", type(exc).__name__)
             return
         super().handle_error(request, client_address)
@@ -461,15 +723,88 @@ class LiveDashboardServer(ThreadingHTTPServer):
             super().server_close()
 
 
+class _HeaderTooLarge(Exception):
+    pass
+
+
+class _HeaderBudget:
+    """Socket file wrapper counting request-header bytes for one request."""
+
+    def __init__(self, raw, limit):
+        self.raw = raw
+        self.limit = limit
+        self.used = 0
+
+    def reset(self):
+        self.used = 0
+
+    def readline(self, size=-1):
+        if self.limit is not None:
+            remaining = self.limit - self.used
+            if remaining < 0:
+                raise _HeaderTooLarge
+            cap = remaining + 1
+            size = cap if size < 0 else min(size, cap)
+        line = self.raw.readline(size)
+        self.used += len(line)
+        if self.limit is not None and self.used > self.limit:
+            raise _HeaderTooLarge
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
 class LiveDashboardHandler(BaseHTTPRequestHandler):
     server_version = "tokens-live"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+        self._header_budget = _HeaderBudget(self.rfile, MAX_HEADER_BYTES)
+        self.rfile = self._header_budget
+
+    def handle_one_request(self):
+        budget = getattr(self, "_header_budget", None)
+        if budget is not None:
+            budget.reset()
+        try:
+            super().handle_one_request()
+        except _HeaderTooLarge:
+            self.close_connection = True
+            self._send_empty(431)
+
+    def _send_empty(self, status):
+        if not hasattr(self, "requestline"):
+            self.requestline = ""
+        if not hasattr(self, "request_version"):
+            self.request_version = self.protocol_version
+        self.close_connection = True
+        try:
+            self._headers(status, "text/plain; charset=utf-8")
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+            _LOGGER.debug("client disconnected during empty response: %s", type(exc).__name__)
+
+    def send_error(self, code, message=None, explain=None):
+        headers = getattr(self, "headers", None)
+        if headers is not None and not self._allowed_request():
+            self._send_empty(403)
+            return
+        super().send_error(code, message=message, explain=explain)
+
     def _allowed_request(self):
-        expected = f"127.0.0.1:{self.server.server_port}"
-        if self.headers.get("Host") != expected:
+        headers = getattr(self, "headers", None)
+        if headers is None:
             return False
-        origin = self.headers.get("Origin")
+        if (headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            return False
+        expected = f"127.0.0.1:{self.server.server_port}"
+        if headers.get("Host") != expected:
+            return False
+        origin = headers.get("Origin")
         return origin is None or origin == f"http://{expected}"
 
     def _headers(self, status, content_type, length=0, etag=None):
@@ -490,21 +825,82 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
         # this boundary without masking any other error.
         try:
             self._handle_get()
-        except _CLIENT_DISCONNECTS as exc:
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
             _LOGGER.debug("client disconnected during request: %s", type(exc).__name__)
             return
+
+    def do_POST(self):
+        try:
+            self._handle_post()
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
+            _LOGGER.debug("client disconnected during POST request: %s", type(exc).__name__)
+            return
+
+    def _handle_post(self):
+        if not self._allowed_request():
+            self._send_empty(403)
+            return
+        parsed = urlsplit(self.path)
+        if parsed.path != "/api/pricing/refresh":
+            self._send_empty(405)
+            return
+        if (self.headers.get("X-Tokens-Request") or "").strip() != "1":
+            self._send_empty(403)
+            return
+        force = False
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is not None:
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                self._send_empty(400)
+                return
+            if length < 0 or length > _MAX_POST_BODY_BYTES:
+                self._send_empty(400)
+                return
+            if length > 0:
+                raw_body = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_empty(400)
+                    return
+                if not isinstance(data, dict):
+                    self._send_empty(400)
+                    return
+                force = data.get("force") is True
+        result = self.server.dashboard.refresh_pricing(force=force)
+        if result.get("ok"):
+            status = 200
+        else:
+            err_code = result.get("error")
+            status = {
+                "cooldown": 429,
+                "refresh_in_progress": 409,
+                "offline_disabled": 503,
+            }.get(err_code, 502)
+        body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
 
     def finish(self):
         try:
             super().finish()
-        except _CLIENT_DISCONNECTS as exc:
+        except OSError as exc:
+            if not _is_client_disconnect(exc):
+                raise
             _LOGGER.debug("client disconnected during flush: %s", type(exc).__name__)
 
     def _handle_get(self):
         if not self._allowed_request():
             self._headers(403, "text/plain; charset=utf-8")
             return
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == "/":
             body = self.server.dashboard.page(self.server.interval).encode("utf-8")
             self._headers(200, "text/html; charset=utf-8", len(body))
@@ -513,6 +909,20 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/status":
             body = json.dumps(self.server.dashboard.status(), ensure_ascii=False,
                               separators=(",", ":")).encode("utf-8")
+            self._headers(200, "application/json; charset=utf-8", len(body))
+            self.wfile.write(body)
+            return
+        if path == "/api/line":
+            session_id = None
+            if parsed.query:
+                params = parse_qs(parsed.query, keep_blank_values=True)
+                if "session" in params:
+                    session_id = params["session"][0]
+            body = json.dumps(
+                self.server.dashboard.line(session_id=session_id),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
             self._headers(200, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
             return

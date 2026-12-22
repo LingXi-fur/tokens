@@ -25,29 +25,30 @@
     <h1>看清每一次<br>Token 流动与产出。</h1>
     <p class="lead">tokens 在本机自动发现并读取 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity 用量记录，输出终端摘要、额度燃尽与只读 git 投入产出报告、仅限回环地址的实时 Dashboard 或单文件离线快照。核心管线使用 Python 标准库；Windows 额外需要 <code>tzdata</code>。</p>
     <div class="hero-actions"><a class="button primary" href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线体验真实 Demo</a><a class="button" href="getting-started.html#quickstart">在本机运行</a><a class="button" href="https://github.com/LingXi-fur/tokens">在 GitHub 点亮 Star</a></div>
+    <p class="hero-note">新版看板预览 · v0.3.0 安装包使用上一版看板</p>
     <p class="hero-note">Python ≥ 3.9 · 五类本地来源 · 中英双语 · 无 CDN · 不上传数据</p>
   </section>
 
   <section class="demo dashboard-preview" aria-labelledby="demo-title">
     <div class="demo-toolbar"><span class="demo-dots"><i></i><i></i><i></i></span><span class="demo-title" id="demo-title">dashboard-demo.html · 合成数据</span><a class="demo-button" href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">打开完整 Demo</a></div>
     <figure class="demo-body dashboard-preview-figure">
-      <img class="dashboard-preview-image" src="../assets/readme-preview.png" alt="展示趋势、模型构成与本地用量洞察的 tokens 合成 Dashboard">
+      <img class="dashboard-preview-image" src="../assets/readme-preview.png" alt="暗色 Bento 合成数据看板：花费趋势、工具构成、四态套餐额度环与按模型明细">
       <figcaption>由真实 Dashboard 管线从虚构记录生成，不含本地日志、路径、会话或私有配置。</figcaption>
     </figure>
   </section>
 
   <section class="section"><div class="grid three">
-    <article class="card"><div class="card-label">01 · Read</div><div class="card-value">五类来源</div><p class="card-meta">自动发现并统一读取 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity 本地记录。</p></article>
-    <article class="card"><div class="card-label">02 · Measure</div><div class="card-value">额度与产出</div><p class="card-meta">用 <code>tokens quota</code> 查看额度窗口与撞线预测，用 <code>tokens outcomes</code> 统计 git 提交、7 天留存行与返工税。</p></article>
-    <article class="card"><div class="card-label">03 · Report</div><div class="card-value">简报与看板</div><p class="card-meta">首屏今日简报、模型对比、今日浮窗与费用账本，支持终端、静态 HTML、本机实时与离线单文件。</p></article>
+    <article class="card"><div class="card-label">01 · 读取与体检</div><div class="card-value">五类来源与 doctor</div><p class="card-meta">自动发现并读取 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity，支持基于文件证据的项目归属（git 仓库与 <code>TOKENS_PROJECT_ROOTS</code>），并用 <code>tokens doctor</code> 查看 30 天定价覆盖率或 <code>--models</code> 归属。</p></article>
+    <article class="card"><div class="card-label">02 · 衡量</div><div class="card-value">额度与投入产出</div><p class="card-meta">用 <code>tokens quota</code> 追踪 Codex 官方与 Claude 估算额度窗口，用 <code>tokens outcomes</code> 统计只读 git 提交、7 天留存行、返工税及可选的 <code>atb</code> 任务成本。</p></article>
+    <article class="card"><div class="card-label">03 · 探索</div><div class="card-value">实时与离线看板</div><p class="card-meta">打开暗色 Bento 主看板与四态套餐额度环，再进入深度分析页查看今日简报、模型对比、任务成本、本机浏览器“显示的工具”筛选、今日浮窗、费用账本与预付/赠送额度到期追踪，支持中英双语。</p></article>
   </div></section>
 
-  <section class="section"><h2>为本地开发工作流而生</h2><div class="grid"><article class="card"><h3>首屏今日简报与额度浮窗</h3><p>看板顶部按本地规则生成一句话简报与四张效率卡片（每 $1 留存行、返工税、订阅回本、缓存命中率）；今日浮窗实时展示 Codex 官方与 Claude 估算的额度燃尽预测。</p></article><article class="card"><h3>只读 git 投入产出与模型对比</h3><p><code>tokens outcomes</code> 与看板的“模型对比”区块把会话关联到本机只读 git 提交与 7 天留存行，按花费占比把产出分摊到模型和工具，并标出低样本行。</p></article><article class="card"><h3>自动发现与清晰边界</h3><p>不传 <code>--source</code> 时默认按 <code>auto</code> 自动检测并启用所有存在且可读的五个来源（只检查路径不打开正文），保留各自口径，并透明展示跳过的文件。</p></article><article class="card"><h3>更快、双语、跨平台</h3><p>快速跳过与流式写盘显著提升冷启动与缓存性能；提供 <code>--lang en|zh</code> 与看板页面内中英切换；在 Windows、macOS、Linux 及 Chromium、Firefox、WebKit 上全面验证。</p></article></div></section>
+  <section class="section"><h2>为本地开发工作流而生</h2><div class="grid"><article class="card"><h3>Bento 首屏、四态额度环与到期提醒</h3><p>Dashboard 默认打开暗色 Bento 主看板：大字花费或 Token 主指标、环比、可刷选每日趋势、工具构成分段条、按模型明细，以及用官方 / 估算 / 已过期 / 无本地信号四种状态呈现的套餐额度同心双环（外环 5h、内环每周）。深度分析页保留今日简报（本地规则摘要与四张效率卡片）、模型对比、任务成本、探索模块与导出；今日浮窗继续展示额度燃尽预测（自动隐藏已重置过期行），并在预付/赠送额度 7 天内到期且预计剩余超 10% 时在简报与浮窗提示。</p></article><article class="card"><h3>只读 git 投入产出与模型对比</h3><p><code>tokens outcomes</code> 与看板的“模型对比”区块把会话关联到本机只读 git 提交与 7 天留存行，按花费占比把产出分摊到模型和工具，按两条精确规则合并同一模型的不同写法，标出低样本行，非 git 工作目录仍计为不在 git 仓库。</p></article><article class="card"><h3>按任务核算成本（agent-taskboard）</h3><p>当仓库带有 <code>.taskboard/</code>（或在 <code>TOKENS_ATB_REPOS</code> 中指定）时，<code>tokens outcomes</code> 与看板按左闭右开 <code>[from, to)</code> 会话段接入 <code>atb export --json</code>，统计按 agent 汇总的花费，看板另列出花费最高的 5 个任务；<code>tokens serve</code> 在后台刷新，<code>.taskboard/</code> 变动后约 15 秒内即更新。</p></article><article class="card"><h3>按工具隐藏与额度到期追踪</h3><p>在页头 ⚙ 面板隐藏暂时不看的工具，即可按剩余工具重算总量、图表、费用账本、今日浮窗、模型对比与任务成本（预聚合区块标出<code>含全部工具</code>，CSV 导出仍含全部工具）；费用账本内还提供<strong>额度到期追踪</strong>，记录预付或赠送的 USD / Token 额度（可限定工具和可选模型前缀），按近 7 日速度预测剩余与用完日期，两项设置均仅存本机浏览器。</p></article><article class="card"><h3>五类来源、证据归属与定价覆盖</h3><p>默认 <code>--source auto</code> 仅检查路径权限即可启用五类本地来源；Antigravity 按工具调用中的真实本机文件路径优先归属单一 git 仓库，未命中 git 时可通过 <code>TOKENS_PROJECT_ROOTS</code>（一级子目录算项目）把非 git 项目归入项目透镜；<code>tokens doctor</code> 按工具报告最近 30 天定价覆盖率与最大待定价模型名，<code>scripts/audit_opencode.py</code> 只读对账 <code>opencode.db</code>，内置官方 USD 参考价覆盖 GLM-5.4 与 Antigravity Claude 别名。</p></article><article class="card"><h3>更快、双语、跨平台</h3><p>更快的冷扫描、流式缓存写盘，以及热缓存下大幅提速的 <code>tokens outcomes</code> 与 <code>tokens dashboard</code> 轻松应对大型历史；<code>--lang en|zh</code> 与看板页面内切换提供完整中英双语；在 Windows、macOS、Linux 及 Chromium、Firefox、WebKit 上全面验证。</p></article></div></section>
 
   <section class="section"><div class="callout warning"><strong>隐私边界</strong>工具不会上传数据，不等于生成文件可以公开分享。交互式 Dashboard 会根据本地记录嵌入聚合数据，并可能带有 cwd、会话标识及本地摘要。请阅读<a href="data-and-privacy.html">数据与隐私</a>后再分发报告。</div></section>
 </main></div>
 
-<footer class="site-footer"><nav aria-label="页脚导航"><a href="getting-started.html">快速开始</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a></nav><div>tokens 文档 · 静态文件 · 无 CDN · 核心内容无需 JavaScript</div></footer>
+<footer class="site-footer"><nav aria-label="页脚导航"><a href="getting-started.html">快速开始</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="billing-basics.html">看懂账单</a><a href="data-and-privacy.html">隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a></nav><div>tokens 文档 · 静态文件 · 无 CDN · 核心内容无需 JavaScript</div></footer>
 <div id="search-modal" class="search-modal" data-search-modal aria-hidden="true"><div class="search-panel" role="dialog" aria-modal="true" aria-label="搜索文档"><div class="search-input-wrap">⌕ <input class="search-input" data-search-input aria-label="搜索文档" aria-controls="search-results" placeholder="搜索页面与主题…" autocomplete="off"></div><div id="search-results" class="search-results" data-search-results></div><div class="search-help">↑↓ 选择 · Enter 打开 · Esc 关闭</div></div></div>
 <script src="../assets/site.js" defer></script>
 </body></html>

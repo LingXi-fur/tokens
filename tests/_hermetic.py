@@ -25,6 +25,8 @@ def install():
     # not depend on whether the host exposes a named local zone (Windows and
     # some macOS runners do not), which also keeps disk/memo reuse enabled.
     config.TZ = ZoneInfo("UTC")
+    # Never invoke external quota CLIs (such as `agy usage`) from unrelated tests.
+    os.environ.setdefault("TOKENS_QUOTA_DISABLE_CLI", "1")
     if getattr(config, "_TOKENS_TEST_CACHE_DIR", None):
         return
     cache_dir = tempfile.mkdtemp(prefix="tokens-tests-cache-")

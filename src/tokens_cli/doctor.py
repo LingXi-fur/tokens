@@ -4,13 +4,24 @@
 `tokens doctor --models`, reuses the normal reader/cache path to explain how
 each Claude request name was attributed to a model and to summarize OpenCode
 records without exposing message bodies.
+
+`collect_pricing_coverage` reuses the same aggregated reader path and asks
+`outcomes._reference_rates` / `outcomes._model_rates` whether each record can
+be priced, so the doctor report and the cost ledger can never disagree about
+what is unpriced.  It never sees message bodies: only source, model, date and
+token totals leave the reader.
 """
+import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
-from . import aggregate, config, readers, sources as source_registry
+from . import alerts, aggregate, config, outcomes, quota, readers, sources as source_registry
 
 BASIS_HEX_ALIAS = "hex_alias"
 BASIS_LOGGED = "logged"
@@ -22,13 +33,203 @@ BASIS_OPENCODE_LOGGED = "opencode_logged"
 OPENCODE_REQUEST = "-"
 _MODEL_SOURCES = ("claude", "opencode")
 
+# Pricing coverage looks back over a fixed inclusive window (today + 29 days),
+# the same convention day mode uses, and never enumerates every model.
+PRICING_WINDOW_DAYS = 30
+PRICING_TOP_MODELS = 10
+REASON_UNKNOWN_MODEL = "unknown_model"
+REASON_MISSING_RATE = "missing_component"
+REASON_UNVERIFIABLE = "unverifiable_billing"
+
+ATTRIBUTION_WINDOW_DAYS = PRICING_WINDOW_DAYS
+ATTRIBUTION_TOP_MODELS = 3
+ATTRIBUTION_REPO_BUDGET = outcomes.BLAME_COMMIT_BUDGET
+ATTRIBUTION_REPO_TIMEOUT_SECONDS = outcomes.GIT_TIMEOUT_SECONDS
+ATTRIBUTION_CATEGORIES = ("in_repo", "cwd_only", "no_cwd", "undetermined")
+
+
+def _active_root(source, roots):
+    """Primary root to display: prefer an existing readable root, then existing."""
+    check = os.path.isfile if source.root_kind == "file" else os.path.isdir
+    first_existing = None
+    for candidate in roots:
+        if not check(candidate):
+            continue
+        if os.access(candidate, os.R_OK):
+            return candidate
+        if first_existing is None:
+            first_existing = candidate
+    return first_existing if first_existing is not None else source.root()
+
+
+_CLAUDE_QUOTA_TEXT = {
+    "en": {
+        "label": "Claude quota signal",
+        "connected": "connected (sampled {observed})",
+        "waiting": ("configured, waiting for data (no fresh cache; "
+                    "open a Claude Code session)"),
+        "not_configured": "not configured",
+        "example": ('    add to ~/.claude/settings.json: "statusLine": '
+                    '{"type":"command","command":"tokens line --stdin-session"} '
+                    "(see docs/cli.html#line)"),
+    },
+    "zh": {
+        "label": "Claude 官方额度信号",
+        "connected": "已接通（采样时间 {observed}）",
+        "waiting": "已配置但还没收到（缓存不存在或已过期；打开一次 Claude Code 会话即可）",
+        "not_configured": "未配置",
+        "example": ('    在 ~/.claude/settings.json 中加入：'
+                    '"statusLine": {"type":"command","command":"tokens line --stdin-session"} '
+                    "（见 docs/zh/cli.html#line）"),
+    },
+}
+
+
+def claude_settings_path():
+    """Status-line settings live next to Claude's projects directory."""
+    return os.path.join(os.path.dirname(config.CLAUDE_PROJECTS), "settings.json")
+
+
+def _statusline_commands(settings):
+    value = settings.get("statusLine") if isinstance(settings, dict) else None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        command = value.get("command")
+        return [command] if isinstance(command, str) else []
+    return []
+
+
+def claude_quota_signal(now=None):
+    """Read-only check of the Claude Code statusLine -> official quota path.
+
+    Never writes settings.json.  Cache freshness is decided by quota's own
+    ``summarize_claude_official`` so doctor and quota cannot disagree.
+    """
+    now = now or datetime.now(timezone.utc)
+    path = claude_settings_path()
+    settings_status = "ok"
+    configured = False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            settings = json.load(handle)
+    except FileNotFoundError:
+        settings_status, settings = "missing", None
+    except OSError:
+        settings_status, settings = "unreadable", None
+    except (ValueError, RecursionError):
+        settings_status, settings = "invalid_json", None
+    if settings_status == "ok" and not isinstance(settings, dict):
+        settings_status = "invalid"
+    if settings_status == "ok":
+        configured = any("tokens line" in command and "--stdin-session" in command
+                         for command in _statusline_commands(settings))
+
+    cache = quota.load_claude_official_cache(cache_dir=config.CACHE_DIR)
+    windows = (quota.summarize_claude_official(cache, now)
+               if isinstance(cache, dict) else [])
+    current = [window for window in windows if window.get("status") == "current"]
+    observed_at = None
+    if current:
+        observed_at = max(
+            (window.get("observed_at") for window in current
+             if isinstance(window.get("observed_at"), str)),
+            default=None,
+        )
+        state = "connected"
+    elif configured:
+        state = "configured_waiting"
+    else:
+        state = "not_configured"
+    return {
+        "state": state,
+        "settings_status": settings_status,
+        "configured": configured,
+        "observed_at": observed_at,
+    }
+
+
+_ANTIGRAVITY_QUOTA_TEXT = {
+    "en": {
+        "label": "Antigravity quota signal",
+        "available": "available (via `agy usage`)",
+        "installed_unreadable": "installed, but unreadable ({reason})",
+        "not_installed": ("not installed (install Antigravity CLI `agy` for official quota; "
+                          "see docs/cli.html#quota)"),
+        "reasons": {
+            "external_cli_disabled": "external CLI disabled via TOKENS_QUOTA_DISABLE_CLI=1",
+            "agy_cli_timeout": "`agy usage` timed out after {timeout}s",
+            "agy_cli_error": "could not run `agy usage`",
+            "agy_cli_unavailable": "`agy usage` failed or returned no parseable quota data",
+            "agy_cli_not_found": "`agy` not found on PATH",
+        },
+        "unknown_reason": "`agy usage` returned no usable data",
+    },
+    "zh": {
+        "label": "Antigravity 官方额度信号",
+        "available": "可用（通过 `agy usage`）",
+        "installed_unreadable": "已安装但读不到（{reason}）",
+        "not_installed": ("未安装（安装 Antigravity CLI `agy` 才有官方额度；"
+                          "见 docs/zh/cli.html#quota）"),
+        "reasons": {
+            "external_cli_disabled": "已通过 TOKENS_QUOTA_DISABLE_CLI=1 禁用外部 CLI",
+            "agy_cli_timeout": "`agy usage` 超过 {timeout}s 超时",
+            "agy_cli_error": "无法运行 `agy usage`",
+            "agy_cli_unavailable": "`agy usage` 失败或输出无法解析出额度数据",
+            "agy_cli_not_found": "PATH 中未找到 `agy`",
+        },
+        "unknown_reason": "`agy usage` 未返回可用数据",
+    },
+}
+
+
+def antigravity_quota_signal(now=None):
+    """Check whether Antigravity's official quota signal (``agy usage``) works.
+
+    Reuses quota.collect_antigravity_quota() for invocation, timeout, and
+    parsing, but disables its cache read/write so doctor stays read-only.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    agy_path = shutil.which("agy")
+    if not agy_path:
+        return {
+            "state": "not_installed",
+            "installed": False,
+            "reason": None,
+            "observed_at": None,
+            "windows": 0,
+        }
+    try:
+        result = quota.collect_antigravity_quota(
+            now, use_cache=False, save_cache=False)
+    except Exception:
+        result = {"kind": "none", "reason": "agy_cli_error", "windows": []}
+    if isinstance(result, dict) and result.get("kind") == "official" and result.get("windows"):
+        return {
+            "state": "available",
+            "installed": True,
+            "reason": None,
+            "observed_at": result.get("observed_at"),
+            "windows": len(result.get("windows") or []),
+        }
+    reason = (result.get("reason") if isinstance(result, dict) else None) or "agy_cli_unavailable"
+    return {
+        "state": "installed_unreadable",
+        "installed": True,
+        "reason": reason,
+        "observed_at": None,
+        "windows": 0,
+    }
+
 
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
     for source in selected:
         files_fn, _ = readers.SOURCES[source]
-        root = source_registry.BY_NAME[source].root()
+        entry = source_registry.BY_NAME[source]
         error = None
         try:
             files = files_fn()
@@ -37,11 +238,13 @@ def collect(sources=None):
         except OSError:
             files, error = [], "discovery_failed"
         readable = sum(os.path.isfile(path) and os.access(path, os.R_OK) for path in files)
+        exists, _source_readable, source_roots = source_registry.source_presence(entry)
+        root = _active_root(entry, source_roots)
         source_rows.append({
             "source": source,
             "root": root,
-            "exists": os.path.isfile(root) if source_registry.BY_NAME[source].root_kind == "file"
-            else os.path.isdir(root),
+            "roots": list(source_roots),
+            "exists": exists,
             "files": len(files),
             "readable": readable,
             **({"error": error} if error else {}),
@@ -56,6 +259,9 @@ def collect(sources=None):
         "output_parent_writable": _parent_writable(config.OUT_DIR),
         "cache": config.CACHE_FILE,
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
+        "alerts": alerts.doctor_status(),
+        "claude_quota_signal": claude_quota_signal(),
+        "antigravity_quota_signal": antigravity_quota_signal(),
         "sources": source_rows,
         "discovery": _discovery_rows(),
     }
@@ -64,10 +270,8 @@ def collect(sources=None):
 def _discovery_rows():
     rows = []
     for source in source_registry.SOURCES:
-        root = source.root()
-        exists = (os.path.isfile(root) if source.root_kind == "file"
-                  else os.path.isdir(root))
-        readable = exists and os.access(root, os.R_OK)
+        exists, readable, roots = source_registry.source_presence(source)
+        root = _active_root(source, roots)
         files = 0
         if exists:
             try:
@@ -78,6 +282,7 @@ def _discovery_rows():
             "source": source.name,
             "label": source.label,
             "root": root,
+            "roots": list(roots),
             "exists": exists,
             "readable": readable,
             "files": files,
@@ -163,6 +368,476 @@ def collect_models(sources=None, since=None, until=None, use_cache=True):
     if enabled["opencode"]:
         report["opencode_health"] = _opencode_health(config.OPENCODE_DB, opencode_produced)
     return report
+
+
+def collect_pricing_coverage(sources=None, days=PRICING_WINDOW_DAYS,
+                             use_cache=True, now=None, records=None):
+    """Price coverage for the last ``days`` days, in the user's timezone.
+
+    Uses the normal reader entry point (aggregated records only) and the same
+    price table and per-record decision as the cost ledger, so "unpriced" here
+    means exactly what it means on the dashboard and in `tokens outcomes`.
+    """
+    selected = (list(sources) if sources is not None
+                else [source.name for source in source_registry.SOURCES])
+    if records is None:
+        records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
+    today = (now or datetime.now(config.TZ)).date()
+    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    until = today.isoformat()
+    rates_table = outcomes._reference_rates()
+
+    per_source = {}
+    unpriced_models = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        source, day = record.get("source"), record.get("date")
+        if not isinstance(source, str) or not isinstance(day, str):
+            continue
+        if day < since or day > until:
+            continue
+        total = record.get("total")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        bucket = per_source.get(source)
+        if bucket is None:
+            bucket = per_source[source] = {
+                "source": source,
+                "label": _source_label(source),
+                "tokens": 0, "priced_tokens": 0, "unpriced_tokens": 0,
+                "calls": 0, "unpriced_calls": 0,
+            }
+        bucket["tokens"] += total
+        bucket["calls"] += 1
+        _parts, rates = outcomes._model_rates(record, rates_table)
+        if rates is not None:
+            bucket["priced_tokens"] += total
+            continue
+        bucket["unpriced_tokens"] += total
+        bucket["unpriced_calls"] += 1
+        model = record.get("model")
+        model = model if isinstance(model, str) and model else "unknown"
+        reason, missing = _pricing_reason(record, rates_table)
+        entry = unpriced_models.setdefault((source, model), {
+            "source": source,
+            "label": bucket["label"],
+            "model": model,
+            "calls": 0,
+            "tokens": 0,
+            "first": day,
+            "last": day,
+            "reason": reason,
+            "missing_rates": list(missing),
+        })
+        entry["calls"] += 1
+        entry["tokens"] += total
+        entry["first"] = min(entry["first"], day)
+        entry["last"] = max(entry["last"], day)
+        if reason != REASON_MISSING_RATE:
+            entry["missing_rates"] = []
+        elif not entry["missing_rates"]:
+            entry["missing_rates"] = list(missing)
+
+    source_rows = []
+    for source in selected:
+        row = per_source.get(source)
+        if row is None:
+            continue
+        row["priced_ratio"] = (row["priced_tokens"] / row["tokens"]) if row["tokens"] else 1.0
+        source_rows.append(row)
+    source_rows.sort(key=lambda row: (-row["tokens"], row["source"]))
+
+    ranked = sorted(unpriced_models.values(),
+                    key=lambda row: (-row["tokens"], row["source"], row["model"]))
+    totals = {
+        "tokens": sum(row["tokens"] for row in source_rows),
+        "priced_tokens": sum(row["priced_tokens"] for row in source_rows),
+        "unpriced_tokens": sum(row["unpriced_tokens"] for row in source_rows),
+        "calls": sum(row["calls"] for row in source_rows),
+        "unpriced_calls": sum(row["unpriced_calls"] for row in source_rows),
+    }
+    totals["priced_ratio"] = (totals["priced_tokens"] / totals["tokens"]
+                              if totals["tokens"] else 1.0)
+    return {
+        "days": days,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "totals": totals,
+        "sources": source_rows,
+        "unpriced_model_count": len(ranked),
+        "unpriced_models": ranked[:PRICING_TOP_MODELS],
+    }
+
+
+def _empty_attribution_bucket():
+    return {
+        "sessions": 0,
+        "tokens": 0,
+        "cost": Decimal(0),
+        "in_repo": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "cwd_only": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "no_cwd": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+        "undetermined": {"sessions": 0, "tokens": 0, "cost": Decimal(0)},
+    }
+
+
+def _finalize_attribution_bucket(bucket):
+    in_repo = bucket["in_repo"]
+    cwd_only = bucket["cwd_only"]
+    no_cwd = bucket["no_cwd"]
+    undetermined = bucket["undetermined"]
+    attributed_sessions = in_repo["sessions"] + cwd_only["sessions"]
+    attributed_tokens = in_repo["tokens"] + cwd_only["tokens"]
+    attributed_cost = in_repo["cost"] + cwd_only["cost"]
+    total_sessions = bucket["sessions"]
+    total_tokens = bucket["tokens"]
+    total_cost = bucket["cost"]
+    if total_tokens > 0:
+        attributed_ratio = attributed_tokens / total_tokens
+    elif total_sessions > 0:
+        attributed_ratio = attributed_sessions / total_sessions
+    else:
+        attributed_ratio = 1.0
+    attributed_session_ratio = (
+        attributed_sessions / total_sessions if total_sessions > 0 else 1.0
+    )
+    attributed_cost_ratio = (
+        float(attributed_cost / total_cost) if total_cost > 0 else None
+    )
+    return {
+        "sessions": total_sessions,
+        "tokens": total_tokens,
+        "cost": outcomes._money(total_cost),
+        "in_repo": {
+            "sessions": in_repo["sessions"],
+            "tokens": in_repo["tokens"],
+            "cost": outcomes._money(in_repo["cost"]),
+        },
+        "cwd_only": {
+            "sessions": cwd_only["sessions"],
+            "tokens": cwd_only["tokens"],
+            "cost": outcomes._money(cwd_only["cost"]),
+        },
+        "no_cwd": {
+            "sessions": no_cwd["sessions"],
+            "tokens": no_cwd["tokens"],
+            "cost": outcomes._money(no_cwd["cost"]),
+        },
+        "undetermined": {
+            "sessions": undetermined["sessions"],
+            "tokens": undetermined["tokens"],
+            "cost": outcomes._money(undetermined["cost"]),
+        },
+        "attributed": {
+            "sessions": attributed_sessions,
+            "tokens": attributed_tokens,
+            "cost": outcomes._money(attributed_cost),
+        },
+        "attributed_ratio": attributed_ratio,
+        "attributed_session_ratio": attributed_session_ratio,
+        "attributed_cost_ratio": attributed_cost_ratio,
+    }
+
+
+def _sessionless_windows(records, rates_table):
+    """Group records without a `session` field (such as Codex native_session).
+
+    Uses the same model canonicalization and reference rate math as
+    `outcomes.session_windows`, so sources whose reader leaves `session` empty
+    still report their attribution gap instead of disappearing.
+    """
+    groups = {}
+    for record in records:
+        source = record.get("source") or "unknown"
+        native = record.get("native_session")
+        if isinstance(native, str) and native:
+            key = ("native", source, native)
+        else:
+            key = ("fallback", source, record.get("date") or "", record.get("cwd") or "")
+        total = record.get("total", 0) or 0
+        window = groups.get(key)
+        if window is None:
+            window = groups[key] = {
+                "tokens": 0, "cwds": {}, "models": {}, "source_tokens": {},
+                "priced": {},
+            }
+        window["tokens"] += total
+        cwd = record.get("cwd")
+        if cwd:
+            window["cwds"][cwd] = window["cwds"].get(cwd, 0) + total
+        window["source_tokens"][source] = window["source_tokens"].get(source, 0) + total
+        model = outcomes.canonical_model_name(record.get("model"))
+        if model:
+            window["models"][model] = window["models"].get(model, 0) + total
+        parts, rates = outcomes._model_rates(record, rates_table)
+        if parts is None:
+            continue
+        pkey = (source, model)
+        bucket = window["priced"].get(pkey)
+        if bucket is None:
+            bucket = window["priced"][pkey] = [Decimal(0)] * len(parts)
+        for index, (part, rate) in enumerate(zip(parts, rates)):
+            if rate is not None and part:
+                bucket[index] += Decimal(part) * rate
+    for window in groups.values():
+        window["cwd"] = (max(window["cwds"], key=window["cwds"].get)
+                         if window["cwds"] else None)
+        model_costs = {}
+        source_costs = {}
+        for (source, model), bucket in window["priced"].items():
+            amount = sum(bucket) / Decimal(1_000_000)
+            model_costs[model] = model_costs.get(model, Decimal(0)) + amount
+            source_costs[source] = source_costs.get(source, Decimal(0)) + amount
+        window["model_costs"] = model_costs
+        window["source_costs"] = source_costs
+        window["cost"] = sum(model_costs.values(), Decimal(0))
+        del window["priced"]
+    return groups
+
+
+def collect_attribution_coverage(
+    sources=None,
+    days=ATTRIBUTION_WINDOW_DAYS,
+    use_cache=True,
+    now=None,
+    records=None,
+    repo_budget=ATTRIBUTION_REPO_BUDGET,
+    repo_timeout=ATTRIBUTION_REPO_TIMEOUT_SECONDS,
+):
+    """Project attribution coverage for the last ``days`` days in user timezone.
+
+    Reuses `outcomes.session_windows` and `outcomes.repo_root` (plus its cache)
+    so repository decisions match `tokens outcomes`. Cold repo lookups are
+    bounded by ``repo_budget`` and ``repo_timeout``; sessions whose repository
+    cannot be determined within those limits are counted under ``undetermined``
+    instead of stalling.
+    """
+    selected = (list(sources) if sources is not None
+                else [source.name for source in source_registry.SOURCES])
+    selected_set = set(selected)
+    if records is None:
+        records = readers.read_all(sources=selected, use_cache=use_cache) if selected else []
+    today = (now or datetime.now(config.TZ)).date()
+    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    until = today.isoformat()
+    rates_table = outcomes._reference_rates()
+
+    session_records = []
+    sessionless_records = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        source, day = record.get("source"), record.get("date")
+        if not isinstance(source, str) or not isinstance(day, str):
+            continue
+        if source not in selected_set:
+            continue
+        if day < since or day > until:
+            continue
+        total = record.get("total")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        if record.get("session"):
+            session_records.append(record)
+        else:
+            sessionless_records.append(record)
+
+    entries = []
+    if session_records:
+        windows = outcomes.session_windows(session_records, rates_table=rates_table)
+        for sid, window in windows.items():
+            entries.append((("session", sid), window, sid))
+    if sessionless_records:
+        windows = _sessionless_windows(sessionless_records, rates_table)
+        for key, window in windows.items():
+            entries.append((key, window, None))
+
+    # Resolve highest-token sessions first so any budget cap keeps the largest
+    # usage buckets classified deterministically.
+    entries.sort(key=lambda item: (-item[1]["tokens"], item[0]))
+
+    deadline = (time.monotonic() + repo_timeout
+                if repo_timeout is not None else None)
+    max_lookups = max(0, repo_budget) if repo_budget is not None else None
+    lookups = 0
+    resolved_cwds = {}
+    resolved_non_opencode_cwds = {}
+    undetermined_reasons = {"repo_timeout": 0, "repo_budget_exceeded": 0}
+
+    def _resolve_repo(cwd, sid, is_opencode):
+        nonlocal lookups
+        if cwd is None:
+            if not is_opencode or not sid:
+                return None, None
+            in_cache = (None, sid) in outcomes._OPENCODE_REPO_CACHE
+            if not in_cache:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, "repo_timeout"
+                if max_lookups is not None and lookups >= max_lookups:
+                    return None, "repo_budget_exceeded"
+                lookups += 1
+            try:
+                return outcomes.repo_root(None, sid), None
+            except (subprocess.TimeoutExpired, TimeoutError):
+                return None, "repo_timeout"
+
+        if cwd in resolved_cwds:
+            return resolved_cwds[cwd], None
+        if not is_opencode and cwd in resolved_non_opencode_cwds:
+            return resolved_non_opencode_cwds[cwd], None
+
+        if (cwd, sid) in outcomes._REPO_CACHE:
+            effective_sid = sid
+            in_cache = True
+        else:
+            effective_sid = sid if is_opencode else None
+            in_cache = (
+                (cwd, effective_sid) in outcomes._REPO_CACHE
+                or (effective_sid is None and cwd in outcomes._REPO_CACHE)
+            )
+        if not in_cache:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, "repo_timeout"
+            if max_lookups is not None and lookups >= max_lookups:
+                return None, "repo_budget_exceeded"
+            lookups += 1
+        try:
+            repo = outcomes.repo_root(cwd, effective_sid)
+        except (subprocess.TimeoutExpired, TimeoutError):
+            return None, "repo_timeout"
+        if repo is not None:
+            resolved_cwds[cwd] = repo
+        elif not is_opencode:
+            resolved_non_opencode_cwds[cwd] = None
+        return repo, None
+
+    per_source = {}
+    totals_raw = _empty_attribution_bucket()
+    no_cwd_models = {}
+
+    for _key, window, lookup_sid in entries:
+        cwd = window.get("cwd")
+        window_sources = sorted(set(window["source_tokens"]) | set(window["source_costs"]))
+        is_opencode = "opencode" in window_sources
+        repo, undetermined_reason = _resolve_repo(cwd, lookup_sid, is_opencode)
+        if undetermined_reason is not None:
+            category = "undetermined"
+            undetermined_reasons[undetermined_reason] += 1
+        elif repo:
+            category = "in_repo"
+        elif cwd:
+            category = "cwd_only"
+        else:
+            category = "no_cwd"
+
+        totals_raw["sessions"] += 1
+        totals_raw["tokens"] += window["tokens"]
+        totals_raw["cost"] += window["cost"]
+        totals_raw[category]["sessions"] += 1
+        totals_raw[category]["tokens"] += window["tokens"]
+        totals_raw[category]["cost"] += window["cost"]
+
+        for source in window_sources:
+            if source not in selected_set:
+                continue
+            bucket = per_source.get(source)
+            if bucket is None:
+                bucket = per_source[source] = _empty_attribution_bucket()
+            src_tokens = window["source_tokens"].get(source, 0)
+            src_cost = window["source_costs"].get(source, Decimal(0))
+            bucket["sessions"] += 1
+            bucket["tokens"] += src_tokens
+            bucket["cost"] += src_cost
+            bucket[category]["sessions"] += 1
+            bucket[category]["tokens"] += src_tokens
+            bucket[category]["cost"] += src_cost
+
+        if category == "no_cwd":
+            models = set(window["models"]) | set(window["model_costs"])
+            for model in models:
+                model_name = model if isinstance(model, str) and model else "unknown"
+                entry = no_cwd_models.get(model_name)
+                if entry is None:
+                    entry = no_cwd_models[model_name] = {
+                        "model": model_name,
+                        "sessions": 0,
+                        "tokens": 0,
+                        "cost": Decimal(0),
+                        "sources": set(),
+                    }
+                entry["sessions"] += 1
+                entry["tokens"] += window["models"].get(model, 0)
+                entry["cost"] += window["model_costs"].get(model, Decimal(0))
+                entry["sources"].update(s for s in window_sources if s in selected_set)
+
+    source_rows = []
+    for source in selected:
+        bucket = per_source.get(source)
+        if bucket is None:
+            continue
+        row = {
+            "source": source,
+            "label": _source_label(source),
+            **_finalize_attribution_bucket(bucket),
+        }
+        source_rows.append(row)
+    source_rows.sort(key=lambda row: (-row["tokens"], row["source"]))
+
+    ranked_models = sorted(
+        no_cwd_models.values(),
+        key=lambda row: (-row["cost"], -row["tokens"], row["model"]),
+    )
+    top_models = [
+        {
+            "model": row["model"],
+            "sessions": row["sessions"],
+            "tokens": row["tokens"],
+            "cost": outcomes._money(row["cost"]),
+            "sources": sorted(row["sources"]),
+        }
+        for row in ranked_models[:ATTRIBUTION_TOP_MODELS]
+    ]
+
+    return {
+        "days": days,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "totals": _finalize_attribution_bucket(totals_raw),
+        "sources": source_rows,
+        "no_cwd_model_count": len(ranked_models),
+        "no_cwd_models": top_models,
+        "undetermined_reasons": {
+            key: count for key, count in undetermined_reasons.items() if count
+        },
+    }
+
+
+def _source_label(source):
+    registered = source_registry.BY_NAME.get(source)
+    return registered.label if registered is not None else source
+
+
+def _pricing_reason(record, rates_table):
+    """Why `_model_rates` refused this record: name, component, or evidence."""
+    model = record.get("model")
+    rates = rates_table.get(model) if isinstance(model, str) else None
+    if rates is None:
+        return REASON_UNKNOWN_MODEL, []
+    parts, uncertain = readers.billing_view(record)
+    if uncertain:
+        return REASON_UNVERIFIABLE, []
+    if len(rates) != len(parts):
+        return REASON_UNKNOWN_MODEL, []
+    missing = [name for name, part, rate in zip(readers.BILLING_COMPONENTS, parts, rates)
+               if rate is None and part]
+    if missing:
+        return REASON_MISSING_RATE, missing
+    # Rates cover every used component, so _model_rates would have priced it;
+    # keep the fallback explicit instead of guessing.
+    return REASON_UNVERIFIABLE, []
 
 
 def _add_group(groups, source, request, model, day, total, basis):
@@ -416,11 +1091,310 @@ def _parent_writable(path):
     return os.path.isdir(probe) and os.access(probe, os.W_OK)
 
 
-def print_report(report):
+_COMPONENT_LABELS = {
+    "en": {"input": "input", "output": "output", "cache_read": "cache read",
+           "cache_write": "cache write", "thoughts": "reasoning"},
+    "zh": {"input": "输入", "output": "输出", "cache_read": "缓存读",
+           "cache_write": "缓存写", "thoughts": "推理"},
+}
+
+_PRICING_TEXT = {
+    "en": {
+        "title": "Pricing coverage (last {days} days, {since}..{until})",
+        "source": "source", "tokens": "tokens", "priced": "priced",
+        "unpriced": "unpriced", "share": "priced share",
+        "top": "Unpriced models (top {limit} by tokens):",
+        "model": "model", "calls": "calls", "span": "first..last",
+        "all_priced": "all priced",
+        "no_usage": "no usage in this window",
+        "reason_unknown_model": "name not in the price table",
+        "reason_missing_component": "price table has no rate for: {parts}",
+        "reason_unverifiable_billing": "usage evidence is incomplete; cannot price",
+        "tip_prices": "Set your own rates in the dashboard under Cost ledger → Set unit prices.",
+        "tip_report": "When reporting to the project, the model name alone is enough.",
+        "more": "… and {n} more unpriced models",
+    },
+    "zh": {
+        "title": "定价覆盖（最近 {days} 天，{since}..{until}）",
+        "source": "来源", "tokens": "token", "priced": "已定价",
+        "unpriced": "待定价", "share": "已定价占比",
+        "top": "待定价模型（按 token 前 {limit} 个）：",
+        "model": "模型", "calls": "次调用", "span": "首次..末次",
+        "all_priced": "全部已定价",
+        "no_usage": "该窗口内没有用量",
+        "reason_unknown_model": "名字不在价格表",
+        "reason_missing_component": "价格表缺分量：{parts}",
+        "reason_unverifiable_billing": "用量证据不完整，无法定价",
+        "tip_prices": "可以在看板「费用账本 → 设置单价」里自己填价。",
+        "tip_report": "报给项目时，只需要提供模型名。",
+        "more": "…另有 {n} 个待定价模型未列出",
+    },
+}
+
+
+def print_pricing_coverage(coverage, lang="en"):
+    """Print the pricing coverage section; one line when everything is priced."""
+    text = _PRICING_TEXT.get(lang, _PRICING_TEXT["en"])
+    header = text["title"].format(days=coverage["days"], since=coverage["since"],
+                                  until=coverage["until"])
+    totals = coverage["totals"]
+    print()
+    if not totals["tokens"]:
+        print(f"  {header}: {text['no_usage']}")
+        return
+    if coverage["unpriced_model_count"] == 0:
+        print(f"  {header}: {text['all_priced']}")
+        return
+    print(f"  {header}:")
+    rows = coverage["sources"]
+    source_width = max([_display_width(text["source"])]
+                       + [_display_width(row["label"]) for row in rows])
+    number_widths = [
+        max(_display_width(text["tokens"]),
+            max(len(f"{row['tokens']:,}") for row in rows)),
+        max(_display_width(text["priced"]),
+            max(len(f"{row['priced_tokens']:,}") for row in rows)),
+        max(_display_width(text["unpriced"]),
+            max(len(f"{row['unpriced_tokens']:,}") for row in rows)),
+        max(_display_width(text["share"]), len("100.0%")),
+    ]
+    print(f"    {_pad(text['source'], source_width)}  "
+          f"{_rpad(text['tokens'], number_widths[0])}  "
+          f"{_rpad(text['priced'], number_widths[1])}  "
+          f"{_rpad(text['unpriced'], number_widths[2])}  "
+          f"{_rpad(text['share'], number_widths[3])}")
+    for row in rows:
+        print(f"    {_pad(row['label'], source_width)}  "
+              f"{row['tokens']:>{number_widths[0]},}  "
+              f"{row['priced_tokens']:>{number_widths[1]},}  "
+              f"{row['unpriced_tokens']:>{number_widths[2]},}  "
+              f"{row['priced_ratio'] * 100:>{number_widths[3] - 1}.1f}%")
+    models = coverage["unpriced_models"]
+    print()
+    print("  " + text["top"].format(limit=PRICING_TOP_MODELS))
+    label_width = max([_display_width(text["source"])]
+                      + [_display_width(row["label"]) for row in models])
+    model_width = max([_display_width(text["model"])]
+                      + [_display_width(row["model"]) for row in models])
+    calls_width = max([_display_width(text["calls"])]
+                      + [len(str(row["calls"])) for row in models])
+    tokens_width = max([_display_width(text["tokens"])]
+                       + [len(f"{row['tokens']:,}") for row in models])
+    for row in models:
+        reason = text["reason_" + row["reason"]]
+        if row["reason"] == REASON_MISSING_RATE and row["missing_rates"]:
+            parts = ", ".join(_COMPONENT_LABELS.get(lang, _COMPONENT_LABELS["en"])
+                              .get(name, name) for name in row["missing_rates"])
+            reason = reason.format(parts=parts)
+        print(f"    {_pad(row['label'], label_width)}  "
+              f"{_pad(row['model'], model_width)}  "
+              f"{row['calls']:>{calls_width}} {text['calls']}  "
+              f"{row['tokens']:>{tokens_width},} {text['tokens']}  "
+              f"{row['first']}..{row['last']}  {reason}")
+    hidden = coverage["unpriced_model_count"] - len(models)
+    if hidden > 0:
+        print("    " + text["more"].format(n=hidden))
+    print()
+    print("  " + text["tip_prices"])
+    print("  " + text["tip_report"])
+
+
+_ATTRIBUTION_TEXT = {
+    "en": {
+        "title": "Attribution coverage (last {days} days, {since}..{until})",
+        "no_usage": "no usage in this window",
+        "source": "source",
+        "attributed": "attributed",
+        "category": "category",
+        "sessions": "sessions",
+        "tokens": "tokens",
+        "spend": "est. spend",
+        "cat_in_repo": "in git repo",
+        "cat_cwd_only": "cwd only",
+        "cat_no_cwd": "no cwd",
+        "cat_undetermined": "undetermined",
+        "top_no_cwd": "Top no-cwd models by spend (top {limit}):",
+        "model": "model",
+        "sessions_unit": "sessions",
+        "tokens_unit": "tokens",
+        "undetermined_note": "Undetermined sessions: {count} ({reasons})",
+        "reason_repo_timeout": "repo lookup timeout: {n}",
+        "reason_repo_budget_exceeded": "repo lookup budget exceeded: {n}",
+        "reason_sep": ", ",
+        "tip_roots": "Set TOKENS_PROJECT_ROOTS to group non-git directories under your project roots.",
+    },
+    "zh": {
+        "title": "归属覆盖（最近 {days} 天，{since}..{until}）",
+        "no_usage": "该窗口内没有用量",
+        "source": "来源",
+        "attributed": "归属占比",
+        "category": "分类",
+        "sessions": "会话数",
+        "tokens": "token",
+        "spend": "估算花费",
+        "cat_in_repo": "git 仓库",
+        "cat_cwd_only": "非仓库有 cwd",
+        "cat_no_cwd": "无 cwd",
+        "cat_undetermined": "未判定",
+        "top_no_cwd": "无 cwd 花费最多的模型（前 {limit} 个）：",
+        "model": "模型",
+        "sessions_unit": "个会话",
+        "tokens_unit": "token",
+        "undetermined_note": "未判定会话：{count}（{reasons}）",
+        "reason_repo_timeout": "仓库判断超时：{n}",
+        "reason_repo_budget_exceeded": "超出仓库判断预算：{n}",
+        "reason_sep": "，",
+        "tip_roots": "可设置 TOKENS_PROJECT_ROOTS，把非 git 项目目录归拢到项目根目录下。",
+    },
+}
+
+
+def print_attribution_coverage(coverage, lang="en"):
+    """Print the attribution coverage section (en or zh)."""
+    text = _ATTRIBUTION_TEXT.get(lang, _ATTRIBUTION_TEXT["en"])
+    header = text["title"].format(days=coverage["days"], since=coverage["since"],
+                                  until=coverage["until"])
+    totals = coverage["totals"]
+    print()
+    if not totals["sessions"] and not totals["tokens"]:
+        print(f"  {header}: {text['no_usage']}")
+        return
+    print(f"  {header}:")
+    rows = coverage["sources"]
+    table_lines = []
+    for row in rows:
+        share_str = f"{row['attributed_ratio'] * 100:.1f}%"
+        first = True
+        emitted = False
+        for cat in ATTRIBUTION_CATEGORIES:
+            bucket = row[cat]
+            if not bucket["sessions"] and not bucket["tokens"]:
+                continue
+            table_lines.append((
+                row["label"] if first else "",
+                share_str if first else "",
+                text["cat_" + cat],
+                f"{bucket['sessions']:,}",
+                f"{bucket['tokens']:,}",
+                f"${bucket['cost']:,.2f}",
+            ))
+            first = False
+            emitted = True
+        if not emitted:
+            table_lines.append((
+                row["label"],
+                share_str,
+                text["cat_no_cwd"],
+                "0",
+                "0",
+                "$0.00",
+            ))
+
+    col_headers = (
+        text["source"],
+        text["attributed"],
+        text["category"],
+        text["sessions"],
+        text["tokens"],
+        text["spend"],
+    )
+    widths = [
+        max([_display_width(col_headers[idx])]
+            + [_display_width(line[idx]) for line in table_lines])
+        for idx in range(6)
+    ]
+    print(f"    {_pad(col_headers[0], widths[0])}  "
+          f"{_rpad(col_headers[1], widths[1])}  "
+          f"{_pad(col_headers[2], widths[2])}  "
+          f"{_rpad(col_headers[3], widths[3])}  "
+          f"{_rpad(col_headers[4], widths[4])}  "
+          f"{_rpad(col_headers[5], widths[5])}")
+    for line in table_lines:
+        print(f"    {_pad(line[0], widths[0])}  "
+              f"{_rpad(line[1], widths[1])}  "
+              f"{_pad(line[2], widths[2])}  "
+              f"{_rpad(line[3], widths[3])}  "
+              f"{_rpad(line[4], widths[4])}  "
+              f"{_rpad(line[5], widths[5])}")
+
+    undetermined_count = totals["undetermined"]["sessions"]
+    if undetermined_count:
+        reasons = coverage.get("undetermined_reasons") or {}
+        parts = [
+            text.get("reason_" + key, f"{key}: {{n}}").format(n=count)
+            for key, count in sorted(reasons.items())
+            if count
+        ]
+        print()
+        print("  " + text["undetermined_note"].format(
+            count=undetermined_count,
+            reasons=text["reason_sep"].join(parts),
+        ))
+
+    models = coverage.get("no_cwd_models") or []
+    if models:
+        print()
+        print("  " + text["top_no_cwd"].format(limit=ATTRIBUTION_TOP_MODELS))
+        model_width = max([_display_width(text["model"])]
+                          + [_display_width(row["model"]) for row in models])
+        sessions_width = max(len(f"{row['sessions']:,}") for row in models)
+        tokens_width = max(len(f"{row['tokens']:,}") for row in models)
+        spend_width = max(len(f"${row['cost']:,.2f}") for row in models)
+        for row in models:
+            spend_str = f"${row['cost']:,.2f}"
+            print(f"    {_pad(row['model'], model_width)}  "
+                  f"{row['sessions']:>{sessions_width},} {text['sessions_unit']}  "
+                  f"{row['tokens']:>{tokens_width},} {text['tokens_unit']}  "
+                  f"{spend_str:>{spend_width}}")
+
+    if totals["no_cwd"]["sessions"] or totals["cwd_only"]["sessions"]:
+        print()
+        print("  " + text["tip_roots"])
+
+
+def print_report(report, coverage=None, attribution=None, lang="en"):
     print("tokens doctor")
     print(f"  Timezone: {report['timezone']}")
     print(f"  Output:   {report['output']} ({_status(report['output_parent_writable'])})")
     print(f"  Cache:    {report['cache']} ({_status(report['cache_parent_writable'])})")
+    roots = config.project_roots()
+    print(f"  Project roots: {os.pathsep.join(roots) if roots else '(none)'}")
+    alert_state = report.get("alerts") or alerts.doctor_status()
+    if alert_state.get("enabled"):
+        threshold = (f"${alert_state['absolute_usd']:,.2f}"
+                     if alert_state.get("absolute_usd") is not None else "off")
+        print(f"  Alerts:   on (absolute {threshold}; "
+              f"P99 x{alert_state['p99_multiplier']} over {alert_state['baseline_days']}d, "
+              f"minimum ${alert_state['minimum_usd']:,.2f})")
+    else:
+        print("  Alerts:   off (set TOKENS_ALERTS=1 to enable)")
+    signal = report.get("claude_quota_signal") or claude_quota_signal()
+    signal_text = _CLAUDE_QUOTA_TEXT.get(lang, _CLAUDE_QUOTA_TEXT["en"])
+    signal_state = signal.get("state")
+    if signal_state == "connected":
+        detail = signal_text["connected"].format(
+            observed=signal.get("observed_at") or "—")
+    elif signal_state == "configured_waiting":
+        detail = signal_text["waiting"]
+    else:
+        detail = signal_text["not_configured"]
+    print(f"  {signal_text['label']}: {detail}")
+    if signal_state == "not_configured":
+        print(signal_text["example"])
+    agy_signal = report.get("antigravity_quota_signal") or antigravity_quota_signal()
+    agy_text = _ANTIGRAVITY_QUOTA_TEXT.get(lang, _ANTIGRAVITY_QUOTA_TEXT["en"])
+    agy_state = agy_signal.get("state")
+    if agy_state == "available":
+        agy_detail = agy_text["available"]
+    elif agy_state == "installed_unreadable":
+        reason = agy_signal.get("reason") or ""
+        reason_text = (agy_text["reasons"].get(reason)
+                       or agy_text["unknown_reason"]).format(
+                           timeout=quota.ANTIGRAVITY_CLI_TIMEOUT)
+        agy_detail = agy_text["installed_unreadable"].format(reason=reason_text)
+    else:
+        agy_detail = agy_text["not_installed"]
+    print(f"  {agy_text['label']}: {agy_detail}")
     print("  Sources:")
     for row in report["sources"]:
         if row.get("error"):
@@ -441,6 +1415,10 @@ def print_report(report):
         if row["exists"] and not row["readable"]:
             state = "unreadable"
         print(f"    {row['label']:<12} {state:<9} {row['root']} ({row['files']} candidates)")
+    if coverage is not None:
+        print_pricing_coverage(coverage, lang=lang)
+    if attribution is not None:
+        print_attribution_coverage(attribution, lang=lang)
 
 
 def _status(ok):

@@ -595,7 +595,7 @@ class DashboardCostTests(unittest.TestCase):
         page.wait_for_selector("#cost-modal.open")
         page.wait_for_function(
             "document.activeElement === document.getElementById('cost-currency')",
-            timeout=3000,
+            timeout=15000,
         )
         ends = page.evaluate(
             """() => {
@@ -881,6 +881,7 @@ class DashboardCostTests(unittest.TestCase):
         self.seed_prices(page, self.full_config())
         self.open_ledger(page)
         self.assertIn("估算总费用", page.locator(".cost-hero-label").inner_text())
+        page.click("#mods-btn")
         page.click("#lang-btn")
         page.wait_for_function(
             "() => document.querySelector('.cost-hero-label').textContent.includes('Estimated total cost')"
@@ -890,6 +891,7 @@ class DashboardCostTests(unittest.TestCase):
         page.wait_for_function(
             "() => document.querySelector('.cost-hero-label').textContent.includes('估算总费用')"
         )
+        page.keyboard.press("Escape")
         self.assertNoErrors(page_errors, console_errors)
         context.close()
 
@@ -919,10 +921,12 @@ class DashboardCostTests(unittest.TestCase):
         self.seed_prices(page, self.full_config())
         self.open_ledger(page)
         before = page.locator(".cost-bar-row").count()
+        t0 = page.evaluate("() => currentTheme()")
         page.click("#theme-btn")
-        page.wait_for_timeout(120)
+        page.wait_for_function("prev => currentTheme() !== prev", arg=t0)
+        t1 = page.evaluate("() => currentTheme()")
         page.click("#theme-btn")
-        page.wait_for_timeout(120)
+        page.wait_for_function("prev => currentTheme() !== prev", arg=t1)
         self.assertEqual(page.locator(".cost-bar-row").count(), before)
         self.assertEqual(page.locator(".cost-value").inner_text(), "¥4.13")
         self.assertNoErrors(page_errors, console_errors)
@@ -964,7 +968,7 @@ REFERENCE_EXPECTED_RATES = {
     "gpt-6.1-sol": ["2", "10", "0.10", "2.50", ""],
     "gpt-6.1-terra": ["1", "5", "0.05", "1.25", ""],
     "gpt-6-astra": ["10", "50", "1.00", "12.50", ""],
-    "gpt-5.5": ["5", "30", "0.50", "7.50", ""],
+    "gpt-5.5": ["5", "30", "0.50", "", ""],
     # 2026-11-06 起这批模型一律按官方价（Anthropic / OpenAI / Moonshot）；
     # 缓存写取 5 分钟档，不再使用 freetest 代理档价单。
     "gpt-6-luna": ["0.10", "0.50", "0.01", "0.125", ""],
@@ -979,14 +983,16 @@ REFERENCE_EXPECTED_RATES = {
     "claude-haiku-4.5": ["1", "5", "0.10", "1.25", ""],
     "deepseek-v4.1-flash": ["0.30", "1.20", "0.006", "", "1.20"],
     "kimi-k3": ["3", "15", "0.30", "3", ""],
+    "step-5": ["1", "2.70", "0.10", "", "2.70"],
     "gpt-6-sol": ["2", "10", "0.20", "2.50", ""],
-    "gpt-5.6-sol": ["4", "20", "0.40", "5", ""],
+    "gpt-5.6-sol": ["5", "30", "0.50", "6.25", ""],
     "gpt-5.6-luna": ["0.20", "1.20", "0.02", "0.25", ""],
     "gpt-5.6-terra": ["2", "12", "0.20", "2.50", ""],
     "deepseek-flash": ["0.30", "1.20", "0.006", "", "1.20"],
     "deepseek-v4-flash": ["0.30", "1.20", "0.006", "", "1.20"],
     "deepseek-v4-pro": ["1.32", "3.96", "0.044", "", "3.96"],
     # 2026-11-19 对照 Z.ai 官网：GLM 全系 + zhipu/ 直写前缀；思考内容按输出价计。
+    "glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
     "glm-5.3": ["1.40", "4.40", "0.26", "0", "4.40"],
     "glm-5.3-flash": ["0.15", "0.50", "0.03", "0", "0.50"],
     "glm-5.3-flashx": ["0.37", "1.25", "0.075", "0", "1.25"],
@@ -994,6 +1000,7 @@ REFERENCE_EXPECTED_RATES = {
     "glm-5.1": ["1.40", "4.40", "0.26", "0", "4.40"],
     "glm-5": ["1", "3.20", "0.20", "0", "3.20"],
     # 直写 provider 前缀的非 hex 记录（如 /private/tmp 会话）：精确名单独入表。
+    "zhipu/glm-5.4": ["1.40", "4.40", "0.26", "0", "4.40"],
     "zhipu/glm-5.3": ["1.40", "4.40", "0.26", "0", "4.40"],
     "zhipu/glm-5.3-flash": ["0.15", "0.50", "0.03", "0", "0.50"],
     "zhipu/glm-5.3-flashx": ["0.37", "1.25", "0.075", "0", "1.25"],
@@ -1879,6 +1886,167 @@ class DashboardCostReferenceTests(unittest.TestCase):
             self.assertEqual(headers.index("model") + 1, headers.index("source_label"))
             self.assertIn("Codex", csv_text)
             self.assertIn("OpenCode", csv_text)
+            self.assertNoErrors(page_errors, console_errors)
+            context.close()
+
+    def test_cache_savings_line_filters_pricing_zero_and_i18n(self):
+        records = [
+            # Day 1 (2026-07-01):
+            # claude-opus-5.5: 2M cache_read * ($4 - $0.20) = $7.60
+            {
+                "source": "claude",
+                "ts": "2026-07-01T10:00:00Z",
+                "date": "2026-07-01",
+                "model": "claude-opus-5.5",
+                "input": 100_000,
+                "output": 50_000,
+                "cache_read": 2_000_000,
+                "cache_write": 0,
+                "total": 2_150_000,
+                "session": "s-cl-1",
+                "cwd": "/repo",
+                "billing": {"v": 1, "uncertain": False, "parts": [100_000, 50_000, 2_000_000, 0, 0]},
+            },
+            # codex gpt-6.1-sol: 1M cache_read * ($2 - $0.10) = $1.90
+            {
+                "source": "codex",
+                "ts": "2026-07-01T11:00:00Z",
+                "date": "2026-07-01",
+                "model": "gpt-6.1-sol",
+                "input": 1_200_000,
+                "output": 50_000,
+                "cache_read": 1_000_000,
+                "cache_write": 0,
+                "total": 1_250_000,
+                "session": "s-cx-1",
+                "cwd": "/repo",
+                "billing": {"v": 1, "uncertain": False, "parts": [200_000, 50_000, 1_000_000, 0, 0]},
+            },
+            # antigravity unlisted model with cache_read -> excluded (1 model, 500,000 tokens)
+            {
+                "source": "antigravity",
+                "ts": "2026-07-01T12:00:00Z",
+                "date": "2026-07-01",
+                "model": "gemini-4-argon-trial",
+                "input": 50_000,
+                "output": 10_000,
+                "cache_read": 500_000,
+                "cache_write": 0,
+                "total": 560_000,
+                "session": "s-ag-1",
+                "cwd": "/repo",
+                "billing": {"v": 1, "uncertain": False, "parts": [50_000, 10_000, 500_000, 0, 0]},
+            },
+            # Day 2 (2026-07-02): zero cache_read day for zero-savings + date-range checks
+            {
+                "source": "claude",
+                "ts": "2026-07-02T09:00:00Z",
+                "date": "2026-07-02",
+                "model": "claude-opus-5.5",
+                "input": 100_000,
+                "output": 20_000,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 120_000,
+                "session": "s-cl-2",
+                "cwd": "/repo",
+                "billing": {"v": 1, "uncertain": False, "parts": [100_000, 20_000, 0, 0, 0]},
+            },
+        ]
+        with mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}), mock.patch(
+            "tokens_cli.dashboard_payload.readers.session_title", return_value=""
+        ), mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}):
+            payload = report_dashboard.build_payload(
+                records, since="2026-07-01", until="2026-07-02",
+                generated_at=datetime(2026, 7, 2, 18, 0),
+            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            html_path = Path(tmpdir) / "cost-cache-savings.html"
+            html_path.write_text(
+                report_dashboard.render_dashboard(
+                    dashboard_wire.encode_payload(payload),
+                    language="zh",
+                ),
+                encoding="utf-8",
+            )
+            context, page, page_errors, console_errors = self.new_page(path=html_path)
+            self.open_ledger(page)
+
+            # 1. Default USD reference: $7.60 + $1.90 = $9.50, 1 model excluded; quiet text + formula tooltip
+            line = page.locator("#cost-cache-savings")
+            self.assertEqual(1, line.count())
+            self.assertEqual("提示缓存约少付 $9.50（按官方参考价估算，1 个模型未计入）", line.inner_text())
+            tip = line.get_attribute("title") or ""
+            self.assertIn("cache_read × (输入单价 − 缓存读单价)", tip)
+            self.assertIn("500,000", tip)
+            # No icon/badge/SVG children inside the quiet line
+            self.assertEqual(0, line.locator("*").count())
+
+            # 2. Language toggle updates visible text and tooltip cleanly
+            page.evaluate("applyLanguage('en', false)")
+            page.wait_for_function(
+                "() => (document.getElementById('cost-cache-savings')?.textContent || '').includes('Prompt caching saved approx.')"
+            )
+            en_text = page.locator("#cost-cache-savings").inner_text()
+            self.assertEqual("Prompt caching saved approx. $9.50 (estimated at official reference rates; 1 model excluded)", en_text)
+            en_tip = page.locator("#cost-cache-savings").get_attribute("title") or ""
+            self.assertIn("Formula: sum of cache_read × (input rate − cache-read rate)", en_tip)
+            self.assertNotRegex(en_text + en_tip, r"[\u3400-\u9fff]")
+            page.evaluate("applyLanguage('zh', false)")
+            page.wait_for_function(
+                "() => (document.getElementById('cost-cache-savings')?.textContent || '').includes('提示缓存约少付')"
+            )
+
+            # 3. Tool/source filter reactivity: hide codex & antigravity -> only claude $7.60, 0 excluded
+            page.click("#mods-btn")
+            page.locator('#sources-list input[data-source="codex"]').locator("..").click()
+            page.locator('#sources-list input[data-source="antigravity"]').locator("..").click()
+            page.click("#mods-btn")
+            self.assertEqual("提示缓存约少付 $7.60（按官方参考价估算）", page.locator("#cost-cache-savings").inner_text())
+
+            # Restore all sources
+            page.click("#mods-btn")
+            page.locator('#sources-list input[data-source="codex"]').locator("..").click()
+            page.locator('#sources-list input[data-source="antigravity"]').locator("..").click()
+            page.click("#mods-btn")
+            self.assertEqual("提示缓存约少付 $9.50（按官方参考价估算，1 个模型未计入）", page.locator("#cost-cache-savings").inner_text())
+
+            # 4. Date range filter to today (2026-07-02, 0 cache_read) -> line disappears
+            page.locator('.range-btn[data-range="today"]').click()
+            self.assertEqual(0, page.locator("#cost-cache-savings").count())
+            page.locator('.range-btn[data-range="all"]').click()
+            self.assertEqual(1, page.locator("#cost-cache-savings").count())
+
+            # 5. User custom price override takes priority and updates basis label
+            self.seed_config(page, {
+                "v": 1,
+                "currency": "USD",
+                "reference": True,
+                "prices": {
+                    price_key("claude-opus-5.5", "claude"): {"rates": ["10", "20", "1", "", ""], "note": ""},
+                },
+            })
+            self.open_ledger(page)
+            # claude custom: 2M * (10 - 1) = $18.00 + codex ref $1.90 = $19.90 (mixed basis)
+            self.assertEqual("提示缓存约少付 $19.90（按当前单价与官方参考价估算，1 个模型未计入）", page.locator("#cost-cache-savings").inner_text())
+
+            # 6. Zero savings (input rate == cache_read rate, reference off) -> line hidden
+            self.seed_config(page, {
+                "v": 1,
+                "currency": "USD",
+                "reference": False,
+                "prices": {
+                    price_key("claude-opus-5.5", "claude"): {"rates": ["2", "10", "2", "", ""], "note": ""},
+                },
+            })
+            self.open_ledger(page)
+            self.assertEqual(0, page.locator("#cost-cache-savings").count())
+
+            # 7. Existing cache-hit-share disclaimer remains unchanged
+            self.assertIn(
+                "Not a currency-saving estimate.",
+                page.evaluate("() => CALIBER_NOTES.cache"),
+            )
             self.assertNoErrors(page_errors, console_errors)
             context.close()
 

@@ -78,18 +78,13 @@ _ALIAS_BLOCK_RE = re.compile(r"const COST_ALIASES=\{(.*?)\n\};", re.S)
 _ALIAS_RE = re.compile(r"'([^']+)'\s*:\s*'([^']+)'")
 
 
-def _reference_rates():
-    """Parse the official reference table out of cost_core.js (read-only).
-
-    The dashboard's cost math stays the single source of truth for prices;
-    this only mirrors it so outcomes converts tokens into the same reference
-    USD amounts the cost ledger shows.  A missing vendor rate ('') never
-    becomes a guessed zero.
-    """
-    cache = getattr(_reference_rates, "_cache", None)
+def _builtin_reference_rates():
+    """Parse the built-in official reference table out of cost_core.js (read-only)."""
+    cache = getattr(_builtin_reference_rates, "_cache", None)
     if cache is not None:
         return cache
     rates = {}
+    aliases = {}
     try:
         path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
@@ -109,10 +104,79 @@ def _reference_rates():
                 alias, target = match.groups()
                 if target in rates:
                     rates[alias] = rates[target]
+                    aliases[alias] = target
     except OSError:
         pass
-    _reference_rates._cache = rates
+    _builtin_reference_rates._cache = rates
+    _builtin_reference_rates._aliases = aliases
     return rates
+
+
+def _reference_rates():
+    """Return official rates from cost_core.js, with optional catalog fallback.
+
+    Built-in official prices always keep highest priority and are never
+    overridden by the optional local ``pricing-catalog-v1.json`` cache.
+    A missing vendor rate ('') never becomes a guessed zero.
+    """
+    builtin = _builtin_reference_rates()
+    aliases = getattr(_builtin_reference_rates, "_aliases", {})
+    _reference_rates._aliases = aliases
+    from . import pricing_catalog
+    cache_path = pricing_catalog.catalog_cache_path()
+    try:
+        st = os.stat(cache_path)
+        sig = (cache_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        _reference_rates._cache = builtin
+        _reference_rates._catalog_sig = None
+        return builtin
+    if getattr(_reference_rates, "_catalog_sig", None) == sig:
+        cached = getattr(_reference_rates, "_cache", None)
+        if cached is not None:
+            return cached
+    merged = {}
+    catalog = pricing_catalog.load_catalog()
+    if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
+        for model, spec in catalog["prices"].items():
+            if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
+                continue
+            raw_rates = spec.get("rates")
+            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                continue
+            merged[model] = [
+                None if value == "" else Decimal(value)
+                for value in raw_rates
+            ]
+    merged.update(builtin)
+    _reference_rates._cache = merged
+    _reference_rates._catalog_sig = sig
+    return merged
+
+
+def canonical_model_name(name):
+    """Name used to group the "by model" value table; never used for pricing.
+
+    Exactly two rules, both anchored on the reference price table:
+
+    * an explicit ``COST_ALIASES`` entry maps to its target
+      (``claude-opus-5-5-medium`` -> ``claude-opus-5.5``);
+    * ``<prefix>/<name>`` drops the provider prefix when ``<name>`` is an exact
+      reference name or alias (``zhipu/glm-5.3-flash`` -> ``glm-5.3-flash``).
+
+    Anything else is returned unchanged: no fuzzy matching, no date or case
+    folding.
+    """
+    if not isinstance(name, str) or not name:
+        return name
+    rates = _builtin_reference_rates()
+    aliases = getattr(_builtin_reference_rates, "_aliases", {})
+    if name in aliases:
+        return aliases[name]
+    _prefix, slash, tail = name.partition("/")
+    if slash and tail and "/" not in tail and tail in rates:
+        return aliases.get(tail, tail)
+    return name
 
 
 def _extra_emails():
@@ -216,6 +280,10 @@ def _opencode_project_repo(cwd, session):
                             repo = row[0]
                             break
                 if not repo and cwd:
+                    # OpenCode on Windows stores backslash directories, so a
+                    # subdirectory there is "<dir>\..." rather than "<dir>/...".
+                    sep = (config.recorded_pathmod(cwd).sep
+                           if isinstance(cwd, str) else "/")
                     for sql in (
                         "SELECT p.worktree FROM worktree w "
                         "JOIN project p ON p.id = w.project_id "
@@ -225,7 +293,7 @@ def _opencode_project_repo(cwd, session):
                         "WHERE d.directory = ? LIMIT 1",
                         "SELECT p.worktree FROM worktree w "
                         "JOIN project p ON p.id = w.project_id "
-                        "WHERE ? LIKE w.directory || '/' || '%' "
+                        "WHERE ? LIKE w.directory || '" + sep + "' || '%' "
                         "ORDER BY length(w.directory) DESC LIMIT 1",
                     ):
                         try:
@@ -263,8 +331,14 @@ def _repo_root(cwd, session=None, _tool_lookup=True):
     if cache_key in _REPO_CACHE:
         return _REPO_CACHE[cache_key]
     root = None
-    probe = os.path.abspath(cwd)
-    while True:
+    # A recorded cwd that is not rooted on this host (relative, empty, or a
+    # Windows path read on POSIX) must not be resolved against tokens' own
+    # working directory: that would attribute it to whatever repository
+    # tokens happens to run from.
+    local = (isinstance(cwd, str) and "\x00" not in cwd
+             and config._is_rooted_path(cwd))
+    probe = os.path.abspath(cwd) if local else None
+    while probe is not None:
         marker = os.path.join(probe, ".git")
         if os.path.isfile(marker):
             try:
@@ -294,6 +368,11 @@ def _repo_root(cwd, session=None, _tool_lookup=True):
         root = os.path.realpath(root)
     _REPO_CACHE[cache_key] = root
     return root
+
+
+def repo_root(cwd, session=None, _tool_lookup=True):
+    """Public entry point for repository resolution (reuses outcomes' cache)."""
+    return _repo_root(cwd, session=session, _tool_lookup=_tool_lookup)
 
 
 def _repo_identity(repo):
@@ -577,22 +656,48 @@ def _log_cache_usable(cached, blame_cache, identity, now_epoch):
     return True
 
 
-def _store_outcomes_cache(data):
+def _trimmed_cache_payload(data):
+    """Serialize within BLAME_CACHE_MAX_BYTES without O(n²) re-encoding.
+
+    The old loop re-encoded the whole cache once per evicted blame entry; on a
+    large store that is quadratic and made every dashboard build wait seconds
+    in json.dumps.  Prune sessions/entries once by count, then evict whole
+    batches per bucket (logs first: they are the largest and can be re-read).
+    """
+    entries = data.setdefault("entries", {})
+    logs = data.setdefault("logs", {})
+    sessions = data.setdefault("sessions", {})
+    while len(sessions) > 64:  # a few ranges x model views is plenty
+        sessions.pop(next(iter(sessions)))
+    if len(entries) > BLAME_CACHE_MAX_ENTRIES:
+        ordered = sorted(entries.items(), key=lambda kv: kv[1].get("t", 0))
+        for key, _value in ordered[:len(entries) - BLAME_CACHE_MAX_ENTRIES]:
+            del entries[key]
+    while True:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        size = len(payload.encode("utf-8"))
+        if size <= BLAME_CACHE_MAX_BYTES:
+            return payload
+        for bucket in (logs, entries, sessions):
+            if not bucket:
+                continue
+            # Drop a quarter of the bucket per pass.  Sizes are skewed (a few
+            # session summaries dominate), so evicting by the average item size
+            # could shave a few bytes and loop hundreds of times, re-encoding
+            # the whole cache each round.
+            take = max(1, len(bucket) // 4)
+            for key in list(bucket)[:take]:
+                bucket.pop(key, None)
+            break
+        else:
+            return payload  # nothing left to prune; keep a valid JSON write
+
+
+def _store_outcomes_cache(data, trim=True):
     try:
         os.makedirs(config.CACHE_DIR, exist_ok=True)
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        entries = data["entries"]
-        while len(payload.encode("utf-8")) > BLAME_CACHE_MAX_BYTES and entries:
-            key = min(entries, key=lambda k: entries[k].get("t", 0))
-            entries.pop(key)
-            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        sessions = data.setdefault("sessions", {})
-        while len(sessions) > 64:  # a few ranges x model views is plenty
-            sessions.pop(next(iter(sessions)))
-        if len(entries) > BLAME_CACHE_MAX_ENTRIES:
-            ordered = sorted(entries.items(), key=lambda kv: kv[1].get("t", 0))
-            for key, _value in ordered[:len(entries) - BLAME_CACHE_MAX_ENTRIES]:
-                del entries[key]
+        payload = (_trimmed_cache_payload(data) if trim else
+                   json.dumps(data, ensure_ascii=False, separators=(",", ":")))
         fd, tmp = tempfile.mkstemp(prefix=".outcomes-blame-", dir=config.CACHE_DIR)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -671,7 +776,7 @@ def _session_windows(records, rates_table, reasons, model_of=None):
         window["source_tokens"][source] = (
             window["source_tokens"].get(source, 0) + total)
         model = (model_of(record) if model_of is not None
-                 else record.get("model"))
+                 else canonical_model_name(record.get("model")))
         if model:
             window["models"][model] = window["models"].get(model, 0) + total
         parts, rates = _model_rates(record, rates_table)
@@ -702,6 +807,15 @@ def _session_windows(records, rates_table, reasons, model_of=None):
         window["cost"] = sum(model_costs.values(), Decimal(0))
         del window["priced"]
     return sessions
+
+
+def session_windows(records, rates_table=None, reasons=None, model_of=None):
+    """Public entry point for grouping records into session windows."""
+    if rates_table is None:
+        rates_table = _reference_rates()
+    if reasons is None:
+        reasons = {key: 0 for key in _STATUS_REASONS + _INFO_REASONS}
+    return _session_windows(records, rates_table, reasons, model_of=model_of)
 
 
 # ---------- main builder -------------------------------------------------------
@@ -746,16 +860,23 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
     }
     cache = _load_outcomes_cache(reasons)
     sessions = None
-    model_key = "canon" if model_of is not None else "raw"
+    # "raw" sessions group by canonical_model_name; the key changed when
+    # that grouping was introduced so older cached windows are not reused.
+    model_key = "canon" if model_of is not None else "raw-c1"
     if records_key:
         summary = cache["sessions"].get(f"{records_key}\0{model_key}")
         if summary is not None:
             sessions = _thaw_sessions(summary)
+    sessions_dirty = False
     if sessions is None:
         sessions = _session_windows(records, rates_table, reasons, model_of)
         if records_key and sessions:
             cache["sessions"][f"{records_key}\0{model_key}"] = _freeze_sessions(sessions)
-            _store_outcomes_cache(cache)
+            sessions_dirty = True
+            # Persist the session summary before the (possibly slow) git pass,
+            # but do not prune the log/blame budgets twice in one build; the
+            # final store below trims once with the complete data.
+            _store_outcomes_cache(cache, trim=False)
     if not sessions:
         return _decimals_to_floats(block)
     git_ready = _git_executable() is not None
@@ -934,6 +1055,11 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
             dirty = True
     if dirty or log_dirty:
         _store_outcomes_cache(blame_cache)
+    elif sessions_dirty:
+        # The early session write above skipped trimming; when nothing on the
+        # git side changed (all cached, or git missing) trim once here so the
+        # session summaries stay within their budget.
+        _store_outcomes_cache(cache)
 
     # ---- aggregate ----
     totals = block["totals"]
@@ -962,23 +1088,47 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
             return {key: tokens.get(key, 0) / total_tokens for key in keys}
         return {}
 
+    project_roots = sorted(config.project_roots(), key=len, reverse=True)
+    project_child_cache = {}
+    project_cwd_cache = {}
+
+    def _non_git_project(cwd):
+        if not cwd or not project_roots:
+            return cwd
+        if cwd in project_cwd_cache:
+            return project_cwd_cache[cwd]
+        grouped = cwd
+        if isinstance(cwd, str) and "\x00" not in cwd and config._is_rooted_path(cwd):
+            try:
+                real = os.path.realpath(cwd)
+            except (OSError, ValueError):
+                real = None
+            if real:
+                child = config.project_child(
+                    real, project_roots, project_child_cache)
+                if child is not None:
+                    grouped = child
+        project_cwd_cache[cwd] = grouped
+        return grouped
+
     def _project_label(window):
         cwd = window.get("cwd")
         repo = window.get("repo")
         # Sessions inside a worktree roll up to their repository; the worktree
         # itself is an implementation detail of one project and never becomes
         # its own project row.  A recovered repo also labels sessions whose
-        # working directory was deleted or never recorded.
+        # working directory was deleted or never recorded.  Sessions outside
+        # any git repository roll up to the first-level subdirectory under a
+        # configured TOKENS_PROJECT_ROOTS directory (same rule as Antigravity).
+        raw = repo or _non_git_project(cwd) or NO_CWD_LABEL
         if aliases is not None:
-            return aliases.get("project", repo or cwd or NO_CWD_LABEL)
-        if repo:
-            return repo
-        return cwd or NO_CWD_LABEL
+            return aliases.get("project", raw)
+        return raw
 
     for sid, window in sessions.items():
         label = _project_label(window)
         project = per_project.setdefault(label, _empty_project())
-        project["repo"] = bool(window.get("repo"))
+        project["repo"] = project["repo"] or bool(window.get("repo"))
         project["sessions"] += 1
         project["tokens"] += window["tokens"]
         project["cost"] += window["cost"]
@@ -1120,9 +1270,17 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         row["added"] = round(row["added"], 3)
         row["surviving"] = round(row["surviving"], 3)
         row["pending_added"] = round(row["pending_added"], 3)
+    merged = {}
+    if model_of is None:
+        names = {record.get("model") for record in records
+                 if isinstance(record, dict)}
+        for name in names:
+            canonical = canonical_model_name(name)
+            if name and canonical != name:
+                merged.setdefault(canonical, set()).add(name)
     block["models"] = [
-        dict(row, model=label) for label, row in sorted(per_model.items(),
-                                                        key=_value_sort)
+        dict(row, model=label, aliases=sorted(merged.get(label, ())))
+        for label, row in sorted(per_model.items(), key=_value_sort)
     ]
     block["sources"] = [
         dict(row, source=label) for label, row in sorted(per_source.items(),
@@ -1215,6 +1373,7 @@ _STATUS_TEXT = {
         "project_surviving": "留存",
         "project_cost": "花费",
         "project_tax": "返工税",
+        "projects_more": "其余 {count} 个项目 · 花费 {spend}",
         "value_by_model": "按模型",
         "value_by_source": "按工具",
         "value_name": "名称",
@@ -1227,6 +1386,7 @@ _STATUS_TEXT = {
         "value_per_dollar": "每 $1 留存行",
         "value_tax": "返工税",
         "value_low_sample": "* 样本少（少于 3 个会话或已定案花费低于 $1），不参与排名",
+        "value_merged": "{name} 包含 {aliases}（同一模型的不同写法，按同一行统计）",
         "value_alloc": "提交与行数按会话内花费占比分摊；手工提交不计入；同一会话可出现在多行。",
         "value_empty": "该范围没有可统计的模型或工具产出。",
         "tasks_title": "按 agent（来自 atb）",
@@ -1271,6 +1431,7 @@ _STATUS_TEXT = {
         "project_surviving": "Surviving",
         "project_cost": "Spend",
         "project_tax": "Rework",
+        "projects_more": "Other {count} projects · Spend {spend}",
         "value_by_model": "By model",
         "value_by_source": "By tool",
         "value_name": "Name",
@@ -1283,6 +1444,7 @@ _STATUS_TEXT = {
         "value_per_dollar": "Kept / $1",
         "value_tax": "Rework",
         "value_low_sample": "* low sample (fewer than 3 sessions or under $1 settled spend); not ranked",
+        "value_merged": "{name} includes {aliases} (other spellings of the same model, counted as one row)",
         "value_alloc": "Commits and lines are allocated by spend share inside each session; manual commits are excluded; one session can appear in several rows.",
         "value_empty": "No measurable models or tools in this range.",
         "tasks_title": "By agent (from atb)",
@@ -1364,6 +1526,11 @@ def _print_value_table(rows, title, text, key):
     print(text["value_alloc"])
     if low_sample:
         print(text["value_low_sample"])
+    for row in rows:
+        aliases = row.get("aliases") or []
+        if aliases:
+            print(text["value_merged"].format(
+                name=row[key], aliases=", ".join(aliases)))
 
 
 def _clip_path(path, width):
@@ -1420,7 +1587,11 @@ def print_report(report, lang="zh"):
           f"{text['project_commits']:>8} "
           f"{text['project_surviving']:>10} {text['project_cost']:>12} "
           f"{text['project_tax']:>10}")
-    for row in report["projects"][:15]:
+    ordered_projects = sorted(
+        report["projects"],
+        key=lambda row: (-row["cost"], row["project"]),
+    )
+    for row in ordered_projects[:15]:
         name = row["project"]
         if name == NO_CWD_LABEL:
             name = text["no_cwd_label"]
@@ -1429,6 +1600,16 @@ def print_report(report, lang="zh"):
         print(f"{name:38} {(text['yes'] if row['repo'] else text['no']):>4} "
               f"{row['commits']:>8} {row['surviving']:>10,} "
               f"{_fmt_money(row['cost']):>12} {_fmt_money(row['rework_tax']):>10}")
+    rest_projects = ordered_projects[15:]
+    if rest_projects:
+        rest_spend = sum(
+            (Decimal(str(row["cost"])) for row in rest_projects),
+            Decimal(0),
+        )
+        print(text["projects_more"].format(
+            count=len(rest_projects),
+            spend=_fmt_money(rest_spend),
+        ))
     _print_value_table(report.get("models", []), text["value_by_model"],
                        text, "model")
     _print_value_table(report.get("sources", []), text["value_by_source"],

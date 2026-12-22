@@ -1,0 +1,447 @@
+"""Pure CostCore and Playwright UI tests for the dynamic public price catalog (#131)."""
+from tests import _hermetic  # noqa: F401
+from tests import _node
+
+from datetime import date, datetime, time, timedelta, timezone
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+from tokens_cli import dashboard_wire, report_dashboard
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COST_CORE_JS = ROOT / "src" / "tokens_cli" / "dashboard_assets" / "cost_core.js"
+HAVE_NODE = shutil.which("node") is not None
+
+
+def _run_cost_core(js_expr: str) -> dict:
+    script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync({json.dumps(str(COST_CORE_JS))}, 'utf8');
+const sandbox = {{ globalThis: null }};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox, {{ filename: 'cost_core.js' }});
+const CostCore = sandbox.CostCore;
+const result = (() => {{
+{js_expr}
+}})();
+process.stdout.write(JSON.stringify(result, (_, v) => typeof v === 'bigint' ? v.toString() : v));
+"""
+    # Node writes UTF-8 JSON, regardless of the Windows ANSI code page.
+    proc = _node.run_node(script, capture_output=True, encoding="utf-8")
+    if proc.returncode != 0:
+        raise AssertionError(f"node failed: {proc.stderr or proc.stdout}")
+    return json.loads(proc.stdout)
+
+
+@unittest.skipUnless(HAVE_NODE, "node is required for CostCore unit tests")
+class PricingCorePureTests(unittest.TestCase):
+    def test_priority_manual_over_official_over_catalog(self):
+        out = _run_cost_core(
+            """
+const cfg = CostCore.defaultConfig();
+const catalog = {
+  updated_at: '2026-12-22T08:00:00Z',
+  prices: {
+    'claude-opus-5.5': { vendor: 'anthropic', rates: ['99','99','99','99',''], catalog: 'litellm', catalog_label: 'LiteLLM', date: '2026-12-22' },
+    'mystery-model-z': { vendor: 'other', rates: ['3','15','0.30','3.75',''], catalog: 'litellm', catalog_label: 'LiteLLM', date: '2026-12-22', tier: 'Catalog rate (LiteLLM)' },
+  },
+};
+const officialModel = { source: 'claude', model: 'claude-opus-5.5', identity: 'claude-opus-5.5', hidden: false };
+const catModel = { source: 'claude', model: 'mystery-model-z', identity: 'mystery-model-z', hidden: false };
+const manualCfg = {
+  v: 1, currency: 'USD', reference: true,
+  prices: { [CostCore.modelKey(catModel)]: { rates: ['1','2','0.1','0.2',''], note: 'negotiated' } },
+};
+return {
+  officialBeatsCatalog: CostCore.effectivePrice(officialModel, cfg, catalog),
+  catalogUsedWhenOfficialMissing: CostCore.effectivePrice(catModel, cfg, catalog),
+  manualBeatsCatalog: CostCore.effectivePrice(catModel, manualCfg, catalog),
+  manualBeatsOfficial: CostCore.effectivePrice(officialModel, {
+    v: 1, currency: 'USD', reference: true,
+    prices: { [CostCore.modelKey(officialModel)]: { rates: ['10','20','1','2',''], note: 'custom' } },
+  }, catalog),
+};
+"""
+        )
+        self.assertEqual(out["officialBeatsCatalog"]["entry"]["rates"][0], "4")
+        self.assertIsNone(out["officialBeatsCatalog"]["reference"].get("fromCatalog"))
+
+        self.assertEqual(out["catalogUsedWhenOfficialMissing"]["entry"]["rates"][0], "3")
+        self.assertTrue(out["catalogUsedWhenOfficialMissing"]["reference"]["fromCatalog"])
+        self.assertEqual(out["catalogUsedWhenOfficialMissing"]["reference"]["catalog_label"], "LiteLLM")
+
+        self.assertEqual(out["manualBeatsCatalog"]["entry"]["rates"][0], "1")
+        self.assertIsNone(out["manualBeatsCatalog"]["reference"])
+
+        self.assertEqual(out["manualBeatsOfficial"]["entry"]["rates"][0], "10")
+        self.assertIsNone(out["manualBeatsOfficial"]["reference"])
+
+    def test_invalid_catalog_rates_rejected(self):
+        out = _run_cost_core(
+            """
+const cfg = CostCore.defaultConfig();
+const m = (name) => ({ source: 'claude', model: name, identity: name, hidden: false });
+const catalog = {
+  updated_at: '2026-12-22T08:00:00Z',
+  prices: {
+    'bad-neg': { rates: ['-1','2','0','0',''], catalog_label: 'Bad' },
+    'bad-nan': { rates: ['NaN','2','0','0',''], catalog_label: 'Bad' },
+    'bad-len': { rates: ['1','2'], catalog_label: 'Bad' },
+    'bad-dec': { rates: ['1.1234567','2','0','0',''], catalog_label: 'Bad' },
+    'bad-empty': { rates: ['','','','',''], catalog_label: 'Bad' },
+    'good': { rates: ['2','8','0.2','2.5',''], catalog_label: 'LiteLLM' },
+  },
+};
+return {
+  neg: CostCore.effectivePrice(m('bad-neg'), cfg, catalog),
+  nan: CostCore.effectivePrice(m('bad-nan'), cfg, catalog),
+  len: CostCore.effectivePrice(m('bad-len'), cfg, catalog),
+  dec: CostCore.effectivePrice(m('bad-dec'), cfg, catalog),
+  empty: CostCore.effectivePrice(m('bad-empty'), cfg, catalog),
+  good: CostCore.effectivePrice(m('good'), cfg, catalog),
+};
+"""
+        )
+        for bad_key in ("neg", "nan", "len", "dec", "empty"):
+            self.assertIsNone(out[bad_key]["entry"], bad_key)
+        self.assertEqual(out["good"]["entry"]["rates"][0], "2")
+
+    def test_cny_and_reference_off_ignore_usd_catalog(self):
+        out = _run_cost_core(
+            """
+const m = { source: 'claude', model: 'cat-only', identity: 'cat-only', hidden: false };
+const catalog = {
+  updated_at: '2026-12-22T08:00:00Z',
+  prices: { 'cat-only': { rates: ['2','10','0.2','2.5',''], catalog_label: 'LiteLLM' } },
+};
+return {
+  cny: CostCore.effectivePrice(m, { v: 1, currency: 'CNY', reference: true, prices: {} }, catalog),
+  refOff: CostCore.effectivePrice(m, { v: 1, currency: 'USD', reference: false, prices: {} }, catalog),
+  usdOn: CostCore.effectivePrice(m, { v: 1, currency: 'USD', reference: true, prices: {} }, catalog),
+};
+"""
+        )
+        self.assertIsNone(out["cny"]["entry"])
+        self.assertIsNone(out["refOff"]["entry"])
+        self.assertEqual(out["usdOn"]["entry"]["rates"][0], "2")
+
+    def test_compute_tracks_catalog_count(self):
+        out = _run_cost_core(
+            """
+const cost = {
+  schema: 1,
+  components: ['input','output','cache_read','cache_write','thoughts'],
+  models: [
+    { source: 'claude', model: 'claude-opus-5.5', identity: 'claude-opus-5.5', hidden: false },
+    { source: 'opencode', model: 'cat-model-x', identity: 'cat-model-x', hidden: false },
+  ],
+  rows: [
+    ['2026-12-22', 0, [100000, 10000, 0, 0, 0], 110000, 1, false],
+    ['2026-12-22', 1, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+  ],
+};
+const catalog = {
+  updated_at: '2026-12-22T08:00:00Z',
+  prices: { 'cat-model-x': { rates: ['2','8','0.2','',''], catalog: 'litellm', catalog_label: 'LiteLLM' } },
+};
+const view = CostCore.compute(cost, {
+  days: new Set(['2026-12-22']),
+  models: new Set(['claude-opus-5.5', 'cat-model-x']),
+  config: CostCore.defaultConfig(),
+  catalog,
+});
+return {
+  subtotal: view.subtotal,
+  pricedCount: view.pricedCount,
+  pendingCount: view.pendingCount,
+  referenceCount: view.referenceCount,
+  catalogCount: view.entries.filter(e => e.reference && e.reference.fromCatalog === true).length,
+};
+"""
+        )
+        # claude-opus-5.5: (100k*4 + 10k*20) = 600,000 * 1e6 = 600,000,000,000 ($0.60)
+        # cat-model-x: 1M*2 = 2,000,000,000,000 ($2.00)
+        self.assertEqual(out["subtotal"], "2600000000000")
+        self.assertEqual(out["pricedCount"], 2)
+        self.assertEqual(out["pendingCount"], 0)
+        self.assertEqual(out["referenceCount"], 2)
+        self.assertEqual(out["catalogCount"], 1)
+
+    def test_suggest_reference_normalization_and_no_false_positives(self):
+        out = _run_cost_core(
+            """
+const catalog = {
+  updated_at: '2026-12-22T08:00:00Z',
+  prices: {
+    'acme-coder-2': { rates: ['1.5','6','0.15','',''], catalog_label: 'OpenRouter' },
+  },
+};
+return {
+  prefixedDate: CostCore.suggestReference('anthropic/claude-sonnet-5.5-20261101', catalog),
+  isoDatePreview: CostCore.suggestReference('openai/gpt-6.1-sol-2026-11-01-preview', catalog),
+  thinkingSuffix: CostCore.suggestReference('gemini-4-neon-thinking', catalog),
+  catalogFallback: CostCore.suggestReference('openrouter/acme-coder-2-latest', catalog),
+  alreadyExact: CostCore.suggestReference('claude-sonnet-5.5', catalog),
+  alreadyCatalog: CostCore.suggestReference('acme-coder-2', catalog),
+  unknown: CostCore.suggestReference('totally-unheard-model-999', catalog),
+};
+"""
+        )
+        self.assertEqual(out["prefixedDate"]["target"], "claude-sonnet-5.5")
+        self.assertEqual(out["prefixedDate"]["source"], "official")
+        self.assertEqual(out["isoDatePreview"]["target"], "gpt-6.1-sol")
+        self.assertEqual(out["thinkingSuffix"]["target"], "gemini-4-neon")
+        self.assertEqual(out["catalogFallback"]["target"], "acme-coder-2")
+        self.assertEqual(out["catalogFallback"]["source"], "catalog")
+        self.assertEqual(out["catalogFallback"]["label"], "OpenRouter")
+        self.assertIsNone(out["alreadyExact"])
+        self.assertIsNone(out["alreadyCatalog"])
+        self.assertIsNone(out["unknown"])
+
+
+def _build_records():
+    today = date(2026, 12, 22)
+    tz = timezone.utc
+    records = []
+    specs = [
+        ("claude", "claude-opus-5.5", 100_000, 20_000, 0, 0, 0),
+        ("opencode", "cat-model-alpha", 1_000_000, 100_000, 0, 0, 0),
+        ("claude", "anthropic/claude-sonnet-5.5-20261101", 200_000, 50_000, 0, 0, 0),
+    ]
+    for idx, (src, mdl, inp, out, cr, cw, th) in enumerate(specs):
+        ts = datetime.combine(today, time(10 + idx, 0), tzinfo=tz)
+        records.append({
+            "source": src,
+            "ts": ts.isoformat(),
+            "date": today.isoformat(),
+            "model": mdl,
+            "input": inp,
+            "output": out,
+            "cache_read": cr,
+            "cache_write": cw,
+            "thoughts": th,
+            "total": inp + out + cr + cw + th,
+            "billing": {
+                "v": 1,
+                "present": {"input": True, "output": True, "cache_read": True, "cache_write": True, "thoughts": False},
+                "raw": {"input": inp, "output": out, "cache_read": cr, "cache_write": cw, "thoughts": th},
+                "parts": [inp, out, cr, cw, th],
+                "uncertain": False,
+                "reasons": [],
+            },
+            "session": f"sess-{idx}",
+            "cwd": "/synthetic/proj",
+        })
+    return records, today, tz
+
+
+def _build_dashboard_html(*, live=False, catalog=None, language="en"):
+    records, today, tz = _build_records()
+    payload = report_dashboard.build_payload(
+        records,
+        since=(today - timedelta(days=6)).isoformat(),
+        until=today.isoformat(),
+        sources=["claude", "opencode"],
+        generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
+        session_titles={},
+        include_quota=False,
+    )
+    wire = dashboard_wire.encode_payload(payload)
+    live_cfg = {
+        "enabled": True,
+        "interval": 300,
+        "poll_interval": 300,
+        "has_snapshot": True,
+        "refreshing": False,
+        "error": None,
+        "checked_at": "2026-12-22T12:00:00Z",
+        "revision": 1,
+        "etag": '"rev-1"',
+    } if live else None
+    html = report_dashboard.render_dashboard(wire, live=live_cfg, language=language)
+    if catalog is not None:
+        marker = "let DATA = decodeWire(WIRE);"
+        if marker not in html:
+            marker = "let DATA=decodeWire(WIRE);"
+        if marker not in html:
+            marker = "const DATA = decodeWire(WIRE);"
+        if marker not in html:
+            marker = "const DATA=decodeWire(WIRE);"
+        if marker not in html:
+            raise AssertionError("Could not locate DATA initialization marker in rendered HTML")
+        html = html.replace(
+            marker,
+            marker + f"DATA.pricing_catalog={json.dumps(catalog)};",
+            1,
+        )
+    return html, wire, payload["snapshot"]["id"]
+
+
+def _make_catalog(include_alpha=True):
+    prices = {}
+    if include_alpha:
+        prices["cat-model-alpha"] = {
+            "vendor": "other",
+            "rates": ["2", "10", "0.2", "2.5", ""],
+            "catalog": "litellm",
+            "catalog_label": "LiteLLM",
+            "date": "2026-12-22",
+            "tier": "Catalog rate (LiteLLM)",
+        }
+    return {"updated_at": "2026-12-22T12:00:00Z", "prices": prices}
+
+
+@unittest.skipUnless(sync_playwright is not None, "playwright is required for browser UI tests")
+class PricingUiBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._pw = sync_playwright().start()
+        cls._browser = cls._pw.chromium.launch()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls._browser.close()
+        finally:
+            cls._pw.stop()
+
+    def test_offline_snapshot_badge_zero_requests_and_suggest(self):
+        html, _wire, _snap_id = _build_dashboard_html(live=False, catalog=_make_catalog(True), language="en")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.html"
+            path.write_text(html, encoding="utf-8")
+            ctx = self._browser.new_context(viewport={"width": 1280, "height": 900})
+            page = ctx.new_page()
+            requests = []
+            page.on("request", lambda req: requests.append(req.url) if req.url.startswith("http") else None)
+            try:
+                page.goto(path.as_uri(), wait_until="domcontentloaded")
+                page.wait_for_selector("#bento-hero-value")
+
+                # Offline hint visible, zero fetch button, zero HTTP requests
+                action_text = page.locator("#bento-pricing-action").inner_text()
+                self.assertIn("Offline snapshot", action_text)
+                self.assertEqual(page.locator("#bento-pricing-fetch-btn").count(), 0)
+                self.assertEqual(requests, [])
+
+                # Open cost editor and verify catalog badge + similar suggestion button
+                page.evaluate("openCostEditor()")
+                page.wait_for_selector("#cost-modal[aria-hidden='false']")
+                modal_text = page.locator("#cost-modal").inner_text()
+                self.assertIn("Catalog · LiteLLM", modal_text)
+                suggest_btn = page.locator("button[data-cost-suggest-target='claude-sonnet-5.5']")
+                self.assertEqual(suggest_btn.count(), 1)
+                suggest_btn.click()
+
+                # Verify draft input populated WITHOUT auto-saving
+                filled = page.evaluate(
+                    """() => {
+                      const el = document.querySelector("input[data-cost-part='0'][data-cost-key*='claude-sonnet-5.5-20261101']");
+                      return { value: el ? el.value : null, saved: localStorage.getItem('tk-cost-v1') };
+                    }"""
+                )
+                self.assertEqual(filled["value"], "2")
+                self.assertIsNone(filled["saved"])
+            finally:
+                ctx.close()
+
+    def test_live_fetch_and_auto_sync_toggle(self):
+        html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(False), language="en")
+        updated_catalog = _make_catalog(True)
+        refresh_requests = []
+
+        def handle_route(route):
+            url = route.request.url
+            if url.endswith("/api/status"):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "has_snapshot": True,
+                        "snapshot": snap_id,
+                        "refreshing": False,
+                        "error": None,
+                    }),
+                )
+            elif url.endswith("/api/pricing/refresh"):
+                refresh_requests.append({
+                    "method": route.request.method,
+                    "header": route.request.headers.get("x-tokens-request"),
+                    "body": route.request.post_data or "",
+                })
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "ok": True,
+                        "updated_at": "2026-12-22T12:05:00Z",
+                        "matched_count": 1,
+                        "total_count": 100,
+                        "sources": ["litellm"],
+                        "revision": 2,
+                    }),
+                )
+            elif url.endswith("/api/snapshot"):
+                # Inject updated pricing_catalog into decoded snapshot via test hook
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    headers={"ETag": '"rev-2"'},
+                    body=json.dumps({
+                        "has_snapshot": True,
+                        "snapshot": snap_id,
+                        "wire": wire,
+                    }),
+                )
+            else:
+                route.abort()
+
+        ctx = self._browser.new_context(viewport={"width": 1280, "height": 900})
+        page = ctx.new_page()
+        page.route("http://127.0.0.1:8765/**", handle_route)
+        page.route("http://127.0.0.1:8765/", lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=html))
+        try:
+            page.goto("http://127.0.0.1:8765/", wait_until="domcontentloaded")
+            page.wait_for_selector("#bento-pricing-fetch-btn")
+
+            # Auto-sync defaults OFF -> zero refresh POSTs on load
+            self.assertEqual(refresh_requests, [])
+            self.assertIsNone(page.evaluate("localStorage.getItem('tk-pricing-sync-v1')"))
+
+            # Click one-click fetch button
+            page.locator("#bento-pricing-fetch-btn").click()
+            page.wait_for_timeout(150)
+            self.assertEqual(len(refresh_requests), 1)
+            self.assertEqual(refresh_requests[0]["method"], "POST")
+            self.assertEqual(refresh_requests[0]["header"], "1")
+            self.assertNotIn("cat-model-alpha", refresh_requests[0]["body"])
+            self.assertNotIn("claude-sonnet", refresh_requests[0]["body"])
+
+            # Verify catalog data updates hero immediately when applied
+            page.evaluate(f"DATA.pricing_catalog = {json.dumps(updated_catalog)}; costPriceRevision++; invalidateDerived(); window.__bentoOnRender();")
+            sub_after = page.locator("#bento-hero-subline").inner_text()
+            self.assertIn("1 unpriced", sub_after)
+
+            # Enable auto-sync toggle in cost modal -> persists key & fires once
+            page.evaluate("openCostEditor()")
+            page.wait_for_selector("#cost-pricing-sync")
+            page.locator("#cost-pricing-sync").check()
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("localStorage.getItem('tk-pricing-sync-v1')"), "1")
+            self.assertEqual(len(refresh_requests), 2)
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

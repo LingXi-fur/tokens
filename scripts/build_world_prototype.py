@@ -21,12 +21,15 @@ def synthetic_records(records):
         "claude-sonnet-4-5": "gpt-5.6-luna",
         "gpt-5-codex": "gpt-6-sol",
         "gemini-2.5-pro": "deepseek-v4-pro",
+        # Keep one intentionally unpriced model in the world prototype fixture
+        # so its priced / pending / unknown states remain covered after #126.
+        "kimi-k3": "kimi-k2.6",
     }
     result = []
     for original in records:
         row = dict(original)
         row["model"] = aliases.get(row["model"], row["model"])
-        fresh = row["input"] - (row["cache_read"] if row["source"] == "codex" else 0)
+        fresh = row["input"] - (row["cache_read"] if row["source"] in ("codex", "gemini") else 0)
         parts = [fresh, row["output"], row["cache_read"], row["cache_write"], 0]
         assert all(isinstance(value, int) and 0 <= value <= 2**53 - 1 for value in parts)
         assert sum(parts) == row["total"], "Synthetic billing must conserve reported total"
@@ -35,6 +38,8 @@ def synthetic_records(records):
             row["billing"] = {"v": 1, "present": dict.fromkeys(components, True),
                               "raw": dict(zip(components, parts)), "parts": parts,
                               "uncertain": False, "reasons": []}
+        else:
+            row.pop("billing", None)
         result.append(row)
     return result
 

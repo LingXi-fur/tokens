@@ -4,10 +4,13 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from unittest import mock
@@ -16,11 +19,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "build_docs_demo.py"
 SRC = ROOT / "src"
+COST_CORE_JS = SRC / "tokens_cli" / "dashboard_assets" / "cost_core.js"
 
 import sys
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import config, dashboard_wire, report_dashboard
+from tokens_cli import config, dashboard_wire, demo, outcomes, readers, report_dashboard
 
 
 def _load_builder():
@@ -76,6 +80,8 @@ class DocsDemoTests(unittest.TestCase):
             "<html lang=en>",
             "const IS_DEMO = true",
             "Synthetic Demo",
+            "v0.3.0 uses the previous layout",
+            "v0.3.0 使用上一版看板",
             'href="../getting-started.html#quickstart"',
             'href="../zh/getting-started.html#quickstart"',
             "Star or clone on GitHub",
@@ -135,6 +141,105 @@ class DocsDemoTests(unittest.TestCase):
                     sum(row["models"].values()),
                     days[row["day"]]["models"].get("other", 0),
                 )
+
+    def test_demo_models_are_fully_priced_by_cost_reference(self):
+        bundle = demo.build_demo(today=self.builder.DEMO_DATE)
+        reference_rates = outcomes._reference_rates()
+        seen_models = set()
+        for record in bundle["records"]:
+            model = record["model"]
+            seen_models.add(model)
+            self.assertIn(model, reference_rates, f"missing COST_REFERENCE entry for {model}")
+            parts, uncertain = readers.billing_view(record)
+            self.assertFalse(uncertain, f"uncertain demo billing for {record['source']}/{model}")
+            self.assertEqual(record["total"], sum(parts), f"parts mismatch for {record['source']}/{model}")
+            # Reconstruct expected buckets from the displayed counters, without
+            # reusing the reader functions that populated the billing evidence.
+            cached, output = record["cache_read"], record["output"]
+            fresh = record["input"]
+            if record["source"] in ("gemini", "codex"):
+                fresh -= cached
+            thoughts = 0
+            if record["source"] == "gemini":
+                thoughts = output // 4
+            elif record["source"] == "opencode" and model == "deepseek-v4.1-flash":
+                thoughts = output * 3 // 10
+            self.assertEqual([fresh, output - thoughts, cached, record["cache_write"], thoughts],
+                             list(parts), model)
+            rates = reference_rates[model]
+            for idx, part_tokens in enumerate(parts):
+                if part_tokens > 0:
+                    self.assertIsNotNone(
+                        rates[idx],
+                        f"unpriced non-zero component {idx} for {record['source']}/{model}",
+                    )
+        self.assertEqual(10, len(seen_models))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required to check demo subtotals")
+    def test_demo_cost_core_matches_reference_window_subtotals(self):
+        # Fixed synthetic seed and 2026-09-24 snapshot. Independently summed
+        # Decimal USD from the five component counts and bundled rates.
+        expected = {"7d": Decimal("11.580661181"), "30d": Decimal("40.302701138"),
+                    "all": Decimal("95.363298751")}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp) / "docs"
+            html = self.builder.build_docs_demo("demo/index.html", docs).read_text(
+                encoding="utf-8"
+            )
+        match = re.search(r"^const WIRE = (.*);$", html, re.MULTILINE)
+        self.assertIsNotNone(match)
+        payload = dashboard_wire.decode_payload(json.loads(match.group(1)))
+        cost = payload["cost"]
+        self.assertEqual(10, len(cost["models"]))
+        self.assertTrue(all(not row[5] for row in cost["rows"]))
+
+        node = shutil.which("node")
+        all_days = [row["period"] for row in payload["day"]]
+        probe = (
+            "const fs=require('fs'),vm=require('vm');"
+            "const ctx={globalThis:{}};ctx.globalThis=ctx;"
+            "vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),ctx);"
+            "const data=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const cfg=ctx.CostCore.defaultConfig();"
+            "const models=new Set(data.models);"
+            "const out={};"
+            "for(const [k,days] of Object.entries(data.ranges)){"
+            "  const v=ctx.CostCore.compute(data.cost,{days:new Set(days),models,config:cfg});"
+            "  out[k]={supported:v.supported,anyPriced:v.anyPriced,fullEstimate:v.fullEstimate,"
+            "    pricedCount:v.pricedCount,pendingCount:v.pendingCount,"
+            "    unknownCalls:v.unknownCalls.toString(),unknownTokens:v.unknownTokens.toString(),"
+            "    invalidRows:v.invalidRows,subtotal:v.subtotal.toString()};"
+            "}"
+            "process.stdout.write(JSON.stringify(out));"
+        )
+        proc = subprocess.run(
+            [node, "-e", probe, str(COST_CORE_JS)],
+            input=json.dumps({
+                "cost": cost,
+                "models": payload["models"],
+                "ranges": {
+                    "7d": all_days[-7:],
+                    "30d": all_days[-30:],
+                    "all": all_days,
+                },
+            }),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        results = json.loads(proc.stdout)
+        for label, view in results.items():
+            with self.subTest(range=label):
+                self.assertTrue(view["supported"])
+                self.assertTrue(view["anyPriced"])
+                self.assertTrue(view["fullEstimate"])
+                self.assertEqual(10, view["pricedCount"])
+                self.assertEqual(0, view["pendingCount"])
+                self.assertEqual("0", view["unknownCalls"])
+                self.assertEqual("0", view["unknownTokens"])
+                self.assertEqual(0, view["invalidRows"])
+                self.assertEqual(Decimal(view["subtotal"]) / 10**12, expected[label])
 
     def test_builder_confines_output_and_publishes_readable_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,6 +323,10 @@ class DocsDemoTests(unittest.TestCase):
                 page = (docs / "getting-started.html").read_text(encoding="utf-8")
                 text = (ROOT / readme).read_text(encoding="utf-8")
                 self.assertIn("<code>" + command + "</code>", page)
+                self.assertIn('id="preview-docs"', page)
+                self.assertIn("python3 scripts/build_docs_demo.py", page)
+                self.assertIn("v0.3.0", (docs / "index.html").read_text(encoding="utf-8"))
+                self.assertIn("v0.3.0", page.split('id="release-wheel"')[1].split("<pre>")[0])
                 self.assertIn(command, text.split("readme-preview.png")[0])
                 self.assertIn(f"/tokens/{locale}getting-started.html#quickstart", text)
                 self.assertIn('href="getting-started.html#quickstart"',

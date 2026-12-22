@@ -1,0 +1,490 @@
+"""Cross-platform default paths and official log-location env overrides.
+
+Every platform is simulated with ``posixpath``/``ntpath`` and a fake home; no
+real log directory is read.  These tests pin the pure resolvers and the Codex
+archive-only discovery rule.
+"""
+from tests import _hermetic  # noqa: F401
+
+import io
+import ntpath
+import os
+from contextlib import ExitStack
+import posixpath
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from tokens_cli import antigravity_usage, config, doctor, live_snapshot, readers, sources
+
+
+class _PathCase(unittest.TestCase):
+    def resolve(self, func, pathmod, home, env=None, platform=None):
+        with ExitStack() as stack:
+            if platform is not None:
+                stack.enter_context(mock.patch.object(sys, "platform", platform))
+            stack.enter_context(mock.patch.object(config.os, "path", pathmod))
+            if env is None:
+                stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+                stack.enter_context(
+                    mock.patch.object(pathmod, "expanduser", return_value=home))
+                return func()
+            return func(env=env, home=home)
+
+
+class ResolverTests(_PathCase):
+    def test_defaults_on_three_platforms(self):
+        cases = (
+            ("darwin", posixpath, "/mac-home/tester",
+             "/mac-home/tester/.claude/projects",
+             "/mac-home/tester/.codex/sessions",
+             "/mac-home/tester/.codex/archived_sessions",
+             "/mac-home/tester/.gemini/tmp",
+             "/mac-home/tester/.local/share/opencode/opencode.db"),
+            ("linux", posixpath, "/home/tester",
+             "/home/tester/.claude/projects",
+             "/home/tester/.codex/sessions",
+             "/home/tester/.codex/archived_sessions",
+             "/home/tester/.gemini/tmp",
+             "/home/tester/.local/share/opencode/opencode.db"),
+            ("win32", ntpath, "C:\\Users\\tester",
+             "C:\\Users\\tester\\.claude\\projects",
+             "C:\\Users\\tester\\.codex\\sessions",
+             "C:\\Users\\tester\\.codex\\archived_sessions",
+             "C:\\Users\\tester\\.gemini\\tmp",
+             "C:\\Users\\tester\\.local\\share\\opencode\\opencode.db"),
+        )
+        for platform, pathmod, home, claude, sessions, archived, gemini, opencode in cases:
+            with self.subTest(platform=platform, home=home):
+                self.assertEqual(claude, self.resolve(
+                    config.resolve_claude_projects, pathmod, home, platform=platform))
+                self.assertEqual(sessions, self.resolve(
+                    config.resolve_codex_sessions, pathmod, home, platform=platform))
+                self.assertEqual(archived, self.resolve(
+                    config.resolve_codex_archived_sessions, pathmod, home, platform=platform))
+                self.assertEqual(gemini, self.resolve(
+                    config.resolve_gemini_tmp, pathmod, home, platform=platform))
+                self.assertEqual(opencode, self.resolve(
+                    config.resolve_opencode_db, pathmod, home, platform=platform))
+
+    def test_official_environment_variables(self):
+        env = {
+            "CLAUDE_CONFIG_DIR": "/custom/claude",
+            "CODEX_HOME": "/custom/codex",
+            "GEMINI_CLI_HOME": "/custom/gemini-home",
+        }
+        self.assertEqual(
+            "/custom/claude/projects",
+            self.resolve(config.resolve_claude_projects, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/custom/codex/sessions",
+            self.resolve(config.resolve_codex_sessions, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/custom/codex/archived_sessions",
+            self.resolve(config.resolve_codex_archived_sessions, posixpath, "/home/u", env))
+        # GEMINI_CLI_HOME is a home-like directory; .gemini/tmp is retained.
+        self.assertEqual(
+            "/custom/gemini-home/.gemini/tmp",
+            self.resolve(config.resolve_gemini_tmp, posixpath, "/home/u", env))
+
+    def test_empty_values_fall_back_to_defaults(self):
+        env = {"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "",
+               "GEMINI_CLI_HOME": "", "OPENCODE_DB": "", "XDG_DATA_HOME": ""}
+        self.assertEqual(
+            "/home/u/.claude/projects",
+            self.resolve(config.resolve_claude_projects, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/home/u/.codex/sessions",
+            self.resolve(config.resolve_codex_sessions, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/home/u/.codex/archived_sessions",
+            self.resolve(config.resolve_codex_archived_sessions, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/home/u/.gemini/tmp",
+            self.resolve(config.resolve_gemini_tmp, posixpath, "/home/u", env))
+        self.assertEqual(
+            "/home/u/.local/share/opencode/opencode.db",
+            self.resolve(config.resolve_opencode_db, posixpath, "/home/u", env))
+
+    def test_missing_and_relative_env_paths_do_not_error_or_scan_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Populate a fake default home to ensure env overrides never fall
+            # back to scanning default directories when their target is absent.
+            default_home = os.path.join(tmp, "default-home")
+            os.makedirs(os.path.join(default_home, ".claude", "projects"))
+            os.makedirs(os.path.join(default_home, ".codex", "sessions"))
+            os.makedirs(os.path.join(default_home, ".gemini", "tmp"))
+            opencode_dir = os.path.join(default_home, ".local", "share", "opencode")
+            os.makedirs(opencode_dir)
+            with open(os.path.join(opencode_dir, "opencode.db"), "wb") as fh:
+                fh.write(b"")
+
+            for label, env in (
+                ("missing", {
+                    "CLAUDE_CONFIG_DIR": os.path.join(tmp, "no-claude"),
+                    "CODEX_HOME": os.path.join(tmp, "no-codex"),
+                    "GEMINI_CLI_HOME": os.path.join(tmp, "no-gemini"),
+                    "OPENCODE_DB": os.path.join(tmp, "no-opencode.db"),
+                }),
+                ("relative", {
+                    "CLAUDE_CONFIG_DIR": "rel-missing-claude",
+                    "CODEX_HOME": "rel-missing-codex",
+                    "GEMINI_CLI_HOME": "rel-missing-gemini",
+                    "OPENCODE_DB": "rel-missing-opencode.db",
+                }),
+            ):
+                with self.subTest(case=label):
+                    claude = config.resolve_claude_projects(env=env, home=default_home)
+                    codex = config.resolve_codex_sessions(env=env, home=default_home)
+                    archived = config.resolve_codex_archived_sessions(env=env, home=default_home)
+                    gemini = config.resolve_gemini_tmp(env=env, home=default_home)
+                    opencode = config.resolve_opencode_db(env=env, home=default_home)
+                    with mock.patch.multiple(
+                        config,
+                        CLAUDE_PROJECTS=claude,
+                        CODEX_SESSIONS=codex,
+                        CODEX_ARCHIVED_SESSIONS=archived,
+                        GEMINI_TMP=gemini,
+                        OPENCODE_DB=opencode,
+                    ), mock.patch.dict(
+                        os.environ, {"TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag")}
+                    ):
+                        detected, skipped = sources.detect()
+                        self.assertEqual([], detected)
+                        self.assertEqual(
+                            {"claude", "gemini", "codex", "opencode", "antigravity"},
+                            {row["name"] for row in skipped},
+                        )
+                        self.assertEqual([], readers.claude_files())
+                        self.assertEqual([], readers.codex_files())
+                        self.assertEqual([], readers.gemini_files())
+                        self.assertEqual([], readers.opencode_files())
+                        report = doctor.collect(["claude", "codex", "gemini", "opencode"])
+                        self.assertTrue(all(not row["exists"] for row in report["sources"]))
+                        self.assertTrue(all(row["files"] == 0 for row in report["sources"]))
+
+    def test_xdg_and_opencode_db_rules(self):
+        home = "/home/u"
+        with mock.patch.object(config.os, "path", posixpath):
+            self.assertEqual(
+                "/xdg/opencode/opencode.db",
+                config.resolve_opencode_db(
+                    env={"XDG_DATA_HOME": "/xdg"}, home=home))
+            self.assertEqual(
+                "/xdg/opencode/custom.db",
+                config.resolve_opencode_db(
+                    env={"XDG_DATA_HOME": "/xdg", "OPENCODE_DB": "custom.db"},
+                    home=home))
+            self.assertEqual(
+                "/absolute/custom.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "/absolute/custom.db"}, home=home))
+            # :memory: is explicitly not a file location.
+            self.assertEqual(
+                "/home/u/.local/share/opencode/opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": ":memory:"}, home=home))
+
+    def test_windows_drive_absolute_is_not_joined(self):
+        with mock.patch.object(config.os, "path", ntpath):
+            self.assertEqual(
+                "D:\\data\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "D:\\data\\opencode.db"},
+                    home="C:\\Users\\u"))
+            # Lowercase drive letter, forward slashes, and UNC path.
+            self.assertEqual(
+                "d:\\data\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "d:/data/opencode.db"},
+                    home="C:\\Users\\u"))
+            self.assertEqual(
+                "\\\\server\\share\\opencode.db",
+                config.resolve_opencode_db(
+                    env={"OPENCODE_DB": "\\\\server\\share\\opencode.db"},
+                    home="C:\\Users\\u"))
+
+            # Python 3.13+ returns False for ntpath.isabs("/xxx") and ntpath.isabs("\\xxx").
+            # Simulate Python 3.13 behavior explicitly so drive-less rooted paths never
+            # get grafted onto data_root's drive letter with mixed slashes.
+            def py313_isabs(p):
+                drive, rest = ntpath.splitdrive(p)
+                return bool(drive) and rest.startswith(("/", "\\"))
+
+            with mock.patch.object(ntpath, "isabs", side_effect=py313_isabs):
+                for raw in ("/xxx/opencode.db", "\\xxx\\opencode.db"):
+                    resolved = config.resolve_opencode_db(
+                        env={"OPENCODE_DB": raw},
+                        home="C:\\Users\\u",
+                    )
+                    self.assertEqual("\\xxx\\opencode.db", resolved)
+                    self.assertNotIn("/", resolved)
+                # Relative filename still joins under data_root\opencode.
+                self.assertEqual(
+                    "C:\\Users\\u\\.local\\share\\opencode\\custom.db",
+                    config.resolve_opencode_db(
+                        env={"OPENCODE_DB": "custom.db"},
+                        home="C:\\Users\\u",
+                    ),
+                )
+
+    def test_module_constants_match_resolvers(self):
+        # Names and types are part of the public contract used by
+        # mock.patch.object(config, ...) across the suite.
+        self.assertEqual(config.CLAUDE_PROJECTS,
+                         config.resolve_claude_projects(home=config.HOME))
+        self.assertEqual(config.CODEX_SESSIONS,
+                         config.resolve_codex_sessions(home=config.HOME))
+        self.assertEqual(config.CODEX_ARCHIVED_SESSIONS,
+                         config.resolve_codex_archived_sessions(home=config.HOME))
+        self.assertEqual(config.GEMINI_TMP,
+                         config.resolve_gemini_tmp(home=config.HOME))
+        self.assertEqual(config.OPENCODE_DB,
+                         config.resolve_opencode_db(home=config.HOME))
+        self.assertIsInstance(config.CLAUDE_PROJECTS, str)
+
+
+class CodexArchiveDiscoveryTests(unittest.TestCase):
+    def _isolate_other_sources(self, tmp):
+        missing = os.path.join(tmp, "missing-source")
+        stack = ExitStack()
+        stack.enter_context(mock.patch.multiple(
+            config,
+            CLAUDE_PROJECTS=missing,
+            GEMINI_TMP=missing,
+            OPENCODE_DB=missing,
+        ))
+        stack.enter_context(mock.patch.dict(
+            os.environ, {"TOKENS_ANTIGRAVITY_DIR": missing}))
+        return stack
+
+    def test_archive_only_is_detected_by_sources_and_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-sessions")
+            archived = os.path.join(tmp, "archived_sessions")
+            os.makedirs(archived)
+            rollout = os.path.join(archived, "rollout-archived.jsonl")
+            with open(rollout, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+            with mock.patch.object(config, "CODEX_SESSIONS", missing), \
+                    mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", archived), \
+                    self._isolate_other_sources(tmp):
+                detected, skipped = sources.detect()
+                names = [source.name for source in detected]
+                self.assertIn("codex", names)
+                self.assertNotIn("codex", [row["name"] for row in skipped])
+
+                report = doctor.collect(["codex"])
+                row = report["sources"][0]
+                self.assertTrue(row["exists"])
+                self.assertEqual(archived, row["root"])
+                self.assertIn(archived, row["roots"])
+                self.assertEqual(1, row["files"])
+                self.assertEqual(1, row["readable"])
+                discovery = {item["source"]: item
+                             for item in report["discovery"]}
+                self.assertTrue(discovery["codex"]["exists"])
+                self.assertTrue(discovery["codex"]["readable"])
+                self.assertEqual(archived, discovery["codex"]["root"])
+                self.assertEqual(1, discovery["codex"]["files"])
+
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out):
+                    doctor.print_report(report)
+                self.assertIn(archived, out.getvalue())
+
+    def test_unreadable_archive_is_reported_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-sessions")
+            archived = os.path.join(tmp, "archived_sessions")
+            os.makedirs(archived)
+            with mock.patch.object(config, "CODEX_SESSIONS", missing), \
+                    mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", archived), \
+                    mock.patch.object(sources.os, "access", return_value=False), \
+                    self._isolate_other_sources(tmp):
+                detected, skipped = sources.detect()
+            self.assertNotIn("codex", [source.name for source in detected])
+            self.assertIn("codex", [row["name"] for row in skipped])
+
+
+class AntigravityPathsAndRootsTests(unittest.TestCase):
+    def test_windows_default_paths_have_no_mixed_slashes(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(ntpath, "expanduser", return_value="C:\\Users\\tester"), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            roots = antigravity_usage.resolve_roots()
+        self.assertEqual(
+            (
+                "C:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                "C:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+            ),
+            roots,
+        )
+        for root in roots:
+            self.assertNotIn("/", root)
+
+    def test_windows_drive_case_slashes_unc_and_driveless_roots(self):
+        with mock.patch.object(antigravity_usage.os, "path", ntpath), \
+                mock.patch.object(antigravity_usage.os, "sep", "\\"):
+            # Lowercase drive + forward-slash home -> pure backslashes.
+            roots_lower = antigravity_usage.resolve_roots(env={}, home="c:/Users/tester")
+            self.assertEqual(
+                (
+                    "c:\\Users\\tester\\.gemini\\antigravity\\conversations",
+                    "c:\\Users\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_lower,
+            )
+            for root in roots_lower:
+                self.assertNotIn("/", root)
+
+            # UNC home & UNC override -> pure UNC backslashes.
+            roots_unc = antigravity_usage.resolve_roots(
+                env={}, home="\\\\server\\share\\tester"
+            )
+            self.assertEqual(
+                (
+                    "\\\\server\\share\\tester\\.gemini\\antigravity\\conversations",
+                    "\\\\server\\share\\tester\\.gemini\\antigravity-cli\\conversations",
+                ),
+                roots_unc,
+            )
+            self.assertEqual(
+                ("\\\\server\\share\\custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "//server/share/custom-agy"},
+                    home="C:\\Users\\tester",
+                ),
+            )
+
+            # Drive-less /xxx path on Windows -> normalized without mixed slashes.
+            roots_driveless = antigravity_usage.resolve_roots(
+                env={"TOKENS_ANTIGRAVITY_DIR": "/xxx/agy"},
+                home="C:\\Users\\tester",
+            )
+            self.assertEqual(("\\xxx\\agy",), roots_driveless)
+            self.assertNotIn("/", roots_driveless[0])
+
+            # Drive-letter case and slash differences deduplicate in _get_roots().
+            with mock.patch.object(
+                antigravity_usage, "ROOT", "C:\\Users\\tester\\.gemini\\antigravity\\conversations"
+            ), mock.patch.object(
+                antigravity_usage, "CLI_ROOT", "c:/Users/tester/.gemini/antigravity/conversations/"
+            ), mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                self.assertEqual(1, len(antigravity_usage._get_roots()))
+
+            # Drive-letter case insensitivity in _is_ignored_evidence().
+            self.assertTrue(
+                antigravity_usage._is_ignored_evidence(
+                    "c:\\Users\\tester\\.gemini\\brain\\note.md",
+                    ("C:\\Users\\tester\\.gemini",),
+                )
+            )
+
+    def test_posix_defaults_and_override_rules(self):
+        with mock.patch.object(antigravity_usage.os, "path", posixpath):
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(env={}, home="/synthetic/home"),
+            )
+            self.assertEqual(
+                (
+                    "/synthetic/home/.gemini/antigravity/conversations",
+                    "/synthetic/home/.gemini/antigravity-cli/conversations",
+                ),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": ""}, home="/synthetic/home"
+                ),
+            )
+            self.assertEqual(
+                ("/synthetic/custom-agy",),
+                antigravity_usage.resolve_roots(
+                    env={"TOKENS_ANTIGRAVITY_DIR": "/synthetic/custom-agy"},
+                    home="/synthetic/home",
+                ),
+            )
+
+    def test_four_root_scenarios_for_discover_detect_doctor_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing-source")
+            app_dir = os.path.join(tmp, "antigravity", "conversations")
+            cli_dir = os.path.join(tmp, "antigravity-cli", "conversations")
+            custom_dir = os.path.join(tmp, "custom-ag")
+            os.makedirs(custom_dir)
+            custom_db = os.path.join(custom_dir, "custom.db")
+            with open(custom_db, "wb") as fh:
+                fh.write(b"")
+
+            base_patches = ExitStack()
+            base_patches.enter_context(mock.patch.multiple(
+                config,
+                CLAUDE_PROJECTS=missing,
+                GEMINI_TMP=missing,
+                CODEX_SESSIONS=missing,
+                CODEX_ARCHIVED_SESSIONS=missing,
+                OPENCODE_DB=missing,
+            ))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "ROOT", app_dir))
+            base_patches.enter_context(mock.patch.object(antigravity_usage, "CLI_ROOT", cli_dir))
+
+            # Hold the code version constant while varying source roots.
+            # The live store's descriptor-based digest is POSIX-only.
+            if not live_snapshot._supported():
+                base_patches.enter_context(mock.patch.object(
+                    live_snapshot, "_code_digest", return_value="a" * 64))
+            with base_patches:
+                # Scenario 1: only antigravity-cli/conversations/*.db exists.
+                os.makedirs(cli_dir)
+                cli_db = os.path.join(cli_dir, "cli-one.db")
+                with open(cli_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([cli_db], antigravity_usage.discover())
+                    detected, skipped = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    self.assertNotIn("antigravity", [r["name"] for r in skipped])
+                    report = doctor.collect(["antigravity"])
+                    row = report["sources"][0]
+                    self.assertTrue(row["exists"])
+                    self.assertEqual(cli_dir, row["root"])
+                    self.assertEqual([app_dir, cli_dir], row["roots"])
+                    self.assertEqual(1, row["files"])
+
+                # Scenario 2: both app and cli exist.
+                os.makedirs(app_dir)
+                app_db = os.path.join(app_dir, "app-one.db")
+                with open(app_db, "wb") as fh:
+                    fh.write(b"")
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db, cli_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_defaults = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+
+                # Scenario 3: only app exists.
+                os.remove(cli_db)
+                os.rmdir(cli_dir)
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": ""}):
+                    self.assertEqual([app_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+
+                # Scenario 4: TOKENS_ANTIGRAVITY_DIR set -> scans ONLY custom_dir and changes fingerprint.
+                with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_DIR": custom_dir}):
+                    self.assertEqual([custom_db], antigravity_usage.discover())
+                    detected, _ = sources.detect()
+                    self.assertEqual(["antigravity"], [s.name for s in detected])
+                    fp_custom = live_snapshot.SnapshotStore(
+                        ["antigravity"], directory=os.path.join(tmp, "snap")
+                    )._fingerprint()
+                self.assertNotEqual(fp_defaults, fp_custom)
+
+
+if __name__ == "__main__":
+    unittest.main()

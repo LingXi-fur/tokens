@@ -11,11 +11,11 @@ DEMO_SEED = 0x70C3A
 DEMO_SOURCES = ("claude", "gemini", "codex", "opencode", "antigravity")
 
 _MODELS = {
-    "claude": ("claude-sonnet-4-5", "claude-opus-4-1"),
+    "claude": ("claude-sonnet-5.5", "claude-opus-5.5"),
     "gemini": ("gemini-2.5-pro", "gemini-2.5-flash"),
-    "codex": ("gpt-5-codex", "gpt-5-mini"),
-    "opencode": ("deepseek-v4.1-flash", "kimi-k2.6"),
-    "antigravity": ("gemini-3-pro", "gemini-3-flash"),
+    "codex": ("gpt-5.3-codex", "gpt-6.1-sol"),
+    "opencode": ("deepseek-v4.1-flash", "kimi-k3"),
+    "antigravity": ("gemini-4-hydrogen", "gemini-4-neon"),
 }
 _PROJECTS = (
     "pixel-garden",
@@ -45,6 +45,96 @@ _SESSION_TITLES = (
     "Map the next growth sprint",
     "Close the final edge cases",
 )
+
+
+def build_demo_quota(generated_at=None, sources=None):
+    """Return deterministic synthetic quota entries for the demo Dashboard.
+
+    Uses quota._entry() so the field structure is exactly the same as the
+    real DATA.quota.entries payload, and anchors every timestamp to the demo
+    day so repeated builds are identical.
+    """
+    from . import quota
+
+    if generated_at is None:
+        generated_at = datetime.now(config.TZ)
+    if generated_at.tzinfo is None:
+        generated_at = generated_at.replace(tzinfo=config.TZ)
+    selected = set(sources or DEMO_SOURCES)
+
+    agy_observed = generated_at - timedelta(minutes=2)
+    expired_observed = generated_at - timedelta(days=2)
+    entries = [
+        quota._entry(
+            "claude",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=82.0,
+            resets_at=(generated_at + timedelta(hours=2)).isoformat(),
+            signal="estimate",
+            status="current",
+            observed_at=generated_at.isoformat(),
+            reason="safe_floor",
+        ),
+        quota._entry(
+            "claude",
+            window="week",
+            window_minutes=quota.WEEK_WINDOW_MINUTES,
+            used_percent=61.0,
+            resets_at=(generated_at + timedelta(days=2, hours=12)).isoformat(),
+            signal="estimate",
+            status="current",
+            observed_at=generated_at.isoformat(),
+            reason="safe_floor",
+        ),
+        quota._entry(
+            "antigravity",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=38.0,
+            resets_at=(generated_at + timedelta(hours=3)).isoformat(),
+            signal="official",
+            status="current",
+            observed_at=agy_observed.isoformat(),
+        ),
+        quota._entry(
+            "antigravity",
+            window="week",
+            window_minutes=quota.WEEK_WINDOW_MINUTES,
+            used_percent=49.0,
+            resets_at=(generated_at + timedelta(days=4, hours=12)).isoformat(),
+            signal="official",
+            status="current",
+            observed_at=agy_observed.isoformat(),
+        ),
+        quota._entry(
+            "gemini",
+            window="5h",
+            window_minutes=quota.SHORT_WINDOW_MINUTES,
+            used_percent=24.0,
+            resets_at=(expired_observed + timedelta(hours=5)).isoformat(),
+            signal="official",
+            status="expired",
+            observed_at=expired_observed.isoformat(),
+            reason="past_reset",
+        ),
+        quota._entry(
+            "opencode",
+            signal="none",
+            status="unavailable",
+            reason="provider_dependent_no_local_quota",
+        ),
+    ]
+    entries = [entry for entry in entries if entry["source"] in selected]
+    if not any(entry["signal"] != "none" for entry in entries):
+        return None
+    return {
+        "generated_at": generated_at.isoformat(),
+        "timezone": config.timezone_name(),
+        "codex": [],
+        "claude": None,
+        "entries": entries,
+    }
 
 
 def build_demo(today=None, sources=None):
@@ -93,9 +183,9 @@ def build_demo(today=None, sources=None):
                 tzinfo=config.TZ,
             )
 
-            if model in ("claude-opus-4-1", "gemini-2.5-pro"):
+            if model in ("claude-opus-5.5", "gemini-2.5-pro"):
                 model_scale = 1.18
-            elif model in ("gemini-3-flash", "gpt-5-mini"):
+            elif model in ("gemini-2.5-flash", "deepseek-v4.1-flash"):
                 model_scale = 0.26
             else:
                 model_scale = 0.92
@@ -103,18 +193,51 @@ def build_demo(today=None, sources=None):
             base = int(92000 * daily_scale * model_scale * jitter)
             output = max(1800, int(base * (0.12 + rng.random() * 0.07)))
             cache_read = max(0, int(base * (0.34 + rng.random() * 0.24)))
-            cache_write = max(0, int(base * (0.05 + rng.random() * 0.06)))
+            raw_cache_write = max(0, int(base * (0.05 + rng.random() * 0.06)))
+            if source == "claude" or (source == "opencode" and model == "kimi-k3"):
+                cache_write = raw_cache_write
+            else:
+                cache_write = 0
             fresh_input = max(5000, base - output - cache_read - cache_write)
-            billing = None
-            if source == "codex":
+            if source == "claude":
+                input_tokens = fresh_input
+                total = input_tokens + output + cache_read + cache_write
+                billing = readers._claude_billing({
+                    "input_tokens": input_tokens,
+                    "output_tokens": output,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_write,
+                })
+            elif source == "gemini":
                 input_tokens = fresh_input + cache_read
-                total = input_tokens + output + cache_write
+                thoughts = int(output * 0.25)
+                total = input_tokens + output
+                billing = readers._gemini_billing({
+                    "input": input_tokens,
+                    "output": output - thoughts,
+                    "cached": cache_read,
+                    "thoughts": thoughts,
+                    "tool": 0,
+                    "total": total,
+                })
+            elif source == "codex":
+                input_tokens = fresh_input + cache_read
+                reasoning = int(output * 0.2)
+                total = input_tokens + output
+                billing = readers._codex_billing({
+                    "input_tokens": input_tokens,
+                    "output_tokens": output,
+                    "cached_input_tokens": cache_read,
+                    "reasoning_output_tokens": reasoning,
+                    "total_tokens": total,
+                })
             elif source == "opencode":
                 input_tokens = fresh_input
                 total = input_tokens + output + cache_read + cache_write
                 # OpenCode counts reasoning inside output but keeps it as a
-                # separate billing component; derive both from the same split.
-                reasoning = int(output * 0.3)
+                # separate billing component; emit thoughts only for models
+                # with an official thoughts rate in COST_REFERENCE.
+                reasoning = int(output * 0.3) if model == "deepseek-v4.1-flash" else 0
                 billing = readers._opencode_billing({
                     "input": input_tokens,
                     "output": output - reasoning,
@@ -124,7 +247,12 @@ def build_demo(today=None, sources=None):
                 })
             else:
                 input_tokens = fresh_input
-                total = input_tokens + output + cache_read + cache_write
+                total = input_tokens + output + cache_read
+                billing = readers._antigravity_billing({
+                    "input": input_tokens,
+                    "output": output,
+                    "cache_read": cache_read,
+                })
 
             record = {
                 "source": source,
@@ -138,9 +266,8 @@ def build_demo(today=None, sources=None):
                 "total": total,
                 "session": session,
                 "cwd": f"/synthetic/{project}",
+                "billing": billing,
             }
-            if billing is not None:
-                record["billing"] = billing
             records.append(record)
 
     return {
@@ -150,4 +277,5 @@ def build_demo(today=None, sources=None):
         "until": today.isoformat(),
         "sources": list(selected),
         "session_titles": session_titles,
+        "quota": build_demo_quota(generated_at, selected),
     }
