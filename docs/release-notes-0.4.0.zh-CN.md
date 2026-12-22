@@ -24,6 +24,7 @@
 - **`tokens service install | uninstall | status | print`：** 让 `tokens serve` 开机自启（macOS 用 launchd，Linux 用 systemd 用户单元）。只写入 `--env` 显式传入的变量，`--force` 覆盖手改过的文件前会先备份。
 - **`tokens setup claude-statusline`：** 安全、可逆地将 Claude Code 官方 `statusLine` 接到 `tokens line --stdin-session`，支持 `--dry-run` 差异预览、带时间戳的 `0600` 备份、原子写入、`--force` 覆盖自定义项、`--uninstall` 所有权守卫、`--command` 覆盖与 `--json` 输出。
 - **`tokens card`：** 零依赖生成始终匿名的 1200×630 SVG 用量摘要卡片（深色/柔光浅色主题、中英文、`--demo` 与 `--output -` 标准输出），不含项目名、路径、会话 ID 或对话正文。
+- **`tokens pricing update | status | clear`：** 管理可选且默认零联网的本地公开价目表缓存（`pricing-catalog-v1.json`，权限 `0600`），优先拉取从 `cost_core.js` 导出的精选 `docs/pricing.json` 并兜底 LiteLLM/OpenRouter 静态 HTTPS JSON，支持 `TOKENS_OFFLINE=1` 总开关；实时看板新增一键拉取按钮、默认关闭的自动同步开关（`tk-pricing-sync-v1`）及「设置单价」弹窗离线相似模型一键填充草稿建议。
 - **相对日期：** `--since`、`--until` 支持 `today`、`yesterday`、`7d`、`2w`、`3m`、`this-week`、`last-month`、`2026-11` 以及中文别名 `今天`、`昨天`、`本周`、`上周`、`本月`、`上月`，按生效时区计算。
 - **按子命令精简的 `--help`：** `tokens <子命令> --help` 现在只列出该子命令实际支持的参数并附简短示例（支持 `--lang zh` 中文帮助），`tokens --help` 仍保留完整总览，`tokens line` 启动速度不变。
 - **更干净的参数报错：** 输错参数时不再刷出整段用法说明，而是输出一行本地化报错并以退出码 2 退出（涵盖 `--lang zh`、`line`、`service` 与 `TOKENS_LANG`），同时拦截过大的数字参数和无穷大间隔。
