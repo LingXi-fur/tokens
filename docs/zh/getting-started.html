@@ -1,6 +1,41 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="从 GitHub Release wheel 或源码安装并开始使用 tokens 本地 Token 用量统计工具。"><title>快速开始｜tokens 文档</title><link rel="icon" href="../favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="../assets/site.css"><script>try{var t=localStorage.getItem('tokens-docs-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script></head><body>
 <a class="skip-link" href="#main">跳到正文</a><div class="progress" data-progress></div><header class="site-header"><div class="header-inner"><a class="brand" href="index.html"><span class="brand-mark">Tk</span><span>tokens <small>DOCS</small></span></a><nav class="desktop-nav" aria-label="主导航"><a href="getting-started.html" aria-current="page">快速开始</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">数据与隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a></nav><div class="header-actions"><a class="language-link" href="../getting-started.html" lang="en">English</a><button class="search-button" type="button" data-search-trigger aria-label="搜索文档" aria-controls="search-modal">⌕ <span>搜索文档</span><kbd>⌘ K</kbd></button><button class="icon-button" type="button" data-theme-trigger aria-label="切换主题" aria-controls="theme-menu">◐</button><button class="icon-button menu-button" type="button" data-mobile-trigger aria-label="打开导航" aria-controls="mobile-panel" aria-expanded="false">☰</button></div></div></header><nav id="mobile-panel" class="mobile-panel" data-mobile-panel aria-label="移动导航"><a href="getting-started.html" aria-current="page">快速开始</a><a href="cli.html">CLI 参考</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">数据与隐私</a><a href="architecture.html">架构</a><a href="faq.html">FAQ</a><a class="language-link" href="../getting-started.html" lang="en">English</a></nav><div id="theme-menu" class="theme-menu" data-theme-menu aria-label="主题选择"><button class="theme-option" data-theme-choice="auto" aria-label="使用自动主题">◐ 自动</button><button class="theme-option" data-theme-choice="light" aria-label="使用亮色主题">☀ 亮色</button><button class="theme-option" data-theme-choice="dark" aria-label="使用暗色主题">☾ 暗色</button></div>
-<div class="page-shell"><aside class="sidebar" aria-label="页内导航"><div class="sidebar-group"><p class="sidebar-title">快速开始</p><a href="#requirements">运行要求</a><a href="#release-wheel">从 Release 安装</a><a href="#install">克隆并运行</a><a href="#first-run">首次运行</a><a href="#demo">合成 Demo</a><a href="#reports">生成报告</a><a href="#filters">筛选数据</a><a href="#preview-docs">预览文档</a></div></aside><main id="main"><section class="hero"><div class="eyebrow">GETTING STARTED</div><h1 class="doc-title">从日志到第一份报告</h1><p class="lead">不需要数据库、账号或前端构建。准备好 Python 后，可以启动仅限本机的实时 Dashboard，也可以生成完全离线的单文件快照。</p></section>
+<div class="page-shell"><aside class="sidebar" aria-label="页内导航"><div class="sidebar-group"><p class="sidebar-title">快速开始</p><a href="#quickstart">在本机运行</a><a href="#requirements">运行要求</a><a href="#release-wheel">从 Release 安装</a><a href="#install">克隆并运行</a><a href="#first-run">首次运行</a><a href="#demo">合成 Demo</a><a href="#reports">生成报告</a><a href="#filters">筛选数据</a><a href="#preview-docs">预览文档</a></div></aside><main id="main"><section class="hero"><div class="eyebrow">GETTING STARTED</div><h1 class="doc-title">从日志到第一份报告</h1><p class="lead">不需要数据库、账号或前端构建。准备好 Python 后，可以启动仅限本机的实时 Dashboard，也可以生成完全离线的单文件快照。</p></section>
+<section class="quickstart" id="quickstart" aria-labelledby="quick-title">
+  <h2 id="quick-title">在本机运行</h2>
+  <div class="quick-options" hidden>
+    <label>运行方式
+      <select name="method">
+        <option value="uv">uvx · v0.3.0</option>
+        <option value="unix">macOS / Linux · Git</option>
+        <option value="win">Windows · PowerShell</option>
+      </select>
+    </label>
+    <label>要做什么
+      <select name="action">
+        <option value="serve">实时看板</option>
+        <option value="demo">合成数据演示</option>
+        <option value="doctor">检查日志位置</option>
+      </select>
+    </label>
+    <label>数据来源
+      <select name="source">
+        <option value="auto">自动发现</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+        <option value="gemini">Gemini CLI</option>
+        <option value="opencode">OpenCode</option>
+        <option value="antigravity">Antigravity</option>
+      </select>
+    </label>
+  </div>
+  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。要用最新源码，请选 Git 或 PowerShell。</p>
+  <p data-method="git" hidden>需要 Git 和 Python 3.9+。请在没有 tokens 子目录的文件夹中运行。若已<a href="#install">克隆并配置</a>，在仓库根目录运行含 <code>./run</code> 或 <code>tokens.exe</code> 的那一行即可。</p>
+  <pre aria-live="polite"><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0</code></pre>
+  <p data-action="serve">读取本机日志。浏览器没有自动打开时，请访问终端显示的 127.0.0.1 地址。按 Ctrl+C 停止。缺少数据时，可在上方选择“检查日志位置”。</p>
+  <p data-action="demo" hidden>用虚构数据生成并打开本地 HTML 报告，无需本机用量日志。</p>
+  <p data-action="doctor" hidden>检查路径、文件数和权限，不解析消息正文。没有日志也可以试用合成数据演示。</p>
+</section>
 <h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查五类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
 <h2 id="release-wheel">从 GitHub Release 安装</h2><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0">v0.3.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。<strong>0.3.0 没有发布到 PyPI</strong>，请先校验下载的 wheel，再装进虚拟环境：</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
 python3 -m venv ~/.venvs/tokens

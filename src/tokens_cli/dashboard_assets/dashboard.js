@@ -5897,11 +5897,36 @@ function briefCard(value,label,sub,title,status){
   return `<div class="brief-card ${cls}" title="${esc(title)}"><div class=bc-value>${value}</div><div class=bc-label>${esc(label)}</div><div class=bc-sub>${esc(sub)}</div></div>`;
 }
 
+// Synthetic logs have no git history. Summarize the selected usage instead of
+// presenting missing commit and subscription evidence as a return on spend.
+function renderDemoBrief(en,line,kicker){
+  const rows=selectedRows(), total=sumBy(rows,'total'), calls=sumBy(rows,'calls');
+  const top=topModelOf(modelTotals(rows),true);
+  const peak=rows.reduce((best,row)=>!best||row.total>best.total?row:best,null);
+  const share=total&&top?Math.round(top[1]/total*100)+'%':'—';
+  if(kicker)kicker.textContent=en?'SAMPLE DATA · CURRENT SELECTION':'合成数据 · 当前选择';
+  line.textContent=total&&top
+    ?(en?`${pretty(top[0])} accounts for ${share} of tokens. Change the date range or model to compare usage.`
+        :`${pretty(top[0])} 占所选 Token 的 ${share}。切换日期范围或模型，看看用量如何变化。`)
+    :(en?'No sample data in this selection. Try a wider range.':'所选范围内没有示例记录，请扩大日期范围。');
+  document.getElementById('brief-cards').innerHTML=[
+    briefCard(human(total),'Tokens',en?'Selected usage':'所选用量',fmt(total)),
+    briefCard(fmt(calls),en?'Calls':'调用次数',en?'Recorded requests':'已记录的请求',fmt(calls)),
+    briefCard(share,en?'Largest share':'最高占比',top?pretty(top[0]):'—',en?'Share of selected tokens':'占所选 Token 的比例'),
+    briefCard(total?human(peak.total):'—',en?'Peak usage':'用量峰值',total?peak.period:'—',total?fmt(peak.total):'—')
+  ].join('');
+}
+
 function renderBrief(){
   const line=document.getElementById('brief-line');
   if(!line)return;
   const en=dashboardLanguage==='en';
   const kicker=document.getElementById('brief-k');
+  if(IS_DEMO){
+    renderDemoBrief(en,line,kicker);
+    renderBriefTips(en,{}, {},'unavailable');
+    return;
+  }
   if(kicker)kicker.textContent=en?'BRIEF · TODAY':'BRIEF · 今日简报';
   const o=briefO();
   const tot=briefTotals(o||{});

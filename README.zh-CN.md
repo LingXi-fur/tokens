@@ -15,17 +15,21 @@
 
 [体验交互 Demo](https://lingxi-fur.github.io/tokens/demo/) · [克隆并运行](#克隆并运行) · [在线文档](https://lingxi-fur.github.io/tokens/zh/) · [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html) · [English](https://github.com/LingXi-fur/tokens/blob/main/README.md)
 
-**用自己的数据前先看看：**在浏览器打开[合成 Dashboard](https://lingxi-fur.github.io/tokens/demo/)，无需安装、账户或本地日志。在线页面可交互，但不会实时读取你的电脑；克隆后可用 `./run demo --open` 在本机体验。
-
 </div>
+
+**[打开合成 Demo](https://lingxi-fur.github.io/tokens/demo/)**，无需安装或登录。先看看哪些模型用量最高，再按项目追踪到具体会话。示例数据全部虚构。
+
+**查看自己的用量** · 已安装 [uv](https://docs.astral.sh/uv/) 的用户可直接运行 GitHub 发布版 v0.3.0。
+
+```sh
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0
+```
+
+看板只监听 `127.0.0.1`，按 Ctrl+C 停止。没有 uv、只想查一个工具，或想用最新源码？[生成适合你的命令](https://lingxi-fur.github.io/tokens/zh/getting-started.html#quickstart)。
 
 [![tokens Dashboard 合成数据预览](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
 
 > 预览由真实 Dashboard 使用虚构记录生成，不含真实本地日志、私有路径、会话标识或路由配置。
-
-## 不用自己的日志也能体验
-
-打开[交互式合成 Demo](https://lingxi-fur.github.io/tokens/demo/)，用虚构记录体验 Dashboard。在线 Demo 不会读取本机数据，也不实时刷新本机日志；克隆后运行 `./run demo --open` 可生成同类本地示例报告。
 
 ## 为什么值得用？
 

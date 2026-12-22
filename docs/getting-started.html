@@ -1,6 +1,41 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Install tokens from a GitHub Release wheel or source checkout and generate your first local AI CLI usage report."><title>Get started | tokens</title><link rel="canonical" href="https://lingxi-fur.github.io/tokens/getting-started.html"><link rel="alternate" hreflang="zh-CN" href="https://lingxi-fur.github.io/tokens/zh/getting-started.html"><link rel="icon" href="favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="assets/site.css"><script>try{var t=localStorage.getItem('tokens-docs-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script></head><body>
 <a class="skip-link" href="#main">Skip to content</a><div class="progress" data-progress></div><header class="site-header"><div class="header-inner"><a class="brand" href="index.html"><span class="brand-mark">Tk</span><span>tokens <small>DOCS</small></span></a><nav class="desktop-nav" aria-label="Main navigation"><a href="getting-started.html" aria-current="page">Get started</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="faq.html">FAQ</a></nav><div class="header-actions"><a class="language-link" href="zh/getting-started.html" lang="zh-CN">中文</a><button class="search-button" type="button" data-search-trigger aria-label="Search documentation" aria-controls="search-modal">⌕ <span>Search</span><kbd>⌘ K</kbd></button><button class="icon-button" type="button" data-theme-trigger aria-label="Change theme" aria-controls="theme-menu">◐</button><button class="icon-button menu-button" type="button" data-mobile-trigger aria-label="Open navigation" aria-controls="mobile-panel" aria-expanded="false">☰</button></div></div></header><nav id="mobile-panel" class="mobile-panel" data-mobile-panel aria-label="Mobile navigation"><a href="getting-started.html" aria-current="page">Get started</a><a href="cli.html">CLI</a><a href="dashboard.html">Dashboard</a><a href="data-and-privacy.html">Privacy</a><a href="architecture.html">Architecture</a><a href="faq.html">FAQ</a><a href="zh/getting-started.html" lang="zh-CN">中文文档</a></nav><div id="theme-menu" class="theme-menu" data-theme-menu aria-label="Theme"><button class="theme-option" data-theme-choice="auto" aria-label="Use system theme">◐ System</button><button class="theme-option" data-theme-choice="light" aria-label="Use light theme">☀ Light</button><button class="theme-option" data-theme-choice="dark" aria-label="Use dark theme">☾ Dark</button></div>
-<div class="page-shell"><aside class="sidebar" aria-label="On this page"><div class="sidebar-group"><p class="sidebar-title">Get started</p><a href="#requirements">Requirements</a><a href="#release-wheel">GitHub Release</a><a href="#install">Clone and run</a><a href="#doctor">Doctor</a><a href="#demo">Synthetic demo</a><a href="#dashboard">Dashboard</a><a href="#sources">Sources</a><a href="#privacy">Privacy</a></div></aside><main id="main"><section class="hero"><div class="eyebrow">GETTING STARTED</div><h1 class="doc-title">From local logs to your first dashboard</h1><p class="lead">No database, service process, frontend build, or account is required.</p></section>
+<div class="page-shell"><aside class="sidebar" aria-label="On this page"><div class="sidebar-group"><p class="sidebar-title">Get started</p><a href="#quickstart">Run locally</a><a href="#requirements">Requirements</a><a href="#release-wheel">GitHub Release</a><a href="#install">Clone and run</a><a href="#doctor">Doctor</a><a href="#demo">Synthetic demo</a><a href="#dashboard">Dashboard</a><a href="#sources">Sources</a><a href="#privacy">Privacy</a></div></aside><main id="main"><section class="hero"><div class="eyebrow">GETTING STARTED</div><h1 class="doc-title">From local logs to your first dashboard</h1><p class="lead">No database, service process, frontend build, or account is required.</p></section>
+<section class="quickstart" id="quickstart" aria-labelledby="quick-title">
+  <h2 id="quick-title">Run locally</h2>
+  <div class="quick-options" hidden>
+    <label>Run with
+      <select name="method">
+        <option value="uv">uvx · v0.3.0</option>
+        <option value="unix">macOS / Linux · Git</option>
+        <option value="win">Windows · PowerShell</option>
+      </select>
+    </label>
+    <label>First step
+      <select name="action">
+        <option value="serve">Live dashboard</option>
+        <option value="demo">Synthetic demo</option>
+        <option value="doctor">Check log locations</option>
+      </select>
+    </label>
+    <label>Tool
+      <select name="source">
+        <option value="auto">Auto-detect</option>
+        <option value="claude">Claude Code</option>
+        <option value="codex">Codex</option>
+        <option value="gemini">Gemini CLI</option>
+        <option value="opencode">OpenCode</option>
+        <option value="antigravity">Antigravity</option>
+      </select>
+    </label>
+  </div>
+  <p data-method="uv">Requires <a href="https://docs.astral.sh/uv/">uv</a>. Downloads the <a href="#release-wheel">GitHub release</a> into an isolated environment. For the latest changes, choose Git or PowerShell.</p>
+  <p data-method="git" hidden>Requires Git and Python 3.9+. Run in a folder without a tokens checkout. If you <a href="#install">already cloned</a> the repo, run the line containing <code>./run</code> or <code>tokens.exe</code> from its root.</p>
+  <pre aria-live="polite"><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0</code></pre>
+  <p data-action="serve">Uses local logs. Open the printed 127.0.0.1 address if the browser stays closed. Stop with Ctrl+C. Missing data? Choose “Check log locations” above.</p>
+  <p data-action="demo" hidden>Opens a local HTML report with invented records. No local usage logs are needed.</p>
+  <p data-action="doctor" hidden>Checks paths, file counts and permissions without parsing messages. If there are no logs, try the synthetic demo.</p>
+</section>
 <h2 id="requirements">Requirements</h2><ul><li>Python 3.9 or newer.</li><li>macOS, Linux, or Windows.</li><li>At least one supported CLI has produced local logs (the synthetic demo needs no logs).</li></ul>
 <h2 id="release-wheel">Install from a GitHub Release</h2><p>Tagged releases on <a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> (including <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0">v0.3.0</a>) attach a wheel, an sdist, and <code>SHA256SUMS</code>. <strong>0.3.0 is not published to PyPI</strong>; verify the downloaded wheel and install it into a virtual environment:</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # in the download folder
 python3 -m venv ~/.venvs/tokens
