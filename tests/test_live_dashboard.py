@@ -494,7 +494,10 @@ class LiveDashboardTests(unittest.TestCase):
     def test_busy_reply_finishes_writing_before_bounded_drain(self):
         request = mock.Mock()
         request.recv.side_effect = lambda size: b"x" * size
-        with mock.patch.object(live_dashboard, "MAX_HEADER_BYTES", 5000):
+        with mock.patch.object(live_dashboard, "MAX_HEADER_BYTES", 5000), mock.patch.object(
+                live_dashboard, "time") as clock:
+            # Consecutive samples may be identical on a coarse Windows clock.
+            clock.monotonic.return_value = 512.0
             live_dashboard.LiveDashboardServer._send_busy(request)
         request.sendall.assert_called_once()
         self.assertTrue(request.sendall.call_args.args[0].startswith(b"HTTP/1.1 503 "))

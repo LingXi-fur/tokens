@@ -613,10 +613,10 @@ class LiveDashboardServer(ThreadingHTTPServer):
             # Closing a socket with unread request bytes can reset the peer
             # before it receives the 503. Send FIN, then drain a bounded amount.
             request.shutdown(socket.SHUT_WR)
-            deadline = time.monotonic() + 0.1
+            started = time.monotonic()
             remaining = MAX_HEADER_BYTES
             while remaining > 0:
-                budget = deadline - time.monotonic()
+                budget = 0.1 - (time.monotonic() - started)
                 if budget <= 0:
                     break
                 request.settimeout(budget)
