@@ -6,8 +6,7 @@
   },
   "status": "string",
   "reasons": {
-    "no_repo": "integer",
-    "unestimated_cost": "integer"
+    "no_repo": "integer"
   },
   "totals": {
     "sessions": "integer",

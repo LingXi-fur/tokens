@@ -2,7 +2,7 @@
   "has_snapshot": "boolean",
   "day": "string",
   "timezone": "string",
-  "cost_usd": "null",
+  "cost_usd": "number|null",
   "tokens": "integer",
   "top_source": "string",
   "top_source_label": "string",
