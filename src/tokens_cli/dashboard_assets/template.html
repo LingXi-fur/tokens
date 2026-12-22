@@ -155,9 +155,17 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
           </div>
 
           <div class="hero-right">
-            <div class="metric-seg" id="bento-metric-seg" role="group" aria-label="主指标切换">
-              <button type="button" data-metric="cost" aria-pressed="true">花费</button>
-              <button type="button" data-metric="tokens" aria-pressed="false">Token</button>
+            <div class="hero-controls-row">
+              <div class="metric-seg" id="bento-metric-seg" role="group" aria-label="主指标切换">
+                <button type="button" data-metric="cost" aria-pressed="true">花费</button>
+                <button type="button" data-metric="tokens" aria-pressed="false">Token</button>
+              </div>
+              <button type="button" class="mountain-toggle" id="bento-mountain-toggle" aria-pressed="false" aria-label="切换 Token 山境视图（仅全部时间范围）" title="切换 Token 山境视图（仅全部时间范围）" hidden>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1.8 12.6L6.1 4.6L9.4 9.8L11.4 7.1L14.2 12.6"/>
+                </svg>
+                <span id="bento-mountain-toggle-label">山境</span>
+              </button>
             </div>
             <div class="period-compare" id="bento-period-compare">
               <div class="period-meta">
@@ -189,9 +197,13 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
           </div>
         </div>
         <div class="chart-foot">
-          <span id="bento-chart-hint">滑动或使用方向键刷选单日，上方数字实时同步</span>
+          <div class="chart-foot-left">
+            <span id="bento-chart-hint">滑动或使用方向键刷选单日，上方数字实时同步</span>
+            <button type="button" class="text-action mountain-reset-btn" id="bento-mountain-reset" hidden>重置视角</button>
+          </div>
           <span class="num" id="bento-chart-span"></span>
         </div>
+        <div class="sr-only" id="bento-chart-live" role="status" aria-live="polite" aria-atomic="true"></div>
         <table class="sr-only" id="bento-trend-a11y-table" aria-label="每日趋势精确数据">
           <thead><tr><th id="bento-th-date">日期</th><th id="bento-th-cost">估算花费</th><th id="bento-th-tok">总 Token</th><th id="bento-th-calls">调用次数</th></tr></thead>
           <tbody id="bento-trend-a11y-tbody"></tbody>
