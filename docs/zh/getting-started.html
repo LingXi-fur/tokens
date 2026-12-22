@@ -29,7 +29,7 @@
       </select>
     </label>
   </div>
-  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。要用最新源码，请选 Git 或 PowerShell。</p>
+  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。0.3.0 使用上一版看板。想体验演示中的新版看板，请选 Git 或 PowerShell。</p>
   <p data-method="git" hidden>需要 Git 和 Python 3.9+。请在没有 tokens 子目录的文件夹中运行。若已<a href="#install">克隆并配置</a>，在仓库根目录运行含 <code>./run</code> 或 <code>tokens.exe</code> 的那一行即可。</p>
   <pre aria-live="polite"><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0</code></pre>
   <p data-action="serve">读取本机日志。浏览器没有自动打开时，请访问终端显示的 127.0.0.1 地址。按 Ctrl+C 停止。缺少数据时，可在上方选择“检查日志位置”。</p>
