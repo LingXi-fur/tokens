@@ -1,0 +1,16 @@
+{
+  "platform": "string",
+  "label": "string|null",
+  "file": "string|null",
+  "installed": "boolean",
+  "file_exists": "boolean",
+  "managed": "boolean",
+  "port": "integer",
+  "running": "boolean",
+  "error": "string",
+  "has_snapshot": "boolean",
+  "checked_at": "null",
+  "snapshot": "null",
+  "refreshing": "boolean",
+  "scan_error": "null"
+}
