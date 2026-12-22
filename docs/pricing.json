@@ -1,0 +1,596 @@
+{
+  "schema": 1,
+  "date": "2026-11-19",
+  "currency": "USD",
+  "vendors": {
+    "anthropic": {
+      "label": "Anthropic",
+      "date": "2026-12-11",
+      "url": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    "deepseek": {
+      "label": "DeepSeek",
+      "date": "2026-11-06",
+      "url": "https://api-docs.deepseek.com/quick_start/pricing"
+    },
+    "google": {
+      "label": "Google",
+      "date": "2026-12-11",
+      "url": "https://aistudio.google.com/docs/pricing"
+    },
+    "moonshot": {
+      "label": "Moonshot AI",
+      "date": "2026-11-06",
+      "url": "https://platform.kimi.ai/docs/pricing"
+    },
+    "openai": {
+      "label": "OpenAI",
+      "date": "2026-12-11",
+      "url": "https://developers.openai.com/api/docs/pricing"
+    },
+    "stepfun": {
+      "label": "StepFun",
+      "date": "2026-12-15",
+      "url": "https://platform.stepfun.ai/docs/en/guides/pricing/details"
+    },
+    "zai": {
+      "label": "Z.ai",
+      "date": "2026-11-19",
+      "url": "https://docs.z.ai/guides/overview/pricing"
+    }
+  },
+  "prices": {
+    "claude-fable-5-1": {
+      "vendor": "anthropic",
+      "date": "2026-11-15",
+      "rates": [
+        "10",
+        "50",
+        "0.25",
+        "12.50",
+        ""
+      ],
+      "tier": "官方价（Legacy）；缓存写取 5 分钟档"
+    },
+    "claude-haiku-4.5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "1",
+        "5",
+        "0.10",
+        "1.25",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "claude-haiku-5.5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "0.10",
+        "0.50",
+        "0.01",
+        "0.125",
+        ""
+      ],
+      "tier": "官方价 ≤100K 上下文档；>100K 为 $0.50/$2.50；缓存写取 5 分钟档"
+    },
+    "claude-opus-4.7": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "5",
+        "25",
+        "0.50",
+        "6.25",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "claude-opus-4.8": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "5",
+        "25",
+        "0.50",
+        "6.25",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "claude-opus-5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "5",
+        "25",
+        "0.50",
+        "6.25",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "claude-opus-5.5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "4",
+        "20",
+        "0.20",
+        "5",
+        ""
+      ],
+      "tier": "官方价，缓存读 0.05×基础输入；缓存写取 5 分钟档"
+    },
+    "claude-sonnet-4.6": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "3",
+        "15",
+        "0.30",
+        "3.75",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "claude-sonnet-5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "2",
+        "10",
+        "0.20",
+        "2.50",
+        ""
+      ],
+      "tier": "官方价（原促销价已转正式）；缓存写取 5 分钟档"
+    },
+    "claude-sonnet-5.5": {
+      "vendor": "anthropic",
+      "date": "2026-11-06",
+      "rates": [
+        "2",
+        "10",
+        "0.10",
+        "2.50",
+        ""
+      ],
+      "tier": "官方价，缓存读 0.05×基础输入；缓存写取 5 分钟档"
+    },
+    "deepseek-flash": {
+      "vendor": "deepseek",
+      "date": "2026-11-18",
+      "rates": [
+        "0.30",
+        "1.20",
+        "0.006",
+        "",
+        "1.20"
+      ],
+      "tier": "峰时基准（off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计"
+    },
+    "deepseek-v4-flash": {
+      "vendor": "deepseek",
+      "date": "2026-11-18",
+      "rates": [
+        "0.30",
+        "1.20",
+        "0.006",
+        "",
+        "1.20"
+      ],
+      "tier": "峰时基准（off-peak 五折；官网注明由 V4.1-Flash 按同价服务）；官网按输入、输出 token 总量计费，思考内容按输出计"
+    },
+    "deepseek-v4-pro": {
+      "vendor": "deepseek",
+      "date": "2026-11-18",
+      "rates": [
+        "1.32",
+        "3.96",
+        "0.044",
+        "",
+        "3.96"
+      ],
+      "tier": "峰时基准（off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计"
+    },
+    "deepseek-v4.1-flash": {
+      "vendor": "deepseek",
+      "date": "2026-11-18",
+      "rates": [
+        "0.30",
+        "1.20",
+        "0.006",
+        "",
+        "1.20"
+      ],
+      "tier": "峰时基准（即 deepseek-flash，DeepSeek-V4.1-Flash-1017；off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计"
+    },
+    "gemini-2.5-flash": {
+      "vendor": "google",
+      "date": "2026-11-19",
+      "rates": [
+        "0.30",
+        "2.50",
+        "0.03",
+        "",
+        "2.50"
+      ],
+      "tier": "Standard Paid 文本/图像/视频档（音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.5-flash-lite 计价"
+    },
+    "gemini-2.5-pro": {
+      "vendor": "google",
+      "date": "2026-11-19",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        "10"
+      ],
+      "tier": "Standard Paid ≤200K 上下文档（>200K 为输入 $2.50／输出 $15／缓存读 $0.25）；输出价含思考 token；缓存存储 $4.50/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.8-flash 计价"
+    },
+    "gemini-3-flash-preview": {
+      "vendor": "google",
+      "date": "2026-11-19",
+      "rates": [
+        "0.50",
+        "3",
+        "0.05",
+        "",
+        "3"
+      ],
+      "tier": "Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计"
+    },
+    "gemini-4-hydrogen": {
+      "vendor": "google",
+      "date": "2026-11-19",
+      "rates": [
+        "1.50",
+        "7.50",
+        "0.075",
+        "",
+        "7.50"
+      ],
+      "tier": "Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）"
+    },
+    "gemini-4-neon": {
+      "vendor": "google",
+      "date": "2026-11-19",
+      "rates": [
+        "3",
+        "15",
+        "0.15",
+        "",
+        "15"
+      ],
+      "tier": "Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）"
+    },
+    "glm-5": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1",
+        "3.20",
+        "0.20",
+        "0",
+        "3.20"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.1": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.2": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.3": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.3-flash": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "0.15",
+        "0.50",
+        "0.03",
+        "0",
+        "0.50"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.3-flashx": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "0.37",
+        "1.25",
+        "0.075",
+        "0",
+        "1.25"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "glm-5.4": {
+      "vendor": "zai",
+      "date": "2026-12-02",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "gpt-5.3-codex": {
+      "vendor": "openai",
+      "date": "2026-11-15",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Standard；官网未单列缓存写"
+    },
+    "gpt-5.5": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "5",
+        "30",
+        "0.50",
+        "",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-5.6-luna": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "0.20",
+        "1.20",
+        "0.02",
+        "0.25",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-5.6-sol": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "5",
+        "30",
+        "0.50",
+        "6.25",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-5.6-terra": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "2",
+        "12",
+        "0.20",
+        "2.50",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6-astra": {
+      "vendor": "openai",
+      "date": "2026-11-06",
+      "rates": [
+        "10",
+        "50",
+        "1.00",
+        "12.50",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6-luna": {
+      "vendor": "openai",
+      "date": "2026-11-06",
+      "rates": [
+        "0.10",
+        "0.50",
+        "0.01",
+        "0.125",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6-sol": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "2",
+        "10",
+        "0.20",
+        "2.50",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6.1-sol": {
+      "vendor": "openai",
+      "date": "2026-12-11",
+      "rates": [
+        "2",
+        "10",
+        "0.10",
+        "2.50",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6.1-terra": {
+      "vendor": "openai",
+      "date": "2026-11-06",
+      "rates": [
+        "1",
+        "5",
+        "0.05",
+        "1.25",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6.2-sol": {
+      "vendor": "openai",
+      "date": "2026-11-18",
+      "rates": [
+        "2",
+        "10",
+        "0.10",
+        "2.50",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
+    "kimi-k3": {
+      "vendor": "moonshot",
+      "date": "2026-11-06",
+      "rates": [
+        "3",
+        "15",
+        "0.30",
+        "3",
+        ""
+      ],
+      "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "step-5": {
+      "vendor": "stepfun",
+      "date": "2026-12-15",
+      "rates": [
+        "1",
+        "2.70",
+        "0.10",
+        "",
+        "2.70"
+      ],
+      "tier": "官方国际站美元价；缓存写含在未命中输入价内；思考内容按输出计"
+    },
+    "zhipu/glm-5": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1",
+        "3.20",
+        "0.20",
+        "0",
+        "3.20"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.1": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.2": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.3": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.3-flash": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "0.15",
+        "0.50",
+        "0.03",
+        "0",
+        "0.50"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.3-flashx": {
+      "vendor": "zai",
+      "date": "2026-11-19",
+      "rates": [
+        "0.37",
+        "1.25",
+        "0.075",
+        "0",
+        "1.25"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    },
+    "zhipu/glm-5.4": {
+      "vendor": "zai",
+      "date": "2026-12-02",
+      "rates": [
+        "1.40",
+        "4.40",
+        "0.26",
+        "0",
+        "4.40"
+      ],
+      "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
+    }
+  }
+}
