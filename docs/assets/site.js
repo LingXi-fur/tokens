@@ -160,6 +160,13 @@
         try { ok = document.execCommand('copy'); } catch (e) {}
         area.remove();
         button.focus({preventScroll: true});
+        if (!ok && code) {
+          var range = document.createRange();
+          range.selectNodeContents(code);
+          var selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
         feedback(ok);
       }
       if (navigator.clipboard && navigator.clipboard.writeText) {

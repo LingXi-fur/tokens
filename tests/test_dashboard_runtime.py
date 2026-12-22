@@ -390,6 +390,12 @@ class DashboardRuntimeTests(unittest.TestCase):
                         self.assertTrue(panel.evaluate("(el) => el.scrollWidth <= el.clientWidth"))
                 panel.locator("[name=source]").select_option("auto")
                 self.assertNotIn("--source", code.text_content())
+                page.evaluate("""() => {
+                    navigator.clipboard.writeText = async () => { throw new Error("denied"); };
+                    document.execCommand = () => false;
+                }""")
+                panel.locator("button").click()
+                self.assertEqual(code.text_content(), page.evaluate("window.getSelection().toString()"))
 
     def new_page(
         self,
