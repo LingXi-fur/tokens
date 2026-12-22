@@ -10,10 +10,11 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "setup", "digest", "top", "export"]
+            "outcomes", "line", "service", "setup", "digest", "top", "export", "card"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
+    "card": ".card",
     "config": ".config",
     "demo": ".demo",
     "digest": ".digest",
@@ -37,6 +38,7 @@ _VALUE_FLAGS = frozenset({
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
     "--limit",
     "--kind",
+    "--theme",
 })
 
 # Bad CLI input must be one localized line on stderr with exit code 2, never
@@ -74,6 +76,8 @@ _CLI_TEXT = {
         "conflict_csv_jsonl": "--csv and --jsonl cannot be used together",
         "req_day": "--day requires digest mode",
         "req_copy": "--copy requires digest mode",
+        "req_theme": "--theme requires card mode",
+        "req_demo": "--demo requires card mode",
     },
     "zh": {
         "prefix": "参数错误：",
@@ -106,6 +110,8 @@ _CLI_TEXT = {
         "conflict_csv_jsonl": "--csv 和 --jsonl 不能同时使用",
         "req_day": "--day 只能用于 digest 模式",
         "req_copy": "--copy 只能用于 digest 模式",
+        "req_theme": "--theme 只能用于 card 模式",
+        "req_demo": "--demo 只能用于 card 模式",
     },
 }
 
@@ -373,7 +379,7 @@ _HELP_TEXT = {
         "dashboard": "write the interactive offline dashboard",
         "anonymize": "pseudonymize identifiers in dashboard, demo, serve, digest, top, or export mode",
         "open": "open generated HTML in the default browser",
-        "output": "output directory (default: ./out); with digest or export, a file path",
+        "output": "output directory (default: ./out); with digest, export, or card, a file path (- for stdout with card)",
         "timezone": "IANA timezone, for example Europe/Berlin",
         "lang": "terminal and static HTML language (en or zh; default: system locale)",
         "no_cache": "ignore the file cache and re-read logs",
@@ -384,6 +390,8 @@ _HELP_TEXT = {
         "csv": "with export, write RFC 4180 CSV (default)",
         "jsonl": "with export, write JSON Lines instead of CSV",
         "no_bom": "with export --csv, omit the UTF-8 BOM",
+        "theme": "with card, visual theme: dark or light (default: dark)",
+        "demo": "with card, use synthetic demo data without reading local AI CLI logs",
         "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
         "day": "with digest, report only today",
         "copy": "with digest, copy the Markdown to the clipboard",
@@ -402,6 +410,7 @@ _HELP_TEXT = {
         "cmd_digest": "Print a Markdown day or period digest; optionally copy it or write it to a file.",
         "cmd_top": "Rank sessions by token usage and cost.",
         "cmd_export": "Export aggregated records as CSV or JSON Lines.",
+        "cmd_card": "Generate a shareable, anonymized 1200x630 SVG usage summary card.",
         "ex_day": "Examples:\n  tokens day --days 7 --source claude\n  tokens day --html --open",
         "ex_week": "Examples:\n  tokens week --weeks 4\n  tokens week --source codex",
         "ex_month": "Examples:\n  tokens month --months 12 --lang zh\n  tokens month --since 2026-01-01 --until 2026-06-30",
@@ -415,6 +424,7 @@ _HELP_TEXT = {
         "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+        "ex_card": "Examples:\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
     },
     "zh": {
         "description": "本地优先的 token 用量与花费分析，支持 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity。",
@@ -434,7 +444,7 @@ _HELP_TEXT = {
         "dashboard": "写出可交互的离线 Dashboard",
         "anonymize": "对 dashboard、demo、serve、digest、top 或 export 模式中的标识做假名化",
         "open": "生成 HTML 后用默认浏览器打开",
-        "output": "输出目录（默认 ./out）；digest 与 export 下为文件路径",
+        "output": "输出目录（默认 ./out）；digest、export 与 card 下为文件路径（card 支持 - 输出到标准输出）",
         "timezone": "IANA 时区，例如 Europe/Berlin",
         "lang": "终端与静态 HTML 报告语言（en 或 zh；默认：系统 locale）",
         "no_cache": "忽略文件缓存，重新读取日志",
@@ -445,6 +455,8 @@ _HELP_TEXT = {
         "csv": "与 export 联用：输出 RFC 4180 CSV（默认）",
         "jsonl": "与 export 联用：输出 JSON Lines 而不是 CSV",
         "no_bom": "与 export --csv 联用：不写 UTF-8 BOM",
+        "theme": "与 card 联用：视觉主题 dark 或 light（默认 dark）",
+        "demo": "与 card 联用：使用合成演示数据，不读取本机 AI CLI 日志",
         "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
         "day": "与 digest 联用：只统计今天",
         "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
@@ -463,6 +475,7 @@ _HELP_TEXT = {
         "cmd_digest": "输出 Markdown 日报或周期摘要，可复制到剪贴板或写入文件。",
         "cmd_top": "按 token 用量与花费给会话排行。",
         "cmd_export": "把聚合记录导出为 CSV 或 JSON Lines。",
+        "cmd_card": "生成可分享的匿名 1200x630 SVG 用量摘要卡片。",
         "ex_day": "示例：\n  tokens day --days 7 --source claude\n  tokens day --html --open",
         "ex_week": "示例：\n  tokens week --weeks 4\n  tokens week --source codex",
         "ex_month": "示例：\n  tokens month --months 12 --lang zh\n  tokens month --since 2026-01-01 --until 2026-06-30",
@@ -476,6 +489,7 @@ _HELP_TEXT = {
         "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+        "ex_card": "示例：\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
     },
 }
 
@@ -503,6 +517,8 @@ _OPTION_HELP = (
     ("--csv", "csv"),
     ("--jsonl", "jsonl"),
     ("--no-bom", "no_bom"),
+    ("--theme", "theme"),
+    ("--demo", "demo"),
     ("--format", "format"),
     ("--day", "day"),
     ("--copy", "copy"),
@@ -537,6 +553,8 @@ _COMMAND_OPTIONS = {
     "export": {"--since", "--until", "--source", "--anonymize", "--output",
                "--kind", "--csv", "--jsonl", "--no-bom",
                "--timezone", "--lang", "--no-cache"},
+    "card": {"--since", "--until", "--source", "--output", "--theme",
+             "--lang", "--demo", "--timezone", "--no-cache"},
 }
 
 
@@ -592,6 +610,10 @@ def _add_options(parser, lang, allowed):
         parser.add_argument("--jsonl", action="store_true", help=text("jsonl"))
     if want("--no-bom"):
         parser.add_argument("--no-bom", action="store_true", help=text("no_bom"))
+    if want("--theme"):
+        parser.add_argument("--theme", choices=("dark", "light"), default=None, help=text("theme"))
+    if want("--demo"):
+        parser.add_argument("--demo", action="store_true", help=text("demo"))
     if want("--format"):
         parser.add_argument("--format", metavar="TEMPLATE", help=text("format"))
     if want("--day"):
@@ -869,7 +891,7 @@ def _configure(args, parser):
         _fail(parser, "invalid_choice", flag=bad_flag, value=repr(bad_val),
               choices=sep.join(lang_module.SUPPORTED))
     parser.lang = args.lang
-    if args.output and args.range not in ("digest", "export"):
+    if args.output and args.range not in ("digest", "export", "card"):
         config.set_output_dir(args.output)
     if args.timezone:
         try:
@@ -910,6 +932,10 @@ def _configure(args, parser):
         _fail(parser, "req_day")
     if args.copy and args.range != "digest":
         _fail(parser, "req_copy")
+    if args.theme is not None and args.range != "card":
+        _fail(parser, "req_theme")
+    if args.demo and args.range != "card":
+        _fail(parser, "req_demo")
 
 
 def _open_generated(path):
@@ -1070,12 +1096,17 @@ def main(argv=None):
         # Abbreviated flags such as `--la zh setup` miss the fast path above;
         # `tokens setup` must still never fall back to scanning logs.
         return setup_cli.run_cli(raw_argv)
+    if args.range == "card" and args.demo:
+        return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range not in ("demo", "digest", "export"):
+    if discovery_text and not args.json and args.range not in ("demo", "digest", "export", "card"):
         print(discovery_text, flush=True)
+
+    if args.range == "card":
+        return card.run(args, selected_sources, args.lang)
 
     if args.range == "export":
         if selected_sources:
