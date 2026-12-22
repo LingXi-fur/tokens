@@ -20,7 +20,11 @@ DEMO_URL = "https://lingxi-fur.github.io/tokens/demo/"
 DEMO_IMAGE_URL = "https://lingxi-fur.github.io/tokens/assets/readme-preview.png"
 # Only the Pages build gets a link back to setup. The dashboard's language
 # switch already updates <html lang>, including on a returning user's first paint.
-DEMO_BAR = """<div class="demo-start" data-i18n-skip>
+DEMO_BAR = """<script>
+// The template has restored the saved preference before the body is parsed.
+document.documentElement.dataset.demoLang = document.documentElement.lang.startsWith('zh') ? 'zh' : 'en';
+</script>
+<div class="demo-start" data-i18n-skip>
   <div lang="en">
     <span>Sample data <small>· No local logs read</small></span>
     <a href="../getting-started.html#quickstart">Run locally <span aria-hidden="true">→</span></a>
@@ -34,14 +38,13 @@ DEMO_BAR = """<div class="demo-start" data-i18n-skip>
 # Keep it out of local reports and never write a preference on the user's behalf.
 DEMO_LANGUAGE = """<script>
 if (new URLSearchParams(location.search).get('lang') === 'zh') {
-  document.documentElement.dataset.demoLang = 'zh';
   document.documentElement.lang = 'zh-CN';
 }
 </script>"""
 DEMO_STYLE = """<style>
 .demo-start {background:var(--surface);border-bottom:1px solid var(--border);color:var(--ink)}
 .demo-start > div {display:flex;align-items:center;justify-content:center;gap:16px;padding:7px 12px;font-size:13px;font-weight:600}
-html:lang(zh) .demo-start [lang=en],html:lang(en) .demo-start [lang=zh-CN] {display:none}
+html[data-demo-lang=zh] .demo-start [lang=en],html:not([data-demo-lang=zh]) .demo-start [lang=zh-CN] {display:none}
 .demo-start small {color:var(--muted);font-size:inherit;font-weight:400}
 .demo-start a {padding:7px 13px;border-radius:18px;background:var(--ink);color:var(--bg);text-decoration:none}
 .demo-start a:hover {text-decoration:underline}

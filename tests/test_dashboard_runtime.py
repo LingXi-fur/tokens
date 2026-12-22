@@ -378,6 +378,11 @@ class DashboardRuntimeTests(unittest.TestCase):
             page.locator("#lang-btn").evaluate("(button) => button.click()")
             self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             self.assertIn("占所选", page.locator("#brief-line").inner_text())
+            self.assertIn("lang=zh", page.evaluate("portableViewURL()"))
+            self.assertIn("lang=zh", page.url)
+            # Translators can change html.lang without using the dashboard control.
+            page.evaluate("document.documentElement.lang='en'")
+            self.assertEqual("../zh/getting-started.html#quickstart", link.get_attribute("href"))
             # A Chinese entry hint must survive URL normalization without
             # becoming a saved preference or overriding the language button.
             page.evaluate("localStorage.removeItem('tk-lang')")
@@ -400,6 +405,11 @@ class DashboardRuntimeTests(unittest.TestCase):
             });""")
             for locale in ("", "zh"):
                 page.goto((ROOT / "docs" / locale / "getting-started.html").as_uri())
+                page.evaluate("document.fonts.ready")
+                for width in (320, 390, 375):
+                    page.set_viewport_size({"width": width, "height": 812})
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+                                    (locale, width))
                 panel = page.locator("#quickstart")
                 code = panel.locator("pre code")
                 for method, executable in (("uv", "tokens"), ("unix", "./run"),

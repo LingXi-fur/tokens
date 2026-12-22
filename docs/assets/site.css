@@ -811,6 +811,7 @@ code {
 }
 
 :not(pre) > code {
+  overflow-wrap: anywhere;
   padding: 2px 6px;
   border: none;
   border-radius: 6px;
@@ -1599,4 +1600,10 @@ tr:last-child td {
     break-inside: avoid;
     box-shadow: none;
   }
+}
+
+@media (max-width: 370px) {
+  .header-inner { gap: 6px; }
+  .header-actions { gap: 4px; }
+  .brand-mark { display: none; }
 }
