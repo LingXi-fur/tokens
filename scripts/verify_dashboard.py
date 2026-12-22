@@ -50,6 +50,7 @@ LOGIC_TESTS = (
     "tests.test_privacy_canary",
     "tests.test_i18n_parity.PythonI18nParityTests",
     "tests.test_dashboard_mountain.TerrainCorePureTests",
+    "tests.test_pricing_catalog",
     "tests.test_setup",
 )
 BROWSER_TESTS = (

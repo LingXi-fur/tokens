@@ -8,7 +8,7 @@ import secrets
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from . import aggregate, config, outcomes, quota, readers, sources as source_registry
+from . import aggregate, config, outcomes, pricing_catalog, quota, readers, sources as source_registry
 
 
 LIGHT_PALETTE = [
@@ -914,6 +914,16 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         # 额度燃尽预测（#41）：与 tokens quota 同一口径；静态报告是生成时
         # 的快照，serve 每次刷新都会重建。没有 Codex/Claude 数据时为 null。
         "quota": quota_block,
+        # 可选的本地公开价目表缓存（#130）：默认未缓存时为 null；存在时
+        # 仅保留本报告中用到且不在内置 COST_REFERENCE 中的模型条目。
+        "pricing_catalog": pricing_catalog.filter_catalog_for_models(
+            pricing_catalog.load_catalog(),
+            [
+                entry.get("model")
+                for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
+                if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+            ],
+        ),
         # 投入产出（只读 git）：金额用看板费用账本同一份官方参考价；
         # 结构由 live_snapshot 白名单校验，#32 的"今日简报"读这里。
         # 与其余块同样先按报告范围过滤，范围外记录不参与窗口与会话统计。

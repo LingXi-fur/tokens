@@ -78,15 +78,9 @@ _ALIAS_BLOCK_RE = re.compile(r"const COST_ALIASES=\{(.*?)\n\};", re.S)
 _ALIAS_RE = re.compile(r"'([^']+)'\s*:\s*'([^']+)'")
 
 
-def _reference_rates():
-    """Parse the official reference table out of cost_core.js (read-only).
-
-    The dashboard's cost math stays the single source of truth for prices;
-    this only mirrors it so outcomes converts tokens into the same reference
-    USD amounts the cost ledger shows.  A missing vendor rate ('') never
-    becomes a guessed zero.
-    """
-    cache = getattr(_reference_rates, "_cache", None)
+def _builtin_reference_rates():
+    """Parse the built-in official reference table out of cost_core.js (read-only)."""
+    cache = getattr(_builtin_reference_rates, "_cache", None)
     if cache is not None:
         return cache
     rates = {}
@@ -113,9 +107,51 @@ def _reference_rates():
                     aliases[alias] = target
     except OSError:
         pass
-    _reference_rates._cache = rates
-    _reference_rates._aliases = aliases
+    _builtin_reference_rates._cache = rates
+    _builtin_reference_rates._aliases = aliases
     return rates
+
+
+def _reference_rates():
+    """Return official rates from cost_core.js, with optional catalog fallback.
+
+    Built-in official prices always keep highest priority and are never
+    overridden by the optional local ``pricing-catalog-v1.json`` cache.
+    A missing vendor rate ('') never becomes a guessed zero.
+    """
+    builtin = _builtin_reference_rates()
+    aliases = getattr(_builtin_reference_rates, "_aliases", {})
+    _reference_rates._aliases = aliases
+    from . import pricing_catalog
+    cache_path = pricing_catalog.catalog_cache_path()
+    try:
+        st = os.stat(cache_path)
+        sig = (cache_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        _reference_rates._cache = builtin
+        _reference_rates._catalog_sig = None
+        return builtin
+    if getattr(_reference_rates, "_catalog_sig", None) == sig:
+        cached = getattr(_reference_rates, "_cache", None)
+        if cached is not None:
+            return cached
+    merged = {}
+    catalog = pricing_catalog.load_catalog()
+    if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
+        for model, spec in catalog["prices"].items():
+            if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
+                continue
+            raw_rates = spec.get("rates")
+            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                continue
+            merged[model] = [
+                None if value == "" else Decimal(value)
+                for value in raw_rates
+            ]
+    merged.update(builtin)
+    _reference_rates._cache = merged
+    _reference_rates._catalog_sig = sig
+    return merged
 
 
 def canonical_model_name(name):
@@ -133,8 +169,8 @@ def canonical_model_name(name):
     """
     if not isinstance(name, str) or not name:
         return name
-    rates = _reference_rates()
-    aliases = getattr(_reference_rates, "_aliases", {})
+    rates = _builtin_reference_rates()
+    aliases = getattr(_builtin_reference_rates, "_aliases", {})
     if name in aliases:
         return aliases[name]
     _prefix, slash, tail = name.partition("/")
