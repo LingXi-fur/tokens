@@ -224,7 +224,7 @@ pre {
   font: 13px/1.75 ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }
 code { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
-:not(pre) > code { padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--accent-3); background: var(--surface-2); font-size: .9em; }
+:not(pre) > code { overflow-wrap: anywhere; padding: 2px 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--accent-3); background: var(--surface-2); font-size: .9em; }
 .copy-button { position: absolute; top: 9px; right: 9px; padding: 5px 9px; border-radius: 7px; color: var(--muted); font-size: 11px; }
 .copy-button.copied { color: var(--accent-3); }
 
@@ -358,4 +358,10 @@ tr:last-child td { border-bottom: 0; }
   .page-shell { display: block; width: 100%; padding: 0; }
   a { color: #111; }
   .card, pre, .callout, .table-wrap { break-inside: avoid; box-shadow: none; }
+}
+
+@media (max-width: 370px) {
+  .header-inner { gap: 6px; }
+  .header-actions { gap: 4px; }
+  .brand-mark { display: none; }
 }

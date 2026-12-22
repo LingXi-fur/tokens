@@ -424,6 +424,7 @@ function applyLanguage(language,persist=true){
   dashboardLanguage=language==='zh'?'zh':'en';
   if(i18nObserver)i18nObserver.disconnect();
   document.documentElement.lang=dashboardLanguage==='zh'?'zh-CN':'en';
+  if(document.documentElement.dataset.demoLang)document.documentElement.dataset.demoLang=dashboardLanguage;
   document.title=dashboardLanguage==='zh'?'Token 用量 Dashboard':'Token Usage Dashboard';
   i18nRestoring=dashboardLanguage==='zh';
   renderFooter();
@@ -451,7 +452,7 @@ function toggleLanguage(){
   i18nRestoring=false;
   render();
   applyLanguage(next);
-  if(document.documentElement.dataset.demoLang==='zh')syncViewURL();
+  if(document.documentElement.dataset.demoLang)syncViewURL();
   if(next==='zh'&&typeof state!=='undefined'&&!livePrepare){
     renderLanguageViews();
     localizeKeyedElements(document);
