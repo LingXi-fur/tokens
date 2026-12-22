@@ -1,0 +1,16 @@
+{
+  "action": "string",
+  "target": "string",
+  "state": "string",
+  "path": "string",
+  "settings_exists": "boolean",
+  "backup_path": "string|null",
+  "command": "string",
+  "changed": "boolean",
+  "would_change": "boolean",
+  "dry_run": "boolean",
+  "forced": "boolean",
+  "previous_command": "string|null",
+  "diff": "string|null",
+  "message": "string"
+}

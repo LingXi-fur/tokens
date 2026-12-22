@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "digest", "top", "export"]
+            "outcomes", "line", "service", "setup", "digest", "top", "export"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -27,6 +27,7 @@ _LAZY_MODULES = {
     "report_html": ".report_html",
     "report_term": ".report_term",
     "service": ".service",
+    "setup_cli": ".setup_cli",
     "source_registry": ".sources",
     "top": ".top",
 }
@@ -312,6 +313,11 @@ def _is_line_argv(raw_argv):
 def _is_service_argv(raw_argv):
     """Return True when argv invokes the `tokens service` subcommand."""
     return _first_positional(raw_argv) == "service"
+
+
+def _is_setup_argv(raw_argv):
+    """Return True when argv invokes the `tokens setup` subcommand."""
+    return _first_positional(raw_argv) == "setup"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1026,6 +1032,9 @@ def main(argv=None):
     if _is_service_argv(raw_argv):
         service_module = globals().get("service") or __getattr__("service")
         return service_module.run_cli(raw_argv)
+    if _is_setup_argv(raw_argv):
+        setup_module = globals().get("setup_cli") or __getattr__("setup_cli")
+        return setup_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1057,6 +1066,10 @@ def main(argv=None):
         # Abbreviated flags such as `--la zh service` miss the fast path above;
         # `tokens service` must still never fall back to scanning logs.
         return service.run_cli(raw_argv)
+    if args.range == "setup":
+        # Abbreviated flags such as `--la zh setup` miss the fast path above;
+        # `tokens setup` must still never fall back to scanning logs.
+        return setup_cli.run_cli(raw_argv)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
