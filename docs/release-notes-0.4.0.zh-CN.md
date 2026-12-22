@@ -1,6 +1,6 @@
 # tokens 0.4.0 发布说明
 
-> **候选版，尚未正式发布。** `tokens` 0.4.0 带来暗色优先苹果风 Bento 看板重设计、隐私无损的动态公开价目表、`tokens setup claude-statusline`、`tokens card`、`tokens export`、`tokens top`、`tokens digest`、`tokens service` 与 `tokens line`。
+> [2026 年 12 月 22 日发布](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0)。 `tokens` 0.4.0 带来暗色优先苹果风 Bento 看板重设计、隐私无损的动态公开价目表、`tokens setup claude-statusline`、`tokens card`、`tokens export`、`tokens top`、`tokens digest`、`tokens service` 与 `tokens line`。
 
 这周哪个编程工具的估算费用最高？在看板上对比五种工具，用 `tokens top` 查看具体会话，或用 `tokens digest` 生成周报。应用读取本机用量记录，公开演示使用合成数据。
 

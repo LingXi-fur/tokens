@@ -22,12 +22,12 @@ Track usage, estimated spend, subscription quotas, and 7-day code outcomes acros
 Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![Synthetic Bento tokens dashboard preview with quota rings and model breakdown](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
 
-> The preview uses synthetic data and includes no real local logs. The public demo and the download above use stable v0.3.0. To try the redesigned dashboard with quota rings, [run the 0.4.0 candidate from source](https://github.com/LingXi-fur/tokens/pull/9).
+> The demo uses synthetic data and includes no real local logs. [v0.4.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) includes the redesigned dashboard and quota rings. Costs are estimates based on reference prices.
 
 ## Quickstart
 
@@ -35,15 +35,15 @@ Requires **Python 3.9+** on macOS, Linux, or Windows (Windows additionally uses 
 
 ### 1. Run with `pipx` or a GitHub Release wheel
 
-Install straight from GitHub with `pipx` (no PyPI release is assumed here; tagged wheels and `SHA256SUMS` are published on [GitHub Releases](https://github.com/LingXi-fur/tokens/releases)):
+Install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
 
 ```sh
-pipx install git+https://github.com/LingXi-fur/tokens
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> Read the [0.4.0 candidate notes](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.md) for upcoming changes. Download published builds from [GitHub Releases](https://github.com/LingXi-fur/tokens/releases).
+> [See what changed in 0.4.0](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
 
 ### 2. Clone and run from source
 
@@ -132,7 +132,7 @@ See [Data and privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html
 - [Dashboard guide](https://lingxi-fur.github.io/tokens/dashboard.html) (Bento overview, quota rings, Deep Analysis, Token Mountain, Data Trail, A/B lens)
 - [CLI reference](https://lingxi-fur.github.io/tokens/cli.html)
 - [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html) · [Data & privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html) · [Architecture](https://lingxi-fur.github.io/tokens/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/faq.html)
-- [Release notes (0.4.0)](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [Release notes (0.4.0)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## Development
 
