@@ -22,12 +22,12 @@
 或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_tokens-0.3.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![tokens 暗色 Bento 合成数据看板预览：套餐额度双环与按模型明细](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
-> 预览使用合成数据，不含真实本地日志。在线演示和上方下载链接对应稳定版 v0.3.0。要体验带额度环的新版看板，请按 [0.4.0 候选版试用说明](https://github.com/LingXi-fur/tokens/pull/9) 从源码启动。
+> 演示使用合成数据，不含真实本地日志。[v0.4.0 正式版](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) 包含新版看板和额度环。费用按参考价格估算，实际扣费请以供应商账单为准。
 
 ## 快速开始
 
@@ -35,15 +35,15 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.3.0/ai_cli_
 
 ### 1. 通过 `pipx` 或 GitHub Release wheel 安装
 
-使用 `pipx` 直接从 GitHub 安装（此处不假定 PyPI 已有新版；带 tag 的 wheel 与 `SHA256SUMS` 发布于 [GitHub Releases](https://github.com/LingXi-fur/tokens/releases)）：
+用 `pipx` 安装与上方 `uvx` 相同的 [v0.4.0 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0)。发布页也提供 `SHA256SUMS` 供校验。
 
 ```sh
-pipx install git+https://github.com/LingXi-fur/tokens
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> [0.4.0 候选版说明](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.zh-CN.md)介绍了新版功能。正式安装包请以 [GitHub Releases](https://github.com/LingXi-fur/tokens/releases) 为准。
+> [查看 0.4.0 更新说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md)。无需本地日志即可运行 `tokens demo --open`。
 
 ### 2. 克隆源码直接运行
 
@@ -51,7 +51,7 @@ tokens serve --open
 git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
-./run serve --open      # 本机回环实时看板，监听 127.0.0.1（每 5 分钟扫描，default 300 秒）
+./run serve --open      # 本机回环实时看板，监听 127.0.0.1（默认每 5 分钟扫描一次）
 ./run demo --open       # 合成数据预览，不读取任何本机日志
 ./run dashboard --open  # 生成自包含离线 HTML 快照
 ```
@@ -132,7 +132,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（Bento 首屏、额度双环、深度分析、Token 山境、数据寻迹、双时段对比）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.4.0 发布说明](https://github.com/LingXi-fur/tokens/blob/codex/tokens-040-candidate/docs/release-notes-0.4.0.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.4.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 
