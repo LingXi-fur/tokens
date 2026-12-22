@@ -176,19 +176,24 @@ class DashboardTests(unittest.TestCase):
     @mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={})
     @mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value="")
     @mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={})
-    def test_single_pass_payload_matches_facade(self, _summaries, _title, _index):
+    @mock.patch("tokens_cli.dashboard_payload.quota.scan_rate_limits", return_value={})
+    def test_single_pass_payload_matches_facade(self, _scan, _summaries, _title, _index):
+        # Both entry points must see the same instant and no local quota history.
+        now = datetime(2026, 7, 2, 12, 0, tzinfo=timezone.utc)
         records = self.synthetic_records()
         direct = tokens_cli.dashboard_payload.build_payload(
             records,
             since="2026-07-01",
             until="2026-07-02",
             sources=["claude"],
+            generated_at=now,
         )
         facade = report_dashboard.build_payload(
             records,
             since="2026-07-01",
             until="2026-07-02",
             sources=["claude"],
+            generated_at=now,
         )
         self.assertEqual(direct, facade)
 
@@ -432,8 +437,10 @@ class DashboardTests(unittest.TestCase):
     @mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={})
     @mock.patch("tokens_cli.dashboard_payload.readers.session_title", return_value="")
     @mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={})
+    @mock.patch("tokens_cli.dashboard_payload.quota.scan_rate_limits", return_value={})
     def test_snapshot_identity_is_deterministic_and_identity_free(
-            self, _summaries, _title, _index):
+            self, _scan, _summaries, _title, _index):
+        # Vary the report clock without introducing a live quota observation.
         records = self.sensitive_records()
         with mock.patch("tokens_cli.dashboard_payload.datetime") as clock:
             clock.now.side_effect = [
