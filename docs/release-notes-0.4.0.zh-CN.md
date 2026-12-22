@@ -1,18 +1,18 @@
 # tokens 0.4.0 发布说明（草稿）
 
-> **草稿，尚未发布。** 本文依据 2026-12-22 时 `CHANGELOG.md` 的 `[Unreleased]` 整理。没有发布日期、没有打 tag，包版本仍是 `0.3.0`。
+> **草稿，尚未发布。** 候选包版本已设为 0.4.0，供验收使用。公开安装指引仍使用 v0.3.0。
 
-`tokens 0.4.0` 把花费放到你平时就会看的地方：shell 提示符、tmux 或 Claude Code 状态栏里的一行摘要，外加几个顺手的命令——看最烧钱的会话（`tokens top`）、生成周报（`tokens digest`）、直接导出表格（`tokens export`）。看板采用默认暗色的苹果风 Bento 布局重新设计，提供柔和浅色模式、大字花费/Token 主视觉与可刷选趋势图、四状态同心双环额度环、「全部」范围下的可选「Token 山境」视图，以及完整保留所有原有模块和导出的「深度分析」页——同时新增额度追踪、订阅回本计算、提示缓存省钱估算、agent-taskboard 任务成本，并可选择显示哪些工具。`tokens quota` 优先使用各工具自己的官方额度信号，不再靠估算；`tokens doctor` 会检查定价覆盖率、项目归属覆盖率以及 Claude 和 Antigravity 额度信号是否就绪；冷启动和热缓存运行都明显更快。所有处理依然只在本机完成，`tokens` 自身不联网。
+这周哪个编程工具的估算费用最高？在看板上对比五种工具，用 `tokens top` 查看具体会话，或用 `tokens digest` 生成周报。应用读取本机用量记录，公开演示使用合成数据。
 
 ## 亮点
 
 - **苹果风 Bento 看板重设计（默认暗色 + 柔和浅色）。** 首屏聚焦大字花费/Token 主视觉与可刷选趋势图、工具构成分段条、四状态同心双环额度环和可展开按模型明细，「深度分析」页完整保留所有原有模块与导出；「全部」时间范围下还可选纯 Canvas 2D「Token 山境」视图。
 - **一行看清花费，哪里都能放。** `tokens line` 输出类似 `$3.21 今日 · Claude 62% · ↑12%` 的一行，可放进 shell 提示符、tmux 或 Claude Code 的 `statusLine`。在 Claude Code 里用 `tokens line --stdin-session` 还能显示本会话花费，`--format "{quota}"` 可追加 Claude 官方 5 小时与每周额度已用比例。
-- **额度用官方数字，不再估算。** `tokens quota` 在有条件时使用 Claude Code 自报的 `rate_limits`、Codex 快照、`agy usage` 和 OpenCode 撞限事件；某个工具没有本地信号时会直接说明。`tokens doctor` 会一并检查 Claude 和 Antigravity 官方信号是否可用。
+- **辨别额度来源。** 看板区分工具上报、估算、已过期和缺少信号四种状态。费用按参考价格估算，可能与实际账单有差异。
 - **四个新的日常命令，CLI 体验更干净。** `tokens top`（今日最烧钱的会话）、`tokens export`（不开看板直接导出 CSV/JSONL）、`tokens digest`（可直接粘贴的周报）、`tokens service`（让 `tokens serve` 开机自启），外加按子命令精简的 `--help` 与输错参数时的单行本地化报错。
 - **知道哪些没算进去。** `tokens doctor` 报告定价覆盖率（哪些模型还没定价、原因是什么）和项目归属覆盖率；今日未定价 token 占比较高时，`tokens line` 也会提示。
 - **看板里管好钱。** 记录预付或赠送额度并预测何时用完，看订阅是否回本，估算提示缓存大约省了多少，查看每个 agent-taskboard 任务花了多少。
-- **从冷启动到热缓存都更快。** 冷启动日志读取提速约 2.5 倍（超过 3 秒时在交互终端输出一行进度提示）；缓存热时，`tokens outcomes` 从约 21 秒降到约 4 秒，`tokens dashboard` 从约 23 秒降到约 5 秒，10 倍数据量下看板首屏可交互时间缩短约 61%。
+- **扫描进度。** 日志扫描超过三秒时，交互终端会显示进度提示。
 
 ## 新命令与 CLI 体验
 
@@ -23,7 +23,7 @@
 - **`tokens digest`：** 一键生成可粘贴的周报——花费、token、主要工具与模型、与上期对比——中英文都有。
 - **`tokens service install | uninstall | status | print`：** 让 `tokens serve` 开机自启（macOS 用 launchd，Linux 用 systemd 用户单元）。只写入 `--env` 显式传入的变量，`--force` 覆盖手改过的文件前会先备份。
 - **`tokens setup claude-statusline`：** 安全、可逆地将 Claude Code 官方 `statusLine` 接到 `tokens line --stdin-session`，支持 `--dry-run` 差异预览、带时间戳的 `0600` 备份、原子写入、`--force` 覆盖自定义项、`--uninstall` 所有权守卫、`--command` 覆盖与 `--json` 输出。
-- **`tokens card`：** 零依赖生成始终匿名的 1200×630 SVG 用量摘要卡片（深色/柔光浅色主题、中英文、`--demo` 与 `--output -` 标准输出），不含项目名、路径、会话 ID 或对话正文。
+- **分享用量摘要。** 运行 `tokens card --demo --output sample.svg` 生成 1200 × 630 的示例卡片。真实用量卡片会省略项目名、路径、会话 ID 和对话正文，分享前仍请核对日期、模型名称和汇总数值。
 - **相对日期：** `--since`、`--until` 支持 `today`、`yesterday`、`7d`、`2w`、`3m`、`this-week`、`last-month`、`2026-11` 以及中文别名 `今天`、`昨天`、`本周`、`上周`、`本月`、`上月`，按生效时区计算。
 - **按子命令精简的 `--help`：** `tokens <子命令> --help` 现在只列出该子命令实际支持的参数并附简短示例（支持 `--lang zh` 中文帮助），`tokens --help` 仍保留完整总览，`tokens line` 启动速度不变。
 - **更干净的参数报错：** 输错参数时不再刷出整段用法说明，而是输出一行本地化报错并以退出码 2 退出（涵盖 `--lang zh`、`line`、`service` 与 `TOKENS_LANG`），同时拦截过大的数字参数和无穷大间隔。
@@ -58,13 +58,13 @@
 - **订阅回本：** 填写套餐月费和计费日，查看本期按官方 API 参考价折算的价值、回本倍数、日均、预计倍数，以及无法定价的 token。
 - **提示缓存省钱估算：** 费用账本中加了一行安静的提示，估算缓存大约省了多少，只计入 input 和 cache read 单价都已知的模型。
 - **选择显示哪些工具：** 在 ⚙ 面板里隐藏某个工具（比如 Codex），所有合计、图表、图例和账本都会去掉它重新计算。无法按工具拆分的区块会标上“全部工具”，CSV 导出始终包含所有工具。
-- **交互更快：** 每日明细表展开时才渲染行，派生数据在交互之间缓存；10 倍数据量下切换时间范围快 76%–92%，所有数字不变。
+- **看板渲染。** 每日明细表在展开时渲染行，并在交互之间复用已计算的数据。
 - **文档站同步换装与看板文档更新：** 文档站换用与新看板一致的苹果风暗色和柔和浅色外观（统一单一强调色、手机端可折叠侧边栏与减弱动效支持），并同步更新看板文档说明与预览截图。
 
 ## 数据来源与准确性
 
 - **修复 Gemini CLI 缓存/输出/思考 token 计数：** 不再拿缓存输入 token 重复校核总 token，修复命中缓存调用少算缓存读、输出和思考 token 的问题。本地缓存会自动重读；升级后 Gemini CLI 的各分量 token 与估算花费会按预期变大。
-- **冷启动读取提速约 2.5 倍与进度提示：** 为 Codex 增加有界预过滤与 C `json.loads` 快路径，为 Antigravity 增加 SQLite 增量 BLOB 跳过无关大字段与单次扫描路径缓存，冷启动日志读取提速约 2.5 倍。当扫描日志超过 3 秒且 `stderr` 为交互终端时，输出一行中/英文进度提示（非 TTY、`--json`、`tokens line`、`tokens serve` 绝不输出）。
+- **日志扫描。** 读取器会预筛选 Codex 记录，跳过 Antigravity SQLite 中的无关字段。进度提示不会写入 JSON、`tokens line`、`tokens serve` 或重定向输出。
 - **官方日志位置变量：** 支持 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`；Codex 只有 `archived_sessions` 时也能找到。`tokens doctor` 会显示实际使用的目录。
 - **Antigravity App/IDE 与 CLI（`agy`）目录：** 各目录的用量都能找到，不会重复计数。
 - **Gemini CLI 新会话格式：** 能读取只追加的 `.jsonl` 会话和子代理记录，与旧版 `.json` 重复的部分会去掉。
@@ -111,4 +111,4 @@
 - **Windows 上的 `tokens service`** 只打印任务计划程序的设置说明，不会安装任何东西；非 macOS 系统上的烧钱提醒是日志，不是系统通知。
 - **任务成本依赖 agent-taskboard：** 没有 `atb` 或导出格式不兼容时，该区块会关闭并说明原因；与 atb 自身用量相差超过 5% 时报告 `atb_usage_mismatch`。
 - **归属保持保守：** 证据混杂或缺失的 Antigravity 对话仍然不归属任何项目。
-- **平台验证：** *待 0.4.0 候选版本核验后补。* 本文目前不声称任何平台的验证结果。
+- **验收。** 请按候选提交核对对应的 CI 结果，确认目标平台的支持情况。

@@ -1,18 +1,18 @@
 # tokens 0.4.0 Release Notes (draft)
 
-> **Draft — not released.** This file is prepared from `CHANGELOG.md` `[Unreleased]` as of 2026-12-22. There is no release date, no tag, and the package version is still `0.3.0`.
+> **Draft — not released.** Package metadata is set to 0.4.0 for validation. The latest public installation instructions still use v0.3.0.
 
-`tokens 0.4.0` brings your spend to where you already look: a one-line summary for your shell prompt, tmux, or Claude Code's status line, and quick commands for the costliest sessions (`tokens top`), a weekly summary (`tokens digest`), and spreadsheet-ready exports (`tokens export`). The dashboard has been redesigned in a dark-first Apple Bento layout with a soft-light mode, large-type spend and tokens with a scrubbable trend, four-state concentric quota rings, an optional All-time "Token Mountain" view, and a Deep Analysis page keeping all existing modules and exports intact — alongside a credit tracker, a subscription payback calculator, a prompt-caching savings line, task cost from agent-taskboard, and a choice of which tools to show. `tokens quota` prefers each tool's own official quota signal instead of guessing, `tokens doctor` checks pricing coverage, project attribution coverage, and both Claude and Antigravity quota signals, and both cold starts and warm runs are noticeably faster. Everything still runs on your machine; `tokens` itself makes no network requests.
+Which coding tool accounted for most of your estimated spend this week? Compare five tools on one dashboard, use `tokens top` to investigate individual sessions, or generate a weekly summary with `tokens digest`. The app reads local usage records. The public demo uses synthetic data.
 
 ## Highlights
 
 - **Apple Bento dashboard redesign (dark-first + soft-light).** The first screen puts a large-type Spend/Tokens hero with a scrubbable trend, a segmented tool breakdown bar, four-state concentric quota rings, and expandable per-model details front and center, while a Deep Analysis page keeps every existing module and export intact; an optional pure Canvas 2D "Token Mountain" view is available under the All-time range.
 - **Your spend in one line, everywhere.** `tokens line` prints something like `$3.21 today · Claude 62% · ↑12%` for a shell prompt, tmux, or Claude Code's `statusLine`. In Claude Code, `tokens line --stdin-session` also shows the current session's spend, and `--format "{quota}"` adds Claude's official 5-hour and weekly quota usage.
-- **Official quota numbers instead of estimates.** `tokens quota` uses Claude Code's own `rate_limits`, Codex snapshots, `agy usage`, and OpenCode limit-hit events when available, and says plainly when a tool has no local signal. `tokens doctor` checks whether Claude and Antigravity official signals are ready.
+- **Check the source of a quota.** Tool reports, estimates, expired observations and missing signals have separate labels. Spend uses reference prices and may differ from your bill.
 - **Four new everyday commands and cleaner CLI ergonomics.** `tokens top` (today's costliest sessions), `tokens export` (CSV/JSONL without opening the dashboard), `tokens digest` (a paste-ready weekly summary), and `tokens service` (start `tokens serve` at login), plus per-command `--help` and clean single-line errors on bad arguments.
 - **Know what isn't counted.** `tokens doctor` reports pricing coverage (which models are still unpriced and why) and project attribution coverage, and `tokens line` warns when a noticeable share of today's tokens has no price.
 - **Money-tracking in the dashboard.** Track prepaid or promotional credits with a run-out forecast, see whether a subscription is paying for itself, see roughly what prompt caching saved, and see what each agent-taskboard task cost.
-- **Faster from cold start to warm cache.** Cold-start log reading is about 2.5× faster (with a one-line TTY progress notice if a scan exceeds 3 seconds); with a warm cache, `tokens outcomes` drops from about 21 s to 4 s and `tokens dashboard` from about 23 s to 5 s, and at 10× data the dashboard becomes interactive about 61% sooner.
+- **See progress during longer scans.** An interactive terminal shows a progress message when a log scan takes more than three seconds.
 
 ## New Commands and CLI Usability
 
@@ -23,7 +23,7 @@
 - **`tokens digest`:** a paste-ready weekly summary — spend, tokens, top tools and models, and change versus the previous period — in English or Chinese.
 - **`tokens service install | uninstall | status | print`:** starts `tokens serve` at login (launchd on macOS, a systemd user unit on Linux). It writes only the variables you pass with `--env`, and backs up a hand-edited file before `--force` overwrites it.
 - **`tokens setup claude-statusline`:** wires Claude Code's `statusLine` to `tokens line --stdin-session` safely and reversibly, with `--dry-run` diff preview, timestamped `0600` backups, atomic writes, `--force` conflict override, `--uninstall` ownership guard, `--command` override, and `--json` output.
-- **`tokens card`:** generates zero-dependency, always-anonymized 1200×630 SVG usage summary cards (`dark` and soft-`light` themes, English/Chinese, `--demo`, and `--output -` stdout) without project names, paths, session IDs, or conversation text.
+- **Share a summary.** Run `tokens card --demo --output sample.svg` to create a 1200 × 630 sample card. Real cards omit project names, paths, session IDs and message text. Review dates, model names and totals before sharing.
 - **Relative dates:** `--since` and `--until` accept `today`, `yesterday`, `7d`, `2w`, `3m`, `this-week`, `last-month`, `2026-11`, and the Chinese aliases `今天`, `昨天`, `本周`, `上周`, `本月`, `上月`, evaluated in the active timezone.
 - **Per-command `--help`:** `tokens <command> --help` now lists only the options accepted by that subcommand along with short usage examples (including `--lang zh` Chinese help), while `tokens --help` stays the full overview and `tokens line` keeps its fast startup.
 - **Clean bad-argument errors:** invalid CLI arguments now print a single localized error line and exit with code 2 (covering `--lang zh`, `line`, `service`, and `TOKENS_LANG`) instead of dumping the full usage text, and reject oversized numeric counts or infinite intervals.
@@ -58,13 +58,13 @@
 - **Subscription payback:** enter a plan's monthly fee and billing day to see the API-equivalent value this cycle, the payback multiple, daily run-rate, projected multiple, and how many tokens could not be priced.
 - **Prompt-caching savings:** one quiet line in the cost ledger estimates what caching saved, using only models whose input and cache-read rates are both known.
 - **Choose which tools are shown:** hide a tool (say Codex) from the ⚙ panel and every total, chart, legend, and ledger is recomputed without it. Blocks that cannot be split by tool are tagged "All tools", and CSV exports always include every tool.
-- **Faster interactions:** the daily table renders rows only when expanded, derived data is cached between interactions, and range switches are 76–92% faster at 10× data, with no change to any figure.
+- **Dashboard rendering.** The daily table renders its rows when expanded and reuses derived data between interactions.
 - **Restyled docs site and updated dashboard docs:** the documentation site adopts the same Apple-style dark and soft-light themes (single accent color, collapsible mobile sidebar, reduced-motion support), with updated dashboard documentation and preview screenshots.
 
 ## Data Sources and Accuracy
 
 - **Gemini CLI cached/output/thinking counting fix:** cached input tokens are no longer double-checked against total tokens, fixing undercounting of cache-read, output, and thinking tokens on cached calls. Local caches rebuild automatically; expect Gemini CLI token component counts and estimated spend to increase accordingly.
-- **Faster cold-start log reading (~2.5×) and progress notice:** a bounded C `json.loads` prefilter fast path for Codex and incremental SQLite BLOB skipping plus per-scan path caching for Antigravity make cold starts about 2.5× faster. When scanning logs takes longer than 3 seconds on an interactive terminal, a single-line bilingual progress notice prints to `stderr` (never on non-TTY, `--json`, `tokens line`, or `tokens serve`).
+- **Log scanning.** The reader prefilters Codex records and skips unrelated fields in Antigravity SQLite data. The progress notice stays out of JSON, `tokens line`, `tokens serve` and redirected output.
 - **Official log-location variables:** `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, and `OPENCODE_DB` are honored, and Codex is found even when only `archived_sessions` exists. `tokens doctor` shows the directory actually used.
 - **Antigravity App/IDE and CLI (`agy`) folders:** usage is found in all of them without double counting.
 - **Gemini CLI's new session format:** append-only `.jsonl` sessions and sub-agent transcripts are read, and duplicates of the older `.json` files are dropped.
@@ -111,4 +111,4 @@
 - **`tokens service` on Windows** prints Task Scheduler setup instructions instead of installing anything; spend alerts on non-macOS systems are log lines, not notifications.
 - **Task cost needs agent-taskboard:** without `atb`, or with an incompatible export, the block is turned off with a reason; usage that differs from atb's own figures by more than 5% is reported as `atb_usage_mismatch`.
 - **Attribution stays conservative:** Antigravity conversations with mixed or missing evidence remain without a project.
-- **Platform verification:** *to be filled in when the 0.4.0 release candidate is verified.* Nothing here claims results on any platform yet.
+- **Validation.** Check the CI run for the exact candidate commit before relying on platform support.

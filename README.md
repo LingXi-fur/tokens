@@ -3,9 +3,9 @@
 
 # tokens
 
-**See where your AI coding tokens go — without sending your logs anywhere.**
+**Which AI coding tool used the most tokens this week?**
 
-Turn local Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity records into terminal summaries, a loopback-only live dashboard, or one self-contained offline HTML file.
+Compare token usage and estimated costs across Claude Code, Codex, Gemini CLI, OpenCode, and Antigravity. Explore the results in your terminal, a local dashboard, or a single offline HTML file. Your logs stay on your machine.
 
 [![Live demo](https://img.shields.io/badge/demo-try%20in%20browser-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)

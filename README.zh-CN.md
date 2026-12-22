@@ -3,9 +3,9 @@
 
 # tokens
 
-**看清 AI 编程 Token 去向，同时不把本地日志上传到任何地方。**
+**这周哪个 AI 编程工具用掉的 Token 最多？**
 
-把本机 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity 记录变成终端摘要、仅限回环地址的实时 Dashboard，或一个自包含离线 HTML 文件。
+在一张看板里对比 Claude Code、Codex、Gemini CLI、OpenCode 和 Antigravity 的用量和估算费用。支持终端摘要、本机实时看板和单文件离线 HTML 报告，日志留在本机。
 
 [![在线 Demo](https://img.shields.io/badge/demo-在线体验-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)
