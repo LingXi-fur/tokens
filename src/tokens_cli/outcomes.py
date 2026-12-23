@@ -138,13 +138,29 @@ def _reference_rates():
     merged = {}
     catalog = pricing_catalog.load_catalog()
     if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
-        for model, spec in catalog["prices"].items():
+        prices = catalog["prices"]
+        for model, spec in prices.items():
             if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
                 continue
             raw_rates = spec.get("rates")
             if not isinstance(raw_rates, list) or len(raw_rates) != 5:
                 continue
             merged[model] = [
+                None if value == "" else Decimal(value)
+                for value in raw_rates
+            ]
+        # Second pass: also expose bare keys for first-party vendor prefixes
+        # from already-cached catalogs without overriding exact/built-in rates.
+        for model, spec in prices.items():
+            if not isinstance(model, str) or not isinstance(spec, dict):
+                continue
+            bare = pricing_catalog.first_party_bare_name(model)
+            if not bare or bare in builtin or bare in merged:
+                continue
+            raw_rates = spec.get("rates")
+            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                continue
+            merged[bare] = [
                 None if value == "" else Decimal(value)
                 for value in raw_rates
             ]
