@@ -1,6 +1,6 @@
-# tokens 0.5.0 发布说明（草稿）
+# tokens 0.5.0 发布说明
 
-> 目标版本：`v0.5.0`。`tokens` 0.5.0 将本地自动发现扩展至 **6 个 AI 编程工具**（新增 **Cline 与 Roo Code**），带来零依赖只读 **MCP 服务器**（`tokens mcp`）、离线**预算跟踪**（`tokens budget`）、**前后周期对比**（`tokens diff`）、可逆 **Starship / tmux 接入**、看板内一键 **2× Retina PNG 分享卡片**、**公开价目表 v2**（含离线检索），以及 **`docs/pricing.json` 离线校验与每周自动 PR 刷新工作流**。
+`tokens` 0.5.0 将本地自动发现扩展至 **6 个 AI 编程工具**（新增 **Cline 与 Roo Code**），带来零依赖只读 **MCP 服务器**（`tokens mcp`）、离线**预算跟踪**（`tokens budget`）、**前后周期对比**（`tokens diff`）、可逆 **Starship / tmux 接入**、看板内一键 **2× Retina PNG 分享卡片**、**公开价目表 v2**（含离线检索），以及 **`docs/pricing.json` 离线校验与每周自动 PR 刷新工作流**。
 
 在同一份本地视图里对比六个工具的花费、预算、额度与产出，或让你的 AI 编程助手通过 stdio MCP 查询聚合统计——全程不碰对话正文，日志始终留在本机。
 

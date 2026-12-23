@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - Add **Cline & Roo Code** (`cline`) as the 6th auto-discovered local usage source (override via `TOKENS_CLINE_DIR`), reading only `api_req_started` token/model metadata from `ui_messages.json` with strict privacy guards (never opening `api_conversation_history.json` or storing `request` text) (#136). / 新增 **Cline 与 Roo Code**（`cline`）作为第 6 个自动发现的本地用量来源（支持 `TOKENS_CLINE_DIR` 覆盖），仅只读提取 `ui_messages.json` 中 `api_req_started` 的 token/模型元数据，严格隐私隔离（绝不打开 `api_conversation_history.json`，绝不存储 `request` 正文）（#136）。
@@ -20,6 +22,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Reconcile the `v0.5.0` showcase documentation and bilingual quick-start pages with verified `v0.4.2` installation links and the expanded CLI surface (#143). / 对齐 `v0.5.0` 展示文档与双语快速上手页，保持已验证的 `v0.4.2` 安装链接与最新命令说明（#143）。
 
 ### Fixed
+
+- Write redirected Windows CLI output in UTF-8 by default and respect explicit encoding overrides. / Windows 命令行重定向输出默认使用 UTF-8，保留用户指定的编码。
 
 - Parallelize `tokens pricing update` (`--source all`) across official and LiteLLM catalogs with sanitized fetch error classification (including `unsupported_encoding`), add lower-priority `vertex_ai/gemini-*` and `vertex_ai/claude-*` bare-name fallback with case-insensitive matching and deterministic sorted parse order, prevent cached bare rates from overriding built-in references for first-party prefixed keys, and improve unmatched-model UX (#142, T081, R52). / 并行化 `tokens pricing update`（`--source all`）对官方与 LiteLLM 目录的拉取并脱敏错误分类（含 `unsupported_encoding`），补充低优先级且大小写不敏感、排序确定的 `vertex_ai/gemini-*` / `vertex_ai/claude-*` 裸名兜底，阻止缓存裸名费率覆盖内置官方参考价，并改进未匹配模型提示（#142、T081、R52）。
 - Harden `tokens diff` so `--timezone` governs both window anchoring and record bucketing, alias-resolved rates are preserved during cost aggregation (never silently dropped as `$0`), and valid `ts` timestamps are not prematurely filtered out by stale `date` strings across timezone boundaries (T084). / 加固 `tokens diff`：`--timezone` 同时作用于时间窗口锚点与记录分桶，保留经别名解析的费率避免误计为 `$0`，并避免过期 `date` 字段在跨时区边界误过滤带有效 `ts` 的记录（T084）。
@@ -304,7 +308,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Documentation states that local-first reports can remain sensitive and that pseudonymization is not guaranteed anonymity.
 - Public preview assets use synthetic data and contain no local identifiers.
 
-[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0
 [0.4.2]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2
 [0.4.1]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1
 [0.4.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0
