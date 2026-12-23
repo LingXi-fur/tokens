@@ -11,10 +11,11 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff"]
+            "diff", "badge"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
+    "badge_cli": ".badge_cli",
     "budget_cli": ".budget_cli",
     "card": ".card",
     "config": ".config",
@@ -45,6 +46,9 @@ _VALUE_FLAGS = frozenset({
     "--kind",
     "--theme",
     "--period",
+    "--metric",
+    "--style",
+    "--label",
 })
 
 # Bad CLI input must be one localized line on stderr with exit code 2, never
@@ -356,6 +360,11 @@ def _is_mcp_argv(raw_argv):
 def _is_diff_argv(raw_argv):
     """Return True when argv invokes the `tokens diff` subcommand."""
     return _first_positional(raw_argv) == "diff"
+
+
+def _is_badge_argv(raw_argv):
+    """Return True when argv invokes the `tokens badge` subcommand."""
+    return _first_positional(raw_argv) == "badge"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1105,6 +1114,9 @@ def main(argv=None):
     if _is_diff_argv(raw_argv):
         diff_module = globals().get("diff_cli") or __getattr__("diff_cli")
         return diff_module.run_cli(raw_argv)
+    if _is_badge_argv(raw_argv):
+        badge_module = globals().get("badge_cli") or __getattr__("badge_cli")
+        return badge_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1148,6 +1160,8 @@ def main(argv=None):
         return mcp_server.run_cli(raw_argv)
     if args.range == "diff":
         return diff_cli.run_cli(raw_argv)
+    if args.range == "badge":
+        return badge_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
