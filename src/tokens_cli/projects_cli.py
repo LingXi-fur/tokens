@@ -402,7 +402,8 @@ def build_projects(
 
         total = _safe_nonneg_int(record.get("total"))
         cache_read = min(_safe_nonneg_int(record.get("cache_read")), total)
-        model = _sanitize_label(record.get("model") or "", max_len=96) or "unknown"
+        raw_model = record.get("model") if isinstance(record.get("model"), str) else ""
+        model = _sanitize_label(raw_model, max_len=96) or "unknown"
         base = _project_basename(record.get("cwd"))
         proj_key = base if base is not None else UNASSIGNED_KEY
         is_unassigned = base is None
@@ -445,9 +446,9 @@ def build_projects(
         else:
             entry["priced_calls"] += 1
             total_priced_calls += 1
-            pb = entry["priced_buckets"].get(model)
+            pb = entry["priced_buckets"].get(raw_model)
             if pb is None:
-                entry["priced_buckets"][model] = list(parts)
+                entry["priced_buckets"][raw_model] = list(parts)
             else:
                 for i, part in enumerate(parts):
                     pb[i] += part

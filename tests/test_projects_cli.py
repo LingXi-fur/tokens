@@ -228,6 +228,27 @@ class ProjectsCliTests(unittest.TestCase):
         self.assertEqual(1, data["schema"])
         self.assertTrue(data["demo"])
 
+    def test_long_override_model_id_is_priced_accurately(self):
+        from tokens_cli import pricing_overrides
+        long_model = "vendor-custom/" + ("x" * 106)  # 120 chars (> 96 display cap, <= 160 max)
+        pricing_overrides.set_override(long_model, input_rate=10.0, output_rate=20.0)
+        self.addCleanup(pricing_overrides.clear_overrides)
+        records = [
+            _rec(
+                cwd="/work/long-model-proj",
+                model=long_model,
+                inp=1_000_000,
+                out=1_000_000,
+                cr=0,
+            )
+        ]
+        payload = projects_cli.build_projects(
+            records, period="week", today=date(2026, 12, 22), tz_name="UTC"
+        )
+        self.assertEqual(1, payload["totals"]["projects_total"])
+        self.assertEqual(30.0, payload["projects"][0]["cost_usd"])
+        self.assertEqual(30.0, payload["totals"]["cost_usd"])
+
 
 if __name__ == "__main__":
     unittest.main()
