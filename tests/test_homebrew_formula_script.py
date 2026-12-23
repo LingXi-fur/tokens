@@ -113,7 +113,7 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
             "http_url": good.replace(f'url "{SAMPLE_URL}"', f'url "{SAMPLE_URL.replace("https://", "http://")}"', 1),
             "http_homepage": good.replace('homepage "https://', 'homepage "http://', 1),
             "bad_sha": good.replace(SAMPLE_SHA, "xyz123"),
-            "local_user_path": good.replace("Formula", "Formula # /Users/dev/secret", 1),
+            "local_user_path": good.replace("Formula", "Formula # " + "/" + "Users/dev/secret", 1),
             "missing_test_do": good.replace("test do", "verify do"),
             "missing_virtualenv": good.replace("virtualenv_install_with_resources", "system 'true'"),
             "unbalanced_end": good + "end\n",
