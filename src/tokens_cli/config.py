@@ -106,23 +106,35 @@ def resolve_opencode_db(env=None, home=None):
     return norm(os.path.join(data_root, "opencode", "opencode.db"))
 
 
+CLINE_EDITOR_DIRS = (
+    "Code",
+    "Code - Insiders",
+    "Cursor",
+    "Windsurf",
+    "VSCodium",
+)
+
 CLINE_EXTENSION_IDS = (
     "saoudrizwan.claude-dev",
     "rooveterinaryinc.roo-cline",
+    "kilocode.kilo-code",
 )
 
 
 def resolve_cline_dirs(env=None, home=None, platform=None):
-    """VS Code globalStorage tasks roots for Cline and Roo Code.
+    """Editor globalStorage tasks roots for Cline, Roo Code, and Kilo Code.
 
-    When ``TOKENS_CLINE_DIR`` is set and non-empty, it overrides the defaults
-    (supporting a single directory or ``os.pathsep``-separated directories;
-    when ``platform='win32'`` is passed explicitly, ``;`` is used).
+    Scans VS Code, VS Code Insiders, Cursor, Windsurf, and VSCodium across
+    macOS, Linux, and Windows. When ``TOKENS_CLINE_DIR`` is set and non-empty,
+    it overrides all defaults (supporting a single directory or
+    ``os.pathsep``-separated directories; when ``platform='win32'`` is passed
+    explicitly, ``;`` is used).
     """
     env_map = _env(env)
     native = platform is None
     plat = sys.platform if platform is None else platform
     is_win = plat == "win32"
+    fold_case = plat in ("win32", "darwin")
     pathmod = os.path if native else (ntpath if is_win else posixpath)
     sep = os.pathsep if native else (";" if is_win else ":")
     norm = pathmod.normpath
@@ -137,8 +149,10 @@ def resolve_cline_dirs(env=None, home=None, platform=None):
                     key = os.path.normcase(os.path.realpath(cleaned))
                 except (OSError, ValueError):
                     key = os.path.normcase(cleaned)
+                if fold_case:
+                    key = key.lower()
             else:
-                key = cleaned.lower() if is_win else cleaned
+                key = cleaned.lower() if fold_case else cleaned
             if key in seen:
                 continue
             seen.add(key)
@@ -154,16 +168,27 @@ def resolve_cline_dirs(env=None, home=None, platform=None):
     base_home = _home(home)
     if is_win:
         root = env_map.get("APPDATA") or pathmod.join(base_home, "AppData", "Roaming")
-        storage = pathmod.join(root, "Code", "User", "globalStorage")
+        storages = (
+            pathmod.join(root, editor, "User", "globalStorage")
+            for editor in CLINE_EDITOR_DIRS
+        )
     elif plat == "darwin":
-        storage = pathmod.join(
-            base_home, "Library", "Application Support", "Code", "User", "globalStorage"
+        storages = (
+            pathmod.join(
+                base_home, "Library", "Application Support", editor, "User", "globalStorage"
+            )
+            for editor in CLINE_EDITOR_DIRS
         )
     else:
         root = env_map.get("XDG_CONFIG_HOME") or pathmod.join(base_home, ".config")
-        storage = pathmod.join(root, "Code", "User", "globalStorage")
+        storages = (
+            pathmod.join(root, editor, "User", "globalStorage")
+            for editor in CLINE_EDITOR_DIRS
+        )
     return _dedup(
-        pathmod.join(storage, ext_id, "tasks") for ext_id in CLINE_EXTENSION_IDS
+        pathmod.join(storage, ext_id, "tasks")
+        for storage in storages
+        for ext_id in CLINE_EXTENSION_IDS
     )
 
 

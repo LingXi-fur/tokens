@@ -900,6 +900,59 @@ def _write_cline_logs(home: Path, epoch_ms: int) -> list[Path]:
     return [ui_messages, history]
 
 
+def _write_kilocode_cursor_logs(home: Path, epoch_ms: int) -> list[Path]:
+    """Create synthetic Kilo Code (Cursor) ui_messages.json and history."""
+    task_dir = (
+        home
+        / ".config"
+        / "Cursor"
+        / "User"
+        / "globalStorage"
+        / "kilocode.kilo-code"
+        / "tasks"
+        / "kilocode-canary-task-001"
+    )
+    task_dir.mkdir(parents=True, exist_ok=True)
+    ui_messages = task_dir / "ui_messages.json"
+    history = task_dir / "api_conversation_history.json"
+    messages = [
+        {
+            "ts": epoch_ms,
+            "type": "say",
+            "say": "text",
+            "text": f"Kilo用户消息 {CANARY}",
+        },
+        {
+            "ts": epoch_ms + 1000,
+            "type": "say",
+            "say": "api_req_started",
+            "text": json.dumps(
+                {
+                    "request": f"Kilo请求正文 {CANARY}",
+                    "tokensIn": 150,
+                    "tokensOut": 45,
+                    "cacheWrites": 15,
+                    "cacheReads": 30,
+                    "model": "claude-sonnet-4.6",
+                },
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "ts": epoch_ms + 2000,
+            "type": "say",
+            "say": "text",
+            "text": f"Kilo助手回复 {CANARY}",
+        },
+    ]
+    ui_messages.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    history.write_text(
+        json.dumps([{"role": "user", "content": f"Kilo历史正文 {CANARY}"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return [ui_messages, history]
+
+
 # ---------- Node.js Cost CSV runner (browser-free) ----------
 
 def _generate_cost_csv_via_node(payload: dict) -> str:
@@ -1022,6 +1075,7 @@ class PrivacyCanaryTests(unittest.TestCase):
             _write_opencode_db(self.fake_home, self.proj_dir, self.proj_file, self.epoch_ms),
             _write_antigravity_dbs(self.fake_home, self.proj_file, self.epoch),
             _write_cline_logs(self.fake_home, self.epoch_ms),
+            _write_kilocode_cursor_logs(self.fake_home, self.epoch_ms),
         ):
             self.input_files.update(path.resolve() for path in created)
 
@@ -1034,6 +1088,15 @@ class PrivacyCanaryTests(unittest.TestCase):
             / "saoudrizwan.claude-dev"
             / "tasks"
         )
+        kilocode_cursor_tasks_dir = (
+            self.fake_home
+            / ".config"
+            / "Cursor"
+            / "User"
+            / "globalStorage"
+            / "kilocode.kilo-code"
+            / "tasks"
+        )
         env_patch = mock.patch.dict(
             os.environ,
             {
@@ -1044,7 +1107,9 @@ class PrivacyCanaryTests(unittest.TestCase):
                 "TOKENS_ANTIGRAVITY_DIR": str(
                     self.fake_home / ".gemini" / "antigravity" / "conversations"
                 ),
-                "TOKENS_CLINE_DIR": str(cline_tasks_dir),
+                "TOKENS_CLINE_DIR": os.pathsep.join(
+                    (str(cline_tasks_dir), str(kilocode_cursor_tasks_dir))
+                ),
                 "TOKENS_PROJECT_ROOTS": "",
                 "TOKENS_ATB_REPOS": "",
             },
@@ -1058,7 +1123,7 @@ class PrivacyCanaryTests(unittest.TestCase):
             CODEX_SESSIONS=str(self.fake_home / ".codex" / "sessions"),
             CODEX_ARCHIVED_SESSIONS=str(self.fake_home / ".codex" / "archived_sessions"),
             OPENCODE_DB=str(self.fake_home / ".local" / "share" / "opencode" / "opencode.db"),
-            CLINE_DIRS=(str(cline_tasks_dir),),
+            CLINE_DIRS=(str(cline_tasks_dir), str(kilocode_cursor_tasks_dir)),
             CACHE_DIR=str(self.cache_dir),
             CACHE_FILE=str(self.cache_dir / "records-v8.json"),
             OUT_DIR=str(self.out_dir),
@@ -1191,6 +1256,13 @@ class PrivacyCanaryTests(unittest.TestCase):
                 {r.get("cwd") for r in by_source[src]},
                 f"Reverse check failed: {src} records missing expected cwd {expected_repo}",
             )
+        cline_sessions = {r.get("session") for r in by_source["cline"]}
+        for task_id in ("cline-canary-task-001", "kilocode-canary-task-001"):
+            self.assertIn(
+                task_id,
+                cline_sessions,
+                f"Reverse check failed: cline records missing {task_id}; got {cline_sessions!r}",
+            )
 
         # 2. Run CLI report & JSON commands.
         stdout_html = self._run_cli(["day", "--html", "--output", str(self.out_dir)])
@@ -1237,6 +1309,11 @@ class PrivacyCanaryTests(unittest.TestCase):
                 0,
                 f"doctor --json did not discover synthetic files for {src}",
             )
+        self.assertGreaterEqual(
+            discovered_sources.get("cline", 0),
+            2,
+            f"doctor --json did not discover both Cline and Kilo Code/Cursor files: {discovered_sources!r}",
+        )
         doctor_models_data = json.loads(stdout_doctor_models)
         self.assertGreater(doctor_models_data["totals"]["records"], 0)
 

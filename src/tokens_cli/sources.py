@@ -179,19 +179,19 @@ def display_path(source, env=None, platform=None):
             if entries:
                 return " / ".join(entries)
         if is_win:
-            appdata = env_map.get("APPDATA") or pathmod.join(home_token, "AppData", "Roaming")
-            base = pathmod.join(appdata, "Code", "User", "globalStorage")
+            base = pathmod.join(home_token, "AppData", "Roaming", "Code", "User", "globalStorage")
         elif plat == "darwin":
             base = pathmod.join(
                 home_token, "Library", "Application Support", "Code", "User", "globalStorage"
             )
         else:
-            xdg = env_map.get("XDG_CONFIG_HOME") or pathmod.join(home_token, ".config")
-            base = pathmod.join(xdg, "Code", "User", "globalStorage")
-        return (
-            f"{norm(pathmod.join(base, 'saoudrizwan.claude-dev', 'tasks'))} / "
-            f"{norm(pathmod.join(base, 'rooveterinaryinc.roo-cline', 'tasks'))}"
+            base = pathmod.join(home_token, ".config", "Code", "User", "globalStorage")
+        ext_paths = " / ".join(
+            norm(pathmod.join(base, ext_id, "tasks"))
+            for ext_id in config.CLINE_EXTENSION_IDS
         )
+        extra_editors = ", ".join(config.CLINE_EDITOR_DIRS[1:])
+        return f"{ext_paths} (+ {extra_editors})"
     return source.docs_path if isinstance(source, Source) else name
 
 
@@ -200,8 +200,9 @@ def source_roots(source):
 
     Codex stores live and archived rollouts in sibling directories; Antigravity
     stores App/IDE and CLI (``agy``) conversations in sibling directories
-    unless ``TOKENS_ANTIGRAVITY_DIR`` pins one root; Cline scans both Cline and
-    Roo Code VS Code globalStorage ``tasks`` directories unless
+    unless ``TOKENS_ANTIGRAVITY_DIR`` pins one root; Cline scans Cline, Roo
+    Code, and Kilo Code globalStorage ``tasks`` directories across VS Code,
+    VS Code Insiders, Cursor, Windsurf, and VSCodium unless
     ``TOKENS_CLINE_DIR`` overrides them. Any readable root detects the source.
     """
     if source.name == "codex":

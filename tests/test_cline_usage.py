@@ -37,20 +37,28 @@ def _write_task(tasks_root: Path, task_id: str, messages, *, history=None) -> Pa
 
 class ClineDiscoveryTests(unittest.TestCase):
     def test_platform_default_paths_darwin_linux_win32(self):
+        editors = ("Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium")
+        ext_ids = ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code")
+
+        self.assertEqual(editors, config.CLINE_EDITOR_DIRS)
+        self.assertEqual(ext_ids, config.CLINE_EXTENSION_IDS)
+
         darwin = config.resolve_cline_dirs(env={}, home="/synthetic/home", platform="darwin")
         self.assertEqual(
-            (
-                "/synthetic/home/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
-                "/synthetic/home/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            tuple(
+                f"/synthetic/home/Library/Application Support/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in editors
+                for ext in ext_ids
             ),
             darwin,
         )
 
         linux_default = config.resolve_cline_dirs(env={}, home="/synthetic/home", platform="linux")
         self.assertEqual(
-            (
-                "/synthetic/home/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
-                "/synthetic/home/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            tuple(
+                f"/synthetic/home/.config/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in editors
+                for ext in ext_ids
             ),
             linux_default,
         )
@@ -59,9 +67,10 @@ class ClineDiscoveryTests(unittest.TestCase):
             env={"XDG_CONFIG_HOME": "/synthetic/xdg"}, home="/synthetic/home", platform="linux"
         )
         self.assertEqual(
-            (
-                "/synthetic/xdg/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
-                "/synthetic/xdg/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            tuple(
+                f"/synthetic/xdg/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in editors
+                for ext in ext_ids
             ),
             linux_xdg,
         )
@@ -70,9 +79,10 @@ class ClineDiscoveryTests(unittest.TestCase):
             env={}, home=r"C:\SyntheticUser", platform="win32"
         )
         self.assertEqual(
-            (
-                r"C:\SyntheticUser\AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
-                r"C:\SyntheticUser\AppData\Roaming\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks",
+            tuple(
+                rf"C:\SyntheticUser\AppData\Roaming\{editor}\User\globalStorage\{ext}\tasks"
+                for editor in editors
+                for ext in ext_ids
             ),
             win_default,
         )
@@ -81,27 +91,38 @@ class ClineDiscoveryTests(unittest.TestCase):
             env={"APPDATA": r"D:\Roaming"}, home=r"C:\SyntheticUser", platform="win32"
         )
         self.assertEqual(
-            (
-                r"D:\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
-                r"D:\Roaming\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks",
+            tuple(
+                rf"D:\Roaming\{editor}\User\globalStorage\{ext}\tasks"
+                for editor in editors
+                for ext in ext_ids
             ),
             win_appdata,
         )
 
     def test_env_override_single_multi_and_dedup(self):
+        # Linux stays case-sensitive.
         posix_override = config.resolve_cline_dirs(
-            env={"TOKENS_CLINE_DIR": "/synthetic/a:/synthetic/b:/synthetic/a/"},
+            env={"TOKENS_CLINE_DIR": "/synthetic/a:/synthetic/b:/synthetic/a/:/synthetic/A"},
             home="/synthetic/home",
             platform="linux",
         )
-        self.assertEqual(("/synthetic/a", "/synthetic/b"), posix_override)
+        self.assertEqual(("/synthetic/a", "/synthetic/b", "/synthetic/A"), posix_override)
 
+        # macOS deduplicates case-insensitively.
+        darwin_override = config.resolve_cline_dirs(
+            env={"TOKENS_CLINE_DIR": "/synthetic/Cursor/tasks:/synthetic/cursor/tasks/:/synthetic/kilo"},
+            home="/synthetic/home",
+            platform="darwin",
+        )
+        self.assertEqual(("/synthetic/Cursor/tasks", "/synthetic/kilo"), darwin_override)
+
+        # Windows deduplicates case-insensitively and normalizes slashes.
         win_override = config.resolve_cline_dirs(
-            env={"TOKENS_CLINE_DIR": r"D:\tasks\cline;D:\tasks\roo;d:\tasks\cline"},
+            env={"TOKENS_CLINE_DIR": r"D:\tasks\cline;D:\tasks\roo;d:/tasks/cline/;D:\tasks\kilo"},
             home=r"C:\SyntheticUser",
             platform="win32",
         )
-        self.assertEqual((r"D:\tasks\cline", r"D:\tasks\roo"), win_override)
+        self.assertEqual((r"D:\tasks\cline", r"D:\tasks\roo", r"D:\tasks\kilo"), win_override)
 
     def test_display_path_across_platforms_and_override(self):
         self.assertEqual(
@@ -120,24 +141,46 @@ class ClineDiscoveryTests(unittest.TestCase):
                 platform="win32",
             ),
         )
+        darwin_hint = sources.display_path("cline", env={}, platform="darwin")
+        linux_hint = sources.display_path(
+            "cline",
+            env={"XDG_CONFIG_HOME": "/real/home/.config"},
+            platform="linux",
+        )
+        win_hint = sources.display_path(
+            "cline",
+            env={"APPDATA": r"C:\Users\runneradmin\AppData\Roaming"},
+            platform="win32",
+        )
+
         self.assertIn(
             "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
-            sources.display_path("cline", env={}, platform="darwin"),
+            darwin_hint,
         )
         self.assertIn(
             r"%USERPROFILE%\AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
-            sources.display_path("cline", env={}, platform="win32"),
+            win_hint,
         )
-        self.assertIn(
-            "rooveterinaryinc.roo-cline",
-            sources.display_path("cline", env={}, platform="linux"),
-        )
+        self.assertNotIn("/real/home", linux_hint)
+        self.assertNotIn("runneradmin", win_hint)
+        self.assertNotIn("~/", win_hint)
+        for hint in (darwin_hint, linux_hint, win_hint):
+            for needle in (
+                "rooveterinaryinc.roo-cline",
+                "kilocode.kilo-code",
+                "Code - Insiders",
+                "Cursor",
+                "Windsurf",
+                "VSCodium",
+            ):
+                self.assertIn(needle, hint)
 
     def test_discover_cline_and_roo_dedup_and_skips_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cline_tasks = root / "cline" / "tasks"
             roo_tasks = root / "roo" / "tasks"
+            kilo_tasks = root / "kilo" / "tasks"
             c_ui = _write_task(
                 cline_tasks,
                 "task-cline-1",
@@ -145,6 +188,12 @@ class ClineDiscoveryTests(unittest.TestCase):
                 history=[{"role": "user", "content": "secret"}],
             )
             r_ui = _write_task(roo_tasks, "task-roo-1", [])
+            k_ui = _write_task(
+                kilo_tasks,
+                "task-kilo-1",
+                [],
+                history=[{"role": "user", "content": "kilo-secret"}],
+            )
             # Symlink pointing at cline_tasks via TOKENS_CLINE_DIR must dedup cleanly.
             dup_link = root / "cline-link"
             dup_ok = False
@@ -155,14 +204,135 @@ class ClineDiscoveryTests(unittest.TestCase):
                 dup_ok = False
 
             env_val = os.pathsep.join(
-                [str(cline_tasks), str(roo_tasks)] + ([str(dup_link)] if dup_ok else [str(cline_tasks)])
+                [str(cline_tasks), str(roo_tasks), str(kilo_tasks)]
+                + ([str(dup_link)] if dup_ok else [str(cline_tasks)])
             )
             with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": env_val}, clear=False):
                 found = cline_usage.discover()
-            expected = sorted([str(c_ui), str(r_ui)])
+            expected = sorted([str(c_ui), str(r_ui), str(k_ui)])
             self.assertEqual(expected, found)
             self.assertTrue(all(p.endswith("ui_messages.json") for p in found))
             self.assertFalse(any("api_conversation_history.json" in p for p in found))
+
+    def test_discover_kilocode_and_vscode_forks_dedup_and_skips_absent_dirs(self):
+        ts_ms = int(datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            config_root = fake_home / ".config"
+
+            def storage(editor: str, ext: str) -> Path:
+                return config_root / editor / "User" / "globalStorage" / ext / "tasks"
+
+            expected_files = [
+                _write_task(
+                    storage("Code", "saoudrizwan.claude-dev"),
+                    "t-vscode-cline",
+                    [{"ts": ts_ms, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 10, "tokensOut": 2})}],
+                ),
+                _write_task(
+                    storage("Code - Insiders", "rooveterinaryinc.roo-cline"),
+                    "t-insiders-roo",
+                    [{"ts": ts_ms + 1000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 20, "tokensOut": 4})}],
+                ),
+                _write_task(
+                    storage("Cursor", "kilocode.kilo-code"),
+                    "t-cursor-kilo",
+                    [
+                        {
+                            "ts": ts_ms + 2000,
+                            "type": "say",
+                            "say": "api_req_started",
+                            "text": json.dumps({
+                                "request": "SECRET_KILO_REQUEST",
+                                "tokensIn": 300,
+                                "tokensOut": 50,
+                                "cacheReads": 40,
+                                "cacheWrites": 10,
+                                "model": "claude-sonnet-4.6",
+                            }),
+                        }
+                    ],
+                    history=[{"role": "user", "content": "SECRET_KILO_HISTORY"}],
+                ),
+                _write_task(
+                    storage("Windsurf", "kilocode.kilo-code"),
+                    "t-windsurf-kilo",
+                    [{"ts": ts_ms + 3000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 30, "tokensOut": 6})}],
+                ),
+                _write_task(
+                    storage("VSCodium", "saoudrizwan.claude-dev"),
+                    "t-codium-cline",
+                    [{"ts": ts_ms + 4000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 40, "tokensOut": 8})}],
+                ),
+            ]
+
+            # Symlink an unused editor/extension slot to Cursor's Kilo Code dir to test cross-editor dedup.
+            dup_target = storage("Cursor", "kilocode.kilo-code")
+            dup_path = storage("VSCodium", "kilocode.kilo-code")
+            dup_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(dup_target, dup_path)
+            except (OSError, NotImplementedError):
+                pass
+
+            default_roots = config.resolve_cline_dirs(
+                env={"XDG_CONFIG_HOME": str(config_root)},
+                home=str(fake_home),
+                platform="linux",
+            )
+            self.assertEqual(15, len(default_roots))
+
+            scandirs: list[str] = []
+            real_scandir = os.scandir
+
+            def tracked_scandir(path="."):
+                scandirs.append(os.fspath(path))
+                return real_scandir(path)
+
+            with mock.patch.object(config, "CLINE_DIRS", default_roots), \
+                    mock.patch.object(config, "TZ", ZoneInfo("UTC")), \
+                    mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": ""}, clear=False):
+                with mock.patch("os.scandir", side_effect=tracked_scandir):
+                    found = cline_usage.discover()
+                self.assertEqual(sorted(str(p) for p in expected_files), found)
+                # Absent editor/extension dirs must never be scanned.
+                self.assertEqual(5, len(scandirs))
+
+                # Kilo Code metadata extraction preserves privacy & accounting contract.
+                kilo_path = str(expected_files[2])
+                real_open = open
+
+                def guarded_open(path, *args, **kwargs):
+                    if "api_conversation_history.json" in str(path):
+                        raise AssertionError(f"Must never open history: {path}")
+                    return real_open(path, *args, **kwargs)
+
+                with mock.patch("builtins.open", side_effect=guarded_open):
+                    records, partial = cline_usage.parse_state(kilo_path)
+                self.assertEqual(0, partial)
+                self.assertEqual(1, len(records))
+                self.assertEqual("cline", records[0]["source"])
+                self.assertEqual("t-cursor-kilo", records[0]["session"])
+                self.assertEqual(400, records[0]["total"])
+                self.assertEqual([300, 50, 40, 10, 0], records[0]["billing"]["parts"])
+                dumped = json.dumps(records, ensure_ascii=False)
+                self.assertNotIn("SECRET_KILO_REQUEST", dumped)
+                self.assertNotIn("SECRET_KILO_HISTORY", dumped)
+
+                # doctor reports all 5 discovered files and all deduplicated candidate roots.
+                report = doctor.collect(sources=["cline"])
+                src_row = next(r for r in report["sources"] if r["source"] == "cline")
+                self.assertTrue(src_row["exists"])
+                self.assertEqual(5, src_row["files"])
+                self.assertEqual(5, src_row["readable"])
+                self.assertEqual(len(set(os.path.realpath(r) for r in default_roots)), len(src_row["roots"]))
+
+            # TOKENS_CLINE_DIR override suppresses all populated default editor dirs.
+            custom_tasks = Path(tmp) / "custom-tasks"
+            custom_ui = _write_task(custom_tasks, "only-custom", [])
+            with mock.patch.object(config, "CLINE_DIRS", default_roots), \
+                    mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": str(custom_tasks)}, clear=False):
+                self.assertEqual([str(custom_ui)], cline_usage.discover())
 
 
 class ClineParseAndPrivacyTests(unittest.TestCase):
