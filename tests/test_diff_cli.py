@@ -212,6 +212,17 @@ class DiffWindowAndMathTests(unittest.TestCase):
         self.assertEqual(0.0, filtered["metrics"]["cost_usd"]["current"])
         self.assertEqual(250_000, filtered["metrics"]["unpriced_tokens"]["current"])
 
+    def test_empty_token_count_is_not_an_empty_report(self):
+        rows = [
+            {"source": "claude", "date": "2026-03-01", "total": 0},
+            {"source": "claude", "date": "2026-02-30", "total": 100},
+        ]
+        report = diff_cli.build_diff(rows, period="week", today=date(2026, 3, 1))
+        self.assertEqual(1, report["metrics"]["requests"]["current"])
+        self.assertEqual(0, report["metrics"]["total_tokens"]["current"])
+        for render in (diff_cli.format_terminal, diff_cli.format_markdown):
+            self.assertNotIn("No usage records", render(report, lang="en"))
+
     def test_format_markdown_and_privacy_canary(self):
         report = diff_cli.build_diff(
             _sample_records(), period="week", anonymize=True, today=date(2026, 12, 23)

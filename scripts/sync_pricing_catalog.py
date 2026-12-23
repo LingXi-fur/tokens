@@ -829,6 +829,22 @@ def main(
         return 1
 
     catalog_path: Path = args.catalog
+    if args.summary_md is not None:
+        protected = (catalog_path, args.sync_from, args.output, args.check)
+        try:
+            summary_path = args.summary_md.resolve()
+            for item in protected:
+                if item is None:
+                    continue
+                other = Path(item).resolve()
+                if summary_path == other or (
+                    summary_path.exists() and other.exists() and summary_path.samefile(other)
+                ):
+                    print("error: --summary-md must use a separate path", file=sys.stderr)
+                    return 1
+        except (OSError, RuntimeError) as exc:
+            print(f"error: cannot resolve summary path: {exc}", file=sys.stderr)
+            return 1
     try:
         existing_raw = catalog_path.read_text(encoding="utf-8")
         existing = _load_json_strict(existing_raw)

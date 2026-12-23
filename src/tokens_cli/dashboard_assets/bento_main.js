@@ -1537,7 +1537,7 @@
       const key = meta.minutes;
       const candidate = {
         ...meta,
-        pct: Math.round(entry.used_percent),
+        pct: entry.used_percent,
         ringState: resolveQuotaEntryState(entry),
         observedAt: entry.observed_at || null,
         reason: entry.reason || '',

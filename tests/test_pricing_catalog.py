@@ -710,25 +710,26 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertEqual("official_catalog", loaded["prices"]["claude-custom-x"]["catalog"])
         self.assertEqual(["1.25", "6.25", "0.125", "", ""], loaded["prices"]["claude-custom-x"]["rates"])
 
-        # lookup_catalog_entry: exact first, then single-slash <prefix>/<bare>, zero fuzzy.
+        # Exact prices win. A bare price cannot fill in missing reseller rates.
         self.assertEqual(
             ["9", "90", "", "", ""],
             pricing_catalog.lookup_catalog_entry(loaded, "anthropic/claude-exact-wins")["rates"],
         )
-        self.assertEqual(
-            ["3", "15", "", "", ""],
-            pricing_catalog.lookup_catalog_entry(loaded, "custom-router/claude-exact-wins")["rates"],
-        )
-        self.assertIsNone(pricing_catalog.lookup_catalog_entry(loaded, "a/b/claude-exact-wins"))
-        self.assertIsNone(pricing_catalog.lookup_catalog_entry(loaded, "claude-exact-win"))
-
-        # filter_catalog_for_models uses lookup_catalog_entry and keeps caller key.
+        for name in ("custom-router/claude-exact-wins", "bedrock/claude-exact-wins",
+                     "azure/gpt-custom-x", "/gpt-custom-x", "anthropic/gpt-custom-x",
+                     "a/b/claude-exact-wins", "claude-exact-win"):
+            with self.subTest(unmatched=name):
+                self.assertIsNone(pricing_catalog.lookup_catalog_entry(loaded, name))
+        bare_only = {"prices": {"gpt-custom-x": loaded["prices"]["gpt-custom-x"]}}
         filtered = pricing_catalog.filter_catalog_for_models(
-            loaded, ["custom-router/gpt-custom-x", "deepseek-custom-x"]
+            bare_only, ["custom-router/gpt-custom-x", "openai/gpt-custom-x", "azure/gpt-custom-x"]
         )
-        self.assertIn("custom-router/gpt-custom-x", filtered["prices"])
-        self.assertEqual(["1", "4", "", "", ""], filtered["prices"]["custom-router/gpt-custom-x"]["rates"])
-        self.assertIn("deepseek-custom-x", filtered["prices"])
+        self.assertEqual({"openai/gpt-custom-x"}, set(filtered["prices"]))
+        self.assertEqual(["1", "4", "", "", ""], filtered["prices"]["openai/gpt-custom-x"]["rates"])
+        self.assertIn("deepseek-custom-x", pricing_catalog.filter_catalog_for_models(
+            loaded, ["deepseek-custom-x"]
+        )["prices"])
+        self.assertIsNotNone(pricing_catalog.lookup_catalog_entry(loaded, "azure/gpt-resold-x"))
 
         # outcomes._reference_rates exposes bare key even from a legacy cache containing only prefixed keys.
         legacy_catalog = {

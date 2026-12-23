@@ -905,9 +905,8 @@ def _validate_catalog_spec(spec):
 def lookup_catalog_entry(catalog, model_name):
     """Look up a validated entry for *model_name* in *catalog*.
 
-    Matches the exact name first; if absent and *model_name* has a single
-    ``<prefix>/<bare>`` form, checks ``<bare>`` cleanly (exact match only,
-    zero fuzzy guessing).
+    Exact entries take precedence. A first-party prefix may fall back to
+    a bare entry from the same vendor. Resellers require their own rates.
     """
     if not isinstance(catalog, dict) or not isinstance(model_name, str) or not model_name:
         return None
@@ -916,9 +915,12 @@ def lookup_catalog_entry(catalog, model_name):
         return None
     spec = raw_prices.get(model_name)
     if spec is None:
-        _prefix, slash, bare = model_name.partition("/")
-        if slash and bare and "/" not in bare:
-            spec = raw_prices.get(bare)
+        bare = first_party_bare_name(model_name)
+        if not bare:
+            return None
+        spec = raw_prices.get(bare)
+        if not isinstance(spec, dict) or spec.get("vendor") != model_name.partition("/")[0]:
+            return None
     return _validate_catalog_spec(spec)
 
 

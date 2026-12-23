@@ -49,7 +49,7 @@ tokens doctor
 tokens serve --open
 ```
 
-> [0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.5.0 预告说明](docs/release-notes-0.5.0.zh-CN.md)。运行 `tokens demo --open` 即可无日志体验看板。
+> [0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.5.0 预告说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md)。运行 `tokens demo --open` 即可无日志体验看板。
 
 ### 2. 克隆源码直接运行
 
@@ -142,7 +142,7 @@ tokens mcp --print-config --client claude  # 生成可直接粘贴的只读 MCP 
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（Bento 首屏、额度双环、2× PNG 分享卡、深度分析、Token 山境）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.5.0 发布说明](docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 

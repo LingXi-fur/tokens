@@ -321,6 +321,25 @@ class TestPricingCatalogSync(unittest.TestCase):
         self.assertEqual("2026-12-23", rerun["date"])
         self.assertEqual(merged, rerun)
 
+    def test_summary_cannot_overwrite_the_catalog_source_or_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / "pricing.json"
+            source = root / "litellm.json"
+            output = root / "result.json"
+            catalog.write_text(json.dumps(_minimal_catalog()), encoding="utf-8")
+            source.write_text(json.dumps(_sample_litellm()), encoding="utf-8")
+            before = (catalog.read_bytes(), source.read_bytes())
+            for summary in (catalog, source, output):
+                with self.subTest(path=summary):
+                    rc = sync_mod.main([
+                        "--catalog", str(catalog), "--sync-from", str(source),
+                        "--output", str(output), "--summary-md", str(summary), "--dry-run",
+                    ])
+                    self.assertEqual(1, rc)
+                    self.assertEqual(before, (catalog.read_bytes(), source.read_bytes()))
+                    self.assertFalse(output.exists())
+
     def test_cli_local_sync_dry_run_write_summary_and_zero_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

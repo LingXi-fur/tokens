@@ -236,7 +236,10 @@ def _local_day(record: Dict[str, Any]) -> Optional[str]:
             return dt.date().isoformat()
     raw_date = record.get("date")
     if isinstance(raw_date, str) and len(raw_date) == 10:
-        return raw_date
+        try:
+            return date.fromisoformat(raw_date).isoformat()
+        except ValueError:
+            return None
     return None
 
 
@@ -580,7 +583,7 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
         lines.append(_t(lang, "source_line", sources=", ".join(report["sources_filter"])))
 
     m = report["metrics"]
-    if m["total_tokens"]["current"] == 0 and m["total_tokens"]["previous"] == 0:
+    if m["requests"]["current"] == 0 and m["requests"]["previous"] == 0:
         lines.extend(["", _t(lang, "empty")])
         return "\n".join(lines)
 
@@ -725,7 +728,7 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
     lines.append("")
 
     m = report["metrics"]
-    if m["total_tokens"]["current"] == 0 and m["total_tokens"]["previous"] == 0:
+    if m["requests"]["current"] == 0 and m["requests"]["previous"] == 0:
         lines.append(_t(lang, "empty"))
         return "\n".join(lines)
 

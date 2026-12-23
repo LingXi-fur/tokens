@@ -49,7 +49,7 @@ tokens doctor
 tokens serve --open
 ```
 
-> [Release notes (0.4.2)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Upcoming 0.5.0 notes](docs/release-notes-0.5.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
+> [Release notes (0.4.2)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Upcoming 0.5.0 notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
 
 ### 2. Clone and run from source
 
@@ -142,7 +142,7 @@ See [Data and privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html
 - [Dashboard guide](https://lingxi-fur.github.io/tokens/dashboard.html) (Bento overview, quota rings, 2× PNG share card, Deep Analysis, Token Mountain)
 - [CLI reference](https://lingxi-fur.github.io/tokens/cli.html)
 - [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html) · [Data & privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html) · [Architecture](https://lingxi-fur.github.io/tokens/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/faq.html)
-- [0.5.0 release notes](docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.5.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## Development
 
