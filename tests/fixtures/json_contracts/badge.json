@@ -1,0 +1,14 @@
+{
+  "schema": "integer",
+  "metric": "string",
+  "period": "string",
+  "style": "string",
+  "theme": "string",
+  "label": "string",
+  "value": "string",
+  "raw": "number|null",
+  "unpriced_tokens": "integer",
+  "demo": "boolean",
+  "width": "integer",
+  "height": "integer"
+}
