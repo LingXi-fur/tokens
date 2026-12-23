@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 CONTRACTS = Path(__file__).resolve().parent / "fixtures" / "json_contracts"
 COMMANDS = ("doctor", "doctor_models", "quota", "outcomes", "line", "top",
-            "service_status", "setup_claude_statusline", "pricing_status")
+            "service_status", "setup_claude_statusline", "pricing_status", "diff")
 TYPE_NAMES = {"string", "integer", "number", "boolean", "null", "object",
               "array", "any"}
 
@@ -139,6 +139,7 @@ else:
         "quota": ["quota", "--json"],
         "outcomes": ["outcomes", "--json"],
         "top": ["top", "--json"],
+        "diff": ["diff", "--json"],
     }[name]
     text = run(argv)
 print(json.dumps(json.loads(text), ensure_ascii=False))
