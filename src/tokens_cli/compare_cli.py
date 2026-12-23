@@ -682,11 +682,20 @@ def _rpad(value: str, width: int) -> str:
 
 
 def _clean_label(value: Any) -> str:
-    return str(value).replace("\r", " ").replace("\n", " ")
+    return (
+        str(value)
+        .replace("\x00", "")
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+        .replace("\u0085", " ")
+    )
 
 
 def _md_cell(value: Any) -> str:
-    return _clean_label(value).replace("|", "\\|").replace("`", "\\`")
+    return _clean_label(value).replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
 
 
 def _fmt_int(value: int) -> str:

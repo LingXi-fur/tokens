@@ -426,7 +426,7 @@ class CompareSimulationTests(unittest.TestCase):
             cache_write=5_000,
             reasoning=1_000,
         )
-        weird = "evil|model`name\ninjected"
+        weird = "evil\\|model`name\ninjected"
         report = compare_cli.build_compare(
             [rec],
             period="week",
@@ -435,7 +435,7 @@ class CompareSimulationTests(unittest.TestCase):
             tz_name="UTC",
         )
         md = compare_cli.format_markdown(report, lang="en")
-        self.assertIn("\\|", md)
+        self.assertIn("\\\\\\|", md)
         self.assertIn("\\`", md)
         self.assertNotIn("name\ninjected", md)
 
