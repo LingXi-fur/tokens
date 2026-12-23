@@ -17,7 +17,7 @@ from .opener import open_path
 
 def build_payload(records, since=None, until=None, sources=None, anonymize=False,
                   generated_at=None, session_titles=None, collection_report=None,
-                  include_quota=True):
+                  include_quota=True, include_budget=True):
     return dashboard_payload.build_payload(
         records,
         since=since,
@@ -28,6 +28,7 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         session_titles=session_titles,
         collection_report=collection_report,
         include_quota=include_quota,
+        include_budget=include_budget,
     )
 
 
@@ -99,8 +100,9 @@ def build_dashboard_html(records, since=None, until=None, sources=None,
         generated_at=generated_at,
         session_titles=session_titles,
         collection_report=collection_report,
-        # 合成 Demo 不读取本机任何额度快照。
+        # 合成 Demo 不读取本机任何额度快照或预算配置。
         include_quota=not demo,
+        include_budget=not demo,
     )
     if demo:
         from . import demo as demo_module

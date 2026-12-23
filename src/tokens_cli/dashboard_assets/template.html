@@ -225,6 +225,10 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
         </div>
         <div class="chart-stage" id="bento-chart-stage" tabindex="0" role="application" aria-label="每日趋势图，使用左右方向键查看单日，按 Esc 返回总览">
           <canvas id="bento-trend-canvas"></canvas>
+          <div class="tk-budget-waterline" id="bento-budget-waterline" role="note" hidden>
+            <span class="tk-budget-waterline-line" aria-hidden="true"></span>
+            <span class="tk-budget-waterline-badge num" id="bento-budget-waterline-badge"></span>
+          </div>
           <div class="chart-tooltip" id="bento-chart-tooltip" hidden>
             <div class="tt-date num" id="bento-tt-date"></div>
             <div class="tt-val num" id="bento-tt-val"></div>
@@ -920,6 +924,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
   <span id="dock-metric-sub" class="dock-metric-sub"></span>
  </div>
  <span class="dock-quota-pill num" id="dock-quota-pill" hidden></span>
+ <button type="button" class="dock-budget-pill num" id="dock-budget-pill" hidden></button>
  <span class="dock-sep" aria-hidden="true"></span>
  <div class="dock-ranges" id="dock-ranges" role="group" aria-label="快捷时间范围">
   <button type="button" data-dock-range="7d" aria-pressed="true">7d</button>
