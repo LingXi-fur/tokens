@@ -1920,6 +1920,25 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   .chart-stage:not(.is-mountain):has(.chart-tooltip:not([hidden])) + .chart-foot {visibility:hidden;min-height:44px}
 }
 
+/* Keep the selected day distinct from the period-over-period comparison. */
+.bento-tools-card {--day-second:#35879c;--day-third:#746fbc;--day-fourth:#966581;--day-fifth:#728195}
+:root[data-theme=dark] .bento-tools-card {--day-second:#54b9c9;--day-third:#a39ee6;--day-fourth:#cf8cad;--day-fifth:#8393aa}
+.day-leader {display:flex;align-items:center;gap:12px;min-height:44px;text-align:right;font-size:12px;color:var(--text-secondary)}
+.day-leader strong {display:block;font-size:14px;color:var(--text-primary);margin-top:3px}
+.day-leader i {display:block;width:34px;height:34px;border-radius:50%;background:conic-gradient(var(--day-tip) var(--leader-share),var(--separator) 0);
+  -webkit-mask:radial-gradient(closest-side,transparent 71%,black 74%);mask:radial-gradient(closest-side,transparent 71%,black 74%)}
+.day-leader[hidden],.period-compare[hidden] {display:none}
+@media(min-width:640px) {
+  .hero-right {min-height:84px}
+  .chart-stage:not(.is-mountain) .chart-tooltip.day-pinned {display:none}
+}
+@media(max-width:639px) {
+  .day-leader {text-align:left}
+  .day-leader i {display:none}
+  .day-leader strong {font-size:13px}
+}
+@media(forced-colors:active) {.day-leader i {display:none}}
+
 /* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */
 @media (prefers-color-scheme: dark){
   :root:not([data-theme=light]) .card{box-shadow:none}

@@ -367,6 +367,33 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_selected_day_links_contributions_and_kpis(self):
+        ctx, page, requests, errors = self._open_page()
+        try:
+            page.click('#bento-metric-seg [data-metric="tokens"]')
+            total = page.inner_text("#bento-kpi-tokens")
+            before = page.inner_text("#bento-tool-title")
+            page.click("#day-peak")
+            self.assertIn("12-09", page.inner_text("#bento-tool-title"))
+            self.assertIn("Claude", page.inner_text("#day-leader-name"))
+            self.assertIn("35%", page.inner_text("#day-leader-name"))
+            self.assertIn("35%", page.inner_text("#bento-chart-live"))
+            self.assertNotEqual(page.inner_text("#bento-kpi-tokens"), total)
+            self.assertEqual(page.inner_text("#bento-kpi-today"), "2026-12-09")
+            page.locator("#bento-chart-stage").press("ArrowRight")
+            self.assertIn("12-10", page.inner_text("#bento-tool-title"))
+            page.locator("#bento-chart-stage").press("Escape")
+            self.assertEqual(page.inner_text("#bento-tool-title"), before)
+            self.assertEqual(page.inner_text("#bento-kpi-tokens"), total)
+            self.assertTrue(page.locator("#day-leader").is_hidden())
+            page.locator(".tool-row").first.click()
+            page.click("#day-peak")
+            self.assertTrue(page.locator("#day-leader").is_hidden())
+            self.assertEqual(requests, [])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
     def test_mobile_390_order_touch_targets_and_no_overflow(self):
         ctx, page, _, errors = self._open_page(390, 844)
         try:
