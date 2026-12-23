@@ -19,37 +19,52 @@
 
 **[打开在线演示](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，无需安装或登录。用合成数据找出消耗 Token 最多的工具，再看看它的估算费用占比。
 
-或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
+用 [uv](https://docs.astral.sh/uv/) 从 [PyPI](https://pypi.org/project/ai-cli-tokens/) 启动本机看板。它只监听 `127.0.0.1`，按 `Ctrl+C` 停止。
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0
+uvx --from ai-cli-tokens tokens serve --open --port 0
 ```
 
 [![tokens 暗色 Bento 合成数据看板预览：套餐额度双环与按模型明细](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
-> 演示使用合成数据，不含真实本地日志。[v0.4.2 正式版](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) 新增「峰值日」。点一下就能对比当天与日均花费，查看工具构成、缓存命中率和 Token 用量。按 Esc 返回总览。费用按参考价格估算，实际扣费请以供应商账单为准。
+> 演示使用合成数据，不含真实本地日志。在看板上点「峰值日」查看当天的工具构成，再试试导出 PNG 分享卡片。卡片省略项目路径与会话标题，分享前请核对费用和用量。费用按参考价格估算。
 
 试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
 
-**开发版预览** · 公开的 0.4.2 安装包支持五类工具。Cline/Roo Code、MCP、budget 和 diff 命令需使用 0.5.0 候选源码。
+**[v0.5.0 新功能](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · 支持 Cline 和 Roo Code。用 `tokens diff --period week` 对比两周花费，或用 `tokens budget status` 查看预算进度。
 
 ## 快速开始
 
-支持 macOS、Linux 和 Windows，需要 **Python 3.9+**。以下命令会联网从 GitHub 下载已发布版本，Windows 还会自动安装时区数据包 `tzdata`。
+支持 macOS、Linux 和 Windows，需要 **Python 3.9+**。以下安装方式会联网下载发布版，Windows 还会自动安装时区数据包 `tzdata`。
 
 还没有本机日志？可以先打开[在线 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)，或在安装后运行 `tokens demo --open` 离线体验合成数据。
 
 ### 1. 用 `pipx` 安装稳定版
 
-用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.2 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2)。发布页也提供 `SHA256SUMS` 供校验。
+用 [pipx](https://pipx.pypa.io/stable/installation/) 安装后，就能在终端里直接运行 `tokens`。
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl
+pipx install ai-cli-tokens
 tokens doctor
 tokens serve --open
 ```
 
-> [0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.5.0 预告说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md)。运行 `tokens demo --open` 即可无日志体验看板。
+<details>
+<summary>从 GitHub 直接安装 v0.5.0</summary>
+
+[发布页](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0) 提供 `SHA256SUMS` 供校验。以下命令任选一条。
+
+```sh
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0
+```
+
+```sh
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl
+```
+
+</details>
+
+> [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · 升级后请重启运行中的 `tokens serve`，让看板加载新版。
 
 ### 2. 克隆源码直接运行
 

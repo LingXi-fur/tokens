@@ -6,7 +6,7 @@
   <div class="quick-options" hidden>
     <label>运行方式
       <select name="method">
-        <option value="uv">uvx · v0.4.2</option>
+        <option value="uv">uvx · PyPI</option>
         <option value="unix">macOS / Linux · Git</option>
         <option value="win">Windows · PowerShell</option>
       </select>
@@ -30,19 +30,20 @@
       </select>
     </label>
   </div>
-  <p data-method="uv">需要 <a href="https://docs.astral.sh/uv/">uv</a>。首次运行会将 <a href="#release-wheel">GitHub 发布版</a>下载到隔离环境。如需先试用合成数据，可选择演示模式，无需本地日志。</p>
+  <p data-method="uv">使用 <a href="https://docs.astral.sh/uv/">uv</a> 从 <a href="https://pypi.org/project/ai-cli-tokens/">PyPI</a> 下载并启动。没有本机日志也可以选择合成演示。</p>
   <p data-method="git" hidden>需要 Git 和 Python 3.9+。请在没有 tokens 子目录的文件夹中运行。若已<a href="#install">克隆并配置</a>，在仓库根目录运行含 <code>./run</code> 或 <code>tokens.exe</code> 的那一行即可。</p>
-  <pre aria-live="polite"><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0</code></pre>
+  <pre aria-live="polite"><code>uvx --from ai-cli-tokens tokens serve --open --port 0</code></pre>
   <p data-action="serve">读取本机日志。浏览器没有自动打开时，请访问终端显示的 127.0.0.1 地址。按 Ctrl+C 停止。缺少数据时，可在上方选择“检查日志位置”。</p>
   <p data-action="demo" hidden>用虚构数据生成并打开本地 HTML 报告，无需本机用量日志。</p>
   <p data-action="doctor" hidden>检查路径、文件数和权限，不解析消息正文。没有日志也可以试用合成数据演示。</p>
 </section>
+<p>想长期使用，可以运行 <code>pipx install ai-cli-tokens</code> 从 <a href="https://pypi.org/project/ai-cli-tokens/">PyPI</a> 安装。</p>
 <h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查六类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、Cline / Roo Code）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
-<h2 id="release-wheel">从 GitHub Release 安装</h2><p>v0.4.2 的 wheel 与上方 uvx 命令使用同一版看板。</p><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2">v0.4.2</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。请把 wheel 和 <code>SHA256SUMS</code> 下载到同一目录，校验通过后再装进虚拟环境。</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
+<h2 id="release-wheel">从 GitHub Release 安装</h2><p>需要固定 v0.5.0 版本时，可以直接运行 GitHub 发布包。</p><pre><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0</code></pre><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0">v0.5.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。请把 wheel 和 <code>SHA256SUMS</code> 下载到同一目录，校验通过后再装进虚拟环境。</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
 python3 -m venv ~/.venvs/tokens
-~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.4.2-py3-none-any.whl
+~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.5.0-py3-none-any.whl
 ~/.venvs/tokens/bin/tokens --version
-~/.venvs/tokens/bin/tokens demo --output /tmp/tokens-demo --open</code></pre><p>Windows 下使用 venv 里的 <code>Scripts\python.exe</code> 和 <code>Scripts\tokens.exe</code>（安装 wheel 会自动解析 Windows 专用的 <code>tzdata</code> 依赖）。0.4.2 的完整改动见 <a href="https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md">docs/release-notes-0.4.2.zh-CN.md</a>。</p>
+~/.venvs/tokens/bin/tokens demo --output /tmp/tokens-demo --open</code></pre><p>Windows 下使用 venv 里的 <code>Scripts\python.exe</code> 和 <code>Scripts\tokens.exe</code>（安装 wheel 会自动解析 Windows 专用的 <code>tzdata</code> 依赖）。0.5.0 的完整改动见 <a href="https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md">docs/release-notes-0.5.0.zh-CN.md</a>。</p>
 <h2 id="install">克隆并运行</h2><pre><code>git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
