@@ -1147,5 +1147,163 @@ class AntigravityQuotaSignalTests(unittest.TestCase):
                 self.assertIn(needle, text)
 
 
+class DoctorPricingCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-doctor-catalog-")
+        self.addCleanup(self._tmp.cleanup)
+        cache_dir = os.path.join(self._tmp.name, "cache")
+        os.makedirs(cache_dir)
+        for patcher in (
+            mock.patch.object(config, "CACHE_DIR", cache_dir),
+            mock.patch.object(config, "CACHE_FILE", os.path.join(cache_dir, "records.json")),
+            mock.patch.object(config, "OUT_DIR", os.path.join(self._tmp.name, "out")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cache_dir = cache_dir
+
+    def _sample_coverage(self):
+        return {
+            "days": 30,
+            "since": "2026-11-23",
+            "until": "2026-12-22",
+            "timezone": "UTC",
+            "totals": {
+                "tokens": 1000,
+                "priced_tokens": 0,
+                "unpriced_tokens": 1000,
+                "calls": 1,
+                "unpriced_calls": 1,
+                "priced_ratio": 0.0,
+            },
+            "sources": [
+                {
+                    "source": "claude",
+                    "label": "Claude",
+                    "tokens": 1000,
+                    "priced_tokens": 0,
+                    "unpriced_tokens": 1000,
+                    "calls": 1,
+                    "unpriced_calls": 1,
+                    "priced_ratio": 0.0,
+                }
+            ],
+            "unpriced_model_count": 1,
+            "unpriced_models": [
+                {
+                    "source": "claude",
+                    "label": "Claude",
+                    "model": "mystery-model-x",
+                    "calls": 1,
+                    "tokens": 1000,
+                    "first": "2026-12-22",
+                    "last": "2026-12-22",
+                    "reason": doctor.REASON_UNKNOWN_MODEL,
+                    "missing_rates": [],
+                }
+            ],
+        }
+
+    def test_doctor_reports_uncached_and_cached_pricing_catalog_without_network(self):
+        from tokens_cli import pricing_catalog
+
+        with mock.patch.object(
+            pricing_catalog, "_https_get_json",
+            side_effect=AssertionError("doctor must never hit the network"),
+        ):
+            # 1. Uncached state
+            report = doctor.collect(sources=[])
+            self.assertEqual(
+                {
+                    "cached": False,
+                    "updated_at": None,
+                    "total_count": 0,
+                    "sources": [],
+                },
+                report["pricing_catalog"],
+            )
+            for lang, needles in (
+                ("en", ("Pricing catalog: not cached", "tokens pricing update")),
+                ("zh", ("公开价目表：未缓存", "tokens pricing update")),
+            ):
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out):
+                    doctor.print_report(report, coverage=self._sample_coverage(), lang=lang)
+                text = out.getvalue()
+                for needle in needles:
+                    self.assertIn(needle, text)
+                self.assertEqual(2, text.count("tokens pricing update"))
+
+            # doctor --json includes pricing_catalog
+            with mock.patch("tokens_cli.cli.source_registry.resolve", return_value=([], [], [], False)), \
+                    mock.patch("tokens_cli.cli.readers.read_all", return_value=[]):
+                out_json = io.StringIO()
+                with contextlib.redirect_stdout(out_json):
+                    rc = cli.main(["doctor", "--json"])
+            self.assertEqual(0, rc)
+            payload = json.loads(out_json.getvalue())
+            self.assertIn("pricing_catalog", payload)
+            self.assertFalse(payload["pricing_catalog"]["cached"])
+
+            # 2. Cached state
+            pricing_catalog.save_catalog(
+                {
+                    "schema": 1,
+                    "updated_at": "2026-12-22T09:30:00Z",
+                    "sources": ["official", "litellm"],
+                    "prices": {
+                        "mystery-model-x": {
+                            "vendor": "acme",
+                            "rates": ["1", "2", "", "", ""],
+                            "catalog": "litellm",
+                            "catalog_label": "LiteLLM",
+                            "date": "2026-12-22",
+                            "tier": "Catalog rate (LiteLLM)",
+                        },
+                        "second-model": {
+                            "vendor": "acme",
+                            "rates": ["2", "4", "", "", ""],
+                            "catalog": "official_catalog",
+                            "catalog_label": "tokens pricing.json",
+                            "date": "2026-12-22",
+                            "tier": "Official",
+                        },
+                    },
+                },
+                cache_dir=self.cache_dir,
+            )
+            report_cached = doctor.collect(sources=[])
+            self.assertEqual(
+                {
+                    "cached": True,
+                    "updated_at": "2026-12-22T09:30:00Z",
+                    "total_count": 2,
+                    "sources": ["official", "litellm"],
+                },
+                report_cached["pricing_catalog"],
+            )
+            for lang, needles in (
+                ("en", ("Pricing catalog: cached (2 models, updated 2026-12-22T09:30:00Z)",)),
+                ("zh", ("公开价目表：已缓存（2 个模型，更新于 2026-12-22T09:30:00Z）",)),
+            ):
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out):
+                    doctor.print_report(report_cached, coverage=self._sample_coverage(), lang=lang)
+                text = out.getvalue()
+                for needle in needles:
+                    self.assertIn(needle, text)
+                # No update hint in coverage block when catalog is already cached.
+                self.assertNotIn("tokens pricing update", text)
+
+            with mock.patch("tokens_cli.cli.source_registry.resolve", return_value=([], [], [], False)), \
+                    mock.patch("tokens_cli.cli.readers.read_all", return_value=[]):
+                out_json2 = io.StringIO()
+                with contextlib.redirect_stdout(out_json2):
+                    rc2 = cli.main(["doctor", "--json"])
+            self.assertEqual(0, rc2)
+            payload2 = json.loads(out_json2.getvalue())
+            self.assertEqual(report_cached["pricing_catalog"], payload2["pricing_catalog"])
+
+
 if __name__ == "__main__":
     unittest.main()

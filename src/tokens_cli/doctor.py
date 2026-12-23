@@ -21,7 +21,16 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from . import alerts, aggregate, config, outcomes, quota, readers, sources as source_registry
+from . import (
+    alerts,
+    aggregate,
+    config,
+    outcomes,
+    pricing_catalog,
+    quota,
+    readers,
+    sources as source_registry,
+)
 
 BASIS_HEX_ALIAS = "hex_alias"
 BASIS_LOGGED = "logged"
@@ -224,6 +233,29 @@ def antigravity_quota_signal(now=None):
     }
 
 
+_CATALOG_STATUS_TEXT = {
+    "en": {
+        "cached": "Pricing catalog: cached ({total:,} models, updated {updated_at})",
+        "missing": "Pricing catalog: not cached — run `tokens pricing update` to fetch public rates for unpriced models",
+    },
+    "zh": {
+        "cached": "公开价目表：已缓存（{total:,} 个模型，更新于 {updated_at}）",
+        "missing": "公开价目表：未缓存 — 可运行 `tokens pricing update` 获取未定价模型的公开参考价",
+    },
+}
+
+
+def pricing_catalog_status():
+    """Read-only summary of local ``pricing-catalog-v1.json`` (zero network)."""
+    summary = pricing_catalog.status_summary(cache_dir=config.CACHE_DIR)
+    return {
+        "cached": bool(summary["exists"]),
+        "updated_at": summary["updated_at"],
+        "total_count": int(summary["total_count"]),
+        "sources": list(summary["sources"]),
+    }
+
+
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
@@ -260,6 +292,7 @@ def collect(sources=None):
         "cache": config.CACHE_FILE,
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
         "alerts": alerts.doctor_status(),
+        "pricing_catalog": pricing_catalog_status(),
         "claude_quota_signal": claude_quota_signal(),
         "antigravity_quota_signal": antigravity_quota_signal(),
         "sources": source_rows,
@@ -1112,6 +1145,7 @@ _PRICING_TEXT = {
         "reason_unverifiable_billing": "usage evidence is incomplete; cannot price",
         "tip_prices": "Set your own rates in the dashboard under Cost ledger → Set unit prices.",
         "tip_report": "When reporting to the project, the model name alone is enough.",
+        "tip_catalog_update": "Run `tokens pricing update` to fetch public reference rates for unpriced models.",
         "more": "… and {n} more unpriced models",
     },
     "zh": {
@@ -1127,6 +1161,7 @@ _PRICING_TEXT = {
         "reason_unverifiable_billing": "用量证据不完整，无法定价",
         "tip_prices": "可以在看板「费用账本 → 设置单价」里自己填价。",
         "tip_report": "报给项目时，只需要提供模型名。",
+        "tip_catalog_update": "可运行 `tokens pricing update` 拉取公开参考价目表以补全待定价模型。",
         "more": "…另有 {n} 个待定价模型未列出",
     },
 }
@@ -1196,6 +1231,8 @@ def print_pricing_coverage(coverage, lang="en"):
         print("    " + text["more"].format(n=hidden))
     print()
     print("  " + text["tip_prices"])
+    if not pricing_catalog_status()["cached"]:
+        print("  " + text["tip_catalog_update"])
     print("  " + text["tip_report"])
 
 
@@ -1368,6 +1405,15 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
               f"minimum ${alert_state['minimum_usd']:,.2f})")
     else:
         print("  Alerts:   off (set TOKENS_ALERTS=1 to enable)")
+    catalog_state = report.get("pricing_catalog") or pricing_catalog_status()
+    catalog_text = _CATALOG_STATUS_TEXT.get(lang, _CATALOG_STATUS_TEXT["en"])
+    if catalog_state.get("cached"):
+        print("  " + catalog_text["cached"].format(
+            total=int(catalog_state.get("total_count") or 0),
+            updated_at=catalog_state.get("updated_at") or "—",
+        ))
+    else:
+        print("  " + catalog_text["missing"])
     signal = report.get("claude_quota_signal") or claude_quota_signal()
     signal_text = _CLAUDE_QUOTA_TEXT.get(lang, _CLAUDE_QUOTA_TEXT["en"])
     signal_state = signal.get("state")

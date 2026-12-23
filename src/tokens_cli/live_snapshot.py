@@ -28,7 +28,7 @@ _DIRFD_CAPABLE = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_f
 _CODE_MAX_BYTES = 8 * 1024 * 1024
 _CODE_FILES = tuple(os.path.join(os.path.dirname(__file__), name) for name in (
     "config.py", "sources.py", "readers.py", "_claude_json.py", "codex_usage.py",
-    "antigravity_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
+    "antigravity_usage.py", "cline_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
     "dashboard_wire.py", "live_snapshot.py",
 ))
 _ALLOWED_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
@@ -1023,6 +1023,10 @@ class SnapshotStore:
         roots["ANTIGRAVITY_DIRS"] = [
             os.path.abspath(os.fspath(path))
             for path in source_registry.source_roots(source_registry.BY_NAME["antigravity"])
+        ]
+        roots["CLINE_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["cline"])
         ]
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,

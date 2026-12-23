@@ -22,11 +22,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_TESTS = (
     "tests.test_card",
+    "tests.test_budget_cli",
+    "tests.test_diff_cli",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",
     "tests.test_agy_usage_envelope", "tests.test_pricing_evidence",
     "tests.test_quota", "tests.test_readers", "tests.test_hermetic_guard",
     "tests.test_finite_tokens",
-    "tests.test_sources", "tests.test_antigravity_usage",
+    "tests.test_sources", "tests.test_antigravity_usage", "tests.test_cline_usage",
     "tests.test_claude_json", "tests.test_codex_usage", "tests.test_collection_integrity",
     "tests.test_large_claude_logs", "tests.test_dashboard_range", "tests.test_budget_core", "tests.test_credit_core", "tests.test_subscription_core", "tests.test_period_core", "tests.test_opencode_reader",
     "tests.test_insight_core",
@@ -54,6 +56,8 @@ LOGIC_TESTS = (
     "tests.test_pricing_catalog",
     "tests.test_pricing_ui.PricingCorePureTests",
     "tests.test_setup",
+    "tests.test_mcp_server",
+    "tests.test_pricing_sync_script",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
@@ -67,6 +71,7 @@ BROWSER_TESTS = (
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
     "tests.test_i18n_parity.DashboardI18nParityTests",
     "tests.test_dashboard_bento_redesign", "tests.test_dashboard_quota_windows",
+    "tests.test_bento_share_card",
     "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
     "tests.test_pricing_ui.PricingUiBrowserTests",
 )

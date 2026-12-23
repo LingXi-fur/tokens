@@ -298,6 +298,19 @@ class TestQuotaHidingAndWeekWindowPlaywright(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_fractional_usage_preserves_warning_thresholds(self):
+        ctx, page, _, errors = self._open_page()
+        try:
+            for percent, color in [(79.5, "accent"), (80, "status-warning"),
+                                   (99.5, "status-warning"), (100, "status-error")]:
+                with self.subTest(percent=percent):
+                    self._inspect_quota(page, [self._entry("codex", used_percent=percent)])
+                    self.assertEqual(page.inner_text(".ring-pct"), f"{percent}%")
+                    self.assertEqual(page.get_attribute(".ring-arc", "stroke"), f"var(--{color})")
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
     def test_zero_percent_is_valid_and_rendered(self) -> None:
         ctx, page, _, errors = self._open_page(1440, 900, language="zh")
         try:

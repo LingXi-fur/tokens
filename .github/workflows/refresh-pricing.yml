@@ -1,0 +1,146 @@
+name: Refresh pricing catalog
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      update_existing:
+        description: "Also update rates for existing models when upstream differs"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: refresh-pricing
+  cancel-in-progress: false
+
+jobs:
+  validate-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate current pricing catalog
+        run: python3 scripts/sync_pricing_catalog.py --check
+
+      - name: Fetch and sync curated models from LiteLLM
+        env:
+          UPDATE_EXISTING: ${{ inputs.update_existing }}
+        run: |
+          if [ "$UPDATE_EXISTING" = "true" ]; then
+            python3 scripts/sync_pricing_catalog.py --fetch --update-existing --write --summary-md /tmp/pricing-sync-summary.md
+          else
+            python3 scripts/sync_pricing_catalog.py --fetch --write --summary-md /tmp/pricing-sync-summary.md
+          fi
+
+      - name: Re-validate pricing catalog
+        run: python3 scripts/sync_pricing_catalog.py --check
+
+      - name: Run pricing sync unit tests
+        # Note: test_pricing_catalog enforces parity with cost_core.js COST_REFERENCE,
+        # which maintainers sync when reviewing the bot PR; skip that gate here so
+        # the PR can actually be opened when new models are discovered upstream.
+        run: python3 -m unittest tests.test_pricing_sync_script
+        env:
+          PYTHONPATH: src
+
+      - name: Detect pricing catalog changes
+        id: diff
+        run: |
+          if git diff --quiet docs/pricing.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No changes in docs/pricing.json; skipping artifact upload and PR."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stage updated pricing catalog and summary
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pricing-sync-artifact/docs"
+          cp docs/pricing.json "$RUNNER_TEMP/pricing-sync-artifact/docs/pricing.json"
+          cp /tmp/pricing-sync-summary.md "$RUNNER_TEMP/pricing-sync-artifact/pricing-sync-summary.md"
+
+      - name: Upload pricing refresh artifact
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pricing-sync-artifact
+          path: ${{ runner.temp }}/pricing-sync-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  open-pr:
+    needs: validate-and-sync
+    if: needs.validate-and-sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download pricing refresh artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pricing-sync-artifact
+          path: ${{ runner.temp }}/pricing-sync-artifact
+
+      - name: Validate downloaded pricing catalog
+        run: python3 scripts/sync_pricing_catalog.py --check "$RUNNER_TEMP/pricing-sync-artifact/docs/pricing.json"
+
+      - name: Open pull request if no open bot PR exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          ART_DIR="$RUNNER_TEMP/pricing-sync-artifact"
+          EXISTING_PR=$(gh pr list --state open --limit 100 --json headRefName,number \
+            --jq '[.[] | select(.headRefName | startswith("bot/pricing-catalog-refresh"))][0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Open pricing refresh PR #${EXISTING_PR} already exists; skipping so maintainer edits are not overwritten."
+            exit 0
+          fi
+          TODAY_UTC=$(date -u +%Y-%m-%d)
+          BRANCH="bot/pricing-catalog-refresh-${TODAY_UTC}-${RUN_ID}"
+          cp "$ART_DIR/docs/pricing.json" docs/pricing.json
+          if git diff --quiet docs/pricing.json; then
+            echo "Downloaded docs/pricing.json matches main; skipping PR."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add docs/pricing.json
+          git commit -m "chore(pricing): refresh docs/pricing.json from LiteLLM"
+          git push origin "$BRANCH"
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "chore(pricing): refresh docs/pricing.json (${TODAY_UTC})" \
+            --body-file "$ART_DIR/pricing-sync-summary.md"
