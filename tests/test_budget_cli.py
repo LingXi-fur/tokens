@@ -513,5 +513,403 @@ class BudgetLazyAndSubprocessTests(unittest.TestCase):
             self.assertTrue(json.loads(p3.stdout)["removed"])
 
 
+class BudgetCheckTests(_TempCacheMixin, unittest.TestCase):
+    def _pick_priced_model(self):
+        table = outcomes._reference_rates()
+        for model, rates in sorted(table.items()):
+            if rates[0] is not None and rates[0] > 0:
+                return model, rates[0]
+        self.fail("no built-in priced model found")
+
+    def _run_check_with_records(self, argv, records, *, fixed_now=None):
+        now_dt = fixed_now or datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        real_read_all = mock.Mock(return_value=records)
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_dt.astimezone(tz) if tz is not None else now_dt.replace(tzinfo=None)
+
+        with (
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], False)),
+            mock.patch("tokens_cli.readers.read_all", real_read_all),
+        ):
+            code, out, err = _run_cli(argv)
+        return code, out, err, real_read_all
+
+    def test_exit_codes_ok_warn_over_and_exact_boundary(self):
+        model, rate = self._pick_priced_model()
+        # 1M tokens -> exact `rate` USD today & month.
+        unit = float(rate)
+        records = [_make_record("2026-12-10", model, 1_000_000)]
+
+        # OK (50% monthly, 50% daily) -> exit 0 for both fail-on policies.
+        for fail_on in ("over", "warn"):
+            code, out, err, read_mock = self._run_check_with_records(
+                ["budget", "check", "--monthly", str(unit * 2.0), "--daily", str(unit * 2.0),
+                 "--fail-on", fail_on, "--json"],
+                records,
+            )
+            self.assertEqual(0, code, err)
+            data = json.loads(out)
+            self.assertEqual("ok", data["status"])
+            self.assertEqual(0, data["exit_code"])
+            self.assertEqual([], data["reasons"])
+            self.assertEqual(fail_on, data["fail_on"])
+            read_mock.assert_called_once_with(sources=["claude"], use_cache=False)
+
+        # WARN (85% monthly, 50% daily) -> exit 0 on --fail-on over, exit 10 on --fail-on warn.
+        warn_monthly = round(unit / 0.85, 6)
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(warn_monthly), "--daily", str(unit * 2.0),
+             "--fail-on", "over", "--json"],
+            records,
+        )
+        self.assertEqual(0, code, err)
+        data = json.loads(out)
+        self.assertEqual("warn", data["status"])
+        self.assertEqual(0, data["exit_code"])
+        self.assertEqual(["monthly_warn"], data["reasons"])
+
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(warn_monthly), "--daily", str(unit * 2.0),
+             "--fail-on", "warn", "--json"],
+            records,
+        )
+        self.assertEqual(10, code, err)
+        data = json.loads(out)
+        self.assertEqual("warn", data["status"])
+        self.assertEqual(10, data["exit_code"])
+        self.assertEqual(["monthly_warn"], data["reasons"])
+
+        # OVER exact inclusive boundary (monthly spent == monthly limit) -> exit 11.
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(unit), "--fail-on", "over", "--json"],
+            records,
+        )
+        self.assertEqual(11, code, err)
+        data = json.loads(out)
+        self.assertEqual("over", data["status"])
+        self.assertEqual(11, data["exit_code"])
+        self.assertEqual(["monthly_over"], data["reasons"])
+
+        # Daily OVER with monthly WARN -> exit 11 even when --fail-on warn.
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(warn_monthly), "--daily", str(unit * 0.5),
+             "--fail-on", "warn", "--json"],
+            records,
+        )
+        self.assertEqual(11, code, err)
+        data = json.loads(out)
+        self.assertEqual("over", data["status"])
+        self.assertEqual(11, data["exit_code"])
+        self.assertEqual(["daily_over", "monthly_warn"], data["reasons"])
+
+        # --warn-pct alias matches --warn.
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(unit * 2.0), "--warn-pct", "50",
+             "--fail-on", "warn", "--json"],
+            records,
+        )
+        self.assertEqual(10, code, err)
+        self.assertEqual(["monthly_warn"], json.loads(out)["reasons"])
+
+        # Warning percentage at 100% with spend just below limit is warn, not over.
+        near_limit = round(unit / 0.9996, 6)
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(near_limit), "--warn", "100",
+             "--fail-on", "warn", "--json"],
+            records,
+        )
+        self.assertEqual(10, code, err)
+        self.assertEqual("warn", json.loads(out)["status"])
+
+    def test_unconfigured_and_allow_unconfigured(self):
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")):
+            # Without --allow-unconfigured -> exit 2 across formats.
+            code, out, err = _run_cli(["budget", "check", "--json"])
+            self.assertEqual(2, code, err)
+            data = json.loads(out)
+            self.assertEqual("unconfigured", data["status"])
+            self.assertEqual(2, data["exit_code"])
+            self.assertEqual(["unconfigured"], data["reasons"])
+
+            # --warn alone does not configure limits.
+            code, out, err = _run_cli(["budget", "check", "--warn", "70", "--json"])
+            self.assertEqual(2, code, err)
+            self.assertEqual("unconfigured", json.loads(out)["status"])
+
+            code, out, err = _run_cli(["budget", "check", "--format", "github-summary"])
+            self.assertEqual(2, code, err)
+            self.assertIn("### tokens budget check — UNCONFIGURED", out)
+
+            code, out, err = _run_cli(["budget", "check", "--lang", "zh"])
+            self.assertEqual(2, code, err)
+            self.assertIn("UNCONFIGURED", out)
+
+            # With --allow-unconfigured -> exit 0.
+            code, out, err = _run_cli(["budget", "check", "--allow-unconfigured", "--json"])
+            self.assertEqual(0, code, err)
+            data = json.loads(out)
+            self.assertEqual("unconfigured", data["status"])
+            self.assertEqual(0, data["exit_code"])
+
+    def test_invalid_check_args_and_incomplete_collection_exit_2(self):
+        bad_cases = [
+            ["budget", "check", "--monthly", "0"],
+            ["budget", "check", "--monthly", "-10"],
+            ["budget", "check", "--monthly=inf"],
+            ["budget", "check", "--daily", "nan"],
+            ["budget", "check", "--warn", "0"],
+            ["budget", "check", "--warn", "101"],
+            ["budget", "check", "--warn", "75.5"],
+            ["budget", "check", "--fail-on", "never"],
+            ["budget", "check", "--format", "yaml"],
+            ["budget", "check", "--json", "--format", "term"],
+            ["budget", "check", "--json", "--format", "github-summary"],
+            ["budget", "check", "--timezone", "Not/A_Zone"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv):
+                code, out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected 2 for {argv}, got {code}")
+                self.assertEqual("", out)
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+
+        # Chinese conflict error.
+        code, out, err = _run_cli(["budget", "check", "--json", "--format", "term", "--lang", "zh"])
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("参数错误：", err)
+        self.assertIn("--json", err)
+
+        # Matching --json and --format json is accepted.
+        code, out, err = _run_cli(["budget", "check", "--demo", "--json", "--format", "json"])
+        self.assertEqual(0, code, err)
+        self.assertEqual("check", json.loads(out)["action"])
+
+        # CollectionIncompleteError -> exit 2.
+        with (
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], False)),
+            mock.patch("tokens_cli.readers.read_all",
+                       side_effect=readers.CollectionIncompleteError("claude", "json_number_limit")),
+        ):
+            code, out, err = _run_cli(["budget", "check", "--monthly", "100"])
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertEqual(1, len([ln for ln in err.splitlines() if ln.strip()]))
+
+    def test_ephemeral_overrides_never_write_or_modify_budget_config(self):
+        model, rate = self._pick_priced_model()
+        records = [_make_record("2026-12-10", model, 1_000_000)]
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+        self.assertFalse(cfg_path.exists())
+
+        # Absent config remains absent after check with overrides.
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(float(rate) * 2.0), "--warn", "75", "--json"],
+            records,
+        )
+        self.assertEqual(0, code, err)
+        self.assertFalse(cfg_path.exists())
+        data = json.loads(out)
+        self.assertEqual({"monthly_usd": float(rate) * 2.0, "warn_percent": 75},
+                         data["ephemeral_overrides"])
+
+        # Existing config stays byte-for-byte identical when overridden.
+        budget_cli.update_budget(
+            monthly_usd=100.0,
+            daily_usd=10.0,
+            warn_percent=80,
+            cache_dir=self.cache_dir,
+        )
+        before_bytes = cfg_path.read_bytes()
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", str(float(rate) * 0.5), "--json"],
+            records,
+        )
+        self.assertEqual(11, code, err)
+        self.assertEqual(before_bytes, cfg_path.read_bytes())
+        data = json.loads(out)
+        self.assertEqual(float(rate) * 0.5, data["limits"]["monthly_usd"])
+        self.assertEqual(10.0, data["limits"]["daily_usd"])
+        self.assertEqual(80, data["limits"]["warn_percent"])
+        self.assertEqual({"monthly_usd": float(rate) * 0.5}, data["ephemeral_overrides"])
+
+    def test_demo_formats_bilingual_and_never_reads_logs_or_config(self):
+        with (
+            mock.patch.object(budget_cli, "load_budget",
+                              side_effect=AssertionError("demo must not read config")),
+            mock.patch.object(budget_cli, "save_budget",
+                              side_effect=AssertionError("demo must not write config")),
+            mock.patch("tokens_cli.readers.read_all",
+                       side_effect=AssertionError("demo must not read logs")),
+        ):
+            # JSON schema contract.
+            code, out, err = _run_cli(["budget", "check", "--demo", "--json"])
+            self.assertEqual(0, code, err)
+            data = json.loads(out)
+            self.assertEqual(1, data["schema"])
+            self.assertEqual("check", data["action"])
+            self.assertEqual("warn", data["status"])
+            self.assertEqual(0, data["exit_code"])
+            self.assertEqual("over", data["fail_on"])
+            self.assertEqual(["monthly_warn"], data["reasons"])
+            self.assertTrue(data["demo"])
+            self.assertEqual({}, data["ephemeral_overrides"])
+            for key in ("limits", "spend", "projected_month_usd", "unpriced_tokens"):
+                self.assertIn(key, data)
+            self.assertEqual(125_000, data["unpriced_tokens"])
+            self.assertNotIn("config_path", data)
+
+            # Demo with ephemeral override triggers exit 11.
+            code, out, err = _run_cli(["budget", "check", "--demo", "--monthly", "50", "--json"])
+            self.assertEqual(11, code, err)
+            over_data = json.loads(out)
+            self.assertEqual("over", over_data["status"])
+            self.assertEqual({"monthly_usd": 50.0}, over_data["ephemeral_overrides"])
+
+            # Term EN & ZH.
+            code, term_en, err = _run_cli(["budget", "check", "--demo", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            self.assertIn("WARN", term_en)
+            self.assertIn("[Demo]", term_en)
+            self.assertIn("125,000", term_en)
+            self.assertIn("Projected month-end", term_en)
+
+            code, term_zh, err = _run_cli(["budget", "check", "--demo", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            self.assertIn("WARN", term_zh)
+            self.assertIn("[示例]", term_zh)
+            self.assertIn("125,000", term_zh)
+            self.assertIn("预计月末", term_zh)
+
+            # GitHub Summary EN & ZH.
+            code, gh_en, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            self.assertTrue(gh_en.startswith("### tokens budget check — WARN [Demo]"))
+            self.assertIn("| Monthly (", gh_en)
+            self.assertIn("84.5%", gh_en)
+            self.assertIn("125,000", gh_en)
+
+            code, gh_zh, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            self.assertTrue(gh_zh.startswith("### tokens budget check — WARN [示例]"))
+            self.assertIn("| 本月（", gh_zh)
+            self.assertIn("125,000", gh_zh)
+
+    def test_privacy_canary_no_paths_sessions_or_prompts(self):
+        model, rate = self._pick_priced_model()
+        safe_limit = max(100.0, float(rate) * 5.0)
+        budget_cli.update_budget(monthly_usd=safe_limit, daily_usd=safe_limit, cache_dir=self.cache_dir)
+        secret_session = "sess-canary-9f8e7d6c5b"
+        secret_prompt = "TOP_SECRET_PROMPT_DO_NOT_LEAK"
+        rec = _make_record("2026-12-10", model, 1_000_000)
+        rec["session_id"] = secret_session
+        rec["prompt"] = secret_prompt
+
+        for fmt in ("term", "json", "github-summary"):
+            code, out, err, _ = self._run_check_with_records(
+                ["budget", "check", "--format", fmt],
+                [rec],
+            )
+            self.assertEqual(0, code, err)
+            for canary in (self.cache_dir, budget_cli.CACHE_NAME, secret_session, secret_prompt):
+                self.assertNotIn(canary, out, f"leaked {canary!r} in format={fmt}")
+
+    def test_unpriced_only_honesty(self):
+        records = [_make_record("2026-12-10", "unknown-unpriced-only-model", 750_000)]
+        for fmt in ("term", "github-summary"):
+            code, out, err, _ = self._run_check_with_records(
+                ["budget", "check", "--monthly", "100", "--format", fmt],
+                records,
+            )
+            self.assertEqual(0, code, err)
+            self.assertIn("750,000", out)
+            self.assertIn("excluded from USD totals", out)
+
+        code, out, err, _ = self._run_check_with_records(
+            ["budget", "check", "--monthly", "100", "--json"],
+            records,
+        )
+        self.assertEqual(0, code, err)
+        data = json.loads(out)
+        self.assertEqual(0.0, data["spend"]["month_usd"])
+        self.assertEqual(750_000, data["unpriced_tokens"])
+
+    def test_dual_timezone_month_boundary(self):
+        model, rate = self._pick_priced_model()
+        unit = float(rate)
+        # 2026-11-30T22:00:00Z is 2026-11-30 in UTC, 2026-12-01 in Asia/Shanghai.
+        instant = datetime(2026, 11, 30, 22, 0, tzinfo=timezone.utc)
+        nov_records = [_make_record("2026-11-30", model, 2_000_000)]
+        dec_records = [_make_record("2026-12-01", model, 1_000_000)]
+
+        prev_tz = config.timezone_name()
+        self.addCleanup(lambda: config.set_timezone(prev_tz))
+
+        code_utc, out_utc, err_utc, _ = self._run_check_with_records(
+            ["budget", "check", "--timezone", "UTC", "--monthly", str(unit * 1.5), "--json"],
+            nov_records,
+            fixed_now=instant,
+        )
+        self.assertEqual(11, code_utc, err_utc)
+        d_utc = json.loads(out_utc)
+        self.assertEqual("2026-11", d_utc["month"])
+        self.assertEqual("2026-11-30", d_utc["today"])
+        self.assertEqual(30, d_utc["days_in_month"])
+
+        code_sh, out_sh, err_sh, _ = self._run_check_with_records(
+            ["budget", "check", "--timezone", "Asia/Shanghai", "--monthly", str(unit * 1.5), "--json"],
+            dec_records,
+            fixed_now=instant,
+        )
+        self.assertEqual(0, code_sh, err_sh)
+        d_sh = json.loads(out_sh)
+        self.assertEqual("2026-12", d_sh["month"])
+        self.assertEqual("2026-12-01", d_sh["today"])
+        self.assertEqual(31, d_sh["days_in_month"])
+
+    def test_help_and_isolated_subprocess_read_only(self):
+        code, out_en, err = _run_cli(["budget", "check", "--help"])
+        self.assertEqual(0, code, err)
+        self.assertIn("--fail-on", out_en)
+        self.assertIn("github-summary", out_en)
+
+        code, out_zh, err = _run_cli(["budget", "check", "--help", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("失败策略", out_zh)
+
+        with tempfile.TemporaryDirectory(prefix="tokens-budget-check-e2e-") as tmp:
+            cache_dir = Path(tmp) / ".cache"
+            env = os.environ.copy()
+            env.update(
+                HOME=tmp,
+                USERPROFILE=tmp,
+                XDG_CACHE_HOME=str(cache_dir),
+                LOCALAPPDATA=str(cache_dir),
+                PYTHONPATH=str(SRC),
+                TOKENS_OFFLINE="1",
+            )
+            cmd = [sys.executable, "-m", "tokens_cli.cli"]
+            p_demo = subprocess.run(
+                [*cmd, "budget", "check", "--demo", "--format", "github-summary"],
+                env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(0, p_demo.returncode, p_demo.stderr)
+            self.assertIn("### tokens budget check — WARN [Demo]", p_demo.stdout)
+            self.assertFalse(cache_dir.exists())
+
+            p_ephem = subprocess.run(
+                [*cmd, "budget", "check", "--monthly", "150", "--json"],
+                env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(0, p_ephem.returncode, p_ephem.stderr)
+            self.assertEqual("ok", json.loads(p_ephem.stdout)["status"])
+            self.assertFalse(cache_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
