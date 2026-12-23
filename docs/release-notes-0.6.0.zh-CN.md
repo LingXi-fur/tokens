@@ -1,6 +1,6 @@
 # tokens 0.6.0 发布说明（草案）
 
-> **草案说明：** 目标版本 `v0.6.0`。本文汇总已合入 `helium/v051-next` 的变更（`#144`–`#150`）以及计划纳入 `v0.6.0` 正式版的配套项（`#151`–`#152`），在 `v0.6.0` 正式打标前仍可能修订。
+> **草案说明：** 目标版本 `v0.6.0`。本文汇总已集成至 `helium/v051-next` 的变更（`#144`–`#156`），在 `v0.6.0` 正式打标前仍可能修订。
 
 `tokens` 0.6.0 聚焦于**可公开分享的隐私安全视觉产物**、**更广泛的编辑器与 MCP 生态接入**、**分发打包就绪度**以及**克制精致的 Apple 液态玻璃 Bento 看板界面**，全程保持本地零联网扫描。
 
@@ -14,8 +14,11 @@
 - **`tokens mcp` v2（扩展至 6 个严格只读工具）。** 新增 `tokens_budget_status` 与 `tokens_period_diff`，全程不写缓存、隐藏 `config_path`，并支持 `anonymize` 模型假名化（`#147`）。
 - **可逆一键注册 MCP（`tokens setup mcp-claude | mcp-cursor`）。** 安全管理 Claude Code 与 Cursor 配置中的 `mcpServers.tokens`，保留兄弟服务与顶层键、创建 `0600` 时间戳备份、拒绝冲突覆盖，且 `--dry-run` 仅 diff `mcpServers.tokens` 不泄露敏感键（`#148`）。
 - **本地隐私安全编码回顾（`tokens wrapped`）。** 支持 `week` / `month` / `year` / `all` 四个窗口与终端表格、GFM Markdown、`1200×630` Bento SVG 及稳定 JSON 四种输出，绝不读取提示词、仓库名、路径或会话 ID（`#149`）。
-- **克制精致的 Apple 液态玻璃看板 UI（`#150` + `#151`）。** 包含底部浮动液态玻璃坞、`⌘K` / `Ctrl+K` 命令面板、KPI 滚动过渡与同步边缘光束、三材质 3D 倾斜 2× Retina 分享卡（`液态玻璃` / `钛金属` / `极简墨`），以及计划中的第二阶段光学打磨（`#151`：发光额度环、指针边缘高光与工具聚焦压暗），全面支持减少动效与减少透明度降级。
-- **`tokens doctor` 生态健康检查（`#152`，计划纳入 `v0.6.0`）。** 纯只读、零联网、零敏感信息泄露地检查本地预算配置、Claude Code / Cursor MCP 注册状态与 Cline 家族多编辑器目录数量。
+- **克制精致的 Apple 液态玻璃看板 UI（`#150` + `#151`）。** 包含底部浮动液态玻璃坞、`⌘K` / `Ctrl+K` 命令面板、KPI 滚动过渡与同步边缘光束、三材质 3D 倾斜 2× Retina 分享卡（`液态玻璃` / `钛金属` / `极简墨`），以及第二阶段光学打磨（`#151`：发光额度环、指针边缘高光与工具聚焦压暗），全面支持减少动效与减少透明度降级。
+- **`tokens doctor` 生态健康检查（`#152`）。** 纯只读、零联网、零敏感信息泄露地检查本地预算配置、Claude Code / Cursor MCP 注册状态与 Cline 家族多编辑器目录数量。
+- **Shell Tab 自动补全（`tokens completion bash|zsh|fish`，`#154`）。** 零依赖直接向 stdout 输出补全脚本，覆盖全部顶层命令、嵌套子操作、参数与可选值。
+- **离线模型成本模拟器（`tokens compare`，`#155`）。** 将真实本地 `input` / `output` / `cache_read` / `cache_write` / `reasoning` token 负载按官方参考价及本地缓存价目表回放到候选模型，诚实标注 `部分估算` 覆盖度。
+- **多格式数据导出（`tokens export --format csv|json|jsonl|md`，`#156`）。** 在 RFC 4180 CSV 与无 BOM JSON Lines 基础上新增结构化 JSON 信封与转义规范的 GFM Markdown 表格（兼容原有 `--csv` / `--jsonl`）。
 
 ## 新增功能详情
 
@@ -75,26 +78,40 @@
 - **`⌘K` / `Ctrl+K` 命令面板（`#tk-cmdk-modal`，`#150`）：** 中英文模糊搜索范围、主题、语言、2× PNG 分享卡、设置单价、拉取公开价目表（仅实时模式）、复制 `tokens mcp` 配置、切换 Token 山境、打开深度分析、工具筛选及模型单价跳转（自动预填搜索框）。支持 `↑`/`↓`/`Enter`/`Esc` 键盘导航、焦点陷阱与关闭后焦点恢复。
 - **KPI 滚动过渡与同步边缘光束（`#150`）：** 总 Token 使用 `220ms` `tabular-nums` 垂直滚动过渡；主卡片旋转边缘光束仅在拉取公开价目表或实时 `syncing` / `scanning` / `prepare` 状态下开启。
 - **三材质全息 3D 倾斜 2× Retina 分享卡（`#150`）：** `#bento-share-modal` 新增 `液态玻璃`（默认，外角与深/浅背景一致）、`钛金属`（拉丝金属渐变与精细横纹）与 `极简墨`（高对比单色编辑风格），均支持深色与浅色外观，纯本地导出 `1200×630` 逻辑（`2400×1260` 像素）PNG，零路径/提示词/会话 ID。指针 3D 倾斜（最大 `±5°`）与高光在极简墨和减少动效模式下禁用。
-- **第二阶段光学打磨（`#151`，计划纳入 `v0.6.0`）：** Apple Watch 质感发光额度环（仅对活跃官方环施加柔和微光：正常偏蓝、`≥80%` 偏琥珀，过期灰环与空轨道绝不发光）、悬停卡片时的超微弱 `1px` 指针边缘高光（触控端与减少动效下禁用），以及工具聚焦压暗。
+- **第二阶段光学打磨（`#151`）：** Apple Watch 质感发光额度环（仅对活跃官方环施加柔和微光：正常偏蓝、`≥80%` 偏琥珀，过期灰环与空轨道绝不发光）、悬停卡片时的超微弱 `1px` 指针边缘高光（触控端与减少动效下禁用），以及工具聚焦压暗。
 - **零 CDN 与无障碍降级：** 全面支持 `prefers-reduced-motion`（停用动画、倾斜、高光与光束）与 `prefers-reduced-transparency` / `forced-colors`（退回不透明纯色表面并移除 `backdrop-filter`）。
 
-### `tokens doctor` 生态健康检查（`#152`，计划纳入 `v0.6.0`）
+### `tokens doctor` 生态健康检查（`#152`）
 
 - **纯只读、零联网、零敏感信息泄露检查**，以向后兼容的新增字段扩展 `tokens doctor` 与 `tokens doctor --json`：
   - **`budget`：** 只读检查 `budget-v1.json`，报告已配置上限或损坏状态，并输出中英文一行摘要。
   - **`mcp_integrations`：** 只读检查 Claude Code 与 Cursor MCP 配置文件，仅报告状态（`configured`、`external`、`not_configured`、`invalid_json`），绝不输出兄弟服务名、`env` 密钥、请求头或令牌。
   - **`cline_editors`：** 汇总 5 个支持编辑器 × 3 个扩展的现存任务根目录计数，不泄露本机原始路径。
 
+### Shell Tab 自动补全（`#154`）
+
+- **`tokens completion {bash,zsh,fish}`：** 零依赖、不扫描日志、零联网，直接向 `stdout` 输出规范的补全脚本（支持 `--lang {en,zh}` 帮助与单行退出码 `2` 错误信息）。覆盖全部顶层命令（含 `compare`）、嵌套子操作（`setup`、`pricing`、`budget`、`service`、`completion`）、参数及命令级可选值（含 `export --format csv|json|jsonl|md`）。
+
+### 离线模型成本模拟器（`#155`）
+
+- **`tokens compare`：** 在严格只读、零联网前提下，将你的真实本地负载（`input`、`output`、`cache_read`、`cache_write`、`reasoning`）回放到候选模型进行成本对比。
+- **参数：** `--period {day,week,month,all}`（默认 `week`）、`--models M1,M2,...`（可重复；默认使用覆盖 Anthropic、OpenAI、Google、DeepSeek 与 Z.AI 的精选 9 模型组合）、可重复 `--source SOURCE`、`--format {term,md,json}`（默认 `term`）、`--demo`（确定性示例负载，不扫日志）、`--lang {en,zh}`、`--timezone ZONE`、`--no-cache`。
+- **诚实定价：** 当某个候选模型缺少非零负载项的费率时，标记 `complete: false`、列出 `missing_parts` 并显示 `部分估算（...）` / `partial (...)`，绝不假装 `$0`；未收录模型标记 `known: false` 并排在最后。
+
+### 多格式导出（`#156`）
+
+- **`tokens export --format {csv,json,jsonl,md}`：** 在 RFC 4180 CSV（`csv`，默认带 UTF-8 BOM，`--no-bom` 可省略）与无 BOM JSON Lines（`jsonl`）之外，新增结构化 JSON 信封（`json`：含 `schema`、`kind`、`columns`、`rows`）以及中英文转义规范的 GFM Markdown 表格（`md`：转义管道符、反引号、反斜杠与换行；`sessions` 省略 `project_path`）。
+- **兼容说明：** 保留 `--csv` 与 `--jsonl` 参数；将 `--format` 与 `--csv` 或 `--jsonl` 混用时退出码为 `2`。
+
 ## 升级说明
 
-- **`#144`–`#150` 预计无破坏性 CLI 参数变更或缓存版本提升**；`v0.5.0` 的全部 4 个 MCP 工具名保持向后兼容。
+- **`#144`–`#156` 无破坏性 CLI 参数变更或缓存版本提升**；`v0.5.0` 的全部 4 个 MCP 工具名与 `export --csv`/`--jsonl` 保持向后兼容。
 - **升级后请重启 `tokens serve`**，以启用新的液态玻璃界面资源与扩展后的 Cline 家族自动发现。
 - **新增可选环境变量：** `TOKENS_CLINE_DIR`（现覆盖全部 15 个 Cline 家族根目录）、`TOKENS_CLAUDE_MCP_CONFIG`、`CLAUDE_CONFIG_DIR`、`TOKENS_CURSOR_MCP_CONFIG`。
 - **版本号说明：** 预集成阶段 `pyproject.toml` 仍保留当前版本，待 `v0.6.0` 正式发版时统一更新。
 
 ## 已知限制
 
-- **草案状态：** `#151`（液态玻璃第二阶段）与 `#152`（`tokens doctor` 生态健康检查）为计划纳入 `v0.6.0` 正式版的配套项，最终行为以正式版发布说明为准。
 - **Kilo Code / Cline / Roo Code 额度与 `cwd`：** 三者均不在本地保存订阅额度快照，也不保证提供会话级 `cwd`；`tokens quota` 如实报告 `no_local_quota_signal`，`cwd` 留空。
 - **`tokens mcp` 按设计保持严格只读：** 不会刷新价目表、调用 `agy usage` 或写入记录缓存（`use_cache=False`）。
 - **`tokens badge` 与 `tokens wrapped` 中的参考价格为估算值：** 待定价模型继续明确标注为待定价，不会按 `$0.00` 猜测。

@@ -34,12 +34,13 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("mcp", "Run the read-only stdio MCP server"),
     ("digest", "Print a short pasteable Markdown usage digest"),
     ("top", "Rank sessions by token usage and estimated cost"),
-    ("export", "Export aggregated records as CSV or JSON Lines"),
+    ("export", "Export aggregated records as CSV, JSON, JSONL, or Markdown"),
     ("card", "Generate a shareable anonymized 1200x630 SVG card"),
     ("diff", "Compare current period usage against the prior period"),
     ("badge", "Generate a Shields.io-style local SVG badge"),
     ("wrapped", "Build a privacy-safe recap in term, md, svg, or json"),
     ("completion", "Generate bash, zsh, or fish shell tab completions"),
+    ("compare", "Simulate exact workload cost across candidate models"),
 )
 
 # Nested sub-actions for commands with a second positional verb.
@@ -156,9 +157,11 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
 # Per-command choice overrides where a flag has narrower choices.
 COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "pricing": {"source": PRICING_SOURCES},
+    "export": {"format": ("csv", "json", "jsonl", "md")},
     "diff": {"period": ("day", "week", "month")},
     "badge": {"period": ("day", "week", "month", "all")},
     "wrapped": {"period": ("week", "month", "year", "all"), "format": ("term", "md", "svg", "json")},
+    "compare": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
     "line": {"format": ()},
 }
 
@@ -216,7 +219,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "top": ("--since", "--until", "--source", "--anonymize", "--json", "--limit", "--timezone", "--lang", "--no-cache", "--help"),
     "export": (
         "--since", "--until", "--source", "--anonymize", "--output",
-        "--kind", "--csv", "--jsonl", "--no-bom", "--timezone", "--lang", "--no-cache", "--help",
+        "--kind", "--format", "--csv", "--jsonl", "--no-bom", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "card": ("--since", "--until", "--source", "--output", "--theme", "--lang", "--demo", "--timezone", "--no-cache", "--help"),
     "diff": ("--period", "--source", "--markdown", "--json", "--anonymize", "--lang", "--timezone", "--no-cache", "--help"),
@@ -229,6 +232,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--anonymize", "--output", "--lang", "--timezone", "--no-cache", "--help",
     ),
     "completion": ("--lang", "--help"),
+    "compare": (
+        "--period", "--models", "--source", "--format", "--demo",
+        "--lang", "--timezone", "--no-cache", "--help",
+    ),
 }
 
 _TOP_LEVEL_FLAGS: tuple[str, ...] = tuple(FLAG_DEFS.keys())

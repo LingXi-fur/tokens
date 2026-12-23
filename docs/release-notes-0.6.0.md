@@ -1,6 +1,6 @@
 # tokens 0.6.0 Release Notes (Draft)
 
-> **Draft notice:** Target release `v0.6.0`. This document tracks changes landing on `helium/v051-next` (`#144`–`#150`) alongside companion `v0.6.0` items currently in integration (`#151`–`#152`), and may be revised before the final `v0.6.0` tag.
+> **Draft notice:** Target release `v0.6.0`. This document tracks changes integrated on `helium/v051-next` (`#144`–`#156`), and may be revised before the final `v0.6.0` tag.
 
 `tokens` 0.6.0 focuses on **shareable privacy-safe visuals**, **broader editor and MCP integrations**, **packaging readiness**, and a **restrained Apple Liquid Glass UI** for the Bento dashboard—while keeping all log scanning strictly local and zero-network.
 
@@ -15,7 +15,10 @@
 - **Reversible MCP registration (`tokens setup mcp-claude | mcp-cursor`).** Safely adds or removes `mcpServers.tokens` in Claude Code and Cursor configs with `0600` timestamped backups, sibling-server preservation, conflict guards, and secret-safe `--dry-run` diffs (`#148`).
 - **Local privacy-safe coding recap (`tokens wrapped`).** Renders period recaps (`week`, `month`, `year`, `all`) in terminal tables, GFM Markdown, `1200×630` Bento SVG, and stable JSON—never reading prompts, repo names, paths, or session IDs (`#149`).
 - **Restrained Apple Liquid Glass dashboard UI (`#150` + `#151`).** Floating Liquid Glass Dock, `⌘K` / `Ctrl+K` Command Palette, rolling KPI & active-sync border beam, 3-skin 3D tilt 2× Retina PNG share card (`Glass`, `Titanium`, `Ink`), plus Phase 2 optical refinements (`#151`: luminous quota rings, pointer specular edge glow, and tool focus dimming), with full reduced-motion and reduced-transparency fallbacks.
-- **Ecosystem health checks in `tokens doctor` (`#152`, planned in `v0.6.0`).** Read-only, zero-secret checks for local budget configuration, Claude Code / Cursor MCP registration status, and Cline-family multi-editor root counts.
+- **Ecosystem health checks in `tokens doctor` (`#152`).** Read-only, zero-secret checks for local budget configuration, Claude Code / Cursor MCP registration status, and Cline-family multi-editor root counts.
+- **Shell tab completion (`tokens completion bash|zsh|fish`, `#154`).** Zero-dependency completion scripts emitted directly to stdout covering all top-level commands, nested sub-actions, flags, and choice values.
+- **Offline model cost simulator (`tokens compare`, `#155`).** Replays exact local `input` / `output` / `cache_read` / `cache_write` / `reasoning` token workloads across candidate models using official reference rates plus cached catalog fallback, with honest `partial` coverage flags.
+- **Expanded data exports (`tokens export --format csv|json|jsonl|md`, `#156`).** Adds structured JSON envelopes and escaped GFM Markdown tables alongside RFC 4180 CSV and zero-BOM JSON Lines (keeping `--csv` / `--jsonl` aliases).
 
 ## What's New
 
@@ -75,26 +78,40 @@
 - **`⌘K` / `Ctrl+K` Command Palette (`#tk-cmdk-modal`, `#150`):** Fuzzy search across ranges, theme, language, 2× PNG Share Card, Set Prices, public price fetch (live mode only), `tokens mcp` JSON config copy, Token Mountain toggle, Deep Analysis, tool filters, and model price lookup (pre-fills the Set Prices search box). Full keyboard navigation (`↑`/`↓`/`Enter`/`Esc`), focus trap, and focus restoration.
 - **Rolling KPI & Active-Sync Border Beam (`#150`):** Smooth `220ms` `tabular-nums` vertical roll on Total Tokens and a subtle hero border beam displayed only during public price fetches or live `syncing` / `scanning` / `prepare` states.
 - **3-Skin Holographic 3D Tilt 2× Retina Share Card (`#150`):** Adds `Glass` (default, backdrop-matched outer corners), `Titanium` (brushed metallic gradient + subtle grain), and `Ink` (high-contrast monochrome editorial) skins in both Dark and Light modes inside `#bento-share-modal`, exporting `1200×630` logical (`2400×1260` px) PNGs with zero paths/prompts/session IDs. Pointer tilt (up to `±5°`) and specular sheen are disabled on Ink and under `prefers-reduced-motion`.
-- **Phase 2 optical polish (`#151`, targeted for `v0.6.0`):** Apple Watch-grade luminous quota rings (subtle glow on active official rings only—cool blue healthy, warm amber `≥80%`, never on expired gray rings or empty tracks), ultra-subtle pointer-tracked `1px` specular card border sheen (disabled on touch/coarse pointers and reduced motion), and sibling tool focus dimming.
+- **Phase 2 optical polish (`#151`):** Apple Watch-grade luminous quota rings (subtle glow on active official rings only—cool blue healthy, warm amber `≥80%`, never on expired gray rings or empty tracks), ultra-subtle pointer-tracked `1px` specular card border sheen (disabled on touch/coarse pointers and reduced motion), and sibling tool focus dimming.
 - **Zero-CDN & accessibility fallbacks:** Automatic fallbacks for `prefers-reduced-motion` (disables animations, tilt, sheen, and beam) and `prefers-reduced-transparency` / `forced-colors` (switches glass surfaces to solid opaque fills without `backdrop-filter`).
 
-### Ecosystem Health Checks in `tokens doctor` (`#152`, planned in `v0.6.0`)
+### Ecosystem Health Checks in `tokens doctor` (`#152`)
 
 - **Strictly read-only, zero-network, zero-secret-leakage checks** extending `tokens doctor` and `tokens doctor --json` (additive keys only):
   - **`budget`:** Reads `budget-v1.json` read-only and reports configured limits (or invalid JSON state) with a localized EN/ZH summary line.
   - **`mcp_integrations`:** Checks Claude Code and Cursor MCP registration paths read-only and reports per-client status only (`configured`, `external`, `not_configured`, `invalid_json`)—never exposing sibling server names, `env` secrets, headers, or tokens.
   - **`cline_editors`:** Summarizes existing task root counts across the 5 supported editors × 3 extensions without leaking raw local home paths.
 
+### Shell Tab Completion (`#154`)
+
+- **`tokens completion {bash,zsh,fish}`:** Zero-dependency, zero-log-scan, zero-network generator printing idiomatic completion scripts directly to `stdout` (with localized `--lang {en,zh}` help and single-line exit-2 errors). Covers all top-level commands (including `compare`), nested verbs (`setup`, `pricing`, `budget`, `service`, `completion`), flags, and narrow per-command choice values (including `export --format csv|json|jsonl|md`).
+
+### Offline Model Cost Simulator (`#155`)
+
+- **`tokens compare`:** Replays exact local workload counts (`input`, `output`, `cache_read`, `cache_write`, `reasoning`) across candidate models strictly offline and read-only.
+- **Flags:** `--period {day,week,month,all}` (default `week`), `--models M1,M2,...` (repeatable; defaults to a curated 9-model benchmark basket across Anthropic, OpenAI, Google, DeepSeek, and Z.AI), repeatable `--source SOURCE`, `--format {term,md,json}` (default `term`), `--demo` (deterministic sample workload, zero log scan), `--lang {en,zh}`, `--timezone ZONE`, `--no-cache`.
+- **Pricing honesty:** Missing vendor rate slots for non-zero workload buckets set `complete: false`, list `missing_parts`, and display `partial (...)` / `部分估算（...）` rather than assuming `$0`. Unknown models report `known: false` and sort last.
+
+### Multi-Format Export (`#156`)
+
+- **`tokens export --format {csv,json,jsonl,md}`:** Extends `tokens export` with structured JSON envelopes (`json`: `schema`, `kind`, `columns`, `rows`) and localized escaped GFM Markdown tables (`md`: escapes pipes, backticks, backslashes, and line breaks; `sessions` omits `project_path`), while keeping RFC 4180 CSV (`csv`, default with UTF-8 BOM unless `--no-bom`) and zero-BOM JSON Lines (`jsonl`).
+- **Legacy compatibility:** `--csv` and `--jsonl` remain supported; combining `--format` with `--csv` or `--jsonl` exits with status `2`.
+
 ## Upgrade Notes
 
-- **No breaking CLI flags or cache-version bumps expected** for `#144`–`#150`; existing `v0.5.0` MCP tool names remain backward-compatible.
+- **No breaking CLI flags or cache-version bumps** across `#144`–`#156`; existing `v0.5.0` MCP tool names and `export --csv`/`--jsonl` flags remain backward-compatible.
 - **Restart `tokens serve`** after upgrading so the live dashboard serves the updated Liquid Glass assets and expanded Cline-family discovery.
 - **New optional environment variables:** `TOKENS_CLINE_DIR` (now overrides all 15 Cline-family roots), `TOKENS_CLAUDE_MCP_CONFIG`, `CLAUDE_CONFIG_DIR`, `TOKENS_CURSOR_MCP_CONFIG`.
 - **Version metadata:** `pyproject.toml` remains at its pre-release version on the integration branch until the final `v0.6.0` release cut.
 
 ## Known Limitations
 
-- **Draft status:** `#151` (Liquid Glass Phase 2) and `#152` (`tokens doctor` ecosystem health checks) are planned companion items targeted for the final `v0.6.0` release; verify final behavior against the tagged release notes.
 - **Kilo Code / Cline / Roo Code quota & `cwd`:** None of these extensions persist subscription quota snapshots locally or guarantee an inline `cwd`; `tokens quota` reports `no_local_quota_signal` and `cwd` remains empty.
 - **`tokens mcp` remains read-only by design:** Cannot refresh pricing catalogs, invoke `agy usage`, or write reader caches (`use_cache=False`).
 - **`tokens badge` and `tokens wrapped` reference prices are non-binding estimates:** Unpriced models remain explicitly unpriced rather than being guessed as `$0.00`.
