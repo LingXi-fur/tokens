@@ -12,7 +12,7 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped", "completion"]
+            "diff", "badge", "wrapped", "completion", "compare"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -20,6 +20,7 @@ _LAZY_MODULES = {
     "budget_cli": ".budget_cli",
     "card": ".card",
     "completion_cli": ".completion_cli",
+    "compare_cli": ".compare_cli",
     "config": ".config",
     "demo": ".demo",
     "diff_cli": ".diff_cli",
@@ -378,6 +379,11 @@ def _is_wrapped_argv(raw_argv):
 def _is_completion_argv(raw_argv):
     """Return True when argv invokes the `tokens completion` subcommand."""
     return _first_positional(raw_argv) == "completion"
+
+
+def _is_compare_argv(raw_argv):
+    """Return True when argv invokes the `tokens compare` subcommand."""
+    return _first_positional(raw_argv) == "compare"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1147,6 +1153,9 @@ def main(argv=None):
     if _is_completion_argv(raw_argv):
         completion_module = globals().get("completion_cli") or __getattr__("completion_cli")
         return completion_module.run_cli(raw_argv)
+    if _is_compare_argv(raw_argv):
+        compare_module = globals().get("compare_cli") or __getattr__("compare_cli")
+        return compare_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1196,6 +1205,8 @@ def main(argv=None):
         return wrapped_cli.run_cli(raw_argv)
     if args.range == "completion":
         return completion_cli.run_cli(raw_argv)
+    if args.range == "compare":
+        return compare_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
