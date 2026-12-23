@@ -143,6 +143,10 @@
     liveEl.textContent = en
       ? `${d.date}: ${primary}${secPart}, ${fmtInt(d.calls)} calls`
       : `${d.date}：${primary}${secPart}，${fmtInt(d.calls)} 次调用`;
+    const leader = document.getElementById('day-leader');
+    if (leader && !leader.hidden) liveEl.textContent += ' · ' + leader.innerText.replace(/\s+/g, ' ');
+    const delta = document.getElementById('day-delta');
+    if (!isMountainActive() && delta?.textContent) liveEl.textContent += ' · ' + delta.textContent;
   }
 
   function syncMountainControlsUI() {
@@ -490,6 +494,14 @@
         dBucket.out += out;
         dBucket.cw += cw;
         if (rowPriced) dBucket.costScaled += rowScaled;
+        if (!dBucket.byTool) dBucket.byTool = new Map();
+        let contribution = dBucket.byTool.get(m.source);
+        if (!contribution) {
+          contribution = { id: m.source, name: sourceLabel(m.source), tokens: 0, costScaled: 0n };
+          dBucket.byTool.set(m.source, contribution);
+        }
+        contribution.tokens += reported;
+        if (rowPriced) contribution.costScaled += rowScaled;
 
         let tBucket = toolMap.get(m.source);
         if (!tBucket) {
@@ -602,7 +614,8 @@
       return b;
     });
 
-    const hasPricedCost = totalCostScaled > 0n;
+    // A verified free-only window is zero. Unknown usage cannot be called free.
+    const hasPricedCost = totalCostScaled > 0n || (pricedModelCount > 0 && costView.fullEstimate === true);
     const tools = [...toolMap.values()]
       .filter(t => t.tokens > 0 || t.costScaled > 0n)
       .map(t => { t.cost = Number(t.costScaled) / 1e12; return t; })
@@ -729,10 +742,108 @@
     allToolsAgg = aggregateWindow(currDays, null, bentoState.showInactive);
   }
 
+  function leadingTool(items, money, dailyTotal) {
+    if (!Array.isArray(items) || items.length === 0) return null;
+    let total = 0n;
+    let max = 0n;
+    let leader = null;
+    let tied = false;
+
+    for (const item of items) {
+      const v = money
+        ? (typeof item?.costScaled === 'bigint' && item.costScaled > 0n ? item.costScaled : 0n)
+        : (Number.isFinite(item?.tokens) && item.tokens > 0 ? BigInt(Math.trunc(item.tokens)) : 0n);
+      total += v;
+      if (v > max) {
+        max = v;
+        leader = item;
+        tied = false;
+      } else if (v === max && v > 0n) {
+        tied = true;
+      }
+    }
+
+    if (total === 0n || !leader || tied) return null;
+    if (typeof dailyTotal === 'bigint' && dailyTotal > total) total = dailyTotal;
+    const share = Number((max * 100n + total / 2n) / total);
+    return { name: leader.name, share };
+  }
+
+  function updateDayLeader(day, money) {
+    const panel = document.getElementById('day-leader');
+    if (!panel) return;
+    // Do not present a single filtered tool as the leading contributor.
+    const metrics = day && day.byTool && !bentoState.toolFilter ? [...day.byTool.values()] : [];
+    const winner = metrics.length > 1 ? leadingTool(metrics, money, money ? day.costScaled : BigInt(day.tokens)) : null;
+    panel.hidden = !winner;
+    if (!winner) return;
+    const en = isEn();
+    const prefix = money ? (en ? 'Priced spend' : '已定价花费') : (en ? 'Tokens' : 'Token');
+    document.getElementById('day-leader-label').textContent = prefix + (en ? ' · Top tool' : ' · 占比最高');
+    document.getElementById('day-leader-name').textContent = winner.name + ' ' + winner.share + '%';
+    panel.style.setProperty('--leader-share', winner.share + '%');
+  }
+
+  // Use exactly the chart's displayed days, including days with zero activity.
+  let statsCache;
+  function chartStats() {
+    const money = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    if (statsCache && statsCache.daily === currentAgg.daily && statsCache.money === money) return statsCache;
+    const values = currentAgg.daily.map(d => money ? d.cost : d.tokens);
+    const mean = values.reduce((a, b) => a + b, 0) / (values.length || 1);
+    const peak = values.filter(v => v > 0).length > 1 ? values.indexOf(Math.max(...values)) : -1;
+    statsCache = { daily: currentAgg.daily, money, values, mean, peak };
+    return statsCache;
+  }
+
+  const peakButton = document.getElementById('day-peak');
+  function updateDayInsight(idx) {
+    const strip = document.getElementById('day-insight');
+    if (!strip || !peakButton) return;
+    strip.hidden = isMountainActive();
+    if (strip.hidden) return;
+    const { money, values, mean, peak } = chartStats();
+    const en = isEn();
+    const partial = money && currentAgg.pendingModelCount > 0;
+    const avg = document.getElementById('day-mean');
+    const label = money ? (en ? 'Est. daily avg' : '估算日均') : (en ? 'Daily avg' : '日均');
+    const amount = mean || (money && values.length) ? (money ? fmtFloatCost(mean) : fmtTokensCompact(mean) + ' Token') : '—';
+    const fallback = !money && bentoState.metric === 'cost' && mean > 0;
+    avg.textContent = (fallback ? (en ? 'Showing tokens · ' : '改用 Token · ') : '') + label + ' ' + amount + (partial ? (en ? ' · priced only' : ' · 仅已定价') : '');
+    const delta = document.getElementById('day-delta');
+    const compare = peak >= 0 && idx !== null && values[idx] !== undefined;
+    const pct = compare ? Math.round((values[idx] / mean - 1) * 100) : 0;
+    const diff = (pct > 0 ? '+' : '') + pct + '%';
+    delta.textContent = compare ? (en ? diff + ' vs avg' : '较日均 ' + diff) : '';
+    const pinned = bentoState.lockedIdx !== null;
+    peakButton.hidden = !pinned && peak < 0;
+    peakButton.classList.toggle('is-reset', pinned);
+    const date = peak >= 0 ? currentAgg.daily[peak].date : '';
+    document.getElementById('day-action').textContent = pinned
+      ? (en ? 'Reset' : '返回总览')
+      : (en ? 'Peak ' : '峰值日 ') + (bentoState.range === 'all' ? date : date.slice(5));
+  }
+
+  function togglePeakDay() {
+    if (!currentAgg || isMountainActive()) return;
+    const next = bentoState.lockedIdx === null ? chartStats().peak : null;
+    if (next === -1) return;
+    bentoState.lockedIdx = next;
+    bentoState.hoverIdx = null;
+    updateHeroReadout(false);
+    announceChartDay(next);
+    drawBentoChart();
+  }
+  peakButton?.addEventListener('click', togglePeakDay);
+  document.querySelector('.bento-hero-card')?.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && bentoState.lockedIdx !== null) togglePeakDay();
+  });
+
   function updateHeroReadout(instant) {
     if (!currentAgg) return;
     const en = isEn();
     const idx = bentoState.hoverIdx !== null ? bentoState.hoverIdx : bentoState.lockedIdx;
+    updateDayInsight(idx);
     const activeDay = (idx !== null && currentAgg.daily[idx]) ? currentAgg.daily[idx] : null;
     const useCost = bentoState.metric === 'cost';
 
@@ -748,17 +859,18 @@
     const subEl = document.getElementById('bento-hero-subline');
 
     if (activeDay) {
+      const priced = useCost && currentAgg.hasPricedCost;
       if (titleEl) {
         titleEl.textContent = en
-          ? (useCost ? 'Daily Est. Spend' : 'Daily Tokens')
-          : (useCost ? '单日估算花费' : '单日总 Token');
+          ? (priced ? 'Daily Est. Spend' : 'Daily Tokens')
+          : (priced ? '单日估算花费' : '单日总 Token');
       }
       if (chipEl) {
         chipEl.hidden = false;
         chipEl.textContent = activeDay.date + (bentoState.lockedIdx !== null && bentoState.hoverIdx === null ? (en ? ' · Pinned' : ' · 已锁定') : '');
       }
-      const valStr = useCost
-        ? (currentAgg.hasPricedCost ? fmtScaledCost(activeDay.costScaled) : '—')
+      const valStr = priced
+        ? fmtScaledCost(activeDay.costScaled)
         : fmtTokensCompact(activeDay.tokens);
       renderDigitReel(valStr, instant);
       if (subEl) {
@@ -808,7 +920,6 @@
               (msg ? '<span class="pricing-action-status" data-kind="' + esc(st.kind) + '">' + esc(msg) + '</span>' : '');
             const btn = document.getElementById('bento-pricing-fetch-btn');
             if (btn) btn.addEventListener('click', () => ui.fetchCatalog({ force: true }));
-            ui.maybeAutoSync(currentAgg.pendingModelCount);
           } else {
             pricingActionEl.innerHTML = '<span class="pricing-offline-hint">' + esc(ui.offlineHintText()) + '</span>';
           }
@@ -817,10 +928,12 @@
     }
 
     // Period compare mini-bars (embedded in Hero Card)
+    updateDayLeader(activeDay, useCost && currentAgg.hasPricedCost);
+    renderBentoStorageBar();
     const compareEl = document.getElementById('bento-period-compare');
     if (compareEl) {
       const hasPrev = prevAgg && prevAgg.daily.length > 0 && (useCost ? (currentAgg.hasPricedCost || prevAgg.hasPricedCost) : true);
-      if (!hasPrev) {
+      if (activeDay || !hasPrev) {
         compareEl.hidden = true;
         compareEl.style.visibility = 'hidden';
       } else {
@@ -1000,13 +1113,12 @@
     const colAreaTop = cs.getPropertyValue('--accent-area-top').trim() || 'rgba(10,132,255,0.20)';
     const colAreaBot = cs.getPropertyValue('--accent-area-bot').trim() || 'rgba(10,132,255,0)';
     const colSep = cs.getPropertyValue('--separator').trim() || 'rgba(84,84,88,0.58)';
-    const colTert = cs.getPropertyValue('--text-tertiary').trim() || '#6E6E73';
+    const colTert = cs.getPropertyValue('--text-secondary').trim() || '#6E6E73';
     const colBarMuted = cs.getPropertyValue('--rank-4').trim() || '#48484A';
     const colSurface = cs.getPropertyValue('--bg-surface').trim() || '#1C1C1E';
 
     const daily = currentAgg.daily;
-    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
-    const vals = daily.map(d => useCost ? d.cost : d.tokens);
+    const { money: useCost, values: vals, mean, peak } = chartStats();
     const maxVal = Math.max(...vals, useCost ? 0.01 : 1) * 1.12;
 
     const padL = 48, padR = 12, padT = 14, padB = 26;
@@ -1044,6 +1156,17 @@
       return;
     }
 
+    if (peak >= 0 && ctx.setLineDash) {
+      const y = padT + plotH * (1 - mean / maxVal);
+      ctx.save();
+      ctx.strokeStyle = cs.getPropertyValue('--day-guide').trim() || colAccent;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.restore();
+    }
     const pts = daily.map((d, i) => {
       const x = daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW;
       const y = padT + plotH - (vals[i] / maxVal) * plotH;
@@ -1064,7 +1187,14 @@
         const bx = cx - barW / 2;
         const by = padT + plotH - bh;
         const isActive = activeIdx !== null ? (i === activeIdx) : (i === maxI && p.v > 0);
-        ctx.fillStyle = isActive ? colAccent : colBarMuted;
+        if (isActive) {
+          const tint = ctx.createLinearGradient(0, by, 0, by + bh);
+          tint.addColorStop(0, cs.getPropertyValue('--day-tip').trim() || colAccent);
+          tint.addColorStop(1, colAccent);
+          ctx.fillStyle = tint;
+        } else {
+          ctx.fillStyle = cs.getPropertyValue('--day-bar').trim() || colBarMuted;
+        }
         roundTopRect(ctx, bx, by, barW, bh, 4);
         ctx.fill();
       });
@@ -1127,12 +1257,14 @@
       ctx.stroke();
 
       tt.hidden = false;
+      tt.classList.toggle('day-pinned', bentoState.lockedIdx !== null && bentoState.hoverIdx === null);
       document.getElementById('bento-tt-date').textContent = p.d.date;
       document.getElementById('bento-tt-val').textContent = useCost ? fmtScaledCost(p.d.costScaled) : fmtTokensCompact(p.d.tokens);
       const en = isEn();
-      document.getElementById('bento-tt-sub').textContent = en
-        ? `${fmtTokensCompact(p.d.tokens)} tok${currentAgg.hasPricedCost ? ' · ' + fmtScaledCost(p.d.costScaled) : ''} · ${fmtInt(p.d.calls)} calls`
-        : `${fmtTokensCompact(p.d.tokens)} Token${currentAgg.hasPricedCost ? ' · ' + fmtScaledCost(p.d.costScaled) : ''} · ${fmtInt(p.d.calls)} 次`;
+      const extra = useCost ? fmtTokensCompact(p.d.tokens) + (en ? ' tokens' : ' Token') :
+        (currentAgg.hasPricedCost ? fmtScaledCost(p.d.costScaled) : '');
+      document.getElementById('bento-tt-sub').textContent =
+        (extra ? extra + ' · ' : '') + fmtInt(p.d.calls) + (en ? ' calls' : ' 次调用');
       const ttW = tt.offsetWidth || 168;
       const leftPos = (p.x + ttW + 16 > W) ? Math.max(8, p.x - ttW - 12) : (p.x + 12);
       tt.style.left = leftPos + 'px';
@@ -1154,6 +1286,7 @@
   }
 
   /* ---- Storage-Style Segmented Composition Bar (Supplement #1) ---- */
+  let storageView;
   function renderBentoStorageBar() {
     const bar = document.getElementById('bento-storage-bar');
     const legend = document.getElementById('bento-storage-legend');
@@ -1161,10 +1294,26 @@
     if (!bar || !legend || !allToolsAgg) return;
 
     const en = isEn();
-    const tools = allToolsAgg.tools;
-    const useCost = allToolsAgg.hasPricedCost;
-    const total = Math.max(useCost ? allToolsAgg.cost : allToolsAgg.tokens, 0.0001);
-    const rankColors = ['var(--accent)', 'var(--rank-2)', 'var(--rank-3)', 'var(--rank-4)', 'var(--rank-5)'];
+    const pinned = bentoState.lockedIdx !== null
+      ? currentAgg.daily[bentoState.hoverIdx ?? bentoState.lockedIdx] : null;
+    const day = pinned ? allToolsAgg.daily.find(d => d.date === pinned.date) : null;
+    const view = day || allToolsAgg;
+    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    if (storageView && storageView.view === view && storageView.useCost === useCost && storageView.en === en) return;
+    storageView = { view, useCost, en };
+    renderMiniKpis(pinned);
+    const tools = day ? Array.from(day.byTool?.values() || [], t => ({...t, cost:Number(t.costScaled) / 1e12}))
+      : allToolsAgg.tools.slice();
+    tools.sort((a,b) => useCost ? b.cost - a.cost || b.tokens - a.tokens : b.tokens - a.tokens);
+    const total = (useCost ? view.cost : view.tokens) || 1;
+    const rankColors = ['var(--accent)', 'var(--day-second)', 'var(--day-third)', 'var(--day-fourth)', 'var(--day-fifth)'];
+    const colorFor = tool => rankColors[Math.min(allToolsAgg.tools.findIndex(t => t.id === tool.id), rankColors.length - 1)] || rankColors[0];
+    const heading = document.getElementById('bento-tool-title');
+    if (heading) heading.textContent = (en ? 'Tool Breakdown' : '工具构成') + (day ? ' · ' + day.date.slice(5) : '');
+    const sub = document.getElementById('bento-tool-sub');
+    if (sub) sub.textContent = day
+      ? (en ? 'Selected day · Tap a tool to filter the range' : '已锁定单日 · 点击工具筛选整个时段')
+      : (en ? 'Click a segment or tool to filter' : '点击分段或工具筛选趋势与明细');
 
     if (countEl) {
       const modeTag = useCost ? '' : (en ? ' · by tokens' : ' · 按 Token');
@@ -1184,7 +1333,7 @@
       const pct = (val / total) * 100;
       const isSel = bentoState.toolFilter === tr.id;
       const isDim = bentoState.toolFilter && !isSel;
-      const color = rankColors[Math.min(i, rankColors.length - 1)];
+      const color = colorFor(tr);
       const aria = `${tr.name} ${pct.toFixed(0)}% (${useCost ? fmtScaledCost(tr.costScaled) : fmtTokensCompact(tr.tokens)})`;
       return `<button type="button" class="storage-seg${isDim ? ' is-dim' : ''}" data-tool="${esc(tr.id)}" aria-pressed="${isSel}" aria-label="${esc(aria)}" title="${esc(aria)}" style="flex:${Math.max(val, total * 0.015).toFixed(4)} 1 0;background:${color}"></button>`;
     }).join('');
@@ -1194,7 +1343,7 @@
       const pct = (val / total) * 100;
       const isSel = bentoState.toolFilter === tr.id;
       const isDim = bentoState.toolFilter && !isSel;
-      const color = rankColors[Math.min(i, rankColors.length - 1)];
+      const color = colorFor(tr);
       const amtText = useCost ? fmtScaledCost(tr.costScaled) : fmtTokensCompact(tr.tokens);
       return `
         <button type="button" class="tool-row${isDim ? ' is-dim' : ''}" data-tool="${esc(tr.id)}" aria-pressed="${isSel}">
@@ -1230,12 +1379,22 @@
   }
 
   /* ---- Mini KPIs: Cache Hit & Total Tokens ---- */
-  function renderMiniKpis() {
+  function renderMiniKpis(day) {
     if (!currentAgg) return;
     const en = isEn();
     const cacheEl = document.getElementById('bento-kpi-cache');
     const savedEl = document.getElementById('bento-kpi-saved');
     const barEl = document.getElementById('bento-kpi-cache-bar');
+    if (day) {
+      const rate = day.tokens > 0 ? day.cr / day.tokens * 100 : 0;
+      cacheEl.textContent = day.tokens ? rate.toFixed(1) + '%' : '—';
+      savedEl.textContent = (en ? 'Read ' : '缓存读 ') + fmtTokensCompact(day.cr);
+      barEl.style.width = Math.min(100, rate).toFixed(1) + '%';
+      document.getElementById('bento-kpi-tokens').textContent = fmtTokensCompact(day.tokens);
+      document.getElementById('bento-kpi-calls').textContent = fmtInt(day.calls) + (en ? ' calls' : ' 次调用');
+      document.getElementById('bento-kpi-today').textContent = day.date;
+      return;
+    }
     if (cacheEl) cacheEl.textContent = currentAgg.cacheHit.toFixed(1) + '%';
     if (savedEl) {
       if (currentAgg.savedScaled > 0n) {
@@ -1276,111 +1435,256 @@
     return m ? `${m[2]}-${m[3]} ${m[4]}` : iso.slice(0, 16);
   }
 
-  function mapQuotaFromPayload(toolId) {
-    const en = isEn();
-    const q = DATA.quota;
-    const entries = (q && Array.isArray(q.entries)) ? q.entries.filter(e => e && e.source === toolId) : [];
+  function isValidQuotaPercent(val) {
+    return Number.isFinite(val) && val >= 0 && val <= 100;
+  }
 
-    if (!entries.length) {
-      return {
-        id: toolId, name: sourceLabel(toolId),
-        ringState: 'no_signal', h5: null, week: null,
-        metricsText: en ? 'No local quota data' : '无本地额度数据',
-        noteText: en ? 'No local quota signal for this tool' : '该工具没有本地额度信号',
-      };
+  function setElVisible(el, visible) {
+    if (!el) return;
+    el.hidden = !visible;
+    el.style.display = visible ? '' : 'none';
+  }
+
+  function describeQuotaWindow(entry, en) {
+    const raw = typeof entry.window === 'string' ? entry.window.trim().toLowerCase() : '';
+    let minutes = entry.window_minutes;
+    if (!Number.isSafeInteger(minutes) || minutes <= 0) {
+      if (['5h', '5hr', '5hour', '5hours'].includes(raw)) minutes = 300;
+      else if (['week', 'weekly', '7d', '1w', '1week'].includes(raw)) minutes = 10080;
+      else if (['day', 'daily', '1d', '24h'].includes(raw)) minutes = 1440;
+      else return null;
     }
+    let shortLabel = minutes % 60 === 0 ? (minutes / 60) + 'h' : minutes + 'm';
+    if (minutes === 10080) shortLabel = en ? 'Wk' : '周';
+    if (minutes === 1440) shortLabel = en ? 'Day' : '日';
+    const legendLabel = minutes === 10080 ? (en ? 'Weekly' : '每周')
+      : minutes === 1440 ? (en ? 'Daily' : '每日') : shortLabel;
+    return { minutes, shortLabel, legendLabel };
+  }
 
-    // Separate short/5h window (outer ring) and week/secondary window (inner ring)
-    let outer = entries.find(e => e.window === '5h' || e.window_minutes === 300) || null;
-    let inner = entries.find(e => e.window === 'week' || e.window_minutes === 10080) || null;
-    if (!outer) {
-      const withPct = entries.filter(e => typeof e.used_percent === 'number');
-      if (withPct.length) {
-        withPct.sort((a, b) => (a.window_minutes || 99999) - (b.window_minutes || 99999));
-        outer = withPct[0];
-        if (!inner && withPct.length > 1) inner = withPct[1];
-      } else {
-        outer = entries[0];
-      }
+  function resolveQuotaEntryState(entry) {
+    if (['expired', 'stale'].includes(entry.status)) return 'stale';
+    if (entry.signal === 'estimate') return 'estimated';
+    return 'official';
+  }
+
+  function quotaEntryPriority(entry) {
+    const fresh = ['expired', 'stale'].includes(entry.status) ? 0 : 2;
+    const sig = entry.signal === 'official' ? 2 : (entry.signal === 'estimate' ? 1 : 0);
+    return fresh * 10 + sig;
+  }
+
+  function formatQuotaWindowMetric(win, en) {
+    if (win.ringState === 'stale') {
+      return win.shortLabel + ' ' + win.pct + (en ? '% expired' : '% 已过期');
     }
-    if (inner === outer) inner = null;
-
-    const sig = outer.signal || 'none';
-    const st = outer.status || 'unavailable';
-    const outerPct = typeof outer.used_percent === 'number' ? Math.round(outer.used_percent) : null;
-    const innerPct = (inner && typeof inner.used_percent === 'number') ? Math.round(inner.used_percent) : null;
-    const sampled = fmtQuotaTimestamp(outer.observed_at);
-
-    // Direct 1:1 status mapping from quota.py's signal + status fields (zero reinvented logic!)
-    if (st === 'expired') {
-      const metrics = outerPct !== null
-        ? (innerPct !== null ? (en ? `5h ${outerPct}% · Wk ${innerPct}%` : `5h ${outerPct}% · 周 ${innerPct}%`) : `${outer.window || '5h'} ${outerPct}%`)
-        : (en ? 'Snapshot expired' : '快照已过期');
-      return {
-        id: toolId, name: sourceLabel(toolId),
-        ringState: 'stale', h5: outerPct, week: innerPct,
-        metricsText: metrics,
-        noteText: sampled
-          ? (en ? `Expired · sampled ${sampled}` : `已过期 · 采样于 ${sampled}`)
-          : (en ? 'Expired · waiting for new snapshot' : '已过期 · 等待新快照'),
-      };
+    if (win.ringState === 'estimated') {
+      return en ? `${win.shortLabel} ~${win.pct}%` : `${win.shortLabel} 约 ${win.pct}%`;
     }
+    return `${win.shortLabel} ${win.pct}%`;
+  }
 
-    if (sig === 'official' && outerPct !== null) {
-      const metrics = innerPct !== null
-        ? (en ? `5h ${outerPct}% · Wk ${innerPct}%` : `5h ${outerPct}% · 周 ${innerPct}%`)
-        : (en ? `${outer.window || '5h'} ${outerPct}%` : `${outer.window || '5h'} ${outerPct}%`);
-      const note = sampled
-        ? (en ? `Official snapshot · ${sampled}` : `官方快照 · ${sampled}`)
-        : (en ? 'Official snapshot' : '官方快照');
-      return {
-        id: toolId, name: sourceLabel(toolId),
-        ringState: 'official', h5: outerPct, week: innerPct,
-        metricsText: metrics,
-        noteText: note,
-      };
+  function buildQuotaNote(windows, en) {
+    const primary = windows.find(w => w.ringState !== 'stale') || windows[0];
+    const allStale = windows.every(w => w.ringState === 'stale');
+    const anyStale = windows.some(w => w.ringState === 'stale');
+    const estWin = windows.find(w => w.ringState === 'estimated') || null;
+    const sampled = fmtQuotaTimestamp(primary.observedAt);
+
+    if (allStale) {
+      return sampled
+        ? (en ? `Expired · sampled ${sampled}` : `已过期 · 采样于 ${sampled}`)
+        : (en ? 'Expired · waiting for new snapshot' : '已过期 · 等待新快照');
     }
-
-    if (sig === 'estimate' && outerPct !== null) {
-      const metrics = innerPct !== null
-        ? (en ? `5h ${outerPct}% · Wk ${innerPct}%` : `5h ${outerPct}% · 周 ${innerPct}%`)
-        : (en ? `5h ~${outerPct}%` : `5h 约 ${outerPct}%`);
-      const basisNote = outer.reason === 'safe_floor'
+    if (estWin) {
+      const basis = estWin.reason === 'safe_floor'
         ? (en ? 'Estimated from safe-window floor' : '基于安全窗口下限推算')
         : (en ? 'Estimated from rate-limit events' : '基于限流事件推算');
-      return {
-        id: toolId, name: sourceLabel(toolId),
-        ringState: 'estimated', h5: outerPct, week: innerPct,
-        metricsText: metrics,
-        noteText: basisNote,
-      };
+      return anyStale
+        ? (en ? `${basis} · partial expired` : `${basis} · 含已过期窗口`)
+        : basis;
     }
+    if (anyStale) {
+      return sampled
+        ? (en ? `Official snapshot · ${sampled} (partial expired)` : `官方快照 · ${sampled}（含已过期窗口）`)
+        : (en ? 'Official snapshot · partial expired' : '官方快照 · 含已过期窗口');
+    }
+    return sampled
+      ? (en ? `Official snapshot · ${sampled}` : `官方快照 · ${sampled}`)
+      : (en ? 'Official snapshot' : '官方快照');
+  }
 
-    if (sig === 'event') {
-      return {
-        id: toolId, name: sourceLabel(toolId),
-        ringState: 'no_signal', h5: null, week: null,
-        metricsText: en ? 'Limit events only' : '仅撞限事件',
-        noteText: sampled
-          ? (en ? `429 event · ${sampled} (no %)` : `撞限记录 · ${sampled}（无百分比）`)
-          : (en ? 'Limit events only; no local %' : '仅撞限记录，无本地百分比'),
-      };
+  function mapQuotaFromPayload(toolId) {
+    const entries = DATA.quota && DATA.quota.entries;
+    if (!Array.isArray(entries)) return [];
+    const groups = new Map();
+    for (const e of entries) {
+      if (!e || e.source !== toolId || !['official', 'estimate'].includes(e.signal) ||
+          !isValidQuotaPercent(e.used_percent)) continue;
+      const group = toolId === 'antigravity' && typeof e.group === 'string' ? e.group.trim() : '';
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(e);
     }
+    return Array.from(groups, ([group, rows]) => quotaTile(toolId, group, rows)).filter(Boolean);
+  }
+
+  function quotaTile(toolId, group, rawEntries) {
+    const en = isEn();
+    const dedupMap = new Map();
+    rawEntries.forEach(entry => {
+      const meta = describeQuotaWindow(entry, en);
+      if (!meta) return;
+      const key = meta.minutes;
+      const candidate = {
+        ...meta,
+        pct: Math.round(entry.used_percent),
+        ringState: resolveQuotaEntryState(entry),
+        observedAt: entry.observed_at || null,
+        reason: entry.reason || '',
+        priority: quotaEntryPriority(entry),
+      };
+      const prev = dedupMap.get(key);
+      if (!prev || candidate.priority > prev.priority) {
+        dedupMap.set(key, candidate);
+      }
+    });
+
+    const windows = Array.from(dedupMap.values())
+      .sort((a, b) => Number(a.ringState === 'stale') - Number(b.ringState === 'stale')
+        || a.minutes - b.minutes)
+      .slice(0, 2)
+      .sort((a, b) => a.minutes - b.minutes);
+
+    if (!windows.length) return null;
+
+    const allStale = windows.every(w => w.ringState === 'stale');
+    const anyEst = windows.some(w => w.ringState === 'estimated');
+    const ringState = allStale ? 'stale' : (anyEst ? 'estimated' : 'official');
 
     return {
-      id: toolId, name: sourceLabel(toolId),
-      ringState: 'no_signal', h5: null, week: null,
-      metricsText: en ? 'No percentage signal' : '无百分比信号',
-      noteText: en ? 'No local quota signal for this tool' : '该工具没有本地额度信号',
+      id: toolId,
+      name: group ? sourceLabel(toolId) + ' · ' + group : sourceLabel(toolId),
+      ringState,
+      windows,
+      metricsText: windows.map(w => formatQuotaWindowMetric(w, en)).join(' · '),
+      noteText: buildQuotaNote(windows, en),
     };
+  }
+
+  function resolveQuotaArcColor(win, defaultColor) {
+    if (win.ringState === 'stale') return 'var(--ring-stale)';
+    const pct = Math.max(0, Math.min(100, win.pct));
+    if (pct >= 100) return 'var(--status-error)';
+    if (pct >= 80) return 'var(--status-warning)';
+    return defaultColor;
+  }
+
+  function renderQuotaArcSvg(win, radius, strokeWidth, color, maskId, animateFirst) {
+    const circ = 2 * Math.PI * radius;
+    const pct = Math.max(0, Math.min(100, win.pct));
+    const offset = circ * (1 - pct / 100);
+    const isEst = win.ringState === 'estimated';
+    const isStale = win.ringState === 'stale';
+    const arcCls = isEst ? 'ring-arc is-estimated' : (isStale ? 'ring-arc is-stale' : 'ring-arc');
+
+    if (isEst) {
+      return `
+        <defs>
+          <mask id="${maskId}">
+            <circle cx="52" cy="52" r="${radius}" fill="none" stroke="white" stroke-width="${strokeWidth + 0.5}"
+              stroke-dasharray="${circ.toFixed(2)}"
+              stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+              data-target-offset="${offset.toFixed(2)}"
+              class="${arcCls}"/>
+          </mask>
+        </defs>
+        <circle cx="52" cy="52" r="${radius}" fill="none" stroke="${color}" stroke-width="${strokeWidth}"
+          stroke-dasharray="6 3.5" opacity="0.88" mask="url(#${maskId})"/>
+      `;
+    }
+    return `
+      <circle cx="52" cy="52" r="${radius}" stroke="${color}" stroke-width="${strokeWidth}"
+        stroke-dasharray="${circ.toFixed(2)}"
+        stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+        data-target-offset="${offset.toFixed(2)}"
+        class="${arcCls}"/>
+    `;
+  }
+
+  function updateQuotaHeaderAndLegend(items, en) {
+    const subEl = document.getElementById('bento-quota-sub');
+    const legOuterText = document.getElementById('bento-leg-5h');
+    const legInnerText = document.getElementById('bento-leg-week');
+    const legWarnText = document.getElementById('bento-leg-warn');
+    const legOuterItem = legOuterText ? legOuterText.closest('.legend-item') : null;
+    const legInnerItem = legInnerText ? legInnerText.closest('.legend-item') : null;
+    const legWarnItem = legWarnText ? legWarnText.closest('.legend-item') : null;
+    const honestNote = document.getElementById('bento-quota-honest-note');
+
+    if (legWarnText) legWarnText.textContent = en ? '≥80% warn' : '≥80% 预警';
+    setElVisible(legWarnItem, true);
+
+    if (honestNote) {
+      honestNote.textContent = en
+        ? 'Solid ring = official snapshot · Dashed "Est" = estimated · Gray ring = expired'
+        : '实心环 = 官方快照 · 虚线「估」= 估算 · 灰环 = 已过期';
+    }
+
+    const dual = items.filter(item => item.windows.length === 2);
+    const hasDual = dual.length > 0;
+    setElVisible(legOuterItem, hasDual);
+    setElVisible(legInnerItem, hasDual);
+    if (hasDual) {
+      const label = (index, fallback) => {
+        const labels = new Set(dual.map(item => item.windows[index].legendLabel));
+        return labels.size === 1 ? dual[0].windows[index].legendLabel : fallback;
+      };
+      legOuterText.textContent = (en ? 'Outer ' : '外环 ') + label(0, en ? 'short' : '短周期');
+      legInnerText.textContent = (en ? 'Inner ' : '内环 ') + label(1, en ? 'long' : '长周期');
+    }
+    if (subEl) subEl.textContent = en ? 'Usage by window · Click a tool to filter' : '各周期已用比例 · 点击工具筛选';
+  }
+
+  function syncQuotaInactiveControls(en) {
+    const toggleBtn = document.getElementById('bento-toggle-inactive-btn');
+    const popSub = document.getElementById('bento-inactive-sub');
+    const popSw = document.getElementById('bento-inactive-switch');
+    if (popSw) popSw.setAttribute('aria-checked', String(bentoState.showInactive));
+    if (inactiveTools.length > 0) {
+      const names = inactiveTools.map(sourceLabel).join(en ? ', ' : '、');
+      if (toggleBtn) {
+        setElVisible(toggleBtn, true);
+        toggleBtn.textContent = bentoState.showInactive
+          ? (en ? `Hide inactive (${names})` : `隐藏近 7 天无用量工具（${names}）`)
+          : (en ? `${inactiveTools.length} inactive hidden (${names})` : `已隐藏 ${inactiveTools.length} 个近 7 天无用量工具（${names}）`);
+      }
+      if (popSub) {
+        popSub.textContent = en ? `${names} (no 7d usage)` : `${names}（近 7 天无用量）`;
+      }
+    } else {
+      setElVisible(toggleBtn, false);
+      if (popSub) popSub.textContent = en ? 'All tools active in last 7 days' : '近 7 天所有工具均有用量';
+    }
   }
 
   function renderBentoQuotaRings() {
     const grid = document.getElementById('bento-ring-grid');
     if (!grid) return;
+    const section = document.getElementById('bento-section-quota');
     const en = isEn();
     const visibleTools = availableToolIds().filter(id => bentoState.showInactive || active7dSet.has(id));
-    const items = visibleTools.map(mapQuotaFromPayload);
+    const items = visibleTools.flatMap(mapQuotaFromPayload);
+
+    syncQuotaInactiveControls(en);
+
+    if (!items.length) {
+      grid.innerHTML = '';
+      setElVisible(section, false);
+      return;
+    }
+
+    setElVisible(section, true);
+    updateQuotaHeaderAndLegend(items, en);
 
     grid.classList.remove('cols-1', 'cols-2', 'cols-3', 'cols-5');
     if (items.length === 1) grid.classList.add('cols-1');
@@ -1388,71 +1692,46 @@
     else if (items.length === 3) grid.classList.add('cols-3');
     else if (items.length >= 5) grid.classList.add('cols-5');
 
-    const rOuter = 40, rInner = 29;
-    const cOuter = 2 * Math.PI * rOuter;
-    const cInner = 2 * Math.PI * rInner;
+    const rOuter = 40;
+    const rInner = 29;
+    const hasDualInGrid = items.some(q => q.windows.length > 1);
+    const dualInnerKinds = new Set(items.filter(q => q.windows.length > 1).map(q => q.windows[1].minutes));
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.getAttribute('data-motion') === 'off';
     const animateFirst = !bentoState.ringsAnimated && !reduced;
 
-    grid.innerHTML = items.map(q => {
-      const isEst = q.ringState === 'estimated';
+    grid.innerHTML = items.map((q, index) => {
+      const outerWin = q.windows[0];
+      const innerWin = q.windows.length > 1 ? q.windows[1] : null;
       const isStale = q.ringState === 'stale';
-      const isNone = q.ringState === 'no_signal';
+      const center = q.windows.find(w => w.ringState !== 'stale') || outerWin;
+      const isEst = center.ringState === 'estimated';
       const isSel = bentoState.toolFilter === q.id;
+      const safeId = String(index);
 
-      const outerPct = Math.max(0, Math.min(100, q.h5 ?? 0));
-      const innerPct = Math.max(0, Math.min(100, q.week ?? 0));
-      const hasOuter = !isNone && q.h5 !== null;
-      const hasInner = !isNone && q.week !== null;
+      const outerBaseColor = (!innerWin && hasDualInGrid && dualInnerKinds.has(outerWin.minutes))
+        ? 'var(--accent-ring-inner)'
+        : 'var(--accent)';
+      const outerCol = resolveQuotaArcColor(outerWin, outerBaseColor);
+      const outerArcMarkup = renderQuotaArcSvg(outerWin, rOuter, 7.5, outerCol, `bento-mask-${safeId}-outer`, animateFirst);
 
-      const outerCol = isStale
-        ? 'var(--ring-stale)'
-        : (outerPct >= 100 ? 'var(--status-error)' : (outerPct >= 80 ? 'var(--status-warning)' : 'var(--accent)'));
-      const innerCol = isStale ? 'var(--ring-stale)' : 'var(--accent-ring-inner)';
+      let innerTrackMarkup = '';
+      let innerArcMarkup = '';
+      if (innerWin) {
+        const innerCol = resolveQuotaArcColor(innerWin, 'var(--accent-ring-inner)');
+        innerTrackMarkup = `<circle class="ring-track" cx="52" cy="52" r="${rInner}" stroke-width="6.5"/>`;
+        innerArcMarkup = renderQuotaArcSvg(innerWin, rInner, 6.5, innerCol, `bento-mask-${safeId}-inner`, animateFirst);
+      }
 
-      const outerOff = cOuter * (1 - outerPct / 100);
-      const innerOff = cInner * (1 - innerPct / 100);
-      const arcCls = isEst ? 'ring-arc is-estimated' : (isStale ? 'ring-arc is-stale' : 'ring-arc');
-      const maskId = `bento-mask-${q.id.replace(/[^a-z0-9_-]/gi, '')}`;
-
-      const outerArcMarkup = !hasOuter ? '' : (isEst ? `
-        <defs>
-          <mask id="${maskId}">
-            <circle cx="52" cy="52" r="${rOuter}" fill="none" stroke="white" stroke-width="8"
-              stroke-dasharray="${cOuter.toFixed(2)}"
-              stroke-dashoffset="${(animateFirst ? cOuter : outerOff).toFixed(2)}"
-              data-target-offset="${outerOff.toFixed(2)}"
-              class="ring-arc"/>
-          </mask>
-        </defs>
-        <circle cx="52" cy="52" r="${rOuter}" fill="none" stroke="${outerCol}" stroke-width="7.5"
-          stroke-dasharray="6 3.5" opacity="0.88" mask="url(#${maskId})"/>
-      ` : `
-        <circle cx="52" cy="52" r="${rOuter}" stroke="${outerCol}" stroke-width="7.5"
-          stroke-dasharray="${cOuter.toFixed(2)}"
-          stroke-dashoffset="${(animateFirst ? cOuter : outerOff).toFixed(2)}"
-          data-target-offset="${outerOff.toFixed(2)}"
-          class="${arcCls}"/>
-      `);
-
-      const innerArcMarkup = !hasInner ? '' : `
-        <circle cx="52" cy="52" r="${rInner}" stroke="${innerCol}" stroke-width="6.5"
-          stroke-dasharray="${cInner.toFixed(2)}"
-          stroke-dashoffset="${(animateFirst ? cInner : innerOff).toFixed(2)}"
-          data-target-offset="${innerOff.toFixed(2)}"
-          class="${arcCls}"/>
-      `;
-
-      const centerVal = hasOuter ? `${q.h5}%` : '—';
+      const centerVal = `${center.pct}%`;
       const estBadge = isEst ? `<span class="ring-est-tag">${en ? 'Est' : '估'}</span>` : '';
-      const tileCls = `ring-tile${isStale ? ' is-stale' : ''}${isNone ? ' is-nosignal' : ''}`;
+      const tileCls = `ring-tile${isStale ? ' is-stale' : ''}`;
 
       return `
         <button type="button" class="${tileCls}" data-quota-tool="${esc(q.id)}" data-quota-state="${esc(q.ringState)}" aria-pressed="${isSel}">
           <div class="ring-svg-wrap">
             <svg class="ring-svg" viewBox="0 0 104 104" aria-hidden="true">
               <circle class="ring-track" cx="52" cy="52" r="${rOuter}" stroke-width="7.5"/>
-              <circle class="ring-track" cx="52" cy="52" r="${rInner}" stroke-width="6.5"/>
+              ${innerTrackMarkup}
               ${outerArcMarkup}
               ${innerArcMarkup}
             </svg>
@@ -1490,29 +1769,7 @@
         renderBentoAll(false);
       });
     });
-
-    // Inactive tools footer toggle & Settings popover switch sync
-    const toggleBtn = document.getElementById('bento-toggle-inactive-btn');
-    const popSub = document.getElementById('bento-inactive-sub');
-    const popSw = document.getElementById('bento-inactive-switch');
-    if (popSw) popSw.setAttribute('aria-checked', String(bentoState.showInactive));
-    if (inactiveTools.length > 0) {
-      const names = inactiveTools.map(sourceLabel).join(en ? ', ' : '、');
-      if (toggleBtn) {
-        toggleBtn.hidden = false;
-        toggleBtn.textContent = bentoState.showInactive
-          ? (en ? `Hide inactive (${names})` : `隐藏近 7 天无用量工具（${names}）`)
-          : (en ? `${inactiveTools.length} inactive hidden (${names})` : `已隐藏 ${inactiveTools.length} 个近 7 天无用量工具（${names}）`);
-      }
-      if (popSub) {
-        popSub.textContent = en ? `${names} (no 7d usage)` : `${names}（近 7 天无用量）`;
-      }
-    } else {
-      if (toggleBtn) toggleBtn.hidden = true;
-      if (popSub) popSub.textContent = en ? 'All tools active in last 7 days' : '近 7 天所有工具均有用量';
-    }
   }
-
   /* ---- Row 3: Per-Model Breakdown (iOS Grouped List, exact CostCore reconciliation) ---- */
   function renderBentoModels() {
     const container = document.getElementById('bento-model-rows');
@@ -1644,11 +1901,7 @@
     setText('bento-cache-title', '缓存命中', 'Cache Hit');
     setText('bento-tokens-title', '总 Token', 'Total Tokens');
     setText('bento-quota-title', '套餐额度', 'Subscription Quotas');
-    setText('bento-quota-sub', '外环为 5 小时滚动窗口，内环为每周累计；点击工具联动筛选', 'Outer ring: 5h window · Inner ring: weekly · Click to filter');
-    setText('bento-leg-5h', '外环 5h', 'Outer 5h');
-    setText('bento-leg-week', '内环每周', 'Inner Weekly');
     setText('bento-leg-warn', '≥80% 预警', '≥80% Alert');
-    setText('bento-quota-honest-note', '实心环 = 官方快照 · 虚线「估」= 估算 · 灰环 = 已过期 · 空环 = 无本地信号', 'Solid = Official · Dashed Est = Estimated · Gray = Expired · Empty = No Signal');
     setText('bento-model-title', '按模型明细', 'Model Breakdown');
     setText('bento-model-sub', '按官方参考价估算，点击任意行展开输入、输出与缓存拆解', 'Official reference estimates · Click any row for token breakdown');
     setText('bento-price-shortcut', '设置单价', 'Set prices');
@@ -1707,10 +1960,10 @@
       drawBentoChart();
     }
     renderA11yTable();
-    renderBentoStorageBar();
-    renderMiniKpis();
     renderBentoQuotaRings();
     renderBentoModels();
+    // Discovery is independent of the visible metric, selected day and tool filter.
+    if (DATA.cost?.schema === 1) window.__pricingUi?.maybeAutoSync(allToolsAgg.pendingModelCount);
   }
 
   /* ---- Interactive Event Bindings ---- */

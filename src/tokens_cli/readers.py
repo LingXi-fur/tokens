@@ -1588,7 +1588,9 @@ _OPENCODE_QUERY = """
 SELECT m.id, m.session_id, s.directory,
        json_extract(m.data, '$.tokens'),
        json_extract(m.data, '$.model.id'),
-       json_extract(m.data, '$.model.providerID'),
+       (json_extract(m.data, '$.model.providerID') = 'opencode'
+        AND json_type(m.data, '$.cost') IN ('integer', 'real')
+        AND json_extract(m.data, '$.cost') = 0),
        json_extract(m.data, '$.time.created')
 FROM session_message AS m
 LEFT JOIN session_v2 AS s ON s.id = m.session_id
@@ -1655,7 +1657,7 @@ def opencode_parse_state(path):
         con.close()
     if bad_json and type(bad_json[0]) is int and bad_json[0] > 0:
         partial += bad_json[0]
-    for _message_id, session, directory, raw_tokens, model, _provider, created in rows:
+    for _message_id, session, directory, raw_tokens, model, zen_zero, created in rows:
         tokens = _opencode_tokens(raw_tokens)
         if tokens is None or type(created) is not int or created <= 0:
             partial += 1
@@ -1676,6 +1678,9 @@ def opencode_parse_state(path):
                 inp, outp, reasoning, cache_read, cache_write = values
             record = {
                 "source": "opencode", "ts": ts, "date": date,
+                # Keep only a boolean. Neither the provider nor a raw charge is cached.
+                "zen_free": (model == "deepseek-v4.1-flash-free" and zen_zero == 1
+                             and not billing["uncertain"] and cache_write == 0),
                 "model": (model if isinstance(model, str) and model else "opencode-unknown"),
                 "input": inp,
                 "output": outp + reasoning,  # 与 Gemini 一致：生成侧合计，thoughts 另在 billing 单列
@@ -1926,6 +1931,8 @@ def _cached_records_valid(records, source, sizes=None):
               else _RECORD_FIELDS)
     if source == "claude":
         fields = fields | {"request_model"}
+    if source == "opencode":
+        fields = fields | {"zen_free"}
     if source == "codex":
         fields = fields | {"native_session"}
     for record in records:
@@ -1933,6 +1940,8 @@ def _cached_records_valid(records, source, sizes=None):
                 or record.get("source") != source
                 or not all(isinstance(record.get(k), str) for k in ("ts", "date", "model"))
                 or not isinstance(record.get("billing"), dict)):
+            return False
+        if source == "opencode" and type(record.get("zen_free")) is not bool:
             return False
         if source == "claude" and not isinstance(record.get("request_model"), str):
             return False

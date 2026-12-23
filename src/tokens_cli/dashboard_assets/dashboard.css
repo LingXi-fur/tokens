@@ -856,6 +856,7 @@ body[data-live=prepare] #meta{display:none}
 .cost-rate:focus-visible,.cost-note:focus-visible{outline:2px solid var(--accent-2);outline-offset:1px}
 .cost-rate.invalid{border-color:#e5534b}
 .cost-ed-hint{font-size:11px;color:var(--faint)}
+.cost-ed-unmatched{border-inline-start:2px solid var(--accent);padding:4px 9px;color:var(--muted);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
 .cost-ed-reference{line-height:1.6;overflow-wrap:anywhere;padding:8px 10px;border-radius:8px;background:var(--surface-2)}
 .cost-ed-reference-status{display:block;margin-top:3px}
 /* 头部操作按钮（设置单价 / 导出费用 CSV）与行内恢复官方参考 */
@@ -1654,11 +1655,24 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .legend-dot{width:8px;height:8px;border-radius:var(--radius-pill);display:inline-block}
 
 .ring-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.ring-grid.cols-1{grid-template-columns:repeat(1,minmax(0,280px))}
+.ring-grid.cols-1{grid-template-columns:minmax(0,1fr)}
+.ring-grid.cols-1>.ring-tile{display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:1fr auto 1fr;column-gap:16px;row-gap:4px;align-items:center;justify-items:start;text-align:left;padding:14px 18px;width:100%}
+.ring-grid.cols-1>.ring-tile:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ring-grid.cols-1>.ring-tile>.ring-svg-wrap{grid-column:1;grid-row:1 / span 3;align-self:center;flex-shrink:0}
+.ring-grid.cols-1>.ring-tile>.ring-tool-head{grid-column:2;grid-row:1;align-self:end;flex-wrap:wrap;min-width:0;max-width:100%}
+.ring-grid.cols-1>.ring-tile>.ring-metrics{grid-column:2;grid-row:2;align-self:center;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.ring-grid.cols-1>.ring-tile>.ring-honest{grid-column:2;grid-row:3;align-self:start;min-width:0;max-width:100%;min-height:0;overflow-wrap:anywhere}
+@media (max-width:640px){
+  .ring-grid.cols-1>.ring-tile{column-gap:14px;padding:14px}
+}
+@media (max-width:380px){
+  .ring-grid.cols-1>.ring-tile{grid-template-columns:minmax(0,1fr);grid-template-rows:auto;row-gap:8px;justify-items:center;text-align:center;padding:16px 14px}
+  .ring-grid.cols-1>.ring-tile>.ring-svg-wrap{grid-column:auto;grid-row:auto}
+  .ring-grid.cols-1>.ring-tile>.ring-tool-head,.ring-grid.cols-1>.ring-tile>.ring-metrics,.ring-grid.cols-1>.ring-tile>.ring-honest{grid-column:auto;grid-row:auto;align-self:auto;justify-content:center}
+}
 .ring-grid.cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
 .ring-grid.cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .ring-grid.cols-5{grid-template-columns:repeat(5,minmax(0,1fr))}
-
 .ring-tile{background:var(--bg-surface-alt);border-radius:16px;padding:18px 14px 16px;border:none;color:inherit;font-family:var(--font-sans);display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;cursor:pointer;transition:transform var(--spring-press-duration) var(--spring-press-ease)}
 .ring-tile:active{transform:scale(.975)}
 .ring-tile[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent)}
@@ -1674,8 +1688,8 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .ring-pct{font-family:var(--font-display);font-size:20px;font-weight:700;line-height:1.1;letter-spacing:-.02em;color:var(--text-primary)}
 .ring-tile.is-stale .ring-pct,.ring-tile.is-nosignal .ring-pct{color:var(--text-secondary)}
 .ring-est-tag{margin-top:2px;font-size:11px;font-weight:600;line-height:1;padding:2px 5px;border-radius:5px;background:var(--bg-surface);color:var(--status-warning)}
-.ring-tool-head{display:inline-flex;align-items:center;gap:6px}
-.ring-title{font-size:15px;font-weight:600;color:var(--text-primary)}
+.ring-tool-head{max-width:100%;display:inline-flex;align-items:center;gap:6px}
+.ring-title{min-width:0;overflow-wrap:anywhere;font-size:15px;font-weight:600;color:var(--text-primary)}
 .ring-metrics{font-size:13px;color:var(--text-primary)}
 .ring-honest{font-size:12px;line-height:1.35;color:var(--text-secondary);min-height:17px}
 .quota-foot{margin-top:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--text-secondary)}
@@ -1803,12 +1817,10 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
   .switch-btn{min-height:32px}
 }
 
-/* #77 #5: Settings popover inside viewport on narrow or short viewports
-   (.topbar uses backdrop-filter, which creates a containing block for position:fixed,
-   so .topbar .popover anchors below the sticky bar instead of bottom:12px which clips off top) */
+/* Anchor short-screen settings to the viewport, including in the standalone demo. */
 @media (max-width:640px),(max-height:500px){
   .popover{position:fixed!important;left:12px!important;right:12px!important;top:auto!important;bottom:12px!important;width:auto!important;min-width:0!important;max-height:76vh!important;overflow-y:auto!important}
-  .topbar .popover{top:calc(100% + 6px)!important;background:var(--bg-elevated);backdrop-filter:none;-webkit-backdrop-filter:none;bottom:auto!important;max-height:calc(100vh - 130px)!important;max-height:calc(100dvh - 130px)!important}
+  .topbar .popover{max-height:calc(100dvh - 136px)!important}
   body.deep-mode .hud{bottom:12px!important}
 }
 
@@ -1846,6 +1858,100 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .pricing-sync-switch-wrap input{position:absolute;opacity:0;width:1px;height:1px}
 .pricing-sync-switch-wrap input:focus-visible+.switch{outline:2px solid var(--accent);outline-offset:2px}
 @media(max-width:640px){.pricing-fetch-btn,.cost-ed-suggest-btn{min-height:40px;padding:8px 14px}}
+
+/* Keep the data and menus opaque. Only controls catch the light. */
+:root {
+  --day-tip:#1086ba; --day-bar:#778eaf; --day-guide:#3668ad;
+  --day-ink:#134d90; --day-tint:#dcecff; --day-glint:#ffffffec;
+  --day-edge:#407bb330; --day-glow:#7ccfff44; --day-haze:#9594ff25;
+}
+:root[data-theme=dark] {
+  --day-tip:#60e1ff; --day-bar:#5c7396; --day-guide:#88c6ff;
+  --day-ink:#b8dfff; --day-tint:#233c5d; --day-glint:#cbeaff44;
+  --day-edge:#9bcaff36; --day-glow:#0079c333; --day-haze:#6465fc26;
+}
+@media (prefers-color-scheme:dark) {
+  :root:not([data-theme=light]) {
+    --day-tip:#60e1ff; --day-bar:#5c7396; --day-guide:#88c6ff;
+    --day-ink:#b8dfff; --day-tint:#233c5d; --day-glint:#cbeaff44;
+    --day-edge:#9bcaff36; --day-glow:#0079c333; --day-haze:#6465fc26;
+  }
+}
+body:not(.deep-mode) {
+  background-image:radial-gradient(ellipse 66% 560px at 10% 12px,var(--day-glow),transparent),
+                   radial-gradient(ellipse 60% 620px at 89% 68px,var(--day-haze),transparent);
+}
+header.topbar,header.topbar .popover,.hero-chart-pane .chart-tooltip {
+  background:var(--bg-elevated);backdrop-filter:none;-webkit-backdrop-filter:none;
+}
+:root header.topbar .brand .logo {
+  color:white;border:none;background:radial-gradient(ellipse at 5% 0%,#6bdaf6,transparent 58%),linear-gradient(145deg,#1170c7,#444bc6);
+  box-shadow:inset 0 1px 1px #fff9,inset 0 -2px 6px #00297844,0 4px 12px #3856c437;
+}
+.day-insight {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:13px;color:var(--text-secondary)}
+.day-stats {display:flex;gap:2px 12px;flex-wrap:wrap;align-items:center;flex:1 1 124px}
+#day-mean::before {content:"";display:inline-block;width:16px;border-top:2px dashed var(--day-guide);margin-right:6px;vertical-align:middle}
+#day-delta {color:var(--day-ink);font-weight:600}
+#day-delta:empty,.day-insight[hidden],#day-peak[hidden],#day-peak:not(.is-reset) path:last-child,#day-peak.is-reset path:first-child {display:none}
+#day-peak {
+  color:var(--day-ink);font:600 13px var(--font-sans);border:none;border-radius:22px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:0 14px;white-space:nowrap;
+}
+#day-peak,.segmented-thumb,.metric-seg button[aria-pressed=true],header.topbar .ctrl-btn {
+  background-color:var(--day-tint);
+  background-image:linear-gradient(155deg,var(--day-glint),transparent 35%,transparent 73%,var(--day-edge));
+  box-shadow:inset 0 1px 1px var(--day-glint),inset 0 0 0 1px var(--day-edge),0 2px 5px #00245812;
+}
+header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
+#day-peak:hover {box-shadow:inset 0 0 0 1px var(--day-guide),0 3px 12px var(--day-glow)}
+#day-peak:focus-visible {outline:2px solid var(--day-guide);outline-offset:3px}
+.hero-chart-pane .chart-foot {color:var(--text-secondary)}
+@media (prefers-reduced-motion:no-preference) {
+  :root[data-motion=full] #day-peak {transition:transform 150ms ease,box-shadow 150ms ease}
+  :root[data-motion=full] #day-peak:active {transform:scale(.97)}
+}
+@media (max-width:760px),(pointer:coarse) {
+  #day-peak {min-height:44px;padding:0 12px}
+  .day-insight {font-size:12px}
+}
+@media (prefers-reduced-transparency:reduce),(forced-colors:active) {
+  body:not(.deep-mode),#day-peak,.segmented-thumb,.metric-seg button[aria-pressed=true],header.topbar .ctrl-btn,header.topbar .logo {
+    background-image:none;box-shadow:none;
+  }
+  :root header.topbar .brand .logo {background:var(--text-primary);color:var(--bg-page);box-shadow:none}
+  #day-peak,.segmented-thumb,.metric-seg button[aria-pressed=true],header.topbar .ctrl-btn {outline:1px solid currentColor}
+}
+
+@media (max-width:639px) {
+  /* Use the caption area for the pinned value, keeping all bars visible. */
+  .hero-chart-pane .chart-stage:not(.is-mountain) .chart-tooltip:not([hidden]) {
+    top:calc(100% + 6px);left:0!important;right:0;min-width:0;padding:0;
+    border:none;box-shadow:none;background:var(--bg-surface);
+    display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;
+  }
+  .chart-stage:not(.is-mountain) .tt-date {margin:0}
+  .chart-stage:not(.is-mountain) .tt-sub {margin:0}
+  .chart-stage:not(.is-mountain):has(.chart-tooltip:not([hidden])) + .chart-foot {visibility:hidden;min-height:44px}
+}
+
+/* Keep the selected day distinct from the period-over-period comparison. */
+.bento-tools-card {--day-second:#35879c;--day-third:#746fbc;--day-fourth:#966581;--day-fifth:#728195}
+:root[data-theme=dark] .bento-tools-card {--day-second:#54b9c9;--day-third:#a39ee6;--day-fourth:#cf8cad;--day-fifth:#8393aa}
+.day-leader {display:flex;align-items:center;gap:12px;min-height:44px;text-align:right;font-size:12px;color:var(--text-secondary)}
+.day-leader strong {display:block;font-size:14px;color:var(--text-primary);margin-top:3px}
+.day-leader i {display:block;width:34px;height:34px;border-radius:50%;background:conic-gradient(var(--day-tip) var(--leader-share),var(--separator) 0);
+  -webkit-mask:radial-gradient(closest-side,transparent 71%,black 74%);mask:radial-gradient(closest-side,transparent 71%,black 74%)}
+.day-leader[hidden],.period-compare[hidden] {display:none}
+@media(min-width:640px) {
+  .hero-right {min-height:84px}
+  .chart-stage:not(.is-mountain) .chart-tooltip.day-pinned {display:none}
+}
+@media(max-width:639px) {
+  .day-leader {text-align:left}
+  .day-leader i {display:none}
+  .day-leader strong {font-size:13px}
+}
+@media(forced-colors:active) {.day-leader i {display:none}}
 
 /* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */
 @media (prefers-color-scheme: dark){

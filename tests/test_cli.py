@@ -116,10 +116,11 @@ class CliTests(unittest.TestCase):
         by_source = {}
         for entry in entries:
             by_source.setdefault(entry["source"], []).append(entry)
-        self.assertEqual({"claude", "antigravity", "gemini", "opencode"},
+        self.assertEqual({"codex", "claude", "antigravity", "gemini", "opencode"},
                          set(by_source))
 
         generated = datetime.fromisoformat(quota_block["generated_at"])
+        self.assertEqual(["week"], [e["window"] for e in by_source["codex"]])
         claude = by_source["claude"]
         self.assertEqual(2, len(claude))
         self.assertEqual([("5h", 300, 82.0), ("week", 10080, 61.0)],

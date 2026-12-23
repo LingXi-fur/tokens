@@ -405,7 +405,9 @@ def _parse_agy_json(obj, now_ts):
             gname = (_text(group.get("displayName"))
                      or _text(group.get("name"))
                      or _text(group.get("id")))
-            for bucket in group.get("buckets") or ():
+            if not isinstance(group.get("buckets"), list):
+                continue
+            for bucket in group["buckets"]:
                 add_bucket(gname, bucket)
 
     for list_key in ("buckets", "models", "quotas"):
@@ -475,15 +477,21 @@ def parse_agy_usage(stdout, now):
         try:
             obj = json.loads(stripped)
         except (TypeError, ValueError, RecursionError):
-            obj = None
+            return []
+
         if isinstance(obj, dict):
-            parsed = _parse_agy_json(obj, now_ts)
-            if parsed:
-                return parsed
-        elif isinstance(obj, list):
-            parsed = _parse_agy_json({"buckets": obj}, now_ts)
-            if parsed:
-                return parsed
+            if "status" in obj and str(obj["status"]).strip().upper() != "SUCCESS":
+                return []
+            if "command" in obj:
+                command = obj["command"]
+                if not isinstance(command, dict) or command.get("name") != "usage":
+                    return []
+                obj = command.get("data")
+            return _parse_agy_json(obj, now_ts)
+        if isinstance(obj, list):
+            return (_parse_agy_json({"buckets": obj}, now_ts)
+                    or _parse_agy_json({"groups": obj}, now_ts))
+        return []
     return _parse_agy_text(stripped, now_ts)
 
 
@@ -554,8 +562,17 @@ def _save_antigravity_cache(windows, observed_ts):
     )
 
 
+def agy_timeout():
+    """Limit the combined JSON and legacy text probes to one time budget."""
+    try:
+        seconds = float(os.environ.get("TOKENS_AGY_TIMEOUT_SECONDS", ""))
+    except ValueError:
+        return ANTIGRAVITY_CLI_TIMEOUT
+    return seconds if 1 <= seconds <= 30 else ANTIGRAVITY_CLI_TIMEOUT
+
+
 def collect_antigravity_quota(now, use_cache=True, save_cache=True):
-    """Query local ``agy usage`` CLI if installed and enabled, with <=3s timeout and cache."""
+    """Query local ``agy usage`` CLI if installed and enabled, with a bounded timeout and cache."""
     if _cli_disabled():
         return {
             "kind": "none",
@@ -579,13 +596,14 @@ def collect_antigravity_quota(now, use_cache=True, save_cache=True):
             "observed_at": None,
             "cached": False,
         }
-    deadline = time.monotonic() + ANTIGRAVITY_CLI_TIMEOUT
+    timeout = agy_timeout()
+    deadline = time.monotonic() + timeout
     try:
         proc = subprocess.run(
             [agy_path, "usage", "--json"],
             capture_output=True,
             text=True,
-            timeout=ANTIGRAVITY_CLI_TIMEOUT,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:

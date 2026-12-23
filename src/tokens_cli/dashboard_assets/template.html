@@ -173,6 +173,10 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
                 <span id="bento-mountain-toggle-label">山境</span>
               </button>
             </div>
+            <div class="day-leader" id="day-leader" hidden>
+              <div><span id="day-leader-label"></span><strong id="day-leader-name" class="num"></strong></div>
+              <i aria-hidden="true"></i>
+            </div>
             <div class="period-compare" id="bento-period-compare">
               <div class="period-meta">
                 <div class="period-delta num" id="bento-period-delta"></div>
@@ -194,6 +198,19 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
       </div>
 
       <div class="hero-chart-pane">
+        <div class="day-insight num" id="day-insight" hidden>
+          <div class="day-stats">
+            <span id="day-mean"></span>
+            <strong id="day-delta"></strong>
+          </div>
+          <button type="button" id="day-peak" aria-controls="bento-chart-stage" hidden>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12 6 4l3.5 6 2-3 3.5 5"/>
+              <path d="M6 3 2 7l4 4M2 7h8a4 4 0 0 1 0 8"/>
+            </svg>
+            <span id="day-action"></span>
+          </button>
+        </div>
         <div class="chart-stage" id="bento-chart-stage" tabindex="0" role="application" aria-label="每日趋势图，使用左右方向键查看单日，按 Esc 返回总览">
           <canvas id="bento-trend-canvas"></canvas>
           <div class="chart-tooltip" id="bento-chart-tooltip" hidden>
@@ -255,15 +272,15 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
     </div>
 
     <!-- 第二行：套餐额度同心双环横排（诚实 4 状态，390px 下 order: 2 紧凑双环） -->
-    <section class="bento-card bento-quota-card" id="bento-section-quota" aria-label="套餐额度监控">
+    <section class="bento-card bento-quota-card" id="bento-section-quota" hidden aria-label="套餐额度监控">
       <div class="bento-card-head">
         <div>
           <h2 class="bento-card-title" id="bento-quota-title">套餐额度</h2>
-          <p class="bento-card-sub" id="bento-quota-sub">外环为 5 小时滚动窗口，内环为每周累计；点击工具联动筛选</p>
+          <p class="bento-card-sub" id="bento-quota-sub"></p>
         </div>
         <div class="quota-legend" aria-hidden="true">
-          <span class="legend-item"><i class="legend-dot" style="background:var(--accent)"></i><span id="bento-leg-5h">外环 5h</span></span>
-          <span class="legend-item"><i class="legend-dot" style="background:var(--accent-ring-inner)"></i><span id="bento-leg-week">内环每周</span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent)"></i><span id="bento-leg-5h"></span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent-ring-inner)"></i><span id="bento-leg-week"></span></span>
           <span class="legend-item"><i class="legend-dot" style="background:var(--status-warning)"></i><span id="bento-leg-warn">≥80% 预警</span></span>
         </div>
       </div>
@@ -271,7 +288,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
       <div class="ring-grid" id="bento-ring-grid"></div>
 
       <div class="quota-foot">
-        <span id="bento-quota-honest-note">实心环 = 官方快照 · 虚线「估」= 估算 · 灰环 = 已过期 · 空环 = 无本地信号</span>
+        <span id="bento-quota-honest-note"></span>
         <button type="button" class="text-action" id="bento-toggle-inactive-btn" hidden></button>
       </div>
     </section>

@@ -6037,18 +6037,33 @@ let costPriceRevision=0,costStorageMode='ok',costPrices=null,costDraft=null,cost
 let costPendingFromReference=false;
 let costPendingRestoreKey=null,costEditorQuery='';
 const PRICING_SYNC_KEY='tk-pricing-sync-v1',PRICING_SYNC_COOLDOWN_MS=6*60*60*1000;
-let pricingRefreshInFlight=false,pricingAutoSyncLastAt=0;
+let pricingRefreshInFlight=false,pricingNextSyncAt=0,pricingRetryTimer=null;
+let pricingSessionSync=null,pricingFailureCount=0;
 // A failed local read must not trigger another external catalog request on retry.
-let pricingPendingSnapshot=null;
+let pricingPendingSnapshot=null,pricingCoverageBefore=null,pricingSlow=false;
+let costShowMissingOnly=false;
+function pricingMissingModels(){
+  return new Set(costEditorModels().filter(({m})=>!m.hidden&&!costEditorRefFor(m)).map(({m})=>m.model));
+}
+function pricingMissingButton(){
+  const count=pricingMissingModels().size;
+  if(!count&&!costShowMissingOnly)return '';
+  const label=costShowMissingOnly?costT('显示全部型号','Show all models'):costT('查看未匹配 ('+count+')','Unmatched ('+count+')');
+  return '<button type="button" class="ghostbtn" id="cost-pricing-missing" aria-pressed="'+costShowMissingOnly+'">'+esc(label)+'</button>';
+}
 const pricingRefreshState={kind:'idle',text:'',matchedCount:null,errorCode:null};
 function pricingIsLive(){return !!(typeof LIVE!=='undefined'&&LIVE&&LIVE.enabled===true);}
 function pricingSyncEnabled(){
+  if(pricingSessionSync!==null)return pricingSessionSync;
   try{return localStorage.getItem(PRICING_SYNC_KEY)==='1';}catch(e){return false;}
 }
 function pricingSyncSetEnabled(next){
   if(!pricingIsLive())return;
   const flag=next?'1':'0';
-  try{localStorage.setItem(PRICING_SYNC_KEY,flag);}catch(e){}
+  try{localStorage.setItem(PRICING_SYNC_KEY,flag);pricingSessionSync=null;}
+  catch(e){pricingSessionSync=!!next;}
+  if(!next){clearTimeout(pricingRetryTimer);pricingRetryTimer=null;}
+  else if(pricingFailureCount){pricingNextSyncAt=0;pricingFailureCount=0;}
   pricingSyncToggleUi();
 }
 function pricingOfflineHintText(){
@@ -6067,12 +6082,18 @@ function pricingFetchBtnLabel(){
 }
 function pricingFormatStateText(){
   if(pricingRefreshState.kind==='loading'&&pricingPendingSnapshot)return costT('正在加载本机快照…','Loading local snapshot…');
-  if(pricingRefreshState.kind==='loading')return costT('正在拉取公开价目表…','Fetching public price catalog…');
+  if(pricingRefreshState.kind==='loading')return pricingSlow
+    ?costT('仍在下载公开价目表，可能需要一分钟。请勿重复点击。','Still downloading the catalog. This can take a minute.')
+    :costT('正在拉取公开价目表…','Fetching public price catalog…');
   if(pricingRefreshState.kind==='ok'){
     const n=pricingRefreshState.matchedCount;
-    return n!=null
-      ?costT('已更新公开价目表，命中 '+n+' 个模型','Catalog updated ('+n+' matched)')
-      :costT('已更新公开价目表','Catalog updated');
+    const {added,missing,total}=pricingRefreshState;
+    const updated=total>0?costT('目录 '+total+' 条','Catalog: '+total):costT('已更新公开价目表','Catalog updated');
+    const matched=n===0?costT('未找到可补充的同名模型','no exact match for additional models'):
+      n!=null?costT('命中 '+n+' 个模型',''+n+' matched'):'';
+    const extra=added!=null?costT('新增 '+added+' 个',''+added+' new'):'';
+    const left=missing?costT(missing+' 个型号无参考价，可手填',missing+' without reference prices. Set manually.'):'';
+    return [updated,matched,extra,left].filter(Boolean).join(' · ');
   }
   if(pricingRefreshState.kind==='offline')return costT('已启用离线模式（TOKENS_OFFLINE=1），未发起请求','Offline mode enabled (TOKENS_OFFLINE=1); no request sent');
   if(pricingRefreshState.kind==='cooldown')return costT('刚刚已刷新，请稍后再试','Recently refreshed; please wait a moment');
@@ -6097,7 +6118,9 @@ function pricingSyncToggleUi(){
   if(popCb){popCb.checked=enabled;popCb.disabled=!live;}
   if(popSw)popSw.classList.toggle('on',enabled);
   if(popLbl)popLbl.textContent=costT('自动同步公开价目表','Auto-sync public catalog');
-  if(popSub)popSub.textContent=!live?costT('仅实时看板支持同步','Sync is available only in the live dashboard'):costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)');
+  const sessionHint=live&&pricingSessionSync!==null?costT('浏览器无法保存，仅当前页面有效。','Storage unavailable. This change only applies to this page.'):'';
+  if(popSub)popSub.textContent=!live?costT('仅实时看板支持同步','Sync is available only in the live dashboard'):
+    [sessionHint,pricingFormatStateText()||costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)')].filter(Boolean).join(' ');
   const costCb=document.getElementById('cost-pricing-sync');
   const costLbl=document.getElementById('cost-pricing-sync-label');
   if(costCb){costCb.checked=enabled;costCb.disabled=!live;}
@@ -6111,11 +6134,12 @@ function pricingSyncToggleUi(){
       modalActions.innerHTML='<span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span>';
     }
   }
+  if(modalActions&&live&&costDraft)modalActions.insertAdjacentHTML('beforeend',pricingMissingButton());
   if(modalStatus){
     const updated=DATA.pricing_catalog?.updated_at;
-    const hint=live
+    const hint=sessionHint||(live
       ?costT('同步偏好保存在此浏览器。用 tokens pricing clear 清除本机价格缓存。','This browser stores your sync preference. Run tokens pricing clear to clear the local cache.')
-      :costT('快照不会同步。tokens pricing clear 只清除本机缓存，不改变此快照。','Snapshots do not sync. tokens pricing clear removes the local cache and leaves this snapshot unchanged.');
+      :costT('快照不会同步。tokens pricing clear 只清除本机缓存，不改变此快照。','Snapshots do not sync. tokens pricing clear removes the local cache and leaves this snapshot unchanged.'));
     const stamp=updated?costT('目录更新时间 ','Catalog updated ')+updated:'';
     modalStatus.textContent=[pricingFormatStateText(),stamp,hint].filter(Boolean).join(' · ');
     modalStatus.dataset.kind=pricingRefreshState.kind;
@@ -6126,6 +6150,15 @@ function canRecoverPricing(snapshot){
     &&Number.isInteger(snapshot.revision)&&snapshot.revision>=pricingPendingSnapshot.revision;
 }
 function pricingMarkApplied(payload){
+  clearTimeout(pricingRetryTimer);
+  pricingRetryTimer=null;
+  pricingFailureCount=0;
+  pricingNextSyncAt=pricingSyncEnabled()?Date.now()+PRICING_SYNC_COOLDOWN_MS:0;
+  const missing=pricingMissingModels();
+  pricingRefreshState.missing=missing.size;
+  pricingRefreshState.added=pricingCoverageBefore?[...pricingCoverageBefore].filter(name=>!missing.has(name)).length:null;
+  pricingRefreshState.total=payload.total_count;
+  pricingCoverageBefore=null;
   pricingPendingSnapshot=null;
   pricingRefreshState.kind='ok';
   pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
@@ -6138,6 +6171,13 @@ async function pricingFetchCatalog(options){
   if(!pricingIsLive())return {ok:false,error:'offline_snapshot'};
   if(pricingRefreshInFlight)return {ok:false,error:'in_flight'};
   pricingRefreshInFlight=true;
+  if(!pricingPendingSnapshot)pricingCoverageBefore=pricingMissingModels();
+  pricingSlow=false;
+  const slowTimer=setTimeout(()=>{
+    pricingSlow=true;
+    pricingSyncToggleUi();
+    window.__bentoOnRender?.();
+  },6000);
   pricingRefreshState.kind='loading';
   pricingRefreshState.text='';
   pricingRefreshState.matchedCount=null;
@@ -6184,6 +6224,19 @@ async function pricingFetchCatalog(options){
     pricingRefreshState.errorCode='fetch_failed';
     pricingRefreshState.text='';
   }finally{
+    clearTimeout(slowTimer);
+    if(pricingSyncEnabled()&&pricingRefreshState.kind!=='ok'){
+      clearTimeout(pricingRetryTimer);
+      const offline=pricingRefreshState.kind==='offline';
+      const delay=offline?PRICING_SYNC_COOLDOWN_MS:[60000,300000,900000][Math.min(pricingFailureCount,2)];
+      pricingFailureCount++;
+      pricingNextSyncAt=Date.now()+delay;
+      // Retry transient failures only while the live page still needs prices.
+      if(!offline)pricingRetryTimer=setTimeout(()=>{
+        pricingRetryTimer=null;
+        if(!document.hidden&&pricingSyncEnabled())window.__bentoOnRender?.();
+      },delay);
+    }
     pricingRefreshInFlight=false;
     pricingSyncToggleUi();
     if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
@@ -6193,9 +6246,7 @@ async function pricingFetchCatalog(options){
 }
 function pricingMaybeAutoSync(pendingCount){
   if(!pricingIsLive()||!pricingSyncEnabled()||!(pendingCount>0)||pricingRefreshInFlight)return false;
-  const now=Date.now();
-  if(pricingAutoSyncLastAt>0&&(now-pricingAutoSyncLastAt)<PRICING_SYNC_COOLDOWN_MS)return false;
-  pricingAutoSyncLastAt=now;
+  if(Date.now()<pricingNextSyncAt||document.hidden)return false;
   pricingFetchCatalog({auto:true});
   return true;
 }
@@ -6295,6 +6346,7 @@ const COST_TIER_EN = Object.freeze({
   'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
 });
 function costReferenceLabel(ref){
+  if(ref&&ref.zenFree)return costT('OpenCode Zen · 免费档，所有记录均为零费用','OpenCode Zen · Free tier, all recorded charges are zero');
   if(ref&&ref.fromCatalog){
     const label=ref.catalog_label||ref.catalog||'Catalog';
     const parts=[label];
@@ -7541,6 +7593,7 @@ function costEditorModels(){
   return cost.models.map((m,i)=>({m,i})).filter(({m})=>m&&typeof m==='object'&&typeof m.source==='string'&&typeof m.model==='string'&&typeof m.identity==='string');
 }
 function costEditorMatches(models){
+  if(costShowMissingOnly)models=models.filter(({m})=>!m.hidden&&!costEditorRefFor(m));
   const query=costEditorQuery.trim().toLowerCase();
   return query?models.filter(({m})=>m.source.toLowerCase().includes(query)||m.model.toLowerCase().includes(query)):models;
 }
@@ -7549,7 +7602,8 @@ function costShowEditorKey(key){
   if(index<0){
     models=costEditorModels();index=models.findIndex(({m})=>costModelKey(m)===key);
     if(index<0)return false;
-    costEditorQuery='';
+    costEditorQuery='';costShowMissingOnly=false;
+    pricingSyncToggleUi();
   }
   costState.editorPage=Math.floor(index/COST_EDITOR_PAGE_SIZE);
   renderCostEditorList();
@@ -7568,6 +7622,17 @@ function costSelectorForKey(selector,key){return '#cost-editor-list '+selector+'
 function costFocusRowRate(key){
   const input=document.querySelector(costSelectorForKey('input.cost-rate',key));
   if(input&&!input.disabled)input.focus();
+}
+function costUnmatchedHint(m){
+  if(m.hidden)return '';
+  let reason;
+  if(m.model==='codex-unknown')reason=costT('日志缺少型号，无法核对单价','Missing model ID in the log');
+  else if(['codex-auto-review','gpt-reserve'].includes(m.model))reason=costT('未确认底层型号，请先核对服务记录','Underlying model unconfirmed. Check service records.');
+  else if(/[-:](free|trial)$/i.test(m.model))reason=costT('渠道价待核实，不能仅凭名称算作免费','Verify the provider offer. The name alone cannot confirm a zero rate.');
+  else if(/-preview$/i.test(m.model))reason=costT('预览版需核对历史费率和上下文档位','Check historical preview rates and context tiers.');
+  else if(m.source==='antigravity')reason=costT('未找到这个版本的精确价格，未沿用基础型号单价','No exact variant rate. Base model prices were not applied.');
+  else reason=costT('未找到精确参考价，可按渠道账单填写','No exact reference price. Check your provider bill.');
+  return '<div class="cost-ed-hint cost-ed-unmatched">'+esc(reason)+'</div>';
 }
 function renderCostEditorList(){
   if(!costDraft)return;
@@ -7602,11 +7667,12 @@ function renderCostEditorList(){
       const value=entry.rates[c]||'',invalid=!costParseRate(value).ok;
       return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+costT('待定价','pending')+'"'+disabled+'></label>';
     }).join('');
-    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
+    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div>'+(!reference&&!hasCustom?costUnmatchedHint(m):'')+'<div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
   }).join(''):'<div class="cost-empty-inline">'+(costEditorQuery.trim()?costT('没有匹配的模型；可清除搜索查看全部。','No matching models; clear search to show all.'):costT('没有可配置的模型。','No configurable models.'))+'</div>';
   renderCostPagerInto(document.getElementById('cost-editor-pager'),costState.editorPage,pageCount,step=>{costState.editorPage=Math.max(0,Math.min(costState.editorPage+step,pageCount-1));renderCostEditorList();},models.length);
 }
 function openCostEditor(){
+  costShowMissingOnly=false;
   const cost=DATA.cost;
   if(!cost||typeof cost!=='object'||cost.schema!==1)return;
   costDraft={currency:costPrices.currency,reference:costPrices.reference,prices:JSON.parse(JSON.stringify(costPrices.prices))};
@@ -7621,7 +7687,7 @@ function openCostEditor(){
   if(status)status.textContent=costStorageNoticeText();
   openModal(document.getElementById('cost-modal'),select);
 }
-function closeCostEditor(){costDraft=null;costPendingCurrency=null;costPendingFromReference=false;costPendingRestoreKey=null;costEditorQuery='';closeModal(document.getElementById('cost-modal'));}
+function closeCostEditor(){costShowMissingOnly=false;costDraft=null;costPendingCurrency=null;costPendingFromReference=false;costPendingRestoreKey=null;costEditorQuery='';closeModal(document.getElementById('cost-modal'));}
 function costSaveDraft(){
   if(!costDraft)return;
   const status=document.getElementById('cost-editor-status');
@@ -7786,6 +7852,13 @@ function costSaveDraft(){
   });
   const pricingBar=document.getElementById('cost-pricing-bar');
   if(pricingBar)pricingBar.addEventListener('click',e=>{
+    if(e.target.closest('#cost-pricing-missing')&&costDraft){
+      costShowMissingOnly=!costShowMissingOnly;
+      costEditorQuery='';costState.editorPage=0;
+      renderCostEditorList();pricingSyncToggleUi();
+      document.getElementById('cost-editor-search')?.focus();
+      return;
+    }
     const btn=e.target.closest('button[data-pricing-refresh]');
     if(btn&&!btn.disabled)pricingFetchCatalog({force:true});
   });

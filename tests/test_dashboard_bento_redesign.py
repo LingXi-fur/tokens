@@ -257,12 +257,12 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
-    def test_storage_bar_filter_quota_four_states_and_model_expand(self):
+    def test_storage_bar_filter_quota_visibility_and_model_expand(self):
         ctx, page, _, errors = self._open_page(1440, 900)
         try:
             self.assertEqual(errors, [])
 
-            # Quota 4 states directly from DATA.quota.entries + inactive Codex folded
+            # Only numeric quotas directly from DATA.quota.entries + inactive Codex folded
             quota_info = page.evaluate(
                 """() => {
                     const tiles = [...document.querySelectorAll('#bento-ring-grid .ring-tile')];
@@ -284,7 +284,7 @@ class DashboardBentoRedesignTests(unittest.TestCase):
                     };
                 }"""
             )
-            self.assertEqual(quota_info["count"], 4)
+            self.assertEqual(quota_info["count"], 3)
             by_tool = {s["tool"]: s for s in quota_info["states"]}
             self.assertEqual(by_tool["claude"]["state"], "estimated")
             self.assertTrue(by_tool["claude"]["hasDashed"])
@@ -295,20 +295,18 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             self.assertFalse(by_tool["antigravity"]["hasStale"])
             self.assertEqual(by_tool["gemini"]["state"], "stale")
             self.assertTrue(by_tool["gemini"]["hasStale"])
-            self.assertEqual(by_tool["opencode"]["state"], "no_signal")
-            self.assertFalse(by_tool["opencode"]["hasArc"])
-            self.assertIn("无百分比信号", by_tool["opencode"]["text"])
+            self.assertNotIn("opencode", by_tool)
             self.assertFalse(quota_info["inactiveHidden"])
             self.assertIn("Codex", quota_info["inactiveText"])
 
             # Expand inactive Codex
             page.click("#bento-toggle-inactive-btn")
             self.assertEqual(
-                page.locator("#bento-ring-grid .ring-tile").count(), 5
+                page.locator("#bento-ring-grid .ring-tile").count(), 4
             )
             page.click("#bento-toggle-inactive-btn")
             self.assertEqual(
-                page.locator("#bento-ring-grid .ring-tile").count(), 4
+                page.locator("#bento-ring-grid .ring-tile").count(), 3
             )
 
             # Storage bar segment click filters hero & model rows; click again clears
@@ -336,6 +334,61 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             self.assertEqual(first_trigger.get_attribute("aria-expanded"), "true")
             first_detail = page.locator("#bento-model-rows .model-detail").first
             self.assertTrue(first_detail.is_visible())
+        finally:
+            ctx.close()
+
+    def test_day_peak_ties_metric_switch_reset_and_single_day(self):
+        ctx, page, requests, errors = self._open_page(390, 844)
+        try:
+            page.evaluate("window.__BENTO__.setRange('7d')")
+            page.click('#bento-metric-seg [data-metric="tokens"]')
+            # This fixture has equal token totals on all seven displayed days.
+            peak = page.locator("#day-peak")
+            self.assertIn("12-09", peak.inner_text())
+            self.assertIn("Token", page.inner_text("#day-mean"))
+            peak.press("Enter")
+            self.assertEqual(page.evaluate("__BENTO__.state.lockedIdx"), 0)
+            self.assertIn("0%", page.inner_text("#day-delta"))
+            self.assertIn("0%", page.inner_text("#bento-chart-live"))
+            page.click('#bento-metric-seg [data-metric="cost"]')
+            self.assertEqual(page.evaluate("__BENTO__.state.lockedIdx"), 0)
+            page.keyboard.press("Escape")
+            self.assertIsNone(page.evaluate("__BENTO__.state.lockedIdx"))
+            self.assertFalse(page.inner_text("#day-delta"))
+            peak.click()
+            peak.click()
+            self.assertIsNone(page.evaluate("__BENTO__.state.lockedIdx"))
+            page.evaluate("window.__BENTO__.setRange('today')")
+            self.assertTrue(peak.is_hidden())
+            self.assertEqual(requests, [])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+    def test_selected_day_links_contributions_and_kpis(self):
+        ctx, page, requests, errors = self._open_page()
+        try:
+            page.click('#bento-metric-seg [data-metric="tokens"]')
+            total = page.inner_text("#bento-kpi-tokens")
+            before = page.inner_text("#bento-tool-title")
+            page.click("#day-peak")
+            self.assertIn("12-09", page.inner_text("#bento-tool-title"))
+            self.assertIn("Claude", page.inner_text("#day-leader-name"))
+            self.assertIn("35%", page.inner_text("#day-leader-name"))
+            self.assertIn("35%", page.inner_text("#bento-chart-live"))
+            self.assertNotEqual(page.inner_text("#bento-kpi-tokens"), total)
+            self.assertEqual(page.inner_text("#bento-kpi-today"), "2026-12-09")
+            page.locator("#bento-chart-stage").press("ArrowRight")
+            self.assertIn("12-10", page.inner_text("#bento-tool-title"))
+            page.locator("#bento-chart-stage").press("Escape")
+            self.assertEqual(page.inner_text("#bento-tool-title"), before)
+            self.assertEqual(page.inner_text("#bento-kpi-tokens"), total)
+            self.assertTrue(page.locator("#day-leader").is_hidden())
+            page.locator(".tool-row").first.click()
+            page.click("#day-peak")
+            self.assertTrue(page.locator("#day-leader").is_hidden())
+            self.assertEqual(requests, [])
+            self.assertEqual(errors, [])
         finally:
             ctx.close()
 
