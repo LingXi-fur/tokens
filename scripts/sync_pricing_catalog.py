@@ -608,8 +608,8 @@ def sync_catalog_data(
             if not updated_entry.get("tier"):
                 updated_entry["tier"] = candidate["tier"]
             prices[model_key] = updated_entry
-            if vendor in vendors:
-                vendors[vendor]["date"] = as_of
+            if current["vendor"] in vendors:
+                vendors[current["vendor"]]["date"] = as_of
             updated.append({
                 "model": model_key,
                 "vendor": current["vendor"],

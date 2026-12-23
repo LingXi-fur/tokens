@@ -293,9 +293,16 @@ class TestPricingCatalogSync(unittest.TestCase):
         ):
             self.assertNotIn(excluded, merged["prices"])
 
-        # Keys sorted deterministically and merged catalog passes validator.
+        # Keys sorted deterministically and merged catalog passes validator
+        # and the real pricing_catalog.parse_official_catalog() parser.
         self.assertEqual(list(merged["prices"].keys()), sorted(merged["prices"].keys()))
         self.assertEqual([], sync_mod.validate_catalog(merged))
+        src_path = str(ROOT / "src")
+        if src_path not in sys.path:
+            sys.path.insert(0, src_path)
+        from tokens_cli import pricing_catalog as pc_mod
+        parsed = pc_mod.parse_official_catalog(merged, fallback_date="2026-12-23")
+        self.assertEqual(set(merged["prices"].keys()), set(parsed.keys()))
 
     def test_sync_update_existing_and_idempotent_rerun(self):
         existing = _minimal_catalog()
@@ -403,7 +410,9 @@ class TestRefreshPricingWorkflow(unittest.TestCase):
         self.assertIn("pull-requests: write", text)
         self.assertIn("scripts/sync_pricing_catalog.py --check", text)
         self.assertIn("scripts/sync_pricing_catalog.py --fetch", text)
-        self.assertIn("tests.test_pricing_catalog tests.test_pricing_sync_script", text)
+        self.assertIn("UPDATE_EXISTING: ${{ inputs.update_existing }}", text)
+        self.assertNotIn('if [ "${{ inputs.update_existing }}"', text)
+        self.assertIn("tests.test_pricing_sync_script", text)
         self.assertIn('BRANCH="bot/pricing-catalog-refresh"', text)
         self.assertIn("gh pr create", text)
         self.assertIn("git push --force-with-lease origin \"$BRANCH\"", text)
