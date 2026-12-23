@@ -1,0 +1,477 @@
+from tests import _hermetic  # noqa: F401
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from tokens_cli import (  # noqa: E402
+    cline_usage,
+    config,
+    doctor,
+    quota,
+    readers,
+    sources,
+)
+
+
+def _write_task(tasks_root: Path, task_id: str, messages, *, history=None) -> Path:
+    task_dir = tasks_root / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
+    ui_path = task_dir / "ui_messages.json"
+    ui_path.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    if history is not None:
+        (task_dir / "api_conversation_history.json").write_text(
+            json.dumps(history, ensure_ascii=False), encoding="utf-8"
+        )
+    return ui_path
+
+
+class ClineDiscoveryTests(unittest.TestCase):
+    def test_platform_default_paths_darwin_linux_win32(self):
+        darwin = config.resolve_cline_dirs(env={}, home="/synthetic/home", platform="darwin")
+        self.assertEqual(
+            (
+                "/synthetic/home/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+                "/synthetic/home/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            ),
+            darwin,
+        )
+
+        linux_default = config.resolve_cline_dirs(env={}, home="/synthetic/home", platform="linux")
+        self.assertEqual(
+            (
+                "/synthetic/home/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+                "/synthetic/home/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            ),
+            linux_default,
+        )
+
+        linux_xdg = config.resolve_cline_dirs(
+            env={"XDG_CONFIG_HOME": "/synthetic/xdg"}, home="/synthetic/home", platform="linux"
+        )
+        self.assertEqual(
+            (
+                "/synthetic/xdg/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+                "/synthetic/xdg/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks",
+            ),
+            linux_xdg,
+        )
+
+        win_default = config.resolve_cline_dirs(
+            env={}, home=r"C:\SyntheticUser", platform="win32"
+        )
+        self.assertEqual(
+            (
+                r"C:\SyntheticUser\AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
+                r"C:\SyntheticUser\AppData\Roaming\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks",
+            ),
+            win_default,
+        )
+
+        win_appdata = config.resolve_cline_dirs(
+            env={"APPDATA": r"D:\Roaming"}, home=r"C:\SyntheticUser", platform="win32"
+        )
+        self.assertEqual(
+            (
+                r"D:\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
+                r"D:\Roaming\Code\User\globalStorage\rooveterinaryinc.roo-cline\tasks",
+            ),
+            win_appdata,
+        )
+
+    def test_env_override_single_multi_and_dedup(self):
+        posix_override = config.resolve_cline_dirs(
+            env={"TOKENS_CLINE_DIR": "/synthetic/a:/synthetic/b:/synthetic/a/"},
+            home="/synthetic/home",
+            platform="linux",
+        )
+        self.assertEqual(("/synthetic/a", "/synthetic/b"), posix_override)
+
+        win_override = config.resolve_cline_dirs(
+            env={"TOKENS_CLINE_DIR": r"D:\tasks\cline;D:\tasks\roo;d:\tasks\cline"},
+            home=r"C:\SyntheticUser",
+            platform="win32",
+        )
+        self.assertEqual((r"D:\tasks\cline", r"D:\tasks\roo"), win_override)
+
+    def test_display_path_across_platforms_and_override(self):
+        self.assertEqual(
+            "/synthetic/one / /synthetic/two",
+            sources.display_path(
+                "cline",
+                env={"TOKENS_CLINE_DIR": "/synthetic/one:/synthetic/two"},
+                platform="linux",
+            ),
+        )
+        self.assertEqual(
+            r"D:\a / D:\b",
+            sources.display_path(
+                "cline",
+                env={"TOKENS_CLINE_DIR": r"D:\a;D:\b"},
+                platform="win32",
+            ),
+        )
+        self.assertIn(
+            "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+            sources.display_path("cline", env={}, platform="darwin"),
+        )
+        self.assertIn(
+            r"%USERPROFILE%\AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
+            sources.display_path("cline", env={}, platform="win32"),
+        )
+        self.assertIn(
+            "rooveterinaryinc.roo-cline",
+            sources.display_path("cline", env={}, platform="linux"),
+        )
+
+    def test_discover_cline_and_roo_dedup_and_skips_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cline_tasks = root / "cline" / "tasks"
+            roo_tasks = root / "roo" / "tasks"
+            c_ui = _write_task(
+                cline_tasks,
+                "task-cline-1",
+                [],
+                history=[{"role": "user", "content": "secret"}],
+            )
+            r_ui = _write_task(roo_tasks, "task-roo-1", [])
+            # Symlink pointing at cline_tasks via TOKENS_CLINE_DIR must dedup cleanly.
+            dup_link = root / "cline-link"
+            dup_ok = False
+            try:
+                os.symlink(cline_tasks, dup_link)
+                dup_ok = True
+            except (OSError, NotImplementedError):
+                dup_ok = False
+
+            env_val = os.pathsep.join(
+                [str(cline_tasks), str(roo_tasks)] + ([str(dup_link)] if dup_ok else [str(cline_tasks)])
+            )
+            with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": env_val}, clear=False):
+                found = cline_usage.discover()
+            expected = sorted([str(c_ui), str(r_ui)])
+            self.assertEqual(expected, found)
+            self.assertTrue(all(p.endswith("ui_messages.json") for p in found))
+            self.assertFalse(any("api_conversation_history.json" in p for p in found))
+
+
+class ClineParseAndPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.tasks_dir = self.root / "tasks"
+        self.cache_dir = self.root / "cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.patches = [
+            mock.patch.object(config, "CLINE_DIRS", (str(self.tasks_dir),)),
+            mock.patch.object(config, "CACHE_DIR", str(self.cache_dir)),
+            mock.patch.object(config, "CACHE_FILE", str(self.cache_dir / "records-v8.json")),
+            mock.patch.object(config, "TZ", ZoneInfo("UTC")),
+            mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": ""}, clear=False),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def test_parse_extracts_metadata_and_accounting_contract(self):
+        ts_ms = int(datetime(2026, 12, 20, 10, 30, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        ui_path = _write_task(
+            self.tasks_dir,
+            "task-001",
+            [
+                # Ignored non-api_req_started messages.
+                {"ts": ts_ms, "type": "say", "say": "text", "text": "SECRET_PROMPT_DO_NOT_READ"},
+                {"ts": ts_ms, "type": "ask", "ask": "followup", "text": "SECRET_ASK"},
+                # Valid entry with explicit model and all four token fields.
+                {
+                    "ts": ts_ms + 1000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps(
+                        {
+                            "request": "SECRET_REQUEST_TEXT",
+                            "tokensIn": 1200,
+                            "tokensOut": 340,
+                            "cacheWrites": 500,
+                            "cacheReads": 800,
+                            "model": "claude-sonnet-4.6",
+                        }
+                    ),
+                },
+                # Valid entry using apiModelId and missing optional cache fields.
+                {
+                    "ts": ts_ms + 2000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps(
+                        {
+                            "apiModelId": "gpt-5.1",
+                            "tokensIn": 200,
+                            "tokensOut": 50,
+                        }
+                    ),
+                },
+                # Valid entry with missing model -> "cline-unknown" and null cache fields.
+                {
+                    "ts": ts_ms + 3000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps(
+                        {
+                            "tokensIn": 100,
+                            "tokensOut": 25,
+                            "cacheReads": None,
+                            "cacheWrites": None,
+                        }
+                    ),
+                },
+                # Zero-token in-flight entries -> skipped cleanly without incrementing partial.
+                {
+                    "ts": ts_ms + 4000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"request": "in-flight", "tokensIn": 0, "tokensOut": 0}),
+                },
+                {
+                    "ts": ts_ms + 5000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"request": "no-usage"}),
+                },
+                {
+                    "ts": ts_ms + 6000,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": None, "tokensOut": None}),
+                },
+            ],
+            history=[{"role": "user", "content": "SECRET_HISTORY_FILE"}],
+        )
+
+        real_open = open
+
+        def guarded_open(path, *args, **kwargs):
+            if "api_conversation_history.json" in str(path):
+                raise AssertionError(f"Must never open conversation history: {path}")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=guarded_open):
+            records, partial = cline_usage.parse_state(str(ui_path))
+
+        self.assertEqual(0, partial)
+        self.assertEqual(3, len(records))
+
+        r0, r1, r2 = records
+        self.assertEqual("cline", r0["source"])
+        self.assertEqual("task-001", r0["session"])
+        self.assertEqual("", r0["cwd"])
+        self.assertEqual("claude-sonnet-4.6", r0["model"])
+        self.assertEqual(1200, r0["input"])
+        self.assertEqual(340, r0["output"])
+        self.assertEqual(800, r0["cache_read"])
+        self.assertEqual(500, r0["cache_write"])
+        self.assertEqual(2840, r0["total"])
+        self.assertEqual("2026-12-20", r0["date"])
+        self.assertTrue(r0["ts"].endswith("+00:00"))
+        self.assertEqual([1200, 340, 800, 500, 0], r0["billing"]["parts"])
+        self.assertFalse(r0["billing"]["uncertain"])
+        self.assertEqual(([1200, 340, 800, 500, 0], False), readers.billing_view(r0))
+
+        self.assertEqual("gpt-5.1", r1["model"])
+        self.assertEqual(250, r1["total"])
+        self.assertEqual([200, 50, 0, 0, 0], r1["billing"]["parts"])
+        self.assertFalse(r1["billing"]["uncertain"])
+
+        self.assertEqual("cline-unknown", r2["model"])
+        self.assertEqual(125, r2["total"])
+        self.assertEqual([100, 25, 0, 0, 0], r2["billing"]["parts"])
+        self.assertFalse(r2["billing"]["uncertain"])
+
+        serialized = json.dumps(records, ensure_ascii=False)
+        for secret in ("SECRET_PROMPT_DO_NOT_READ", "SECRET_ASK", "SECRET_REQUEST_TEXT", "SECRET_HISTORY_FILE"):
+            self.assertNotIn(secret, serialized)
+
+    def test_timezone_conversion_and_missing_ts_diagnostics(self):
+        # 2026-12-20T20:00:00Z -> 2026-12-21 in Asia/Shanghai.
+        ts_ms = int(datetime(2026, 12, 20, 20, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        ui_path = _write_task(
+            self.tasks_dir,
+            "task-tz",
+            [
+                {
+                    "ts": ts_ms,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": 10, "tokensOut": 5}),
+                },
+                {
+                    # Missing ts -> skipped & counted.
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": 10, "tokensOut": 5}),
+                },
+                {
+                    # Non-JSON text -> skipped & counted.
+                    "ts": ts_ms,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": "{bad json",
+                },
+                {
+                    # Boolean ts -> rejected & counted.
+                    "ts": True,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": 10, "tokensOut": 5}),
+                },
+            ],
+        )
+        before_missing = cline_usage.MISSING_TIME_COUNT
+        with mock.patch.object(config, "TZ", ZoneInfo("Asia/Shanghai")):
+            records, partial = cline_usage.parse_state(str(ui_path))
+        self.assertEqual(1, len(records))
+        self.assertEqual("2026-12-21", records[0]["date"])
+        self.assertTrue(records[0]["ts"].endswith("+08:00"))
+        self.assertEqual(3, partial)
+        self.assertEqual(before_missing + 2, cline_usage.MISSING_TIME_COUNT)
+
+    def test_corrupt_json_and_cache_roundtrip(self):
+        ts_ms = int(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        _write_task(
+            self.tasks_dir,
+            "task-good",
+            [
+                {
+                    "ts": ts_ms,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": 40, "tokensOut": 10, "cacheReads": 5, "cacheWrites": 2}),
+                }
+            ],
+        )
+        bad_dir = self.tasks_dir / "task-bad"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        bad_file = bad_dir / "ui_messages.json"
+        bad_file.write_text("{not valid json", encoding="utf-8")
+
+        non_list_dir = self.tasks_dir / "task-dict"
+        non_list_dir.mkdir(parents=True, exist_ok=True)
+        (non_list_dir / "ui_messages.json").write_text('{"oops": true}', encoding="utf-8")
+
+        with self.assertRaises(readers.CorruptSourceFile):
+            cline_usage.parse_state(str(bad_file))
+
+        report = {}
+        cold = readers.read_all(sources=["cline"], use_cache=True, collection_report=report)
+        self.assertEqual(1, len(cold))
+        self.assertEqual(57, cold[0]["total"])
+        self.assertEqual({"skipped": {"cline": {"parse_error": 2}}}, report)
+
+        # Warm read uses cache for task-good and retries corrupt files (never cached).
+        cache_data = json.loads((self.cache_dir / "records-v8.json").read_text(encoding="utf-8"))
+        self.assertNotIn("cline::" + str(bad_file), cache_data)
+        warm_report = {}
+        warm = readers.read_all(sources=["cline"], use_cache=True, collection_report=warm_report)
+        self.assertEqual(cold, warm)
+        self.assertEqual({"skipped": {"cline": {"parse_error": 2}}}, warm_report)
+
+    def test_invalid_token_values_sanitized_and_marked_uncertain(self):
+        ts_ms = int(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        ui_path = _write_task(
+            self.tasks_dir,
+            "task-invalid",
+            [
+                {
+                    "ts": ts_ms,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": -5, "tokensOut": 20}),
+                }
+            ],
+        )
+        records, partial = cline_usage.parse_state(str(ui_path))
+        self.assertEqual(0, partial)
+        self.assertEqual(1, len(records))
+        rec = records[0]
+        self.assertEqual(0, rec["total"])
+        self.assertTrue(rec["billing"]["uncertain"])
+        self.assertIn("invalid_input", rec["billing"]["reasons"])
+        self.assertEqual([0, 0, 0, 0, 0], rec["billing"]["parts"])
+
+    def test_quota_reports_honest_no_signal_and_no_duplicate_output(self):
+        now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        report = quota.collect(sources=["cline"], use_cache=False, now=now)
+        self.assertEqual("none", report["cline"]["kind"])
+        self.assertFalse(report["cline"]["available"])
+        self.assertEqual("no_local_quota_signal", report["cline"]["reason"])
+        self.assertEqual(
+            [
+                {
+                    "source": "cline",
+                    "group": None,
+                    "window": None,
+                    "window_minutes": None,
+                    "used_percent": None,
+                    "resets_at": None,
+                    "signal": "none",
+                    "status": "unavailable",
+                    "observed_at": None,
+                    "reason": "no_local_quota_signal",
+                }
+            ],
+            report["entries"],
+        )
+        # Default quota sources must NOT include cline (quota_supported=False).
+        self.assertNotIn("cline", quota.DEFAULT_SOURCES)
+
+        for lang, expected in (
+            ("en", "Cline: no local quota signal"),
+            ("zh", "Cline：该工具没有本地额度信号"),
+        ):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                quota.print_report(report, lang=lang)
+            text = buf.getvalue()
+            self.assertEqual(1, text.count(expected), text)
+
+    def test_doctor_discovers_cline_tasks(self):
+        ts_ms = int(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        _write_task(
+            self.tasks_dir,
+            "task-doc",
+            [
+                {
+                    "ts": ts_ms,
+                    "type": "say",
+                    "say": "api_req_started",
+                    "text": json.dumps({"tokensIn": 100, "tokensOut": 20}),
+                }
+            ],
+        )
+        report = doctor.collect(sources=["cline"])
+        src_rows = {row["source"]: row for row in report["sources"]}
+        self.assertIn("cline", src_rows)
+        self.assertTrue(src_rows["cline"]["exists"])
+        self.assertEqual(1, src_rows["cline"]["files"])
+        self.assertEqual(1, src_rows["cline"]["readable"])
+        disc_rows = {row["source"]: row for row in report["discovery"]}
+        self.assertTrue(disc_rows["cline"]["exists"])
+        self.assertEqual(1, disc_rows["cline"]["files"])
+
+
+if __name__ == "__main__":
+    unittest.main()

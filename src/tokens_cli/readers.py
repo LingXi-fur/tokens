@@ -835,6 +835,33 @@ def _antigravity_billing(tokens):
     return _billing_result(present, values, parts, reasons)
 
 
+# Cline / Roo Code ui_messages.json api_req_started metadata:
+# input = tokensIn, output = tokensOut, cache_read = cacheReads,
+# cache_write = cacheWrites; total = input + output + cache_read + cache_write.
+_CLINE_BILLING_KEYS = {
+    "input": "tokensIn",
+    "output": "tokensOut",
+    "cache_read": "cacheReads",
+    "cache_write": "cacheWrites",
+}
+
+
+def _cline_billing(usage):
+    present, values = _field_evidence(usage, _CLINE_BILLING_KEYS)
+    reasons = []
+    for name in ("input", "output", "cache_read", "cache_write"):
+        if present[name] and values[name] is None:
+            reasons.append("invalid_" + name)
+    parts = None
+    if not reasons:
+        inp = values["input"] if present["input"] else 0
+        outp = values["output"] if present["output"] else 0
+        cache_read = values["cache_read"] if present["cache_read"] else 0
+        cache_write = values["cache_write"] if present["cache_write"] else 0
+        parts = [inp, outp, cache_read, cache_write, 0]
+    return _billing_result(present, values, parts, reasons)
+
+
 # ---------- Optional CCR model resolution ----------
 # Claude logs may contain request aliases (for example a Claude tier name) or
 # an actual backend name. A local CCR router can resolve aliases for its owner.
@@ -1723,6 +1750,24 @@ def antigravity_parse(path):
     return antigravity_parse_state(path)[0]
 
 
+# ---------- Cline / Roo Code ----------
+
+def cline_files():
+    from . import cline_usage
+    return cline_usage.discover()
+
+
+def cline_parse_state(path):
+    from . import cline_usage
+    records, partial = cline_usage.parse_state(path)
+    return ([_sanitize_token_record(record, "cline") for record in records],
+            partial)
+
+
+def cline_parse(path):
+    return cline_parse_state(path)[0]
+
+
 # ---------- Codex ----------
 
 def codex_files():
@@ -1922,7 +1967,7 @@ def _cached_records_valid(records, source, sizes=None):
     if not isinstance(records, list):
         return False
     fields = (_RECORD_FIELDS | {"cwd"}
-              if source in ("claude", "opencode", "antigravity")
+              if source in ("claude", "opencode", "antigravity", "cline")
               else _RECORD_FIELDS)
     if source == "claude":
         fields = fields | {"request_model"}
@@ -2540,6 +2585,8 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             recs, partial = opencode_parse_state(path)
                         elif src == "antigravity" and parse_fn is antigravity_parse:
                             recs, partial = antigravity_parse_state(path)
+                        elif src == "cline" and parse_fn is cline_parse:
+                            recs, partial = cline_parse_state(path)
                         else:
                             recs = parse_fn(path)
                             if src == "claude":
