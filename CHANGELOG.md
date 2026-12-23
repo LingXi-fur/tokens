@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- One-click anonymized 2× Retina PNG share card inside the Bento dashboard (client-side Canvas 2D, dark/light switch, download and clipboard copy with fallback, bilingual UI, `Synthetic demo` badge) (#134). / Bento 看板内一键生成匿名 2× Retina PNG 分享卡片（纯前端 Canvas 2D、深浅色切换、保存与复制图片含降级提示、中英双语、演示模式自动标注「合成演示」）（#134）。
+- Add first-party vendor bare-name indexing for LiteLLM catalogs, offline `tokens pricing search`, and read-only `pricing_catalog` cache status in `tokens doctor` (`--json` and terminal) (#135). / 为 LiteLLM 价目表补齐一手厂商前缀裸名索引，新增纯离线 `tokens pricing search` 子命令，并在 `tokens doctor`（终端与 `--json`）展示公开价目表缓存状态（#135）。
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
