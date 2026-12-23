@@ -886,7 +886,7 @@ def _tool_period_diff(arguments, *, now=None):
         sources=[source_filter] if source_filter is not None else None,
         anonymize=anonymize,
         today=today,
-        tz_name=tz_label,
+        tz_name=tz_label if tz_arg is not None else None,
     )
     models = diff["models"][:MAX_TOP_MODELS]
     if anonymize:

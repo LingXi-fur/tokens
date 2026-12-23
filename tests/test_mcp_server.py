@@ -819,6 +819,17 @@ class McpServerUnitTests(unittest.TestCase):
             })
             self.assertTrue(bad["result"]["isError"], bad_args)
 
+        # Fixed-offset config.TZ (e.g. UTC+08:00) must not crash diff_cli ZoneInfo lookup.
+        with mock.patch.object(config, "TZ", timezone(timedelta(hours=8))):
+            offset_res = self._call({
+                "jsonrpc": "2.0",
+                "id": 64,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": {"period": "week"}},
+            })
+            self.assertFalse(offset_res["result"]["isError"], offset_res)
+            self.assertEqual(offset_res["result"]["structuredContent"]["period"], "week")
+
         self.assertEqual(before, _snapshot_dir(self.cache))
 
 
