@@ -106,12 +106,74 @@ def resolve_opencode_db(env=None, home=None):
     return norm(os.path.join(data_root, "opencode", "opencode.db"))
 
 
+CLINE_EXTENSION_IDS = (
+    "saoudrizwan.claude-dev",
+    "rooveterinaryinc.roo-cline",
+)
+
+
+def resolve_cline_dirs(env=None, home=None, platform=None):
+    """VS Code globalStorage tasks roots for Cline and Roo Code.
+
+    When ``TOKENS_CLINE_DIR`` is set and non-empty, it overrides the defaults
+    (supporting a single directory or ``os.pathsep``-separated directories;
+    when ``platform='win32'`` is passed explicitly, ``;`` is used).
+    """
+    env_map = _env(env)
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    sep = os.pathsep if native else (";" if is_win else ":")
+    norm = pathmod.normpath
+
+    def _dedup(paths):
+        seen = set()
+        out = []
+        for raw in paths:
+            cleaned = norm(raw)
+            if native:
+                try:
+                    key = os.path.normcase(os.path.realpath(cleaned))
+                except (OSError, ValueError):
+                    key = os.path.normcase(cleaned)
+            else:
+                key = cleaned.lower() if is_win else cleaned
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(cleaned)
+        return tuple(out)
+
+    override = env_map.get("TOKENS_CLINE_DIR")
+    if override:
+        parts = [entry.strip() for entry in override.split(sep) if entry.strip()]
+        if parts:
+            return _dedup(parts)
+
+    base_home = _home(home)
+    if is_win:
+        root = env_map.get("APPDATA") or pathmod.join(base_home, "AppData", "Roaming")
+        storage = pathmod.join(root, "Code", "User", "globalStorage")
+    elif plat == "darwin":
+        storage = pathmod.join(
+            base_home, "Library", "Application Support", "Code", "User", "globalStorage"
+        )
+    else:
+        root = env_map.get("XDG_CONFIG_HOME") or pathmod.join(base_home, ".config")
+        storage = pathmod.join(root, "Code", "User", "globalStorage")
+    return _dedup(
+        pathmod.join(storage, ext_id, "tasks") for ext_id in CLINE_EXTENSION_IDS
+    )
+
+
 CLAUDE_PROJECTS = resolve_claude_projects(home=HOME)
 GEMINI_TMP = resolve_gemini_tmp(home=HOME)
 CODEX_SESSIONS = resolve_codex_sessions(home=HOME)
 CODEX_ARCHIVED_SESSIONS = resolve_codex_archived_sessions(home=HOME)
 # OpenCode（sst/opencode）把会话与逐条助手消息用量存进 XDG 数据目录下的 SQLite。
 OPENCODE_DB = resolve_opencode_db(home=HOME)
+CLINE_DIRS = resolve_cline_dirs(home=HOME)
 
 
 def _cache_root():

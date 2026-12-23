@@ -55,6 +55,14 @@
     "reason": "string",
     "events": []
   },
+  "cline": {
+    "selected": "boolean",
+    "kind": "string",
+    "available": "boolean",
+    "reason": "string",
+    "windows": [],
+    "events": []
+  },
   "parsed_files": "integer",
   "entries": [
     {
