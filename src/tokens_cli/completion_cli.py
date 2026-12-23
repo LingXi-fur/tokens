@@ -52,8 +52,13 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("tmux", "Configure managed tokens block in tmux.conf"),
         ("mcp-claude", "Register tokens MCP server in Claude Code"),
         ("mcp-cursor", "Register tokens MCP server in Cursor"),
+        ("mcp-codex", "Register tokens MCP server in Codex CLI"),
+        ("mcp-gemini", "Register tokens MCP server in Gemini CLI"),
+        ("mcp-windsurf", "Register tokens MCP server in Windsurf"),
         ("swiftbar", "Install managed SwiftBar or xbar menu bar plugin"),
         ("raycast", "Install managed Raycast inline Script Command"),
+        ("sketchybar", "Install managed SketchyBar plugin script"),
+        ("waybar", "Install managed Waybar JSON module script"),
     ),
     "pricing": (
         ("update", "Download public static pricing catalog JSON"),

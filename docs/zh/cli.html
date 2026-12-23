@@ -130,6 +130,26 @@ tokens setup swiftbar --uninstall</code></pre>
 tokens setup raycast --dry-run
 tokens setup raycast
 tokens setup raycast --uninstall</code></pre>
+<h3 id="setup-mcp-codex"><code>tokens setup mcp-codex</code></h3><p>在 <code>~/.codex/config.toml</code>（优先遵循 <code>TOKENS_CODEX_CONFIG</code>，其次 <code>CODEX_HOME/config.toml</code>）中安全地添加或移除由标记界定的 TOML 配置块（<code># &gt;&gt;&gt; tokens mcp-codex &gt;&gt;&gt;</code> … <code># &lt;&lt;&lt; tokens mcp-codex &lt;&lt;&lt;</code>），定义 <code>[mcp_servers.tokens]</code>。通过 <code>shlex</code> 安全解析自定义 <code>--command</code> 并进行 TOML 转义，标记外内容按字节原样保留，写入私有权限（<code>0600</code>）备份与新文件，未托管或存在歧义的 <code>[mcp_servers.tokens]</code> 默认拒绝覆盖（需 <code>--force</code>）。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup mcp-codex --print
+tokens setup mcp-codex --dry-run
+tokens setup mcp-codex
+tokens setup mcp-codex --uninstall</code></pre>
+<h3 id="setup-mcp-gemini"><code>tokens setup mcp-gemini</code></h3><p>在 Gemini CLI 配置 <code>~/.gemini/settings.json</code>（遵循 <code>TOKENS_GEMINI_SETTINGS</code>）中安全地注册或移除只读 <code>mcpServers.tokens</code> 条目，具备与 <code>mcp-claude</code> 相同的幂等性、兄弟键保留、私有权限（<code>0600</code>）备份、保权原子写入、冲突拒绝与 JSON 校验保证。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup mcp-gemini --print
+tokens setup mcp-gemini --dry-run
+tokens setup mcp-gemini
+tokens setup mcp-gemini --uninstall</code></pre>
+<h3 id="setup-mcp-windsurf"><code>tokens setup mcp-windsurf</code></h3><p>在 Windsurf MCP 配置 <code>~/.codeium/windsurf/mcp_config.json</code>（遵循 <code>TOKENS_WINDSURF_MCP_CONFIG</code>）中安全地注册或移除只读 <code>mcpServers.tokens</code> 条目，具备与 <code>mcp-claude</code> 相同的幂等性、兄弟键保留、私有权限（<code>0600</code>）备份、保权原子写入、冲突拒绝与 JSON 校验保证。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup mcp-windsurf --print
+tokens setup mcp-windsurf --dry-run
+tokens setup mcp-windsurf
+tokens setup mcp-windsurf --uninstall</code></pre>
+<h3 id="setup-sketchybar"><code>tokens setup sketchybar</code></h3><p>在 <code>~/.config/sketchybar/plugins</code>（优先遵循 <code>TOKENS_SKETCHYBAR_DIR</code>，其次 <code>$XDG_CONFIG_HOME/sketchybar/plugins</code>）中安全地安装或移除可执行的（<code>0755</code>）tokens 托管 SketchyBar 插件脚本（<code>tokens.sh</code>）。包含 <code># tokens-managed: sketchybar</code> 标记，安全调用 <code>sketchybar --set "${NAME:-tokens}" label="..."</code>（缺少 <code>sketchybar</code> 时优雅打印标签），具备与 <code>swiftbar</code> 相同的幂等性、私有权限（<code>0600</code>）备份、外部脚本拒绝与安全 Shell 命令校验保证。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens line</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup sketchybar --print
+tokens setup sketchybar --dry-run
+tokens setup sketchybar
+tokens setup sketchybar --uninstall</code></pre>
+<h3 id="setup-waybar"><code>tokens setup waybar</code></h3><p>在 <code>~/.config/waybar/scripts</code>（优先遵循 <code>TOKENS_WAYBAR_DIR</code>，其次 <code>$XDG_CONFIG_HOME/waybar/scripts</code>）中安全地安装或移除可执行的（<code>0755</code>）tokens 托管 Waybar 自定义模块脚本（<code>tokens-waybar.sh</code>）。安全转义引号、反斜杠、换行与控制字符并输出合法 Waybar JSON（<code>{"text", "tooltip", "class": "tokens"}</code>），同时打印可复制的 <code>config.jsonc</code> 片段（<code>--json</code> 下位于 <code>config_snippet</code> 字段）。具备与 <code>swiftbar</code> 相同的幂等性、私有权限（<code>0600</code>）备份、外部脚本拒绝与安全 Shell 命令校验保证。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens line</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup waybar --print
+tokens setup waybar --dry-run
+tokens setup waybar
+tokens setup waybar --uninstall</code></pre>
 <h2 id="pricing">公开价目表（<code>pricing</code>）</h2><p>常规命令与 <code>tokens serve</code> 启动默认绝不联网。如需为内置表尚未收录的新模型补全官方参考美元单价，可显式运行 <code>tokens pricing update</code>（或在 <code>tokens serve</code> 同源页面手动触发 <code>POST /api/pricing/refresh</code>，需带 <code>X-Tokens-Request: 1</code>）。仅通过 HTTPS 拉取整份静态公开 JSON（不带任何查询参数、Cookie、认证头或用户模型名；优先精选 <code>docs/pricing.json</code>，再兜底 LiteLLM 或 OpenRouter）。设置 <code>TOKENS_OFFLINE=1</code> 可彻底禁止所有拉取。</p><p>外部单价经过严格十进制校验后以 <code>0600</code> 权限原子写入本地 <code>pricing-catalog-v1.json</code>，内置官方参考价始终拥有最高优先级、绝不会被覆盖。子命令：<code>update</code>（<code>--source official|litellm|openrouter|all</code>、<code>--json</code>）、<code>status</code>（纯本地只读离线检查、<code>--json</code>）、<code>search &lt;query&gt;</code>（离线子串搜索内置官方参考价与本地缓存价目表，支持 <code>--limit N</code>、<code>--json</code>、<code>--lang</code>）与 <code>clear</code>（清理缓存、<code>--json</code>）。</p><pre><code>tokens pricing status --json
 tokens pricing search claude
 tokens pricing search deepseek --limit 10 --json

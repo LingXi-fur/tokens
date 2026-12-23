@@ -334,7 +334,8 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         self.assertEqual(0, rc_en)
         for target in (
             "claude-statusline", "starship", "tmux",
-            "mcp-claude", "mcp-cursor", "swiftbar", "raycast",
+            "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
+            "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_en)
         self.assertIn("Examples:", out_en)
@@ -344,7 +345,8 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         self.assertIn("示例", out_zh)
         for target in (
             "claude-statusline", "starship", "tmux",
-            "mcp-claude", "mcp-cursor", "swiftbar", "raycast",
+            "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
+            "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_zh)
 
@@ -453,8 +455,15 @@ def _subprocess_env(fake_home, extra=None):
     env.pop("TOKENS_CLAUDE_MCP_CONFIG", None)
     env.pop("CLAUDE_CONFIG_DIR", None)
     env.pop("TOKENS_CURSOR_MCP_CONFIG", None)
+    env.pop("TOKENS_CODEX_CONFIG", None)
+    env.pop("CODEX_HOME", None)
+    env.pop("TOKENS_GEMINI_SETTINGS", None)
+    env.pop("TOKENS_WINDSURF_MCP_CONFIG", None)
     env.pop("TOKENS_SWIFTBAR_DIR", None)
     env.pop("TOKENS_RAYCAST_DIR", None)
+    env.pop("TOKENS_SKETCHYBAR_DIR", None)
+    env.pop("TOKENS_WAYBAR_DIR", None)
+    env.pop("XDG_CONFIG_HOME", None)
     if extra:
         env.update(extra)
     return env
@@ -2030,6 +2039,726 @@ class SetupMacIntegrationsTests(unittest.TestCase):
             "import sys\n"
             "from tokens_cli import cli\n"
             "for target in ('swiftbar', 'raycast'):\n"
+            "    try:\n"
+            "        cli.main(['setup', target, '--print'])\n"
+            "    except SystemExit as e:\n"
+            "        assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+
+class SetupMcpExtraTests(unittest.TestCase):
+    _JSON_TARGETS = (
+        ("mcp-gemini", "TOKENS_GEMINI_SETTINGS", "settings.json", "Gemini CLI"),
+        ("mcp-windsurf", "TOKENS_WINDSURF_MCP_CONFIG", "mcp_config.json", "Windsurf"),
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-mcp-extra-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.configs = {
+            "mcp-codex": self.fake_home / ".codex" / "config.toml",
+            "mcp-gemini": self.fake_home / ".gemini" / "settings.json",
+            "mcp-windsurf": self.fake_home / ".codeium" / "windsurf" / "mcp_config.json",
+        }
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TOKENS_CODEX_CONFIG": str(self.configs["mcp-codex"]),
+                "TOKENS_GEMINI_SETTINGS": str(self.configs["mcp-gemini"]),
+                "TOKENS_WINDSURF_MCP_CONFIG": str(self.configs["mcp-windsurf"]),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _assert_mode(self, path, expected):
+        if os.name == "posix":
+            actual = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(expected, actual, f"expected {oct(expected)} on {path}, got {oct(actual)}")
+
+    def test_codex_install_idempotent_update_uninstall_and_toml_validity(self):
+        cfg = self.configs["mcp-codex"]
+        self.assertFalse(cfg.exists())
+
+        # --print and --dry-run do zero writes.
+        rc_p, out_p, err_p = self._run_cli(["setup", "mcp-codex", "--print"])
+        self.assertEqual(0, rc_p, err_p)
+        self.assertIn(setup_cli.CODEX_MCP_MARKER_START, out_p)
+        self.assertIn("[mcp_servers.tokens]", out_p)
+        self.assertIn(setup_cli.CODEX_MCP_MARKER_END, out_p)
+        self.assertFalse(cfg.exists())
+
+        rc_d, out_d, err_d = self._run_cli(["setup", "mcp-codex", "--dry-run", "--json"])
+        self.assertEqual(0, rc_d, err_d)
+        pd = json.loads(out_d)
+        self.assertEqual("would_install", pd["state"])
+        self.assertTrue(pd["dry_run"])
+        self.assertTrue(pd["would_change"])
+        self.assertFalse(pd["changed"])
+        self.assertFalse(cfg.exists())
+
+        # Install onto an existing CRLF config file preserves surrounding bytes & mode.
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        existing = 'model = "o3"\r\n# keep this comment\r\n[mcp_servers.other]\r\ncommand = "other"\r\n'
+        cfg.write_bytes(existing.encode("utf-8"))
+        if os.name == "posix":
+            os.chmod(cfg, 0o640)
+
+        rc_i, out_i, err_i = self._run_cli(["setup", "mcp-codex", "--json", "--lang", "zh"])
+        self.assertEqual(0, rc_i, err_i)
+        pi = json.loads(out_i)
+        self.assertEqual("installed", pi["state"])
+        self.assertTrue(pi["changed"])
+        self.assertEqual(existing, _read_exact(pi["backup_path"]))
+        self._assert_mode(pi["backup_path"], 0o600)
+        self._assert_mode(cfg, 0o640)
+        raw_after = _read_exact(cfg)
+        self.assertTrue(raw_after.startswith(existing))
+        self.assertIn("\r\n# >>> tokens mcp-codex >>>\r\n", raw_after)
+        self.assertIn('[mcp_servers.tokens]\r\ncommand = "tokens"\r\nargs = ["mcp"]\r\n', raw_after)
+
+        # Idempotent rerun creates no backup.
+        baks_before = list(cfg.parent.glob("config.toml.bak.*"))
+        rc_r, out_r, err_r = self._run_cli(["setup", "mcp-codex", "--json"])
+        self.assertEqual(0, rc_r, err_r)
+        pr = json.loads(out_r)
+        self.assertEqual("already_configured", pr["state"])
+        self.assertFalse(pr["changed"])
+        self.assertIsNone(pr["backup_path"])
+        self.assertEqual(baks_before, list(cfg.parent.glob("config.toml.bak.*")))
+
+        # Custom multi-arg command with spaces/quotes parses cleanly and validates as TOML.
+        custom_cmd = '"/opt/my tools/python3" -m tokens_cli'
+        rc_c, out_c, err_c = self._run_cli(
+            ["setup", "mcp-codex", "--command", custom_cmd, "--json"]
+        )
+        self.assertEqual(0, rc_c, err_c)
+        pc = json.loads(out_c)
+        self.assertEqual("installed", pc["state"])
+        self.assertEqual("tokens", pc["previous_command"])
+        raw_custom = _read_exact(cfg)
+        self.assertIn('command = "/opt/my tools/python3"', raw_custom)
+        self.assertIn('args = ["-m", "tokens_cli", "mcp"]', raw_custom)
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            tomllib = None
+        if tomllib is not None:
+            parsed = tomllib.loads(raw_custom)
+            self.assertEqual("/opt/my tools/python3", parsed["mcp_servers"]["tokens"]["command"])
+            self.assertEqual(["-m", "tokens_cli", "mcp"], parsed["mcp_servers"]["tokens"]["args"])
+            self.assertEqual("other", parsed["mcp_servers"]["other"]["command"])
+
+        # Unbalanced quote rejected with exit 2.
+        rc_bad, _, err_bad = self._run_cli(
+            ["setup", "mcp-codex", "--command", 'tokens "unclosed', "--lang", "zh"]
+        )
+        self.assertEqual(2, rc_bad)
+        self.assertIn("--command", err_bad)
+
+        # Uninstall dry-run makes no change, real uninstall restores original bytes verbatim.
+        rc_ud, out_ud, err_ud = self._run_cli(
+            ["setup", "mcp-codex", "--uninstall", "--dry-run", "--json"]
+        )
+        self.assertEqual(0, rc_ud, err_ud)
+        self.assertEqual("would_uninstall", json.loads(out_ud)["state"])
+        self.assertEqual(raw_custom, _read_exact(cfg))
+
+        rc_u, out_u, err_u = self._run_cli(["setup", "mcp-codex", "--uninstall", "--json"])
+        self.assertEqual(0, rc_u, err_u)
+        pu = json.loads(out_u)
+        self.assertEqual("uninstalled", pu["state"])
+        self.assertTrue(pu["changed"])
+        self._assert_mode(pu["backup_path"], 0o600)
+        self.assertEqual(existing, _read_exact(cfg))
+
+    def test_codex_conflicts_ambiguous_and_corrupt_markers(self):
+        cfg = self.configs["mcp-codex"]
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+
+        # New file gets private 0600 mode.
+        rc_new, _, err_new = self._run_cli(["setup", "mcp-codex"])
+        self.assertEqual(0, rc_new, err_new)
+        self._assert_mode(cfg, 0o600)
+
+        # Unmanaged [mcp_servers.tokens] refused without --force, skipped on uninstall.
+        unmanaged = 'model = "o3"\n\n[mcp_servers.tokens]\ncommand = "custom-mcp"\nargs = ["serve"]\n'
+        cfg.write_bytes(unmanaged.encode("utf-8"))
+        rc_c, out_c, err_c = self._run_cli(["setup", "mcp-codex", "--lang", "en"])
+        self.assertEqual(1, rc_c)
+        self.assertEqual("", out_c)
+        self.assertIn("--force", err_c)
+        self.assertEqual(unmanaged, _read_exact(cfg))
+
+        rc_skip, out_skip, err_skip = self._run_cli(
+            ["setup", "mcp-codex", "--uninstall", "--force", "--json"]
+        )
+        self.assertEqual(0, rc_skip, err_skip)
+        self.assertEqual("external_config", json.loads(out_skip)["state"])
+        self.assertEqual(unmanaged, _read_exact(cfg))
+
+        # --force backs up and replaces the unmanaged table cleanly.
+        rc_f, out_f, err_f = self._run_cli(["setup", "mcp-codex", "--force", "--json"])
+        self.assertEqual(0, rc_f, err_f)
+        pf = json.loads(out_f)
+        self.assertEqual("installed", pf["state"])
+        self.assertEqual("custom-mcp", pf["previous_command"])
+        self.assertEqual(unmanaged, _read_exact(pf["backup_path"]))
+        self._assert_mode(pf["backup_path"], 0o600)
+        self.assertIn(setup_cli.CODEX_MCP_MARKER_START, _read_exact(cfg))
+
+        # Ambiguous subtable / inline key / duplicate table always refused.
+        for bad in (
+            '[mcp_servers.tokens]\ncommand = "a"\n[mcp_servers.tokens.env]\nFOO = "1"\n',
+            'mcp_servers.tokens.command = "a"\n',
+            '[mcp_servers.tokens]\ncommand = "a"\n[mcp_servers.tokens]\ncommand = "b"\n',
+            '# >>> tokens mcp-codex >>>\n[mcp_servers.tokens]\ncommand = "tokens"\n',
+        ):
+            with self.subTest(bad=bad):
+                cfg.write_bytes(bad.encode("utf-8"))
+                rc_b, out_b, _ = self._run_cli(["setup", "mcp-codex", "--force", "--json"])
+                self.assertEqual(1, rc_b)
+                self.assertIn(json.loads(out_b)["state"], ("conflict", "invalid_markers"))
+                self.assertEqual(bad, _read_exact(cfg))
+
+    def test_gemini_and_windsurf_install_siblings_conflicts_and_uninstall(self):
+        for target, _env, filename, label in self._JSON_TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                self.assertFalse(cfg.exists())
+
+                # --print and --dry-run do zero writes.
+                rc_p, out_p, err_p = self._run_cli(["setup", target, "--print"])
+                self.assertEqual(0, rc_p, err_p)
+                self.assertEqual(["mcp"], json.loads(out_p)["mcpServers"]["tokens"]["args"])
+                self.assertFalse(cfg.exists())
+
+                rc_d, out_d, err_d = self._run_cli(["setup", target, "--dry-run", "--json"])
+                self.assertEqual(0, rc_d, err_d)
+                self.assertEqual("would_install", json.loads(out_d)["state"])
+                self.assertFalse(cfg.exists())
+
+                # Install preserves sibling keys and sibling mcpServers.
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                initial = {
+                    "theme": "dark",
+                    "mcpServers": {
+                        "filesystem": {"command": "npx", "args": ["-y", "fs-server"]},
+                    },
+                }
+                cfg.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+
+                rc_i, out_i, err_i = self._run_cli(["setup", target, "--json", "--lang", "en"])
+                self.assertEqual(0, rc_i, err_i)
+                pi = json.loads(out_i)
+                self.assertEqual("installed", pi["state"])
+                self.assertIn(label, pi["message"])
+                self._assert_mode(pi["backup_path"], 0o600)
+                loaded = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual("dark", loaded["theme"])
+                self.assertEqual(initial["mcpServers"]["filesystem"], loaded["mcpServers"]["filesystem"])
+                self.assertEqual({"command": "tokens", "args": ["mcp"]}, loaded["mcpServers"]["tokens"])
+
+                # Idempotent rerun.
+                baks_before = list(cfg.parent.glob(f"{filename}.bak.*"))
+                rc_r, out_r, err_r = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(0, rc_r, err_r)
+                self.assertEqual("already_configured", json.loads(out_r)["state"])
+                self.assertEqual(baks_before, list(cfg.parent.glob(f"{filename}.bak.*")))
+
+                # Uninstall removes only tokens, keeps sibling mcpServers.
+                rc_u, out_u, err_u = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_u, err_u)
+                self.assertEqual("uninstalled", json.loads(out_u)["state"])
+                self.assertEqual(initial, json.loads(cfg.read_text(encoding="utf-8")))
+
+                # Unmanaged entry refused without --force, replaced with --force.
+                unmanaged = {"mcpServers": {"tokens": {"command": "custom", "args": ["other"], "env": {"A": "1"}}}}
+                cfg.write_text(json.dumps(unmanaged, indent=2) + "\n", encoding="utf-8")
+                rc_c, out_c, _ = self._run_cli(["setup", target, "--json", "--lang", "zh"])
+                self.assertEqual(1, rc_c)
+                self.assertEqual("conflict", json.loads(out_c)["state"])
+                self.assertEqual(unmanaged, json.loads(cfg.read_text(encoding="utf-8")))
+
+                rc_f, out_f, err_f = self._run_cli(["setup", target, "--force", "--json"])
+                self.assertEqual(0, rc_f, err_f)
+                self.assertEqual("installed", json.loads(out_f)["state"])
+                self.assertEqual(
+                    {"command": "tokens", "args": ["mcp"]},
+                    json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+                )
+
+                # Invalid JSON refused without modification.
+                cfg.write_text("{broken json", encoding="utf-8")
+                rc_j, out_j, _ = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(1, rc_j)
+                self.assertEqual("invalid_json", json.loads(out_j)["state"])
+                self.assertEqual("{broken json", cfg.read_text(encoding="utf-8"))
+
+    def test_mcp_extra_env_overrides_and_defaults_in_fresh_process(self):
+        plain_home = Path(self._tmp.name) / "plain-mcp-home"
+        plain_home.mkdir()
+        cases = (
+            ("mcp-codex", plain_home / ".codex" / "config.toml"),
+            ("mcp-gemini", plain_home / ".gemini" / "settings.json"),
+            ("mcp-windsurf", plain_home / ".codeium" / "windsurf" / "mcp_config.json"),
+        )
+        for target, expected in cases:
+            with self.subTest(target=target):
+                proc = subprocess.run(
+                    [sys.executable, "-m", "tokens_cli", "setup", target, "--dry-run", "--json"],
+                    env=_subprocess_env(plain_home),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(0, proc.returncode, proc.stderr)
+                self.assertEqual(str(expected), json.loads(proc.stdout)["path"])
+                self.assertFalse(expected.exists())
+
+        # CODEX_HOME overrides ~/.codex, TOKENS_CODEX_CONFIG overrides CODEX_HOME.
+        codex_home = Path(self._tmp.name) / "alt-codex"
+        p_ch = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-codex", "--dry-run", "--json"],
+            env=_subprocess_env(plain_home, {"CODEX_HOME": str(codex_home)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, p_ch.returncode, p_ch.stderr)
+        self.assertEqual(str(codex_home / "config.toml"), json.loads(p_ch.stdout)["path"])
+
+        explicit_codex = Path(self._tmp.name) / "explicit-codex.toml"
+        p_co = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-codex", "--dry-run", "--json"],
+            env=_subprocess_env(
+                plain_home,
+                {"CODEX_HOME": str(codex_home), "TOKENS_CODEX_CONFIG": str(explicit_codex)},
+            ),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, p_co.returncode, p_co.stderr)
+        self.assertEqual(str(explicit_codex), json.loads(p_co.stdout)["path"])
+
+    def test_mcp_extra_help_and_zero_heavy_imports(self):
+        for target in ("mcp-codex", "mcp-gemini", "mcp-windsurf"):
+            with self.subTest(target=target):
+                rc_en, out_en, _ = self._run_cli(["setup", target, "--help"])
+                self.assertEqual(0, rc_en)
+                for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang"):
+                    self.assertIn(flag, out_en)
+                rc_zh, out_zh, _ = self._run_cli(["setup", target, "--help", "--lang", "zh"])
+                self.assertEqual(0, rc_zh)
+                self.assertIn("演练", out_zh)
+                self.assertIn("示例", out_zh)
+
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "for target in ('mcp-codex', 'mcp-gemini', 'mcp-windsurf'):\n"
+            "    try:\n"
+            "        cli.main(['setup', target, '--print'])\n"
+            "    except SystemExit as e:\n"
+            "        assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+
+class SetupDesktopBarTests(unittest.TestCase):
+    _TARGETS = (
+        ("sketchybar", "TOKENS_SKETCHYBAR_DIR", "tokens.sh", setup_cli.SKETCHYBAR_MARKER),
+        ("waybar", "TOKENS_WAYBAR_DIR", "tokens-waybar.sh", setup_cli.WAYBAR_MARKER),
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-bars-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.dirs = {
+            "sketchybar": self.fake_home / "sketchybar-plugins",
+            "waybar": self.fake_home / "waybar-scripts",
+        }
+        self.scripts = {
+            "sketchybar": self.dirs["sketchybar"] / "tokens.sh",
+            "waybar": self.dirs["waybar"] / "tokens-waybar.sh",
+        }
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TOKENS_SKETCHYBAR_DIR": str(self.dirs["sketchybar"]),
+                "TOKENS_WAYBAR_DIR": str(self.dirs["waybar"]),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _assert_mode(self, path, expected):
+        if os.name == "posix":
+            actual = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(expected, actual, f"expected {oct(expected)} on {path}, got {oct(actual)}")
+
+    def test_fresh_install_idempotent_print_dry_run_uninstall_and_conflict(self):
+        for target, _env, filename, marker in self._TARGETS:
+            with self.subTest(target=target):
+                script = self.scripts[target]
+                self.assertFalse(script.exists())
+
+                # --print and --dry-run do zero writes.
+                rc_p, out_p, err_p = self._run_cli(["setup", target, "--print"])
+                self.assertEqual(0, rc_p, err_p)
+                self.assertIn(marker, out_p)
+                if target == "waybar":
+                    self.assertIn("# config.jsonc:", out_p)
+                    self.assertIn("custom/tokens", out_p)
+                self.assertFalse(script.exists())
+
+                rc_pj, out_pj, err_pj = self._run_cli(["setup", target, "--print", "--json"])
+                self.assertEqual(0, rc_pj, err_pj)
+                pj = json.loads(out_pj)
+                self.assertIn(marker, pj["snippet"])
+                if target == "waybar":
+                    self.assertIn('"return-type": "json"', pj["config_snippet"])
+                self.assertFalse(script.exists())
+
+                rc_d, out_d, err_d = self._run_cli(["setup", target, "--dry-run", "--json"])
+                self.assertEqual(0, rc_d, err_d)
+                self.assertEqual("would_install", json.loads(out_d)["state"])
+                self.assertFalse(script.exists())
+
+                # Fresh install creates 0755 script with marker and no hardcoded local paths.
+                rc_i, out_i, err_i = self._run_cli(["setup", target, "--lang", "en"])
+                self.assertEqual(0, rc_i, err_i)
+                self.assertTrue(script.is_file())
+                self._assert_mode(script, 0o755)
+                raw = _read_exact(script)
+                self.assertTrue(raw.startswith("#!/usr/bin/env bash\n"))
+                self.assertIn(marker, raw)
+                self.assertIn("# tokens-command: tokens line", raw)
+                self.assertIn("TOKENS_CMD=(tokens line)", raw)
+                self.assertNotIn("/Users/", raw)
+                if target == "waybar":
+                    self.assertIn('"custom/tokens": {', out_i)
+                else:
+                    self.assertIn("sketchybar --add item", out_i)
+
+                # Idempotent rerun + heals missing exec bit.
+                rc_r, out_r, err_r = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(0, rc_r, err_r)
+                self.assertEqual("already_configured", json.loads(out_r)["state"])
+                self.assertEqual([], list(script.parent.glob(f"{filename}.bak.*")))
+                if os.name == "posix":
+                    os.chmod(script, 0o644)
+                    rc_h, out_h, err_h = self._run_cli(["setup", target, "--json"])
+                    self.assertEqual(0, rc_h, err_h)
+                    self.assertEqual("installed", json.loads(out_h)["state"])
+                    self._assert_mode(script, 0o755)
+                    self._assert_mode(json.loads(out_h)["backup_path"], 0o600)
+
+                # Uninstall removes only managed file with 0600 backup.
+                rc_u, out_u, err_u = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_u, err_u)
+                pu = json.loads(out_u)
+                self.assertEqual("uninstalled", pu["state"])
+                self.assertFalse(script.exists())
+                self._assert_mode(pu["backup_path"], 0o600)
+
+                # External unmanaged script refused without --force and skipped on uninstall.
+                script.parent.mkdir(parents=True, exist_ok=True)
+                external = "#!/usr/bin/env bash\necho user script\n"
+                script.write_bytes(external.encode("utf-8"))
+                rc_e, out_e, _ = self._run_cli(["setup", target, "--json", "--lang", "zh"])
+                self.assertEqual(1, rc_e)
+                self.assertEqual("conflict", json.loads(out_e)["state"])
+                self.assertEqual(external, _read_exact(script))
+
+                rc_su, out_su, _ = self._run_cli(["setup", target, "--uninstall", "--force", "--json"])
+                self.assertEqual(0, rc_su)
+                self.assertEqual("external_config", json.loads(out_su)["state"])
+                self.assertEqual(external, _read_exact(script))
+
+                rc_f, out_f, err_f = self._run_cli(["setup", target, "--force", "--json"])
+                self.assertEqual(0, rc_f, err_f)
+                self.assertEqual("installed", json.loads(out_f)["state"])
+                self.assertEqual(external, _read_exact(json.loads(out_f)["backup_path"]))
+                self._assert_mode(script, 0o755)
+
+                # Unsafe command rejected with exit 2.
+                rc_bad, _, err_bad = self._run_cli(
+                    ["setup", target, "--command", "tokens line $(id)", "--lang", "zh"]
+                )
+                self.assertEqual(2, rc_bad)
+                self.assertIn("--command", err_bad)
+
+    def test_bash_syntax_and_runtime_execution_including_waybar_json_escaping(self):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash not available on PATH")
+
+        # Syntax check generated scripts and waybar --print output.
+        for target, _env, _filename, _marker in self._TARGETS:
+            rc_p, out_p, err_p = self._run_cli(["setup", target, "--print"])
+            self.assertEqual(0, rc_p, err_p)
+            chk_p = subprocess.run(
+                [bash, "-n"],
+                input=out_p,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(0, chk_p.returncode, chk_p.stderr)
+
+            rc, _, err = self._run_cli(["setup", target, "--force"])
+            self.assertEqual(0, rc, err)
+            chk = subprocess.run(
+                [bash, "-n", str(self.scripts[target])],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(0, chk.returncode, chk.stderr)
+
+        if os.name != "posix":
+            return
+
+        fake_bin = Path(self._tmp.name) / "fake-bar-bin"
+        fake_bin.mkdir()
+        fake_tokens = fake_bin / "tokens"
+        fake_sketchybar = fake_bin / "sketchybar"
+        sketchy_log = Path(self._tmp.name) / "sketchybar-args.txt"
+
+        # 1. SketchyBar runtime with fake sketchybar binary & without it.
+        fake_tokens.write_text("#!/usr/bin/env bash\nprintf '$1.50 · 42k\\n'\n", encoding="utf-8")
+        os.chmod(fake_tokens, 0o755)
+        fake_sketchybar.write_text(
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > '{sketchy_log}'\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_sketchybar, 0o755)
+
+        run_env = _subprocess_env(
+            self.fake_home,
+            {"PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}", "NAME": "ai_tokens"},
+        )
+        rc_sb, _, err_sb = self._run_cli(["setup", "sketchybar", "--command", str(fake_tokens), "--force"])
+        self.assertEqual(0, rc_sb, err_sb)
+        run_sb = subprocess.run(
+            [bash, str(self.scripts["sketchybar"])],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_sb.returncode, run_sb.stderr)
+        self.assertEqual(
+            ["--set", "ai_tokens", "label=Tk $1.50 · 42k"],
+            sketchy_log.read_text(encoding="utf-8").splitlines(),
+        )
+
+        # Without sketchybar on PATH, prints label gracefully.
+        run_sb_fallback = subprocess.run(
+            [bash, str(self.scripts["sketchybar"])],
+            env=_subprocess_env(self.fake_home, {"PATH": "/usr/bin:/bin"}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_sb_fallback.returncode, run_sb_fallback.stderr)
+        self.assertEqual("Tk $1.50 · 42k\n", run_sb_fallback.stdout)
+
+        # Failing tokens command falls back to Tk —.
+        fake_tokens.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        run_sb_fail = subprocess.run(
+            [bash, str(self.scripts["sketchybar"])],
+            env=_subprocess_env(self.fake_home, {"PATH": "/usr/bin:/bin"}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_sb_fail.returncode, run_sb_fail.stderr)
+        self.assertEqual("Tk —\n", run_sb_fail.stdout)
+
+        # 2. Waybar runtime with adversarial quotes, backslashes, tabs, newlines, Unicode.
+        adversarial = 'say "hi" \\ path\tline1\nsecond "line" \\\\ end'
+        fake_tokens.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf 'say \"hi\" \\\\ path\\tline1\\nsecond \"line\" \\\\\\\\ end\\n'\n",
+            encoding="utf-8",
+        )
+        rc_wb, _, err_wb = self._run_cli(["setup", "waybar", "--command", str(fake_tokens), "--force"])
+        self.assertEqual(0, rc_wb, err_wb)
+        run_wb = subprocess.run(
+            [bash, str(self.scripts["waybar"])],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_wb.returncode, run_wb.stderr)
+        parsed_wb = json.loads(run_wb.stdout)
+        self.assertEqual("tokens", parsed_wb["class"])
+        self.assertEqual('Tk say "hi" \\ path\tline1', parsed_wb["text"])
+        self.assertEqual(adversarial, parsed_wb["tooltip"])
+
+        # Pure-bash fallback branch (hide python3 with a minimal bin dir).
+        minimal_bin = Path(self._tmp.name) / "no-python-bin"
+        minimal_bin.mkdir()
+        for tool in ("head", "tr", "env", "bash"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, minimal_bin / tool)
+        wb_script_text = _read_exact(self.scripts["waybar"]).replace(
+            'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+            f'export PATH="{minimal_bin}"',
+        )
+        wb_nopy = Path(self._tmp.name) / "waybar-nopy.sh"
+        wb_nopy.write_text(wb_script_text, encoding="utf-8")
+        os.chmod(wb_nopy, 0o755)
+        run_wb_nopy = subprocess.run(
+            [bash, str(wb_nopy)],
+            env=_subprocess_env(self.fake_home, {"PATH": str(minimal_bin)}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_wb_nopy.returncode, run_wb_nopy.stderr)
+        parsed_nopy = json.loads(run_wb_nopy.stdout)
+        self.assertEqual("tokens", parsed_nopy["class"])
+        self.assertEqual('Tk say "hi" \\ path\tline1', parsed_nopy["text"])
+        self.assertEqual(adversarial, parsed_nopy["tooltip"])
+
+        # Failing tokens command still yields valid Waybar JSON.
+        fake_tokens.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        run_wb_fail = subprocess.run(
+            [bash, str(self.scripts["waybar"])],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(0, run_wb_fail.returncode, run_wb_fail.stderr)
+        parsed_fail = json.loads(run_wb_fail.stdout)
+        self.assertEqual("Tk —", parsed_fail["text"])
+        self.assertEqual("tokens", parsed_fail["class"])
+
+    def test_bar_env_overrides_xdg_and_defaults_in_fresh_process(self):
+        plain_home = Path(self._tmp.name) / "plain-bar-home"
+        plain_home.mkdir()
+        xdg_cfg = Path(self._tmp.name) / "xdg-cfg"
+
+        for target, env_name, sub, filename in (
+            ("sketchybar", "TOKENS_SKETCHYBAR_DIR", "sketchybar/plugins", "tokens.sh"),
+            ("waybar", "TOKENS_WAYBAR_DIR", "waybar/scripts", "tokens-waybar.sh"),
+        ):
+            with self.subTest(target=target):
+                p_def = subprocess.run(
+                    [sys.executable, "-m", "tokens_cli", "setup", target, "--dry-run", "--json"],
+                    env=_subprocess_env(plain_home),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(0, p_def.returncode, p_def.stderr)
+                self.assertEqual(str(plain_home / ".config" / sub / filename), json.loads(p_def.stdout)["path"])
+
+                p_xdg = subprocess.run(
+                    [sys.executable, "-m", "tokens_cli", "setup", target, "--dry-run", "--json"],
+                    env=_subprocess_env(plain_home, {"XDG_CONFIG_HOME": str(xdg_cfg)}),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(0, p_xdg.returncode, p_xdg.stderr)
+                self.assertEqual(str(xdg_cfg / sub / filename), json.loads(p_xdg.stdout)["path"])
+
+                explicit = Path(self._tmp.name) / f"explicit-{target}"
+                p_ov = subprocess.run(
+                    [sys.executable, "-m", "tokens_cli", "setup", target, "--dry-run", "--json"],
+                    env=_subprocess_env(plain_home, {"XDG_CONFIG_HOME": str(xdg_cfg), env_name: str(explicit)}),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(0, p_ov.returncode, p_ov.stderr)
+                self.assertEqual(str(explicit / filename), json.loads(p_ov.stdout)["path"])
+
+    def test_bar_targets_help_and_zero_heavy_imports(self):
+        for target in ("sketchybar", "waybar"):
+            with self.subTest(target=target):
+                rc_en, out_en, _ = self._run_cli(["setup", target, "--help"])
+                self.assertEqual(0, rc_en)
+                for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang"):
+                    self.assertIn(flag, out_en)
+                rc_zh, out_zh, _ = self._run_cli(["setup", target, "--help", "--lang", "zh"])
+                self.assertEqual(0, rc_zh)
+                self.assertIn("演练", out_zh)
+                self.assertIn("示例", out_zh)
+
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "for target in ('sketchybar', 'waybar'):\n"
             "    try:\n"
             "        cli.main(['setup', target, '--print'])\n"
             "    except SystemExit as e:\n"
