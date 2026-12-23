@@ -6031,6 +6031,8 @@ let costPendingFromReference=false;
 let costPendingRestoreKey=null,costEditorQuery='';
 const PRICING_SYNC_KEY='tk-pricing-sync-v1',PRICING_SYNC_COOLDOWN_MS=6*60*60*1000;
 let pricingRefreshInFlight=false,pricingAutoSyncLastAt=0;
+// A failed local read must not trigger another external catalog request on retry.
+let pricingPendingSnapshot=null;
 const pricingRefreshState={kind:'idle',text:'',matchedCount:null,errorCode:null};
 function pricingIsLive(){return !!(typeof LIVE!=='undefined'&&LIVE&&LIVE.enabled===true);}
 function pricingSyncEnabled(){
@@ -6049,11 +6051,15 @@ function pricingOfflineHintText(){
   );
 }
 function pricingFetchBtnLabel(){
+  if(pricingPendingSnapshot)return pricingRefreshInFlight
+    ?costT('正在加载…','Loading…')
+    :costT('重试加载快照','Retry snapshot');
   return pricingRefreshInFlight
     ?costT('正在拉取…','Fetching…')
     :costT('拉取公开价目表','Fetch latest prices');
 }
 function pricingFormatStateText(){
+  if(pricingRefreshState.kind==='loading'&&pricingPendingSnapshot)return costT('正在加载本机快照…','Loading local snapshot…');
   if(pricingRefreshState.kind==='loading')return costT('正在拉取公开价目表…','Fetching public price catalog…');
   if(pricingRefreshState.kind==='ok'){
     const n=pricingRefreshState.matchedCount;
@@ -6064,6 +6070,7 @@ function pricingFormatStateText(){
   if(pricingRefreshState.kind==='offline')return costT('已启用离线模式（TOKENS_OFFLINE=1），未发起请求','Offline mode enabled (TOKENS_OFFLINE=1); no request sent');
   if(pricingRefreshState.kind==='cooldown')return costT('刚刚已刷新，请稍后再试','Recently refreshed; please wait a moment');
   if(pricingRefreshState.kind==='error'){
+    if(pricingRefreshState.errorCode==='snapshot_failed')return costT('价目表已更新，但页面仍显示旧数据。请重试加载快照。','Catalog updated, but this page still shows old data. Retry the snapshot.');
     if(pricingRefreshState.errorCode==='refresh_in_progress')return costT('正在拉取公开价目表，请稍候','A catalog refresh is already running.');
     return costT('公开价目表拉取失败，请稍后重试','Failed to fetch the public catalog. Try again later.');
   }
@@ -6121,34 +6128,43 @@ async function pricingFetchCatalog(options){
   if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
   let result={ok:false,error:'fetch_failed'};
   try{
-    const body=opts.force?JSON.stringify({force:true}):'{}';
-    const resp=await fetch('/api/pricing/refresh',{
-      method:'POST',
-      headers:{'X-Tokens-Request':'1','Content-Type':'application/json'},
-      body,
-    });
-    let payload=null;
-    try{payload=await resp.json();}catch(e){payload=null;}
-    if(resp.ok&&payload&&payload.ok===true){
-      result=payload;
-      pricingRefreshState.kind='ok';
-      pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
-      pricingRefreshState.errorCode=null;
-      if(typeof window.__liveRefreshPricingSnapshot==='function'){
-        await window.__liveRefreshPricingSnapshot();
+    let payload=pricingPendingSnapshot;
+    if(!payload){
+      const body=opts.force?JSON.stringify({force:true}):'{}';
+      const resp=await fetch('/api/pricing/refresh',{
+        method:'POST',
+        headers:{'X-Tokens-Request':'1','Content-Type':'application/json'},
+        body,
+      });
+      try{payload=await resp.json();}catch(e){payload=null;}
+      if(!resp.ok||!payload||payload.ok!==true){
+        const code=(payload&&payload.error)||'fetch_failed';
+        result={ok:false,error:code,message:(payload&&payload.message)||''};
+        pricingRefreshState.errorCode=code;
+        pricingRefreshState.kind=code==='offline_disabled'?'offline':code==='cooldown'?'cooldown':'error';
+        pricingRefreshState.text=(payload&&payload.message)||'';
+        return result;
       }
-      costPriceRevision++;invalidateDerived();
-      if(costDraft)renderCostEditorList();
-      if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderLazy('cost',true);
-      if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
-      if(!opts.auto)toast(pricingFormatStateText());
-    }else{
-      const code=(payload&&payload.error)||'fetch_failed';
-      result={ok:false,error:code,message:(payload&&payload.message)||''};
-      pricingRefreshState.errorCode=code;
-      pricingRefreshState.kind=code==='offline_disabled'?'offline':code==='cooldown'?'cooldown':'error';
-      pricingRefreshState.text=(payload&&payload.message)||'';
     }
+    const applied=typeof window.__liveRefreshPricingSnapshot==='function'
+      && await window.__liveRefreshPricingSnapshot();
+    if(!applied){
+      pricingPendingSnapshot=payload;
+      pricingRefreshState.kind='error';
+      pricingRefreshState.errorCode='snapshot_failed';
+      if(!opts.auto)toast(pricingFormatStateText());
+      return {ok:false,error:'snapshot_failed'};
+    }
+    pricingPendingSnapshot=null;
+    result=payload;
+    pricingRefreshState.kind='ok';
+    pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
+    pricingRefreshState.errorCode=null;
+    costPriceRevision++;invalidateDerived();
+    if(costDraft)renderCostEditorList();
+    if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderLazy('cost',true);
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+    if(!opts.auto)toast(pricingFormatStateText());
   }catch(e){
     pricingRefreshState.kind='error';
     pricingRefreshState.errorCode='fetch_failed';

@@ -387,6 +387,50 @@ class PricingUiBrowserTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_catalog_success_requires_a_fresh_snapshot(self):
+        for lang, warning, success in (("zh", "页面仍显示旧数据", "命中 1 个模型"),
+                                       ("en", "page still shows old data", "1 matched")):
+            with self.subTest(lang=lang):
+                html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(), language=lang)
+                ctx = self._browser.new_context()
+                try:
+                    page = ctx.new_page()
+                    page.set_default_timeout(5000)
+                    url = "http://127.0.0.1:8765/"
+                    page.route("**/*", lambda route: route.abort())
+                    page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+                    posts = []
+
+                    def refresh(route):
+                        posts.append(route.request.post_data_json)
+                        route.fulfill(json={"ok": True, "matched_count": 1})
+
+                    page.route(url + "api/pricing/refresh", refresh)
+                    page.route(url + "api/snapshot", lambda route: route.fulfill(status=500))
+                    page.goto(url)
+                    page.evaluate("openCostEditor()")
+                    before = page.evaluate("DATA.pricing_catalog")
+                    result = page.evaluate("window.__pricingUi.fetchCatalog({auto: true})")
+                    self.assertIn(warning, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertIn(warning, page.locator("#cost-pricing-status").inner_text())
+                    self.assertNotIn(success, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertEqual(result["error"], "snapshot_failed")
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(before, page.evaluate("DATA.pricing_catalog"))
+                    page.route(url + "api/snapshot", lambda route: route.fulfill(
+                        json={"has_snapshot": True, "snapshot": snap_id, "wire": wire}))
+                    retry = page.locator("#cost-pricing-fetch-btn")
+                    self.assertIn("重试" if lang == "zh" else "Retry", retry.inner_text())
+                    retry.click()
+                    page.wait_for_function("window.__pricingUi.getState().kind === 'ok'")
+                    self.assertIn(success, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertNotIn(warning, page.locator("#cost-pricing-status").inner_text())
+                    self.assertEqual(posts, [{}])
+                    self.assertTrue(page.evaluate("window.__pricingUi.fetchCatalog({force:true})")["ok"])
+                    self.assertEqual(posts, [{}, {"force": True}])
+                finally:
+                    ctx.close()
+
     def test_live_price_errors_follow_dashboard_language(self):
         html, _, _ = _build_dashboard_html(live=True, catalog=_make_catalog(), language="zh")
         ctx = self._browser.new_context()
