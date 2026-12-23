@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 EXPECTED_SUBCOMMANDS = {
-    "setup": ("claude-statusline", "starship", "tmux", "mcp-claude", "mcp-cursor"),
+    "setup": ("claude-statusline", "starship", "tmux", "mcp-claude", "mcp-cursor", "swiftbar", "raycast"),
     "pricing": ("update", "status", "search", "clear"),
     "budget": ("status", "set", "clear"),
     "service": ("install", "uninstall", "status", "print"),

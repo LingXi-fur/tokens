@@ -1,4 +1,4 @@
-"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux, MCP).
+"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux, MCP, SwiftBar, Raycast).
 
 Keeps top-level imports strictly stdlib + ``lang`` so ``tokens setup`` stays
 fast and never reads or scans local AI CLI logs.  The Claude settings path is
@@ -12,6 +12,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -28,11 +29,19 @@ TARGET_STARSHIP = "starship"
 TARGET_TMUX = "tmux"
 TARGET_MCP_CLAUDE = "mcp-claude"
 TARGET_MCP_CURSOR = "mcp-cursor"
+TARGET_SWIFTBAR = "swiftbar"
+TARGET_RAYCAST = "raycast"
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
 TMUX_MARKER_START = "# >>> tokens-managed tmux >>>"
 TMUX_MARKER_END = "# <<< tokens-managed tmux <<<"
+SWIFTBAR_SCRIPT_NAME = "tokens.5m.sh"
+RAYCAST_SCRIPT_NAME = "tokens-summary.sh"
+SWIFTBAR_MARKER = "# tokens-managed: swiftbar"
+RAYCAST_MARKER = "# tokens-managed: raycast"
+TOKENS_COMMAND_PREFIX = "# tokens-command: "
+_UNSAFE_UNQUOTED_SHELL_CHARS = frozenset(";|&><()")
 
 _TOML_TABLE_RE = re.compile(r"^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$")
 _TOML_CUSTOM_TOKENS_TABLE_RE = re.compile(
@@ -80,6 +89,7 @@ _SETUP_TEXT = {
         "empty_command": "--command must not be empty",
         "control_command": "--command must not contain control characters",
         "unsafe_tmux_command": "--command contains unsafe tmux quoting characters ({detail})",
+        "unsafe_shell_command": "--command contains unsafe shell syntax ({detail})",
         "starship_installed": "Configured Starship prompt module [custom.tokens] in {path}",
         "starship_installed_next": "Open a new shell (or run `starship prompt`) to verify. Make sure `tokens serve` is running (e.g. `tokens service install`).",
         "starship_already_configured": "Starship [custom.tokens] is already configured in {path} ({command}).",
@@ -132,6 +142,32 @@ _SETUP_TEXT = {
             "Pass --force to back up the file and replace it."
         ),
         "printed": "Printed {target} integration snippet.",
+        "swiftbar_installed": "Installed SwiftBar/xbar menu bar plugin in {path}",
+        "swiftbar_installed_next": "Refresh SwiftBar (or xbar) to load the `tokens` menu bar item. Make sure `tokens serve` is running (e.g. `tokens service install`).",
+        "swiftbar_already_configured": "SwiftBar plugin is already configured in {path} ({command}).",
+        "swiftbar_would_install": "[dry-run] Would write executable SwiftBar plugin to {path}",
+        "swiftbar_would_replace": "[dry-run] Would back up and replace SwiftBar plugin at {path}",
+        "swiftbar_would_uninstall": "[dry-run] Would back up and remove tokens-managed SwiftBar plugin {path}",
+        "swiftbar_uninstalled": "Removed tokens-managed SwiftBar plugin {path}",
+        "swiftbar_uninstall_missing": "Nothing to uninstall: SwiftBar plugin does not exist ({path}).",
+        "swiftbar_uninstall_external": "Skipped uninstall: {path} is not managed by tokens.",
+        "swiftbar_refuse_external": (
+            "Refusing to overwrite existing unmanaged script at {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
+        "raycast_installed": "Installed Raycast Script Command in {path}",
+        "raycast_installed_next": "Add {dir} in Raycast Settings -> Extensions -> Script Commands -> Add Directories. Make sure `tokens serve` is running.",
+        "raycast_already_configured": "Raycast Script Command is already configured in {path} ({command}).",
+        "raycast_would_install": "[dry-run] Would write executable Raycast Script Command to {path}",
+        "raycast_would_replace": "[dry-run] Would back up and replace Raycast Script Command at {path}",
+        "raycast_would_uninstall": "[dry-run] Would back up and remove tokens-managed Raycast Script Command {path}",
+        "raycast_uninstalled": "Removed tokens-managed Raycast Script Command {path}",
+        "raycast_uninstall_missing": "Nothing to uninstall: Raycast Script Command does not exist ({path}).",
+        "raycast_uninstall_external": "Skipped uninstall: {path} is not managed by tokens.",
+        "raycast_refuse_external": (
+            "Refusing to overwrite existing unmanaged script at {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -157,6 +193,7 @@ _SETUP_TEXT = {
         "empty_command": "--command 不能为空",
         "control_command": "--command 不能包含控制字符",
         "unsafe_tmux_command": "--command 包含不安全的 tmux 引号或定界符（{detail}）",
+        "unsafe_shell_command": "--command 包含不安全的 Shell 语法（{detail}）",
         "starship_installed": "已在 {path} 配置 Starship 提示符模块 [custom.tokens]",
         "starship_installed_next": "重新打开终端（或运行 `starship prompt`）验证；请确保 `tokens serve` 正在运行（例如 `tokens service install`）。",
         "starship_already_configured": "{path} 已配置 Starship [custom.tokens]（{command}），无需修改。",
@@ -209,6 +246,32 @@ _SETUP_TEXT = {
             "如确认替换（会先自动备份原文件），请加 --force。"
         ),
         "printed": "已输出 {target} 集成配置片段。",
+        "swiftbar_installed": "已在 {path} 安装 SwiftBar/xbar 菜单栏插件脚本",
+        "swiftbar_installed_next": "刷新 SwiftBar（或 xbar）即可在菜单栏看到 `tokens`；请确保 `tokens serve` 正在运行（例如 `tokens service install`）。",
+        "swiftbar_already_configured": "{path} 已配置 SwiftBar 插件脚本（{command}），无需修改。",
+        "swiftbar_would_install": "[演练] 将在 {path} 写入可执行的 SwiftBar 插件脚本",
+        "swiftbar_would_replace": "[演练] 将备份并替换 {path} 中的 SwiftBar 插件脚本",
+        "swiftbar_would_uninstall": "[演练] 将备份并移除由 tokens 管理的 SwiftBar 插件脚本 {path}",
+        "swiftbar_uninstalled": "已移除由 tokens 管理的 SwiftBar 插件脚本 {path}",
+        "swiftbar_uninstall_missing": "无需卸载：SwiftBar 插件脚本不存在（{path}）。",
+        "swiftbar_uninstall_external": "已跳过卸载：{path} 不是由 tokens 管理的脚本。",
+        "swiftbar_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管脚本。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
+        "raycast_installed": "已在 {path} 安装 Raycast Script Command 脚本",
+        "raycast_installed_next": "请在 Raycast 设置 -> Extensions -> Script Commands -> Add Directories 中添加目录 {dir}；并确保 `tokens serve` 正在运行。",
+        "raycast_already_configured": "{path} 已配置 Raycast Script Command 脚本（{command}），无需修改。",
+        "raycast_would_install": "[演练] 将在 {path} 写入可执行的 Raycast Script Command 脚本",
+        "raycast_would_replace": "[演练] 将备份并替换 {path} 中的 Raycast Script Command 脚本",
+        "raycast_would_uninstall": "[演练] 将备份并移除由 tokens 管理的 Raycast Script Command 脚本 {path}",
+        "raycast_uninstalled": "已移除由 tokens 管理的 Raycast Script Command 脚本 {path}",
+        "raycast_uninstall_missing": "无需卸载：Raycast Script Command 脚本不存在（{path}）。",
+        "raycast_uninstall_external": "已跳过卸载：{path} 不是由 tokens 管理的脚本。",
+        "raycast_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管脚本。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
     },
 }
 
@@ -252,6 +315,24 @@ _SETUP_HELP = {
             "top-level keys and sibling MCP servers are preserved, and a private "
             "0600 timestamped backup is created before modifying an existing file."
         ),
+        "swiftbar_help": "install a managed SwiftBar/xbar menu bar plugin (`tokens.5m.sh`)",
+        "swiftbar_desc": (
+            "Safely install or remove an executable tokens-managed SwiftBar plugin "
+            "script `tokens.5m.sh` in ~/Library/Application Support/SwiftBar/Plugins "
+            "(honoring TOKENS_SWIFTBAR_DIR, with fallback to ~/Library/Application "
+            "Support/xbar/plugins when it exists and the SwiftBar folder does not). "
+            "Existing unmanaged scripts are never overwritten without --force, and "
+            "a private 0600 timestamped backup is created before replacing or removing "
+            "an existing file."
+        ),
+        "raycast_help": "install a managed Raycast Script Command (`tokens-summary.sh`)",
+        "raycast_desc": (
+            "Safely install or remove an executable tokens-managed Raycast inline "
+            "Script Command `tokens-summary.sh` in ~/.config/tokens/raycast "
+            "(honoring TOKENS_RAYCAST_DIR). Existing unmanaged scripts are never "
+            "overwritten without --force, and a private 0600 timestamped backup is "
+            "created before replacing or removing an existing file."
+        ),
         "help": "show this help message and exit",
         "lang": "output language (en or zh)",
         "dry_run": "show planned action and diff without modifying any file",
@@ -268,7 +349,9 @@ _SETUP_HELP = {
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
             "  tokens setup mcp-claude --dry-run\n"
-            "  tokens setup mcp-cursor --dry-run"
+            "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup swiftbar --dry-run\n"
+            "  tokens setup raycast --dry-run"
         ),
         "ex_claude": (
             "Examples:\n"
@@ -303,6 +386,20 @@ _SETUP_HELP = {
             "  tokens setup mcp-cursor --dry-run\n"
             "  tokens setup mcp-cursor\n"
             "  tokens setup mcp-cursor --uninstall"
+        ),
+        "ex_swiftbar": (
+            "Examples:\n"
+            "  tokens setup swiftbar --print\n"
+            "  tokens setup swiftbar --dry-run\n"
+            "  tokens setup swiftbar\n"
+            "  tokens setup swiftbar --uninstall"
+        ),
+        "ex_raycast": (
+            "Examples:\n"
+            "  tokens setup raycast --print\n"
+            "  tokens setup raycast --dry-run\n"
+            "  tokens setup raycast\n"
+            "  tokens setup raycast --uninstall"
         ),
     },
     "zh": {
@@ -338,6 +435,21 @@ _SETUP_HELP = {
             "（遵循 TOKENS_CURSOR_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
             "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
         ),
+        "swiftbar_help": "安装由 tokens 管理的 SwiftBar/xbar 菜单栏插件（`tokens.5m.sh`）",
+        "swiftbar_desc": (
+            "安全地在 ~/Library/Application Support/SwiftBar/Plugins 安装或移除可执行的 "
+            "tokens 托管 SwiftBar 插件脚本 `tokens.5m.sh`（遵循 TOKENS_SWIFTBAR_DIR；"
+            "若 SwiftBar 目录不存在且存在 ~/Library/Application Support/xbar/plugins "
+            "则自动回退到 xbar 目录）。未托管脚本在未加 --force 时绝不会被覆盖；"
+            "替换或移除现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "raycast_help": "安装由 tokens 管理的 Raycast Script Command（`tokens-summary.sh`）",
+        "raycast_desc": (
+            "安全地在 ~/.config/tokens/raycast 安装或移除可执行的 tokens 托管 Raycast "
+            "inline Script Command 脚本 `tokens-summary.sh`（遵循 TOKENS_RAYCAST_DIR）。"
+            "未托管脚本在未加 --force 时绝不会被覆盖；替换或移除现有文件前会先创建 "
+            "0600 私有权限的时间戳备份。"
+        ),
         "help": "显示此帮助信息并退出",
         "lang": "输出语言（en 或 zh）",
         "dry_run": "演练模式：显示计划动作与差异，不修改任何文件",
@@ -354,7 +466,9 @@ _SETUP_HELP = {
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
             "  tokens setup mcp-claude --dry-run\n"
-            "  tokens setup mcp-cursor --dry-run"
+            "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup swiftbar --dry-run\n"
+            "  tokens setup raycast --dry-run"
         ),
         "ex_claude": (
             "示例：\n"
@@ -389,6 +503,20 @@ _SETUP_HELP = {
             "  tokens setup mcp-cursor --dry-run\n"
             "  tokens setup mcp-cursor\n"
             "  tokens setup mcp-cursor --uninstall"
+        ),
+        "ex_swiftbar": (
+            "示例：\n"
+            "  tokens setup swiftbar --print\n"
+            "  tokens setup swiftbar --dry-run\n"
+            "  tokens setup swiftbar\n"
+            "  tokens setup swiftbar --uninstall"
+        ),
+        "ex_raycast": (
+            "示例：\n"
+            "  tokens setup raycast --print\n"
+            "  tokens setup raycast --dry-run\n"
+            "  tokens setup raycast\n"
+            "  tokens setup raycast --uninstall"
         ),
     },
 }
@@ -451,6 +579,48 @@ def cursor_mcp_config_path():
     return os.path.join(os.path.expanduser("~"), ".cursor", "mcp.json")
 
 
+def swiftbar_plugins_dir():
+    """Return the SwiftBar/xbar plugins directory.
+
+    Honors ``TOKENS_SWIFTBAR_DIR`` first. Otherwise returns
+    ``~/Library/Application Support/SwiftBar/Plugins``, falling back to
+    ``~/Library/Application Support/xbar/plugins`` when that directory exists
+    and the SwiftBar plugins directory does not.
+    """
+    override = os.environ.get("TOKENS_SWIFTBAR_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    home = os.path.expanduser("~")
+    swiftbar_dir = os.path.join(home, "Library", "Application Support", "SwiftBar", "Plugins")
+    if os.path.lexists(swiftbar_dir):
+        return swiftbar_dir
+    xbar_dir = os.path.join(home, "Library", "Application Support", "xbar", "plugins")
+    if os.path.lexists(xbar_dir):
+        return xbar_dir
+    return swiftbar_dir
+
+
+def swiftbar_script_path():
+    """Return the managed SwiftBar/xbar script path (``tokens.5m.sh``)."""
+    return os.path.join(swiftbar_plugins_dir(), SWIFTBAR_SCRIPT_NAME)
+
+
+def raycast_scripts_dir():
+    """Return the Raycast Script Commands directory.
+
+    Honors ``TOKENS_RAYCAST_DIR`` first; otherwise ``~/.config/tokens/raycast``.
+    """
+    override = os.environ.get("TOKENS_RAYCAST_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".config", "tokens", "raycast")
+
+
+def raycast_script_path():
+    """Return the managed Raycast Script Command path (``tokens-summary.sh``)."""
+    return os.path.join(raycast_scripts_dir(), RAYCAST_SCRIPT_NAME)
+
+
 def timestamp_stamp(now=None):
     """Return a UTC timestamp suitable for backup filenames."""
     dt = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
@@ -497,6 +667,131 @@ def validate_tmux_command(command):
     if not _has_balanced_quotes(cleaned):
         raise ValueError("unsafe_tmux_command:quotes")
     return cleaned
+
+
+def validate_shell_command(command):
+    """Validate --command for safe embedding inside a generated bash script."""
+    cleaned = validate_command(command)
+    if "$(" in cleaned:
+        raise ValueError("unsafe_shell_command:$(")
+    if "`" in cleaned:
+        raise ValueError("unsafe_shell_command:`")
+    if "${" in cleaned:
+        raise ValueError("unsafe_shell_command:${")
+    if not _has_balanced_quotes(cleaned):
+        raise ValueError("unsafe_shell_command:quotes")
+    quote = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\\" and quote != "'" and i + 1 < n:
+            i += 2
+            continue
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in _UNSAFE_UNQUOTED_SHELL_CHARS:
+                raise ValueError(f"unsafe_shell_command:{ch}")
+        elif ch == quote:
+            quote = None
+        i += 1
+    try:
+        parts = shlex.split(cleaned, posix=True)
+    except ValueError:
+        raise ValueError("unsafe_shell_command:quotes") from None
+    if not parts:
+        raise ValueError("empty_command")
+    return cleaned
+
+
+def _format_shell_array_items(command):
+    cleaned = validate_shell_command(command)
+    parts = shlex.split(cleaned, posix=True)
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def render_swiftbar_script(command=DEFAULT_LINE_COMMAND):
+    """Render the managed SwiftBar/xbar menu bar script (LF lines, trailing LF)."""
+    cleaned = validate_shell_command(command)
+    cmd_items = _format_shell_array_items(cleaned)
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        SWIFTBAR_MARKER,
+        f"{TOKENS_COMMAND_PREFIX}{cleaned}",
+        "# <swiftbar.title>tokens</swiftbar.title>",
+        "# <swiftbar.desc>Compact local AI token usage summary from tokens line</swiftbar.desc>",
+        "# <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>",
+        "",
+        "set -u",
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        "",
+        f"TOKENS_CMD=({cmd_items})",
+        'output=""',
+        'if output="$("${TOKENS_CMD[@]}" 2>/dev/null)" && [ -n "$output" ]; then',
+        "    line=\"$(printf '%s\\n' \"$output\" | head -n 1)\"",
+        '    case "$line" in',
+        '        Tk*) title="$line" ;;',
+        '        *) title="Tk ${line}" ;;',
+        "    esac",
+        "    printf '%s\\n' \"$title\"",
+        "else",
+        "    printf 'Tk —\\n'",
+        "fi",
+        "printf -- '---\\n'",
+        "printf 'Open Live Dashboard | href=http://127.0.0.1:8765\\n'",
+        "printf 'Refresh | refresh=true\\n'",
+        "",
+    ])
+
+
+def render_raycast_script(command=DEFAULT_LINE_COMMAND):
+    """Render the managed Raycast inline Script Command (LF lines, trailing LF)."""
+    cleaned = validate_shell_command(command)
+    cmd_items = _format_shell_array_items(cleaned)
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        "",
+        "# Required parameters:",
+        "# @raycast.schemaVersion 1",
+        "# @raycast.title AI Tokens Summary",
+        "# @raycast.mode inline",
+        "# @raycast.refreshTime 5m",
+        "#",
+        "# Optional parameters:",
+        "# @raycast.packageName tokens",
+        "# @raycast.description Local AI token usage summary from tokens line",
+        "#",
+        RAYCAST_MARKER,
+        f"{TOKENS_COMMAND_PREFIX}{cleaned}",
+        "",
+        "set -u",
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        "",
+        f"TOKENS_CMD=({cmd_items})",
+        'output=""',
+        'if output="$("${TOKENS_CMD[@]}" 2>/dev/null)" && [ -n "$output" ]; then',
+        "    printf '%s\\n' \"$(printf '%s\\n' \"$output\" | head -n 1)\"",
+        "else",
+        "    printf 'Tk —\\n'",
+        "fi",
+        "",
+    ])
+
+
+def is_tokens_managed_script(raw, marker):
+    """Return True when *raw* contains an exact managed marker comment line."""
+    return any(line.rstrip("\r\n") == marker for line in raw.splitlines())
+
+
+def _extract_script_command(raw):
+    """Extract the command recorded in ``# tokens-command: ...``, or None."""
+    for line in raw.splitlines():
+        clean = line.rstrip("\r\n")
+        if clean.startswith(TOKENS_COMMAND_PREFIX):
+            value = clean[len(TOKENS_COMMAND_PREFIX):].strip()
+            return value or None
+    return None
 
 
 def _escape_toml_string(value):
@@ -2092,10 +2387,289 @@ def plan_mcp_cursor(
     )
 
 
+def _plan_script(
+    *,
+    target,
+    marker,
+    default_path_fn,
+    render_fn,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) managed executable script setup/uninstall."""
+    target_path = default_path_fn() if path is None else os.fspath(path)
+    desired_cmd = DEFAULT_LINE_COMMAND if command is None else validate_shell_command(command)
+    rendered = render_fn(desired_cmd)
+
+    if print_snippet:
+        return _result(
+            action="print",
+            target=target,
+            state="printed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=os.path.lexists(target_path),
+            dry_run=False,
+            forced=force,
+            message=_text(lang, "printed", target=target),
+            extra={"snippet": rendered.rstrip("\n")},
+        )
+
+    action = "uninstall" if uninstall else "install"
+    exists, raw, mode, err_state, err_detail = _read_text_file(target_path)
+    if err_state is not None:
+        return _result(
+            action=action,
+            target=target,
+            state=err_state,
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, err_state, path=target_path, error=err_detail),
+            exit_code=1,
+        )
+
+    is_managed = exists and is_tokens_managed_script(raw, marker)
+    prev_cmd = _extract_script_command(raw) if is_managed else None
+
+    if uninstall:
+        if not exists:
+            return _result(
+                action=action,
+                target=target,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=False,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, f"{target}_uninstall_missing", path=target_path),
+            )
+        if not is_managed:
+            return _result(
+                action=action,
+                target=target,
+                state="external_config",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, f"{target}_uninstall_external", path=target_path),
+            )
+        diff = _format_text_diff(raw, "", target_path)
+        if dry_run:
+            return _result(
+                action=action,
+                target=target,
+                state="would_uninstall",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                would_change=True,
+                dry_run=True,
+                forced=force,
+                previous_command=prev_cmd,
+                diff=diff,
+                message=_text(lang, f"{target}_would_uninstall", path=target_path),
+            )
+        try:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+            os.unlink(target_path)
+        except OSError as exc:
+            return _result(
+                action=action,
+                target=target,
+                state="write_failed",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=False,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+                exit_code=1,
+            )
+        return _result(
+            action=action,
+            target=target,
+            state="uninstalled",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=False,
+            changed=True,
+            would_change=True,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, f"{target}_uninstalled", path=target_path),
+        )
+
+    # Install path
+    if is_managed:
+        is_executable = os.name != "posix" or (mode is not None and bool(mode & stat.S_IXUSR))
+        if raw == rendered and is_executable:
+            return _result(
+                action=action,
+                target=target,
+                state="already_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(
+                    lang,
+                    f"{target}_already_configured",
+                    path=target_path,
+                    command=prev_cmd or desired_cmd,
+                ),
+            )
+    if exists and not is_managed and not force:
+        return _result(
+            action=action,
+            target=target,
+            state="conflict",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            dry_run=dry_run,
+            forced=False,
+            message=_text(lang, f"{target}_refuse_external", path=target_path),
+            exit_code=1,
+        )
+
+    diff = _format_text_diff(raw, rendered, target_path)
+    replacing = exists
+    if dry_run:
+        msg_key = f"{target}_would_replace" if replacing else f"{target}_would_install"
+        return _result(
+            action=action,
+            target=target,
+            state="would_replace" if replacing else "would_install",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            would_change=True,
+            dry_run=True,
+            forced=force,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, msg_key, path=target_path),
+        )
+
+    backup_path = None
+    try:
+        if exists:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+        _atomic_write_text(target_path, rendered, mode=0o755)
+    except OSError as exc:
+        return _result(
+            action=action,
+            target=target,
+            state="write_failed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+            exit_code=1,
+        )
+    return _result(
+        action=action,
+        target=target,
+        state="installed",
+        path=target_path,
+        command=desired_cmd,
+        settings_exists=True,
+        changed=True,
+        would_change=True,
+        dry_run=False,
+        forced=force,
+        backup_path=backup_path,
+        previous_command=prev_cmd,
+        diff=diff,
+        message=_text(lang, f"{target}_installed", path=target_path),
+    )
+
+
+def plan_swiftbar(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) SwiftBar/xbar menu bar plugin setup/uninstall."""
+    return _plan_script(
+        target=TARGET_SWIFTBAR,
+        marker=SWIFTBAR_MARKER,
+        default_path_fn=swiftbar_script_path,
+        render_fn=render_swiftbar_script,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_raycast(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Raycast Script Command setup/uninstall."""
+    return _plan_script(
+        target=TARGET_RAYCAST,
+        marker=RAYCAST_MARKER,
+        default_path_fn=raycast_script_path,
+        render_fn=render_raycast_script,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
 def _format_command_error(lang, err_key):
     if err_key.startswith("unsafe_tmux_command:"):
         detail = err_key.split(":", 1)[1]
         return _text(lang, "unsafe_tmux_command", detail=detail)
+    if err_key.startswith("unsafe_shell_command:"):
+        detail = err_key.split(":", 1)[1]
+        return _text(lang, "unsafe_shell_command", detail=detail)
     return _text(lang, err_key)
 
 
@@ -2125,6 +2699,10 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
             out.write(_text(lang, "mcp_installed_next", client="Claude Code") + "\n")
         elif target == TARGET_MCP_CURSOR:
             out.write(_text(lang, "mcp_installed_next", client="Cursor") + "\n")
+        elif target == TARGET_SWIFTBAR:
+            out.write(_text(lang, "swiftbar_installed_next") + "\n")
+        elif target == TARGET_RAYCAST:
+            out.write(_text(lang, "raycast_installed_next", dir=os.path.dirname(payload["path"])) + "\n")
         else:
             out.write(_text(lang, "installed_next") + "\n")
     return exit_code
@@ -2225,6 +2803,32 @@ def build_parser(lang="en"):
         p_mcp_cursor, text, default_command=DEFAULT_MCP_COMMAND,
         command_help_key="mcp_command", include_print=True,
     )
+
+    p_swiftbar = subparsers.add_parser(
+        TARGET_SWIFTBAR,
+        help=text("swiftbar_help"),
+        description=text("swiftbar_desc"),
+        epilog=text("ex_swiftbar"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_swiftbar, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
+
+    p_raycast = subparsers.add_parser(
+        TARGET_RAYCAST,
+        help=text("raycast_help"),
+        description=text("raycast_desc"),
+        epilog=text("ex_raycast"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_raycast, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
     return parser
 
 
@@ -2274,6 +2878,8 @@ def run_cli(argv, *, stream=None, err_stream=None):
     try:
         if args.target == TARGET_TMUX:
             cmd = validate_tmux_command(args.command)
+        elif args.target in (TARGET_SWIFTBAR, TARGET_RAYCAST):
+            cmd = validate_shell_command(args.command)
         else:
             cmd = validate_command(args.command)
     except ValueError as exc:
@@ -2308,6 +2914,24 @@ def run_cli(argv, *, stream=None, err_stream=None):
         )
     elif args.target == TARGET_MCP_CURSOR:
         exit_code, payload = plan_mcp_cursor(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_SWIFTBAR:
+        exit_code, payload = plan_swiftbar(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_RAYCAST:
+        exit_code, payload = plan_raycast(
             command=cmd,
             uninstall=args.uninstall,
             force=args.force,
