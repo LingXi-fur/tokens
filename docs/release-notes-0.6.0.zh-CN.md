@@ -1,8 +1,8 @@
 # tokens 0.6.0 发布说明（草案）
 
-> **草案说明：** 目标版本 `v0.6.0`。本文汇总基于 `v0.5.0` 的完整统一里程碑（`#144`–`#170`，共 27 项能力），在 `v0.6.0` 正式打标前仍可能修订。
+> **草案说明：** 目标版本 `v0.6.0`。本文汇总基于 `v0.5.0` 的完整统一里程碑（`#144`–`#173`，共 30 项能力），在 `v0.6.0` 正式打标前仍可能修订。
 
-`tokens` 0.6.0 带来 **8 个本地自动发现数据源**（新增 `pi` 与 `qwen`）、**离线自定义与 `--free` 免费模型定价覆写**、配备**只读预算水位线**与 **BigInt 模型费用回放**的 **Apple 液态玻璃 Bento 看板**、**适合 GitHub README 的自适应热力图与徽章**、**只读 MCP v3 服务**（8 工具 + 5 资源 + 3 双语提示模板）、**12 个可逆生态接入目标**以及 **CI 预算门禁**，全程保持本地零联网扫描。
+`tokens` 0.6.0 带来 **8 个本地自动发现数据源**（新增 `pi` 与 `qwen`）、**全链路（CLI + 看板 BigInt）离线自定义与 `--free` 免费模型定价覆写**、**快速项目花费排行 `tokens projects`**、配备**只读预算水位线**与 **BigInt 模型费用回放**的 **Apple 液态玻璃 Bento 看板**、**适合 GitHub README 的自适应热力图与徽章**、**只读 MCP v3.1 服务**（8 工具 + 6 资源 + 3 双语提示模板）、**12 个可逆生态接入目标**以及 **CI 预算门禁**，全程保持本地零联网扫描。
 
 > **继承自 `v0.5.0`：** 完整保留 `v0.5.0` 全部能力（Cline / Roo Code 来源、零依赖 `tokens mcp` stdio 服务、离线 `tokens budget`、`tokens diff`、Starship / tmux 接入、2× Retina PNG 分享卡、公开价目表 v2 及每周 PR-only 校验刷新工作流）。
 
@@ -11,7 +11,9 @@
 - **Apple 液态玻璃界面 Phase 1 + 2 + 3（`#150`、`#151`、`#166`）。** 底部浮动液态玻璃坞、`⌘K` / `Ctrl+K` 命令面板、KPI 滚动过渡与同步边缘光束、三材质 3D 倾斜 2× Retina PNG 分享卡（`液态玻璃` / `钛金属` / `极简墨`）、发光额度环、指针边缘高光、工具聚焦压暗，以及**只读每日预算水位线**与**坞内预算胶囊**（仅传数值白名单 `budget_targets`，在 `demo`、`anonymize` 与非 USD 货币下诚实隐藏）。
 - **精确 BigInt 模型费用回放（`#160`）。** 看板内嵌「换个模型，费用会变多少？」交互面板（`#bento-replay-panel`，`replay.js` / `TokensReplay`），使用纯 `BigInt` 定点运算（分母 `10^12`，零浮点、零联网、零存储、零 `innerHTML`），另附独立示例 `examples/week-lab.html`。
 - **第 7 与第 8 个本地数据源：`pi`（`pi-coding-agent`，`#163`）与 `qwen`（`QwenLM/qwen-code`，`#169`）。** 自动发现 `~/.pi/agent/sessions/**/*.jsonl`（`$PI_CODING_AGENT_DIR`）以及 `~/.qwen/tmp/**/chats/session-*.json` + `usage/token-usage-*.jsonl`（`$TOKENS_QWEN_DIR` / `$QWEN_HOME`），仅解析 token 与模型元数据，绝不读取提示词、助手正文、工具输出或 `cwd`。
-- **离线自定义与 `--free` 免费模型定价覆写（`tokens pricing override`，`#168`）。** 通过 `set`/`list`/`remove`/`clear`（`0600` 原子写入 `pricing-overrides-v1.json`）为尚未入库的预览/内部/本地模型配置自定义每百万 token 美元单价或 `--free` 免费单价，立即在全部 CLI 命令、`budget`、`compare`、`heatmap` 与未收录看板行生效。
+- **全链路离线自定义与 `--free` 免费模型定价覆写（`tokens pricing override`，`#168`、`#171`、`#173`）。** 通过 `set`/`list`/`remove`/`clear`（`0600` 原子写入 `pricing-overrides-v1.json`）为预览/内部/本地模型配置自定义每百万 token 美元单价或 `--free` 免费单价；看板纯 BigInt 优先级同步对齐（`页面手改 > 本地覆写 > 内置参考 > 公开目录`）并展示克制的 `本地覆写` 徽标，严格隔离 `demo`/`anonymize`，并在 `tokens doctor` 与 `tokens mcp` 只读呈现状态。
+- **快速项目花费与 Token 排行榜（`tokens projects`，`#172`）。** 不运行 `git blame`，直接按项目目录名秒级汇总花费、占比、Token、缓存读、主工具与主模型（支持 `--period` / `--since` / `--until`、`--sort cost|tokens|calls`、`--limit 1..100`、`--format term|md|json`、`--anonymize`、`--demo`）。
+- **`tokens mcp` v3.1（`#147`、`#158`、`#162`、`#173`）。** 8 个只读工具、6 个 `tokens://*` Resources（新增 `tokens://summary/month` 并在 `tokens://pricing/health` 暴露本地覆写计数）、3 个双语 Prompts，全量支持含 `qwen` 与 `pi` 在内的 8 个本地数据源。
 - **跨互审全量精修加固（`#167`）。** `examples/week-lab.html` 彻底清零 `innerHTML`、`watch`/`audit` 增加 Windows `cp1252` 安全兜底、严格 ASCII 数字与时区校验、`${HOME:-}` 安全脚本与高对比度水位线徽章背景。
 - **Cline 家族自动发现扩展至 15 个根目录（`#145`）。** 在 VS Code、Cline 与 Roo Code 基础上新增 **Kilo Code**（`kilocode.kilo-code`）与 4 个 VS Code 分支编辑器（**VS Code Insiders**、**Cursor**、**Windsurf**、**VSCodium**），严格保持仅读 `api_req_started` 元数据的隐私边界。
 - **自适应 GitHub README SVG 热力图（`tokens heatmap`，`#161`）。** 零联网贡献热力图（`4–52` 周，`auto`/`light`/`dark`/`glass` 主题，原子写入 SVG 或 schema-1 JSON），适配 GitHub 主页与仓库明暗模式。
