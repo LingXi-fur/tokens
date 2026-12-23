@@ -609,6 +609,7 @@ class LiveDashboard:
                 return {
                     "ok": False,
                     "error": res.get("error") or "fetch_failed",
+                    "errors": dict(res.get("errors") or {}),
                     "message": res.get("message") or "Could not fetch public pricing catalog.",
                 }
             self._pricing_last_refresh_at = time.monotonic()

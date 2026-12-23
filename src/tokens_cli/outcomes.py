@@ -164,6 +164,21 @@ def _reference_rates():
                 None if value == "" else Decimal(value)
                 for value in raw_rates
             ]
+        # Third pass: lower-priority fallback for vertex_ai/gemini-* and
+        # vertex_ai/claude-* from already-cached catalogs.
+        for model, spec in prices.items():
+            if not isinstance(model, str) or not isinstance(spec, dict):
+                continue
+            bare = pricing_catalog.vertex_ai_bare_name(model)
+            if not bare or bare in builtin or bare in merged:
+                continue
+            raw_rates = spec.get("rates")
+            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                continue
+            merged[bare] = [
+                None if value == "" else Decimal(value)
+                for value in raw_rates
+            ]
     merged.update(builtin)
     _reference_rates._cache = merged
     _reference_rates._catalog_sig = sig

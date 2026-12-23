@@ -188,9 +188,11 @@ class PricingCatalogTests(unittest.TestCase):
 
     def test_dual_source_merge_priority_and_openrouter_fallback(self):
         seen_urls = []
+        seen_lock = threading.Lock()
 
         def fake_fetch_primary(url):
-            seen_urls.append(url)
+            with seen_lock:
+                seen_urls.append(url)
             if url == pricing_catalog.OFFICIAL_URL:
                 return _sample_official()
             if url == pricing_catalog.LITELLM_URL:
@@ -205,7 +207,7 @@ class PricingCatalogTests(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(["official", "litellm"], res["sources"])
-        self.assertEqual([pricing_catalog.OFFICIAL_URL, pricing_catalog.LITELLM_URL], seen_urls)
+        self.assertCountEqual([pricing_catalog.OFFICIAL_URL, pricing_catalog.LITELLM_URL], seen_urls)
 
         cache_path = pricing_catalog.catalog_cache_path(self.cache_dir)
         self.assertTrue(os.path.isfile(cache_path))
@@ -585,15 +587,64 @@ class PricingCatalogTests(unittest.TestCase):
                 "input_cost_per_token": 0.000005,
                 "output_cost_per_token": 0.000025,
             },
-            "vertex_ai/gemini-resold-x": {
+            "vertex_ai/llama-resold-x": {
                 "litellm_provider": "vertex_ai",
                 "input_cost_per_token": 0.000006,
                 "output_cost_per_token": 0.000030,
+            },
+            "vertex_ai/gpt-resold-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000006,
+                "output_cost_per_token": 0.000030,
+            },
+            "vertex_ai/mistral-resold-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+            },
+            "vertex_ai/us/gemini-regional-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
             },
             "together_ai/deepseek-resold-x": {
                 "litellm_provider": "together_ai",
                 "input_cost_per_token": 0.000007,
                 "output_cost_per_token": 0.000035,
+            },
+            # vertex_ai/gemini-* and vertex_ai/claude-* act as lower-priority fallbacks.
+            "vertex_ai/gemini-3-pro-preview": {
+                "litellm_provider": "vertex_ai-language-models",
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000012,
+                "cache_read_input_token_cost": 0.0000002,
+            },
+            "vertex_ai/claude-vertex-only": {
+                "litellm_provider": "vertex_ai-anthropic_models",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+            },
+            # First-party gemini/ MUST beat vertex_ai/gemini-* fallback.
+            "vertex_ai/gemini-first-party-wins": {
+                "litellm_provider": "vertex_ai-language-models",
+                "input_cost_per_token": 0.000009,
+                "output_cost_per_token": 0.000090,
+            },
+            "gemini/gemini-first-party-wins": {
+                "litellm_provider": "gemini",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000005,
+            },
+            # Exact bare MUST beat vertex_ai/claude-*.
+            "vertex_ai/claude-vertex-loses-to-bare": {
+                "litellm_provider": "vertex_ai-anthropic_models",
+                "input_cost_per_token": 0.000008,
+                "output_cost_per_token": 0.000080,
+            },
+            "claude-vertex-loses-to-bare": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.0000025,
+                "output_cost_per_token": 0.0000125,
             },
         }
         parsed = pricing_catalog.parse_litellm_catalog(raw_litellm, fallback_date="2026-12-22")
@@ -618,16 +669,25 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertEqual(["3", "15", "", "", ""], parsed["claude-exact-wins"]["rates"])
         self.assertEqual(["9", "90", "", "", ""], parsed["anthropic/claude-exact-wins"]["rates"])
 
-        # Reseller prefixes never leak bare keys.
+        # Reseller prefixes and non-first-party vertex_ai models never leak bare keys.
         for prefixed, bare in (
             ("bedrock/claude-resold-x", "claude-resold-x"),
             ("azure/gpt-resold-x", "gpt-resold-x"),
-            ("vertex_ai/gemini-resold-x", "gemini-resold-x"),
+            ("vertex_ai/llama-resold-x", "llama-resold-x"),
+            ("vertex_ai/gpt-resold-x", "gpt-resold-x"),
+            ("vertex_ai/mistral-resold-x", "mistral-resold-x"),
+            ("vertex_ai/us/gemini-regional-x", "gemini-regional-x"),
             ("together_ai/deepseek-resold-x", "deepseek-resold-x"),
         ):
             with self.subTest(reseller=prefixed):
                 self.assertIn(prefixed, parsed)
                 self.assertNotIn(bare, parsed)
+
+        # vertex_ai/gemini-* and vertex_ai/claude-* populate bare fallbacks at lower priority.
+        self.assertEqual(["2", "12", "0.2", "", ""], parsed["gemini-3-pro-preview"]["rates"])
+        self.assertEqual(["3", "15", "", "", ""], parsed["claude-vertex-only"]["rates"])
+        self.assertEqual(["1", "5", "", "", ""], parsed["gemini-first-party-wins"]["rates"])
+        self.assertEqual(["2.5", "12.5", "", "", ""], parsed["claude-vertex-loses-to-bare"]["rates"])
 
         # Official catalog overrides LiteLLM bare entry when merged.
         raw_official = {
@@ -692,13 +752,92 @@ class PricingCatalogTests(unittest.TestCase):
                     "date": "2026-12-22",
                     "tier": "Catalog rate (LiteLLM)",
                 },
+                "vertex_ai/gemini-legacy-preview": {
+                    "vendor": "vertex_ai-language-models",
+                    "rates": ["2", "12", "0.2", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-22",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "vertex_ai/llama-legacy-resold": {
+                    "vendor": "vertex_ai",
+                    "rates": ["5", "20", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-22",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
             },
         }
         pricing_catalog.save_catalog(legacy_catalog, cache_dir=self.cache_dir)
         rates = outcomes._reference_rates()
         self.assertEqual([Decimal("2.5"), Decimal("12.5"), Decimal("0.25"), None, None], rates["legacy-only-model"])
+        self.assertEqual([Decimal("2"), Decimal("12"), Decimal("0.2"), None, None], rates["gemini-legacy-preview"])
         self.assertIn("bedrock/legacy-resold-model", rates)
         self.assertNotIn("legacy-resold-model", rates)
+        self.assertIn("vertex_ai/llama-legacy-resold", rates)
+        self.assertNotIn("llama-legacy-resold", rates)
+
+    def test_parallel_fetch_and_sanitized_error_classification(self):
+        import urllib.error
+
+        both_started = threading.Barrier(2, timeout=2.0)
+
+        def concurrent_fetcher(url):
+            if url in (pricing_catalog.OFFICIAL_URL, pricing_catalog.LITELLM_URL):
+                both_started.wait()
+            if url == pricing_catalog.OFFICIAL_URL:
+                return _sample_official()
+            if url == pricing_catalog.LITELLM_URL:
+                return _sample_litellm()
+            raise AssertionError(f"Unexpected fallback call: {url}")
+
+        res = pricing_catalog.update_catalog(
+            source="all",
+            cache_dir=self.cache_dir,
+            fetcher=concurrent_fetcher,
+            now=datetime(2026, 12, 22, 9, 0, tzinfo=timezone.utc),
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(["official", "litellm"], res["sources"])
+
+        # Sanitized error classification never leaks raw URLs or headers.
+        self.assertEqual("timeout", pricing_catalog._classify_fetch_error(TimeoutError("secret-url")))
+        self.assertEqual(
+            "timeout",
+            pricing_catalog._classify_fetch_error(urllib.error.URLError(TimeoutError("timed out"))),
+        )
+        self.assertEqual(
+            "network_error",
+            pricing_catalog._classify_fetch_error(urllib.error.URLError("https://secret.example/x?token=1")),
+        )
+        self.assertEqual(
+            "invalid_json",
+            pricing_catalog._classify_fetch_error(json.JSONDecodeError("bad", "{", 0)),
+        )
+        self.assertEqual(
+            "response_too_large",
+            pricing_catalog._classify_fetch_error(ValueError("response_too_large")),
+        )
+        http_err = urllib.error.HTTPError("https://secret.example", 502, "Bad Gateway", {}, None)
+        try:
+            self.assertEqual("http_502", pricing_catalog._classify_fetch_error(http_err))
+        finally:
+            http_err.close()
+
+        # refresh_pricing exposes sanitized errors dict on fetch failure.
+        dashboard = live_dashboard.LiveDashboard(["claude"], use_cache=False)
+        fail_res = dashboard.refresh_pricing(
+            force=True,
+            fetcher=lambda _url: (_ for _ in ()).throw(TimeoutError("secret-host")),
+        )
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual("fetch_failed", fail_res["error"])
+        self.assertEqual(
+            {"official": "timeout", "litellm": "timeout", "openrouter": "timeout"},
+            fail_res["errors"],
+        )
 
     def test_cli_pricing_search_offline_json_zh_and_bad_args(self):
         # Strictly zero network allowed during search.
