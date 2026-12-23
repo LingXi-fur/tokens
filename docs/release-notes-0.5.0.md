@@ -1,6 +1,6 @@
-# tokens 0.5.0 Release Notes (Draft)
+# tokens 0.5.0 Release Notes
 
-> Target release: `v0.5.0`. `tokens` 0.5.0 expands local auto-discovery to **6 AI coding tools** (adding **Cline & Roo Code**), ships a zero-dependency read-only **MCP server** (`tokens mcp`), adds offline **budgets** (`tokens budget`), **period-over-period diffs** (`tokens diff`), reversible **Starship & tmux setup**, one-click **2× Retina PNG share cards**, **Pricing Catalog v2** with offline search, and an automated **`docs/pricing.json` validator and weekly refresh workflow**.
+`tokens` 0.5.0 expands local auto-discovery to **6 AI coding tools** (adding **Cline & Roo Code**), ships a zero-dependency read-only **MCP server** (`tokens mcp`), adds offline **budgets** (`tokens budget`), **period-over-period diffs** (`tokens diff`), reversible **Starship & tmux setup**, one-click **2× Retina PNG share cards**, **Pricing Catalog v2** with offline search, and an automated **`docs/pricing.json` validator and weekly refresh workflow**.
 
 Compare spend, budgets, quotas, and outcomes across six local tools—or let your AI coding assistant query aggregated stats over stdio MCP without ever touching conversation text. Logs stay on your machine.
 

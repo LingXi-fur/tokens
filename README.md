@@ -19,37 +19,52 @@ Track usage, estimated spend, budgets, subscription quotas, and 7-day code outco
 
 **[Explore the live demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Use the sample data to see which tool accounts for the most tokens, then compare its share of estimated spend.
 
-Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
+Start your local dashboard from [PyPI](https://pypi.org/project/ai-cli-tokens/) with [uv](https://docs.astral.sh/uv/). It listens on `127.0.0.1` only. Press `Ctrl+C` to stop.
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0
+uvx --from ai-cli-tokens tokens serve --open --port 0
 ```
 
 [![Synthetic Bento tokens dashboard preview with quota rings and model breakdown](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
 
-> The demo uses synthetic data and includes no real local logs. [v0.4.2](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) adds a Peak button. Compare your busiest day with the daily average, then inspect tool shares, cache hits and tokens. Press Esc to return. Costs are estimates based on reference prices.
+> The demo uses synthetic data and includes no real local logs. Select Peak to see which tools drove spend that day, then try exporting a PNG card. Cards omit project paths and session titles. Check the usage and estimated costs before sharing.
 
 First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
 
-**Development preview** · The published 0.4.2 wheel supports five tools. Cline/Roo Code, MCP, budget and diff commands require the 0.5.0 candidate source.
+**[New in v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · Track Cline and Roo Code alongside your other tools. Compare weekly spend with `tokens diff --period week` or check your budget with `tokens budget status`.
 
 ## Quickstart
 
-Use **Python 3.9+** on macOS, Linux or Windows. The commands below download the latest published release from GitHub. On Windows the installer also fetches `tzdata` for time zone support.
+Use **Python 3.9+** on macOS, Linux or Windows. The install commands below download the published release. On Windows the installer also fetches `tzdata` for time zone support.
 
 No logs yet? Try the [browser demo](https://lingxi-fur.github.io/tokens/demo/) or run `tokens demo --open` after installing. The local demo uses sample data and works offline.
 
 ### 1. Install the stable release with `pipx`
 
-Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.2 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
+Install with [pipx](https://pipx.pypa.io/stable/installation/) to keep the `tokens` command on your PATH.
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl
+pipx install ai-cli-tokens
 tokens doctor
 tokens serve --open
 ```
 
-> [Release notes (0.4.2)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Upcoming 0.5.0 notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
+<details>
+<summary>Install v0.5.0 directly from GitHub</summary>
+
+Choose either command. The [release](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0) includes `SHA256SUMS` for verification.
+
+```sh
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0
+```
+
+```sh
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl
+```
+
+</details>
+
+> [Release notes (0.5.0)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · Restart any existing `tokens serve` process after upgrading to load the new dashboard.
 
 ### 2. Clone and run from source
 
