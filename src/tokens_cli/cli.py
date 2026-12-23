@@ -12,7 +12,7 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped", "completion", "compare", "heatmap", "audit", "watch"]
+            "diff", "badge", "wrapped", "completion", "compare", "heatmap", "audit", "watch", "projects"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -28,6 +28,7 @@ _LAZY_MODULES = {
     "doctor": ".doctor",
     "export_cli": ".export_cli",
     "heatmap_cli": ".heatmap_cli",
+    "projects_cli": ".projects_cli",
     "live_dashboard": ".live_dashboard",
     "mcp_server": ".mcp_server",
     "outcomes": ".outcomes",
@@ -392,6 +393,11 @@ def _is_compare_argv(raw_argv):
 def _is_heatmap_argv(raw_argv):
     """Return True when argv invokes the `tokens heatmap` subcommand."""
     return _first_positional(raw_argv) == "heatmap"
+
+
+def _is_projects_argv(raw_argv):
+    """Return True when argv invokes the `tokens projects` subcommand."""
+    return _first_positional(raw_argv) == "projects"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1182,6 +1188,9 @@ def main(argv=None):
     if _is_heatmap_argv(raw_argv):
         heatmap_module = globals().get("heatmap_cli") or __getattr__("heatmap_cli")
         return heatmap_module.run_cli(raw_argv)
+    if _is_projects_argv(raw_argv):
+        projects_module = globals().get("projects_cli") or __getattr__("projects_cli")
+        return projects_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1235,6 +1244,8 @@ def main(argv=None):
         return compare_cli.run_cli(raw_argv)
     if args.range == "heatmap":
         return heatmap_cli.run_cli(raw_argv)
+    if args.range == "projects":
+        return projects_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
