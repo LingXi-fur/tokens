@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from tests import _hermetic  # noqa: F401
 
 import contextlib
@@ -329,14 +331,14 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
     def test_zh_output_and_scoped_help_in_en_and_zh(self):
         rc_en, out_en, _ = self._run_cli(["setup", "--help"])
         self.assertEqual(0, rc_en)
-        for target in ("claude-statusline", "starship", "tmux"):
+        for target in ("claude-statusline", "starship", "tmux", "mcp-claude", "mcp-cursor"):
             self.assertIn(target, out_en)
         self.assertIn("Examples:", out_en)
 
         rc_zh, out_zh, _ = self._run_cli(["setup", "--help", "--lang", "zh"])
         self.assertEqual(0, rc_zh)
         self.assertIn("示例", out_zh)
-        for target in ("claude-statusline", "starship", "tmux"):
+        for target in ("claude-statusline", "starship", "tmux", "mcp-claude", "mcp-cursor"):
             self.assertIn(target, out_zh)
 
         rc_sub_en, out_sub_en, _ = self._run_cli(["setup", "claude-statusline", "--help"])
@@ -441,6 +443,9 @@ def _subprocess_env(fake_home, extra=None):
     })
     env.pop("STARSHIP_CONFIG", None)
     env.pop("TOKENS_TMUX_CONF", None)
+    env.pop("TOKENS_CLAUDE_MCP_CONFIG", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("TOKENS_CURSOR_MCP_CONFIG", None)
     if extra:
         env.update(extra)
     return env
@@ -935,6 +940,563 @@ class SetupTmuxTests(unittest.TestCase):
                 self.assertEqual(0, rc_zh)
                 self.assertIn("演练", out_zh)
                 self.assertIn("示例", out_zh)
+
+
+class SetupMcpTests(unittest.TestCase):
+    _TARGETS = (
+        ("mcp-claude", "TOKENS_CLAUDE_MCP_CONFIG", ".claude.json", "Claude Code"),
+        ("mcp-cursor", "TOKENS_CURSOR_MCP_CONFIG", "mcp.json", "Cursor"),
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-mcp-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.configs = {
+            "mcp-claude": self.fake_home / ".claude.json",
+            "mcp-cursor": self.fake_home / ".cursor" / "mcp.json",
+        }
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TOKENS_CLAUDE_MCP_CONFIG": str(self.configs["mcp-claude"]),
+                "TOKENS_CURSOR_MCP_CONFIG": str(self.configs["mcp-cursor"]),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _assert_private_mode(self, path):
+        if os.name == "posix":
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(0o600, mode, f"expected 0600 on {path}, got {oct(mode)}")
+
+    def test_fresh_install_creates_dirs_and_formatted_json(self):
+        for target, _env, filename, label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                self.assertFalse(cfg.exists())
+                rc, stdout, stderr = self._run_cli(["setup", target, "--lang", "en"])
+                self.assertEqual(0, rc, stderr)
+                self.assertEqual("", stderr)
+                self.assertIn(str(cfg), stdout)
+                self.assertIn(label, stdout)
+                self.assertTrue(cfg.is_file())
+                self._assert_private_mode(cfg)
+                raw = cfg.read_text(encoding="utf-8")
+                expected_data = {
+                    "mcpServers": {
+                        "tokens": {"command": "tokens", "args": ["mcp"]}
+                    }
+                }
+                self.assertEqual(expected_data, json.loads(raw))
+                self.assertEqual(json.dumps(expected_data, ensure_ascii=False, indent=2) + "\n", raw)
+                self.assertEqual([], list(cfg.parent.glob(f"{filename}.bak.*")))
+
+    def test_existing_file_preserves_siblings_top_level_keys_and_mode(self):
+        for target, _env, filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                existing = {
+                    "theme": "dark",
+                    "note": "保留中文",
+                    "mcpServers": {
+                        "github": {
+                            "command": "npx",
+                            "args": ["-y", "@modelcontextprotocol/server-github"],
+                            "env": {"GITHUB_TOKEN": "secret-placeholder"},
+                        }
+                    },
+                }
+                original_raw = json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+                cfg.write_text(original_raw, encoding="utf-8")
+                if os.name == "posix":
+                    os.chmod(cfg, 0o640)
+
+                rc, stdout, stderr = self._run_cli(["setup", target, "--json", "--lang", "zh"])
+                self.assertEqual(0, rc, stderr)
+                payload = json.loads(stdout)
+                self.assertEqual("install", payload["action"])
+                self.assertEqual(target, payload["target"])
+                self.assertEqual("installed", payload["state"])
+                self.assertTrue(payload["changed"])
+                self.assertTrue(payload["settings_exists"])
+                self.assertIsNotNone(payload["backup_path"])
+
+                backup = Path(payload["backup_path"])
+                self.assertTrue(backup.is_file())
+                self.assertIn(f"{filename}.bak.", backup.name)
+                self.assertEqual(original_raw, backup.read_text(encoding="utf-8"))
+                self._assert_private_mode(backup)
+                if os.name == "posix":
+                    self.assertEqual(0o640, stat.S_IMODE(os.stat(cfg).st_mode))
+
+                updated = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(existing["theme"], updated["theme"])
+                self.assertEqual(existing["note"], updated["note"])
+                self.assertEqual(existing["mcpServers"]["github"], updated["mcpServers"]["github"])
+                self.assertEqual(
+                    {"command": "tokens", "args": ["mcp"]},
+                    updated["mcpServers"]["tokens"],
+                )
+
+    def test_idempotent_rerun_and_custom_command_update(self):
+        for target, _env, filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                rc1, _, err1 = self._run_cli(["setup", target, "--command", "/opt/bin/tokens"])
+                self.assertEqual(0, rc1, err1)
+                after_first = cfg.read_text(encoding="utf-8")
+
+                # Bare default re-run preserves custom managed binary path without writing.
+                rc2, out2, err2 = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(0, rc2, err2)
+                p2 = json.loads(out2)
+                self.assertEqual("already_configured", p2["state"])
+                self.assertFalse(p2["changed"])
+                self.assertFalse(p2["would_change"])
+                self.assertIsNone(p2["backup_path"])
+                self.assertEqual(after_first, cfg.read_text(encoding="utf-8"))
+                self.assertEqual([], list(cfg.parent.glob(f"{filename}.bak.*")))
+
+                # Re-run with same custom command is also a no-op even with --force.
+                rc3, out3, _ = self._run_cli(
+                    ["setup", target, "--command", "/opt/bin/tokens", "--force", "--json"]
+                )
+                self.assertEqual(0, rc3)
+                self.assertEqual("already_configured", json.loads(out3)["state"])
+
+                # Explicit different --command updates with a 0600 backup.
+                rc4, out4, err4 = self._run_cli(
+                    ["setup", target, "--command", "/new/bin/tokens", "--json"]
+                )
+                self.assertEqual(0, rc4, err4)
+                p4 = json.loads(out4)
+                self.assertEqual("installed", p4["state"])
+                self.assertTrue(p4["changed"])
+                self.assertEqual("/opt/bin/tokens", p4["previous_command"])
+                self.assertEqual(after_first, Path(p4["backup_path"]).read_text(encoding="utf-8"))
+                self._assert_private_mode(p4["backup_path"])
+                self.assertEqual(
+                    {"command": "/new/bin/tokens", "args": ["mcp"]},
+                    json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+                )
+
+                # Explicit --force with default command resets back to bare "tokens".
+                rc5, out5, err5 = self._run_cli(["setup", target, "--force", "--json"])
+                self.assertEqual(0, rc5, err5)
+                p5 = json.loads(out5)
+                self.assertEqual("installed", p5["state"])
+                self.assertEqual(
+                    {"command": "tokens", "args": ["mcp"]},
+                    json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+                )
+
+    def test_dry_run_and_print_make_zero_writes_and_do_not_leak_siblings(self):
+        for target, _env, filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                rc_p, out_p, err_p = self._run_cli(["setup", target, "--print"])
+                self.assertEqual(0, rc_p, err_p)
+                snippet = json.loads(out_p)
+                self.assertEqual(
+                    {"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}},
+                    snippet,
+                )
+                self.assertFalse(cfg.exists())
+
+                rc_pj, out_pj, err_pj = self._run_cli(["setup", target, "--print", "--json"])
+                self.assertEqual(0, rc_pj, err_pj)
+                pj = json.loads(out_pj)
+                self.assertEqual("print", pj["action"])
+                self.assertEqual("printed", pj["state"])
+                self.assertFalse(pj["changed"])
+                self.assertEqual(snippet, json.loads(pj["snippet"]))
+                self.assertFalse(cfg.exists())
+
+                rc_d, out_d, err_d = self._run_cli(["setup", target, "--dry-run", "--lang", "en"])
+                self.assertEqual(0, rc_d, err_d)
+                self.assertIn("[dry-run]", out_d)
+                self.assertIn('"mcpServers"', out_d)
+                self.assertIn('"tokens"', out_d)
+                self.assertFalse(cfg.exists())
+
+                # Dry-run on existing file with sibling secret never leaks sibling in diff.
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                existing = {
+                    "topSecret": "should-not-appear-in-diff",
+                    "mcpServers": {
+                        "private-srv": {
+                            "command": "srv",
+                            "env": {"API_KEY": "do-not-leak"},
+                        }
+                    },
+                }
+                raw = json.dumps(existing, indent=2) + "\n"
+                cfg.write_text(raw, encoding="utf-8")
+                rc_d2, out_d2, err_d2 = self._run_cli(["setup", target, "--dry-run", "--json"])
+                self.assertEqual(0, rc_d2, err_d2)
+                pd2 = json.loads(out_d2)
+                self.assertEqual("would_install", pd2["state"])
+                self.assertTrue(pd2["would_change"])
+                self.assertFalse(pd2["changed"])
+                self.assertIsNone(pd2["backup_path"])
+                self.assertNotIn("should-not-appear-in-diff", pd2["diff"])
+                self.assertNotIn("do-not-leak", pd2["diff"])
+                self.assertEqual(raw, cfg.read_text(encoding="utf-8"))
+                self.assertEqual([], list(cfg.parent.glob(f"{filename}.bak.*")))
+
+    def test_uninstall_removes_only_managed_entry_and_skips_external(self):
+        for target, _env, _filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                # Missing file -> no-op.
+                rc_m, out_m, err_m = self._run_cli(["setup", target, "--uninstall", "--lang", "en"])
+                self.assertEqual(0, rc_m, err_m)
+                self.assertIn("Nothing to uninstall", out_m)
+
+                # File without mcpServers -> no-op.
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                cfg.write_text('{"keep": true}\n', encoding="utf-8")
+                rc_n, out_n, _ = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_n)
+                self.assertEqual("not_configured", json.loads(out_n)["state"])
+
+                # File with sibling server only -> no-op.
+                sib_only = json.dumps({"mcpServers": {"other": {"command": "other", "args": []}}}, indent=2) + "\n"
+                cfg.write_text(sib_only, encoding="utf-8")
+                rc_s, out_s, _ = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_s)
+                self.assertEqual("not_configured", json.loads(out_s)["state"])
+                self.assertEqual(sib_only, cfg.read_text(encoding="utf-8"))
+
+                # Externally managed tokens entry -> skipped even with --force.
+                ext = {
+                    "mcpServers": {
+                        "tokens": {"command": "tokens", "args": ["mcp"], "env": {"CUSTOM": "1"}}
+                    }
+                }
+                ext_raw = json.dumps(ext, indent=2) + "\n"
+                cfg.write_text(ext_raw, encoding="utf-8")
+                rc_e, out_e, _ = self._run_cli(["setup", target, "--uninstall", "--force", "--json"])
+                self.assertEqual(0, rc_e)
+                pe = json.loads(out_e)
+                self.assertEqual("external_config", pe["state"])
+                self.assertFalse(pe["changed"])
+                self.assertEqual(ext_raw, cfg.read_text(encoding="utf-8"))
+
+                # Managed entry with sibling -> dry-run uninstall does zero writes.
+                with_sib = {
+                    "keep": 1,
+                    "mcpServers": {
+                        "other": {"command": "other", "args": []},
+                        "tokens": {"command": "tokens", "args": ["mcp"]},
+                    },
+                }
+                with_sib_raw = json.dumps(with_sib, indent=2) + "\n"
+                cfg.write_text(with_sib_raw, encoding="utf-8")
+                rc_du, out_du, _ = self._run_cli(["setup", target, "--uninstall", "--dry-run", "--json"])
+                self.assertEqual(0, rc_du)
+                self.assertEqual("would_uninstall", json.loads(out_du)["state"])
+                self.assertEqual(with_sib_raw, cfg.read_text(encoding="utf-8"))
+
+                # Managed entry with sibling -> removes ONLY "tokens", keeps sibling, creates 0600 backup.
+                rc_u1, out_u1, err_u1 = self._run_cli(["setup", target, "--uninstall", "--json", "--lang", "zh"])
+                self.assertEqual(0, rc_u1, err_u1)
+                pu1 = json.loads(out_u1)
+                self.assertEqual("uninstalled", pu1["state"])
+                self.assertTrue(pu1["changed"])
+                self.assertEqual(with_sib_raw, Path(pu1["backup_path"]).read_text(encoding="utf-8"))
+                self._assert_private_mode(pu1["backup_path"])
+                self.assertEqual(
+                    {"keep": 1, "mcpServers": {"other": {"command": "other", "args": []}}},
+                    json.loads(cfg.read_text(encoding="utf-8")),
+                )
+
+                # Managed entry as sole server -> drops empty mcpServers dict cleanly.
+                sole = {"keep": 2, "mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}}
+                sole_raw = json.dumps(sole, indent=2) + "\n"
+                cfg.write_text(sole_raw, encoding="utf-8")
+                rc_u2, out_u2, err_u2 = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_u2, err_u2)
+                pu2 = json.loads(out_u2)
+                self.assertEqual("uninstalled", pu2["state"])
+                self.assertEqual(sole_raw, Path(pu2["backup_path"]).read_text(encoding="utf-8"))
+                self._assert_private_mode(pu2["backup_path"])
+                self.assertEqual({"keep": 2}, json.loads(cfg.read_text(encoding="utf-8")))
+
+    def test_external_conflict_refused_without_force_and_replaced_with_force(self):
+        conflicts = (
+            {"command": "tokens", "args": ["mcp", "--extra"]},
+            {"command": "tokens", "args": ["serve"]},
+            {"command": "tokens", "args": ["mcp"], "env": {"FOO": "bar"}},
+            {"url": "http://127.0.0.1:9000/mcp"},
+            "tokens mcp",
+        )
+        for target, _env, _filename, _label in self._TARGETS:
+            cfg = self.configs[target]
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            for idx, conflict_entry in enumerate(conflicts):
+                with self.subTest(target=target, idx=idx):
+                    data = {
+                        "keep": True,
+                        "mcpServers": {
+                            "sibling": {"command": "sib", "args": []},
+                            "tokens": conflict_entry,
+                        },
+                    }
+                    raw = json.dumps(data, indent=2) + "\n"
+                    cfg.write_text(raw, encoding="utf-8")
+
+                    rc_en, out_en, err_en = self._run_cli(["setup", target, "--lang", "en"])
+                    self.assertEqual(1, rc_en)
+                    self.assertEqual("", out_en)
+                    self.assertIn("--force", err_en)
+                    self.assertEqual(raw, cfg.read_text(encoding="utf-8"))
+
+                    rc_zh, _, err_zh = self._run_cli(["setup", target, "--lang", "zh"])
+                    self.assertEqual(1, rc_zh)
+                    self.assertIn("拒绝覆盖", err_zh)
+                    self.assertIn("--force", err_zh)
+
+                    rc_j, out_j, _ = self._run_cli(["setup", target, "--json"])
+                    self.assertEqual(1, rc_j)
+                    self.assertEqual("conflict", json.loads(out_j)["state"])
+
+            # Replace with --force creates 0600 backup and preserves sibling & top-level key.
+            conflict_data = {
+                "keep": "yes",
+                "mcpServers": {
+                    "sibling": {"command": "sib", "args": ["run"]},
+                    "tokens": {"command": "other-tokens", "args": ["serve"]},
+                },
+            }
+            conflict_raw = json.dumps(conflict_data, indent=2) + "\n"
+            cfg.write_text(conflict_raw, encoding="utf-8")
+            rc_f, out_f, err_f = self._run_cli(["setup", target, "--force", "--json"])
+            self.assertEqual(0, rc_f, err_f)
+            pf = json.loads(out_f)
+            self.assertEqual("installed", pf["state"])
+            self.assertTrue(pf["forced"])
+            self.assertEqual("other-tokens", pf["previous_command"])
+            self.assertEqual(conflict_raw, Path(pf["backup_path"]).read_text(encoding="utf-8"))
+            self._assert_private_mode(pf["backup_path"])
+            updated = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertEqual("yes", updated["keep"])
+            self.assertEqual({"command": "sib", "args": ["run"]}, updated["mcpServers"]["sibling"])
+            self.assertEqual({"command": "tokens", "args": ["mcp"]}, updated["mcpServers"]["tokens"])
+
+    def test_refuses_invalid_json_non_object_and_bad_mcp_servers(self):
+        for target, _env, _filename, _label in self._TARGETS:
+            cfg = self.configs[target]
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            corrupt = "{broken json"
+            cfg.write_text(corrupt, encoding="utf-8")
+            for extra in ([], ["--force"], ["--uninstall"], ["--dry-run"]):
+                with self.subTest(target=target, extra=extra):
+                    rc, _, stderr = self._run_cli(["setup", target, *extra, "--lang", "zh"])
+                    self.assertEqual(1, rc)
+                    self.assertIn("JSON", stderr)
+                    self.assertEqual(corrupt, cfg.read_text(encoding="utf-8"))
+
+            cfg.write_text("[1, 2, 3]\n", encoding="utf-8")
+            rc_arr, out_arr, _ = self._run_cli(["setup", target, "--force", "--json"])
+            self.assertEqual(1, rc_arr)
+            self.assertEqual("invalid_settings", json.loads(out_arr)["state"])
+            self.assertEqual("[1, 2, 3]\n", cfg.read_text(encoding="utf-8"))
+
+            for bad_servers in ("[]", '"not-an-object"', "null", "42"):
+                raw_bad = f'{{"keep": 1, "mcpServers": {bad_servers}}}\n'
+                cfg.write_text(raw_bad, encoding="utf-8")
+                with self.subTest(target=target, bad_servers=bad_servers):
+                    rc_b, out_b, _ = self._run_cli(["setup", target, "--force", "--json"])
+                    self.assertEqual(1, rc_b)
+                    self.assertEqual("invalid_mcp_servers", json.loads(out_b)["state"])
+                    self.assertEqual(raw_bad, cfg.read_text(encoding="utf-8"))
+
+            # Invalid UTF-8 refused cleanly without traceback.
+            cfg.write_bytes(b"\xff\xfe\x00")
+            rc_u, out_u, _ = self._run_cli(["setup", target, "--json"])
+            self.assertEqual(1, rc_u)
+            self.assertEqual("unreadable", json.loads(out_u)["state"])
+            self.assertEqual(b"\xff\xfe\x00", cfg.read_bytes())
+
+    def test_command_override_and_validation(self):
+        for target, _env, _filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                cmd = r"C:\Program Files\Tokens\tokens.exe"
+                rc, out, err = self._run_cli(["setup", target, "--command", cmd, "--json"])
+                self.assertEqual(0, rc, err)
+                payload = json.loads(out)
+                self.assertEqual(cmd, payload["command"])
+                self.assertEqual(
+                    {"command": cmd, "args": ["mcp"]},
+                    json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+                )
+                for bad in ("", "   ", "tokens\nmcp", "tokens\x00"):
+                    with self.subTest(bad=bad):
+                        rc_bad, _, err_bad = self._run_cli(
+                            ["setup", target, "--command", bad, "--lang", "zh"]
+                        )
+                        self.assertEqual(2, rc_bad)
+                        self.assertIn("--command", err_bad)
+
+    def test_env_overrides_and_defaults_in_fresh_process(self):
+        # 1. TOKENS_CLAUDE_MCP_CONFIG wins over CLAUDE_CONFIG_DIR.
+        cfg_dir = Path(self._tmp.name) / "claude-cfg-dir"
+        explicit_claude = Path(self._tmp.name) / "explicit-claude.json"
+        env1 = _subprocess_env(
+            self.fake_home,
+            {
+                "CLAUDE_CONFIG_DIR": str(cfg_dir),
+                "TOKENS_CLAUDE_MCP_CONFIG": str(explicit_claude),
+            },
+        )
+        p1 = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-claude", "--json"],
+            env=env1,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, p1.returncode, p1.stderr)
+        self.assertEqual(str(explicit_claude), json.loads(p1.stdout)["path"])
+        self.assertTrue(explicit_claude.is_file())
+        self.assertFalse((cfg_dir / ".claude.json").exists())
+
+        # 2. CLAUDE_CONFIG_DIR/.claude.json when TOKENS_CLAUDE_MCP_CONFIG is unset.
+        env2 = _subprocess_env(self.fake_home, {"CLAUDE_CONFIG_DIR": str(cfg_dir)})
+        p2 = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-claude", "--json"],
+            env=env2,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, p2.returncode, p2.stderr)
+        self.assertEqual(str(cfg_dir / ".claude.json"), json.loads(p2.stdout)["path"])
+        self.assertTrue((cfg_dir / ".claude.json").is_file())
+
+        # 3. Default ~/.claude.json and ~/.cursor/mcp.json when no overrides are set.
+        plain_home = Path(self._tmp.name) / "plain-mcp-home"
+        plain_home.mkdir()
+        for target, expected_rel in (
+            ("mcp-claude", Path(".claude.json")),
+            ("mcp-cursor", Path(".cursor") / "mcp.json"),
+        ):
+            with self.subTest(default_target=target):
+                p_def = subprocess.run(
+                    [sys.executable, "-m", "tokens_cli", "setup", target, "--dry-run", "--json"],
+                    env=_subprocess_env(plain_home),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(0, p_def.returncode, p_def.stderr)
+                self.assertEqual(str(plain_home / expected_rel), json.loads(p_def.stdout)["path"])
+                self.assertFalse((plain_home / expected_rel).exists())
+
+        # 4. TOKENS_CURSOR_MCP_CONFIG override.
+        explicit_cursor = Path(self._tmp.name) / "custom-cursor" / "mcp.json"
+        env4 = _subprocess_env(self.fake_home, {"TOKENS_CURSOR_MCP_CONFIG": str(explicit_cursor)})
+        p4 = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", "setup", "mcp-cursor", "--json"],
+            env=env4,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, p4.returncode, p4.stderr)
+        self.assertEqual(str(explicit_cursor), json.loads(p4.stdout)["path"])
+        self.assertTrue(explicit_cursor.is_file())
+
+    def test_scoped_help_and_windows_cp1252_zh_safety(self):
+        for target, _env, _filename, _label in self._TARGETS:
+            with self.subTest(target=target):
+                rc_en, out_en, _ = self._run_cli(["setup", target, "--help"])
+                self.assertEqual(0, rc_en)
+                for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang"):
+                    self.assertIn(flag, out_en)
+                rc_zh, out_zh, _ = self._run_cli(["setup", target, "--help", "--lang", "zh"])
+                self.assertEqual(0, rc_zh)
+                self.assertIn("演练", out_zh)
+                self.assertIn("示例", out_zh)
+
+                # Windows cp1252 pipe without PYTHONIOENCODING reconfigures to UTF-8 for zh help.
+                with io.BytesIO() as raw:
+                    args = ["tokens", "setup", target, "--lang", "zh", "--help"]
+                    with io.TextIOWrapper(raw, encoding="cp1252") as stream, \
+                            mock.patch.object(sys, "platform", "win32"), \
+                            mock.patch.object(sys, "argv", args), \
+                            mock.patch.object(sys, "stdout", stream), \
+                            mock.patch.object(sys, "stderr", io.StringIO()), \
+                            mock.patch.dict(os.environ, {"PYTHONIOENCODING": ""}):
+                        with self.assertRaises(SystemExit) as exit_info:
+                            cli.main()
+                        self.assertEqual(0, exit_info.exception.code)
+                        stream.flush()
+                        decoded = raw.getvalue().decode("utf-8")
+                        self.assertIn("演练", decoded)
+                        self.assertIn("示例", decoded)
+                        self.assertIn("--dry-run", decoded)
+                        self.assertIn("--uninstall", decoded)
+
+                # Explicit PYTHONIOENCODING=cp1252 is honored and EN help encodes cleanly.
+                with io.BytesIO() as raw:
+                    args = ["tokens", "setup", target, "--lang", "en", "--help"]
+                    with io.TextIOWrapper(raw, encoding="cp1252") as stream, \
+                            mock.patch.object(sys, "platform", "win32"), \
+                            mock.patch.object(sys, "argv", args), \
+                            mock.patch.object(sys, "stdout", stream), \
+                            mock.patch.object(sys, "stderr", io.StringIO()), \
+                            mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+                        with self.assertRaises(SystemExit) as exit_info:
+                            cli.main()
+                        self.assertEqual(0, exit_info.exception.code)
+                        stream.flush()
+                        decoded = raw.getvalue().decode("cp1252")
+                        self.assertIn("--dry-run", decoded)
+                        self.assertIn("--uninstall", decoded)
+
+    def test_mcp_targets_do_not_import_heavy_modules(self):
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "for target in ('mcp-claude', 'mcp-cursor'):\n"
+            "    try:\n"
+            "        cli.main(['setup', target, '--print'])\n"
+            "    except SystemExit as e:\n"
+            "        assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

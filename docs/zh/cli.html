@@ -114,6 +114,14 @@ tokens setup starship --uninstall</code></pre>
 tokens setup tmux --dry-run
 tokens setup tmux
 tokens setup tmux --uninstall</code></pre>
+<h3 id="setup-mcp-claude"><code>tokens setup mcp-claude</code></h3><p>在 Claude Code 用户级配置 <code>~/.claude.json</code>（优先遵循 <code>TOKENS_CLAUDE_MCP_CONFIG</code>，其次 <code>CLAUDE_CONFIG_DIR/.claude.json</code>）中安全地注册或移除只读 <code>tokens mcp</code> 服务条目（<code>mcpServers.tokens = {"command": "tokens", "args": ["mcp"]}</code>）。完整保留所有其他顶层键与兄弟 <code>mcpServers</code> 条目；重复运行是幂等无操作；修改现有文件前先创建私有权限（<code>0600</code>）的带时间戳备份并保权原子替换；JSON 损坏或 <code>mcpServers</code> 非对象时绝不覆盖；检测到未托管的 <code>mcpServers.tokens</code> 条目（如不同的 <code>args</code> 或额外字段）时默认拒绝覆盖（退出码 1），加 <code>--force</code> 才会备份并替换。<code>--uninstall</code> 仅移除由 tokens 管理的条目（若移除后 <code>mcpServers</code> 为空则一并清除该键）。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup mcp-claude --print
+tokens setup mcp-claude --dry-run
+tokens setup mcp-claude
+tokens setup mcp-claude --uninstall</code></pre>
+<h3 id="setup-mcp-cursor"><code>tokens setup mcp-cursor</code></h3><p>在 Cursor MCP 配置 <code>~/.cursor/mcp.json</code>（遵循 <code>TOKENS_CURSOR_MCP_CONFIG</code>）中安全地注册或移除同样的只读 <code>mcpServers.tokens</code> 条目，具备与 <code>mcp-claude</code> 相同的幂等性、兄弟键保留、私有权限（<code>0600</code>）备份、保权原子写入、冲突拒绝与 JSON 校验保证。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup mcp-cursor --print
+tokens setup mcp-cursor --dry-run
+tokens setup mcp-cursor
+tokens setup mcp-cursor --uninstall</code></pre>
 <h2 id="pricing">公开价目表（<code>pricing</code>）</h2><p>常规命令与 <code>tokens serve</code> 启动默认绝不联网。如需为内置表尚未收录的新模型补全官方参考美元单价，可显式运行 <code>tokens pricing update</code>（或在 <code>tokens serve</code> 同源页面手动触发 <code>POST /api/pricing/refresh</code>，需带 <code>X-Tokens-Request: 1</code>）。仅通过 HTTPS 拉取整份静态公开 JSON（不带任何查询参数、Cookie、认证头或用户模型名；优先精选 <code>docs/pricing.json</code>，再兜底 LiteLLM 或 OpenRouter）。设置 <code>TOKENS_OFFLINE=1</code> 可彻底禁止所有拉取。</p><p>外部单价经过严格十进制校验后以 <code>0600</code> 权限原子写入本地 <code>pricing-catalog-v1.json</code>，内置官方参考价始终拥有最高优先级、绝不会被覆盖。子命令：<code>update</code>（<code>--source official|litellm|openrouter|all</code>、<code>--json</code>）、<code>status</code>（纯本地只读离线检查、<code>--json</code>）、<code>search &lt;query&gt;</code>（离线子串搜索内置官方参考价与本地缓存价目表，支持 <code>--limit N</code>、<code>--json</code>、<code>--lang</code>）与 <code>clear</code>（清理缓存、<code>--json</code>）。</p><pre><code>tokens pricing status --json
 tokens pricing search claude
 tokens pricing search deepseek --limit 10 --json

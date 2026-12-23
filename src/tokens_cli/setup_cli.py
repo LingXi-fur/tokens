@@ -1,10 +1,12 @@
-"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux).
+"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux, MCP).
 
 Keeps top-level imports strictly stdlib + ``lang`` so ``tokens setup`` stays
 fast and never reads or scans local AI CLI logs.  The Claude settings path is
 delegated to ``doctor.claude_settings_path()`` so setup and doctor always agree
 on ``~/.claude/settings.json`` (including ``CLAUDE_CONFIG_DIR`` overrides).
 """
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import difflib
 import json
@@ -18,9 +20,14 @@ from . import lang as lang_module
 
 DEFAULT_COMMAND = "tokens line --stdin-session"
 DEFAULT_LINE_COMMAND = "tokens line"
+DEFAULT_MCP_COMMAND = "tokens"
+MCP_SERVER_NAME = "tokens"
+MCP_ARGS = ["mcp"]
 TARGET_CLAUDE_STATUSLINE = "claude-statusline"
 TARGET_STARSHIP = "starship"
 TARGET_TMUX = "tmux"
+TARGET_MCP_CLAUDE = "mcp-claude"
+TARGET_MCP_CURSOR = "mcp-cursor"
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
@@ -109,6 +116,21 @@ _SETUP_TEXT = {
             "Refusing to modify {path}: tokens-managed marker block is malformed ({reason}). "
             "Fix or remove the marker comments manually and retry."
         ),
+        "invalid_mcp_servers": "Refusing to modify {path}: `mcpServers` must be a JSON object.",
+        "mcp_installed": "Configured {client} MCP server `tokens` in {path}",
+        "mcp_installed_next": "Restart {client} (or reload MCP servers) to pick up the read-only `tokens` MCP server.",
+        "mcp_already_configured": "{client} MCP server `tokens` is already configured in {path} ({command}).",
+        "mcp_would_install": "[dry-run] Would configure {client} MCP server `tokens` in {path}",
+        "mcp_would_replace": "[dry-run] Would back up and replace {client} MCP server `tokens` in {path}",
+        "mcp_would_uninstall": "[dry-run] Would remove tokens-managed MCP server `tokens` from {path}",
+        "mcp_uninstalled": "Removed tokens-managed MCP server `tokens` from {path}",
+        "mcp_uninstall_missing": "Nothing to uninstall: {client} MCP config file does not exist ({path}).",
+        "mcp_uninstall_not_configured": "Nothing to uninstall: no `tokens` MCP server entry is configured in {path}.",
+        "mcp_uninstall_external": "Skipped uninstall: `mcpServers.tokens` in {path} is managed externally ({command}).",
+        "mcp_refuse_external": (
+            "Refusing to overwrite existing unmanaged `mcpServers.tokens` in {path} ({command}). "
+            "Pass --force to back up the file and replace it."
+        ),
         "printed": "Printed {target} integration snippet.",
     },
     "zh": {
@@ -171,6 +193,21 @@ _SETUP_TEXT = {
             "已拒绝修改 {path}：tokens 托管标记块格式异常（{reason}）。"
             "请手动修复或删除标记注释后重试。"
         ),
+        "invalid_mcp_servers": "已拒绝修改 {path}：`mcpServers` 必须是 JSON 对象（object）。",
+        "mcp_installed": "已在 {path} 配置 {client} MCP 服务 `tokens`",
+        "mcp_installed_next": "重启 {client}（或重载 MCP 服务）即可启用只读的 `tokens` MCP 服务。",
+        "mcp_already_configured": "{path} 已配置 {client} MCP 服务 `tokens`（{command}），无需修改。",
+        "mcp_would_install": "[演练] 将在 {path} 配置 {client} MCP 服务 `tokens`",
+        "mcp_would_replace": "[演练] 将备份并替换 {path} 中的 {client} MCP 服务 `tokens`",
+        "mcp_would_uninstall": "[演练] 将从 {path} 移除由 tokens 管理的 MCP 服务 `tokens`",
+        "mcp_uninstalled": "已从 {path} 移除由 tokens 管理的 MCP 服务 `tokens`",
+        "mcp_uninstall_missing": "无需卸载：{client} MCP 配置文件不存在（{path}）。",
+        "mcp_uninstall_not_configured": "无需卸载：{path} 中未配置 `tokens` MCP 服务。",
+        "mcp_uninstall_external": "已跳过卸载：{path} 中的 `mcpServers.tokens` 由外部管理（{command}）。",
+        "mcp_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管 `mcpServers.tokens`（{command}）。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
         "printed": "已输出 {target} 集成配置片段。",
     },
 }
@@ -200,6 +237,21 @@ _SETUP_HELP = {
             "Existing content outside the markers is preserved byte-for-byte, and a "
             "timestamped backup is created before modifying an existing file."
         ),
+        "mcp_claude_help": "register the read-only `tokens mcp` server in Claude Code",
+        "mcp_claude_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "~/.claude.json (honoring TOKENS_CLAUDE_MCP_CONFIG first, then "
+            "CLAUDE_CONFIG_DIR/.claude.json). All other top-level keys and sibling "
+            "MCP servers are preserved, and a private 0600 timestamped backup is "
+            "created before modifying an existing file."
+        ),
+        "mcp_cursor_help": "register the read-only `tokens mcp` server in Cursor",
+        "mcp_cursor_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "~/.cursor/mcp.json (honoring TOKENS_CURSOR_MCP_CONFIG). All other "
+            "top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
         "help": "show this help message and exit",
         "lang": "output language (en or zh)",
         "dry_run": "show planned action and diff without modifying any file",
@@ -208,12 +260,15 @@ _SETUP_HELP = {
         "print_snippet": "print the integration snippet to stdout without modifying any file",
         "command": "command for statusLine (default: tokens line --stdin-session)",
         "line_command": "command to run (default: tokens line)",
+        "mcp_command": "executable for MCP server (default: tokens)",
         "json": "print machine-readable JSON",
         "ex_setup": (
             "Examples:\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
-            "  tokens setup tmux --dry-run"
+            "  tokens setup tmux --dry-run\n"
+            "  tokens setup mcp-claude --dry-run\n"
+            "  tokens setup mcp-cursor --dry-run"
         ),
         "ex_claude": (
             "Examples:\n"
@@ -234,6 +289,20 @@ _SETUP_HELP = {
             "  tokens setup tmux --dry-run\n"
             "  tokens setup tmux\n"
             "  tokens setup tmux --uninstall"
+        ),
+        "ex_mcp_claude": (
+            "Examples:\n"
+            "  tokens setup mcp-claude --print\n"
+            "  tokens setup mcp-claude --dry-run\n"
+            "  tokens setup mcp-claude\n"
+            "  tokens setup mcp-claude --uninstall"
+        ),
+        "ex_mcp_cursor": (
+            "Examples:\n"
+            "  tokens setup mcp-cursor --print\n"
+            "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup mcp-cursor\n"
+            "  tokens setup mcp-cursor --uninstall"
         ),
     },
     "zh": {
@@ -257,6 +326,18 @@ _SETUP_HELP = {
             "`set -ag status-right` 配置块（遵循 TOKENS_TMUX_CONF）。标记之外的所有内容按字节原样保留，"
             "修改现有文件前会先创建带时间戳的备份。"
         ),
+        "mcp_claude_help": "在 Claude Code 中注册只读 `tokens mcp` 服务",
+        "mcp_claude_desc": (
+            "安全地向 ~/.claude.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（优先遵循 TOKENS_CLAUDE_MCP_CONFIG，其次 CLAUDE_CONFIG_DIR/.claude.json）。"
+            "完整保留所有其他顶层键及兄弟 MCP 服务；修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_cursor_help": "在 Cursor 中注册只读 `tokens mcp` 服务",
+        "mcp_cursor_desc": (
+            "安全地向 ~/.cursor/mcp.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 TOKENS_CURSOR_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
         "help": "显示此帮助信息并退出",
         "lang": "输出语言（en 或 zh）",
         "dry_run": "演练模式：显示计划动作与差异，不修改任何文件",
@@ -265,12 +346,15 @@ _SETUP_HELP = {
         "print_snippet": "仅将配置片段输出到 stdout，不修改任何文件",
         "command": "statusLine 执行命令（默认：tokens line --stdin-session）",
         "line_command": "要执行的命令（默认：tokens line）",
+        "mcp_command": "MCP 服务可执行命令（默认：tokens）",
         "json": "输出机器可读 JSON",
         "ex_setup": (
             "示例：\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
-            "  tokens setup tmux --dry-run"
+            "  tokens setup tmux --dry-run\n"
+            "  tokens setup mcp-claude --dry-run\n"
+            "  tokens setup mcp-cursor --dry-run"
         ),
         "ex_claude": (
             "示例：\n"
@@ -291,6 +375,20 @@ _SETUP_HELP = {
             "  tokens setup tmux --dry-run\n"
             "  tokens setup tmux\n"
             "  tokens setup tmux --uninstall"
+        ),
+        "ex_mcp_claude": (
+            "示例：\n"
+            "  tokens setup mcp-claude --print\n"
+            "  tokens setup mcp-claude --dry-run\n"
+            "  tokens setup mcp-claude\n"
+            "  tokens setup mcp-claude --uninstall"
+        ),
+        "ex_mcp_cursor": (
+            "示例：\n"
+            "  tokens setup mcp-cursor --print\n"
+            "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup mcp-cursor\n"
+            "  tokens setup mcp-cursor --uninstall"
         ),
     },
 }
@@ -328,6 +426,29 @@ def tmux_config_path():
     if os.path.lexists(xdg_path):
         return xdg_path
     return os.path.join(os.path.expanduser("~"), ".tmux.conf")
+
+
+def claude_mcp_config_path():
+    """Return the Claude Code user-scope MCP config path.
+
+    Honors ``TOKENS_CLAUDE_MCP_CONFIG`` first, then ``CLAUDE_CONFIG_DIR``
+    (``<CLAUDE_CONFIG_DIR>/.claude.json``), falling back to ``~/.claude.json``.
+    """
+    override = os.environ.get("TOKENS_CLAUDE_MCP_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if cfg_dir:
+        return os.path.join(os.path.expanduser(cfg_dir), ".claude.json")
+    return os.path.join(os.path.expanduser("~"), ".claude.json")
+
+
+def cursor_mcp_config_path():
+    """Return the Cursor MCP config path, honoring ``TOKENS_CURSOR_MCP_CONFIG``."""
+    override = os.environ.get("TOKENS_CURSOR_MCP_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".cursor", "mcp.json")
 
 
 def timestamp_stamp(now=None):
@@ -438,6 +559,41 @@ def is_tokens_managed_statusline(value):
     return is_tokens_managed_command(extract_statusline_command(value))
 
 
+def build_mcp_entry(command=DEFAULT_MCP_COMMAND):
+    """Return the tokens-managed ``mcpServers.tokens`` configuration object."""
+    return {"command": validate_command(command), "args": list(MCP_ARGS)}
+
+
+def render_mcp_snippet(command=DEFAULT_MCP_COMMAND):
+    """Render the standalone MCP configuration snippet as formatted JSON."""
+    snippet = {"mcpServers": {MCP_SERVER_NAME: build_mcp_entry(command)}}
+    return json.dumps(snippet, ensure_ascii=False, indent=2)
+
+
+def extract_mcp_command(value):
+    """Extract command string from an ``mcpServers`` entry, or None."""
+    if isinstance(value, dict):
+        command = value.get("command")
+        return command if isinstance(command, str) else None
+    return None
+
+
+def is_tokens_managed_mcp_entry(value):
+    """Return True when an ``mcpServers.tokens`` entry is managed by tokens."""
+    if not isinstance(value, dict):
+        return False
+    if set(value.keys()) != {"command", "args"}:
+        return False
+    command = value.get("command")
+    args = value.get("args")
+    return (
+        isinstance(command, str)
+        and bool(command.strip())
+        and isinstance(args, list)
+        and args == MCP_ARGS
+    )
+
+
 def _backup_path_for(target_path, stamp=None):
     ts = timestamp_stamp() if stamp is None else stamp
     base = f"{target_path}.bak.{ts}"
@@ -477,7 +633,7 @@ def _write_private_backup(source_path, stamp=None):
     return backup_path
 
 
-def _atomic_write_json(target_path, data):
+def _atomic_write_json(target_path, data, *, mode=0o600):
     """Atomically write formatted JSON (2-space indent + trailing newline)."""
     directory = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(directory, exist_ok=True)
@@ -491,8 +647,8 @@ def _atomic_write_json(target_path, data):
                 os.fsync(handle.fileno())
             except OSError:
                 pass
-        if os.name == "posix":
-            os.chmod(tmp_path, 0o600)
+        if os.name == "posix" and mode is not None:
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, target_path)
     except BaseException:
         try:
@@ -516,22 +672,51 @@ def _format_statusline_diff(before_present, before_value, after_present, after_v
     return "\n".join(lines)
 
 
-def _read_settings(path):
-    """Return ``(exists, data, error_state, error_detail)`` without modifying disk."""
+def _format_mcp_diff(before_present, before_value, after_present, after_value):
+    """Build a concise JSON diff showing only the ``mcpServers.tokens`` change."""
+    lines = []
+    if before_present:
+        rendered = json.dumps(
+            {"mcpServers": {MCP_SERVER_NAME: before_value}},
+            ensure_ascii=False,
+            indent=2,
+        )
+        for line in rendered.splitlines()[1:-1]:
+            lines.append(f"- {line}")
+    if after_present:
+        rendered = json.dumps(
+            {"mcpServers": {MCP_SERVER_NAME: after_value}},
+            ensure_ascii=False,
+            indent=2,
+        )
+        for line in rendered.splitlines()[1:-1]:
+            lines.append(f"+ {line}")
+    return "\n".join(lines)
+
+
+def _read_json_file(path):
+    """Return ``(exists, data, mode, error_state, error_detail)`` without modifying disk."""
     if not os.path.lexists(path):
-        return False, {}, None, None
+        return False, {}, None, None, None
     try:
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.name == "posix" else None
         with open(path, "r", encoding="utf-8") as handle:
             raw = handle.read()
-    except OSError as exc:
-        return True, None, "unreadable", str(exc)
+    except (OSError, UnicodeDecodeError) as exc:
+        return True, None, None, "unreadable", str(exc)
     try:
         parsed = json.loads(raw)
     except (ValueError, RecursionError):
-        return True, None, "invalid_json", None
+        return True, None, mode, "invalid_json", None
     if not isinstance(parsed, dict):
-        return True, None, "invalid_settings", None
-    return True, parsed, None, None
+        return True, None, mode, "invalid_settings", None
+    return True, parsed, mode, None, None
+
+
+def _read_settings(path):
+    """Return ``(exists, data, error_state, error_detail)`` without modifying disk."""
+    exists, parsed, _mode, err_state, err_detail = _read_json_file(path)
+    return exists, parsed, err_state, err_detail
 
 
 def _atomic_write_text(target_path, content, *, mode=0o644):
@@ -1572,6 +1757,341 @@ def plan_tmux(
     )
 
 
+def _plan_mcp(
+    *,
+    target,
+    client_label,
+    default_path_fn,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) reversible MCP server registration in JSON config."""
+    target_path = default_path_fn() if path is None else os.fspath(path)
+    desired_cmd = DEFAULT_MCP_COMMAND if command is None else validate_command(command)
+    desired_entry = build_mcp_entry(desired_cmd)
+
+    if print_snippet:
+        snippet = render_mcp_snippet(desired_cmd)
+        return _result(
+            action="print",
+            target=target,
+            state="printed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=os.path.lexists(target_path),
+            dry_run=False,
+            forced=force,
+            message=_text(lang, "printed", target=target),
+            extra={"snippet": snippet},
+        )
+
+    action = "uninstall" if uninstall else "install"
+    exists, data, mode, err_state, err_detail = _read_json_file(target_path)
+    if err_state is not None:
+        if err_state == "unreadable":
+            msg = _text(lang, "unreadable", path=target_path, error=err_detail)
+        else:
+            msg = _text(lang, err_state, path=target_path)
+        return _result(
+            action=action,
+            target=target,
+            state=err_state,
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=msg,
+            exit_code=1,
+        )
+
+    has_servers_key = "mcpServers" in data
+    raw_servers = data.get("mcpServers") if has_servers_key else {}
+    if has_servers_key and not isinstance(raw_servers, dict):
+        return _result(
+            action=action,
+            target=target,
+            state="invalid_mcp_servers",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, "invalid_mcp_servers", path=target_path),
+            exit_code=1,
+        )
+
+    servers = dict(raw_servers)
+    has_entry = MCP_SERVER_NAME in servers
+    current_value = servers.get(MCP_SERVER_NAME) if has_entry else None
+    current_cmd = extract_mcp_command(current_value) if has_entry else None
+    is_managed = has_entry and is_tokens_managed_mcp_entry(current_value)
+    write_mode = mode if (exists and mode is not None) else 0o600
+
+    if uninstall:
+        if not exists:
+            return _result(
+                action=action,
+                target=target,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=False,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "mcp_uninstall_missing", client=client_label, path=target_path),
+            )
+        if not has_entry:
+            return _result(
+                action=action,
+                target=target,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "mcp_uninstall_not_configured", path=target_path),
+            )
+        if not is_managed:
+            return _result(
+                action=action,
+                target=target,
+                state="external_config",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=current_cmd,
+                message=_text(
+                    lang,
+                    "mcp_uninstall_external",
+                    path=target_path,
+                    command=current_cmd or repr(current_value),
+                ),
+            )
+        diff = _format_mcp_diff(True, current_value, False, None)
+        if dry_run:
+            return _result(
+                action=action,
+                target=target,
+                state="would_uninstall",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                would_change=True,
+                dry_run=True,
+                forced=force,
+                previous_command=current_cmd,
+                diff=diff,
+                message=_text(lang, "mcp_would_uninstall", path=target_path),
+            )
+        remaining_servers = {k: v for k, v in servers.items() if k != MCP_SERVER_NAME}
+        updated = dict(data)
+        if remaining_servers:
+            updated["mcpServers"] = remaining_servers
+        else:
+            updated.pop("mcpServers", None)
+        try:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+            _atomic_write_json(target_path, updated, mode=write_mode)
+        except OSError as exc:
+            return _result(
+                action=action,
+                target=target,
+                state="write_failed",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=False,
+                forced=force,
+                previous_command=current_cmd,
+                message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+                exit_code=1,
+            )
+        return _result(
+            action=action,
+            target=target,
+            state="uninstalled",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            changed=True,
+            would_change=True,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=current_cmd,
+            diff=diff,
+            message=_text(lang, "mcp_uninstalled", path=target_path),
+        )
+
+    # Install path
+    if is_managed:
+        same_as_requested = (
+            current_value == desired_entry
+            or (desired_cmd == DEFAULT_MCP_COMMAND and not force)
+        )
+        if same_as_requested:
+            return _result(
+                action=action,
+                target=target,
+                state="already_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=current_cmd,
+                message=_text(
+                    lang,
+                    "mcp_already_configured",
+                    client=client_label,
+                    path=target_path,
+                    command=current_cmd,
+                ),
+            )
+    if has_entry and not is_managed and not force:
+        return _result(
+            action=action,
+            target=target,
+            state="conflict",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            dry_run=dry_run,
+            forced=False,
+            previous_command=current_cmd,
+            message=_text(
+                lang,
+                "mcp_refuse_external",
+                path=target_path,
+                command=current_cmd or repr(current_value),
+            ),
+            exit_code=1,
+        )
+
+    diff = _format_mcp_diff(has_entry, current_value, True, desired_entry)
+    replacing = has_entry and (not is_managed or current_value != desired_entry)
+    if dry_run:
+        msg_key = "mcp_would_replace" if replacing else "mcp_would_install"
+        return _result(
+            action=action,
+            target=target,
+            state="would_replace" if replacing else "would_install",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            would_change=True,
+            dry_run=True,
+            forced=force,
+            previous_command=current_cmd,
+            diff=diff,
+            message=_text(lang, msg_key, client=client_label, path=target_path),
+        )
+
+    servers[MCP_SERVER_NAME] = desired_entry
+    updated = dict(data)
+    updated["mcpServers"] = servers
+    backup_path = None
+    try:
+        if exists:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+        _atomic_write_json(target_path, updated, mode=write_mode)
+    except OSError as exc:
+        return _result(
+            action=action,
+            target=target,
+            state="write_failed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=current_cmd,
+            message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+            exit_code=1,
+        )
+    return _result(
+        action=action,
+        target=target,
+        state="installed",
+        path=target_path,
+        command=desired_cmd,
+        settings_exists=True,
+        changed=True,
+        would_change=True,
+        dry_run=False,
+        forced=force,
+        backup_path=backup_path,
+        previous_command=current_cmd,
+        diff=diff,
+        message=_text(lang, "mcp_installed", client=client_label, path=target_path),
+    )
+
+
+def plan_mcp_claude(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Claude Code MCP registration in ``~/.claude.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_CLAUDE,
+        client_label="Claude Code",
+        default_path_fn=claude_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_cursor(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Cursor MCP registration in ``~/.cursor/mcp.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_CURSOR,
+        client_label="Cursor",
+        default_path_fn=cursor_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
 def _format_command_error(lang, err_key):
     if err_key.startswith("unsafe_tmux_command:"):
         detail = err_key.split(":", 1)[1]
@@ -1601,6 +2121,10 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
             out.write(_text(lang, "starship_installed_next") + "\n")
         elif target == TARGET_TMUX:
             out.write(_text(lang, "tmux_installed_next", path=payload["path"]) + "\n")
+        elif target == TARGET_MCP_CLAUDE:
+            out.write(_text(lang, "mcp_installed_next", client="Claude Code") + "\n")
+        elif target == TARGET_MCP_CURSOR:
+            out.write(_text(lang, "mcp_installed_next", client="Cursor") + "\n")
         else:
             out.write(_text(lang, "installed_next") + "\n")
     return exit_code
@@ -1675,6 +2199,32 @@ def build_parser(lang="en"):
         p_tmux, text, default_command=DEFAULT_LINE_COMMAND,
         command_help_key="line_command", include_print=True,
     )
+
+    p_mcp_claude = subparsers.add_parser(
+        TARGET_MCP_CLAUDE,
+        help=text("mcp_claude_help"),
+        description=text("mcp_claude_desc"),
+        epilog=text("ex_mcp_claude"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_claude, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_cursor = subparsers.add_parser(
+        TARGET_MCP_CURSOR,
+        help=text("mcp_cursor_help"),
+        description=text("mcp_cursor_desc"),
+        epilog=text("ex_mcp_cursor"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_cursor, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
     return parser
 
 
@@ -1740,6 +2290,24 @@ def run_cli(argv, *, stream=None, err_stream=None):
         )
     elif args.target == TARGET_TMUX:
         exit_code, payload = plan_tmux(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_CLAUDE:
+        exit_code, payload = plan_mcp_claude(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_CURSOR:
+        exit_code, payload = plan_mcp_cursor(
             command=cmd,
             uninstall=args.uninstall,
             force=args.force,
