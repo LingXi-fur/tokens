@@ -22,12 +22,12 @@
 或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![tokens 暗色 Bento 合成数据看板预览：套餐额度双环与按模型明细](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
-> 演示使用合成数据，不含真实本地日志。[v0.4.0 正式版](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) 包含新版看板和额度环。费用按参考价格估算，实际扣费请以供应商账单为准。
+> 演示使用合成数据，不含真实本地日志。[v0.4.1 正式版](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1) 改善了手机上的价格编辑体验，加载快照失败时也能在本地重试。费用按参考价格估算，实际扣费请以供应商账单为准。
 
 试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
 
@@ -39,15 +39,15 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_
 
 ### 1. 用 `pipx` 安装稳定版
 
-用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.0 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0)。发布页也提供 `SHA256SUMS` 供校验。
+用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.1 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1)。发布页也提供 `SHA256SUMS` 供校验。
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> [查看 0.4.0 更新说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md)。无需本地日志即可运行 `tokens demo --open`。
+> [查看 0.4.1 更新说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md)。无需本地日志即可运行 `tokens demo --open`。
 
 ### 2. 克隆源码直接运行
 
@@ -136,7 +136,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（Bento 首屏、额度双环、深度分析、Token 山境、数据寻迹、双时段对比）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.4.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.4.1 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 

@@ -22,12 +22,12 @@ Track usage, estimated spend, subscription quotas, and 7-day code outcomes acros
 Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![Synthetic Bento tokens dashboard preview with quota rings and model breakdown](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
 
-> The demo uses synthetic data and includes no real local logs. [v0.4.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) includes the redesigned dashboard and quota rings. Costs are estimates based on reference prices.
+> The demo uses synthetic data and includes no real local logs. [v0.4.1](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1) improves mobile price editing and lets you retry a failed snapshot locally. Costs are estimates based on reference prices.
 
 First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
 
@@ -39,15 +39,15 @@ No logs yet? Try the [browser demo](https://lingxi-fur.github.io/tokens/demo/) o
 
 ### 1. Install the stable release with `pipx`
 
-Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
+Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.1 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> [See what changed in 0.4.0](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
+> [See what changed in 0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md). Run `tokens demo --open` to explore the dashboard without local logs.
 
 ### 2. Clone and run from source
 
@@ -136,7 +136,7 @@ See [Data and privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html
 - [Dashboard guide](https://lingxi-fur.github.io/tokens/dashboard.html) (Bento overview, quota rings, Deep Analysis, Token Mountain, Data Trail, A/B lens)
 - [CLI reference](https://lingxi-fur.github.io/tokens/cli.html)
 - [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html) · [Data & privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html) · [Architecture](https://lingxi-fur.github.io/tokens/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/faq.html)
-- [Release notes (0.4.0)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.0.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [Release notes (0.4.1)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## Development
 
