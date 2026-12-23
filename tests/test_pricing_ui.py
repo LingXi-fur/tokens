@@ -362,7 +362,7 @@ class PricingUiBrowserTests(unittest.TestCase):
                 path = Path(tmp) / "dashboard.html"
                 path.write_text(html, encoding="utf-8")
                 width = 320 if lang == "zh" else 390
-                ctx = self._browser.new_context(viewport={"width": width, "height": 844})
+                ctx = self._browser.new_context(viewport={"width": width, "height": 680 if width == 320 else 844})
                 try:
                     page = ctx.new_page()
                     page.set_default_timeout(5000)
@@ -395,6 +395,63 @@ class PricingUiBrowserTests(unittest.TestCase):
                     self.assertEqual(page.locator("#cost-modal").get_attribute("aria-hidden"), "true")
                 finally:
                     ctx.close()
+
+    def test_mobile_settings_have_an_opaque_background(self):
+        html, _, _ = _build_dashboard_html(live=False, language="en")
+        for width in (320, 390):
+            with self.subTest(width=width):
+                page = self._browser.new_page(viewport={"width": width, "height": 680}, color_scheme="dark")
+                try:
+                    page.route("**/*", lambda route: route.abort())
+                    page.set_content(html)
+                    page.locator("#mods-btn").click(timeout=4000)
+                    popup = page.locator("#mods-pop")
+                    self.assertTrue(popup.is_visible())
+                    self.assertRegex(popup.evaluate("el => getComputedStyle(el).backgroundColor"), r"^rgb\(")
+                finally:
+                    page.close()
+
+    def test_background_poll_recovers_pending_prices_without_new_usage(self):
+        html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(), language="en")
+        updated = dashboard_wire.decode_payload(wire)
+        updated["pricing_catalog"] = _make_catalog(True)
+        updated_wire = dashboard_wire.encode_payload(updated)
+        page = self._browser.new_page()
+        page.set_default_timeout(4000)
+        url = "http://127.0.0.1:8765/"
+        posts = []
+        revision = 1
+
+        def refresh(route):
+            posts.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True, "matched_count": 1, "revision": 2})
+
+        try:
+            page.route("**/*", lambda route: route.abort())
+            page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.route(url + "api/status", lambda route: route.fulfill(
+                json={"has_snapshot": True, "snapshot": snap_id, "revision": revision}))
+            page.route(url + "api/pricing/refresh", refresh)
+            page.route(url + "api/snapshot", lambda route: route.fulfill(status=500))
+            page.goto(url)
+            page.evaluate("openCostEditor()")
+            page.evaluate("window.__pricingUi.fetchCatalog()")
+            btn = page.locator("#cost-pricing-fetch-btn")
+            self.assertIn("Retry", btn.inner_text())
+            revision = 2
+            page.route(url + "api/snapshot", lambda route: route.fulfill(
+                json={"has_snapshot": True, "snapshot": snap_id, "revision": revision, "wire": updated_wire}))
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function("window.__pricingUi.getState().kind === 'ok'")
+            self.assertNotIn("Retry", btn.inner_text())
+            self.assertNotIn("old data", page.locator("#cost-pricing-status").inner_text())
+            self.assertEqual(page.evaluate("DATA.pricing_catalog"), updated["pricing_catalog"])
+            self.assertEqual(posts, [{}])
+            btn.click()
+            page.wait_for_function("!window.__pricingUi.getState().inFlight")
+            self.assertEqual(posts, [{}, {"force": True}])
+        finally:
+            page.close()
 
     def test_catalog_success_requires_a_fresh_snapshot(self):
         for lang, warning, success in (("zh", "页面仍显示旧数据", "命中 1 个模型"),

@@ -5922,9 +5922,8 @@ function initLiveDashboard(){
           if(id!==requestId)return;
           if(!payload||typeof payload!=='object'||Array.isArray(payload))throw new Error('invalid status');
           acceptMetadata(payload);lastBody=payload;
-          // A status response never supplies wire or an ETag. Keep the existing
-          // charts unless the server advertises a different snapshot identity.
-          const needsWire=readyOf(payload)&&(!hasSnapshot||payload.snapshot!==current);
+          // A catalog update increments the server revision without changing the usage ID.
+          const needsWire=readyOf(payload)&&(!hasSnapshot||payload.snapshot!==current||canRecoverPricing(payload));
           if(!needsWire){
             failures=payload.error?failures+1:0;
             if(hasSnapshot)refreshRelativeRange();
@@ -5945,8 +5944,10 @@ function initLiveDashboard(){
       const nextIdentity=ready&&typeof payload.snapshot==='string'?payload.snapshot:null;
       const firstReady=ready&&!hasSnapshot;
       const identityChanged=ready&&!!nextIdentity&&nextIdentity!==current;
+      const recoverPrices=ready&&canRecoverPricing(payload);
+      const applySnapshot=firstReady||identityChanged||recoverPrices;
       let decoded=null;
-      if(firstReady||identityChanged){
+      if(applySnapshot){
         try{
           decoded=payload.wire?decodeWire(payload.wire):null;
           if(!decoded||typeof decoded!=='object'||!decoded.snapshot||typeof decoded.snapshot.id!=='string'||!Array.isArray(decoded.models)||!Array.isArray(decoded.day)||!Array.isArray(decoded.week)||!Array.isArray(decoded.month))decoded=null;
@@ -5959,9 +5960,15 @@ function initLiveDashboard(){
         }
       }
       acceptMetadata(payload);lastBody=payload;
-      if(firstReady||identityChanged){
+      if(applySnapshot){
         const wasPrepare=!hasSnapshot;
         reconcileLiveData(decoded);
+        if(recoverPrices){
+          pricingMarkApplied(pricingPendingSnapshot);
+          pricingSyncToggleUi();
+          if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
+          if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+        }
         // The snapshot may already be B after status advertised A. Only this
         // successful snapshot response determines our accepted identity/ETag.
         current=nextIdentity||decoded.snapshot.id;hasSnapshot=true;
@@ -6114,6 +6121,18 @@ function pricingSyncToggleUi(){
     modalStatus.dataset.kind=pricingRefreshState.kind;
   }
 }
+function canRecoverPricing(snapshot){
+  return !pricingRefreshInFlight&&Number.isInteger(pricingPendingSnapshot?.revision)
+    &&Number.isInteger(snapshot.revision)&&snapshot.revision>=pricingPendingSnapshot.revision;
+}
+function pricingMarkApplied(payload){
+  pricingPendingSnapshot=null;
+  pricingRefreshState.kind='ok';
+  pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
+  pricingRefreshState.errorCode=null;
+  costPriceRevision++;invalidateDerived();
+  if(costDraft)renderCostEditorList();
+}
 async function pricingFetchCatalog(options){
   const opts=options||{};
   if(!pricingIsLive())return {ok:false,error:'offline_snapshot'};
@@ -6155,13 +6174,8 @@ async function pricingFetchCatalog(options){
       if(!opts.auto)toast(pricingFormatStateText());
       return {ok:false,error:'snapshot_failed'};
     }
-    pricingPendingSnapshot=null;
+    pricingMarkApplied(payload);
     result=payload;
-    pricingRefreshState.kind='ok';
-    pricingRefreshState.matchedCount=typeof payload.matched_count==='number'?payload.matched_count:null;
-    pricingRefreshState.errorCode=null;
-    costPriceRevision++;invalidateDerived();
-    if(costDraft)renderCostEditorList();
     if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderLazy('cost',true);
     if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
     if(!opts.auto)toast(pricingFormatStateText());
