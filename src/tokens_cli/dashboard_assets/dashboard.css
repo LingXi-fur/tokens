@@ -1911,6 +1911,11 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .pricing-action-status[data-kind="error"],.cost-ed-pricing-status[data-kind="error"]{color:var(--status-error,#FF453A)}
 .pricing-catalog-badge{display:inline-flex;align-items:center;padding:1px 6px;margin-left:4px;border-radius:999px;font-size:11px;font-weight:500;line-height:1.4;color:var(--accent);background:var(--accent-tint,rgba(10,132,255,.14));white-space:nowrap}
 :root[data-theme=light] .pricing-catalog-badge{color:#0066CC;background:rgba(0,102,204,.10)}
+.model-meta-row{display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
+.model-meta-row .pricing-override-badge{margin-left:0}
+.pricing-override-badge{color:var(--status-warning,#A84A00);background:rgba(255,149,0,.12);border:1px solid rgba(168,74,0,.22)}
+:root[data-theme=dark] .pricing-override-badge{color:var(--status-warning,#FF9F0A);background:rgba(255,159,10,.14);border-color:rgba(255,159,10,.26)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .pricing-override-badge{color:var(--status-warning,#FF9F0A);background:rgba(255,159,10,.14);border-color:rgba(255,159,10,.26)}}
 .cost-ed-pricing-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--surface-2)}
 .cost-ed-sync-label{margin-right:auto}
 #cost-pricing-sync{accent-color:var(--accent)}

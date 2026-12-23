@@ -627,7 +627,11 @@ class LiveDashboard:
                     for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
                     if isinstance(entry, dict) and isinstance(entry.get("model"), str)
                 ]
-                filtered = pricing_catalog.filter_catalog_for_models(catalog, model_names)
+                filtered = pricing_catalog.filter_catalog_for_models(
+                    catalog,
+                    model_names,
+                    include_overrides=not self.anonymize,
+                )
                 matched_count = len(filtered["prices"]) if filtered else 0
                 payload["pricing_catalog"] = filtered
                 new_wire = dashboard_wire.encode_payload(payload)

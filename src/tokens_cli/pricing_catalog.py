@@ -1052,19 +1052,25 @@ def lookup_catalog_entry(catalog, model_name):
     return _validate_catalog_spec(spec)
 
 
-def filter_catalog_for_models(catalog, model_names, builtin_names=None):
+def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, include_overrides=True):
     """Trim *catalog* down to models present in the report and absent from COST_REFERENCE.
 
-    User overrides from ``pricing-overrides-v1.json`` are also included for any
-    matching report model (tagged ``catalog="user_override"``), even when no
-    public catalog cache exists yet. Returns ``None`` when neither a valid
-    catalog cache nor any user overrides exist; otherwise returns
+    When *include_overrides* is True (default), user overrides from
+    ``pricing-overrides-v1.json`` are also included for any matching report
+    model (tagged ``catalog="user_override"``), taking precedence over both
+    built-in ``COST_REFERENCE`` and cached public catalogs even when no public
+    catalog cache exists yet. Returns ``None`` when neither a valid catalog
+    cache nor any user overrides exist; otherwise returns
     ``{"updated_at": ..., "prices": {...}}``.
     """
-    from . import pricing_overrides
+    if include_overrides:
+        from . import pricing_overrides
 
-    override_store = pricing_overrides.load_overrides()
-    override_entries = pricing_overrides.to_catalog_entries(override_store)
+        override_store = pricing_overrides.load_overrides()
+        override_entries = pricing_overrides.to_catalog_entries(override_store)
+    else:
+        override_store = {"updated_at": None, "overrides": {}}
+        override_entries = {}
     has_catalog = isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict)
     if not has_catalog and not override_entries:
         return None

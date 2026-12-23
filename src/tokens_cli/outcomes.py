@@ -112,14 +112,15 @@ def _builtin_reference_rates():
     return rates
 
 
-def _reference_rates():
+def _reference_rates(*, include_overrides=True):
     """Return official rates from cost_core.js, with optional catalog fallback
     and highest-priority local user overrides.
 
     Built-in official prices always keep priority over the optional local
     ``pricing-catalog-v1.json`` cache. User overrides in
-    ``pricing-overrides-v1.json`` take highest precedence so preview, free,
-    self-hosted, or custom-negotiated models price cleanly everywhere.
+    ``pricing-overrides-v1.json`` take highest precedence when
+    *include_overrides* is True so preview, free, self-hosted, or
+    custom-negotiated models price cleanly everywhere.
     A missing vendor rate ('') never becomes a guessed zero.
     """
     builtin = _builtin_reference_rates()
@@ -132,12 +133,12 @@ def _reference_rates():
         cat_sig = (cache_path, st.st_mtime_ns, st.st_size)
     except OSError:
         cat_sig = None
-    ov_sig = pricing_overrides.override_file_signature()
+    ov_sig = pricing_overrides.override_file_signature() if include_overrides else None
     if cat_sig is None and ov_sig is None:
         _reference_rates._cache = builtin
         _reference_rates._catalog_sig = None
         return builtin
-    sig = (cat_sig, ov_sig)
+    sig = (cat_sig, ov_sig, bool(include_overrides))
     if getattr(_reference_rates, "_catalog_sig", None) == sig:
         cached = getattr(_reference_rates, "_cache", None)
         if cached is not None:
@@ -865,7 +866,7 @@ def session_windows(records, rates_table=None, reasons=None, model_of=None):
 
 def build_outcomes(records, since=None, until=None, anonymize=False,
                    aliases=None, now=None, model_of=None, records_key=None,
-                   atb_background=False):
+                   atb_background=False, include_pricing_overrides=True):
     """Compute the outcomes block for the report range.
 
     since/until are ISO days in the reporting timezone; the git window covers
@@ -879,7 +880,9 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
     pass entirely.  Callers must pass None when records may not be represented
     by the records cache (for example a --no-cache read).
     """
-    rates_table = _reference_rates()
+    rates_table = _reference_rates(
+        include_overrides=bool(include_pricing_overrides and not anonymize)
+    )
     reasons = {key: 0 for key in _STATUS_REASONS + _INFO_REASONS}
     generated = now or datetime.now(config.TZ)
     now_epoch = generated.timestamp()

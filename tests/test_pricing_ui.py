@@ -9,7 +9,9 @@ import shutil
 import tempfile
 import unittest
 
-from tokens_cli import dashboard_wire, report_dashboard
+from unittest import mock
+
+from tokens_cli import dashboard_payload, dashboard_wire, live_snapshot, pricing_catalog, pricing_overrides, report_dashboard
 
 try:
     from playwright.sync_api import sync_playwright
@@ -269,6 +271,227 @@ process.stdout.write(JSON.stringify(out));
         self.assertIn("拉取失败", out["zhTimeout"])
         self.assertIn("timeout", out["enTimeout"])
         self.assertNotIn("超时", out["zhGenericErr"])
+
+    def test_user_override_precedence_bigint_free_and_partial_honesty(self):
+        out = _run_cost_core(
+            """
+const cfg = CostCore.defaultConfig();
+const sonnet = { source: 'claude', model: 'claude-sonnet-4.6', identity: 'claude-sonnet-4.6', hidden: false };
+const freeM = { source: 'opencode', model: 'free-custom-m', identity: 'free-custom-m', hidden: false };
+const partialM = { source: 'claude', model: 'partial-custom-m', identity: 'partial-custom-m', hidden: false };
+const hiddenM = { source: 'claude', model: 'claude-sonnet-4.6', identity: 'hidden-x', hidden: true };
+const catalog = {
+  updated_at: '2026-12-23T12:00:00Z',
+  prices: {
+    'claude-sonnet-4.6': {
+      vendor: 'custom',
+      rates: ['1.25', '5.5', '0.1', '1.5', ''],
+      catalog: 'user_override',
+      catalog_label: 'User override',
+      date: '2026-12-23',
+      tier: 'User override',
+    },
+    'free-custom-m': {
+      vendor: 'custom',
+      rates: ['0', '0', '0', '0', '0'],
+      catalog: 'user_override',
+      catalog_label: 'User override',
+      date: '2026-12-23',
+      tier: 'User override (free)',
+    },
+    'partial-custom-m': {
+      vendor: 'custom',
+      rates: ['2', '10', '', '', ''],
+      catalog: 'user_override',
+      catalog_label: 'User override',
+      date: '2026-12-23',
+      tier: 'User override',
+    },
+  },
+};
+const manualCfg = {
+  v: 1, currency: 'USD', reference: true,
+  prices: {
+    [CostCore.modelKey(sonnet)]: { rates: ['9', '18', '0.9', '1.8', ''], note: 'manual contract' },
+  },
+};
+const days = new Set(['2026-12-23']);
+// 1) Overriding built-in claude-sonnet-4.6 with pure BigInt exact math
+const sonnetCost = {
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [sonnet],
+  rows: [['2026-12-23', 0, [1000000, 1000000, 1000000, 0, 0], 3000000, 1, false]],
+};
+const sonnetView = CostCore.compute(sonnetCost, { days, models: new Set(['claude-sonnet-4.6']), config: cfg, catalog });
+// 2) Free override renders $0.00 honestly, NOT pending
+const freeCost = {
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [freeM],
+  rows: [['2026-12-23', 0, [500000, 100000, 50000, 0, 0], 650000, 2, false]],
+};
+const freeView = CostCore.compute(freeCost, { days, models: new Set(['free-custom-m']), config: cfg, catalog });
+// 3) Partial override: row with cache_read > 0 must stay honestly pending
+const partialHitCost = {
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [partialM],
+  rows: [
+    ['2026-12-23', 0, [1000000, 0, 0, 0, 0], 1000000, 1, false],
+    ['2026-12-23', 0, [1000000, 0, 50000, 0, 0], 1050000, 1, false],
+  ],
+};
+const partialHitView = CostCore.compute(partialHitCost, { days, models: new Set(['partial-custom-m']), config: cfg, catalog });
+const partialHitSavings = CostCore.cacheSavings(partialHitView);
+// 4) Partial override: row without cache tokens IS fully priced
+const partialCleanCost = {
+  schema: 1,
+  components: ['input', 'output', 'cache_read', 'cache_write', 'thoughts'],
+  models: [partialM],
+  rows: [['2026-12-23', 0, [1000000, 500000, 0, 0, 0], 1500000, 1, false]],
+};
+const partialCleanView = CostCore.compute(partialCleanCost, { days, models: new Set(['partial-custom-m']), config: cfg, catalog });
+// 5) Suggest lookup picks user_override over built-in COST_REFERENCE
+const suggestHit = CostCore.suggestReference('anthropic/claude-sonnet-4.6', catalog);
+return {
+  effOverride: CostCore.effectivePrice(sonnet, cfg, catalog),
+  effManual: CostCore.effectivePrice(sonnet, manualCfg, catalog),
+  effCny: CostCore.effectivePrice(sonnet, { v: 1, currency: 'CNY', reference: true, prices: {} }, catalog),
+  effRefOff: CostCore.effectivePrice(sonnet, { v: 1, currency: 'USD', reference: false, prices: {} }, catalog),
+  effHidden: CostCore.effectivePrice(hiddenM, cfg, catalog),
+  sonnetSubtotal: sonnetView.subtotal.toString(),
+  sonnetMoney: CostCore.moneyText(sonnetView.subtotal, 'USD'),
+  sonnetRefCatalog: sonnetView.entries[0].reference.catalog,
+  sonnetUserOverride: sonnetView.entries[0].reference.userOverride,
+  freeFullPriced: freeView.entries[0].fullPriced,
+  freeSubtotal: freeView.subtotal.toString(),
+  freePending: freeView.pendingCount,
+  freeFullEstimate: freeView.fullEstimate,
+  freeMoney: CostCore.moneyText(freeView.subtotal, 'USD'),
+  partialHitFullPriced: partialHitView.entries[0].fullPriced,
+  partialHitPending: partialHitView.pendingCount,
+  partialHitSubtotal: partialHitView.subtotal.toString(),
+  partialHitExcluded: partialHitSavings.excludedCount,
+  partialCleanFullPriced: partialCleanView.entries[0].fullPriced,
+  partialCleanSubtotal: partialCleanView.subtotal.toString(),
+  suggestHit,
+};
+"""
+        )
+        # Override beats built-in COST_REFERENCE ($3/$15/$0.30)
+        self.assertEqual(out["effOverride"]["entry"]["rates"][0], "1.25")
+        self.assertEqual(out["effOverride"]["reference"]["catalog"], "user_override")
+        self.assertTrue(out["effOverride"]["reference"]["userOverride"])
+        # Manual browser override still beats local CLI user_override
+        self.assertEqual(out["effManual"]["entry"]["rates"][0], "9")
+        self.assertIsNone(out["effManual"]["reference"])
+        # CNY, reference=false, hidden never apply USD user_override
+        self.assertIsNone(out["effCny"]["entry"])
+        self.assertIsNone(out["effRefOff"]["entry"])
+        self.assertIsNone(out["effHidden"]["entry"])
+        # Exact BigInt: 1M * (1.25 + 5.5 + 0.1) = $6.85 -> 6850000000000
+        self.assertEqual(out["sonnetSubtotal"], "6850000000000")
+        self.assertEqual(out["sonnetMoney"], "$6.85")
+        self.assertEqual(out["sonnetRefCatalog"], "user_override")
+        self.assertTrue(out["sonnetUserOverride"])
+        # Free override is honestly $0.00 and fully estimated
+        self.assertTrue(out["freeFullPriced"])
+        self.assertEqual(out["freeSubtotal"], "0")
+        self.assertEqual(out["freePending"], 0)
+        self.assertTrue(out["freeFullEstimate"])
+        self.assertEqual(out["freeMoney"], "$0.00")
+        # Partial override with cache_read > 0 stays honestly pending
+        self.assertFalse(out["partialHitFullPriced"])
+        self.assertEqual(out["partialHitPending"], 1)
+        self.assertEqual(out["partialHitSubtotal"], "0")
+        self.assertEqual(out["partialHitExcluded"], 1)
+        # Partial override with zero cache tokens IS fully priced: 1M*2 + 0.5M*10 = $7.00
+        self.assertTrue(out["partialCleanFullPriced"])
+        self.assertEqual(out["partialCleanSubtotal"], "7000000000000")
+        # Suggest lookup honors user_override above built-in COST_REFERENCE
+        self.assertEqual(out["suggestHit"]["source"], "user_override")
+        self.assertEqual(out["suggestHit"]["rates"][0], "1.25")
+
+
+class PricingOverridePrivacyTests(unittest.TestCase):
+    def _sample_records(self):
+        return [{
+            "source": "claude",
+            "model": "claude-sonnet-4.6",
+            "ts": "2026-12-23T10:00:00+00:00",
+            "date": "2026-12-23",
+            "input": 100_000,
+            "output": 20_000,
+            "cache_read": 10_000,
+            "cache_write": 0,
+            "total": 130_000,
+            "cwd": "/tmp/demo-proj",
+            "session": "sess-1",
+            "billing": {
+                "v": 1,
+                "present": {"input": True, "output": True, "cache_read": True, "cache_write": True, "thoughts": False},
+                "raw": {"input": 100_000, "output": 20_000, "cache_read": 10_000, "cache_write": 0, "thoughts": 0},
+                "parts": [100_000, 20_000, 10_000, 0, 0],
+                "uncertain": False,
+                "reasons": [],
+            },
+        }]
+
+    def test_demo_and_anonymize_never_read_local_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pricing_overrides.set_override(
+                "claude-sonnet-4.6",
+                input_rate="1.25",
+                output_rate="5.5",
+                cache_read="0.1",
+                cache_write="1.5",
+                cache_dir=tmp,
+            )
+            with mock.patch.dict("os.environ", {"TOKENS_PRICING_OVERRIDES_FILE": str(Path(tmp) / "pricing-overrides-v1.json")}):
+                # filter_catalog_for_models(include_overrides=False) never reads override file
+                with mock.patch.object(pricing_overrides, "load_overrides", side_effect=AssertionError("must not read overrides")):
+                    self.assertIsNone(
+                        pricing_catalog.filter_catalog_for_models(None, ["claude-sonnet-4.6"], include_overrides=False)
+                    )
+                    # demo=True dashboard HTML never reads override file
+                    report_dashboard.build_dashboard_html(
+                        self._sample_records(),
+                        sources=["claude"],
+                        generated_at=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+                        session_titles={},
+                        demo=True,
+                        language="en",
+                    )
+                    # anonymize=True payload never reads override file
+                    anon_payload = dashboard_payload.build_payload(
+                        self._sample_records(),
+                        sources=["claude"],
+                        anonymize=True,
+                        generated_at=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+                        include_quota=False,
+                    )
+                self.assertIsNone(anon_payload["pricing_catalog"])
+
+                # Normal (non-demo, non-anonymize) payload includes user_override for built-in model
+                payload = dashboard_payload.build_payload(
+                    self._sample_records(),
+                    sources=["claude"],
+                    generated_at=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+                    session_titles={},
+                    include_quota=False,
+                )
+                self.assertEqual(
+                    payload["pricing_catalog"]["prices"]["claude-sonnet-4.6"]["catalog"],
+                    "user_override",
+                )
+                live_snapshot._validate_payload(
+                    payload,
+                    ("claude",),
+                    None,
+                    None,
+                    {"name": "UTC", "kind": "zoneinfo"},
+                )
 
 
 def _build_records():
@@ -730,6 +953,183 @@ class PricingUiBrowserTests(unittest.TestCase):
             self.assertEqual(len(refresh_requests), 2)
         finally:
             ctx.close()
+
+    def test_user_override_builtin_free_partial_and_badge_themes(self):
+        today = date(2026, 12, 22)
+        tz = timezone.utc
+
+        def _rec(src, model, inp, out, cr, cw=0, day_off=0):
+            d = today - timedelta(days=day_off)
+            return {
+                "source": src,
+                "model": model,
+                "ts": datetime.combine(d, time(10, 0), tzinfo=tz).isoformat(),
+                "date": d.isoformat(),
+                "input": inp,
+                "output": out,
+                "cache_read": cr,
+                "cache_write": cw,
+                "total": inp + out + cr + cw,
+                "cwd": "/tmp/demo-override",
+                "session": f"sess-{src}-{model}-{day_off}",
+                "billing": {
+                    "v": 1,
+                    "present": {"input": True, "output": True, "cache_read": True, "cache_write": True, "thoughts": False},
+                    "raw": {"input": inp, "output": out, "cache_read": cr, "cache_write": cw, "thoughts": 0},
+                    "parts": [inp, out, cr, cw, 0],
+                    "uncertain": False,
+                    "reasons": [],
+                },
+            }
+
+        # A) Built-in claude-sonnet-4.6: official = $3/$15/$0.30/$3.75 -> 1M in + 1M out = $18.00
+        #    With user_override $1/$5 -> 1M in + 1M out = $6.00
+        records_mixed = [
+            _rec("claude", "claude-sonnet-4.6", 1_000_000, 1_000_000, 0, 0, 0),
+            _rec("opencode", "free-custom-m", 500_000, 200_000, 0, 0, 0),
+            # Multi-row partial override: row 0 has zero cache_read, row 1 has cache_read > 0
+            _rec("claude", "partial-custom-m", 100_000, 50_000, 0, 0, 0),
+            _rec("claude", "partial-custom-m", 100_000, 50_000, 25_000, 0, 1),
+        ]
+        records_free_only = [
+            _rec("opencode", "free-custom-m", 500_000, 200_000, 100_000, 0, 0),
+        ]
+
+        def _render(recs, lang="en"):
+            with tempfile.TemporaryDirectory() as tmp:
+                pricing_overrides.set_override(
+                    "claude-sonnet-4.6",
+                    input_rate="1",
+                    output_rate="5",
+                    cache_read="0.1",
+                    cache_write="1.25",
+                    cache_dir=tmp,
+                )
+                pricing_overrides.set_override(
+                    "free-custom-m",
+                    free=True,
+                    cache_dir=tmp,
+                )
+                pricing_overrides.set_override(
+                    "partial-custom-m",
+                    input_rate="2",
+                    output_rate="10",
+                    cache_dir=tmp,
+                )
+                with mock.patch.dict("os.environ", {"TOKENS_PRICING_OVERRIDES_FILE": str(Path(tmp) / "pricing-overrides-v1.json")}):
+                    payload = dashboard_payload.build_payload(
+                        recs,
+                        sources=sorted({r["source"] for r in recs}),
+                        generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
+                        session_titles={},
+                        include_quota=False,
+                        include_pricing_overrides=True,
+                    )
+            live_snapshot._validate_payload(
+                payload,
+                tuple(sorted({r["source"] for r in recs})),
+                None,
+                None,
+                {"name": "UTC", "kind": "zoneinfo"},
+            )
+            wire = dashboard_wire.encode_payload(payload)
+            return report_dashboard.render_dashboard(wire, live={"enabled": False, "interval": 0}, demo=False, language=lang)
+
+        # 1) Free-only override renders $0.00 honestly (no Unpriced / 待定价)
+        html_free = _render(records_free_only, "en")
+        ctx = self._browser.new_context(viewport={"width": 1280, "height": 900})
+        page = ctx.new_page()
+        console_errors = []
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: console_errors.append(str(err)))
+        try:
+            page.route("**/*", lambda route: route.abort())
+            page.route("http://127.0.0.1:8766/", lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_free))
+            page.goto("http://127.0.0.1:8766/", wait_until="domcontentloaded")
+            page.wait_for_selector("#bento-model-rows .model-item")
+            hero_val = page.locator("#bento-hero-value .reel-root").get_attribute("aria-label")
+            self.assertEqual((hero_val or "").strip(), "$0.00")
+            model_row = page.locator("#bento-model-rows .model-item").first.inner_text()
+            self.assertIn("$0.00", model_row)
+            self.assertIn("Override", model_row)
+            self.assertNotIn("Unpriced", model_row)
+            self.assertNotIn("待定价", model_row)
+            self.assertEqual(console_errors, [])
+        finally:
+            ctx.close()
+
+        # 2) Built-in override + partial override + manual localStorage precedence + EN/ZH + Light/Dark + 390px mobile
+        for lang, expected_badge, expected_pending in (("en", "Override", "Unpriced"), ("zh", "本地覆写", "待定价")):
+            html_mixed = _render(records_mixed, lang)
+            for theme, viewport in (("dark", {"width": 1280, "height": 900}), ("light", {"width": 390, "height": 844})):
+                ctx = self._browser.new_context(viewport=viewport)
+                page = ctx.new_page()
+                console_errors = []
+                page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+                page.on("pageerror", lambda err: console_errors.append(str(err)))
+                try:
+                    page.add_init_script(f"localStorage.setItem('tk-theme', {json.dumps(theme)});")
+                    page.route("**/*", lambda route: route.abort())
+                    page.route("http://127.0.0.1:8767/", lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=html_mixed))
+                    page.goto("http://127.0.0.1:8767/", wait_until="domcontentloaded")
+                    page.wait_for_selector("#bento-model-rows .model-item")
+
+                    # Switch to 30d so both day 0 and day 1 rows are inside the window
+                    page.evaluate("document.querySelector('#bento-range-seg button[data-range=\"30d\"]')?.click()")
+                    page.wait_for_timeout(120)
+
+                    # Built-in claude-sonnet-4.6 must show $6.00 (NOT $18.00 official!) + Override/本地覆写 pill
+                    sonnet_row = page.locator("#bento-model-rows .model-item", has_text="claude-sonnet-4.6").first.inner_text()
+                    self.assertIn("$6.00", sonnet_row)
+                    self.assertNotIn("$18.00", sonnet_row)
+                    self.assertIn(expected_badge, sonnet_row)
+
+                    # Hero spend is $6.00 (free=$0.00, partial=excluded honestly!)
+                    self.assertEqual(page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), "$6.00")
+
+                    # Multi-row partial override MUST stay honestly Unpriced / 待定价 (NOT partial priced!)
+                    partial_row = page.locator("#bento-model-rows .model-item", has_text="partial-custom-m").first.inner_text()
+                    self.assertIn(expected_pending, partial_row)
+                    self.assertIn(expected_badge, partial_row)
+
+                    # Cost modal shows user_override rates (NOT shadowed official $3/$15!)
+                    page.evaluate("openCostEditor()")
+                    page.wait_for_selector("#cost-editor-list .cost-ed-row")
+                    sonnet_ed = page.locator("#cost-editor-list .cost-ed-row", has_text="claude-sonnet-4.6").first.inner_text()
+                    self.assertIn(expected_badge, sonnet_ed)
+                    self.assertIn("1", sonnet_ed)
+                    page.evaluate("closeCostEditor()")
+
+                    # Zero horizontal overflow on desktop AND 390px mobile
+                    overflow = page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth + 1")
+                    self.assertFalse(overflow, f"horizontal overflow in {lang}/{theme}/{viewport}")
+
+                    # Browser manual localStorage edit beats local CLI user_override ($2/$10 -> $12.00)
+                    if lang == "en" and theme == "dark":
+                        page.evaluate("""() => {
+                            const cfg = {
+                                v: 1,
+                                currency: 'USD',
+                                reference: true,
+                                prices: {
+                                    '["claude","claude-sonnet-4.6"]': { rates: ['2', '10', '0.2', '2.5', ''], note: 'manual wins' }
+                                }
+                            };
+                            localStorage.setItem('tk-cost-v1', JSON.stringify(cfg));
+                            costPrices = costLoadConfig();
+                            costPriceRevision++;
+                            invalidateDerived();
+                            window.__bentoOnRender();
+                        }""")
+                        page.wait_for_timeout(120)
+                        sonnet_manual = page.locator("#bento-model-rows .model-item", has_text="claude-sonnet-4.6").first.inner_text()
+                        self.assertIn("$12.00", sonnet_manual)
+                        self.assertNotIn("Override", sonnet_manual)
+                        self.assertEqual(page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), "$12.00")
+
+                    self.assertEqual(console_errors, [])
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

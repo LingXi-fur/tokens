@@ -395,8 +395,9 @@
     const costEntryByKey = new Map();
     if (costView && Array.isArray(costView.entries)) {
       costView.entries.forEach(e => {
-        const k = e.source + '::' + e.model;
-        costEntryByKey.set(k, e);
+        if (e && e.model && typeof e.model.source === 'string' && typeof e.model.model === 'string') {
+          costEntryByKey.set(e.model.source + '::' + e.model.model, e);
+        }
       });
     }
 
@@ -548,11 +549,18 @@
       pendingModelCount = costView.pendingCount || 0;
       costEntryByKey.forEach((e, k) => {
         const mb = modelMap.get(k);
-        if (mb && e.status === 'priced') {
-          mb.costScaled = e.cost || 0n;
+        if (!mb) return;
+        if (e.fullPriced) {
+          mb.costScaled = e.costScaled || 0n;
           mb.priced = true;
           mb.pending = false;
+        } else {
+          mb.costScaled = 0n;
+          mb.priced = false;
+          mb.pending = true;
         }
+        mb.isUserOverride = !!(e.reference && e.reference.catalog === 'user_override');
+        mb.reference = e.reference || null;
       });
     }
 
@@ -1899,6 +1907,9 @@
         ? fmtScaledCost(m.costScaled)
         : (m.uncertain ? (en ? 'Unverified' : '口径未确认') : (en ? 'Unpriced' : '待定价'));
       const savedText = m.savedScaled > 0n ? fmtScaledCost(m.savedScaled) : '—';
+      const overrideBadge = m.isUserOverride
+        ? `<span class="pricing-catalog-badge pricing-override-badge">${esc(en ? 'Override' : '本地覆写')}</span>`
+        : '';
       return `
         <div class="model-item">
           <button type="button" class="model-trigger" data-model="${esc(m.key)}" data-source="${esc(m.source)}" aria-expanded="${isExp}">
@@ -1906,7 +1917,7 @@
               <span class="tool-badge" aria-hidden="true">${TOOL_ICONS[m.source] || TOOL_ICONS.other}</span>
               <span class="model-text-wrap">
                 <span class="model-label">${esc(m.name)}</span>
-                <span class="model-source">${esc(sourceLabel(m.source))}</span>
+                <span class="model-meta-row"><span class="model-source">${esc(sourceLabel(m.source))}</span>${overrideBadge}</span>
               </span>
             </span>
             <span class="r num">${esc(fmtTokensCompact(m.tokens))}</span>
