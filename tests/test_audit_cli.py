@@ -571,6 +571,27 @@ class AuditAccuracyAndPrivacyTests(unittest.TestCase):
             _, kwargs = mock_read.call_args
             self.assertIs(False, kwargs.get("use_cache"))
 
+    def test_run_cli_zh_cp1252_stream_does_not_crash(self) -> None:
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        out_cp = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        err_cp = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        with contextlib.redirect_stdout(out_cp), contextlib.redirect_stderr(err_cp):
+            rc = audit_cli.run_cli(
+                ["audit", "--demo", "--lang", "zh"],
+                today=ANCHOR_TODAY,
+            )
+            rc_err = audit_cli.run_cli(
+                ["audit", "--demo", "--lang", "zh", "--timezone", "Mars/Olympus"],
+                today=ANCHOR_TODAY,
+            )
+        out_cp.flush()
+        err_cp.flush()
+        self.assertEqual(rc, 0)
+        self.assertEqual(rc_err, 2)
+        self.assertIn("tokens compare", raw_out.getvalue().decode("cp1252"))
+        self.assertTrue(raw_err.getvalue().decode("cp1252").strip())
+
 
 if __name__ == "__main__":
     unittest.main()

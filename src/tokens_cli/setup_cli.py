@@ -1085,7 +1085,7 @@ def render_sketchybar_script(command=DEFAULT_LINE_COMMAND):
         f"{TOKENS_COMMAND_PREFIX}{cleaned}",
         "",
         "set -u",
-        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${PATH:-/usr/bin:/bin}"',
         "",
         f"TOKENS_CMD=({cmd_items})",
         'label="Tk —"',
@@ -1116,7 +1116,7 @@ def render_waybar_script(command=DEFAULT_LINE_COMMAND):
         f"{TOKENS_COMMAND_PREFIX}{cleaned}",
         "",
         "set -u",
-        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${PATH:-/usr/bin:/bin}"',
         "",
         f"TOKENS_CMD=({cmd_items})",
         'text="Tk —"',
@@ -1183,7 +1183,7 @@ def render_swiftbar_script(command=DEFAULT_LINE_COMMAND):
         "# <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>",
         "",
         "set -u",
-        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${PATH:-/usr/bin:/bin}"',
         "",
         f"TOKENS_CMD=({cmd_items})",
         'output=""',
@@ -1225,7 +1225,7 @@ def render_raycast_script(command=DEFAULT_LINE_COMMAND):
         f"{TOKENS_COMMAND_PREFIX}{cleaned}",
         "",
         "set -u",
-        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${PATH:-/usr/bin:/bin}"',
         "",
         f"TOKENS_CMD=({cmd_items})",
         'output=""',
@@ -1238,14 +1238,32 @@ def render_raycast_script(command=DEFAULT_LINE_COMMAND):
     ])
 
 
+_ASCII_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+
+
+def _split_ascii_lines(text, *, keepends=False):
+    """Split *text* on ASCII CR/LF boundaries only (ignore U+2028/U+2029/U+0085)."""
+    if not text:
+        return []
+    lines = []
+    pos = 0
+    for match in _ASCII_LINE_SPLIT_RE.finditer(text):
+        end = match.end() if keepends else match.start()
+        lines.append(text[pos:end])
+        pos = match.end()
+    if pos < len(text):
+        lines.append(text[pos:])
+    return lines
+
+
 def is_tokens_managed_script(raw, marker):
     """Return True when *raw* contains an exact managed marker comment line."""
-    return any(line.rstrip("\r\n") == marker for line in raw.splitlines())
+    return any(line.rstrip("\r\n") == marker for line in _split_ascii_lines(raw))
 
 
 def _extract_script_command(raw):
     """Extract the command recorded in ``# tokens-command: ...``, or None."""
-    for line in raw.splitlines():
+    for line in _split_ascii_lines(raw):
         clean = line.rstrip("\r\n")
         if clean.startswith(TOKENS_COMMAND_PREFIX):
             value = clean[len(TOKENS_COMMAND_PREFIX):].strip()
@@ -1434,11 +1452,11 @@ def _format_statusline_diff(before_present, before_value, after_present, after_v
     lines = []
     if before_present:
         rendered = json.dumps({"statusLine": before_value}, ensure_ascii=False, indent=2)
-        for line in rendered.splitlines()[1:-1]:
+        for line in _split_ascii_lines(rendered)[1:-1]:
             lines.append(f"- {line}")
     if after_present:
         rendered = json.dumps({"statusLine": after_value}, ensure_ascii=False, indent=2)
-        for line in rendered.splitlines()[1:-1]:
+        for line in _split_ascii_lines(rendered)[1:-1]:
             lines.append(f"+ {line}")
     return "\n".join(lines)
 
@@ -1452,7 +1470,7 @@ def _format_mcp_diff(before_present, before_value, after_present, after_value):
             ensure_ascii=False,
             indent=2,
         )
-        for line in rendered.splitlines()[1:-1]:
+        for line in _split_ascii_lines(rendered)[1:-1]:
             lines.append(f"- {line}")
     if after_present:
         rendered = json.dumps(
@@ -1460,7 +1478,7 @@ def _format_mcp_diff(before_present, before_value, after_present, after_value):
             ensure_ascii=False,
             indent=2,
         )
-        for line in rendered.splitlines()[1:-1]:
+        for line in _split_ascii_lines(rendered)[1:-1]:
             lines.append(f"+ {line}")
     return "\n".join(lines)
 
@@ -1530,8 +1548,8 @@ def _read_text_file(path):
 def _format_text_diff(before_text, after_text, path):
     """Build a unified diff between *before_text* and *after_text*."""
     return "\n".join(difflib.unified_diff(
-        before_text.splitlines(keepends=False),
-        after_text.splitlines(keepends=False),
+        _split_ascii_lines(before_text, keepends=False),
+        _split_ascii_lines(after_text, keepends=False),
         fromfile=f"{path} (before)",
         tofile=f"{path} (after)",
         lineterm="",
@@ -2086,7 +2104,7 @@ def plan_starship(
             exit_code=1,
         )
 
-    lines = raw.splitlines(keepends=True)
+    lines = _split_ascii_lines(raw, keepends=True)
     marker_state, marker_info = _find_managed_block(
         lines, STARSHIP_MARKER_START, STARSHIP_MARKER_END
     )
@@ -2361,7 +2379,7 @@ def plan_tmux(
             exit_code=1,
         )
 
-    lines = raw.splitlines(keepends=True)
+    lines = _split_ascii_lines(raw, keepends=True)
     marker_state, marker_info = _find_managed_block(
         lines, TMUX_MARKER_START, TMUX_MARKER_END
     )
@@ -3007,7 +3025,7 @@ def plan_mcp_codex(
             exit_code=1,
         )
 
-    lines = raw.splitlines(keepends=True)
+    lines = _split_ascii_lines(raw, keepends=True)
     marker_state, marker_info = _find_managed_block(
         lines, CODEX_MCP_MARKER_START, CODEX_MCP_MARKER_END
     )

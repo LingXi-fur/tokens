@@ -2697,7 +2697,7 @@ class SetupDesktopBarTests(unittest.TestCase):
             if found:
                 os.symlink(found, minimal_bin / tool)
         wb_script_text = _read_exact(self.scripts["waybar"]).replace(
-            'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+            'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin:${PATH:-/usr/bin:/bin}"',
             f'export PATH="{minimal_bin}"',
         )
         wb_nopy = Path(self._tmp.name) / "waybar-nopy.sh"
@@ -2810,6 +2810,45 @@ class SetupDesktopBarTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+    def test_generated_scripts_safe_with_unset_home_and_unicode_line_seps(self) -> None:
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        env_no_home = {k: v for k, v in os.environ.items() if k != "HOME"}
+        env_no_home["PATH"] = "/usr/bin:/bin"
+        renderers = (
+            ("swiftbar", setup_cli.render_swiftbar_script),
+            ("raycast", setup_cli.render_raycast_script),
+            ("sketchybar", setup_cli.render_sketchybar_script),
+            ("waybar", setup_cli.render_waybar_script),
+        )
+        for name, fn in renderers:
+            with self.subTest(renderer=name):
+                script = fn("tokens line")
+                self.assertIn("${HOME:-}", script)
+                self.assertNotIn("${HOME}/", script)
+                path = Path(self._tmp.name) / f"{name}-nohome.sh"
+                path.write_text(script, encoding="utf-8")
+                os.chmod(path, 0o755)
+                res = subprocess.run(
+                    [bash, str(path)],
+                    env=env_no_home,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=15,
+                )
+                self.assertEqual(0, res.returncode, res.stderr)
+                self.assertNotIn("unbound variable", res.stderr)
+
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(sep=repr(sep)):
+                spoofed = f"echo hi{sep}{setup_cli.SWIFTBAR_MARKER}\n"
+                self.assertFalse(setup_cli.is_tokens_managed_script(spoofed, setup_cli.SWIFTBAR_MARKER))
+                spoofed_cmd = f"echo hi{sep}{setup_cli.TOKENS_COMMAND_PREFIX}evil\n"
+                self.assertIsNone(setup_cli._extract_script_command(spoofed_cmd))
+                parts = setup_cli._split_ascii_lines(f"a{sep}b\r\nc\nd\re")
+                self.assertEqual(parts, [f"a{sep}b", "c", "d", "e"])
 
 
 if __name__ == "__main__":

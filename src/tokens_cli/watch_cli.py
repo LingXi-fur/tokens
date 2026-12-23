@@ -400,10 +400,13 @@ def render_frame(current, previous=None, *, width=DEFAULT_WIDTH, lang="en") -> s
     """
     lang_key = lang if lang in _STRINGS else "en"
     strings = _STRINGS[lang_key]
-    try:
-        cols = max(MIN_WIDTH, int(width))
-    except (TypeError, ValueError):
+    if isinstance(width, bool):
         cols = DEFAULT_WIDTH
+    else:
+        try:
+            cols = max(MIN_WIDTH, int(width))
+        except (TypeError, ValueError):
+            cols = DEFAULT_WIDTH
 
     heavy_rule = "=" * cols
     light_rule = "-" * cols
@@ -531,6 +534,16 @@ def _terminal_width() -> int:
         return DEFAULT_WIDTH
 
 
+def _safe_write(stream, text: str) -> None:
+    """Write text safely, replacing unencodable characters on non-UTF-8 streams."""
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stream.write(safe)
+
+
 def _enable_windows_ansi() -> None:
     """Best-effort enable ANSI escape processing on Windows consoles."""
     if os.name != "nt":
@@ -638,7 +651,7 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
             frame = render_frame(current, previous if ok else None, width=cols, lang=lang)
             previous = current if ok else None
             footer = _truncate_line(strings["quit_hint"], cols)
-            stdout.write(_SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
+            _safe_write(stdout, _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
             stdout.flush()
 
             if os.name == "nt":
@@ -733,7 +746,7 @@ def run_cli(raw_argv=None) -> int:
         )
         width = _terminal_width() if interactive else DEFAULT_WIDTH
         frame = render_frame(current, None, width=width, lang=args.lang)
-        sys.stdout.write(frame + "\n")
+        _safe_write(sys.stdout, frame + "\n")
         sys.stdout.flush()
         return 0 if ok else 1
 

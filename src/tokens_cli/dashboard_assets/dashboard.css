@@ -2053,7 +2053,7 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-budget-over-ink:#C91224;
   --tk-budget-line:rgba(178,80,0,.58);
   --tk-budget-line-over:rgba(201,18,36,.62);
-  --tk-budget-badge-bg:rgba(248,248,252,.94);
+  --tk-budget-badge-bg:rgba(248,248,252,.96);
   --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.88),0 2px 6px rgba(0,0,0,.07);
 }
 @media (prefers-color-scheme:dark){
@@ -2093,7 +2093,7 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
     --tk-budget-over-ink:#FF6961;
     --tk-budget-line:rgba(255,159,10,.58);
     --tk-budget-line-over:rgba(255,69,58,.64);
-    --tk-budget-badge-bg:rgba(28,28,32,.90);
+    --tk-budget-badge-bg:rgba(28,28,32,.96);
     --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.16),0 2px 8px rgba(0,0,0,.32);
   }
 }
@@ -2133,7 +2133,7 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-budget-over-ink:#FF6961;
   --tk-budget-line:rgba(255,159,10,.58);
   --tk-budget-line-over:rgba(255,69,58,.64);
-  --tk-budget-badge-bg:rgba(28,28,32,.90);
+  --tk-budget-badge-bg:rgba(28,28,32,.96);
   --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.16),0 2px 8px rgba(0,0,0,.32);
 }
 

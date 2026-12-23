@@ -536,6 +536,38 @@ class HeatmapPrivacyAndIoTests(unittest.TestCase):
         self.assertIn("AI 编码活跃度", res.stdout)
         self.assertIn("示例", res.stdout)
 
+    def test_empty_and_whitespace_timezone_rejected_exit_2(self) -> None:
+        for bad_tz in ("", "   "):
+            for lang, marker in (("en", "--timezone"), ("zh", "参数错误")):
+                with self.subTest(tz=bad_tz, lang=lang):
+                    rc, out, err = _run_cli(
+                        ["heatmap", "--demo", "--timezone", bad_tz, "--lang", lang]
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(len(err.strip().splitlines()), 1)
+                    self.assertIn(marker, err)
+
+    def test_strict_ascii_digits_weeks_rejected_exit_2(self) -> None:
+        for bad in ("2_0", "+20", " 20 ", "٢٠"):
+            with self.subTest(weeks=bad):
+                rc, out, err = _run_cli(["heatmap", "--demo", "--weeks", bad, "--lang", "en"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(len(err.strip().splitlines()), 1)
+                self.assertIn("--weeks", err)
+
+    def test_sanitize_text_strips_xml_noncharacters_and_weight_600(self) -> None:
+        dirty = "ok\ufffe\uffff\ufdd0\U0001fffe\ud800end"
+        cleaned = heatmap_cli._sanitize_text(dirty)
+        self.assertEqual(cleaned, "okend")
+
+        rc, svg, err = _run_cli(["heatmap", "--demo", "--timezone", "UTC"], today=date(2026, 12, 23))
+        self.assertEqual(rc, 0, err)
+        _assert_safe_svg(self, svg)
+        self.assertNotIn('font-weight="650"', svg)
+        self.assertIn('font-weight="600"', svg)
+
 
 if __name__ == "__main__":
     unittest.main()

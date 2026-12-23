@@ -81,6 +81,16 @@ def _format(report, zh):
     yield tr("Try", "试算") + f"  tokens compare --period {report['period']}" + (" --demo" if report.get("demo") else "")
 
 
+def _safe_print(text, *, file=None):
+    stream = sys.stdout if file is None else file
+    try:
+        stream.write(text + "\n")
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stream.write(safe + "\n")
+
+
 def run_cli(raw_argv, *, records_loader=None, today=None):
     from . import readers, sources
 
@@ -99,7 +109,7 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
     try:
         tz, _ = diff_cli._resolve_tz(args.timezone)
     except ValueError:
-        print("时区无效" if args.lang == "zh" else "Invalid timezone", file=sys.stderr)
+        _safe_print("时区无效" if args.lang == "zh" else "Invalid timezone", file=sys.stderr)
         return 2
     today = today or datetime.now(tz).date()
     selected = [args.source] if args.source else None
@@ -112,11 +122,14 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
             active, *_ = sources.resolve(selected or config.DEFAULT_SOURCES)
             records = readers.read_all(sources=active, use_cache=False)
         except readers.CollectionIncompleteError:
-            print("用量读取不完整" if args.lang == "zh" else "Incomplete usage records", file=sys.stderr)
+            _safe_print("用量读取不完整" if args.lang == "zh" else "Incomplete usage records", file=sys.stderr)
             return 1
     report = build_audit(records, period=args.period, today=today, sources=selected,
                          tz_name=args.timezone, anonymize=args.anonymize)
     report["demo"] = args.demo
-    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json
-          else "\n".join(_format(report, args.lang == "zh")))
+    if args.json:
+        enc = (getattr(sys.stdout, "encoding", None) or "utf-8").lower().replace("_", "-")
+        _safe_print(json.dumps(report, ensure_ascii=(enc not in ("utf-8", "utf8")), indent=2))
+    else:
+        _safe_print("\n".join(_format(report, args.lang == "zh")))
     return 0

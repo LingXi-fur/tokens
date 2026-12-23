@@ -353,6 +353,44 @@ class WatchCliTests(unittest.TestCase):
         self._assert_no_control_chars(combined)
         self.assertIn("tokens serve", combined.lower())
 
+    def test_compute_rates_and_render_reject_booleans(self) -> None:
+        previous = _make_snapshot(
+            day="2026-11-12",
+            generated_at="2026-11-12T10:00:00+00:00",
+            tokens=0,
+            cost_usd=0.0,
+            unpriced_share=0.0,
+        )
+        current = _make_snapshot(
+            day="2026-11-12",
+            generated_at="2026-11-12T10:10:00+00:00",
+            tokens=True,
+            cost_usd=True,
+            unpriced_share=False,
+        )
+        self.assertEqual(watch_cli._compute_rates(current, previous), (None, None))
+        frame = watch_cli.render_frame(current, previous, width=True, lang="en")
+        self.assertTrue(len(frame.splitlines()[0]) == watch_cli.DEFAULT_WIDTH)
+        self.assertIn("Token rate", frame)
+        self.assertNotIn("0.1 /min", frame)
+        self.assertNotIn("6.00/h", frame)
+
+    def test_run_cli_zh_cp1252_stream_does_not_crash(self) -> None:
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        stdout_cp1252 = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        stderr_cp1252 = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        stdin_buf = _NonTtyStringIO("")
+        with mock.patch.object(sys, "stdin", stdin_buf), \
+                mock.patch.object(sys, "stdout", stdout_cp1252), \
+                mock.patch.object(sys, "stderr", stderr_cp1252):
+            code = watch_cli.run_cli(["watch", "--demo", "--once", "--lang", "zh"])
+        stdout_cp1252.flush()
+        stderr_cp1252.flush()
+        self.assertEqual(code, 0)
+        decoded = raw_out.getvalue().decode("cp1252")
+        self.assertIn("tokens watch", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()

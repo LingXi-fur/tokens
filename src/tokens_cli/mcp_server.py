@@ -1049,9 +1049,14 @@ def _tool_compare_models(arguments, *, now=None):
     row = report["models"][0] if report.get("models") else None
     if row is None or not row.get("known"):
         raise ToolArgumentError(
-            f"unknown or unpriced target model {target_model!r}; "
+            "unknown or unpriced target model; "
             "check local catalog coverage with tokens_pricing_status or tokens://pricing/health"
         )
+    workload = report.get("workload")
+    if isinstance(workload, dict) and isinstance(workload.get("actual_models"), list):
+        workload["actual_models"] = [
+            _clean_text_snippet(name, 120) for name in workload["actual_models"]
+        ]
     report["target_model"] = target_model
     report["from_model"] = from_model
     return report

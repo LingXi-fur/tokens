@@ -1209,6 +1209,39 @@ class McpServerUnitTests(unittest.TestCase):
             })
             self.assertFalse(offset_res["result"]["isError"], offset_res)
 
+        # Unknown target_model must not echo raw caller string in ToolArgumentError.
+        raw_probe = "SENTINEL_UNSAFE\r\n\x00_TARGET_" + ("X" * 100)
+        probe_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 95,
+            "method": "tools/call",
+            "params": {"name": "tokens_compare_models", "arguments": {"to": raw_probe, "period": "week"}},
+        })
+        self.assertTrue(probe_res["result"]["isError"])
+        err_text = probe_res["result"]["content"][0]["text"]
+        self.assertNotIn("SENTINEL_UNSAFE", err_text)
+        self.assertNotIn("\r", err_text)
+        self.assertNotIn("\n", err_text)
+        self.assertNotIn("\x00", err_text)
+
+        # workload.actual_models entries must be sanitized & truncated to 120 chars.
+        dirty_model = "bad\r\n\x00" + ("m" * 160)
+        fake_report = {
+            "models": [{"known": True}],
+            "workload": {"actual_models": [dirty_model]},
+        }
+        with mock.patch("tokens_cli.compare_cli.build_compare", return_value=fake_report):
+            sanitized = mcp_server._tool_compare_models(
+                {"to": target_model, "period": "week"},
+                now=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+            )
+        actual_models = sanitized["workload"]["actual_models"]
+        self.assertEqual(len(actual_models), 1)
+        self.assertLessEqual(len(actual_models[0]), 120)
+        self.assertNotIn("\r", actual_models[0])
+        self.assertNotIn("\n", actual_models[0])
+        self.assertNotIn("\x00", actual_models[0])
+
         self.assertEqual(before, _snapshot_dir(self.cache))
 
 

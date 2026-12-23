@@ -28,6 +28,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -304,14 +305,27 @@ def _t(lang: str, key: str, **kwargs: Any) -> str:
     return template.format(**kwargs) if kwargs else template
 
 
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+
+
 def _sanitize_text(value: Any) -> str:
-    """Strip ASCII control characters and collapse whitespace."""
+    """Strip ASCII control chars and invalid XML 1.0/noncharacter codepoints."""
     raw = str(value) if value is not None else ""
-    cleaned = "".join(
-        " " if (ord(ch) < 32 or ord(ch) == 127) else ch
-        for ch in raw
-    )
-    return " ".join(cleaned.split())
+    out: List[str] = []
+    for ch in raw:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            out.append(" ")
+        elif (
+            (0xD800 <= code <= 0xDFFF)
+            or (0xFDD0 <= code <= 0xFDEF)
+            or (code & 0xFFFF) in (0xFFFE, 0xFFFF)
+            or code > 0x10FFFF
+        ):
+            continue
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())
 
 
 def _xml_esc(value: Any) -> str:
@@ -360,7 +374,7 @@ def _validate_output_path(value: str) -> bool:
 
 def _resolve_tz(tz: Optional[Union[tzinfo, str]] = None) -> Tuple[tzinfo, str]:
     """Resolve timezone without ever mutating global os.environ['TZ'] or config.TZ."""
-    if tz is None or tz == "":
+    if tz is None:
         return config.TZ, config.timezone_name()
     if isinstance(tz, tzinfo):
         return tz, getattr(tz, "key", str(tz))
@@ -1088,7 +1102,7 @@ def render_svg(
         )
     parts.append(
         f'<text class="txt-p" x="{mark_x + 36}" y="{header_y + 18}" '
-        f'font-family="{_xml_esc(FONT_STACK)}" font-size="18" font-weight="650">'
+        f'font-family="{_xml_esc(FONT_STACK)}" font-size="18" font-weight="600">'
         f'{_xml_esc(title)}</text>'
     )
     parts.append(
@@ -1503,10 +1517,9 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             return None, _fail(lang, "err_unrecognized", args=tok)
 
         if flag == "--weeks":
-            try:
-                parsed_weeks = int(value)
-            except ValueError:
+            if not _ASCII_DIGITS_RE.fullmatch(value):
                 return None, _fail(lang, "err_invalid_weeks", value=repr(value))
+            parsed_weeks = int(value)
             if parsed_weeks < MIN_WEEKS or parsed_weeks > MAX_WEEKS:
                 return None, _fail(lang, "err_invalid_weeks", value=repr(value))
             opts["weeks"] = parsed_weeks

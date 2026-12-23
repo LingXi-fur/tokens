@@ -125,7 +125,8 @@ h2{margin:0;font-size:16px;font-weight:650}
 .tool-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--mint),#38bdf8);transition:width var(--tr)}
 .tool-row.lead .tool-fill{background:linear-gradient(90deg,var(--orange),#f59e0b)}
 .field{display:grid;gap:8px;margin-bottom:14px}
-label{font-size:14px;color:var(--text);display:flex;justify-content:space-between;gap:8px}
+label{font-size:14px;color:var(--text);display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 8px}
+label>span:first-child,label>strong{white-space:nowrap}
 select{
   width:100%;max-width:100%;padding:10px 12px;border-radius:12px;
   border:1px solid var(--line);background:rgba(9,20,38,.86);color:var(--text);font:inherit;
@@ -150,8 +151,12 @@ input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:2px 
   .kpi-val{font-size:20px}
   .chart-area{gap:3px;height:184px}
   .bar-btn{padding:4px 1px 6px;border-radius:10px}
-  .bar-amt{font-size:11px}
+  .bar-amt{font-size:10px;letter-spacing:-.02em}
   .bar-day{font-size:12px}
+}
+@media (max-width:360px){
+  .chart-area{gap:2px}
+  .bar-amt{font-size:9.5px;letter-spacing:-.03em}
 }
 </style>
 </head>
@@ -314,10 +319,19 @@ days.forEach((d,i)=>{
   btn.setAttribute("aria-pressed",String(i===selectedDay));
   btn.setAttribute("aria-label",d.label+" 花费 "+fmtMoney(d.cost)+(d.cost>DATA.dailyBudget?"，超出日预算":""));
   const hPct=Math.max(8,(d.cost/maxVal)*100);
-  btn.innerHTML=
-    '<span class="bar-amt">'+DATA.currency+d.cost.toFixed(1)+'</span>'+
-    '<span class="bar-track"><span class="bar-fill" style="height:'+hPct.toFixed(1)+'%"></span></span>'+
-    '<span class="bar-day">'+d.label+'</span>';
+  const amtEl=document.createElement("span");
+  amtEl.className="bar-amt";
+  amtEl.textContent=fmtMoney(d.cost);
+  const trackEl=document.createElement("span");
+  trackEl.className="bar-track";
+  const fillEl=document.createElement("span");
+  fillEl.className="bar-fill";
+  fillEl.style.height=hPct.toFixed(1)+"%";
+  trackEl.appendChild(fillEl);
+  const dayEl=document.createElement("span");
+  dayEl.className="bar-day";
+  dayEl.textContent=d.label;
+  btn.replaceChildren(amtEl,trackEl,dayEl);
   btn.addEventListener("click",()=>selectDay(i));
   btn.addEventListener("keydown",e=>{
     let next=null;
@@ -360,16 +374,40 @@ function selectDay(idx){
     budgetText+"。"+lead.name+" 贡献 "+leadPct.toFixed(1)+"%（"+fmtMoney(lead.cost)+"），当日输出 Token 占总花费 "+outPct.toFixed(1)+"%。";
 
   const list=$("day-tools");
-  list.innerHTML="";
-  d.tools.forEach((t,ti)=>{
+  const rows=d.tools.map((t,ti)=>{
     const share=(t.cost/d.cost)*100;
     const row=document.createElement("div");
     row.className="tool-row"+(ti===0?" lead":"");
-    row.innerHTML=
-      '<div class="tool-meta"><span>'+t.name+'</span><span>'+fmtMoney(t.cost)+' · '+share.toFixed(1)+'%</span></div>'+
-      '<div class="tool-bar"><div class="tool-fill" style="width:'+share.toFixed(1)+'%"></div></div>';
-    list.appendChild(row);
+    const meta=document.createElement("div");
+    meta.className="tool-meta";
+    const nameEl=document.createElement("span");
+    nameEl.textContent=t.name;
+    const statEl=document.createElement("span");
+    statEl.textContent=fmtMoney(t.cost)+" · "+share.toFixed(1)+"%";
+    meta.append(nameEl,statEl);
+    const bar=document.createElement("div");
+    bar.className="tool-bar";
+    const fill=document.createElement("div");
+    fill.className="tool-fill";
+    fill.style.width=share.toFixed(1)+"%";
+    bar.appendChild(fill);
+    row.append(meta,bar);
+    return row;
   });
+  list.replaceChildren(...rows);
+}
+
+function makeMetric(label,value,extraClass){
+  const box=document.createElement("div");
+  box.className="metric";
+  const k=document.createElement("div");
+  k.className="metric-k";
+  k.textContent=label;
+  const v=document.createElement("div");
+  v.className="metric-v"+(extraClass?" "+extraClass:"");
+  v.textContent=value;
+  box.append(k,v);
+  return box;
 }
 
 function renderSimulator(){
@@ -386,14 +424,22 @@ function renderSimulator(){
     const knownMig=(weekTok.input*m.input+weekTok.output*m.output)/M;
     const partialEst=weekCost*(1-p)+knownMig*p;
     const unpricedCache=weekTok.cache*p;
-    res.innerHTML=
-      '<div><span class="pill warn">部分估算</span></div>'+
-      '<div class="result-grid">'+
-        '<div class="metric"><div class="metric-k">本周估算</div><div class="metric-v">'+fmtMoney(weekCost)+'</div></div>'+
-        '<div class="metric"><div class="metric-k">部分估算（不含缓存）</div><div class="metric-v accent-orange">'+fmtMoney(partialEst)+'</div></div>'+
-        '<div class="metric"><div class="metric-k">差额</div><div class="metric-v">未完整计价</div></div>'+
-      '</div>'+
-      '<p class="result-note">所选模拟费率缺少缓存单价，'+fmtTok(unpricedCache)+' 缓存用量未计价，暂不比较差额。</p>';
+    const badgeWrap=document.createElement("div");
+    const badge=document.createElement("span");
+    badge.className="pill warn";
+    badge.textContent="部分估算";
+    badgeWrap.appendChild(badge);
+    const grid=document.createElement("div");
+    grid.className="result-grid";
+    grid.append(
+      makeMetric("本周估算",fmtMoney(weekCost)),
+      makeMetric("部分估算（不含缓存）",fmtMoney(partialEst),"accent-orange"),
+      makeMetric("差额","未完整计价")
+    );
+    const note=document.createElement("p");
+    note.className="result-note";
+    note.textContent="所选模拟费率缺少缓存单价，"+fmtTok(unpricedCache)+" 缓存用量未计价，暂不比较差额。";
+    res.replaceChildren(badgeWrap,grid,note);
     return;
   }
 
@@ -407,13 +453,17 @@ function renderSimulator(){
     ?"切换 "+sharePct+"% 的用量，估算减少 "+fmtMoney(-diff)+"。"
     :(diff>0?"切换 "+sharePct+"% 的用量，估算增加 "+fmtMoney(diff)+"。":"迁移比例为 0%，保持当前基准估算。");
 
-  res.innerHTML=
-    '<div class="result-grid">'+
-      '<div class="metric"><div class="metric-k">本周估算</div><div class="metric-v">'+fmtMoney(weekCost)+'</div></div>'+
-      '<div class="metric"><div class="metric-k">切换后估算</div><div class="metric-v">'+fmtMoney(est)+'</div></div>'+
-      '<div class="metric"><div class="metric-k">估算差额</div><div class="metric-v '+cls+'">'+diffStr+'</div></div>'+
-    '</div>'+
-    '<p class="result-note">'+summary+' 仅反映模拟费率差异，不代表实际账单或输出质量。</p>';
+  const grid=document.createElement("div");
+  grid.className="result-grid";
+  grid.append(
+    makeMetric("本周估算",fmtMoney(weekCost)),
+    makeMetric("切换后估算",fmtMoney(est)),
+    makeMetric("估算差额",diffStr,cls)
+  );
+  const note=document.createElement("p");
+  note.className="result-note";
+  note.textContent=summary+" 仅反映模拟费率差异，不代表实际账单或输出质量。";
+  res.replaceChildren(grid,note);
 }
 
 modelSel.addEventListener("change",renderSimulator);
