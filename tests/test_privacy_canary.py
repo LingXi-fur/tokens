@@ -1256,6 +1256,13 @@ class PrivacyCanaryTests(unittest.TestCase):
                 {r.get("cwd") for r in by_source[src]},
                 f"Reverse check failed: {src} records missing expected cwd {expected_repo}",
             )
+        cline_sessions = {r.get("session") for r in by_source["cline"]}
+        for task_id in ("cline-canary-task-001", "kilocode-canary-task-001"):
+            self.assertIn(
+                task_id,
+                cline_sessions,
+                f"Reverse check failed: cline records missing {task_id}; got {cline_sessions!r}",
+            )
 
         # 2. Run CLI report & JSON commands.
         stdout_html = self._run_cli(["day", "--html", "--output", str(self.out_dir)])
@@ -1302,6 +1309,11 @@ class PrivacyCanaryTests(unittest.TestCase):
                 0,
                 f"doctor --json did not discover synthetic files for {src}",
             )
+        self.assertGreaterEqual(
+            discovered_sources.get("cline", 0),
+            2,
+            f"doctor --json did not discover both Cline and Kilo Code/Cursor files: {discovered_sources!r}",
+        )
         doctor_models_data = json.loads(stdout_doctor_models)
         self.assertGreater(doctor_models_data["totals"]["records"], 0)
 

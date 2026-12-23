@@ -309,7 +309,7 @@ class ClineDiscoveryTests(unittest.TestCase):
                 self.assertNotIn("SECRET_KILO_REQUEST", dumped)
                 self.assertNotIn("SECRET_KILO_HISTORY", dumped)
 
-                # doctor reports all 5 discovered files and all 15 candidate roots.
+                # doctor reports all 5 discovered files and all deduplicated candidate roots.
                 report = doctor.collect(sources=["cline"])
                 src_row = next(r for r in report["sources"] if r["source"] == "cline")
                 self.assertTrue(src_row["exists"])
