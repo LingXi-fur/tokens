@@ -317,6 +317,10 @@ def _make_isolated_env(home_dir: Path, cache_dir: Path) -> dict[str, str]:
     env["CODEX_HOME"] = str(home_dir / ".codex")
     env["GEMINI_CLI_HOME"] = str(home_dir / "gemini-home")
     env["TOKENS_ANTIGRAVITY_DIR"] = str(home_dir / "missing-antigravity")
+    env["TOKENS_QWEN_DIR"] = str(home_dir / "missing-qwen")
+    env.pop("QWEN_HOME", None)
+    env["PI_CODING_AGENT_DIR"] = str(home_dir / "missing-pi")
+    env.pop("TOKENS_PRICING_OVERRIDES_FILE", None)
     env["TOKENS_QUOTA_DISABLE_CLI"] = "1"
     env["TOKENS_OFFLINE"] = "1"
     src_path = str(Path(__file__).resolve().parent.parent / "src")
@@ -337,6 +341,7 @@ class McpServerUnitTests(unittest.TestCase):
         self.gemini_tmp = self.home / ".gemini" / "tmp"
         self.opencode_db = self.home / ".local" / "share" / "opencode" / "opencode.db"
         self.agy_dir = self.home / "missing-agy"
+        self.qwen_home = self.home / ".qwen"
         self.now_dt = datetime.now(config.TZ)
 
         _write_claude_fixture(self.claude_projects, self.now_dt)
@@ -352,9 +357,13 @@ class McpServerUnitTests(unittest.TestCase):
             mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", str(self.codex_archived)),
             mock.patch.object(config, "GEMINI_TMP", str(self.gemini_tmp)),
             mock.patch.object(config, "OPENCODE_DB", str(self.opencode_db)),
+            mock.patch.object(config, "QWEN_TMP_DIR", str(self.qwen_home / "tmp")),
             mock.patch.object(config, "CCR_ROUTER_FILE", str(self.home / "missing-ccr-router.js")),
             mock.patch.dict(os.environ, {
                 "TOKENS_ANTIGRAVITY_DIR": str(self.agy_dir),
+                "TOKENS_QWEN_DIR": "",
+                "QWEN_HOME": str(self.qwen_home),
+                "TOKENS_PRICING_OVERRIDES_FILE": "",
                 "TOKENS_QUOTA_DISABLE_CLI": "1",
             }, clear=False),
             mock.patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")),
@@ -627,6 +636,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(data["sources"], ["official"])
         self.assertEqual(data["total_cached_models"], 1)
         self.assertGreater(data["bundled_official_model_count"], 0)
+        self.assertEqual(data["user_overrides_count"], 0)
+        self.assertEqual(data["user_free_overrides_count"], 0)
         self.assertNotIn("path", data)
 
         (self.cache / pricing_catalog.CACHE_NAME).unlink()
@@ -641,6 +652,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertIsNone(missing_data["fetched_at"])
         self.assertEqual(missing_data["total_cached_models"], 0)
         self.assertGreater(missing_data["bundled_official_model_count"], 0)
+        self.assertEqual(missing_data["user_overrides_count"], 0)
+        self.assertEqual(missing_data["user_free_overrides_count"], 0)
         self.assertNotIn("path", missing_data)
 
     def test_ndjson_and_content_length_framing(self):
@@ -700,7 +713,7 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(len(cl_msgs), 7)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
         self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 8)
-        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 5)
+        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 6)
         today_payload = json.loads(cl_msgs[3]["result"]["contents"][0]["text"])
         self.assertEqual(today_payload["period"], "day")
         self.assertEqual(len(cl_msgs[4]["result"]["prompts"]), 3)
@@ -913,6 +926,7 @@ class McpServerUnitTests(unittest.TestCase):
             [
                 "tokens://summary/today",
                 "tokens://summary/week",
+                "tokens://summary/month",
                 "tokens://budget/status",
                 "tokens://models/top",
                 "tokens://pricing/health",
@@ -921,7 +935,7 @@ class McpServerUnitTests(unittest.TestCase):
         for res_def in resources:
             self.assertEqual(res_def["mimeType"], "application/json")
 
-        # Read all 5 resources and verify schema + zero leaks.
+        # Read all 6 resources and verify schema + zero leaks.
         payloads = {}
         for idx, uri in enumerate(uris, start=1):
             resp = self._call({
@@ -949,6 +963,12 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(week["requests"], 3)
         self.assertIsNotNone(week["cache_hit_rate"])
 
+        month = payloads["tokens://summary/month"]
+        self.assertEqual(month["period"], "month")
+        self.assertEqual(month["requests"], 3)
+        self.assertIsNotNone(month["cache_hit_rate"])
+        self.assertEqual(set(today.keys()), set(month.keys()))
+
         budget = payloads["tokens://budget/status"]
         self.assertTrue(budget["configured"])
         self.assertEqual(budget["monthly_usd"], 80.0)
@@ -971,6 +991,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertTrue(health["cache_present"])
         self.assertEqual(health["total_cached_models"], 1)
         self.assertGreater(health["bundled_official_model_count"], 0)
+        self.assertEqual(health["user_overrides_count"], 0)
+        self.assertEqual(health["user_free_overrides_count"], 0)
         self.assertEqual(health["unpriced_model_count"], 1)
         self.assertEqual(health["unpriced_models"], ["synthetic-unpriced-alpha"])
         self.assertEqual(health["unpriced_tokens"], 500)
@@ -1244,6 +1266,299 @@ class McpServerUnitTests(unittest.TestCase):
 
         self.assertEqual(before, _snapshot_dir(self.cache))
 
+    def test_pricing_overrides_reflected_in_status_health_summary_and_compare(self):
+        from tokens_cli import outcomes, pricing_overrides
+
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+
+        # Set one --free override for the previously unpriced model in claude fixture
+        # (yesterday: 400 input, 100 output -> 500 total tokens) and one custom rate override.
+        pricing_overrides.set_override(
+            "synthetic-unpriced-alpha",
+            free=True,
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        pricing_overrides.set_override(
+            "custom-synth-pro",
+            input_rate="10.0",
+            output_rate="20.0",
+            cache_read="1.0",
+            cache_write="2.0",
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        before = _snapshot_dir(self.cache)
+
+        status_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "tokens_pricing_status", "arguments": {}},
+        })
+        self._assert_no_leaks(status_res)
+        status_data = status_res["result"]["structuredContent"]
+        self.assertEqual(status_data["user_overrides_count"], 2)
+        self.assertEqual(status_data["user_free_overrides_count"], 1)
+        self.assertNotIn("path", status_data)
+
+        health_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "resources/read",
+            "params": {"uri": "tokens://pricing/health"},
+        })
+        self._assert_no_leaks(health_res)
+        health_data = json.loads(health_res["result"]["contents"][0]["text"])
+        self.assertEqual(health_data["user_overrides_count"], 2)
+        self.assertEqual(health_data["user_free_overrides_count"], 1)
+        self.assertEqual(health_data["unpriced_model_count"], 0)
+        self.assertEqual(health_data["unpriced_tokens"], 0)
+        self.assertNotIn("path", health_data)
+
+        # tokens_usage_summary reflects the --free override immediately (0 unpriced, $0 cost for alpha).
+        summary_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "week", "source": "claude"}},
+        })
+        self._assert_no_leaks(summary_res)
+        summary_data = summary_res["result"]["structuredContent"]
+        self.assertEqual(summary_data["pricing"]["unpriced_models"], 0)
+        self.assertEqual(summary_data["pricing"]["unpriced_tokens"], 0)
+        alpha_row = next(m for m in summary_data["top_models"] if m["model"] == "synthetic-unpriced-alpha")
+        self.assertTrue(alpha_row["priced"])
+        self.assertEqual(alpha_row["cost_usd"], 0.0)
+
+        # tokens_compare_models replays synthetic-unpriced-alpha against custom-synth-pro override.
+        # 400 input * $10/1M + 100 output * $20/1M = $0.004 + $0.002 = $0.006.
+        cmp_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {
+                    "to": "custom-synth-pro",
+                    "from_model": "synthetic-unpriced-alpha",
+                    "period": "week",
+                    "source": "claude",
+                },
+            },
+        })
+        self._assert_no_leaks(cmp_res)
+        self.assertFalse(cmp_res["result"]["isError"], cmp_res)
+        cmp_data = cmp_res["result"]["structuredContent"]
+        self.assertEqual(cmp_data["workload"]["actual_cost_usd"], 0.0)
+        self.assertEqual(cmp_data["workload"]["actual_unpriced_tokens"], 0)
+        self.assertAlmostEqual(cmp_data["models"][0]["simulated_cost_usd"], 0.006, places=6)
+        self.assertAlmostEqual(cmp_data["models"][0]["delta_usd"], 0.006, places=6)
+
+        # Also test custom rate override applied directly to actual usage record.
+        pricing_overrides.set_override(
+            "synthetic-unpriced-alpha",
+            input_rate="5.0",
+            output_rate="10.0",
+            cache_read="0.0",
+            cache_write="0.0",
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+        summary_custom = self._call({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "week", "source": "claude"}},
+        })
+        alpha_custom = next(
+            m for m in summary_custom["result"]["structuredContent"]["top_models"]
+            if m["model"] == "synthetic-unpriced-alpha"
+        )
+        # 400 * $5/1M + 100 * $10/1M = $0.002 + $0.001 = $0.003.
+        self.assertTrue(alpha_custom["priced"])
+        self.assertAlmostEqual(alpha_custom["cost_usd"], 0.003, places=6)
+
+        # Snapshot check confirms MCP never modified pricing overrides file or cache.
+        ov_before = before[pricing_overrides.CACHE_NAME]
+        self.assertNotEqual(
+            ov_before,
+            (self.cache / pricing_overrides.CACHE_NAME).read_bytes(),
+        )
+        # Clean cache signature so subsequent tests see fresh state.
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+
+    def test_qwen_source_filtering_across_mcp_tools_and_month_resource(self):
+        from tokens_cli import compare_cli, outcomes
+
+        qwen_sess = self.qwen_home / "tmp" / f"proj-{PATH_CANARY}" / "chats" / f"session-{PATH_CANARY}.json"
+        qwen_sess.parent.mkdir(parents=True, exist_ok=True)
+        today_ts = self.now_dt.replace(hour=12, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        mid_ts = (self.now_dt - timedelta(days=15)).replace(
+            hour=10, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+        old_ts = (self.now_dt - timedelta(days=45)).replace(
+            hour=8, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+        qwen_sess.write_text(
+            json.dumps({
+                "sessionId": f"qwen-sess-{CANARY}",
+                "cwd": f"/synthetic/{PATH_CANARY}/qwen-repo",
+                "messages": [
+                    {
+                        "id": "q-u1",
+                        "type": "user",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "content": f"secret qwen prompt {CANARY}",
+                    },
+                    {
+                        "id": "q-m1",
+                        "type": "gemini",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 1000,
+                            "output": 200,
+                            "cached": 400,
+                            "thoughts": 50,
+                            "tool": 0,
+                            "total": 1250,
+                        },
+                    },
+                    {
+                        "id": "q-m2",
+                        "type": "gemini",
+                        "timestamp": mid_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret mid qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 600,
+                            "output": 100,
+                            "cached": 200,
+                            "thoughts": 0,
+                            "tool": 0,
+                            "total": 700,
+                        },
+                    },
+                    {
+                        "id": "q-m3",
+                        "type": "gemini",
+                        "timestamp": old_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret old qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 5000,
+                            "output": 1000,
+                            "cached": 0,
+                            "thoughts": 0,
+                            "tool": 0,
+                            "total": 6000,
+                        },
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        before = _snapshot_dir(self.cache)
+
+        # tokens://summary/month includes today + yesterday (claude) + today (codex) + today & 15d ago (qwen) = 5;
+        # excludes both 45d-ago records!
+        month_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 110,
+            "method": "resources/read",
+            "params": {"uri": "tokens://summary/month"},
+        })
+        self._assert_no_leaks(month_res)
+        month_data = json.loads(month_res["result"]["contents"][0]["text"])
+        self.assertEqual(month_data["period"], "month")
+        self.assertEqual(month_data["requests"], 5)
+        self.assertEqual(month_data["tokens"]["total"], 1800 + 500 + 1100 + 1250 + 700)
+        self.assertEqual({row["source"] for row in month_data["by_source"]}, {"claude", "codex", "qwen"})
+        self.assertIsNotNone(month_data["cache_hit_rate"])
+
+        # 1. tokens_usage_summary filtered by qwen
+        sum_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 111,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(sum_res)
+        self.assertFalse(sum_res["result"]["isError"], sum_res)
+        sum_data = sum_res["result"]["structuredContent"]
+        self.assertEqual(sum_data["source_filter"], "qwen")
+        self.assertEqual(sum_data["requests"], 2)
+        self.assertEqual(sum_data["tokens"]["total"], 1950)
+        self.assertEqual([row["source"] for row in sum_data["by_source"]], ["qwen"])
+
+        # 2. tokens_daily_usage filtered by qwen
+        daily_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": {"name": "tokens_daily_usage", "arguments": {"days": 7, "source": "qwen"}},
+        })
+        self._assert_no_leaks(daily_res)
+        self.assertFalse(daily_res["result"]["isError"], daily_res)
+        daily_data = daily_res["result"]["structuredContent"]
+        self.assertEqual(daily_data["source_filter"], "qwen")
+        self.assertEqual(daily_data["buckets"][-1]["requests"], 1)
+        self.assertEqual(daily_data["buckets"][-1]["total_tokens"], 1250)
+
+        # 3. tokens_period_diff filtered by qwen
+        diff_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 113,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(diff_res)
+        self.assertFalse(diff_res["result"]["isError"], diff_res)
+        diff_data = diff_res["result"]["structuredContent"]
+        self.assertEqual(diff_data["sources_filter"], ["qwen"])
+        self.assertEqual(diff_data["metrics"]["total_tokens"]["current"], 1950)
+        self.assertEqual(diff_data["metrics"]["total_tokens"]["previous"], 6000)
+
+        # 4. tokens_compare_models filtered by qwen
+        rates_table = outcomes._reference_rates()
+        target_model = next(m for m in compare_cli.DEFAULT_BASKET if m in rates_table)
+        cmp_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 114,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {"to": target_model, "period": "month", "source": "qwen"},
+            },
+        })
+        self._assert_no_leaks(cmp_res)
+        self.assertFalse(cmp_res["result"]["isError"], cmp_res)
+        cmp_data = cmp_res["result"]["structuredContent"]
+        self.assertEqual(cmp_data["sources_filter"], ["qwen"])
+        self.assertEqual(cmp_data["workload"]["requests"], 2)
+
+        # 5. tokens_cost_audit filtered by qwen
+        audit_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {"name": "tokens_cost_audit", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(audit_res)
+        self.assertFalse(audit_res["result"]["isError"], audit_res)
+        audit_data = audit_res["result"]["structuredContent"]
+        self.assertEqual(audit_data["period"], "month")
+        self.assertEqual(audit_data["metrics"]["total_tokens"]["current"], 1950)
+        self.assertEqual(audit_data["metrics"]["total_tokens"]["previous"], 6000)
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
 
 class McpServerCliSubprocessTests(unittest.TestCase):
     def setUp(self):
@@ -1413,9 +1728,11 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertEqual(responses[8]["result"]["structuredContent"]["period"], "week")
         self.assertFalse(responses[9]["result"]["isError"])
         self.assertEqual(responses[9]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
-        self.assertEqual(len(responses[10]["result"]["resources"]), 5)
+        self.assertEqual(len(responses[10]["result"]["resources"]), 6)
         health = json.loads(responses[11]["result"]["contents"][0]["text"])
         self.assertNotIn("path", health)
+        self.assertEqual(health["user_overrides_count"], 0)
+        self.assertEqual(health["user_free_overrides_count"], 0)
         self.assertNotIn("http://", responses[11]["result"]["contents"][0]["text"])
         self.assertNotIn("https://", responses[11]["result"]["contents"][0]["text"])
         self.assertEqual(len(responses[12]["result"]["prompts"]), 3)

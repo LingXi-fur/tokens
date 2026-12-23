@@ -170,7 +170,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                     "anonymize": {
                         "type": "boolean",
@@ -199,7 +199,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                 },
                 "additionalProperties": False,
@@ -226,7 +226,8 @@ def _tool_definitions():
             "name": "tokens_pricing_status",
             "description": (
                 "Return read-only local pricing catalog metadata (cache presence, update time, "
-                "cached model count, bundled official model count). Zero network, no file paths."
+                "cached model count, bundled official model count, and user override counts). "
+                "Zero network, no file paths."
             ),
             "inputSchema": {
                 "type": "object",
@@ -861,12 +862,27 @@ def _tool_quota_status(arguments, *, now=None):
     }
 
 
+def _user_overrides_counts():
+    from . import pricing_overrides
+
+    store = pricing_overrides.load_overrides()
+    raw_overrides = store.get("overrides") if isinstance(store, dict) else None
+    overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
+    total = len(overrides)
+    free_count = sum(
+        1 for spec in overrides.values()
+        if isinstance(spec, dict) and spec.get("free") is True
+    )
+    return total, free_count
+
+
 def _tool_pricing_status(arguments):
     from . import pricing_catalog
 
     _check_unexpected_keys(arguments, ())
     status = pricing_catalog.status_summary()
     bundled_count = len(pricing_catalog.builtin_reference_names())
+    override_count, free_override_count = _user_overrides_counts()
     # Omit local cache path from MCP output to uphold privacy-first guarantees.
     return {
         "cache_present": bool(status.get("exists")),
@@ -874,6 +890,8 @@ def _tool_pricing_status(arguments):
         "sources": list(status.get("sources") or ()),
         "total_cached_models": int(status.get("total_count") or 0),
         "bundled_official_model_count": bundled_count,
+        "user_overrides_count": override_count,
+        "user_free_overrides_count": free_override_count,
         "offline": bool(status.get("offline")),
     }
 
@@ -1099,6 +1117,15 @@ def _resource_definitions():
             "mimeType": "application/json",
         },
         {
+            "uri": "tokens://summary/month",
+            "name": "30-day usage summary",
+            "description": (
+                "Aggregate token counts, requests, estimated USD spend, cache hit rate, "
+                "and top tools/models for the last 30 days (read-only, no paths or prompts)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
             "uri": "tokens://budget/status",
             "name": "Budget status",
             "description": (
@@ -1121,7 +1148,7 @@ def _resource_definitions():
             "name": "Pricing catalog health",
             "description": (
                 "Local pricing catalog schema version, cache counts, bundled official "
-                "count, and unpriced model summary (no local paths or URLs)."
+                "count, user override counts, and unpriced model summary (no local paths or URLs)."
             ),
             "mimeType": "application/json",
         },
@@ -1190,6 +1217,7 @@ def _resource_pricing_health(*, now=None):
             unpriced_tokens += _safe_nonneg_int(record.get("total"))
 
     unpriced_only = sorted(unpriced_models - priced_models)
+    override_count, free_override_count = _user_overrides_counts()
     return {
         "catalog_schema": int(pricing_catalog.CATALOG_SCHEMA),
         "cache_present": bool(status.get("exists")),
@@ -1197,6 +1225,8 @@ def _resource_pricing_health(*, now=None):
         "sources": list(status.get("sources") or ()),
         "total_cached_models": int(status.get("total_count") or 0),
         "bundled_official_model_count": bundled_count,
+        "user_overrides_count": override_count,
+        "user_free_overrides_count": free_override_count,
         "offline": bool(status.get("offline")),
         "window_period": "month",
         "unpriced_model_count": len(unpriced_only),
@@ -1208,6 +1238,7 @@ def _resource_pricing_health(*, now=None):
 _RESOURCES = {
     "tokens://summary/today": lambda *, now=None: _resource_summary("day", now=now),
     "tokens://summary/week": lambda *, now=None: _resource_summary("week", now=now),
+    "tokens://summary/month": lambda *, now=None: _resource_summary("month", now=now),
     "tokens://budget/status": _resource_budget_status,
     "tokens://models/top": _resource_models_top,
     "tokens://pricing/health": _resource_pricing_health,
