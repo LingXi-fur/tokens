@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOGIC_TESTS = (
     "tests.test_card",
     "tests.test_badge_cli",
+    "tests.test_heatmap_cli",
     "tests.test_budget_cli",
     "tests.test_completion_cli",
     "tests.test_compare_cli",

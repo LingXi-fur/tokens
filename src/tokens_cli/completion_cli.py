@@ -41,6 +41,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("wrapped", "Build a privacy-safe recap in term, md, svg, or json"),
     ("completion", "Generate bash, zsh, or fish shell tab completions"),
     ("compare", "Simulate exact workload cost across candidate models"),
+    ("heatmap", "Generate an adaptive privacy-safe SVG contribution heatmap"),
 )
 
 # Nested sub-actions for commands with a second positional verb.
@@ -165,6 +166,7 @@ COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "badge": {"period": ("day", "week", "month", "all")},
     "wrapped": {"period": ("week", "month", "year", "all"), "format": ("term", "md", "svg", "json")},
     "compare": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
+    "heatmap": {"theme": ("auto", "light", "dark", "glass")},
     "line": {"format": ()},
 }
 
@@ -238,6 +240,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "compare": (
         "--period", "--models", "--source", "--format", "--demo",
         "--lang", "--timezone", "--no-cache", "--help",
+    ),
+    "heatmap": (
+        "--weeks", "--theme", "--source", "--timezone", "--lang",
+        "--output", "--json", "--demo", "--no-cache", "--help",
     ),
 }
 
@@ -349,6 +355,7 @@ def generate_bash() -> str:
     period_diff = " ".join(COMMAND_FLAG_CHOICES["diff"]["period"])
     period_badge = " ".join(COMMAND_FLAG_CHOICES["badge"]["period"])
     period_wrapped = " ".join(COMMAND_FLAG_CHOICES["wrapped"]["period"])
+    theme_heatmap = " ".join(COMMAND_FLAG_CHOICES["heatmap"]["theme"])
 
     sub_case_block = "\n".join(sub_cases)
     flag_case_block = "\n".join(flag_cases)
@@ -425,7 +432,11 @@ _tokens_completions() {{
             return
             ;;
         --theme)
-            COMPREPLY=( $(compgen -W "{theme_list}" -- "$cur") )
+            if [ "$cmd" = "heatmap" ]; then
+                COMPREPLY=( $(compgen -W "{theme_heatmap}" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "{theme_list}" -- "$cur") )
+            fi
             return
             ;;
         --kind)

@@ -12,7 +12,7 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped", "completion", "compare"]
+            "diff", "badge", "wrapped", "completion", "compare", "heatmap"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -27,6 +27,7 @@ _LAZY_MODULES = {
     "digest": ".digest",
     "doctor": ".doctor",
     "export_cli": ".export_cli",
+    "heatmap_cli": ".heatmap_cli",
     "live_dashboard": ".live_dashboard",
     "mcp_server": ".mcp_server",
     "outcomes": ".outcomes",
@@ -386,6 +387,11 @@ def _is_completion_argv(raw_argv):
 def _is_compare_argv(raw_argv):
     """Return True when argv invokes the `tokens compare` subcommand."""
     return _first_positional(raw_argv) == "compare"
+
+
+def _is_heatmap_argv(raw_argv):
+    """Return True when argv invokes the `tokens heatmap` subcommand."""
+    return _first_positional(raw_argv) == "heatmap"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1170,6 +1176,9 @@ def main(argv=None):
     if _is_compare_argv(raw_argv):
         compare_module = globals().get("compare_cli") or __getattr__("compare_cli")
         return compare_module.run_cli(raw_argv)
+    if _is_heatmap_argv(raw_argv):
+        heatmap_module = globals().get("heatmap_cli") or __getattr__("heatmap_cli")
+        return heatmap_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1221,6 +1230,8 @@ def main(argv=None):
         return completion_cli.run_cli(raw_argv)
     if args.range == "compare":
         return compare_cli.run_cli(raw_argv)
+    if args.range == "heatmap":
+        return heatmap_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
