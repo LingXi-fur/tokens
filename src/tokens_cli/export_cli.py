@@ -1,4 +1,4 @@
-"""CSV and JSONL export for local token usage, costs, and sessions.
+"""CSV, JSON, JSONL, and Markdown export for local token usage, costs, and sessions.
 
 Aligns column names, currency, pending-pricing semantics, and CSV injection
 protection with the dashboard exports in ``dashboard_assets/dashboard.js`` and
@@ -13,12 +13,14 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 from . import aggregate, dashboard_payload, outcomes, readers, tasks
 
+EXPORT_SCHEMA = 1
 KINDS = ("daily", "cost", "sessions")
 DEFAULT_KIND = "daily"
-FORMATS = ("csv", "jsonl")
+FORMATS = ("csv", "json", "jsonl", "md")
 CURRENCY = "USD"
 COST_PARTS = dashboard_payload.COST_COMPONENTS
 SOURCE_LABELS = dashboard_payload.SOURCE_LABELS
@@ -670,6 +672,186 @@ def build_rows(records, *, kind=DEFAULT_KIND, since=None, until=None,
     raise ValueError(f"unsupported export kind: {kind!r}")
 
 
+# Markdown export columns intentionally omit project_path on sessions so local
+# absolute directory paths are never emitted in GFM reports.
+MD_COLUMNS_BY_KIND = {
+    "daily": (
+        "date",
+        "source_label",
+        "model",
+        "total_tokens",
+        "recorded_calls",
+        "input",
+        "output",
+        "cache_read",
+        "cache_write",
+        "thoughts",
+        "component_coverage",
+        "status",
+        "estimated_cost",
+    ),
+    "cost": (
+        "row_type",
+        "period",
+        "source_label",
+        "model",
+        "status",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "thoughts_tokens",
+        "estimated_cost",
+        "total_calls",
+        "unknown_calls",
+        "unknown_tokens",
+        "full_estimate",
+        "priced_subtotal",
+    ),
+    "sessions": (
+        "session_id",
+        "source_label",
+        "project",
+        "first_date",
+        "last_date",
+        "models",
+        "total_tokens",
+        "recorded_calls",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "thoughts_tokens",
+        "status",
+        "estimated_cost",
+    ),
+}
+
+_MD_NUMERIC_COLUMNS = frozenset({
+    "total_tokens",
+    "recorded_calls",
+    "input",
+    "output",
+    "cache_read",
+    "cache_write",
+    "thoughts",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thoughts_tokens",
+    "estimated_cost",
+    "total_calls",
+    "unknown_calls",
+    "unknown_tokens",
+    "invalid_rows",
+    "priced_subtotal",
+})
+
+_MD_TEXT = {
+    "en": {
+        "title_daily": "Daily Token Usage",
+        "title_cost": "Cost Summary (USD Reference)",
+        "title_sessions": "Session Usage",
+        "empty": "No matching records.",
+        "col": {
+            "date": "Date",
+            "source_label": "Source",
+            "model": "Model",
+            "total_tokens": "Total Tokens",
+            "recorded_calls": "Calls",
+            "input": "Input",
+            "output": "Output",
+            "cache_read": "Cache Read",
+            "cache_write": "Cache Write",
+            "thoughts": "Thoughts",
+            "component_coverage": "Coverage",
+            "status": "Status",
+            "estimated_cost": "Est. Cost (USD)",
+            "row_type": "Type",
+            "period": "Period",
+            "input_tokens": "Input",
+            "output_tokens": "Output",
+            "cache_read_tokens": "Cache Read",
+            "cache_write_tokens": "Cache Write",
+            "thoughts_tokens": "Thoughts",
+            "total_calls": "Total Calls",
+            "unknown_calls": "Unknown Calls",
+            "unknown_tokens": "Unknown Tokens",
+            "full_estimate": "Full Estimate",
+            "priced_subtotal": "Priced Subtotal (USD)",
+            "session_id": "Session",
+            "project": "Project",
+            "first_date": "First Date",
+            "last_date": "Last Date",
+            "models": "Models",
+        },
+    },
+    "zh": {
+        "title_daily": "每日 Token 用量",
+        "title_cost": "费用汇总（USD 参考价）",
+        "title_sessions": "会话用量",
+        "empty": "无匹配记录。",
+        "col": {
+            "date": "日期",
+            "source_label": "来源",
+            "model": "模型",
+            "total_tokens": "总 Token",
+            "recorded_calls": "调用次数",
+            "input": "输入",
+            "output": "输出",
+            "cache_read": "缓存读",
+            "cache_write": "缓存写",
+            "thoughts": "思考",
+            "component_coverage": "分量完整度",
+            "status": "状态",
+            "estimated_cost": "估算花费 (USD)",
+            "row_type": "类型",
+            "period": "周期",
+            "input_tokens": "输入",
+            "output_tokens": "输出",
+            "cache_read_tokens": "缓存读",
+            "cache_write_tokens": "缓存写",
+            "thoughts_tokens": "思考",
+            "total_calls": "总调用",
+            "unknown_calls": "未知调用",
+            "unknown_tokens": "未知 Token",
+            "full_estimate": "完整估算",
+            "priced_subtotal": "已定价小计 (USD)",
+            "session_id": "会话",
+            "project": "项目",
+            "first_date": "起始日期",
+            "last_date": "结束日期",
+            "models": "模型",
+        },
+    },
+}
+
+_MD_LINEBREAK_RE = re.compile(r"\r\n|[\r\n\u0085\u2028\u2029]")
+
+
+def _escape_json_line_separators(text):
+    """Escape Unicode line breaks so JSONL rows stay strictly one line."""
+    return (
+        text.replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .replace("\u0085", "\\u0085")
+    )
+
+
+def md_cell(value):
+    """Escape one cell value for safe rendering inside a GFM table."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = str(value).replace("\x00", "")
+    text = _MD_LINEBREAK_RE.sub(" ", text)
+    # Escape backslashes before inserting escapes for pipes and backticks.
+    text = text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+    return text
+
+
 def format_csv(columns, rows, *, bom=True):
     """Render columns and row dicts as RFC 4180 CSV with optional UTF-8 BOM."""
     lines = [",".join(csv_cell(col) for col in columns)]
@@ -679,24 +861,59 @@ def format_csv(columns, rows, *, bom=True):
     return ("\ufeff" + body) if bom else body
 
 
+def format_json(columns, rows, *, kind=DEFAULT_KIND):
+    """Render row dicts as a single UTF-8 JSON object with ordered columns."""
+    payload = {
+        "schema": EXPORT_SCHEMA,
+        "kind": kind,
+        "columns": list(columns),
+        "rows": [{col: row.get(col) for col in columns} for row in rows],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
 def format_jsonl(columns, rows):
     """Render row dicts as JSON Lines preserving column key order."""
     if not rows:
         return ""
     lines = [
-        json.dumps(
-            {col: row.get(col) for col in columns},
-            ensure_ascii=False,
-            separators=(",", ":"),
+        _escape_json_line_separators(
+            json.dumps(
+                {col: row.get(col) for col in columns},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         )
         for row in rows
     ]
     return "\n".join(lines) + "\n"
 
 
+def format_markdown(rows, *, kind=DEFAULT_KIND, lang="en"):
+    """Render export rows as a GitHub-flavored Markdown table."""
+    if kind not in MD_COLUMNS_BY_KIND:
+        raise ValueError(f"unsupported export kind: {kind!r}")
+    locale = _MD_TEXT["zh"] if lang == "zh" else _MD_TEXT["en"]
+    title = locale[f"title_{kind}"]
+    lines = [f"## {title}", ""]
+    if not rows:
+        lines.append(locale["empty"])
+        return "\n".join(lines) + "\n"
+
+    columns = MD_COLUMNS_BY_KIND[kind]
+    headers = [md_cell(locale["col"].get(col, col)) for col in columns]
+    align = ["---:" if col in _MD_NUMERIC_COLUMNS else "---" for col in columns]
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join(align) + " |")
+    for row in rows:
+        cells = [md_cell(row.get(col)) for col in columns]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def render_export(records, *, kind=DEFAULT_KIND, fmt="csv", since=None,
                   until=None, anonymize=False, bom=True, aliases=None,
-                  rates_table=None):
+                  rates_table=None, lang="en"):
     """Build and serialize one export payload."""
     if kind not in COLUMNS_BY_KIND:
         raise ValueError(f"unsupported export kind: {kind!r}")
@@ -707,25 +924,53 @@ def render_export(records, *, kind=DEFAULT_KIND, fmt="csv", since=None,
         records, kind=kind, since=since, until=until,
         anonymize=anonymize, aliases=aliases, rates_table=rates_table,
     )
+    if fmt == "json":
+        return format_json(columns, rows, kind=kind)
     if fmt == "jsonl":
         return format_jsonl(columns, rows)
+    if fmt == "md":
+        return format_markdown(rows, kind=kind, lang=lang)
     return format_csv(columns, rows, bom=bom)
 
 
+def _write_text_atomic(output, text):
+    abs_output = os.path.abspath(output)
+    parent = os.path.dirname(abs_output)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=parent or ".",
+            prefix=".export-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(text)
+        os.replace(tmp_path, abs_output)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def run_export(records, *, kind=DEFAULT_KIND, fmt="csv", since=None,
-               until=None, anonymize=False, bom=True, output=None):
+               until=None, anonymize=False, bom=True, output=None, lang="en"):
     """Write export to stdout or FILE and return CLI exit code."""
     text = render_export(
         records, kind=kind, fmt=fmt, since=since, until=until,
-        anonymize=anonymize, bom=bom,
+        anonymize=anonymize, bom=bom, lang=lang,
     )
     if output:
         try:
-            parent = os.path.dirname(os.path.abspath(output))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(output, "w", encoding="utf-8", newline="") as handle:
-                handle.write(text)
+            _write_text_atomic(output, text)
         except OSError as exc:
             print(f"Could not write export file: {exc}", file=sys.stderr)
             return 1
