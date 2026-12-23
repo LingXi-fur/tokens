@@ -801,7 +801,9 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
 
 
 def _ensure_utf8_stdio() -> None:
-    """Reconfigure non-UTF-8 text stdio streams so Chinese output never crashes on Windows."""
+    """Reconfigure non-UTF-8 text stdio streams unless PYTHONIOENCODING is set."""
+    if os.environ.get("PYTHONIOENCODING"):
+        return
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if not callable(reconfigure):

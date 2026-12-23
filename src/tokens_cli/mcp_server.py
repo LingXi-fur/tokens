@@ -17,6 +17,7 @@ from decimal import Decimal
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
@@ -1151,6 +1152,8 @@ def _strip_mcp_command(raw_argv):
 
 
 def _ensure_utf8_stdio(stream):
+    if os.environ.get("PYTHONIOENCODING"):
+        return
     reconfigure = getattr(stream, "reconfigure", None)
     if not callable(reconfigure):
         return

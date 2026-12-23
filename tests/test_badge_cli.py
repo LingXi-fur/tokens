@@ -536,35 +536,51 @@ class BadgeCliTests(unittest.TestCase):
         self.assertIn("徽章", out_zh)
 
     def test_cp1252_zh_output_help_and_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = os.environ.copy()
-            env["HOME"] = tmp
-            env["USERPROFILE"] = tmp
-            env["PYTHONPATH"] = str(SRC_DIR)
-            env["PYTHONIOENCODING"] = "cp1252"
-
-            cases = [
-                (["badge", "--demo", "--lang", "zh", "--metric", "streak"], 0, "18 天", ""),
-                (["badge", "--demo", "--lang", "zh", "--metric", "streak", "--json"], 0, "连续编码", ""),
-                (["badge", "--lang", "zh", "--help"], 0, "示例", ""),
-                (["badge", "--metric", "bogus", "--lang", "zh"], 2, "", "参数错误："),
-            ]
-            for argv, expected_rc, out_needle, err_needle in cases:
-                with self.subTest(argv=argv):
-                    proc = subprocess.run(
-                        [sys.executable, "-m", "tokens_cli", *argv],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        timeout=30,
-                    )
-                    self.assertEqual(expected_rc, proc.returncode, proc.stderr)
+        # Default Windows pipe (no PYTHONIOENCODING) switches to UTF-8 so ZH text works.
+        cases = [
+            (["tokens", "badge", "--demo", "--lang", "zh", "--metric", "streak"], 0, "18 天", ""),
+            (["tokens", "badge", "--demo", "--lang", "zh", "--metric", "streak", "--json"], 0, "连续编码", ""),
+            (["tokens", "badge", "--lang", "zh", "--help"], 0, "示例", ""),
+            (["tokens", "badge", "--metric", "bogus", "--lang", "zh"], 2, "", "参数错误："),
+        ]
+        for argv, expected_rc, out_needle, err_needle in cases:
+            with self.subTest(argv=argv, override=""), io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+                with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                        io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                        mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(sys, "stdout", out_stream), \
+                        mock.patch.object(sys, "stderr", err_stream), \
+                        mock.patch.dict(os.environ, {"PYTHONIOENCODING": ""}):
+                    rc = cli.main()
+                    out_stream.flush()
+                    err_stream.flush()
+                    self.assertEqual(expected_rc, rc)
+                    out_text = out_raw.getvalue().decode("utf-8")
+                    err_text = err_raw.getvalue().decode("utf-8")
                     if out_needle:
-                        self.assertIn(out_needle, proc.stdout)
+                        self.assertIn(out_needle, out_text)
                     if err_needle:
-                        self.assertIn(err_needle, proc.stderr)
-                    self.assertNotIn("UnicodeEncodeError", proc.stderr)
+                        self.assertIn(err_needle, err_text)
+                    self.assertEqual("utf-8", out_stream.encoding)
+                    self.assertEqual("utf-8", err_stream.encoding)
+
+        # Explicit PYTHONIOENCODING must be honored (never overridden to UTF-8).
+        with io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+            with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                    io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                    mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(sys, "argv", ["tokens", "badge", "--demo", "--lang", "en", "--metric", "streak"]), \
+                    mock.patch.object(sys, "stdout", out_stream), \
+                    mock.patch.object(sys, "stderr", err_stream), \
+                    mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+                rc = cli.main()
+                out_stream.flush()
+                err_stream.flush()
+                self.assertEqual(0, rc)
+                self.assertEqual("cp1252", out_stream.encoding)
+                self.assertEqual("cp1252", err_stream.encoding)
+                self.assertIn("18d", out_raw.getvalue().decode("cp1252"))
 
     def test_subprocess_cli_dispatch_and_demo(self):
         with tempfile.TemporaryDirectory() as tmp:

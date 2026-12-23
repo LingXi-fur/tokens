@@ -915,22 +915,48 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertEqual(lazy_check.returncode, 0, lazy_check.stderr)
 
     def test_cp1252_zh_help_and_print_config(self):
-        env = self.env.copy()
-        env["PYTHONIOENCODING"] = "cp1252"
-        for argv in (
-            [sys.executable, "-m", "tokens_cli", "mcp", "--help", "--lang", "zh"],
-            [sys.executable, "-m", "tokens_cli", "mcp", "--print-config", "--client", "cursor"],
+        # Default Windows pipe (no PYTHONIOENCODING) switches to UTF-8 so ZH help works.
+        for argv, expect_exit, needle in (
+            (["tokens", "mcp", "--help", "--lang", "zh"], True, "零联网"),
+            (["tokens", "mcp", "--print-config", "--client", "cursor"], False, "mcpServers"),
         ):
-            proc = subprocess.run(
-                argv,
-                env=env,
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
-            self.assertEqual(proc.stderr, b"")
-            self.assertTrue(proc.stdout.strip())
+            with self.subTest(argv=argv, override=""), io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+                with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                        io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                        mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(sys, "stdout", out_stream), \
+                        mock.patch.object(sys, "stderr", err_stream), \
+                        mock.patch.dict(os.environ, {"PYTHONIOENCODING": ""}):
+                    if expect_exit:
+                        with self.assertRaises(SystemExit) as exit_info:
+                            cli.main()
+                        self.assertEqual(0, exit_info.exception.code)
+                    else:
+                        self.assertEqual(0, cli.main())
+                    out_stream.flush()
+                    err_stream.flush()
+                    self.assertEqual("utf-8", out_stream.encoding)
+                    self.assertEqual("utf-8", err_stream.encoding)
+                    self.assertEqual(b"", err_raw.getvalue())
+                    self.assertIn(needle, out_raw.getvalue().decode("utf-8"))
+
+        # Explicit PYTHONIOENCODING must be honored (never overridden to UTF-8).
+        with io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+            with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                    io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                    mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(sys, "argv", ["tokens", "mcp", "--print-config", "--client", "cursor"]), \
+                    mock.patch.object(sys, "stdout", out_stream), \
+                    mock.patch.object(sys, "stderr", err_stream), \
+                    mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+                self.assertEqual(0, cli.main())
+                out_stream.flush()
+                err_stream.flush()
+                self.assertEqual("cp1252", out_stream.encoding)
+                self.assertEqual("cp1252", err_stream.encoding)
+                self.assertEqual(b"", err_raw.getvalue())
+                self.assertIn("mcpServers", out_raw.getvalue().decode("cp1252"))
 
     def test_stdio_end_to_end_subprocess(self):
         requests = [
