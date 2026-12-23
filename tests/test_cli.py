@@ -1053,6 +1053,22 @@ class DigestTests(unittest.TestCase):
 class LineCliTests(unittest.TestCase):
     """Client-side `tokens line` formatting, timeout, error handling, and docs tests."""
 
+    def test_windows_pipes_default_to_utf8_and_honor_explicit_encoding(self):
+        for override in ("", "cp1252"):
+            with self.subTest(override=override), io.BytesIO() as raw:
+                args = ["tokens", "line", "--lang", "en", "--help"]
+                with io.TextIOWrapper(raw, encoding="cp1252") as stream, \
+                        mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(sys, "argv", args), \
+                        mock.patch.object(sys, "stdout", stream), \
+                        mock.patch.object(sys, "stderr", io.StringIO()), \
+                        mock.patch.dict(os.environ, {"PYTHONIOENCODING": override}):
+                    with self.assertRaises(SystemExit) as exit_info:
+                        cli.main()
+                    self.assertEqual(0, exit_info.exception.code)
+                    stream.flush()
+                    self.assertIn("tokens: —", raw.getvalue().decode(override or "utf-8"))
+
     @staticmethod
     def _closed_port():
         import socket

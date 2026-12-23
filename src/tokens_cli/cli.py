@@ -1093,6 +1093,8 @@ def _windows_pipe_encoding():
 
 
 def main(argv=None):
+    if argv is None:
+        _windows_pipe_encoding()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if _is_line_argv(raw_argv):
         from . import line as line_module
@@ -1110,13 +1112,9 @@ def main(argv=None):
         budget_module = globals().get("budget_cli") or __getattr__("budget_cli")
         return budget_module.run_cli(raw_argv)
     if _is_mcp_argv(raw_argv):
-        if argv is None:
-            _windows_pipe_encoding()
         mcp_module = globals().get("mcp_server") or __getattr__("mcp_server")
         return mcp_module.run_cli(raw_argv)
     if _is_diff_argv(raw_argv):
-        if argv is None:
-            _windows_pipe_encoding()
         diff_module = globals().get("diff_cli") or __getattr__("diff_cli")
         return diff_module.run_cli(raw_argv)
     _ensure_cli_imports()
