@@ -191,10 +191,18 @@ function costCatalogFor(model,catalog){
   const prices=catalog.prices;
   if(!prices||typeof prices!=='object'||Array.isArray(prices))return null;
   if(!Object.prototype.hasOwnProperty.call(prices,model.model))return null;
-  return costSanitizeCatalogEntry(prices[model.model]);
+  const ref = costSanitizeCatalogEntry(prices[model.model]);
+  if(ref && ref.tier.startsWith('LiteLLM alias → gemini/') &&
+     (!['gemini','antigravity'].includes(model.source) || !/^(?:gemini\/)?gemini-[A-Za-z0-9._-]+$/.test(model.model)))return null;
+  return ref;
 }
 function costReferenceFor(model){
   if(model.hidden)return null;
+  // https://opencode.ai/zen/v1/models lists this exact offer as free.
+  // Never apply it on name alone or for records from another provider.
+  if(model.source==='opencode' && model.model==='deepseek-v4.1-flash-free' && model.zen_free===true){
+    return {vendor:'opencode',date:'2026-12-23',zenFree:true,rates:['0','0','0','','0']};
+  }
   const canonical=costCanonicalModel(model.model);
   if(!Object.prototype.hasOwnProperty.call(COST_REFERENCE.prices,canonical))return null;
   const reference=COST_REFERENCE.prices[canonical];

@@ -12,6 +12,8 @@ Hard guarantees:
 """
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import gzip
+import io
 import json
 import os
 import re
@@ -298,6 +300,7 @@ def _https_get_json(url, timeout=FETCH_TIMEOUT_SECONDS, max_bytes=MAX_RESPONSE_B
         clean_url,
         headers={
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "User-Agent": "tokens-pricing-catalog",
         },
         method="GET",
@@ -319,7 +322,17 @@ def _https_get_json(url, timeout=FETCH_TIMEOUT_SECONDS, max_bytes=MAX_RESPONSE_B
             if total > max_bytes:
                 raise ValueError("response_too_large")
             chunks.append(chunk)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+        encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    body = b"".join(chunks)
+    if encoding == "gzip":
+        # Bound decoded bytes independently of the transport limit above.
+        with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+            body = stream.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError("response_too_large")
+    elif encoding not in ("", "identity"):
+        raise ValueError("unsupported_encoding")
+    return json.loads(body.decode("utf-8"))
 
 
 def parse_official_catalog(data, fallback_date=None):
@@ -402,6 +415,26 @@ def parse_litellm_catalog(data, fallback_date=None):
         )
         if entry is not None:
             out[model.strip()] = entry
+    # Resolve explicit Gemini aliases only against a directly priced entry.
+    # No suffix guessing, reseller fallback, alias chains or tier flattening.
+    for name, spec in data.items():
+        if not (isinstance(name, str) and re.fullmatch(r"gemini/gemini-[a-zA-Z0-9._-]+", name)
+                and isinstance(spec, dict) and set(spec) == {"alias_of"}):
+            continue
+        target = spec["alias_of"]
+        if not isinstance(target, str) or not re.fullmatch(r"gemini/gemini-[a-zA-Z0-9._-]+", target):
+            continue
+        raw = data.get(target)
+        priced = out.get(target)
+        if (not isinstance(raw, dict) or "alias_of" in raw or not priced
+                or priced["vendor"] != "gemini" or not all(priced["rates"][:2])
+                or any("_above_" in str(k) or "tier" in str(k).lower() for k in raw)):
+            continue
+        alias = dict(priced, rates=list(priced["rates"]), tier=f"LiteLLM alias → {target}")
+        out.setdefault(name, alias)
+        bare = name.split("/", 1)[1]
+        if bare not in data:
+            out.setdefault(bare, dict(alias, rates=list(alias["rates"])))
     return out
 
 

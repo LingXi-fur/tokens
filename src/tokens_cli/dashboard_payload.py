@@ -501,6 +501,11 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
                     "identity": model_registry.get(cost_model, OTHER_MODEL),
                     "hidden": False,
                 }
+                if source == "opencode" and record.get("zen_free") is True:
+                    cost_catalog[catalog_key]["zen_free"] = True
+            # One source/model bucket may mix providers. Require unanimous evidence.
+            if record.get("zen_free") is not True:
+                cost_catalog[catalog_key].pop("zen_free", None)
             cost_parts, cost_uncertain = readers.billing_view(record)
         # 源 reportedTotal 检测读原始 record.get("total")（不经过上面
         # `or 0` 的 legacy 变量，避免 None/False 被吞成合法 0）。

@@ -602,7 +602,8 @@
       return b;
     });
 
-    const hasPricedCost = totalCostScaled > 0n;
+    // A verified free-only window is zero. Unknown usage cannot be called free.
+    const hasPricedCost = totalCostScaled > 0n || (pricedModelCount > 0 && costView.fullEstimate === true);
     const tools = [...toolMap.values()]
       .filter(t => t.tokens > 0 || t.costScaled > 0n)
       .map(t => { t.cost = Number(t.costScaled) / 1e12; return t; })

@@ -6346,6 +6346,7 @@ const COST_TIER_EN = Object.freeze({
   'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
 });
 function costReferenceLabel(ref){
+  if(ref&&ref.zenFree)return costT('OpenCode Zen · 免费档，所有记录均为零费用','OpenCode Zen · Free tier, all recorded charges are zero');
   if(ref&&ref.fromCatalog){
     const label=ref.catalog_label||ref.catalog||'Catalog';
     const parts=[label];
@@ -7622,6 +7623,17 @@ function costFocusRowRate(key){
   const input=document.querySelector(costSelectorForKey('input.cost-rate',key));
   if(input&&!input.disabled)input.focus();
 }
+function costUnmatchedHint(m){
+  if(m.hidden)return '';
+  let reason;
+  if(m.model==='codex-unknown')reason=costT('日志缺少型号，无法核对单价','Missing model ID in the log');
+  else if(['codex-auto-review','gpt-reserve'].includes(m.model))reason=costT('未确认底层型号，请先核对服务记录','Underlying model unconfirmed. Check service records.');
+  else if(/[-:](free|trial)$/i.test(m.model))reason=costT('渠道价待核实，不能仅凭名称算作免费','Verify the provider offer. The name alone cannot confirm a zero rate.');
+  else if(/-preview$/i.test(m.model))reason=costT('预览版需核对历史费率和上下文档位','Check historical preview rates and context tiers.');
+  else if(m.source==='antigravity')reason=costT('未找到这个版本的精确价格，未沿用基础型号单价','No exact variant rate. Base model prices were not applied.');
+  else reason=costT('未找到精确参考价，可按渠道账单填写','No exact reference price. Check your provider bill.');
+  return '<div class="cost-ed-hint cost-ed-unmatched">'+esc(reason)+'</div>';
+}
 function renderCostEditorList(){
   if(!costDraft)return;
   const list=document.getElementById('cost-editor-list');if(!list)return;
@@ -7655,7 +7667,7 @@ function renderCostEditorList(){
       const value=entry.rates[c]||'',invalid=!costParseRate(value).ok;
       return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+costT('待定价','pending')+'"'+disabled+'></label>';
     }).join('');
-    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div><div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
+    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div>'+(!reference&&!hasCustom?costUnmatchedHint(m):'')+'<div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
   }).join(''):'<div class="cost-empty-inline">'+(costEditorQuery.trim()?costT('没有匹配的模型；可清除搜索查看全部。','No matching models; clear search to show all.'):costT('没有可配置的模型。','No configurable models.'))+'</div>';
   renderCostPagerInto(document.getElementById('cost-editor-pager'),costState.editorPage,pageCount,step=>{costState.editorPage=Math.max(0,Math.min(costState.editorPage+step,pageCount-1));renderCostEditorList();},models.length);
 }

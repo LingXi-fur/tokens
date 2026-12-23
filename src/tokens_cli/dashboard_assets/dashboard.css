@@ -856,6 +856,7 @@ body[data-live=prepare] #meta{display:none}
 .cost-rate:focus-visible,.cost-note:focus-visible{outline:2px solid var(--accent-2);outline-offset:1px}
 .cost-rate.invalid{border-color:#e5534b}
 .cost-ed-hint{font-size:11px;color:var(--faint)}
+.cost-ed-unmatched{border-inline-start:2px solid var(--accent);padding:4px 9px;color:var(--muted);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
 .cost-ed-reference{line-height:1.6;overflow-wrap:anywhere;padding:8px 10px;border-radius:8px;background:var(--surface-2)}
 .cost-ed-reference-status{display:block;margin-top:3px}
 /* 头部操作按钮（设置单价 / 导出费用 CSV）与行内恢复官方参考 */
