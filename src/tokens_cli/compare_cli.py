@@ -341,9 +341,13 @@ def _resolve_model_rates(
     builtin_rates: Dict[str, List[Optional[Decimal]]],
     builtin_entries: Dict[str, Dict[str, Any]],
     catalog: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
 ) -> Tuple[Optional[List[Optional[Decimal]]], Optional[str], Optional[str]]:
     """Resolve ``(rates, rate_source, vendor)`` strictly read-only."""
-    from . import pricing_catalog
+    from . import pricing_catalog, pricing_overrides
+
+    if overrides and model in overrides:
+        return overrides[model], pricing_overrides.OVERRIDE_CATALOG_ID, pricing_overrides.OVERRIDE_VENDOR
 
     def _vendor_for(name: str) -> Optional[str]:
         entry = builtin_entries.get(name)
@@ -368,6 +372,8 @@ def _resolve_model_rates(
     # matching pricing_catalog.lookup_catalog_entry's vendor guard.
     bare = pricing_catalog.first_party_bare_name(model)
     if bare:
+        if overrides and bare in overrides:
+            return overrides[bare], pricing_overrides.OVERRIDE_CATALOG_ID, pricing_overrides.OVERRIDE_VENDOR
         prefix = model.partition("/")[0].lower()
         if bare in builtin_rates:
             vendor = _vendor_for(bare)
@@ -388,9 +394,11 @@ def _simulate_model(
     builtin_rates: Dict[str, List[Optional[Decimal]]],
     builtin_entries: Dict[str, Dict[str, Any]],
     catalog: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
 ) -> Dict[str, Any]:
     rates, rate_source, vendor = _resolve_model_rates(
         model, rates_table, builtin_rates, builtin_entries, catalog,
+        overrides=overrides,
     )
     if rates is None or len(rates) != len(PART_NAMES):
         return {
@@ -498,7 +506,7 @@ def build_compare(
     tz_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the structured offline model cost simulation payload."""
-    from . import outcomes, pricing_catalog, readers
+    from . import outcomes, pricing_catalog, pricing_overrides, readers
 
     tz_obj, tz_label = _resolve_tz(tz_name)
     since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
@@ -511,6 +519,7 @@ def build_compare(
     builtin_rates = outcomes._builtin_reference_rates()
     builtin_entries = pricing_catalog.builtin_reference_entries()
     catalog = pricing_catalog.load_catalog()
+    override_rates = pricing_overrides.to_decimal_rates()
 
     parts_acc = [0, 0, 0, 0, 0]
     total_tokens = 0
@@ -614,6 +623,7 @@ def build_compare(
             builtin_rates,
             builtin_entries,
             catalog,
+            overrides=override_rates,
         )
         for name in candidate_models
     ]
