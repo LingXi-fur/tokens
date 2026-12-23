@@ -66,6 +66,7 @@ BROWSER_TESTS = (
     "tests.test_cost_end_to_end.CostEndToEndUiTests",
     "tests.test_i18n_parity.DashboardI18nParityTests",
     "tests.test_dashboard_bento_redesign",
+    "tests.test_bento_share_card",
     "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
     "tests.test_pricing_ui.PricingUiBrowserTests",
 )
