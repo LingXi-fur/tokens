@@ -2231,10 +2231,12 @@ class SetupMcpExtraTests(unittest.TestCase):
         self._assert_mode(pf["backup_path"], 0o600)
         self.assertIn(setup_cli.CODEX_MCP_MARKER_START, _read_exact(cfg))
 
-        # Ambiguous subtable / inline key / duplicate table always refused.
+        # Ambiguous subtable / inline key / inline table / duplicate table always refused.
         for bad in (
             '[mcp_servers.tokens]\ncommand = "a"\n[mcp_servers.tokens.env]\nFOO = "1"\n',
             'mcp_servers.tokens.command = "a"\n',
+            'mcp_servers = { tokens = { command = "custom" } }\n',
+            'mcp_servers = { other = { command = "x" } }\n',
             '[mcp_servers.tokens]\ncommand = "a"\n[mcp_servers.tokens]\ncommand = "b"\n',
             '# >>> tokens mcp-codex >>>\n[mcp_servers.tokens]\ncommand = "tokens"\n',
         ):
@@ -2244,6 +2246,37 @@ class SetupMcpExtraTests(unittest.TestCase):
                 self.assertEqual(1, rc_b)
                 self.assertIn(json.loads(out_b)["state"], ("conflict", "invalid_markers"))
                 self.assertEqual(bad, _read_exact(cfg))
+
+    def test_codex_windows_backslashes_preserved_in_toml(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            tomllib = None
+
+        cases = (
+            (r"C:\Users\demo\tokens.exe", r"C:\Users\demo\tokens.exe", ["mcp"]),
+            (
+                r'"C:\Program Files\tokens\tokens.exe" --flag val',
+                r"C:\Program Files\tokens\tokens.exe",
+                ["--flag", "val", "mcp"],
+            ),
+            (r"\\server\share\tokens.exe", r"\\server\share\tokens.exe", ["mcp"]),
+        )
+        cfg = self.configs["mcp-codex"]
+        for raw_cmd, expected_exec, expected_args in cases:
+            with self.subTest(raw_cmd=raw_cmd):
+                if cfg.exists():
+                    cfg.unlink()
+                rc, out, err = self._run_cli(["setup", "mcp-codex", "--command", raw_cmd, "--json"])
+                self.assertEqual(0, rc, err)
+                self.assertEqual("installed", json.loads(out)["state"])
+                text = _read_exact(cfg)
+                escaped_exec = expected_exec.replace("\\", "\\\\")
+                self.assertIn(f'command = "{escaped_exec}"', text)
+                if tomllib is not None:
+                    parsed = tomllib.loads(text)
+                    self.assertEqual(expected_exec, parsed["mcp_servers"]["tokens"]["command"])
+                    self.assertEqual(expected_args, parsed["mcp_servers"]["tokens"]["args"])
 
     def test_gemini_and_windsurf_install_siblings_conflicts_and_uninstall(self):
         for target, _env, filename, label in self._JSON_TARGETS:

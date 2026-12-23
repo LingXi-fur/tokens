@@ -71,8 +71,9 @@ _TOML_CODEX_MCP_SUB_RE = re.compile(
     r"^\s*\[{1,2}\s*mcp_servers\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[^\]]+)?\s*\]{1,2}\s*(?:#.*)?$"
 )
 _TOML_INLINE_CODEX_MCP_RE = re.compile(
-    r"^\s*mcp_servers\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[A-Za-z0-9_\"'-]+)*\s*="
+    r"^\s*mcp_servers\s*(?:\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[A-Za-z0-9_\"'-]+)*\s*=|=\s*\{)"
 )
+_WINDOWS_PATH_RE = re.compile(r'(?:^|[\s"\'])(?:[A-Za-z]:\\|\\\\[^\\])')
 _TOML_COMMAND_VALUE_RE = re.compile(
     r'^\s*command\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$'
 )
@@ -1048,11 +1049,25 @@ def _format_shell_array_items(command):
     return " ".join(shlex.quote(part) for part in parts)
 
 
+def _split_codex_mcp_command(cleaned):
+    """Split a Codex MCP command string, preserving Windows path backslashes."""
+    if _WINDOWS_PATH_RE.search(cleaned):
+        raw_parts = shlex.split(cleaned, posix=False)
+        parts = []
+        for token in raw_parts:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+                parts.append(token[1:-1])
+            else:
+                parts.append(token)
+        return parts
+    return shlex.split(cleaned, posix=True)
+
+
 def validate_codex_mcp_command(command):
     """Validate --command for safe embedding in Codex TOML ``[mcp_servers.tokens]``."""
     cleaned = validate_command(command)
     try:
-        parts = shlex.split(cleaned, posix=True)
+        parts = _split_codex_mcp_command(cleaned)
     except ValueError:
         raise ValueError("unsafe_shell_command:quotes") from None
     if not parts:
@@ -1268,7 +1283,7 @@ def render_starship_block(command=DEFAULT_LINE_COMMAND):
 def render_codex_mcp_block(command=DEFAULT_MCP_COMMAND):
     """Render the delimited Codex [mcp_servers.tokens] TOML block (LF lines)."""
     cleaned = validate_codex_mcp_command(command)
-    parts = shlex.split(cleaned, posix=True)
+    parts = _split_codex_mcp_command(cleaned)
     cmd_exec = parts[0]
     args = parts[1:] + list(MCP_ARGS)
     escaped_exec = _escape_toml_string(cmd_exec)
