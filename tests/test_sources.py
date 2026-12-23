@@ -28,6 +28,7 @@ class AutoSourceTests(unittest.TestCase):
         self.cline = self.root / "cline"
         self.roo = self.root / "roo"
         self.pi = self.root / "pi" / "sessions"
+        self.qwen = self.root / "qwen" / "tmp"
         self.patches = [
             mock.patch.object(config, "CLAUDE_PROJECTS", str(self.claude)),
             mock.patch.object(config, "GEMINI_TMP", str(self.gemini)),
@@ -37,6 +38,7 @@ class AutoSourceTests(unittest.TestCase):
             mock.patch.object(config, "OPENCODE_DB", str(self.opencode)),
             mock.patch.object(config, "CLINE_DIRS", (str(self.cline), str(self.roo))),
             mock.patch.object(config, "PI_SESSIONS_DIR", str(self.pi)),
+            mock.patch.object(config, "QWEN_TMP_DIR", str(self.qwen)),
             mock.patch.object(antigravity_usage, "ROOT", str(self.antigravity)),
             mock.patch.object(antigravity_usage, "CLI_ROOT", str(self.antigravity_cli)),
             mock.patch.dict(os.environ, {
@@ -48,6 +50,8 @@ class AutoSourceTests(unittest.TestCase):
                 "TOKENS_ANTIGRAVITY_DIR": "",
                 "TOKENS_CLINE_DIR": "",
                 "PI_CODING_AGENT_DIR": "",
+                "TOKENS_QWEN_DIR": "",
+                "QWEN_HOME": "",
             }),
         ]
         for patcher in self.patches:
@@ -62,17 +66,18 @@ class AutoSourceTests(unittest.TestCase):
         self.codex.mkdir()
         detected, skipped = sources.detect()
         self.assertEqual(["codex"], [source.name for source in detected])
-        self.assertEqual({"claude", "gemini", "opencode", "antigravity", "cline", "pi"},
+        self.assertEqual({"claude", "gemini", "opencode", "antigravity", "cline", "pi", "qwen"},
                          {row["name"] for row in skipped})
 
     def test_all_four_present_detects_all(self):
         for directory in (self.claude, self.gemini, self.codex, self.antigravity, self.cline):
             directory.mkdir()
         self.pi.mkdir(parents=True)
+        self.qwen.mkdir(parents=True)
         self.opencode.parent.mkdir()
         self.opencode.write_bytes(b"")
         detected, skipped = sources.detect()
-        self.assertEqual(["claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi"],
+        self.assertEqual(["claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen"],
                          [source.name for source in detected])
         self.assertEqual([], skipped)
 
@@ -269,7 +274,7 @@ class AutoSourceTests(unittest.TestCase):
         (self.codex / "rollout-a.jsonl").write_text("{}\n", encoding="utf-8")
         report = doctor.collect(sources=["codex"])
         rows = {row["source"]: row for row in report["discovery"]}
-        self.assertEqual({"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi"}, set(rows))
+        self.assertEqual({"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen"}, set(rows))
         self.assertTrue(rows["codex"]["exists"])
         self.assertEqual(1, rows["codex"]["files"])
         self.assertFalse(rows["claude"]["exists"])

@@ -61,6 +61,7 @@ _SOURCE_LABELS = {
     "antigravity": "Antigravity",
     "cline": "Cline",
     "pi": "Pi",
+    "qwen": "Qwen Code",
 }
 
 _WEEKDAYS = {
