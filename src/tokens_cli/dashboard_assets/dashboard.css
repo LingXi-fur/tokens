@@ -1545,7 +1545,7 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .bento-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px;align-items:stretch}
 
 /* Bento Card Surface (Spec 1.2) */
-.bento-card{background:var(--bg-surface);border-radius:var(--radius-card);padding:24px;box-shadow:var(--card-top-highlight);border:none}
+.bento-card{position:relative;background:var(--bg-surface);border-radius:var(--radius-card);padding:24px;box-shadow:var(--card-top-highlight);border:none}
 .bento-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
 .bento-card-title{font-size:17px;font-weight:600;line-height:1.3;letter-spacing:-.01em;color:var(--text-primary);margin:0}
 .bento-card-sub{font-size:13px;line-height:1.4;color:var(--text-secondary);margin:2px 0 0}
@@ -1656,11 +1656,13 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .storage-seg:focus-visible{outline:2px solid var(--accent);outline-offset:2px;z-index:2}
 
 .storage-legend{display:flex;flex-direction:column;gap:4px}
-.tool-row{display:grid;grid-template-columns:24px minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:7px 8px;margin:0 -8px;border-radius:10px;border:none;background:transparent;color:inherit;font-family:var(--font-sans);text-align:left;cursor:pointer;transition:transform var(--spring-press-duration) var(--spring-press-ease),background 140ms ease}
+.tool-row{display:grid;grid-template-columns:24px minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:7px 8px;margin:0 -8px;border-radius:10px;border:none;background:transparent;color:inherit;font-family:var(--font-sans);text-align:left;cursor:pointer;transition:transform var(--spring-press-duration) var(--spring-press-ease),background 140ms ease,opacity 160ms ease}
 .tool-row:hover{background:var(--bg-surface-alt)}
 .tool-row:active{transform:scale(.985)}
 .tool-row[aria-pressed="true"]{background:var(--accent-tint)}
 .tool-row.is-dim{opacity:.52}
+.storage-seg.is-dimmed,.tool-row.is-dimmed{opacity:.44}
+[data-tk-glass-hover-tool] .storage-seg:not(.is-dimmed),[data-tk-glass-hover-tool] .tool-row:not(.is-dimmed){opacity:1}
 
 .tool-badge{width:24px;height:24px;border-radius:7px;background:var(--bg-surface-alt);color:var(--text-primary);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .tool-badge svg{width:14px;height:14px}
@@ -1706,12 +1708,18 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 .ring-tile[aria-pressed="true"]{box-shadow:inset 0 0 0 1.5px var(--accent)}
 .ring-tile.is-stale .ring-title,.ring-tile.is-stale .ring-metrics{color:var(--text-secondary)}
 .ring-svg-wrap{position:relative;width:104px;height:104px;display:grid;place-items:center}
-.ring-svg{width:104px;height:104px;transform:rotate(-90deg)}
+.ring-svg{width:104px;height:104px;transform:rotate(-90deg);overflow:visible}
 .ring-track{fill:none;stroke:var(--bg-surface)}
 :root[data-theme="light"] .ring-track{stroke:var(--ring-track)}
 .ring-arc{fill:none;stroke-linecap:round;transition:stroke-dashoffset 780ms cubic-bezier(.22,1,.36,1)}
+.ring-arc.is-zero{stroke-opacity:0}
 .ring-arc.is-estimated{stroke-linecap:butt;opacity:.88}
 .ring-arc.is-stale{opacity:.52}
+.ring-arc-sheen{fill:none;stroke-linecap:round;pointer-events:none;transition:stroke-dashoffset 780ms cubic-bezier(.22,1,.36,1)}
+.ring-arc.is-luminous[data-ring-tone="accent"]{filter:drop-shadow(0 0 6px var(--tk-glass-ring-glow-accent))}
+.ring-arc.is-luminous[data-ring-tone="inner"]{filter:drop-shadow(0 0 5px var(--tk-glass-ring-glow-inner))}
+.ring-arc.is-luminous[data-ring-tone="warn"]{filter:drop-shadow(0 0 7px var(--tk-glass-ring-glow-warn))}
+.ring-arc.is-luminous[data-ring-tone="error"]{filter:drop-shadow(0 0 7px var(--tk-glass-ring-glow-error))}
 .ring-center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none}
 .ring-pct{font-family:var(--font-display);font-size:20px;font-weight:700;line-height:1.1;letter-spacing:-.02em;color:var(--text-primary)}
 .ring-tile.is-stale .ring-pct,.ring-tile.is-nosignal .ring-pct{color:var(--text-secondary)}
@@ -2005,6 +2013,20 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-glass-accent-soft:rgba(0,102,204,.14);
   --tk-cmdk-scrim:rgba(16,16,22,.24);
   --tk-glass-sheen:rgba(255,255,255,.42);
+  --tk-glass-edge-glow:rgba(0,102,204,.82);
+  --tk-glass-edge-op:.12;
+  --tk-glass-ring-accent-start:#3898FF;
+  --tk-glass-ring-accent-end:#0066CC;
+  --tk-glass-ring-inner-start:#22B8CF;
+  --tk-glass-ring-inner-end:#0E7490;
+  --tk-glass-ring-warn-start:#D97706;
+  --tk-glass-ring-warn-end:#A84A00;
+  --tk-glass-ring-error-start:#E02424;
+  --tk-glass-ring-error-end:#C91224;
+  --tk-glass-ring-glow-accent:rgba(0,102,204,.22);
+  --tk-glass-ring-glow-inner:rgba(14,116,144,.20);
+  --tk-glass-ring-glow-warn:rgba(168,74,0,.22);
+  --tk-glass-ring-glow-error:rgba(201,18,36,.20);
 }
 @media (prefers-color-scheme:dark){
   :root:not([data-theme=light]){
@@ -2018,6 +2040,20 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
     --tk-glass-accent-soft:rgba(10,132,255,.22);
     --tk-cmdk-scrim:rgba(0,0,0,.48);
     --tk-glass-sheen:rgba(255,255,255,.20);
+    --tk-glass-edge-glow:rgba(218,236,255,.95);
+    --tk-glass-edge-op:.18;
+    --tk-glass-ring-accent-start:#5AC8FA;
+    --tk-glass-ring-accent-end:#0A84FF;
+    --tk-glass-ring-inner-start:#8EE8FF;
+    --tk-glass-ring-inner-end:#64D2FF;
+    --tk-glass-ring-warn-start:#FFD60A;
+    --tk-glass-ring-warn-end:#FF9F0A;
+    --tk-glass-ring-error-start:#FF6961;
+    --tk-glass-ring-error-end:#FF453A;
+    --tk-glass-ring-glow-accent:rgba(10,132,255,.38);
+    --tk-glass-ring-glow-inner:rgba(100,210,255,.32);
+    --tk-glass-ring-glow-warn:rgba(255,159,10,.40);
+    --tk-glass-ring-glow-error:rgba(255,69,58,.38);
   }
 }
 :root[data-theme=dark]{
@@ -2031,6 +2067,20 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-glass-accent-soft:rgba(10,132,255,.22);
   --tk-cmdk-scrim:rgba(0,0,0,.48);
   --tk-glass-sheen:rgba(255,255,255,.20);
+  --tk-glass-edge-glow:rgba(218,236,255,.95);
+  --tk-glass-edge-op:.18;
+  --tk-glass-ring-accent-start:#5AC8FA;
+  --tk-glass-ring-accent-end:#0A84FF;
+  --tk-glass-ring-inner-start:#8EE8FF;
+  --tk-glass-ring-inner-end:#64D2FF;
+  --tk-glass-ring-warn-start:#FFD60A;
+  --tk-glass-ring-warn-end:#FF9F0A;
+  --tk-glass-ring-error-start:#FF6961;
+  --tk-glass-ring-error-end:#FF453A;
+  --tk-glass-ring-glow-accent:rgba(10,132,255,.38);
+  --tk-glass-ring-glow-inner:rgba(100,210,255,.32);
+  --tk-glass-ring-glow-warn:rgba(255,159,10,.40);
+  --tk-glass-ring-glow-error:rgba(255,69,58,.38);
 }
 
 /* Header subtle Command Palette trigger pill (inside .brand so .topbar-controls stays 3) */
@@ -2237,11 +2287,26 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   .bento-share-skin-seg button{min-height:36px;padding:0 9px;font-size:12px}
 }
 
+/* 5. #151 Restrained Pointer Specular Edge Highlight on Hero & Bento Cards */
+.bento-card::before{
+  content:"";position:absolute;inset:0;padding:1px;border-radius:inherit;pointer-events:none;z-index:1;
+  background:radial-gradient(280px circle at var(--tk-glass-mx,50%) var(--tk-glass-my,50%),var(--tk-glass-edge-glow),transparent 62%);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;mask-composite:exclude;
+  opacity:0;
+  transition:opacity 240ms cubic-bezier(.22,1,.36,1);
+}
+.bento-card.tk-glass-lit::before{opacity:var(--tk-glass-edge-op)}
+:root[data-motion="off"] .bento-card::before{display:none!important}
+@media (hover:none),(pointer:coarse){
+  .bento-card::before{display:none!important}
+}
+
 /* Reduced motion & reduced transparency graceful fallbacks */
 @media (prefers-reduced-motion:reduce){
-  .bento-glass-dock,.tk-cmdk-modal,.tk-cmdk-sheet,.bento-share-preview,.bento-cmdk-pill{transition:none!important}
+  .bento-glass-dock,.tk-cmdk-modal,.tk-cmdk-sheet,.bento-share-preview,.bento-cmdk-pill,.ring-arc,.ring-arc-sheen,.storage-seg,.tool-row{transition:none!important}
   .bento-share-preview{transform:none!important}
-  .bento-share-sheen,.bento-hero-card.tk-border-beam::after{display:none!important}
+  .bento-share-sheen,.bento-hero-card.tk-border-beam::after,.bento-card::before{display:none!important}
   .tk-kpi-roll{animation:none!important}
 }
 @media (prefers-reduced-transparency:reduce),(forced-colors:active){

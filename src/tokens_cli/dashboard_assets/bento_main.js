@@ -1323,10 +1323,12 @@
     }
 
     if (!tools.length) {
+      clearToolHoverFocus();
       bar.innerHTML = '';
       legend.innerHTML = `<div class="bento-empty">${en ? 'No tool usage in this range' : '该时间范围内暂无工具用量'}</div>`;
       return;
     }
+    clearToolHoverFocus();
 
     bar.innerHTML = tools.map((tr, i) => {
       const val = useCost ? tr.cost : tr.tokens;
@@ -1360,16 +1362,52 @@
     const bindItem = btn => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.tool;
+        clearToolHoverFocus();
         bentoState.toolFilter = bentoState.toolFilter === id ? null : id;
         bentoState.hoverIdx = null;
         bentoState.lockedIdx = null;
         renderBentoAll(false);
       });
-      btn.addEventListener('pointerenter', () => highlightModelSource(btn.dataset.tool));
-      btn.addEventListener('pointerleave', () => highlightModelSource(null));
+      btn.addEventListener('pointerenter', () => {
+        toolHoverState.hovered = btn.dataset.tool || null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('pointerleave', () => {
+        if (toolHoverState.hovered === btn.dataset.tool) toolHoverState.hovered = null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('focus', () => {
+        toolHoverState.focused = btn.dataset.tool || null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('blur', () => {
+        if (toolHoverState.focused === btn.dataset.tool) toolHoverState.focused = null;
+        applyToolHoverFocus();
+      });
     };
     bar.querySelectorAll('.storage-seg').forEach(bindItem);
     legend.querySelectorAll('.tool-row').forEach(bindItem);
+  }
+
+  const toolHoverState = { hovered: null, focused: null };
+
+  function clearToolHoverFocus() {
+    toolHoverState.hovered = null;
+    toolHoverState.focused = null;
+    applyToolHoverFocus();
+  }
+
+  function applyToolHoverFocus() {
+    const active = toolHoverState.hovered || toolHoverState.focused || null;
+    const card = document.querySelector('.bento-tools-card');
+    if (card) {
+      if (active) card.setAttribute('data-tk-glass-hover-tool', active);
+      else card.removeAttribute('data-tk-glass-hover-tool');
+    }
+    document.querySelectorAll('#bento-storage-bar .storage-seg, #bento-storage-legend .tool-row').forEach(el => {
+      el.classList.toggle('is-dimmed', !!active && el.dataset.tool !== active);
+    });
+    highlightModelSource(active);
   }
 
   function highlightModelSource(src) {
@@ -1592,13 +1630,25 @@
     return defaultColor;
   }
 
+  function resolveQuotaArcTone(win, defaultColor) {
+    if (win.ringState === 'stale') return 'stale';
+    const pct = Math.max(0, Math.min(100, win.pct));
+    if (pct >= 100) return 'error';
+    if (pct >= 80) return 'warn';
+    return defaultColor === 'var(--accent-ring-inner)' ? 'inner' : 'accent';
+  }
+
   function renderQuotaArcSvg(win, radius, strokeWidth, color, maskId, animateFirst) {
     const circ = 2 * Math.PI * radius;
     const pct = Math.max(0, Math.min(100, win.pct));
     const offset = circ * (1 - pct / 100);
     const isEst = win.ringState === 'estimated';
     const isStale = win.ringState === 'stale';
-    const arcCls = isEst ? 'ring-arc is-estimated' : (isStale ? 'ring-arc is-stale' : 'ring-arc');
+    const tone = resolveQuotaArcTone(win, color);
+    const isLuminous = !isEst && !isStale && pct > 0;
+    const arcCls = isEst
+      ? 'ring-arc is-estimated'
+      : (isStale ? 'ring-arc is-stale' : (isLuminous ? 'ring-arc is-luminous' : 'ring-arc is-zero'));
 
     if (isEst) {
       return `
@@ -1615,12 +1665,39 @@
           stroke-dasharray="6 3.5" opacity="0.88" mask="url(#${maskId})"/>
       `;
     }
+    if (!isLuminous) {
+      return `
+        <circle cx="52" cy="52" r="${radius}" stroke="${color}" stroke-width="${strokeWidth}"
+          stroke-dasharray="${circ.toFixed(2)}"
+          stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+          data-target-offset="${offset.toFixed(2)}"
+          data-ring-tone="${tone}"
+          class="${arcCls}"/>
+      `;
+    }
+    const gradId = `${maskId}-grad`;
+    const cStart = `var(--tk-glass-ring-${tone}-start)`;
+    const cEnd = `var(--tk-glass-ring-${tone}-end)`;
+    const arcPath = `M ${52 + radius} 52 A ${radius} ${radius} 0 1 1 ${52 - radius} 52 A ${radius} ${radius} 0 1 1 ${52 + radius} 52`;
     return `
+      <defs>
+        <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" style="stop-color:${cStart}"/>
+          <stop offset="100%" style="stop-color:${cEnd}"/>
+        </linearGradient>
+      </defs>
       <circle cx="52" cy="52" r="${radius}" stroke="${color}" stroke-width="${strokeWidth}"
         stroke-dasharray="${circ.toFixed(2)}"
         stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
         data-target-offset="${offset.toFixed(2)}"
+        data-ring-tone="${tone}"
         class="${arcCls}"/>
+      <path d="${arcPath}" stroke="url(#${gradId})" stroke-width="${strokeWidth}"
+        stroke-dasharray="${circ.toFixed(2)}"
+        stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+        data-target-offset="${offset.toFixed(2)}"
+        data-ring-tone="${tone}"
+        class="ring-arc-sheen" aria-hidden="true"/>
     `;
   }
 
@@ -3803,6 +3880,71 @@
     },
     render(instant) { renderBentoAll(!!instant); },
   };
+
+  // #151 Restrained Pointer Specular Edge Highlight (rAF-throttled, single delegated listener)
+  (function initCardSpecularEdge() {
+    const root = document.getElementById('bento-view');
+    if (!root) return;
+    const finePointerMQ = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(hover: hover) and (pointer: fine)')
+      : null;
+    let rafId = 0;
+    let pending = null;
+    let activeCard = null;
+
+    function clearLit() {
+      if (activeCard) {
+        activeCard.classList.remove('tk-glass-lit');
+        activeCard = null;
+      }
+    }
+
+    function allowSpecular() {
+      return !isReducedMotion() && (!finePointerMQ || finePointerMQ.matches);
+    }
+
+    root.addEventListener('pointermove', e => {
+      if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+      if (!allowSpecular()) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        pending = null;
+        clearLit();
+        return;
+      }
+      const card = e.target && typeof e.target.closest === 'function' ? e.target.closest('.bento-card') : null;
+      pending = { card, clientX: e.clientX, clientY: e.clientY };
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const job = pending;
+        pending = null;
+        if (!job || !job.card || !allowSpecular()) {
+          clearLit();
+          return;
+        }
+        if (activeCard && activeCard !== job.card) activeCard.classList.remove('tk-glass-lit');
+        const rect = job.card.getBoundingClientRect();
+        const x = job.clientX - rect.left;
+        const y = job.clientY - rect.top;
+        job.card.style.setProperty('--tk-glass-mx', `${x.toFixed(1)}px`);
+        job.card.style.setProperty('--tk-glass-my', `${y.toFixed(1)}px`);
+        job.card.classList.add('tk-glass-lit');
+        activeCard = job.card;
+      });
+    }, { passive: true });
+
+    root.addEventListener('pointerleave', () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      pending = null;
+      clearLit();
+    }, { passive: true });
+
+    root.addEventListener('pointercancel', () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      pending = null;
+      clearLit();
+    }, { passive: true });
+  })();
 
   // Initial render
   renderBentoAll(true);
