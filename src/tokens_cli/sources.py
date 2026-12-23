@@ -84,6 +84,14 @@ SOURCES = (
         docs_path="~/.gemini/antigravity",
         size_exempt=True, strict_discovery=False, sqlite_wal=True,
     ),
+    Source(
+        name="cline", label="Cline",
+        root=lambda: _cline_root(), root_kind="dir",
+        files_name="cline_files", parse_name="cline_parse",
+        billing_keys_name="_CLINE_BILLING_KEYS", billing_name="_cline_billing",
+        docs_path="~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
+        quota_supported=False, size_exempt=False, strict_discovery=False,
+    ),
 )
 
 
@@ -95,6 +103,16 @@ def _antigravity_root():
 def _antigravity_roots():
     from . import antigravity_usage
     return antigravity_usage._get_roots()
+
+
+def _cline_root():
+    from . import cline_usage
+    return cline_usage._get_root()
+
+
+def _cline_roots():
+    from . import cline_usage
+    return cline_usage._get_roots()
 
 
 BY_NAME = {source.name: source for source in SOURCES}
@@ -153,6 +171,27 @@ def display_path(source, env=None, platform=None):
             f"{pathmod.join(home_token, '.gemini', 'antigravity')} / "
             f"{pathmod.join(home_token, '.gemini', 'antigravity-cli')}"
         )
+    if name == "cline":
+        override = env_map.get("TOKENS_CLINE_DIR")
+        if override:
+            sep = ";" if is_win else ":"
+            entries = [norm(part.strip()) for part in override.split(sep) if part.strip()]
+            if entries:
+                return " / ".join(entries)
+        if is_win:
+            appdata = env_map.get("APPDATA") or pathmod.join(home_token, "AppData", "Roaming")
+            base = pathmod.join(appdata, "Code", "User", "globalStorage")
+        elif plat == "darwin":
+            base = pathmod.join(
+                home_token, "Library", "Application Support", "Code", "User", "globalStorage"
+            )
+        else:
+            xdg = env_map.get("XDG_CONFIG_HOME") or pathmod.join(home_token, ".config")
+            base = pathmod.join(xdg, "Code", "User", "globalStorage")
+        return (
+            f"{norm(pathmod.join(base, 'saoudrizwan.claude-dev', 'tasks'))} / "
+            f"{norm(pathmod.join(base, 'rooveterinaryinc.roo-cline', 'tasks'))}"
+        )
     return source.docs_path if isinstance(source, Source) else name
 
 
@@ -161,13 +200,16 @@ def source_roots(source):
 
     Codex stores live and archived rollouts in sibling directories; Antigravity
     stores App/IDE and CLI (``agy``) conversations in sibling directories
-    unless ``TOKENS_ANTIGRAVITY_DIR`` pins one root. Either directory existing
-    and readable is enough to detect the source.
+    unless ``TOKENS_ANTIGRAVITY_DIR`` pins one root; Cline scans both Cline and
+    Roo Code VS Code globalStorage ``tasks`` directories unless
+    ``TOKENS_CLINE_DIR`` overrides them. Any readable root detects the source.
     """
     if source.name == "codex":
         return (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
     if source.name == "antigravity":
         return _antigravity_roots()
+    if source.name == "cline":
+        return _cline_roots()
     return (source.root(),)
 
 

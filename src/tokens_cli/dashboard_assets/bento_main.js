@@ -1918,6 +1918,30 @@
     setText('pop-deep-label', '深度分析与数据体检', 'Deep Analysis');
     setText('pop-deep-sub', '归因 · 热力图 · 项目 · ATB 任务', 'Attribution · Heatmap · Projects · ATB');
     setText('pop-deep-btn', '打开', 'Open');
+    setText('bento-share-btn-label', '分享卡片', 'Share card');
+    setText('bento-share-title', '分享匿名卡片', 'Share anonymous card');
+    setText('bento-share-sub', '纯本地生成 PNG，不含项目路径、会话标题或备注', 'Generated locally as PNG — no project paths, session titles, or notes');
+    setText('bento-share-copy', '复制图片', 'Copy PNG');
+    setText('bento-share-download', '保存 PNG', 'Download PNG');
+
+    const shareBtn = document.getElementById('bento-share-btn');
+    if (shareBtn) {
+      const shareAria = en ? 'Share anonymized PNG summary card' : '分享匿名 PNG 卡片';
+      shareBtn.setAttribute('aria-label', shareAria);
+      shareBtn.setAttribute('title', shareAria);
+    }
+    const shareThemeSeg = document.getElementById('bento-share-theme-seg');
+    if (shareThemeSeg) {
+      shareThemeSeg.setAttribute('aria-label', en ? 'Card theme' : '卡片外观');
+      const dBtn = shareThemeSeg.querySelector('[data-share-theme="dark"]');
+      const lBtn = shareThemeSeg.querySelector('[data-share-theme="light"]');
+      if (dBtn) dBtn.textContent = en ? 'Dark' : '深色';
+      if (lBtn) lBtn.textContent = en ? 'Light' : '浅色';
+    }
+    const shareClose = document.getElementById('bento-share-close');
+    if (shareClose) shareClose.setAttribute('aria-label', en ? 'Close share card dialog' : '关闭分享卡片弹窗');
+    const shareCanvas = document.getElementById('bento-share-canvas');
+    if (shareCanvas) shareCanvas.setAttribute('aria-label', en ? 'Anonymized usage share card preview' : '匿名用量分享卡片预览');
 
     const inactiveSw = document.getElementById('bento-inactive-switch');
     if (inactiveSw) inactiveSw.setAttribute('aria-label', en ? 'Show inactive tools (no 7d usage)' : '显示近 7 天无用量工具');
@@ -1964,6 +1988,7 @@
     renderBentoModels();
     // Discovery is independent of the visible metric, selected day and tool filter.
     if (DATA.cost?.schema === 1) window.__pricingUi?.maybeAutoSync(allToolsAgg.pendingModelCount);
+    if (shareModalIsOpen()) renderBentoShareModalPreview();
   }
 
   /* ---- Interactive Event Bindings ---- */
@@ -2251,10 +2276,776 @@
     drawBentoChart();
   }, { passive: true });
 
+  // ---- #134 Shareable Anonymized PNG Card (100% client-side Canvas 2D, zero network) ----
+  const SHARE_CARD_W = 1200;
+  const SHARE_CARD_H = 630;
+  const SHARE_CARD_SCALE = 2;
+  const SHARE_MAX_SPARK_DAYS = 30;
+  const SHARE_MAX_TOOLS = 4;
+  const SHARE_MAX_MODELS = 4;
+  const SHARE_FOOTER_REPO = 'github.com/LingXi-fur/tokens';
+  const SHARE_FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", "Microsoft YaHei", sans-serif';
+
+  const SHARE_THEMES = {
+    dark: {
+      canvas: '#000000',
+      card: '#1C1C1E',
+      pill: '#2C2C2E',
+      track: '#2C2C2E',
+      hairline: 'rgba(255,255,255,0.08)',
+      textPrimary: '#F5F5F7',
+      textSecondary: '#98989D',
+      textTertiary: '#6E6E73',
+      textOnAccent: '#F5F5F7',
+      accent: '#0A84FF',
+      savings: '#30D158',
+      savingsBg: 'rgba(48,209,88,0.14)',
+      savingsBorder: 'rgba(48,209,88,0.28)',
+      sparkBar: 'rgba(10,132,255,0.42)',
+      sparkPeak: 'rgba(10,132,255,0.95)',
+      sparkZero: '#2C2C2E',
+      series: ['#0A84FF', '#8E8E93', '#636366', '#48484A', '#3A3A3C'],
+    },
+    light: {
+      canvas: '#E8E8ED',
+      card: '#F6F6F8',
+      pill: '#E2E2E8',
+      track: '#E2E2E8',
+      hairline: 'rgba(0,0,0,0.08)',
+      textPrimary: '#1D1D1F',
+      textSecondary: '#5A5A5F',
+      textTertiary: '#6E6E73',
+      textOnAccent: '#F6F6F8',
+      accent: '#0066CC',
+      savings: '#1D7E36',
+      savingsBg: 'rgba(29,126,54,0.10)',
+      savingsBorder: 'rgba(29,126,54,0.24)',
+      sparkBar: 'rgba(0,102,204,0.38)',
+      sparkPeak: 'rgba(0,102,204,0.92)',
+      sparkZero: '#D8D8DF',
+      series: ['#0066CC', '#6E6E73', '#8E8E93', '#AEAEB2', '#C7C7CC'],
+    },
+  };
+
+  let shareCardTheme = 'dark';
+  let shareLastFocus = null;
+
+  function shareCleanLabel(value, maxWidth) {
+    const cleaned = Array.from(String(value || ''))
+      .filter(ch => ch >= ' ' && ch !== '\x7f')
+      .join('')
+      .trim();
+    if (!cleaned) return 'unknown';
+    let width = 0;
+    let out = '';
+    for (const ch of cleaned) {
+      const code = ch.codePointAt(0) || 0;
+      const w = (code >= 0x2E80 && code <= 0x9FFF) || (code >= 0xF900 && code <= 0xFAFF) || (code >= 0xFF00 && code <= 0xFFEF) ? 1.8 : 1.0;
+      if (width + w > maxWidth) {
+        out += '…';
+        break;
+      }
+      out += ch;
+      width += w;
+    }
+    return out;
+  }
+
+  function shareFmtMoney(amount) {
+    const num = Number(amount) || 0;
+    return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  function shareFmtTokens(value) {
+    const v = Math.max(0, Math.round(Number(value) || 0));
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+    if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+    return String(v);
+  }
+
+  function shareFmtPct(ratio) {
+    const pct = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
+    if (pct > 0 && pct < 1) return '<1%';
+    return Math.round(pct) + '%';
+  }
+
+  function shareRangeLabel(rangeKey, days, en) {
+    if (rangeKey === 'today') return en ? 'Today' : '今日';
+    if (rangeKey === '7d') return en ? '7D' : '7 天';
+    if (rangeKey === '30d') return en ? '30D' : '30 天';
+    if (rangeKey === 'all') return en ? 'All' : '全部';
+    return en ? `${days}d` : `${days} 天`;
+  }
+
+  function shareModalIsOpen() {
+    const modal = document.getElementById('bento-share-modal');
+    return !!(modal && modal.classList.contains('open'));
+  }
+
+  function buildBentoShareCardData() {
+    if (!currentAgg) computeBentoViews();
+    const agg = currentAgg || {
+      daily: [], tools: [], models: [], tokens: 0, calls: 0,
+      cacheRead: 0, cost: 0, savedScaled: 0n, hasPricedCost: false,
+    };
+    const en = isEn();
+    const currency = (typeof costPrices !== 'undefined' && costPrices && costPrices.currency === 'CNY') ? 'CNY' : 'USD';
+    const curSym = currency === 'CNY' ? '¥' : '$';
+    const isDemo = typeof IS_DEMO !== 'undefined' && !!IS_DEMO;
+    const allDays = Array.isArray(agg.daily) ? agg.daily : [];
+    const fallbackDay = anchorDay() || '';
+    const since = allDays.length ? String(allDays[0].date) : fallbackDay;
+    const until = allDays.length ? String(allDays[allDays.length - 1].date) : fallbackDay;
+    let periodDays = allDays.length || 1;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(since) && /^\d{4}-\d{2}-\d{2}$/.test(until) && since <= until) {
+      const sMs = Date.parse(since + 'T00:00:00Z');
+      const uMs = Date.parse(until + 'T00:00:00Z');
+      periodDays = Math.max(1, Math.round((uMs - sMs) / 86400000) + 1);
+    }
+
+    const sparkSlice = allDays.slice(-SHARE_MAX_SPARK_DAYS).map(d => ({
+      date: String(d.date),
+      tokens: Math.max(0, Math.round(Number(d.tokens) || 0)),
+    }));
+
+    const hasPricing = !!agg.hasPricedCost && (Number(agg.cost) || 0) > 0;
+    const totalTokens = Math.max(0, Math.round(Number(agg.tokens) || 0));
+    const totalCalls = Math.max(0, Math.round(Number(agg.calls) || 0));
+    const totalCost = hasPricing ? Math.max(0, Number(agg.cost) || 0) : 0;
+    const cacheRead = Math.max(0, Math.round(Number(agg.cacheRead) || 0));
+    const cacheReadShare = totalTokens > 0 ? Math.min(1, cacheRead / totalTokens) : 0;
+    const cacheSavings = hasPricing ? Math.max(0, Number(agg.savedScaled || 0n) / 1e12) : 0;
+
+    let unpricedTokens = 0;
+    (agg.models || []).forEach(m => {
+      if (!m.priced) unpricedTokens += Math.max(0, Math.round(Number(m.tokens) || 0));
+    });
+    const unpricedShare = totalTokens > 0 ? Math.min(1, unpricedTokens / totalTokens) : 0;
+
+    const totalMetric = hasPricing ? totalCost : totalTokens;
+    const rawTools = (agg.tools || []).map(t => {
+      const val = hasPricing ? Math.max(0, Number(t.cost) || 0) : Math.max(0, Math.round(Number(t.tokens) || 0));
+      const share = totalMetric > 0 ? Math.max(0, Math.min(1, val / totalMetric)) : 0;
+      return {
+        id: String(t.id || 'unknown'),
+        label: shareCleanLabel(sourceLabel(t.id), 18),
+        value: val,
+        tokens: Math.max(0, Math.round(Number(t.tokens) || 0)),
+        share,
+      };
+    });
+    rawTools.sort((a, b) => (b.value - a.value) || (b.tokens - a.tokens) || a.id.localeCompare(b.id));
+
+    let tools;
+    if (rawTools.length <= SHARE_MAX_TOOLS) {
+      tools = rawTools;
+    } else {
+      const head = rawTools.slice(0, SHARE_MAX_TOOLS);
+      const tail = rawTools.slice(SHARE_MAX_TOOLS);
+      const otherVal = tail.reduce((acc, r) => acc + r.value, 0);
+      const otherTok = tail.reduce((acc, r) => acc + r.tokens, 0);
+      const otherShare = tail.reduce((acc, r) => acc + r.share, 0);
+      tools = otherShare > 0
+        ? head.concat([{ id: 'other', label: en ? 'Other' : '其他', value: otherVal, tokens: otherTok, share: Math.min(1, otherShare) }])
+        : head;
+    }
+
+    const rawModels = (agg.models || []).map(m => {
+      const val = hasPricing ? Math.max(0, Number(m.cost) || 0) : Math.max(0, Math.round(Number(m.tokens) || 0));
+      const share = totalMetric > 0 ? Math.max(0, Math.min(1, val / totalMetric)) : 0;
+      return {
+        key: shareCleanLabel(m.name, 28),
+        value: val,
+        tokens: Math.max(0, Math.round(Number(m.tokens) || 0)),
+        share,
+      };
+    });
+    rawModels.sort((a, b) => (b.value - a.value) || (b.tokens - a.tokens) || a.key.localeCompare(b.key));
+    const models = rawModels.slice(0, SHARE_MAX_MODELS);
+
+    const activeTools = bentoState.toolFilter
+      ? [bentoState.toolFilter]
+      : availableToolIds().filter(id => bentoState.showInactive || active7dSet.has(id));
+
+    return {
+      since,
+      until,
+      days: periodDays,
+      range: bentoState.range,
+      isDemo,
+      currency,
+      currencySymbol: curSym,
+      metric: hasPricing ? 'spend' : 'tokens',
+      hasPricing,
+      totalCost,
+      totalCostText: shareFmtMoney(totalCost),
+      totalTokens,
+      totalCalls,
+      unpricedShare,
+      cacheRead,
+      cacheReadShare,
+      cacheSavings,
+      activeTools,
+      filteredTool: bentoState.toolFilter ? shareCleanLabel(sourceLabel(bentoState.toolFilter), 18) : null,
+      daily: sparkSlice,
+      tools,
+      models,
+    };
+  }
+
+  function canvasRoundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function fillStrokeRoundRect(ctx, x, y, w, h, r, fill, stroke, lineWidth) {
+    canvasRoundRectPath(ctx, x, y, w, h, r);
+    if (fill) {
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineWidth || 1;
+      ctx.stroke();
+    }
+  }
+
+  function setCanvasFont(ctx, size, weight) {
+    ctx.font = `${weight || 400} ${size}px ${SHARE_FONT_STACK}`;
+  }
+
+  function truncateCanvasText(ctx, text, maxW) {
+    const str = String(text || '');
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0;
+    let hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(str.slice(0, mid) + '…').width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? str.slice(0, lo) + '…' : '…';
+  }
+
+  function renderBentoShareCardCanvas(canvas, summary, opts) {
+    if (!canvas || !summary) return false;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    const theme = (opts && opts.theme === 'light') ? 'light' : 'dark';
+    const en = opts && opts.lang ? opts.lang === 'en' : isEn();
+    const p = SHARE_THEMES[theme];
+    const hasPricing = !!summary.hasPricing;
+    const isEmpty = summary.totalCalls === 0 && summary.totalTokens === 0;
+    const curSym = summary.currencySymbol || '$';
+
+    const copy = en ? {
+      subtitle: summary.isDemo ? 'Local-first AI Coding Usage · Synthetic demo' : 'Local-first AI Coding Usage',
+      heroSpend: 'Estimated spend',
+      heroTokens: 'Total tokens',
+      tokensUnit: 'tokens',
+      callsOne: n => `${n} call`,
+      callsMany: n => `${n} calls`,
+      unpricedSuffix: pct => `${pct}% unpriced`,
+      noRefPrice: 'no reference price',
+      cacheSaved: amt => `Saved ~${amt} via prompt cache`,
+      cacheReadShare: pct => `Cache read ${pct}%`,
+      dailyActivity: 'Daily activity',
+      lastNDays: n => `Last ${n}d`,
+      peak: v => `peak ${v}`,
+      tools: 'Tool breakdown',
+      models: 'Top models',
+      bySpend: 'by spend',
+      byTokens: 'by tokens',
+      empty: 'No usage in this period',
+      footerLeft: summary.isDemo ? 'tokens · Synthetic demo · zero upload' : 'tokens · 100% local · zero upload',
+      footerRef: 'official ref. rates',
+    } : {
+      subtitle: summary.isDemo ? '本地 AI 编程用量 · 合成演示' : '本地 AI 编程用量',
+      heroSpend: '估算花费',
+      heroTokens: '总 token',
+      tokensUnit: 'token',
+      callsOne: n => `${n} 次调用`,
+      callsMany: n => `${n} 次调用`,
+      unpricedSuffix: pct => `${pct}% 待定价`,
+      noRefPrice: '暂无官方参考价',
+      cacheSaved: amt => `提示缓存约省 ${amt}`,
+      cacheReadShare: pct => `缓存读占比 ${pct}%`,
+      dailyActivity: '每日活动',
+      lastNDays: n => `近 ${n} 天`,
+      peak: v => `峰值 ${v}`,
+      tools: '工具分布',
+      models: '主力模型',
+      bySpend: '按花费',
+      byTokens: '按 token',
+      empty: '此时间段内暂无用量',
+      footerLeft: summary.isDemo ? 'tokens · 合成演示 · 零上传' : 'tokens · 100% 本地 · 零上传',
+      footerRef: '按官方参考价估算',
+    };
+
+    if (canvas.width !== SHARE_CARD_W * SHARE_CARD_SCALE) canvas.width = SHARE_CARD_W * SHARE_CARD_SCALE;
+    if (canvas.height !== SHARE_CARD_H * SHARE_CARD_SCALE) canvas.height = SHARE_CARD_H * SHARE_CARD_SCALE;
+    ctx.setTransform(SHARE_CARD_SCALE, 0, 0, SHARE_CARD_SCALE, 0, 0);
+    ctx.textBaseline = 'alphabetic';
+
+    // Flat background canvas (no gradients, no blur)
+    ctx.fillStyle = p.canvas;
+    ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+
+    // Top row: brand mark + subtitle
+    fillStrokeRoundRect(ctx, 48, 36, 40, 40, 11, p.accent, null, 0);
+    setCanvasFont(ctx, 18, 700);
+    ctx.fillStyle = p.textOnAccent;
+    ctx.textAlign = 'center';
+    ctx.fillText('Tk', 68, 62);
+
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 22, 700);
+    ctx.fillStyle = p.textPrimary;
+    ctx.fillText('tokens', 102, 55);
+    setCanvasFont(ctx, 13, 400);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(copy.subtitle, 102, 74);
+
+    // Top-right period pill
+    const rangeTag = shareRangeLabel(summary.range, summary.days, en);
+    const dateSpan = summary.since && summary.until
+      ? (summary.since === summary.until ? summary.since : `${summary.since} → ${summary.until}`)
+      : '—';
+    const filterSuffix = summary.filteredTool ? `  ·  ${summary.filteredTool}` : '';
+    const periodText = `${rangeTag}  ·  ${dateSpan}${filterSuffix}`;
+    setCanvasFont(ctx, 13, 500);
+    const periodPillW = Math.max(180, Math.min(520, Math.ceil(ctx.measureText(periodText).width) + 34));
+    const periodPillX = 1152 - periodPillW;
+    fillStrokeRoundRect(ctx, periodPillX, 39, periodPillW, 34, 17, p.pill, p.hairline, 1);
+    ctx.fillStyle = p.textPrimary;
+    ctx.textAlign = 'center';
+    ctx.fillText(truncateCanvasText(ctx, periodText, periodPillW - 24), periodPillX + periodPillW / 2, 61);
+
+    // Two Bento cards
+    fillStrokeRoundRect(ctx, 48, 108, 560, 432, 24, p.card, p.hairline, 1);
+    fillStrokeRoundRect(ctx, 628, 108, 524, 432, 24, p.card, p.hairline, 1);
+
+    // ---- Left Hero Card ----
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 15, 500);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(hasPricing ? copy.heroSpend : copy.heroTokens, 84, 156);
+
+    if (hasPricing) {
+      const moneyStr = summary.totalCostText;
+      const heroSize = moneyStr.length <= 8 ? 68 : (moneyStr.length <= 10 ? 58 : 50);
+      const curSize = Math.round(heroSize * 0.62);
+      const curDy = Math.round(heroSize * 0.16);
+      setCanvasFont(ctx, curSize, 700);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(curSym, 84, 232 - curDy);
+      const symW = ctx.measureText(curSym).width + 3;
+      setCanvasFont(ctx, heroSize, 700);
+      ctx.fillStyle = p.textPrimary;
+      ctx.fillText(moneyStr, 84 + symW, 232);
+    } else {
+      const tokStr = shareFmtTokens(summary.totalTokens);
+      setCanvasFont(ctx, 68, 700);
+      ctx.fillStyle = p.textPrimary;
+      ctx.fillText(tokStr, 84, 232);
+      const tokW = ctx.measureText(tokStr).width;
+      setCanvasFont(ctx, 22, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(copy.tokensUnit, 84 + tokW + 10, 232);
+    }
+
+    const callsLabel = (summary.totalCalls === 1 ? copy.callsOne : copy.callsMany)(fmtInt(summary.totalCalls));
+    const metaBits = [];
+    if (hasPricing) {
+      metaBits.push(`${shareFmtTokens(summary.totalTokens)} ${copy.tokensUnit}`);
+      metaBits.push(callsLabel);
+      if (summary.unpricedShare >= 0.05) metaBits.push(copy.unpricedSuffix(Math.round(summary.unpricedShare * 100)));
+    } else {
+      metaBits.push(callsLabel);
+      if (!isEmpty) metaBits.push(copy.noRefPrice);
+    }
+    setCanvasFont(ctx, 15, 400);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(truncateCanvasText(ctx, metaBits.join('  ·  '), 488), 84, 268);
+
+    // Cache savings pill (or subtle cache read share pill)
+    if (summary.cacheSavings >= 0.005) {
+      const pillText = copy.cacheSaved(curSym + shareFmtMoney(summary.cacheSavings));
+      setCanvasFont(ctx, 13, 600);
+      const cpW = Math.max(180, Math.min(488, Math.ceil(ctx.measureText(pillText).width) + 42));
+      fillStrokeRoundRect(ctx, 84, 290, cpW, 32, 16, p.savingsBg, p.savingsBorder, 1);
+      ctx.beginPath();
+      ctx.arc(102, 306, 4, 0, Math.PI * 2);
+      ctx.fillStyle = p.savings;
+      ctx.fill();
+      ctx.textAlign = 'left';
+      ctx.fillStyle = p.savings;
+      ctx.fillText(pillText, 114, 311);
+    } else if (summary.cacheRead > 0 && summary.totalTokens > 0) {
+      const pillText = copy.cacheReadShare((summary.cacheReadShare * 100).toFixed(1));
+      setCanvasFont(ctx, 13, 500);
+      const cpW = Math.max(140, Math.min(340, Math.ceil(ctx.measureText(pillText).width) + 32));
+      fillStrokeRoundRect(ctx, 84, 290, cpW, 32, 16, p.pill, p.hairline, 1);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(pillText, 84 + cpW / 2, 311);
+    }
+
+    // Daily activity sparkline
+    ctx.strokeStyle = p.hairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(84, 350.5);
+    ctx.lineTo(572, 350.5);
+    ctx.stroke();
+
+    const daily = Array.isArray(summary.daily) ? summary.daily : [];
+    const peakVal = daily.reduce((m, d) => Math.max(m, Number(d.tokens) || 0), 0);
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 13, 500);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(copy.dailyActivity, 84, 378);
+
+    const sparkMeta = [copy.lastNDays(Math.max(1, daily.length))];
+    if (peakVal > 0) sparkMeta.push(copy.peak(shareFmtTokens(peakVal)));
+    ctx.textAlign = 'right';
+    setCanvasFont(ctx, 12, 400);
+    ctx.fillStyle = p.textTertiary;
+    ctx.fillText(sparkMeta.join('  ·  '), 572, 378);
+
+    const chartX = 84;
+    const chartY = 396;
+    const chartW = 488;
+    const chartH = 84;
+    const baselineY = chartY + chartH;
+    const count = Math.max(1, daily.length);
+    const gap = count >= 18 ? 4 : 6;
+    const barW = Math.min(count <= 3 ? 64 : chartW, Math.max(4, (chartW - gap * (count - 1)) / count));
+    const totalBarsW = barW * count + gap * (count - 1);
+    const startX = chartX + (chartW - totalBarsW) / 2;
+
+    if (daily.length) {
+      daily.forEach((d, idx) => {
+        const bx = startX + idx * (barW + gap);
+        const val = Number(d.tokens) || 0;
+        if (peakVal <= 0 || val <= 0) {
+          fillStrokeRoundRect(ctx, bx, baselineY - 3, barW, 3, 1.5, p.sparkZero, null, 0);
+          return;
+        }
+        const bh = Math.max(6, (val / peakVal) * chartH);
+        const by = baselineY - bh;
+        const fill = val === peakVal ? p.sparkPeak : p.sparkBar;
+        fillStrokeRoundRect(ctx, bx, by, barW, bh, Math.min(4, barW / 2), fill, null, 0);
+      });
+      setCanvasFont(ctx, 12, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.textAlign = 'left';
+      ctx.fillText(daily[0].date, 84, 502);
+      if (daily.length > 1) {
+        ctx.textAlign = 'right';
+        ctx.fillText(daily[daily.length - 1].date, 572, 502);
+      }
+    }
+
+    // ---- Right Breakdown Card ----
+    const metricHint = hasPricing ? copy.bySpend : copy.byTokens;
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 15, 500);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(copy.tools, 660, 156);
+    ctx.textAlign = 'right';
+    setCanvasFont(ctx, 12, 400);
+    ctx.fillStyle = p.textTertiary;
+    ctx.fillText(metricHint, 1120, 156);
+
+    const tools = Array.isArray(summary.tools) ? summary.tools : [];
+    const segX = 660;
+    const segY = 174;
+    const segW = 460;
+    const segH = 14;
+    fillStrokeRoundRect(ctx, segX, segY, segW, segH, 7, p.track, null, 0);
+
+    if (tools.length && !isEmpty) {
+      const barTools = tools.filter(row => row.share > 0);
+      if (barTools.length) {
+        ctx.save();
+        canvasRoundRectPath(ctx, segX, segY, segW, segH, 7);
+        ctx.clip();
+        const segGap = 2;
+        const usableW = segW - segGap * Math.max(0, barTools.length - 1);
+        let cursorX = segX;
+        barTools.forEach((row, idx) => {
+          const sw = idx === barTools.length - 1
+            ? (segX + segW) - cursorX
+            : Math.max(4, usableW * row.share);
+          const colorIdx = tools.indexOf(row);
+          ctx.fillStyle = p.series[Math.min(colorIdx >= 0 ? colorIdx : idx, p.series.length - 1)];
+          ctx.fillRect(cursorX, segY, sw, segH);
+          cursorX += sw + segGap;
+        });
+        ctx.restore();
+      }
+
+      tools.slice(0, 5).forEach((row, idx) => {
+        const col = idx % 2;
+        const rIdx = Math.floor(idx / 2);
+        const lx = 660 + col * 240;
+        const ly = 212 + rIdx * 24;
+        const color = p.series[Math.min(idx, p.series.length - 1)];
+        ctx.beginPath();
+        ctx.arc(lx + 4, ly - 4, 4, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+
+        ctx.textAlign = 'left';
+        setCanvasFont(ctx, 13, 500);
+        ctx.fillStyle = p.textPrimary;
+        ctx.fillText(truncateCanvasText(ctx, row.label, 152), lx + 16, ly);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = p.textSecondary;
+        ctx.fillText(shareFmtPct(row.share), lx + 220, ly);
+      });
+    }
+
+    // Divider before Top models
+    ctx.strokeStyle = p.hairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(660, 282.5);
+    ctx.lineTo(1120, 282.5);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 15, 500);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(copy.models, 660, 314);
+    ctx.textAlign = 'right';
+    setCanvasFont(ctx, 12, 400);
+    ctx.fillStyle = p.textTertiary;
+    ctx.fillText(metricHint, 1120, 314);
+
+    const models = (summary.models || []).slice(0, SHARE_MAX_MODELS);
+    if (!models.length || isEmpty) {
+      ctx.textAlign = 'center';
+      setCanvasFont(ctx, 15, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.fillText(copy.empty, 890, 424);
+    } else {
+      const maxShare = Math.max(...models.map(r => r.share), 0.0001);
+      models.forEach((row, idx) => {
+        const ry = 350 + idx * 46;
+        const valText = hasPricing ? (curSym + shareFmtMoney(row.value)) : shareFmtTokens(row.tokens);
+        const rightLabel = `${valText}  ·  ${shareFmtPct(row.share)}`;
+
+        ctx.textAlign = 'right';
+        setCanvasFont(ctx, 13, 500);
+        const rightW = ctx.measureText(rightLabel).width;
+        ctx.fillStyle = p.textSecondary;
+        ctx.fillText(rightLabel, 1120, ry);
+
+        ctx.textAlign = 'left';
+        setCanvasFont(ctx, 14, 500);
+        ctx.fillStyle = p.textPrimary;
+        ctx.fillText(truncateCanvasText(ctx, row.key, Math.max(120, 444 - rightW)), 660, ry);
+
+        fillStrokeRoundRect(ctx, 660, ry + 10, 460, 6, 3, p.track, null, 0);
+        if (row.share > 0) {
+          const barFillW = Math.max(6, 460 * (row.share / maxShare));
+          fillStrokeRoundRect(ctx, 660, ry + 10, barFillW, 6, 3, p.series[Math.min(idx, p.series.length - 1)], null, 0);
+        }
+      });
+    }
+
+    // Footer bar
+    const footerLeft = hasPricing && summary.currency === 'USD'
+      ? `${copy.footerLeft}  ·  ${copy.footerRef}`
+      : copy.footerLeft;
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 13, 400);
+    ctx.fillStyle = p.textTertiary;
+    ctx.fillText(footerLeft, 48, 582);
+    ctx.textAlign = 'right';
+    setCanvasFont(ctx, 13, 500);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(SHARE_FOOTER_REPO, 1152, 582);
+    return true;
+  }
+
+  function setShareStatus(text, tone) {
+    const el = document.getElementById('bento-share-status');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.remove('is-ok', 'is-warn');
+    if (tone === 'ok') el.classList.add('is-ok');
+    else if (tone === 'warn') el.classList.add('is-warn');
+  }
+
+  function syncShareThemeButtons() {
+    document.querySelectorAll('#bento-share-theme-seg button[data-share-theme]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.shareTheme === shareCardTheme));
+    });
+  }
+
+  function renderBentoShareModalPreview() {
+    const canvas = document.getElementById('bento-share-canvas');
+    if (!canvas) return null;
+    syncShareThemeButtons();
+    const summary = buildBentoShareCardData();
+    renderBentoShareCardCanvas(canvas, summary, { theme: shareCardTheme, lang: isEn() ? 'en' : 'zh' });
+    return summary;
+  }
+
+  function openBentoShareModal() {
+    const modal = document.getElementById('bento-share-modal');
+    if (!modal) return;
+    shareLastFocus = document.getElementById('bento-share-btn') || document.activeElement;
+    shareCardTheme = isEffectiveDarkTheme() ? 'dark' : 'light';
+    setShareStatus('', '');
+    applyBentoI18n();
+    renderBentoShareModalPreview();
+    const dlBtn = document.getElementById('bento-share-download');
+    if (typeof openModal === 'function') {
+      openModal(modal, dlBtn, shareLastFocus);
+    } else {
+      modal.classList.add('open');
+      modal.setAttribute('aria-hidden', 'false');
+      document.body.classList.add('modal-open');
+      if (dlBtn) dlBtn.focus();
+    }
+  }
+
+  function closeBentoShareModal() {
+    const modal = document.getElementById('bento-share-modal');
+    if (!modal || !modal.classList.contains('open')) return;
+    if (typeof closeModal === 'function') {
+      closeModal(modal);
+    } else {
+      modal.classList.remove('open');
+      modal.setAttribute('aria-hidden', 'true');
+      if (!document.querySelector('.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open,.modal.open')) {
+        document.body.classList.remove('modal-open');
+      }
+      if (shareLastFocus && document.contains(shareLastFocus)) shareLastFocus.focus();
+    }
+  }
+
+  function downloadBentoSharePng() {
+    const canvas = document.getElementById('bento-share-canvas');
+    if (!canvas) return;
+    renderBentoShareModalPreview();
+    const filename = `tokens-card-${bentoState.range || '7d'}.png`;
+    const en = isEn();
+    const trigger = href => {
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setShareStatus(en ? `Saved ${filename}` : `已保存 ${filename}`, 'ok');
+    };
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(blob => {
+        if (!blob) {
+          trigger(canvas.toDataURL('image/png'));
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        trigger(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }, 'image/png');
+    } else {
+      trigger(canvas.toDataURL('image/png'));
+    }
+  }
+
+  function copyBentoSharePng() {
+    const canvas = document.getElementById('bento-share-canvas');
+    if (!canvas) return;
+    renderBentoShareModalPreview();
+    const en = isEn();
+    const fallbackMsg = en
+      ? 'Clipboard image copy unavailable — use Download PNG'
+      : '当前环境不支持复制图片，请点击「保存 PNG」';
+    if (!navigator.clipboard || typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem === 'undefined') {
+      setShareStatus(fallbackMsg, 'warn');
+      return;
+    }
+    if (typeof canvas.toBlob !== 'function') {
+      setShareStatus(fallbackMsg, 'warn');
+      return;
+    }
+    canvas.toBlob(blob => {
+      if (!blob) {
+        setShareStatus(fallbackMsg, 'warn');
+        return;
+      }
+      let item;
+      try {
+        item = new ClipboardItem({ 'image/png': blob });
+      } catch (_) {
+        setShareStatus(fallbackMsg, 'warn');
+        return;
+      }
+      navigator.clipboard.write([item]).then(() => {
+        setShareStatus(en ? 'PNG copied to clipboard' : '已复制 PNG 图片到剪贴板', 'ok');
+      }).catch(() => {
+        setShareStatus(fallbackMsg, 'warn');
+      });
+    }, 'image/png');
+  }
+
+  document.getElementById('bento-share-btn')?.addEventListener('click', openBentoShareModal);
+  document.getElementById('bento-share-close')?.addEventListener('click', closeBentoShareModal);
+  document.getElementById('bento-share-download')?.addEventListener('click', downloadBentoSharePng);
+  document.getElementById('bento-share-copy')?.addEventListener('click', copyBentoSharePng);
+  document.querySelectorAll('#bento-share-theme-seg button[data-share-theme]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      shareCardTheme = btn.dataset.shareTheme === 'light' ? 'light' : 'dark';
+      setShareStatus('', '');
+      renderBentoShareModalPreview();
+    });
+  });
+
+  const shareModalEl = document.getElementById('bento-share-modal');
+  if (shareModalEl) {
+    shareModalEl.addEventListener('click', e => {
+      if (e.target === shareModalEl) closeBentoShareModal();
+    });
+    shareModalEl.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeBentoShareModal();
+      } else if (e.key === 'Tab') {
+        if (typeof trapModalFocus === 'function') {
+          trapModalFocus(e, shareModalEl);
+        } else {
+          const items = [...shareModalEl.querySelectorAll('button:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+          if (!items.length) return;
+          const first = items[0];
+          const last = items[items.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+      }
+    });
+  }
+
   // Hooks called by dashboard.js
   window.__bentoOnRender = function () { renderBentoAll(false); };
   window.__bentoOnLanguage = function () { renderBentoAll(true); };
   window.__bentoRefreshTheme = function () { drawBentoChart(); };
+  window.__bentoShareCardData = buildBentoShareCardData;
 
   // Test & screenshot helper hooks (read/write UI state without changing data math)
   window.__BENTO__ = {

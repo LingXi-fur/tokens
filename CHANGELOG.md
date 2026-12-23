@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Add **Cline & Roo Code** (`cline`) as the 6th auto-discovered local usage source (override via `TOKENS_CLINE_DIR`), reading only `api_req_started` token/model metadata from `ui_messages.json` with strict privacy guards (never opening `api_conversation_history.json` or storing `request` text) (#136). / 新增 **Cline 与 Roo Code**（`cline`）作为第 6 个自动发现的本地用量来源（支持 `TOKENS_CLINE_DIR` 覆盖），仅只读提取 `ui_messages.json` 中 `api_req_started` 的 token/模型元数据，严格隐私隔离（绝不打开 `api_conversation_history.json`，绝不存储 `request` 正文）（#136）。
+- Add `tokens budget` (`status|set|clear`) for offline monthly/daily spend tracking with `0600` atomic config, burn-rate projections, honest unpriced-token accounting, and `{budget}` statusLine support (#137). / 新增离线 `tokens budget`（`status|set|clear`）预算跟踪命令（`0600` 原子配置、日均燃烧率与月末预测、诚实单列未估价 token），并在 `/api/line` 与 `tokens line --format` 中支持 `{budget}` 占位符（#137）。
+- Add `tokens mcp`, a zero-dependency, strictly read-only, zero-network MCP stdio server (JSON-RPC 2.0) exposing aggregated usage, daily trends, cached quota status, and local pricing metadata (#138). / 新增 `tokens mcp`：零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），仅暴露聚合用量、每日趋势、本地缓存额度与本地价目表元数据（#138）。
+- Add reversible `tokens setup starship` and `tokens setup tmux` helpers with delimited managed blocks, byte-for-byte/CRLF preservation, `0600` timestamped backups, conflict guards (`--force`), `--dry-run`/`--print`/`--uninstall`, and safe `--command` validation/escaping (#139). / 新增可逆的 `tokens setup starship` 与 `tokens setup tmux` 集成命令，支持标记界定托管块、标记外内容与 LF/CRLF 按字节保留、`0600` 带时间戳备份、冲突保护（`--force`）、`--dry-run`/`--print`/`--uninstall`，以及安全的 `--command` 校验与转义（#139）。
+- Add an offline `docs/pricing.json` validator and LiteLLM sync tool (`scripts/sync_pricing_catalog.py`) plus a weekly GitHub Actions PR refresh workflow (`.github/workflows/refresh-pricing.yml`) (#140). / 新增离线 `docs/pricing.json` 校验与 LiteLLM 同步工具（`scripts/sync_pricing_catalog.py`）及每周 GitHub Actions PR 刷新工作流（`.github/workflows/refresh-pricing.yml`）（#140）。
+- One-click anonymized 2× Retina PNG share card inside the Bento dashboard (client-side Canvas 2D, dark/light switch, download and clipboard copy with fallback, bilingual UI, `Synthetic demo` badge) (#134). / Bento 看板内一键生成匿名 2× Retina PNG 分享卡片（纯前端 Canvas 2D、深浅色切换、保存与复制图片含降级提示、中英双语、演示模式自动标注「合成演示」）（#134）。
+- Add first-party vendor bare-name indexing for LiteLLM catalogs, offline `tokens pricing search`, and read-only `pricing_catalog` cache status in `tokens doctor` (`--json` and terminal) (#135). / 为 LiteLLM 价目表补齐一手厂商前缀裸名索引，新增纯离线 `tokens pricing search` 子命令，并在 `tokens doctor`（终端与 `--json`）展示公开价目表缓存状态（#135）。
+
 ## [0.4.2] - 2026-12-23
 
 ### Fixed

@@ -45,7 +45,20 @@ _QUANT_6 = Decimal("0.000001")
 RATE_RE = re.compile(r"^\d{1,12}(\.\d{1,6})?\Z")
 
 VALID_SOURCES = ("official", "litellm", "openrouter", "all")
+FIRST_PARTY_VENDOR_PREFIXES = (
+    "anthropic/",
+    "openai/",
+    "gemini/",
+    "google/",
+    "deepseek/",
+    "moonshot/",
+    "zai/",
+    "zhipu/",
+    "stepfun/",
+)
+DEFAULT_SEARCH_LIMIT = 20
 _OFFICIAL_LABEL = "tokens pricing.json"
+_BUILTIN_OFFICIAL_LABEL = "built-in official"
 _LITELLM_LABEL = "LiteLLM"
 _OPENROUTER_LABEL = "OpenRouter"
 
@@ -56,8 +69,8 @@ _VALUE_FLAGS_BEFORE_PRICING = frozenset({
 })
 
 _BUILTIN_RATE_RE = re.compile(
-    r"'([^']+)'\s*:\s*\{vendor:'[^']*',"
-    r"(?:date:'[^']*',)?rates:\['([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\]"
+    r"'([^']+)'\s*:\s*\{vendor:'([^']*)',"
+    r"(?:date:'([^']*)',)?rates:\['([^']*)','([^']*)','([^']*)','([^']*)','([^']*)'\]"
 )
 _BUILTIN_ALIAS_BLOCK_RE = re.compile(r"const COST_ALIASES=\{(.*?)\n\};", re.S)
 _BUILTIN_ALIAS_RE = re.compile(r"'([^']+)'\s*:\s*'([^']+)'")
@@ -76,6 +89,20 @@ _PRICING_TEXT = {
         "cleared": "Removed pricing catalog cache: {path}",
         "clear_missing": "No pricing catalog cache to remove ({path}).",
         "unknown_source": "invalid --source {value}; choose from official, litellm, openrouter, all",
+        "search_empty_query": "search query must not be empty",
+        "search_bad_limit": "invalid --limit {value}; must be a positive integer",
+        "search_none": "No pricing entries matched {query!r}.",
+        "search_header_model": "model",
+        "search_header_source": "source",
+        "search_header_vendor": "vendor",
+        "search_header_input": "in",
+        "search_header_output": "out",
+        "search_header_cache_read": "cache_r",
+        "search_header_cache_write": "cache_w",
+        "search_header_thoughts": "think",
+        "search_unit": "USD per 1M tokens ({shown}/{total} matches for {query!r})",
+        "search_more": "... showing {shown} of {total} matches (use --limit N to show more)",
+        "search_hint_update": "Hint: local pricing catalog not cached yet; run `tokens pricing update` to include LiteLLM/OpenRouter rates.",
     },
     "zh": {
         "offline_disabled": "已设置 TOKENS_OFFLINE=1，已禁止拉取公开价目表。",
@@ -90,6 +117,20 @@ _PRICING_TEXT = {
         "cleared": "已清理公开价目表缓存：{path}",
         "clear_missing": "没有需要清理的公开价目表缓存（{path}）。",
         "unknown_source": "--source 值 {value} 无效；可选：official、litellm、openrouter、all",
+        "search_empty_query": "搜索词不能为空",
+        "search_bad_limit": "--limit 值 {value} 无效；必须是正整数",
+        "search_none": "没有匹配 {query!r} 的定价记录。",
+        "search_header_model": "模型",
+        "search_header_source": "来源",
+        "search_header_vendor": "厂商",
+        "search_header_input": "输入",
+        "search_header_output": "输出",
+        "search_header_cache_read": "缓存读",
+        "search_header_cache_write": "缓存写",
+        "search_header_thoughts": "推理",
+        "search_unit": "美元 / 百万 token（匹配 {query!r}，显示 {shown}/{total}）",
+        "search_more": "... 已显示 {shown}/{total} 条匹配（可用 --limit N 显示更多）",
+        "search_hint_update": "提示：本地公开价目表尚未缓存；可运行 `tokens pricing update` 以纳入 LiteLLM / OpenRouter 单价。",
     },
 }
 
@@ -104,7 +145,10 @@ _PRICING_HELP = {
         "action_help": "pricing catalog action",
         "update_help": "explicitly download and cache public pricing catalogs",
         "status_help": "show local pricing catalog cache status (read-only, offline)",
+        "search_help": "search built-in official rates and cached catalog offline",
         "clear_help": "delete the local pricing catalog cache file",
+        "query_help": "case-insensitive substring to match model name or vendor",
+        "limit": "maximum number of results to display (default: 20)",
         "source": "catalog source to fetch (default: all)",
         "json": "print machine-readable JSON",
         "lang": "output language (en or zh)",
@@ -112,6 +156,7 @@ _PRICING_HELP = {
         "ex_pricing": (
             "Examples:\n"
             "  tokens pricing status\n"
+            "  tokens pricing search claude\n"
             "  tokens pricing update\n"
             "  tokens pricing clear"
         ),
@@ -124,6 +169,11 @@ _PRICING_HELP = {
             "Examples:\n"
             "  tokens pricing status\n"
             "  tokens pricing status --json"
+        ),
+        "ex_search": (
+            "Examples:\n"
+            "  tokens pricing search claude\n"
+            "  tokens pricing search deepseek --limit 10 --json"
         ),
         "ex_clear": (
             "Examples:\n"
@@ -139,7 +189,10 @@ _PRICING_HELP = {
         "action_help": "价目表操作",
         "update_help": "显式下载并缓存公开价目表",
         "status_help": "查看本地公开价目表缓存状态（只读、离线）",
+        "search_help": "离线搜索内置官方参考价与本地缓存价目表",
         "clear_help": "删除本地公开价目表缓存文件",
+        "query_help": "按模型名或厂商进行不区分大小写的子串匹配",
+        "limit": "最多显示的结果条数（默认：20）",
         "source": "要拉取的价目表源（默认：all）",
         "json": "输出机器可读 JSON",
         "lang": "输出语言（en 或 zh）",
@@ -147,6 +200,7 @@ _PRICING_HELP = {
         "ex_pricing": (
             "示例：\n"
             "  tokens pricing status\n"
+            "  tokens pricing search claude\n"
             "  tokens pricing update\n"
             "  tokens pricing clear"
         ),
@@ -159,6 +213,11 @@ _PRICING_HELP = {
             "示例：\n"
             "  tokens pricing status\n"
             "  tokens pricing status --json"
+        ),
+        "ex_search": (
+            "示例：\n"
+            "  tokens pricing search claude\n"
+            "  tokens pricing search deepseek --limit 10 --json"
         ),
         "ex_clear": (
             "示例：\n"
@@ -373,6 +432,24 @@ def parse_official_catalog(data, fallback_date=None):
     return out
 
 
+def first_party_bare_name(model_name):
+    """Return bare model suffix when *model_name* has a first-party vendor prefix.
+
+    Only prefixes in ``FIRST_PARTY_VENDOR_PREFIXES`` are eligible; third-party
+    resellers (``bedrock/``, ``azure/``, ``vertex_ai/``, ``together_ai/``, etc.)
+    return ``None`` to avoid regional/reseller price skew.
+    """
+    if not isinstance(model_name, str) or not model_name:
+        return None
+    for prefix in FIRST_PARTY_VENDOR_PREFIXES:
+        if model_name.startswith(prefix):
+            bare = model_name[len(prefix):]
+            if bare and "/" not in bare:
+                return bare
+            return None
+    return None
+
+
 def parse_litellm_catalog(data, fallback_date=None):
     """Parse LiteLLM ``model_prices_and_context_window.json`` entries."""
     if not isinstance(data, dict):
@@ -415,7 +492,13 @@ def parse_litellm_catalog(data, fallback_date=None):
         )
         if entry is not None:
             out[model.strip()] = entry
-    # Resolve explicit Gemini aliases only against a directly priced entry.
+    # Second pass: index bare names for directly priced first-party vendor prefixes only,
+    # never overwriting an exact bare entry or expanding alias-only entries.
+    for key, entry in list(out.items()):
+        bare = first_party_bare_name(key)
+        if bare and bare not in out:
+            out[bare] = {**entry, "rates": list(entry["rates"])}
+    # Third pass: resolve explicit Gemini aliases only against a directly priced entry.
     # No suffix guessing, reseller fallback, alias chains or tier flattening.
     for name, spec in data.items():
         if not (isinstance(name, str) and re.fullmatch(r"gemini/gemini-[a-zA-Z0-9._-]+", name)
@@ -682,12 +765,12 @@ def update_catalog(source="all", cache_dir=None, fetcher=None, env=None, now=Non
     }
 
 
-def builtin_reference_names():
-    """Return the set of model names and aliases built into cost_core.js."""
-    cached = getattr(builtin_reference_names, "_cache", None)
+def builtin_reference_entries():
+    """Return normalized built-in official reference entries from cost_core.js."""
+    cached = getattr(builtin_reference_entries, "_cache", None)
     if cached is not None:
         return cached
-    names = set()
+    entries = {}
     try:
         path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
@@ -696,17 +779,83 @@ def builtin_reference_names():
         with open(path, "r", encoding="utf-8") as handle:
             source = handle.read()
         for match in _BUILTIN_RATE_RE.finditer(source):
-            names.add(match.group(1))
+            model, vendor, date_str, r0, r1, r2, r3, r4 = match.groups()
+            entry = _normalize_entry(
+                vendor=vendor or "official",
+                rates=[r0, r1, r2, r3, r4],
+                catalog_id="official",
+                catalog_label=_BUILTIN_OFFICIAL_LABEL,
+                date_str=date_str or "",
+                tier="Built-in official",
+            )
+            if entry is not None:
+                entries[model] = entry
         alias_block = _BUILTIN_ALIAS_BLOCK_RE.search(source)
         if alias_block:
             for match in _BUILTIN_ALIAS_RE.finditer(alias_block.group(1)):
                 alias, target = match.groups()
-                if target in names:
-                    names.add(alias)
+                if target in entries and alias not in entries:
+                    target_entry = entries[target]
+                    entries[alias] = {
+                        **target_entry,
+                        "rates": list(target_entry["rates"]),
+                        "tier": f"Alias of {target}",
+                    }
     except OSError:
         pass
-    builtin_reference_names._cache = frozenset(names)
+    builtin_reference_entries._cache = entries
+    return entries
+
+
+def builtin_reference_names():
+    """Return the set of model names and aliases built into cost_core.js."""
+    cached = getattr(builtin_reference_names, "_cache", None)
+    if cached is not None:
+        return cached
+    builtin_reference_names._cache = frozenset(builtin_reference_entries())
     return builtin_reference_names._cache
+
+
+def _validate_catalog_spec(spec):
+    if not isinstance(spec, dict):
+        return None
+    raw_rates = spec.get("rates")
+    if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+        return None
+    clean_rates = []
+    for val in raw_rates:
+        parsed = validate_rate(val)
+        if parsed is None:
+            return None
+        clean_rates.append(parsed)
+    return _normalize_entry(
+        vendor=spec.get("vendor") or "catalog",
+        rates=clean_rates,
+        catalog_id=spec.get("catalog") or "catalog",
+        catalog_label=spec.get("catalog_label") or spec.get("catalog") or "Catalog",
+        date_str=spec.get("date") or "",
+        tier=spec.get("tier") or "",
+    )
+
+
+def lookup_catalog_entry(catalog, model_name):
+    """Look up a validated entry for *model_name* in *catalog*.
+
+    Matches the exact name first; if absent and *model_name* has a single
+    ``<prefix>/<bare>`` form, checks ``<bare>`` cleanly (exact match only,
+    zero fuzzy guessing).
+    """
+    if not isinstance(catalog, dict) or not isinstance(model_name, str) or not model_name:
+        return None
+    raw_prices = catalog.get("prices")
+    if not isinstance(raw_prices, dict):
+        return None
+    spec = raw_prices.get(model_name)
+    if spec is None:
+        _prefix, slash, bare = model_name.partition("/")
+        if slash and bare and "/" not in bare:
+            spec = raw_prices.get(bare)
+    return _validate_catalog_spec(spec)
 
 
 def filter_catalog_for_models(catalog, model_names, builtin_names=None):
@@ -725,36 +874,98 @@ def filter_catalog_for_models(catalog, model_names, builtin_names=None):
     for name in model_names or ():
         if not isinstance(name, str) or not name or name in builtin:
             continue
-        spec = raw_prices.get(name)
-        if not isinstance(spec, dict):
-            continue
-        raw_rates = spec.get("rates")
-        if not isinstance(raw_rates, list) or len(raw_rates) != 5:
-            continue
-        clean_rates = []
-        valid = True
-        for val in raw_rates:
-            parsed = validate_rate(val)
-            if parsed is None:
-                valid = False
-                break
-            clean_rates.append(parsed)
-        if not valid:
-            continue
-        entry = _normalize_entry(
-            vendor=spec.get("vendor") or "catalog",
-            rates=clean_rates,
-            catalog_id=spec.get("catalog") or "catalog",
-            catalog_label=spec.get("catalog_label") or spec.get("catalog") or "Catalog",
-            date_str=spec.get("date") or "",
-            tier=spec.get("tier") or "",
-        )
+        entry = lookup_catalog_entry(catalog, name)
         if entry is not None:
             matched[name] = entry
     return {
         "updated_at": _clean_text(catalog.get("updated_at") or "", 40),
         "prices": matched,
     }
+
+
+def _display_source(entry):
+    catalog_id = (entry.get("catalog") or "").strip().lower()
+    if catalog_id in ("official", "official_catalog"):
+        return "official"
+    return catalog_id or "catalog"
+
+
+def search_catalog(query, *, limit=DEFAULT_SEARCH_LIMIT, cache_dir=None):
+    """Offline case-insensitive substring search across built-in and cached rates."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("empty_query")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("invalid_limit")
+
+    q = query.strip()
+    q_lower = q.lower()
+    catalog = load_catalog(cache_dir=cache_dir)
+
+    merged = {}
+    if catalog is not None:
+        for model, spec in catalog["prices"].items():
+            entry = _validate_catalog_spec(spec)
+            if entry is not None:
+                merged[model] = entry
+    # Built-in official reference rates always win on collision.
+    for model, entry in builtin_reference_entries().items():
+        merged[model] = entry
+
+    matches = []
+    for model, entry in merged.items():
+        vendor = entry["vendor"]
+        if q_lower in model.lower() or q_lower in vendor.lower():
+            source_name = _display_source(entry)
+            model_lower = model.lower()
+            sort_key = (
+                0 if model_lower == q_lower else (1 if model_lower.startswith(q_lower) else 2),
+                0 if source_name == "official" else 1,
+                model_lower,
+            )
+            rates = entry["rates"]
+            matches.append((sort_key, {
+                "model": model,
+                "vendor": vendor,
+                "source": source_name,
+                "rates": {
+                    "input": rates[0] if rates[0] != "" else None,
+                    "output": rates[1] if rates[1] != "" else None,
+                    "cache_read": rates[2] if rates[2] != "" else None,
+                    "cache_write": rates[3] if rates[3] != "" else None,
+                    "thoughts": rates[4] if rates[4] != "" else None,
+                },
+                "date": entry.get("date") or "",
+            }))
+
+    matches.sort(key=lambda item: item[0])
+    total_matches = len(matches)
+    results = [item[1] for item in matches[:limit]]
+    return {
+        "query": q,
+        "cached": catalog is not None,
+        "updated_at": catalog["updated_at"] if catalog is not None else None,
+        "catalog_count": len(catalog["prices"]) if catalog is not None else 0,
+        "total_matches": total_matches,
+        "limit": limit,
+        "results": results,
+    }
+
+
+def _display_width(value):
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in value)
+
+
+def _pad(value, width):
+    return value + " " * max(0, width - _display_width(value))
+
+
+def _rpad(value, width):
+    return " " * max(0, width - _display_width(value)) + value
+
+
+def _fmt_rate(value):
+    return "-" if value is None or value == "" else str(value)
 
 
 def status_summary(cache_dir=None, env=None):
@@ -784,6 +995,17 @@ def status_summary(cache_dir=None, env=None):
 # ---------------------------------------------------------------------------
 # CLI parsing and dispatch
 # ---------------------------------------------------------------------------
+
+def _positive_int(raw):
+    import argparse
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}")
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
 
 def build_parser(lang="en"):
     import argparse
@@ -827,6 +1049,22 @@ def build_parser(lang="en"):
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                           help=text("lang"))
     p_status.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_search = subparsers.add_parser(
+        "search",
+        help=text("search_help"),
+        description=text("search_help"),
+        epilog=text("ex_search"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_search.add_argument("query", help=text("query_help"))
+    p_search.add_argument("--limit", type=_positive_int, default=DEFAULT_SEARCH_LIMIT,
+                          help=text("limit"))
+    p_search.add_argument("--json", action="store_true", help=text("json"))
+    p_search.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                          help=text("lang"))
+    p_search.add_argument("-h", "--help", action="help", help=text("help"))
 
     p_clear = subparsers.add_parser(
         "clear",
@@ -874,7 +1112,7 @@ def _strip_pricing_command(raw_argv):
 
 
 def run_cli(argv, *, stream=None, err_stream=None):
-    """Entry point for ``tokens pricing <update|status|clear>``."""
+    """Entry point for ``tokens pricing <update|status|search|clear>``."""
     from .cli import cli_error_language, cli_lang_hint
 
     out = sys.stdout if stream is None else stream
@@ -905,6 +1143,80 @@ def run_cli(argv, *, stream=None, err_stream=None):
         out.write(_text(resolved_lang, "status_path", path=payload["path"]) + "\n")
         if payload["offline"]:
             out.write(_text(resolved_lang, "status_offline") + "\n")
+        return 0
+
+    if action == "search":
+        if not args.query.strip():
+            parser.error(_text(resolved_lang, "search_empty_query"))
+        try:
+            payload = search_catalog(args.query, limit=args.limit)
+        except ValueError as exc:
+            if str(exc) == "empty_query":
+                parser.error(_text(resolved_lang, "search_empty_query"))
+            parser.error(_text(resolved_lang, "search_bad_limit", value=args.limit))
+        if args.json:
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        results = payload["results"]
+        if not results:
+            out.write(_text(resolved_lang, "search_none", query=payload["query"]) + "\n")
+        else:
+            out.write(_text(
+                resolved_lang,
+                "search_unit",
+                shown=len(results),
+                total=payload["total_matches"],
+                query=payload["query"],
+            ) + "\n")
+            headers = (
+                _text(resolved_lang, "search_header_model"),
+                _text(resolved_lang, "search_header_source"),
+                _text(resolved_lang, "search_header_vendor"),
+                _text(resolved_lang, "search_header_input"),
+                _text(resolved_lang, "search_header_output"),
+                _text(resolved_lang, "search_header_cache_read"),
+                _text(resolved_lang, "search_header_cache_write"),
+                _text(resolved_lang, "search_header_thoughts"),
+            )
+            rows = [
+                (
+                    row["model"],
+                    row["source"],
+                    row["vendor"],
+                    _fmt_rate(row["rates"]["input"]),
+                    _fmt_rate(row["rates"]["output"]),
+                    _fmt_rate(row["rates"]["cache_read"]),
+                    _fmt_rate(row["rates"]["cache_write"]),
+                    _fmt_rate(row["rates"]["thoughts"]),
+                )
+                for row in results
+            ]
+            widths = [
+                max([_display_width(headers[i])] + [_display_width(r[i]) for r in rows])
+                for i in range(8)
+            ]
+            out.write(
+                f"  {_pad(headers[0], widths[0])}  {_pad(headers[1], widths[1])}  "
+                f"{_pad(headers[2], widths[2])}  {_rpad(headers[3], widths[3])}  "
+                f"{_rpad(headers[4], widths[4])}  {_rpad(headers[5], widths[5])}  "
+                f"{_rpad(headers[6], widths[6])}  {_rpad(headers[7], widths[7])}\n"
+            )
+            for r in rows:
+                out.write(
+                    f"  {_pad(r[0], widths[0])}  {_pad(r[1], widths[1])}  "
+                    f"{_pad(r[2], widths[2])}  {_rpad(r[3], widths[3])}  "
+                    f"{_rpad(r[4], widths[4])}  {_rpad(r[5], widths[5])}  "
+                    f"{_rpad(r[6], widths[6])}  {_rpad(r[7], widths[7])}\n"
+                )
+            if payload["total_matches"] > len(results):
+                out.write(_text(
+                    resolved_lang,
+                    "search_more",
+                    shown=len(results),
+                    total=payload["total_matches"],
+                ) + "\n")
+        if not payload["cached"]:
+            out.write(_text(resolved_lang, "search_hint_update") + "\n")
         return 0
 
     if action == "clear":

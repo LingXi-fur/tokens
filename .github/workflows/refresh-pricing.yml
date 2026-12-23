@@ -1,0 +1,84 @@
+name: Refresh pricing catalog
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      update_existing:
+        description: "Also update rates for existing models when upstream differs"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: refresh-pricing
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate current pricing catalog
+        run: python3 scripts/sync_pricing_catalog.py --check
+
+      - name: Fetch and sync curated models from LiteLLM
+        env:
+          UPDATE_EXISTING: ${{ inputs.update_existing }}
+        run: |
+          if [ "$UPDATE_EXISTING" = "true" ]; then
+            python3 scripts/sync_pricing_catalog.py --fetch --update-existing --write --summary-md /tmp/pricing-sync-summary.md
+          else
+            python3 scripts/sync_pricing_catalog.py --fetch --write --summary-md /tmp/pricing-sync-summary.md
+          fi
+
+      - name: Re-validate pricing catalog
+        run: python3 scripts/sync_pricing_catalog.py --check
+
+      - name: Run pricing sync unit tests
+        # Note: test_pricing_catalog enforces parity with cost_core.js COST_REFERENCE,
+        # which maintainers sync when reviewing the bot PR; skip that gate here so
+        # the PR can actually be opened when new models are discovered upstream.
+        run: python3 -m unittest tests.test_pricing_sync_script
+        env:
+          PYTHONPATH: src
+
+      - name: Open or update pull request if docs/pricing.json changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet docs/pricing.json; then
+            echo "No changes in docs/pricing.json; skipping PR."
+            exit 0
+          fi
+          BRANCH="bot/pricing-catalog-refresh"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add docs/pricing.json
+          git commit -m "chore(pricing): refresh docs/pricing.json from LiteLLM"
+          git fetch origin "$BRANCH" || true
+          git push --force-with-lease origin "$BRANCH"
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body-file /tmp/pricing-sync-summary.md
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(pricing): refresh docs/pricing.json" \
+              --body-file /tmp/pricing-sync-summary.md
+          fi

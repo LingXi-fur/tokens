@@ -41,6 +41,7 @@ SOURCE_LABELS = {
     "codex": "Codex",
     "opencode": "OpenCode",
     "antigravity": "Antigravity",
+    "cline": "Cline",
 }
 
 THEMES = {

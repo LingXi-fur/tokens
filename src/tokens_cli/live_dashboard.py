@@ -560,6 +560,7 @@ class LiveDashboard:
                 if self._wire is wire:
                     self._line_cache = (wire, summary)
             result = dict(summary)
+        result["budget"] = line_module.compute_line_budget(result)
         if session_id is not None:
             valid_sid = line_module.validate_session_id(session_id)
             entry = (
