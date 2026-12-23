@@ -13,6 +13,46 @@
     "window_minutes": "integer",
     "cooldown_hours": "integer"
   },
+  "budget": {
+    "configured": "boolean",
+    "invalid": "boolean",
+    "monthly_usd": "number|null",
+    "daily_usd": "number|null",
+    "warn_percent": "integer|null"
+  },
+  "mcp_integrations": {
+    "claude": "string",
+    "cursor": "string"
+  },
+  "cline_editors": {
+    "supported_editors": "integer",
+    "supported_extensions": "integer",
+    "detected_roots": "integer",
+    "custom_roots": "integer",
+    "detected": [
+      {
+        "editor": "string",
+        "extension": "string"
+      }
+    ],
+    "by_editor": {
+      "VS Code": [
+        "string"
+      ],
+      "VS Code Insiders": [
+        "string"
+      ],
+      "Cursor": [
+        "string"
+      ],
+      "Windsurf": [
+        "string"
+      ],
+      "VSCodium": [
+        "string"
+      ]
+    }
+  },
   "claude_quota_signal": {
     "state": "string",
     "settings_status": "string",
