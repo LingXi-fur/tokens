@@ -397,7 +397,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": "p1", "result": {}})
 
         listed = self._call({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        tool_names = [t["name"] for t in listed["result"]["tools"]]
+        tools = listed["result"]["tools"]
+        tool_names = [t["name"] for t in tools]
         self.assertEqual(
             tool_names,
             [
@@ -405,8 +406,14 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens_daily_usage",
                 "tokens_quota_status",
                 "tokens_pricing_status",
+                "tokens_budget_status",
+                "tokens_period_diff",
             ],
         )
+        for tool in tools:
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertIn("properties", tool["inputSchema"])
+            self.assertFalse(tool["inputSchema"].get("additionalProperties", True))
 
         # Malformed JSON -> -32700
         parse_err = mcp_server.handle_message("{not valid json")
@@ -659,7 +666,7 @@ class McpServerUnitTests(unittest.TestCase):
         cl_msgs = _parse_content_length_stream(cl_out.getvalue())
         self.assertEqual(len(cl_msgs), 2)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
-        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 4)
+        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 6)
 
         # Truncated Content-Length body emits -32700 cleanly.
         trunc_out = io.BytesIO()
@@ -670,6 +677,149 @@ class McpServerUnitTests(unittest.TestCase):
         )
         trunc_msgs = _parse_content_length_stream(trunc_out.getvalue())
         self.assertEqual(trunc_msgs[0]["error"]["code"], -32700)
+
+    def test_budget_status_configured_unconfigured_validation_and_privacy(self):
+        from tokens_cli import budget_cli
+
+        # Unconfigured budget still returns honest spend, burn rate, and no local path.
+        before = _snapshot_dir(self.cache)
+        unconf = self._call({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {}},
+        })
+        self._assert_no_leaks(unconf)
+        self.assertFalse(unconf["result"]["isError"])
+        udata = unconf["result"]["structuredContent"]
+        self.assertFalse(udata["configured"])
+        self.assertNotIn("config_path", udata)
+        self.assertIsNone(udata["monthly_usd"])
+        self.assertIsNone(udata["daily_usd"])
+        self.assertGreater(udata["month_spent_usd"], 0)
+        self.assertGreater(udata["daily_burn_usd"], 0)
+        self.assertGreater(udata["projected_month_usd"], 0)
+        self.assertEqual(udata["unpriced_tokens"], 500 if self.now_dt.day > 1 else 0)
+
+        # Configure budget and query with source filter & explicit timezone.
+        budget_cli.update_budget(
+            monthly_usd=100.0,
+            daily_usd=10.0,
+            warn_percent=80,
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        snap_after_set = _snapshot_dir(self.cache)
+
+        conf = self._call({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {"timezone": "UTC", "source": "claude"}},
+        })
+        self._assert_no_leaks(conf)
+        cdata = conf["result"]["structuredContent"]
+        self.assertTrue(cdata["configured"])
+        self.assertNotIn("config_path", cdata)
+        self.assertEqual(cdata["timezone"], "UTC")
+        self.assertEqual(cdata["source_filter"], "claude")
+        self.assertEqual(cdata["monthly_usd"], 100.0)
+        self.assertEqual(cdata["daily_usd"], 10.0)
+        self.assertEqual(cdata["warn_percent"], 80)
+        self.assertIsNotNone(cdata["month_percent"])
+        self.assertIsNotNone(cdata["daily_percent"])
+        self.assertEqual(snap_after_set, _snapshot_dir(self.cache))
+
+        # Validation errors -> isError: True
+        for bad_args in (
+            {"timezone": "Mars/Olympus"},
+            {"timezone": ""},
+            {"timezone": 123},
+            {"source": "nonexistent"},
+            {"extra": True},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {"name": "tokens_budget_status", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+
+        # Confirm unconfigured snapshot was untouched before set.
+        self.assertEqual(set(before.keys()) | {budget_cli.CACHE_NAME}, set(snap_after_set.keys()))
+
+    def test_period_diff_windows_source_timezone_anonymize_and_privacy(self):
+        before = _snapshot_dir(self.cache)
+
+        for period in ("day", "week", "month"):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": {"period": period}},
+            })
+            self._assert_no_leaks(res)
+            self.assertFalse(res["result"]["isError"])
+            data = res["result"]["structuredContent"]
+            self.assertEqual(data["period"], period)
+            self.assertIn("metrics", data)
+            self.assertIn("sources", data)
+            self.assertIn("models", data)
+            self.assertIn("unpriced_tokens", data["metrics"])
+            self.assertIn("cache_hit_rate", data["metrics"])
+
+        # day window: today has claude (1800) + codex (1100) = 2900; yesterday has claude (500 unpriced).
+        day_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "day", "source": "claude", "timezone": "UTC"}},
+        })
+        self._assert_no_leaks(day_res)
+        day_data = day_res["result"]["structuredContent"]
+        self.assertEqual(day_data["metrics"]["total_tokens"]["current"], 1800)
+        self.assertEqual(day_data["metrics"]["total_tokens"]["previous"], 500)
+        self.assertEqual(day_data["metrics"]["unpriced_tokens"]["previous"], 500)
+        self.assertEqual(day_data["sources_filter"], ["claude"])
+        self.assertEqual(day_data["timezone"], "UTC")
+
+        # anonymize=True must pseudonymize both model and label in movers list.
+        anon_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 62,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "week", "anonymize": True}},
+        })
+        self._assert_no_leaks(anon_res)
+        anon_data = anon_res["result"]["structuredContent"]
+        self.assertTrue(anon_data["anonymized"])
+        self.assertGreater(len(anon_data["models"]), 0)
+        for row in anon_data["models"]:
+            self.assertTrue(row["model"].startswith("Model-"), row)
+            self.assertTrue(row["label"].startswith("Model-"), row)
+        dumped_anon = json.dumps(anon_data, ensure_ascii=False)
+        self.assertNotIn("claude-sonnet-4.6", dumped_anon)
+        self.assertNotIn("gpt-5.3-codex", dumped_anon)
+
+        # Validation errors -> isError: True
+        for bad_args in (
+            {"period": "all"},
+            {"period": "year"},
+            {"source": "bogus"},
+            {"timezone": "Mars/Olympus"},
+            {"anonymize": "yes"},
+            {"extra": 1},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
 
 
 class McpServerCliSubprocessTests(unittest.TestCase):
@@ -750,6 +900,24 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         )
         self.assertEqual(lazy_check.returncode, 0, lazy_check.stderr)
 
+    def test_cp1252_zh_help_and_print_config(self):
+        env = self.env.copy()
+        env["PYTHONIOENCODING"] = "cp1252"
+        for argv in (
+            [sys.executable, "-m", "tokens_cli", "mcp", "--help", "--lang", "zh"],
+            [sys.executable, "-m", "tokens_cli", "mcp", "--print-config", "--client", "cursor"],
+        ):
+            proc = subprocess.run(
+                argv,
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(proc.stderr, b"")
+            self.assertTrue(proc.stdout.strip())
+
     def test_stdio_end_to_end_subprocess(self):
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -760,6 +928,8 @@ class McpServerCliSubprocessTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "tokens_daily_usage", "arguments": {"days": 7}}},
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "tokens_quota_status", "arguments": {}}},
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "tokens_pricing_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "tokens_budget_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "tokens_period_diff", "arguments": {"period": "week"}}},
         ]
         stdin_text = "\n".join(json.dumps(r) for r in requests) + "\n"
         proc = subprocess.run(
@@ -778,11 +948,14 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertNotIn(PATH_CANARY, proc.stdout)
 
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(len(responses[2]["result"]["tools"]), 6)
         self.assertEqual(responses[3]["result"]["structuredContent"]["requests"], 3)
         self.assertEqual(len(responses[4]["result"]["structuredContent"]["buckets"]), 7)
         self.assertTrue(responses[5]["result"]["structuredContent"]["read_only_cache"])
         self.assertIn("bundled_official_model_count", responses[6]["result"]["structuredContent"])
+        self.assertNotIn("config_path", responses[7]["result"]["structuredContent"])
+        self.assertEqual(responses[8]["result"]["structuredContent"]["period"], "week")
 
 
 if __name__ == "__main__":
