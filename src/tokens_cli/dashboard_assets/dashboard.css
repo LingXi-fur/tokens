@@ -827,7 +827,11 @@ body[data-live=prepare] #meta{display:none}
 .cost-pager{margin-top:10px}
 .cost-pager .pager-info{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
 /* 单价编辑器 */
-.cost-modal .cost-sheet{width:min(860px,94vw);max-height:88vh;display:flex;flex-direction:column}
+.cost-modal .cost-sheet{width:min(860px,94vw);max-height:88vh;display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain}
+@media(max-width:640px),(max-height:760px){
+  .cost-modal .cost-sheet{display:block}
+  .cost-modal .cost-ed-scroll{overflow:visible;min-height:0}
+}
 .cost-ed-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
 .cost-cur-label{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
 #cost-currency{font:inherit;font-size:12.5px;color:var(--ink);background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:5px 8px}

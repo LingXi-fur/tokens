@@ -361,7 +361,8 @@ class PricingUiBrowserTests(unittest.TestCase):
                 html, _, _ = _build_dashboard_html(live=False, catalog=_make_catalog(), language=lang)
                 path = Path(tmp) / "dashboard.html"
                 path.write_text(html, encoding="utf-8")
-                ctx = self._browser.new_context()
+                width = 320 if lang == "zh" else 390
+                ctx = self._browser.new_context(viewport={"width": width, "height": 844})
                 try:
                     page = ctx.new_page()
                     page.set_default_timeout(5000)
@@ -381,9 +382,17 @@ class PricingUiBrowserTests(unittest.TestCase):
                     label = "公开价目表" if lang == "zh" else "catalog"
                     self.assertIn(label, confirm.inner_text().lower())
                     self.assertIn(label, confirm.get_attribute("aria-label").lower())
+                    page.locator("#cost-save").click()
+                    self.assertIn(label, page.locator("#cost-editor-status").inner_text().lower())
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
                     confirm.locator("button[data-cost-restore-ok]").click()
                     self.assertIn(label, page.locator("#cost-editor-status").inner_text().lower())
                     self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                    page.locator("#cost-cancel").click()
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                    page.evaluate("openCostEditor()")
+                    page.locator("#cost-save").click()
+                    self.assertEqual(page.locator("#cost-modal").get_attribute("aria-hidden"), "true")
                 finally:
                     ctx.close()
 

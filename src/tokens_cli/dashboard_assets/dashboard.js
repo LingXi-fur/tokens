@@ -7617,7 +7617,10 @@ function costSaveDraft(){
   }
   if(costPendingRestoreKey){
     if(costShowEditorKey(costPendingRestoreKey)){
-      if(status)status.textContent=costT('请先确认或取消恢复官方参考，再保存。','Confirm or cancel the reference restore before saving.');
+      const model=costRowModelByKey(costPendingRestoreKey);
+      if(status)status.textContent=model&&costEditorRefFor(model)?.fromCatalog
+        ?costT('请先确认或取消恢复公开价目表价格，再保存。','Confirm or cancel the catalog price restore before saving.')
+        :costT('请先确认或取消恢复官方参考，再保存。','Confirm or cancel the reference restore before saving.');
       document.querySelector('#cost-editor-list button[data-cost-restore-cancel]')?.focus();
     }else if(status)status.textContent=costT('待确认的模型已不在当前模型列表中；请取消编辑后重新打开，不会丢弃已存配置。','The model awaiting confirmation is no longer in the current model list; cancel and reopen the editor. Saved settings are unchanged.');
     return;
