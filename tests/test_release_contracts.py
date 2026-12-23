@@ -17,6 +17,19 @@ README = ROOT / "README.md"
 PREVIEW = ROOT / "docs" / "assets" / "readme-preview.png"
 
 
+def _sandbox_env(home):
+    # Cline and Roo use XDG_CONFIG_HOME or APPDATA even when HOME changes.
+    env = os.environ.copy()
+    for key in (
+        "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA",
+        "TOKENS_CLINE_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME",
+        "TOKENS_ANTIGRAVITY_DIR", "OPENCODE_DB",
+    ):
+        env.pop(key, None)
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(SRC))
+    return env
+
+
 def _toml_section(text, name):
     match = re.search(
         rf"(?ms)^\[{re.escape(name)}\]\s*$\n(.*?)(?=^\[|\Z)",
@@ -53,12 +66,7 @@ class ReleaseContractsTests(unittest.TestCase):
             work = sandbox / "work"
             home.mkdir()
             work.mkdir()
-            env = os.environ.copy()
-            env["HOME"] = str(home)
-            env["USERPROFILE"] = str(home)
-            env["PYTHONPATH"] = str(SRC)
-            env.pop("XDG_CACHE_HOME", None)
-            env.pop("LOCALAPPDATA", None)
+            env = _sandbox_env(home)
 
             version = subprocess.run(
                 [sys.executable, "-m", "tokens_cli", "--version"],
@@ -91,6 +99,9 @@ class ReleaseContractsTests(unittest.TestCase):
             self.assertIn(str(home / ".claude" / "projects"), output)
             self.assertIn(str(home / ".gemini" / "tmp"), output)
             self.assertIn(str(home / ".codex" / "sessions"), output)
+            from tokens_cli import config
+            cline_root = config.resolve_cline_dirs(env={}, home=str(home))[0]
+            self.assertIn(cline_root, output)
             real_home = str(Path.home())
             if real_home != str(home):
                 self.assertNotIn(real_home, output)
@@ -177,10 +188,7 @@ class ReleaseContractsTests(unittest.TestCase):
             work = sandbox / "work"
             home.mkdir()
             work.mkdir()
-            env = os.environ.copy()
-            env.update(HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(SRC))
-            env.pop("XDG_CACHE_HOME", None)
-            env.pop("LOCALAPPDATA", None)
+            env = _sandbox_env(home)
             probe = subprocess.run(
                 [
                     sys.executable,

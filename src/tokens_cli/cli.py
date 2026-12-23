@@ -3,6 +3,7 @@
 import calendar
 import importlib
 import json
+import os
 import re
 import sys
 from datetime import date, datetime, timedelta
@@ -1082,6 +1083,15 @@ class _ColdStartHint:
         return False
 
 
+def _windows_pipe_encoding():
+    """Keep redirected bilingual text readable on legacy Windows code pages."""
+    if sys.platform != "win32" or os.environ.get("PYTHONIOENCODING"):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if _is_line_argv(raw_argv):
@@ -1100,9 +1110,13 @@ def main(argv=None):
         budget_module = globals().get("budget_cli") or __getattr__("budget_cli")
         return budget_module.run_cli(raw_argv)
     if _is_mcp_argv(raw_argv):
+        if argv is None:
+            _windows_pipe_encoding()
         mcp_module = globals().get("mcp_server") or __getattr__("mcp_server")
         return mcp_module.run_cli(raw_argv)
     if _is_diff_argv(raw_argv):
+        if argv is None:
+            _windows_pipe_encoding()
         diff_module = globals().get("diff_cli") or __getattr__("diff_cli")
         return diff_module.run_cli(raw_argv)
     _ensure_cli_imports()

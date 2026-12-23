@@ -505,7 +505,7 @@ class SetupStarshipTests(unittest.TestCase):
             "[directory]\n"
             'style = "bold cyan"  # keep trailing comment\n'
         )
-        self.config_file.write_text(original, encoding="utf-8", newline="")
+        self.config_file.write_bytes(original.encode("utf-8"))
         if os.name == "posix":
             os.chmod(self.config_file, 0o640)
 
@@ -534,7 +534,7 @@ class SetupStarshipTests(unittest.TestCase):
     def test_idempotent_rerun_and_uninstall_round_trip(self):
         self.config_file.parent.mkdir(parents=True)
         original = 'add_newline = false\n\n[character]\nsuccess_symbol = "[>](green)"\n'
-        self.config_file.write_text(original, encoding="utf-8", newline="")
+        self.config_file.write_bytes(original.encode("utf-8"))
 
         rc1, _, err1 = self._run_cli(["setup", "starship", "--lang", "en"])
         self.assertEqual(0, rc1, err1)
@@ -565,7 +565,7 @@ class SetupStarshipTests(unittest.TestCase):
     def test_crlf_line_endings_preserved_on_install_and_uninstall(self):
         self.config_file.parent.mkdir(parents=True)
         original = "# crlf config\r\nadd_newline = false\r\n"
-        self.config_file.write_text(original, encoding="utf-8", newline="")
+        self.config_file.write_bytes(original.encode("utf-8"))
 
         rc, _, err = self._run_cli(["setup", "starship"])
         self.assertEqual(0, rc, err)
@@ -615,7 +615,7 @@ class SetupStarshipTests(unittest.TestCase):
             "[time]\n"
             "disabled = false\n"
         )
-        self.config_file.write_text(external, encoding="utf-8", newline="")
+        self.config_file.write_bytes(external.encode("utf-8"))
 
         # Uninstall skips unmanaged config.
         rc_u, out_u, _ = self._run_cli(["setup", "starship", "--uninstall", "--json"])
@@ -667,7 +667,7 @@ class SetupStarshipTests(unittest.TestCase):
             "[custom.tokens]\n"
             '"""\n'
         )
-        self.config_file.write_text(content, encoding="utf-8", newline="")
+        self.config_file.write_bytes(content.encode("utf-8"))
         rc, out, err = self._run_cli(["setup", "starship", "--json"])
         self.assertEqual(0, rc, err)
         self.assertEqual("installed", json.loads(out)["state"])
@@ -798,7 +798,7 @@ class SetupTmuxTests(unittest.TestCase):
             "set -g status-interval 30\n"
             'set -g status-right "%H:%M"\n'
         )
-        self.tmux_conf.write_text(original, encoding="utf-8", newline="")
+        self.tmux_conf.write_bytes(original.encode("utf-8"))
         if os.name == "posix":
             os.chmod(self.tmux_conf, 0o640)
 
@@ -818,7 +818,7 @@ class SetupTmuxTests(unittest.TestCase):
 
     def test_unmanaged_tokens_line_refused_without_force_and_allowed_with_force(self):
         existing = "set -g status-right '#(tokens line) | %H:%M'\n"
-        self.tmux_conf.write_text(existing, encoding="utf-8", newline="")
+        self.tmux_conf.write_bytes(existing.encode("utf-8"))
 
         # Uninstall skips unmanaged config.
         rc_u, out_u, _ = self._run_cli(["setup", "tmux", "--uninstall", "--json"])
@@ -847,13 +847,13 @@ class SetupTmuxTests(unittest.TestCase):
 
     def test_commented_tokens_line_does_not_conflict_and_corrupt_markers_refused(self):
         commented = "# set -g status-right '#(tokens line) | %H:%M'\n"
-        self.tmux_conf.write_text(commented, encoding="utf-8", newline="")
+        self.tmux_conf.write_bytes(commented.encode("utf-8"))
         rc, out, err = self._run_cli(["setup", "tmux", "--json"])
         self.assertEqual(0, rc, err)
         self.assertEqual("installed", json.loads(out)["state"])
 
         corrupt = f"{setup_cli.TMUX_MARKER_END}\nset -ag status-right foo\n{setup_cli.TMUX_MARKER_START}\n"
-        self.tmux_conf.write_text(corrupt, encoding="utf-8", newline="")
+        self.tmux_conf.write_bytes(corrupt.encode("utf-8"))
         rc_c, out_c, _ = self._run_cli(["setup", "tmux", "--force", "--json"])
         self.assertEqual(1, rc_c)
         self.assertEqual("invalid_markers", json.loads(out_c)["state"])

@@ -890,7 +890,7 @@ class PricingCatalogTests(unittest.TestCase):
             "unsupported_encoding",
             pricing_catalog._classify_fetch_error(ValueError("unsupported_encoding")),
         )
-        http_err = urllib.error.HTTPError("https://secret.example", 502, "Bad Gateway", {}, None)
+        http_err = urllib.error.HTTPError("https://secret.example", 502, "Bad Gateway", {}, io.BytesIO())
         try:
             self.assertEqual("http_502", pricing_catalog._classify_fetch_error(http_err))
         finally:

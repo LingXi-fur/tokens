@@ -385,6 +385,24 @@ class DiffCliEntrypointTests(unittest.TestCase):
             self.assertEqual(1, len(err.getvalue().strip().splitlines()), err.getvalue())
             self.assertIn(expected_substr, err.getvalue())
 
+    def test_windows_pipes_default_to_utf8_and_honor_explicit_encoding(self):
+        import io
+        from tokens_cli import cli
+
+        for override in ("", "cp1252"):
+            with self.subTest(override=override), io.BytesIO() as raw:
+                with io.TextIOWrapper(raw, encoding="cp1252") as stream, \
+                        mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(sys, "stdout", stream), \
+                        mock.patch.object(sys, "stderr", stream), \
+                        mock.patch.dict(os.environ, {"PYTHONIOENCODING": override}):
+                    cli._windows_pipe_encoding()
+                    if override:
+                        self.assertEqual(stream.encoding, override)
+                    else:
+                        print("周期对比", end="", flush=True)
+                        self.assertEqual(raw.getvalue().decode("utf-8"), "周期对比")
+
     def test_lazy_fast_path_registration_and_help(self):
         env = os.environ.copy()
         env["PYTHONPATH"] = str(SRC)
