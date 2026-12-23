@@ -2521,21 +2521,25 @@
     fillStrokeRoundRect(ctx, segX, segY, segW, segH, 7, p.track, null, 0);
 
     if (tools.length && !isEmpty) {
-      ctx.save();
-      canvasRoundRectPath(ctx, segX, segY, segW, segH, 7);
-      ctx.clip();
-      const segGap = 2;
-      const usableW = segW - segGap * Math.max(0, tools.length - 1);
-      let cursorX = segX;
-      tools.forEach((row, idx) => {
-        const sw = idx === tools.length - 1
-          ? (segX + segW) - cursorX
-          : Math.max(4, usableW * row.share);
-        ctx.fillStyle = p.series[Math.min(idx, p.series.length - 1)];
-        ctx.fillRect(cursorX, segY, sw, segH);
-        cursorX += sw + segGap;
-      });
-      ctx.restore();
+      const barTools = tools.filter(row => row.share > 0);
+      if (barTools.length) {
+        ctx.save();
+        canvasRoundRectPath(ctx, segX, segY, segW, segH, 7);
+        ctx.clip();
+        const segGap = 2;
+        const usableW = segW - segGap * Math.max(0, barTools.length - 1);
+        let cursorX = segX;
+        barTools.forEach((row, idx) => {
+          const sw = idx === barTools.length - 1
+            ? (segX + segW) - cursorX
+            : Math.max(4, usableW * row.share);
+          const colorIdx = tools.indexOf(row);
+          ctx.fillStyle = p.series[Math.min(colorIdx >= 0 ? colorIdx : idx, p.series.length - 1)];
+          ctx.fillRect(cursorX, segY, sw, segH);
+          cursorX += sw + segGap;
+        });
+        ctx.restore();
+      }
 
       tools.slice(0, 5).forEach((row, idx) => {
         const col = idx % 2;
@@ -2601,8 +2605,10 @@
         ctx.fillText(truncateCanvasText(ctx, row.key, Math.max(120, 444 - rightW)), 660, ry);
 
         fillStrokeRoundRect(ctx, 660, ry + 10, 460, 6, 3, p.track, null, 0);
-        const barFillW = Math.max(6, 460 * (row.share / maxShare));
-        fillStrokeRoundRect(ctx, 660, ry + 10, barFillW, 6, 3, p.series[Math.min(idx, p.series.length - 1)], null, 0);
+        if (row.share > 0) {
+          const barFillW = Math.max(6, 460 * (row.share / maxShare));
+          fillStrokeRoundRect(ctx, 660, ry + 10, barFillW, 6, 3, p.series[Math.min(idx, p.series.length - 1)], null, 0);
+        }
       });
     }
 
