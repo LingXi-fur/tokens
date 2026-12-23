@@ -24,6 +24,7 @@ LOGIC_TESTS = (
     "tests.test_card",
     "tests.test_badge_cli",
     "tests.test_budget_cli",
+    "tests.test_completion_cli",
     "tests.test_diff_cli",
     "tests.test_wrapped_cli",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",

@@ -12,13 +12,14 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped"]
+            "diff", "badge", "wrapped", "completion"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
     "badge_cli": ".badge_cli",
     "budget_cli": ".budget_cli",
     "card": ".card",
+    "completion_cli": ".completion_cli",
     "config": ".config",
     "demo": ".demo",
     "diff_cli": ".diff_cli",
@@ -372,6 +373,11 @@ def _is_badge_argv(raw_argv):
 def _is_wrapped_argv(raw_argv):
     """Return True when argv invokes the `tokens wrapped` subcommand."""
     return _first_positional(raw_argv) == "wrapped"
+
+
+def _is_completion_argv(raw_argv):
+    """Return True when argv invokes the `tokens completion` subcommand."""
+    return _first_positional(raw_argv) == "completion"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1138,6 +1144,9 @@ def main(argv=None):
     if _is_wrapped_argv(raw_argv):
         wrapped_module = globals().get("wrapped_cli") or __getattr__("wrapped_cli")
         return wrapped_module.run_cli(raw_argv)
+    if _is_completion_argv(raw_argv):
+        completion_module = globals().get("completion_cli") or __getattr__("completion_cli")
+        return completion_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1185,6 +1194,8 @@ def main(argv=None):
         return badge_cli.run_cli(raw_argv)
     if args.range == "wrapped":
         return wrapped_cli.run_cli(raw_argv)
+    if args.range == "completion":
+        return completion_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
