@@ -2263,3 +2263,265 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 :root[data-theme=dark] .almanac-sheet .capsule-controls span{color:var(--muted)}
 :root[data-theme=dark] .almanac-sheet .capsule-controls button{background:var(--surface-2);border-color:var(--border);color:var(--ink)}
 :root[data-theme=dark] .almanac-sheet .capsule-progress i.on{background:var(--accent);box-shadow:none}
+
+/* ===== #150 v0.6.0 Apple Liquid Glass — Restrained & Refined Chrome ===== */
+:root{
+  --tk-glass-bg:rgba(248,248,252,.76);
+  --tk-glass-bg-solid:#F6F6F8;
+  --tk-glass-border:rgba(60,60,67,.16);
+  --tk-glass-rim:inset 0 1px 0 rgba(255,255,255,.78),inset 0 -0.5px 0 rgba(0,0,0,.06);
+  --tk-glass-shadow:0 18px 44px rgba(0,0,0,.14),0 4px 12px rgba(0,0,0,.06);
+  --tk-glass-blur:blur(22px) saturate(185%);
+  --tk-glass-active:rgba(0,0,0,.08);
+  --tk-glass-hover:rgba(0,0,0,.05);
+  --tk-glass-accent-soft:rgba(0,102,204,.14);
+  --tk-cmdk-scrim:rgba(16,16,22,.24);
+  --tk-glass-sheen:rgba(255,255,255,.42);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme=light]){
+    --tk-glass-bg:rgba(28,28,32,.70);
+    --tk-glass-bg-solid:#1C1C1E;
+    --tk-glass-border:rgba(255,255,255,.14);
+    --tk-glass-rim:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -0.5px 0 rgba(255,255,255,.04);
+    --tk-glass-shadow:0 22px 54px rgba(0,0,0,.56),0 6px 16px rgba(0,0,0,.30);
+    --tk-glass-active:rgba(255,255,255,.15);
+    --tk-glass-hover:rgba(255,255,255,.08);
+    --tk-glass-accent-soft:rgba(10,132,255,.22);
+    --tk-cmdk-scrim:rgba(0,0,0,.48);
+    --tk-glass-sheen:rgba(255,255,255,.20);
+  }
+}
+:root[data-theme=dark]{
+  --tk-glass-bg:rgba(28,28,32,.70);
+  --tk-glass-bg-solid:#1C1C1E;
+  --tk-glass-border:rgba(255,255,255,.14);
+  --tk-glass-rim:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -0.5px 0 rgba(255,255,255,.04);
+  --tk-glass-shadow:0 22px 54px rgba(0,0,0,.56),0 6px 16px rgba(0,0,0,.30);
+  --tk-glass-active:rgba(255,255,255,.15);
+  --tk-glass-hover:rgba(255,255,255,.08);
+  --tk-glass-accent-soft:rgba(10,132,255,.22);
+  --tk-cmdk-scrim:rgba(0,0,0,.48);
+  --tk-glass-sheen:rgba(255,255,255,.20);
+}
+
+/* Header subtle Command Palette trigger pill (inside .brand so .topbar-controls stays 3) */
+.bento-cmdk-pill{
+  display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;flex-shrink:0;
+  border:1px solid var(--tk-glass-border);border-radius:var(--radius-pill);
+  background:var(--tk-glass-bg);color:var(--text-secondary);
+  box-shadow:var(--tk-glass-rim);
+  font-family:var(--font-sans);font-size:12px;font-weight:500;cursor:pointer;
+  transition:color 140ms ease,background 140ms ease,border-color 140ms ease,transform 180ms cubic-bezier(.22,1,.36,1);
+}
+.bento-cmdk-pill svg{width:13px;height:13px;flex-shrink:0}
+.bento-cmdk-pill:hover{color:var(--text-primary);background:var(--bg-surface-alt)}
+.bento-cmdk-pill:active{transform:scale(.96)}
+.bento-cmdk-pill:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.bento-cmdk-kbd{
+  font-family:var(--font-sans);font-size:11px;font-weight:600;line-height:1;
+  color:var(--text-secondary);letter-spacing:.01em;
+}
+@media(max-width:640px){
+  .bento-cmdk-pill{display:none}
+}
+
+/* 1. Dynamic Island Floating Dock (revealed only when scrolled past hero header) */
+.bento-glass-dock{
+  position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom,0px));z-index:55;
+  display:inline-flex;align-items:center;gap:8px;max-width:calc(100vw - 20px);
+  padding:6px 8px 6px 14px;border-radius:var(--radius-pill);box-sizing:border-box;
+  background:var(--tk-glass-bg);
+  -webkit-backdrop-filter:var(--tk-glass-blur);backdrop-filter:var(--tk-glass-blur);
+  border:1px solid var(--tk-glass-border);
+  box-shadow:var(--tk-glass-rim),var(--tk-glass-shadow);
+  color:var(--text-primary);font-family:var(--font-sans);
+  opacity:0;pointer-events:none;
+  transform:translate(-50%,16px) scale(.96);
+  transition:opacity 240ms cubic-bezier(.22,1,.36,1),transform 320ms cubic-bezier(.22,1,.36,1);
+}
+.bento-glass-dock.is-visible{
+  opacity:1;pointer-events:auto;
+  transform:translate(-50%,0) scale(1);
+}
+.dock-metric{display:inline-flex;align-items:baseline;gap:6px;white-space:nowrap;min-width:0}
+.dock-metric strong{font-size:13px;font-weight:650;letter-spacing:-.01em;color:var(--text-primary);font-variant-numeric:tabular-nums}
+.dock-metric-sub{font-size:11.5px;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.dock-quota-pill{
+  display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:var(--radius-pill);
+  font-size:11px;font-weight:600;white-space:nowrap;flex-shrink:0;
+  background:var(--tk-glass-accent-soft);color:var(--accent);
+}
+.dock-quota-pill[data-warn="true"]{background:rgba(255,159,10,.18);color:var(--status-warning)}
+.dock-quota-pill[hidden]{display:none}
+.dock-sep{width:1px;height:18px;background:var(--separator);flex-shrink:0}
+.dock-ranges{display:inline-flex;align-items:center;gap:2px;flex-shrink:0}
+.dock-ranges button{
+  height:28px;min-width:34px;padding:0 9px;border:0;border-radius:var(--radius-pill);
+  background:transparent;color:var(--text-secondary);font-family:var(--font-sans);
+  font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;
+  transition:background 150ms ease,color 150ms ease,transform 150ms ease;
+}
+.dock-ranges button:hover{color:var(--text-primary);background:var(--tk-glass-hover)}
+.dock-ranges button[aria-pressed="true"]{background:var(--tk-glass-active);color:var(--text-primary)}
+.dock-ranges button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.dock-icon-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  height:28px;min-width:28px;padding:0 8px;border:0;border-radius:var(--radius-pill);
+  background:transparent;color:var(--text-secondary);font-family:var(--font-sans);
+  font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0;white-space:nowrap;
+  transition:background 150ms ease,color 150ms ease,transform 150ms ease;
+}
+.dock-icon-btn svg{width:14px;height:14px;flex-shrink:0}
+.dock-icon-btn:hover{background:var(--tk-glass-hover);color:var(--text-primary)}
+.dock-icon-btn:active,.dock-ranges button:active{transform:scale(.94)}
+.dock-icon-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.dock-share-btn{background:var(--tk-glass-active);color:var(--text-primary)}
+@media(max-width:520px){
+  .bento-glass-dock{padding:5px 6px 5px 10px;gap:5px;bottom:max(12px,env(safe-area-inset-bottom,0px))}
+  .dock-metric-sub,.dock-sep-tail,.dock-kbd,.dock-quota-pill{display:none!important}
+  .dock-metric strong{font-size:12px}
+  .dock-ranges button{height:30px;min-width:30px;padding:0 7px;font-size:11.5px}
+  .dock-icon-btn{height:30px;min-width:30px;padding:0 6px}
+}
+
+/* 2. Restrained Liquid Glass Command Palette (⌘K / Ctrl+K) */
+.tk-cmdk-modal{
+  position:fixed;inset:0;z-index:120;display:flex;align-items:flex-start;justify-content:center;
+  padding:min(14vh,108px) 16px 24px;
+  background:var(--tk-cmdk-scrim);
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  opacity:0;pointer-events:none;
+  transition:opacity 180ms cubic-bezier(.22,1,.36,1);
+}
+.tk-cmdk-modal.open{opacity:1;pointer-events:auto}
+.tk-cmdk-sheet{
+  width:min(560px,100%);max-height:min(70vh,520px);display:flex;flex-direction:column;overflow:hidden;
+  border-radius:22px;box-sizing:border-box;
+  background:var(--tk-glass-bg);
+  -webkit-backdrop-filter:var(--tk-glass-blur);backdrop-filter:var(--tk-glass-blur);
+  border:1px solid var(--tk-glass-border);
+  box-shadow:var(--tk-glass-rim),var(--tk-glass-shadow);
+  color:var(--text-primary);font-family:var(--font-sans);
+  transform:translateY(-8px) scale(.97);
+  transition:transform 260ms cubic-bezier(.22,1,.36,1);
+}
+.tk-cmdk-modal.open .tk-cmdk-sheet{transform:translateY(0) scale(1)}
+.tk-cmdk-search-row{
+  display:flex;align-items:center;gap:10px;padding:14px 16px;
+  border-bottom:1px solid var(--separator);flex-shrink:0;
+}
+.tk-cmdk-search-row svg{width:16px;height:16px;color:var(--text-secondary);flex-shrink:0}
+.tk-cmdk-search-row input{
+  flex:1;min-width:0;border:0;outline:0;background:transparent;
+  color:var(--text-primary);font-family:var(--font-sans);font-size:15px;font-weight:450;line-height:1.4;
+}
+.tk-cmdk-search-row input::placeholder{color:var(--text-tertiary)}
+.tk-cmdk-esc{
+  font-family:var(--font-sans);font-size:11px;font-weight:600;line-height:1;
+  padding:4px 7px;border-radius:7px;color:var(--text-secondary);
+  background:var(--tk-glass-hover);border:1px solid var(--separator);flex-shrink:0;
+}
+.tk-cmdk-list{
+  list-style:none;margin:0;padding:8px;overflow-y:auto;flex:1;min-height:0;
+}
+.tk-cmdk-group{
+  padding:8px 10px 4px;font-size:11px;font-weight:600;letter-spacing:.03em;
+  text-transform:uppercase;color:var(--text-tertiary);
+}
+.tk-cmdk-item{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:9px 12px;border-radius:12px;cursor:pointer;font-size:13.5px;
+  color:var(--text-primary);transition:background 100ms ease;
+}
+.tk-cmdk-item:hover,.tk-cmdk-item.is-active{background:var(--tk-glass-accent-soft)}
+.tk-cmdk-item-main{display:flex;align-items:center;gap:10px;min-width:0}
+.tk-cmdk-item-dot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex-shrink:0;opacity:.75}
+.tk-cmdk-item-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.tk-cmdk-item-hint{font-size:11.5px;color:var(--text-secondary);white-space:nowrap;flex-shrink:0}
+.tk-cmdk-empty{padding:28px 16px;text-align:center;font-size:13.5px;color:var(--text-secondary)}
+.tk-cmdk-foot{
+  display:flex;align-items:center;gap:14px;padding:9px 16px;
+  border-top:1px solid var(--separator);font-size:11.5px;color:var(--text-secondary);flex-shrink:0;
+}
+.tk-cmdk-foot em{font-style:normal}
+.tk-cmdk-foot kbd{
+  font-family:var(--font-sans);font-size:10.5px;font-weight:600;padding:2px 5px;
+  border-radius:5px;background:var(--tk-glass-hover);border:1px solid var(--separator);margin-right:3px;
+}
+.tk-cmdk-status{margin-left:auto;color:var(--accent);font-weight:500;white-space:nowrap}
+
+/* 3. Smooth rolling digit/number transition + subtle Liquid Border Beam */
+#bento-kpi-tokens,#bento-hero-value{font-variant-numeric:tabular-nums}
+@keyframes tk-kpi-roll{
+  0%{opacity:.45;transform:translateY(.22em)}
+  100%{opacity:1;transform:translateY(0)}
+}
+.tk-kpi-roll{animation:tk-kpi-roll 220ms cubic-bezier(.22,1,.36,1) both}
+
+@keyframes tk-border-beam{
+  0%{transform:rotate(0deg)}
+  100%{transform:rotate(360deg)}
+}
+.bento-hero-card{position:relative}
+.bento-hero-card.tk-border-beam{overflow:hidden}
+.bento-hero-card.tk-border-beam::after{
+  content:"";position:absolute;inset:0;padding:1.5px;border-radius:inherit;pointer-events:none;z-index:2;
+  background:conic-gradient(from 0deg,transparent 0deg,transparent 255deg,rgba(10,132,255,.78) 315deg,rgba(110,200,255,.92) 340deg,transparent 360deg);
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;mask-composite:exclude;
+  animation:tk-border-beam 1.9s linear infinite;
+}
+
+/* 4. 3-Skin Holographic 3D Tilt Preview for Bento Share Card */
+.bento-share-head-controls{flex-wrap:wrap;justify-content:flex-end}
+.bento-share-preview-stage{
+  perspective:900px;width:100%;
+}
+.bento-share-preview{
+  position:relative;border-radius:18px;overflow:hidden;
+  transform:rotateX(var(--tilt-x,0deg)) rotateY(var(--tilt-y,0deg));
+  transform-style:preserve-3d;
+  transition:transform 260ms cubic-bezier(.22,1,.36,1),box-shadow 260ms ease;
+  will-change:transform;
+}
+.bento-share-preview.is-tilting{transition:box-shadow 180ms ease}
+.bento-share-preview[data-skin="glass"]{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 18px 42px rgba(10,132,255,.16);
+}
+.bento-share-preview[data-skin="titanium"]{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 16px 36px rgba(0,0,0,.22);
+}
+.bento-share-preview[data-skin="ink"]{
+  box-shadow:0 12px 28px rgba(0,0,0,.18);
+}
+.bento-share-sheen{
+  position:absolute;inset:0;pointer-events:none;border-radius:inherit;
+  background:radial-gradient(420px circle at var(--sheen-x,50%) var(--sheen-y,50%),var(--tk-glass-sheen),transparent 62%);
+  opacity:var(--sheen-op,0);
+  transition:opacity 220ms ease;
+  mix-blend-mode:screen;
+}
+:root[data-theme="light"] .bento-share-sheen{mix-blend-mode:soft-light}
+.bento-share-preview[data-skin="ink"] .bento-share-sheen{display:none}
+@media(max-width:640px){
+  .bento-share-head-controls{width:100%;justify-content:space-between}
+  .bento-share-skin-seg button{min-height:36px;padding:0 9px;font-size:12px}
+}
+
+/* Reduced motion & reduced transparency graceful fallbacks */
+@media (prefers-reduced-motion:reduce){
+  .bento-glass-dock,.tk-cmdk-modal,.tk-cmdk-sheet,.bento-share-preview,.bento-cmdk-pill{transition:none!important}
+  .bento-share-preview{transform:none!important}
+  .bento-share-sheen,.bento-hero-card.tk-border-beam::after{display:none!important}
+  .tk-kpi-roll{animation:none!important}
+}
+@media (prefers-reduced-transparency:reduce),(forced-colors:active){
+  .bento-glass-dock,.tk-cmdk-sheet,.bento-cmdk-pill{
+    background:var(--tk-glass-bg-solid)!important;
+    -webkit-backdrop-filter:none!important;
+    backdrop-filter:none!important;
+    border-color:var(--separator-strong)!important;
+  }
+  .tk-cmdk-modal{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+}
