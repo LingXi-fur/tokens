@@ -37,7 +37,7 @@
 
     <h2 id="five-tokens">五种 token 各是什么</h2>
     <p><code>tokens</code> 把每条可计费记录归到五个分量：<code>input</code>（新发出的输入）、<code>output</code>（模型生成的回复）、<code>cache_read</code>（命中的缓存前缀）、<code>cache_write</code>（写入缓存的前缀）、<code>thoughts</code>（单列计费的思考 token）。</p>
-    <p>五个来源日志里的字段叫法不同。在已核实的来源中，Claude Code 的输入不含缓存，Gemini CLI 有总量守恒校验，Codex 的原始 <code>input_tokens</code> 包含缓存部分并在计费时扣除 <code>cached_input_tokens</code>；OpenCode 与 Antigravity 已用本机记录和上游源码核实（2026 年 12 月，高置信）：input 已扣除缓存，缓存读取不会重复计费。</p>
+    <p>不同来源的日志字段名称各异。在已核实的来源中，Claude Code 的输入不含缓存，Gemini CLI 有总量守恒校验，Codex 的原始 <code>input_tokens</code> 包含缓存部分并在计费时扣除 <code>cached_input_tokens</code>；OpenCode 与 Antigravity 已用本机记录和上游源码核实（2026 年 12 月，高置信）：input 已扣除缓存，缓存读取不会重复计费。</p>
     <div class="table-wrap">
       <table>
         <thead>
