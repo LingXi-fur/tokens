@@ -32,10 +32,14 @@ PLACEHOLDER = "tokens: —"
 WARN_ENV = "TOKENS_LINE_WARN_USD"
 CLAUDE_QUOTA_CACHE_NAME = "claude-quota-v1.json"
 CLAUDE_QUOTA_CACHE_SCHEMA = 1
+BUDGET_CONFIG_NAME = "budget-v1.json"
+BUDGET_SCHEMA = 1
+DEFAULT_BUDGET_WARN_PERCENT = 80
+MAX_BUDGET_USD = 1_000_000_000.0
 _CLAUDE_RATE_LIMIT_WINDOWS = ("five_hour", "seven_day")
 FORMAT_FIELDS = frozenset({
     "cost", "session_cost", "tokens", "top", "top_share", "delta", "age", "unpriced",
-    "quota",
+    "quota", "budget",
 })
 UNPRICED_MIN_SHARE = 0.05
 CLAUDE_QUOTA_WARN_PERCENT = 80.0
@@ -71,6 +75,7 @@ def empty_summary():
         "delta_pct": None,
         "baseline_days": 0,
         "generated_at": None,
+        "budget": None,
     }
 
 
@@ -195,7 +200,7 @@ def _price_cost_row(model_entry, parts, uncertain, part_indices, rates_table, de
     return row_cost / decimal_cls(1_000_000)
 
 
-def _compute_today_cost_and_sources(payload, today):
+def _compute_cost_and_sources(payload, today):
     from decimal import Decimal
     from . import outcomes
 
@@ -207,6 +212,10 @@ def _compute_today_cost_and_sources(payload, today):
     unpriced_rows = 0
     priced_tokens = 0
     unpriced_tokens = 0
+    month_prefix = f"{today[:7]}-" if _valid_iso_day(today) else None
+    month_cost = Decimal(0)
+    month_priced_rows = 0
+    month_unpriced_rows = 0
 
     if (isinstance(cost, dict) and cost.get("schema") == 1
             and isinstance(cost.get("components"), list)
@@ -225,7 +234,14 @@ def _compute_today_cost_and_sources(payload, today):
             row_day, idx, parts, reported, _calls, uncertain = (
                 row[0], row[1], row[2], row[3], row[4], row[5],
             )
-            if row_day != today:
+            is_today = (row_day == today)
+            is_month = bool(
+                month_prefix
+                and isinstance(row_day, str)
+                and row_day.startswith(month_prefix)
+                and row_day <= today
+            )
+            if not is_today and not is_month:
                 continue
             if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(models):
                 continue
@@ -241,19 +257,26 @@ def _compute_today_cost_and_sources(payload, today):
                 if not isinstance(reported, bool) and isinstance(reported, int) and reported > 0
                 else 0
             )
-            if row_tokens > 0:
+            if is_today and row_tokens > 0:
                 source_tokens[source] = source_tokens.get(source, 0) + row_tokens
             row_usd = _price_cost_row(
                 model_entry, parts, uncertain, part_indices, rates_table, Decimal,
             )
             if row_usd is None:
-                unpriced_rows += 1
-                unpriced_tokens += row_tokens
+                if is_month:
+                    month_unpriced_rows += 1
+                if is_today:
+                    unpriced_rows += 1
+                    unpriced_tokens += row_tokens
                 continue
-            total_cost += row_usd
-            source_costs[source] = source_costs.get(source, Decimal(0)) + row_usd
-            priced_rows += 1
-            priced_tokens += row_tokens
+            if is_month:
+                month_cost += row_usd
+                month_priced_rows += 1
+            if is_today:
+                total_cost += row_usd
+                source_costs[source] = source_costs.get(source, Decimal(0)) + row_usd
+                priced_rows += 1
+                priced_tokens += row_tokens
 
     if not source_tokens:
         for entry in payload.get("achievement_daily") or ():
@@ -271,6 +294,13 @@ def _compute_today_cost_and_sources(payload, today):
         cost_usd = None
     else:
         cost_usd = 0.0
+
+    if month_priced_rows > 0:
+        month_cost_usd = round(float(month_cost), 6)
+    elif month_unpriced_rows > 0:
+        month_cost_usd = None
+    else:
+        month_cost_usd = 0.0
 
     total_cost_tokens = priced_tokens + unpriced_tokens
     unpriced_share = (
@@ -293,6 +323,13 @@ def _compute_today_cost_and_sources(payload, today):
             top_source = tok_sources[0][0]
             top_share = round(tok_sources[0][1] / tok_total, 4)
 
+    return cost_usd, top_source, top_share, unpriced_share, month_cost_usd
+
+
+def _compute_today_cost_and_sources(payload, today):
+    cost_usd, top_source, top_share, unpriced_share, _month_cost_usd = (
+        _compute_cost_and_sources(payload, today)
+    )
     return cost_usd, top_source, top_share, unpriced_share
 
 
@@ -391,9 +428,9 @@ def summarize_snapshot(payload, checked_at=None):
                     today_tokens = val
                 break
 
-    cost_usd, top_source, top_share, unpriced_share = (
-        _compute_today_cost_and_sources(payload, raw_day)
-        if raw_day else (0.0, None, None, None)
+    cost_usd, top_source, top_share, unpriced_share, month_cost_usd = (
+        _compute_cost_and_sources(payload, raw_day)
+        if raw_day else (0.0, None, None, None, 0.0)
     )
     top_source_label = _short_source_label(top_source, payload.get("source_labels"))
     clock = _parse_generated_clock(payload.get("generated"))
@@ -405,6 +442,7 @@ def summarize_snapshot(payload, checked_at=None):
         "day": raw_day,
         "timezone": tz_name,
         "cost_usd": cost_usd,
+        "month_cost_usd": month_cost_usd,
         "tokens": today_tokens,
         "top_source": top_source,
         "top_source_label": top_source_label,
@@ -413,6 +451,7 @@ def summarize_snapshot(payload, checked_at=None):
         "delta_pct": delta_pct,
         "baseline_days": baseline_days,
         "generated_at": generated_at,
+        "budget": None,
     }
 
 
@@ -665,6 +704,118 @@ def _stdin_claude_quota_cache(rate_limits, now_dt):
     if not windows:
         return None
     return {"observed_at": observed, "windows": windows}
+
+
+def budget_config_path(cache_dir=None):
+    directory = cache_dir if isinstance(cache_dir, str) and cache_dir else _default_cache_dir()
+    return os.path.join(directory, BUDGET_CONFIG_NAME)
+
+
+def load_budget_config(cache_dir=None):
+    """Lightweight read-only load of ``budget-v1.json`` (no heavy imports)."""
+    path = budget_config_path(cache_dir=cache_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != BUDGET_SCHEMA:
+        return None
+
+    def _pos_usd(val):
+        if val is None:
+            return None
+        num = _finite_number(val)
+        if num is None or num <= 0.0 or num > MAX_BUDGET_USD:
+            return False
+        return num
+
+    monthly = _pos_usd(data.get("monthly_usd"))
+    daily = _pos_usd(data.get("daily_usd"))
+    if monthly is False or daily is False:
+        return None
+    if monthly is None and daily is None:
+        return None
+    raw_warn = data.get("warn_percent", DEFAULT_BUDGET_WARN_PERCENT)
+    if isinstance(raw_warn, bool) or not isinstance(raw_warn, int) or not (1 <= raw_warn <= 100):
+        return None
+    return {
+        "monthly_usd": monthly,
+        "daily_usd": daily,
+        "warn_percent": raw_warn,
+    }
+
+
+def compute_line_budget(summary, *, cache_dir=None):
+    """Build the ``/api/line`` ``budget`` dict from an in-memory summary and config."""
+    if not isinstance(summary, dict) or not summary.get("has_snapshot"):
+        return None
+    cfg = load_budget_config(cache_dir=cache_dir)
+    if cfg is None:
+        return None
+    monthly_usd = cfg["monthly_usd"]
+    daily_usd = cfg["daily_usd"]
+    warn_percent = cfg["warn_percent"]
+    today_spent = _finite_number(summary.get("cost_usd"))
+    month_spent = _finite_number(summary.get("month_cost_usd"))
+    month_percent = (
+        round(month_spent / monthly_usd * 100.0, 1)
+        if (monthly_usd is not None and month_spent is not None)
+        else None
+    )
+    daily_percent = (
+        round(today_spent / daily_usd * 100.0, 1)
+        if (daily_usd is not None and today_spent is not None)
+        else None
+    )
+    warn = bool(
+        (month_percent is not None and month_percent >= warn_percent)
+        or (daily_percent is not None and daily_percent >= warn_percent)
+    )
+    return {
+        "monthly_usd": monthly_usd,
+        "month_spent_usd": month_spent,
+        "month_percent": month_percent,
+        "daily_usd": daily_usd,
+        "today_spent_usd": today_spent,
+        "daily_percent": daily_percent,
+        "warn_percent": warn_percent,
+        "warn": warn,
+    }
+
+
+def _format_budget_limit(amount):
+    if amount == int(amount):
+        return f"${int(amount):,}"
+    return f"${amount:,.2f}"
+
+
+def format_budget(budget_data):
+    """Render ``{budget}`` placeholder text, or ``""`` when no budget is configured."""
+    if not isinstance(budget_data, dict):
+        return ""
+    monthly_limit = _finite_number(budget_data.get("monthly_usd"))
+    daily_limit = _finite_number(budget_data.get("daily_usd"))
+    if monthly_limit is not None and monthly_limit > 0:
+        spent = _finite_number(budget_data.get("month_spent_usd"))
+        limit = monthly_limit
+        pct = _finite_number(budget_data.get("month_percent"))
+        if pct is None and spent is not None:
+            pct = spent / limit * 100.0
+    elif daily_limit is not None and daily_limit > 0:
+        spent = _finite_number(budget_data.get("today_spent_usd"))
+        limit = daily_limit
+        pct = _finite_number(budget_data.get("daily_percent"))
+        if pct is None and spent is not None:
+            pct = spent / limit * 100.0
+    else:
+        return ""
+    text = f"{_format_cost(spent)}/{_format_budget_limit(limit)}"
+    if pct is not None:
+        text = f"{text} ({round(pct)}%)"
+    if budget_data.get("warn"):
+        text = f"⚠ {text}"
+    return text
 
 
 def format_claude_quota(rate_limits=None, *, now=None, cache_dir=None):
@@ -1083,12 +1234,16 @@ def format_line(data, *, lang="en", fmt=None, now=None, warn_usd=None,
         "age": _format_age(age_seconds),
         "unpriced": f"{round(unpriced_share_val * 100)}%" if unpriced_share_val is not None else "—",
         "quota": "",
+        "budget": "",
     }
 
     if fmt is not None:
-        if "quota" in validate_format_template(fmt):
+        fields = validate_format_template(fmt)
+        if "quota" in fields:
             values["quota"] = format_claude_quota(
                 quota_rate_limits, now=now, cache_dir=cache_dir)
+        if "budget" in fields:
+            values["budget"] = format_budget(data.get("budget"))
         body = _render_template(fmt, values)
     else:
         if session_cost_usd is not None:
@@ -1150,7 +1305,7 @@ _LINE_HELP = {
         "  -h, --help         show this help message and exit\n"
         "  --port PORT        live Dashboard loopback port (default: 8765)\n"
         "  --format TEMPLATE  custom template using {cost} {session_cost} {tokens} "
-        "{top} {top_share} {delta} {age} {unpriced} {quota}\n"
+        "{top} {top_share} {delta} {age} {unpriced} {quota} {budget}\n"
         "  --lang {en,zh}     output language (default: TOKENS_LANG or system locale)\n"
         "  --stdin-session    read Claude Code statusLine JSON from stdin (50ms timeout)\n"
         "  --json             print raw JSON from /api/line\n\n"
@@ -1167,7 +1322,7 @@ _LINE_HELP = {
         "  -h, --help         显示此帮助信息并退出\n"
         "  --port PORT        实时 Dashboard 本机回环端口（默认 8765）\n"
         "  --format TEMPLATE  自定义模板，可用 {cost} {session_cost} {tokens} "
-        "{top} {top_share} {delta} {age} {unpriced} {quota}\n"
+        "{top} {top_share} {delta} {age} {unpriced} {quota} {budget}\n"
         "  --lang {en,zh}     输出语言（默认：TOKENS_LANG 或系统 locale）\n"
         "  --stdin-session    从 stdin 读取 Claude Code statusLine JSON（50ms 超时）\n"
         "  --json             输出 /api/line 的原始 JSON\n\n"
