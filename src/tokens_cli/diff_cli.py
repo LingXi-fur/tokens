@@ -14,11 +14,12 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal
 import json
 import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import config, lang as lang_module
 
@@ -197,12 +198,29 @@ def _fail(lang: str, key: str, **kwargs: Any) -> int:
     return 2
 
 
-def resolve_windows(period: str, today: Optional[date] = None) -> Dict[str, Any]:
+def _resolve_tz(tz: Optional[Union[tzinfo, str]] = None) -> Tuple[tzinfo, str]:
+    if tz is None or tz == "":
+        return config.TZ, config.timezone_name()
+    if isinstance(tz, tzinfo):
+        return tz, getattr(tz, "key", str(tz))
+    try:
+        resolved = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"Unknown timezone: {tz}") from exc
+    return resolved, getattr(resolved, "key", tz)
+
+
+def resolve_windows(
+    period: str,
+    today: Optional[date] = None,
+    tz: Optional[Union[tzinfo, str]] = None,
+) -> Dict[str, Any]:
     """Return current and previous inclusive ISO date windows for ``period``."""
     if period not in PERIOD_DAYS:
         raise ValueError(f"invalid period: {period!r}")
     days = PERIOD_DAYS[period]
-    anchor = today or datetime.now(config.TZ).date()
+    tz_obj, _tz_label = _resolve_tz(tz)
+    anchor = today or datetime.now(tz_obj).date()
     cur_until = anchor
     cur_since = anchor - timedelta(days=days - 1)
     prev_until = cur_since - timedelta(days=1)
@@ -221,7 +239,11 @@ def _safe_int(value: Any) -> int:
     return value
 
 
-def _local_day(record: Dict[str, Any]) -> Optional[str]:
+def _local_day(
+    record: Dict[str, Any],
+    tz: Optional[Union[tzinfo, str]] = None,
+) -> Optional[str]:
+    tz_obj, _tz_label = _resolve_tz(tz)
     ts = record.get("ts")
     if isinstance(ts, str) and ts:
         try:
@@ -230,9 +252,9 @@ def _local_day(record: Dict[str, Any]) -> Optional[str]:
             dt = None
         if dt is not None:
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=config.TZ)
+                dt = dt.replace(tzinfo=tz_obj)
             else:
-                dt = dt.astimezone(config.TZ)
+                dt = dt.astimezone(tz_obj)
             return dt.date().isoformat()
     raw_date = record.get("date")
     if isinstance(raw_date, str) and len(raw_date) == 10:
@@ -283,6 +305,7 @@ def _add_record(
     record: Dict[str, Any],
     model: str,
     parts: Optional[Sequence[int]],
+    rates: Optional[Sequence[Optional[Decimal]]] = None,
 ) -> None:
     total = _safe_int(record.get("total"))
     bucket["total_tokens"] += total
@@ -294,19 +317,25 @@ def _add_record(
     bucket["requests"] += 1
     if parts is None:
         bucket["unpriced_tokens"] += total
-    else:
-        acc = bucket["priced_parts"].get(model)
+    elif rates is not None:
+        key: Any = (model, tuple(rates))
+        acc = bucket["priced_parts"].get(key)
         if acc is None:
-            bucket["priced_parts"][model] = list(parts)
+            bucket["priced_parts"][key] = list(parts)
         else:
             for idx, val in enumerate(parts):
                 acc[idx] += val
+    else:
+        bucket["unpriced_tokens"] += total
 
 
-def _bucket_cost(bucket: Dict[str, Any], rates_table: Dict[str, Any]) -> Decimal:
+def _bucket_cost(bucket: Dict[str, Any], rates_table: Optional[Dict[str, Any]] = None) -> Decimal:
     total = Decimal(0)
-    for model, part_sums in bucket["priced_parts"].items():
-        rates = rates_table.get(model)
+    for key, part_sums in bucket["priced_parts"].items():
+        if isinstance(key, tuple) and len(key) == 2:
+            _model, rates = key
+        else:
+            rates = rates_table.get(key) if rates_table else None
         if not rates:
             continue
         amount = sum(
@@ -368,13 +397,14 @@ def build_diff(
     """Build the structured period-over-period comparison payload."""
     from . import outcomes, sources as source_registry
 
-    windows = resolve_windows(period, today=today)
+    tz_obj, tz_label = _resolve_tz(tz_name)
+    windows = resolve_windows(period, today=today, tz=tz_obj)
     cur_since = windows["current"]["since"]
     cur_until = windows["current"]["until"]
     prev_since = windows["previous"]["since"]
     prev_until = windows["previous"]["until"]
 
-    # ±1 day string guard avoids parsing ISO timestamps for records far outside range.
+    # ±1 day string guard avoids parsing ISO dates for records without a timestamp.
     min_guard = (date.fromisoformat(prev_since) - timedelta(days=1)).isoformat()
     max_guard = (date.fromisoformat(cur_until) + timedelta(days=1)).isoformat()
 
@@ -393,12 +423,14 @@ def build_diff(
         if allowed_sources is not None and source not in allowed_sources:
             continue
 
-        raw_date = record.get("date")
-        if isinstance(raw_date, str) and len(raw_date) == 10:
-            if raw_date < min_guard or raw_date > max_guard:
-                continue
+        raw_ts = record.get("ts")
+        if not (isinstance(raw_ts, str) and raw_ts):
+            raw_date = record.get("date")
+            if isinstance(raw_date, str) and len(raw_date) == 10:
+                if raw_date < min_guard or raw_date > max_guard:
+                    continue
 
-        rec_day = _local_day(record)
+        rec_day = _local_day(record, tz=tz_obj)
         if not rec_day:
             continue
         if cur_since <= rec_day <= cur_until:
@@ -409,19 +441,19 @@ def build_diff(
             continue
 
         model = str(record.get("model") or "unknown")
-        parts, _rates = outcomes._model_rates(record, rates_table)
+        parts, resolved_rates = outcomes._model_rates(record, rates_table)
 
-        _add_record(cur_total if slot == 0 else prev_total, record, model, parts)
+        _add_record(cur_total if slot == 0 else prev_total, record, model, parts, resolved_rates)
 
         s_pair = source_buckets.get(source)
         if s_pair is None:
             s_pair = source_buckets[source] = (_empty_bucket(), _empty_bucket())
-        _add_record(s_pair[slot], record, model, parts)
+        _add_record(s_pair[slot], record, model, parts, resolved_rates)
 
         m_pair = model_buckets.get(model)
         if m_pair is None:
             m_pair = model_buckets[model] = (_empty_bucket(), _empty_bucket())
-        _add_record(m_pair[slot], record, model, parts)
+        _add_record(m_pair[slot], record, model, parts, resolved_rates)
 
     cur_cost = _bucket_cost(cur_total, rates_table)
     prev_cost = _bucket_cost(prev_total, rates_table)
@@ -499,7 +531,6 @@ def build_diff(
         key=lambda r: (-abs(r["delta_cost_usd"]), -abs(r["delta_tokens"]), r["model"])
     )
 
-    tz_label = tz_name or config.timezone_name()
     return {
         "schema": DIFF_SCHEMA,
         "period": period,

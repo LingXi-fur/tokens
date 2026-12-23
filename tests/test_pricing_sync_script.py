@@ -321,6 +321,41 @@ class TestPricingCatalogSync(unittest.TestCase):
         self.assertEqual("2026-12-23", rerun["date"])
         self.assertEqual(merged, rerun)
 
+    def test_check_other_file_still_validates_target_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_check = root / "good.json"
+            bad_target = root / "bad_target.json"
+            source = root / "litellm.json"
+            output = root / "out.json"
+            summary = root / "summary.md"
+
+            good_check.write_text(json.dumps(_minimal_catalog()), encoding="utf-8")
+            bad = _minimal_catalog()
+            bad["prices"]["claude-sonnet-5"]["tier"] = "local " + "/" + "Users/alice/cache"
+            bad_target.write_text(json.dumps(bad), encoding="utf-8")
+            source.write_text(json.dumps(_sample_litellm()), encoding="utf-8")
+            before = bad_target.read_bytes()
+
+            with mock.patch.object(
+                sync_mod, "check_catalog_file", wraps=sync_mod.check_catalog_file
+            ) as spy:
+                rc = sync_mod.main([
+                    "--check", str(good_check),
+                    "--sync-from", str(source),
+                    "--catalog", str(bad_target),
+                    "--output", str(output),
+                    "--summary-md", str(summary),
+                    "--write",
+                ])
+            self.assertEqual(1, rc)
+            checked = [call.args[0] for call in spy.call_args_list]
+            self.assertIn(good_check, checked)
+            self.assertIn(bad_target, checked)
+            self.assertEqual(before, bad_target.read_bytes())
+            self.assertFalse(output.exists())
+            self.assertFalse(summary.exists())
+
     def test_summary_cannot_overwrite_the_catalog_source_or_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -426,17 +461,43 @@ class TestRefreshPricingWorkflow(unittest.TestCase):
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn('cron: "0 6 * * 1"', text)
         self.assertIn("workflow_dispatch:", text)
-        self.assertIn("contents: write", text)
-        self.assertIn("pull-requests: write", text)
-        self.assertIn("scripts/sync_pricing_catalog.py --check", text)
-        self.assertIn("scripts/sync_pricing_catalog.py --fetch", text)
-        self.assertIn("UPDATE_EXISTING: ${{ inputs.update_existing }}", text)
-        self.assertNotIn('if [ "${{ inputs.update_existing }}"', text)
-        self.assertIn("tests.test_pricing_sync_script", text)
-        self.assertIn('BRANCH="bot/pricing-catalog-refresh"', text)
-        self.assertIn("gh pr create", text)
-        self.assertIn("git push --force-with-lease origin \"$BRANCH\"", text)
-        # Never push directly to main/master.
+        # Top-level permissions must be strictly empty (zero default write privileges).
+        self.assertIn("\npermissions: {}\n", text)
+        self.assertIn("validate-and-sync:", text)
+        self.assertIn("open-pr:", text)
+        # Job 1 is strictly read-only with persist-credentials: false and uploads artifact only when changed.
+        job1, sep, job2 = text.partition("\n  open-pr:\n")
+        self.assertTrue(sep, "missing open-pr job")
+        self.assertIn("contents: read", job1)
+        self.assertNotIn("contents: write", job1)
+        self.assertNotIn("pull-requests: write", job1)
+        self.assertIn("persist-credentials: false", job1)
+        self.assertIn("scripts/sync_pricing_catalog.py --check", job1)
+        self.assertIn("scripts/sync_pricing_catalog.py --fetch", job1)
+        self.assertIn("UPDATE_EXISTING: ${{ inputs.update_existing }}", job1)
+        self.assertNotIn('if [ "${{ inputs.update_existing }}"', job1)
+        self.assertIn("tests.test_pricing_sync_script", job1)
+        self.assertIn("actions/upload-artifact@v4", job1)
+        self.assertIn("steps.diff.outputs.changed == 'true'", job1)
+        # Job 2 holds write permissions, downloads & re-validates artifact, skips existing open PRs,
+        # and uses a unique dated branch with zero force-pushes.
+        self.assertIn("needs: validate-and-sync", job2)
+        self.assertIn("if: needs.validate-and-sync.outputs.changed == 'true'", job2)
+        self.assertIn("contents: write", job2)
+        self.assertIn("pull-requests: write", job2)
+        self.assertIn("actions/download-artifact@v4", job2)
+        self.assertIn("scripts/sync_pricing_catalog.py --check", job2)
+        self.assertIn("gh pr list --state open", job2)
+        self.assertIn("headRefName", job2)
+        self.assertIn("bot/pricing-catalog-refresh", job2)
+        self.assertIn("bot/pricing-catalog-refresh-${TODAY_UTC}-${RUN_ID}", job2)
+        self.assertIn("gh pr create", job2)
+        self.assertNotIn("gh pr edit", job2)
+        # Never force-push, never checkout -B, never push directly to main/master.
+        self.assertNotIn("--force", text)
+        self.assertNotIn("--force-with-lease", text)
+        self.assertNotIn("git push -f", text)
+        self.assertNotIn("git checkout -B", text)
         self.assertNotIn("push origin main", text)
         self.assertNotIn("push origin master", text)
         self.assertNotIn("/Users/", text)

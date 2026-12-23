@@ -464,11 +464,13 @@ def vertex_ai_bare_name(model_name):
     models such as ``gemini-3-pro-preview`` may appear only under
     ``vertex_ai/`` in LiteLLM).
     """
-    if not isinstance(model_name, str) or not model_name.startswith(VERTEX_AI_PREFIX):
+    if not isinstance(model_name, str) or not model_name:
+        return None
+    if not model_name.lower().startswith(VERTEX_AI_PREFIX):
         return None
     bare = model_name[len(VERTEX_AI_PREFIX):]
-    if bare and "/" not in bare and bare.startswith(VERTEX_AI_FIRST_PARTY_BARE_PREFIXES):
-        return bare
+    if bare and "/" not in bare and bare.lower().startswith(VERTEX_AI_FIRST_PARTY_BARE_PREFIXES):
+        return bare.lower()
     return None
 
 
@@ -477,9 +479,13 @@ def parse_litellm_catalog(data, fallback_date=None):
     if not isinstance(data, dict):
         return {}
     date_str = _clean_text(fallback_date or "", 32)
+    ordered_items = sorted(
+        ((k, v) for k, v in data.items() if isinstance(k, str)),
+        key=lambda kv: kv[0],
+    )
     out = {}
-    for model, spec in data.items():
-        if not isinstance(model, str) or not model.strip() or model == "sample_spec":
+    for model, spec in ordered_items:
+        if not model.strip() or model == "sample_spec":
             continue
         if not isinstance(spec, dict):
             continue
@@ -516,14 +522,15 @@ def parse_litellm_catalog(data, fallback_date=None):
             out[model.strip()] = entry
     # Second pass: index bare names for directly priced first-party vendor prefixes only,
     # never overwriting an exact bare entry or expanding alias-only entries.
-    for key, entry in list(out.items()):
+    for key in sorted(list(out)):
+        entry = out[key]
         bare = first_party_bare_name(key)
         if bare and bare not in out:
             out[bare] = {**entry, "rates": list(entry["rates"])}
     # Third pass: resolve explicit Gemini aliases only against a directly priced entry.
     # No suffix guessing, reseller fallback, alias chains or tier flattening.
-    for name, spec in data.items():
-        if not (isinstance(name, str) and re.fullmatch(r"gemini/gemini-[a-zA-Z0-9._-]+", name)
+    for name, spec in ordered_items:
+        if not (re.fullmatch(r"gemini/gemini-[a-zA-Z0-9._-]+", name)
                 and isinstance(spec, dict) and set(spec) == {"alias_of"}):
             continue
         target = spec["alias_of"]
@@ -542,7 +549,8 @@ def parse_litellm_catalog(data, fallback_date=None):
             out.setdefault(bare, dict(alias, rates=list(alias["rates"])))
     # Fourth pass: lower-priority fallback for vertex_ai/gemini-* and
     # vertex_ai/claude-* when no exact, first-party bare key, or explicit alias exists.
-    for key, entry in list(out.items()):
+    for key in sorted(list(out)):
+        entry = out[key]
         bare = vertex_ai_bare_name(key)
         if bare and bare not in out:
             out[bare] = {**entry, "rates": list(entry["rates"])}
@@ -725,7 +733,13 @@ def _classify_fetch_error(exc):
         return "invalid_json"
     if isinstance(exc, ValueError):
         text = str(exc).strip()
-        if text in ("empty_url", "https_required", "query_forbidden", "response_too_large"):
+        if text in (
+            "empty_url",
+            "https_required",
+            "query_forbidden",
+            "response_too_large",
+            "unsupported_encoding",
+        ):
             return text
         if re.match(r"^http_\d{3}\Z", text):
             return text
@@ -939,6 +953,9 @@ def filter_catalog_for_models(catalog, model_names, builtin_names=None):
     matched = {}
     for name in model_names or ():
         if not isinstance(name, str) or not name or name in builtin:
+            continue
+        bare = first_party_bare_name(name)
+        if bare and bare in builtin and name not in raw_prices:
             continue
         entry = lookup_catalog_entry(catalog, name)
         if entry is not None:

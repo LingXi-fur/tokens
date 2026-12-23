@@ -845,6 +845,27 @@ def main(
         except (OSError, RuntimeError) as exc:
             print(f"error: cannot resolve summary path: {exc}", file=sys.stderr)
             return 1
+    skip_target_check = False
+    if args.check is not None:
+        try:
+            cp = Path(args.check).resolve()
+            tp = catalog_path.resolve()
+            skip_target_check = cp == tp or (
+                cp.exists() and tp.exists() and cp.samefile(tp)
+            )
+        except (OSError, RuntimeError):
+            skip_target_check = False
+    if not skip_target_check:
+        target_errors = check_catalog_file(catalog_path)
+        if target_errors:
+            for err in target_errors:
+                print(f"error: {err}", file=sys.stderr)
+            print(
+                f"FAILED: {catalog_path} has {len(target_errors)} validation error(s)",
+                file=sys.stderr,
+            )
+            return 1
+
     try:
         existing_raw = catalog_path.read_text(encoding="utf-8")
         existing = _load_json_strict(existing_raw)

@@ -148,6 +148,67 @@ class DiffWindowAndMathTests(unittest.TestCase):
         finally:
             config.TZ = old_tz
 
+    def test_tz_name_honored_without_mutating_config_tz_and_stale_date_guard(self):
+        # 2026-12-22T22:30:00Z is 2026-12-22 in UTC, 2026-12-23 in Asia/Shanghai.
+        # Give it a stale date="2026-12-20" to verify valid ts is not dropped by the date pre-filter.
+        rec = _make_record(
+            ts="2026-12-22T22:30:00Z",
+            day="2026-12-20",
+            source="claude",
+            model="claude-sonnet-5",
+            inp=1_000_000,
+        )
+        old_tz = config.TZ
+        try:
+            config.set_timezone("UTC")
+            r_sh = diff_cli.build_diff(
+                [rec], period="day", today=date(2026, 12, 23), tz_name="Asia/Shanghai"
+            )
+            self.assertEqual("Asia/Shanghai", r_sh["timezone"])
+            self.assertEqual(1, r_sh["metrics"]["requests"]["current"])
+            self.assertAlmostEqual(2.0, r_sh["metrics"]["cost_usd"]["current"], places=6)
+            # Global config.TZ must remain untouched.
+            self.assertEqual("UTC", config.timezone_name())
+
+            # resolve_windows anchor honors tz when today is omitted.
+            with mock.patch.object(diff_cli, "datetime") as mock_dt:
+                from datetime import datetime as real_dt, timezone as real_tz
+                mock_dt.now.side_effect = lambda tz=None: (
+                    real_dt(2026, 12, 22, 22, 30, tzinfo=real_tz.utc).astimezone(tz)
+                    if tz else real_dt(2026, 12, 22, 22, 30)
+                )
+                w_utc = diff_cli.resolve_windows("day", tz="UTC")
+                self.assertEqual("UTC", mock_dt.now.call_args[0][0].key)
+                self.assertEqual("2026-12-22", w_utc["current"]["until"])
+                w_sh = diff_cli.resolve_windows("day", tz="Asia/Shanghai")
+                self.assertEqual("Asia/Shanghai", mock_dt.now.call_args[0][0].key)
+                self.assertEqual("2026-12-23", w_sh["current"]["until"])
+        finally:
+            config.TZ = old_tz
+
+    def test_alias_resolved_rates_used_in_bucket_cost(self):
+        from decimal import Decimal
+        from tokens_cli import outcomes
+
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z",
+            day="2026-12-23",
+            source="antigravity",
+            model="custom-alias-name",
+            inp=1_000_000,
+            out=100_000,
+        )
+        alias_rates = [Decimal("4"), Decimal("20"), Decimal("0.20"), Decimal("5"), None]
+        with mock.patch.object(
+            outcomes, "_model_rates",
+            return_value=([1_000_000, 100_000, 0, 0, 0], alias_rates),
+        ):
+            report = diff_cli.build_diff([rec], period="day", today=date(2026, 12, 23))
+        self.assertEqual(0, report["metrics"]["unpriced_tokens"]["current"])
+        self.assertAlmostEqual(6.0, report["metrics"]["cost_usd"]["current"], places=6)
+        self.assertAlmostEqual(6.0, report["sources"][0]["current_cost_usd"], places=6)
+        self.assertAlmostEqual(6.0, report["models"][0]["current_cost_usd"], places=6)
+
     def test_metrics_cost_unpriced_and_cache_hit_rate(self):
         old_tz = config.TZ
         try:

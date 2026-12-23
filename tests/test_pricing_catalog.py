@@ -780,6 +780,71 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertIn("vertex_ai/llama-legacy-resold", rates)
         self.assertNotIn("llama-legacy-resold", rates)
 
+    def test_filter_never_lets_cached_bare_rate_override_builtin_for_prefixed_model(self):
+        catalog = {
+            "updated_at": "2026-12-23T00:00:00Z",
+            "prices": {
+                "claude-opus-5.5": {
+                    "vendor": "anthropic",
+                    "rates": ["999", "999", "999", "999", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-23",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "custom-new-model": {
+                    "vendor": "anthropic",
+                    "rates": ["2", "8", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-23",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+            },
+        }
+        filtered = pricing_catalog.filter_catalog_for_models(
+            catalog, ["anthropic/claude-opus-5.5", "anthropic/custom-new-model"]
+        )
+        self.assertNotIn("anthropic/claude-opus-5.5", filtered["prices"])
+        self.assertIn("anthropic/custom-new-model", filtered["prices"])
+
+    def test_vertex_ai_case_insensitive_and_parse_order_deterministic(self):
+        self.assertEqual(
+            "gemini-3-pro-preview",
+            pricing_catalog.vertex_ai_bare_name("Vertex_AI/Gemini-3-Pro-Preview"),
+        )
+        self.assertEqual(
+            "claude-vertex-test",
+            pricing_catalog.vertex_ai_bare_name("VERTEX_AI/Claude-Vertex-Test"),
+        )
+        self.assertIsNone(pricing_catalog.vertex_ai_bare_name("Vertex_AI/Llama-3"))
+
+        entries_a = {
+            "google/gemini-order-test": {
+                "litellm_provider": "google",
+                "input_cost_per_token": 0.000009,
+                "output_cost_per_token": 0.000090,
+            },
+            "gemini/gemini-order-test": {
+                "litellm_provider": "gemini",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000005,
+            },
+            "Vertex_AI/Gemini-Mixed-Case": {
+                "litellm_provider": "vertex_ai-language-models",
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000010,
+            },
+            "gemini/gemini-alias-order": {"alias_of": "gemini/gemini-order-test"},
+        }
+        entries_b = dict(reversed(list(entries_a.items())))
+        parsed_a = pricing_catalog.parse_litellm_catalog(entries_a, fallback_date="2026-12-23")
+        parsed_b = pricing_catalog.parse_litellm_catalog(entries_b, fallback_date="2026-12-23")
+        self.assertEqual(parsed_a, parsed_b)
+        self.assertEqual(["1", "5", "", "", ""], parsed_a["gemini-order-test"]["rates"])
+        self.assertEqual(["2", "10", "", "", ""], parsed_a["gemini-mixed-case"]["rates"])
+        self.assertEqual(["1", "5", "", "", ""], parsed_a["gemini-alias-order"]["rates"])
+
     def test_parallel_fetch_and_sanitized_error_classification(self):
         import urllib.error
 
@@ -820,6 +885,10 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertEqual(
             "response_too_large",
             pricing_catalog._classify_fetch_error(ValueError("response_too_large")),
+        )
+        self.assertEqual(
+            "unsupported_encoding",
+            pricing_catalog._classify_fetch_error(ValueError("unsupported_encoding")),
         )
         http_err = urllib.error.HTTPError("https://secret.example", 502, "Bad Gateway", {}, None)
         try:
