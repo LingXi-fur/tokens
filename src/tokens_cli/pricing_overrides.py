@@ -41,7 +41,7 @@ OVERRIDE_CATALOG_LABEL = "User override"
 OVERRIDE_VENDOR = "custom"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_DECIMAL_RATE_RE = re.compile(r"^\d+(?:\.\d{1,6})?\Z")
+_DECIMAL_RATE_RE = re.compile(r"^\d+(?:\.\d{1,6})?\Z", re.ASCII)
 _RATE_FIELDS = ("input", "output", "cache_read", "cache_write")
 
 
@@ -96,13 +96,13 @@ def _parse_rate_decimal(value: Any) -> Decimal:
         raise ValueError("invalid_rate")
     if isinstance(value, str):
         text = value.strip()
-        if not text or len(text) > _MAX_RAW_RATE_LEN or "_" in text:
+        if not text or len(text) > _MAX_RAW_RATE_LEN or "_" in text or not text.isascii():
             raise ValueError("invalid_rate")
     elif isinstance(value, float):
         text = repr(value)
     else:
         text = str(value)
-    if len(text) > _MAX_RAW_RATE_LEN:
+    if len(text) > _MAX_RAW_RATE_LEN or not text.isascii():
         raise ValueError("invalid_rate")
     try:
         dec = Decimal(text)
