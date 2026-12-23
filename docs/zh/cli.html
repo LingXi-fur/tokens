@@ -106,6 +106,14 @@ tokens service uninstall</code></pre>
 tokens setup claude-statusline
 tokens setup claude-statusline --json
 tokens setup claude-statusline --uninstall</code></pre>
+<h3 id="setup-starship"><code>tokens setup starship</code></h3><p>在 <code>~/.config/starship.toml</code>（遵循 <code>STARSHIP_CONFIG</code>）中安全地添加或移除由标记界定的 TOML 配置块（<code># &gt;&gt;&gt; tokens-managed starship &gt;&gt;&gt;</code> … <code># &lt;&lt;&lt; tokens-managed starship &lt;&lt;&lt;</code>），定义 <code>[custom.tokens]</code>。标记之外的所有内容、注释与换行符均按字节原样保留，修改现有文件前会先创建私有权限（<code>0600</code>）的带时间戳备份，并保留原文件权限进行原子替换。若检测到未托管的 <code>[custom.tokens]</code> 表，默认拒绝覆盖（退出码 1），传入 <code>--force</code> 才会备份并替换；标记损坏或存在歧义的内联定义始终拒绝修改。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>（仅输出配置片段）、<code>--command CMD</code>（默认 <code>tokens line</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup starship --print
+tokens setup starship --dry-run
+tokens setup starship
+tokens setup starship --uninstall</code></pre>
+<h3 id="setup-tmux"><code>tokens setup tmux</code></h3><p>在 <code>~/.config/tmux/tmux.conf</code>（若存在）或 <code>~/.tmux.conf</code>（遵循 <code>TOKENS_TMUX_CONF</code>）中安全地添加或移除由标记界定的配置块（<code># &gt;&gt;&gt; tokens-managed tmux &gt;&gt;&gt;</code> … <code># &lt;&lt;&lt; tokens-managed tmux &lt;&lt;&lt;</code>），追加 <code>set -ag status-right " #(tokens line)"</code>。具备与 <code>starship</code> 相同的幂等性、字节级保留、私有备份与保权原子写入保证。若检测到未托管的 <code>tokens line</code> 引用，默认拒绝重复添加（退出码 1），传入 <code>--force</code> 才会备份后继续添加；同时拒绝 <code>--command</code> 中不安全的 tmux 引号与定界符（控制字符、未闭合引号、<code>)</code>、<code>#(</code>、<code>#{</code> 与反引号）。支持 <code>--dry-run</code>、<code>--uninstall</code>、<code>--force</code>、<code>--print</code>、<code>--command CMD</code>（默认 <code>tokens line</code>）、<code>--lang en|zh</code> 与 <code>--json</code>。</p><pre><code>tokens setup tmux --print
+tokens setup tmux --dry-run
+tokens setup tmux
+tokens setup tmux --uninstall</code></pre>
 <h2 id="pricing">公开价目表（<code>pricing</code>）</h2><p>常规命令与 <code>tokens serve</code> 启动默认绝不联网。如需为内置表尚未收录的新模型补全官方参考美元单价，可显式运行 <code>tokens pricing update</code>（或在 <code>tokens serve</code> 同源页面手动触发 <code>POST /api/pricing/refresh</code>，需带 <code>X-Tokens-Request: 1</code>）。仅通过 HTTPS 拉取整份静态公开 JSON（不带任何查询参数、Cookie、认证头或用户模型名；优先精选 <code>docs/pricing.json</code>，再兜底 LiteLLM 或 OpenRouter）。设置 <code>TOKENS_OFFLINE=1</code> 可彻底禁止所有拉取。</p><p>外部单价经过严格十进制校验后以 <code>0600</code> 权限原子写入本地 <code>pricing-catalog-v1.json</code>，内置官方参考价始终拥有最高优先级、绝不会被覆盖。子命令：<code>update</code>（<code>--source official|litellm|openrouter|all</code>、<code>--json</code>）、<code>status</code>（纯本地只读离线检查、<code>--json</code>）与 <code>clear</code>（清理缓存、<code>--json</code>）。</p><pre><code>tokens pricing status --json
 tokens pricing update
 tokens pricing update --source litellm
