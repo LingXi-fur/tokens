@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - Add **Cline & Roo Code** (`cline`) as the 6th auto-discovered local usage source (override via `TOKENS_CLINE_DIR`), reading only `api_req_started` token/model metadata from `ui_messages.json` with strict privacy guards (never opening `api_conversation_history.json` or storing `request` text) (#136). / 新增 **Cline 与 Roo Code**（`cline`）作为第 6 个自动发现的本地用量来源（支持 `TOKENS_CLINE_DIR` 覆盖），仅只读提取 `ui_messages.json` 中 `api_req_started` 的 token/模型元数据，严格隐私隔离（绝不打开 `api_conversation_history.json`，绝不存储 `request` 正文）（#136）。
@@ -304,7 +306,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Documentation states that local-first reports can remain sensitive and that pseudonymization is not guaranteed anonymity.
 - Public preview assets use synthetic data and contain no local identifiers.
 
-[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0
 [0.4.2]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2
 [0.4.1]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1
 [0.4.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0
