@@ -26,6 +26,7 @@
         <option value="gemini">Gemini CLI</option>
         <option value="opencode">OpenCode</option>
         <option value="antigravity">Antigravity</option>
+        <option value="cline">Cline / Roo Code</option>
       </select>
     </label>
   </div>
@@ -36,7 +37,7 @@
   <p data-action="demo" hidden>用虚构数据生成并打开本地 HTML 报告，无需本机用量日志。</p>
   <p data-action="doctor" hidden>检查路径、文件数和权限，不解析消息正文。没有日志也可以试用合成数据演示。</p>
 </section>
-<h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查五类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
+<h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查六类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、Cline / Roo Code）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
 <h2 id="release-wheel">从 GitHub Release 安装</h2><p>v0.4.1 的 wheel 与上方 uvx 命令使用同一版看板。</p><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1">v0.4.1</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。请把 wheel 和 <code>SHA256SUMS</code> 下载到同一目录，校验通过后再装进虚拟环境。</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
 python3 -m venv ~/.venvs/tokens
 ~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.4.1-py3-none-any.whl
@@ -53,21 +54,26 @@ tokens doctor
 tokens demo --open
 tokens serve --open</code></pre><p>Windows PowerShell 使用 <code>.venv\Scripts\Activate.ps1</code> 激活。本地 editable 安装也会自动解析 Windows 专用的 <code>tzdata</code> 依赖。</p>
 <h2 id="first-run">首次运行</h2><pre><code>./run doctor
-./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode 或 Antigravity 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
+./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode、Antigravity 或 Cline / Roo Code 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
 ./run week --source gemini
 ./run month --source codex
 ./run day --source opencode
 ./run day --source antigravity
-./run all --source claude --source gemini --source codex --source opencode --source antigravity</code></pre>
+./run day --source cline
+./run all --source claude --source gemini --source codex --source opencode --source antigravity --source cline</code></pre>
 <h2 id="reports">生成报告</h2><h3 id="static-html">单期静态 HTML</h3><pre><code>./run month --html</code></pre><p>文件默认写入当前目录下的 <code>out/report-month-&lt;焦点日期&gt;.html</code>；可用 <code>--output DIR</code> 改变位置。</p><h3 id="interactive-dashboard">本机实时 Dashboard</h3><pre><code>./run serve --open</code></pre><p>服务只绑定 <code>127.0.0.1</code>，默认每 5 分钟检查一次本地日志。页面可选择 1、5、15、30 分钟或暂停；日志未变化时不会重复解析或传输，有变化时当前页面会热更新。按 <code>Ctrl+C</code> 停止服务。</p><h3 id="offline-dashboard">离线 Dashboard 快照</h3><pre><code>./run dashboard --open</code></pre><p>也可写成 <code>./run --dashboard</code>。输出为 <code>out/dashboard.html</code>，数据、CSS、JavaScript 与 SVG 渲染逻辑均内嵌，离线可用。它是生成时快照，后来新增的日志不会自动进入该文件。</p>
 <h2 id="service">开机自启</h2><p>让 <code>tokens serve</code> 作为用户级后台服务常驻运行，实时看板与状态栏命令 <code>tokens line</code> 随时都能取到最新快照：</p><pre><code>tokens service print                           # 只预览将写入的配置与命令，不修改任何文件
 tokens service install                         # 生成配置并启用开机自启后台服务
 tokens service status                          # 查看是否已安装、端口是否可达及快照时间
 tokens service uninstall                       # 停止服务并删除配置文件</code></pre><ul class="feature-list"><li><strong>macOS（<code>launchd</code>）：</strong>生成 <code>~/Library/LaunchAgents/io.github.tokens.serve.plist</code>（可用 <code>--label</code> 自定义），开启 <code>RunAtLoad</code> 与 <code>KeepAlive</code>，日志输出到 <code>~/Library/Logs/tokens-serve.log</code>，并通过 <code>launchctl bootstrap gui/$UID</code> 立即加载。</li><li><strong>Linux（<code>systemd --user</code>）：</strong>生成用户级单元 <code>~/.config/systemd/user/tokens-serve.service</code>，并执行 <code>systemctl --user enable --now</code>。</li><li><strong>Windows：</strong>仅输出使用任务计划程序（<code>schtasks</code>）配置开机自启的说明，不修改系统（退出码 0）。</li><li><strong>参数与环境变量：</strong>可直接在 <code>tokens service install</code> 后附带 <code>--port</code>、<code>--interval</code>、<code>--source</code> 等 <code>serve</code> 参数；环境变量只写入通过 <code>--env KEY=VALUE</code> 显式传入的项（例如 <code>--env TOKENS_PROJECT_ROOTS=/path/to/code</code>），绝不自动复制整个 shell 环境以免写入密钥。</li><li><strong>防误覆盖保护：</strong>若目标文件已存在且不是本命令生成的，默认拒绝覆盖；加上 <code>--force</code> 时会先自动备份为 <code>.bak-&lt;日期&gt;</code> 再写入。</li></ul>
-<h2 id="filters">筛选数据</h2><pre><code>./run --since 2026-07-01 --until 2026-07-25
+<h2 id="filters">筛选数据与进阶工作流</h2><pre><code>./run --since 2026-07-01 --until 2026-07-25
 ./run week --source gemini --source codex
 ./run dashboard --since 2026-01-01 --source claude
-./run day --no-cache</code></pre><p><code>--since</code> 与 <code>--until</code> 接受 <code>YYYY-MM-DD</code>。Dashboard 会遵守日期和来源筛选；日/周/月切换在生成文件内进行。</p>
+./run day --no-cache
+tokens budget set --monthly 100            # 离线预算跟踪与 {budget} 占位符
+tokens diff --period week --markdown       # 前后等长周期 GFM 对比表
+tokens setup starship                      # 可逆接入（另支持 claude-statusline、tmux）
+tokens mcp --print-config --client claude  # 零依赖只读 MCP 客户端配置片段</code></pre><p><code>--since</code> 与 <code>--until</code> 接受 <code>YYYY-MM-DD</code>。Dashboard 会遵守日期和来源筛选；日/周/月切换在生成文件内进行。</p>
 <h2 id="preview-docs">本地预览文档</h2><p>在项目根目录生成合成演示并启动本机文档服务。</p><pre><code>python3 scripts/build_docs_demo.py
 python3 -m http.server 8000 --bind 127.0.0.1 --directory docs</code></pre><p>打开 <code>http://127.0.0.1:8000/zh/</code>，按 Ctrl+C 停止服务。</p><p>下一步可查看<a href="cli.html">完整 CLI 参考</a>（含 <code>quota</code> 与 <code>outcomes</code>）或<a href="dashboard.html">Dashboard 功能</a>。</p>
 </main></div><footer class="site-footer"><nav aria-label="页脚导航"><a href="index.html">首页</a><a href="cli.html">下一篇：CLI 参考</a><a href="data-and-privacy.html">数据与隐私</a></nav><div>文档页面可无 JavaScript 阅读；JavaScript 仅增强搜索、主题、复制与导航。</div></footer><div id="search-modal" class="search-modal" data-search-modal aria-hidden="true"><div class="search-panel" role="dialog" aria-modal="true" aria-label="搜索文档"><div class="search-input-wrap">⌕ <input class="search-input" data-search-input aria-label="搜索文档" aria-controls="search-results" placeholder="搜索页面与主题…"></div><div id="search-results" class="search-results" data-search-results></div><div class="search-help">↑↓ 选择 · Enter 打开 · Esc 关闭</div></div></div><script src="../assets/site.js" defer></script></body></html>
