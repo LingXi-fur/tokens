@@ -1,0 +1,1016 @@
+"""Offline "what-if" model cost simulator (`tokens compare`).
+
+Replays your exact local token & cache workload (input, output, cache read,
+cache write, and reasoning tokens) across candidate models using built-in
+official USD reference rates plus any already-cached local pricing catalog.
+
+Guarantees:
+- Strictly read-only and zero network access.
+- 100% pricing honesty: missing vendor rate slots for non-zero workload
+  buckets are never treated as $0; affected models are marked
+  ``complete: false`` with ``missing_parts`` listed explicitly.
+- Never emits local file paths, working directories, session IDs, or prompts.
+- Localized single-line exit-2 validation errors (EN and ZH).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import date, datetime, timedelta, tzinfo
+from decimal import Decimal
+import json
+import sys
+import unicodedata
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import config, lang as lang_module
+
+COMPARE_SCHEMA = 1
+VALID_PERIODS = ("day", "week", "month", "all")
+PERIOD_DAYS = {
+    "day": 1,
+    "week": 7,
+    "month": 30,
+}
+VALID_FORMATS = ("term", "md", "json")
+
+# Curated benchmark basket spanning Anthropic, OpenAI, Google, and DeepSeek
+# (flagship + budget). Every name is checked against the active rate table at
+# runtime so defaults never silently invent prices.
+DEFAULT_BASKET = (
+    "claude-opus-5.5",
+    "claude-sonnet-5.5",
+    "claude-haiku-5.5",
+    "gpt-6.2-sol",
+    "gpt-6-luna",
+    "gemini-4-neon",
+    "gemini-2.5-flash",
+    "deepseek-v4.1-flash",
+    "glm-5.3-flash",
+)
+
+# Public slot names aligned with the workload payload keys. Slot 4 maps to
+# ``thoughts`` in readers.BILLING_COMPONENTS.
+PART_NAMES = ("input", "output", "cache_read", "cache_write", "reasoning")
+_MILLION = Decimal(1_000_000)
+
+_VALUE_FLAGS = frozenset({
+    "--period", "--models", "--source", "--format", "--lang", "--timezone",
+})
+
+_TEXT = {
+    "en": {
+        "prefix": "error: ",
+        "title": "Model cost simulation ({period})",
+        "title_demo": "Model cost simulation ({period}, demo)",
+        "window_line": "Window:   {since} .. {until} ({days}d)",
+        "window_line_all": "Window:   {since} .. {until} (all history)",
+        "source_line": "Sources:  {sources}",
+        "workload_line": (
+            "Workload: {inp} in / {out} out / {cr} cache_read / "
+            "{cw} cache_write / {rs} reasoning ({reqs} req)"
+        ),
+        "actual_line": "Actual:   {cost}",
+        "actual_unpriced_suffix": " (+{unpriced} unpriced tokens excluded)",
+        "actual_unpriced_only": "unpriced ({unpriced} tokens)",
+        "col_model": "Model",
+        "col_sim_cost": "Sim. Cost",
+        "col_vs_actual": "vs Actual",
+        "col_delta": "Delta",
+        "col_change": "Change",
+        "col_coverage": "Coverage",
+        "cov_full": "full",
+        "cov_partial": "partial ({parts})",
+        "cov_unknown": "unknown",
+        "part_input": "input",
+        "part_output": "output",
+        "part_cache_read": "cache_read",
+        "part_cache_write": "cache_write",
+        "part_reasoning": "reasoning",
+        "dash": "—",
+        "empty": "No usage records found in this window.",
+        "footnote": (
+            "Simulated with official USD/1M reference rates (plus local catalog cache). "
+            "Partial rows omit missing rate buckets instead of assuming $0. "
+            "Replays identical token counts without modeling tokenization or quality differences."
+        ),
+        "footnote_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Partial rows omit missing rate buckets instead of assuming $0."
+        ),
+        "help_desc": (
+            "Replay your exact token & cache workload across candidate models "
+            "using offline official reference rates."
+        ),
+        "help_period": "workload window: day (1d), week (7d, default), month (30d), or all",
+        "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
+        "help_source": "limit workload to a tool source (repeatable)",
+        "help_format": "output format: term (default), md, or json",
+        "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
+        "help_lang": "output language (en or zh)",
+        "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
+        "help_no_cache": "bypass the reader cache",
+        "help_examples": (
+            "Examples:\n"
+            "  tokens compare --demo\n"
+            "  tokens compare --period month --format md\n"
+            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
+        ),
+        "err_invalid_period": "invalid value for --period: {value}; choose from day, week, month, all",
+        "err_invalid_format": "invalid value for --format: {value}; choose from term, md, json",
+        "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
+        "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
+        "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
+        "err_invalid_tz": "invalid value for --timezone: {value}; expected an IANA zone name such as Europe/Berlin",
+        "err_missing_value": "missing value for {flag}",
+        "err_unrecognized": "unrecognized argument: {args}",
+        "err_incomplete": "Local log collection is incomplete; no comparison report was produced.",
+    },
+    "zh": {
+        "prefix": "参数错误：",
+        "title": "模型成本模拟（{period}）",
+        "title_demo": "模型成本模拟（{period}，演示数据）",
+        "window_line": "周期：{since} .. {until}（{days} 天）",
+        "window_line_all": "周期：{since} .. {until}（全部历史）",
+        "source_line": "来源：{sources}",
+        "workload_line": (
+            "负载：{inp} 输入 / {out} 输出 / {cr} 缓存读 / "
+            "{cw} 缓存写 / {rs} 推理（{reqs} 次请求）"
+        ),
+        "actual_line": "实际：{cost}",
+        "actual_unpriced_suffix": "（不含 {unpriced} 未估价 token）",
+        "actual_unpriced_only": "待定价（{unpriced} token）",
+        "col_model": "模型",
+        "col_sim_cost": "模拟花费",
+        "col_vs_actual": "对比实际",
+        "col_delta": "差额",
+        "col_change": "幅度",
+        "col_coverage": "覆盖度",
+        "cov_full": "完整",
+        "cov_partial": "部分估算（{parts}）",
+        "cov_unknown": "未收录",
+        "part_input": "输入",
+        "part_output": "输出",
+        "part_cache_read": "缓存读",
+        "part_cache_write": "缓存写",
+        "part_reasoning": "推理",
+        "dash": "—",
+        "empty": "该周期内没有用量记录。",
+        "footnote": (
+            "基于官方 USD/百万 token 参考价（及本地缓存价目表）离线模拟。"
+            "标记为“部分估算”的模型缺少对应费率项，不会按 $0 伪造。"
+            "仅回放相同 token 数量，未计入分词器与输出质量差异。"
+        ),
+        "footnote_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "标记为“部分估算”的模型缺少对应费率项，不会按 $0 伪造。"
+        ),
+        "help_desc": "使用本地官方参考价，把你的真实 token 与缓存负载离线回放到不同模型进行成本模拟。",
+        "help_period": "统计周期：day（1天）、week（7天，默认）、month（30天）或 all（全部）",
+        "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
+        "help_source": "仅统计指定工具来源（可重复）",
+        "help_format": "输出格式：term（默认）、md 或 json",
+        "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
+        "help_lang": "输出语言（en 或 zh）",
+        "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
+        "help_no_cache": "跳过读取器缓存",
+        "help_examples": (
+            "示例：\n"
+            "  tokens compare --demo\n"
+            "  tokens compare --period month --format md\n"
+            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
+        ),
+        "err_invalid_period": "--period 的值 {value} 无效；可选值：day、week、month、all",
+        "err_invalid_format": "--format 的值 {value} 无效；可选值：term、md、json",
+        "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
+        "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
+        "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
+        "err_invalid_tz": "--timezone 的值 {value} 无效；应为 IANA 时区名称，例如 Europe/Berlin",
+        "err_missing_value": "{flag} 缺少参数值",
+        "err_unrecognized": "无法识别的参数：{args}",
+        "err_incomplete": "本地日志采集不完整，未能生成模型成本模拟报告。",
+    },
+}
+
+_PERIOD_LABELS = {
+    "en": {"day": "today", "week": "7d", "month": "30d", "all": "all"},
+    "zh": {"day": "今日", "week": "近 7 天", "month": "近 30 天", "all": "全部"},
+}
+
+
+def _t(lang: str, key: str, **kwargs: Any) -> str:
+    template = _TEXT["zh" if lang == "zh" else "en"][key]
+    return template.format(**kwargs) if kwargs else template
+
+
+def _lang_hint(raw_argv: Sequence[str]) -> Optional[str]:
+    found = None
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--":
+            break
+        if tok == "--lang" and i + 1 < len(raw_argv):
+            found = raw_argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            found = tok.split("=", 1)[1]
+        i += 1
+    return found
+
+
+def _error_lang(hint: Optional[str]) -> str:
+    if hint in lang_module.SUPPORTED:
+        return hint
+    try:
+        return lang_module.resolve_lang()
+    except Exception:
+        return "en"
+
+
+def _fail(lang: str, key: str, **kwargs: Any) -> int:
+    print(f"{_t(lang, 'prefix')}{_t(lang, key, **kwargs)}", file=sys.stderr)
+    return 2
+
+
+def _resolve_tz(tz: Optional[Union[tzinfo, str]] = None) -> Tuple[tzinfo, str]:
+    if tz is None or tz == "":
+        return config.TZ, config.timezone_name()
+    if isinstance(tz, tzinfo):
+        return tz, getattr(tz, "key", str(tz))
+    try:
+        resolved = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+        raise ValueError(f"Unknown timezone: {tz}") from exc
+    return resolved, getattr(resolved, "key", tz)
+
+
+def _safe_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _reasoning_tokens(record: Dict[str, Any]) -> int:
+    direct = _safe_int(record.get("reasoning"))
+    if direct:
+        return direct
+    billing = record.get("billing")
+    if isinstance(billing, dict):
+        b_parts = billing.get("parts")
+        if isinstance(b_parts, (list, tuple)) and len(b_parts) > 4:
+            val = _safe_int(b_parts[4])
+            if val:
+                return val
+        raw = billing.get("raw")
+        if isinstance(raw, dict):
+            for key in ("reasoning", "thoughts"):
+                val = _safe_int(raw.get(key))
+                if val:
+                    return val
+    return 0
+
+
+def _local_day(
+    record: Dict[str, Any],
+    tz: Optional[Union[tzinfo, str]] = None,
+) -> Optional[str]:
+    tz_obj, _tz_label = _resolve_tz(tz)
+    ts = record.get("ts")
+    if isinstance(ts, str) and ts:
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError:
+            dt = None
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz_obj)
+            else:
+                dt = dt.astimezone(tz_obj)
+            return dt.date().isoformat()
+    raw_date = record.get("date")
+    if isinstance(raw_date, str) and len(raw_date) == 10:
+        try:
+            return date.fromisoformat(raw_date).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def resolve_window(
+    period: str,
+    today: Optional[date] = None,
+    tz: Optional[Union[tzinfo, str]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[int], date]:
+    """Return ``(since_iso, until_iso, days, anchor_date)`` for ``period``."""
+    if period not in VALID_PERIODS:
+        raise ValueError(f"invalid period: {period!r}")
+    tz_obj, _tz_label = _resolve_tz(tz)
+    anchor = today or datetime.now(tz_obj).date()
+    if period == "all":
+        return None, None, None, anchor
+    days = PERIOD_DAYS[period]
+    since = (anchor - timedelta(days=days - 1)).isoformat()
+    until = anchor.isoformat()
+    return since, until, days, anchor
+
+
+def _parse_models_value(raw: str) -> List[str]:
+    items: List[str] = []
+    for piece in raw.split(","):
+        name = piece.strip()
+        if name:
+            items.append(name)
+    return items
+
+
+def _dedupe_keep_order(items: Sequence[str]) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _resolve_model_rates(
+    model: str,
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+) -> Tuple[Optional[List[Optional[Decimal]]], Optional[str], Optional[str]]:
+    """Resolve ``(rates, rate_source, vendor)`` strictly read-only."""
+    from . import pricing_catalog
+
+    def _vendor_for(name: str) -> Optional[str]:
+        entry = builtin_entries.get(name)
+        if entry is not None:
+            v = entry.get("vendor")
+            if isinstance(v, str) and v:
+                return v
+        if isinstance(catalog, dict):
+            cat_entry = pricing_catalog.lookup_catalog_entry(catalog, name)
+            if cat_entry is not None:
+                v = cat_entry.get("vendor")
+                if isinstance(v, str) and v:
+                    return v
+        return None
+
+    if model in builtin_rates:
+        return builtin_rates[model], "builtin", _vendor_for(model)
+    if model in rates_table:
+        return rates_table[model], "catalog", _vendor_for(model)
+
+    # First-party provider prefix fallback (e.g. anthropic/claude-opus-5.5),
+    # matching pricing_catalog.lookup_catalog_entry's vendor guard.
+    bare = pricing_catalog.first_party_bare_name(model)
+    if bare:
+        prefix = model.partition("/")[0].lower()
+        if bare in builtin_rates:
+            vendor = _vendor_for(bare)
+            if vendor and vendor.lower() == prefix:
+                return builtin_rates[bare], "builtin", vendor
+        if bare in rates_table:
+            vendor = _vendor_for(bare)
+            if vendor and vendor.lower() == prefix:
+                return rates_table[bare], "catalog", vendor
+    return None, None, None
+
+
+def _simulate_model(
+    model: str,
+    workload_parts: Sequence[int],
+    actual_cost: Optional[Decimal],
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    rates, rate_source, vendor = _resolve_model_rates(
+        model, rates_table, builtin_rates, builtin_entries, catalog,
+    )
+    if rates is None or len(rates) != len(PART_NAMES):
+        return {
+            "model": model,
+            "label": model,
+            "vendor": None,
+            "known": False,
+            "rate_source": None,
+            "complete": False,
+            "missing_parts": [],
+            "rates_per_m": None,
+            "simulated_cost_usd": None,
+            "delta_usd": None,
+            "delta_pct": None,
+        }
+
+    missing_parts: List[str] = []
+    sim_cost = Decimal(0)
+    rates_per_m: Dict[str, Optional[float]] = {}
+    for slot_name, tokens, rate in zip(PART_NAMES, workload_parts, rates):
+        if rate is None:
+            rates_per_m[slot_name] = None
+            if tokens > 0:
+                missing_parts.append(slot_name)
+        else:
+            rates_per_m[slot_name] = float(rate)
+            if tokens > 0:
+                sim_cost += Decimal(tokens) * rate / _MILLION
+
+    complete = len(missing_parts) == 0
+    sim_cost_f = round(float(sim_cost), 6)
+    delta_usd: Optional[float] = None
+    delta_pct: Optional[float] = None
+    if actual_cost is not None:
+        delta_usd = round(float(sim_cost - actual_cost), 6)
+        if actual_cost > 0:
+            delta_pct = round(float((sim_cost - actual_cost) / actual_cost * Decimal(100)), 1)
+
+    return {
+        "model": model,
+        "label": model,
+        "vendor": vendor,
+        "known": True,
+        "rate_source": rate_source,
+        "complete": complete,
+        "missing_parts": missing_parts,
+        "rates_per_m": rates_per_m,
+        "simulated_cost_usd": sim_cost_f,
+        "delta_usd": delta_usd,
+        "delta_pct": delta_pct,
+    }
+
+
+def _demo_records(today: date, tz_obj: tzinfo) -> List[Dict[str, Any]]:
+    """Return a deterministic sample workload with cache & reasoning tokens."""
+    def _rec(days_ago: int, source: str, model: str, inp: int, out: int,
+             cr: int, cw: int, rs: int) -> Dict[str, Any]:
+        day = today - timedelta(days=days_ago)
+        dt = datetime(day.year, day.month, day.day, 10, 0, tzinfo=tz_obj)
+        total = inp + out + cr + cw + rs
+        return {
+            "source": source,
+            "ts": dt.isoformat(),
+            "date": day.isoformat(),
+            "model": model,
+            "input": inp,
+            "output": out,
+            "cache_read": cr,
+            "cache_write": cw,
+            "reasoning": rs,
+            "total": total,
+            "billing": {
+                "v": 1,
+                "present": {
+                    "input": True, "output": True,
+                    "cache_read": True, "cache_write": True, "thoughts": True,
+                },
+                "raw": {
+                    "input": inp, "output": out,
+                    "cache_read": cr, "cache_write": cw, "thoughts": rs,
+                },
+                "parts": [inp, out, cr, cw, rs],
+                "uncertain": False,
+                "reasons": [],
+            },
+        }
+
+    return [
+        _rec(0, "claude", "claude-sonnet-5.5", 180_000, 62_000, 1_400_000, 140_000, 0),
+        _rec(1, "claude", "claude-opus-5.5", 95_000, 38_000, 820_000, 80_000, 0),
+        _rec(2, "gemini", "gemini-4-neon", 120_000, 44_000, 560_000, 0, 28_000),
+        _rec(3, "codex", "gpt-6.2-sol", 110_000, 36_000, 640_000, 50_000, 0),
+        _rec(4, "opencode", "deepseek-v4.1-flash", 140_000, 55_000, 420_000, 0, 19_000),
+    ]
+
+
+def build_compare(
+    records: Sequence[Dict[str, Any]],
+    *,
+    period: str = "week",
+    models: Optional[Sequence[str]] = None,
+    sources: Optional[Sequence[str]] = None,
+    demo: bool = False,
+    today: Optional[date] = None,
+    tz_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the structured offline model cost simulation payload."""
+    from . import outcomes, pricing_catalog, readers
+
+    tz_obj, tz_label = _resolve_tz(tz_name)
+    since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
+    allowed_sources = set(sources) if sources else None
+
+    min_guard = (date.fromisoformat(since) - timedelta(days=1)).isoformat() if since else None
+    max_guard = (date.fromisoformat(until) + timedelta(days=1)).isoformat() if until else None
+
+    rates_table = outcomes._reference_rates()
+    builtin_rates = outcomes._builtin_reference_rates()
+    builtin_entries = pricing_catalog.builtin_reference_entries()
+    catalog = pricing_catalog.load_catalog()
+
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    actual_cost_dec = Decimal(0)
+    actual_priced_requests = 0
+    actual_priced_tokens = 0
+    actual_unpriced_tokens = 0
+    actual_models_seen = set()
+    min_day: Optional[str] = None
+    max_day: Optional[str] = None
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        source = str(record.get("source") or "unknown")
+        if allowed_sources is not None and source not in allowed_sources:
+            continue
+
+        raw_ts = record.get("ts")
+        if not (isinstance(raw_ts, str) and raw_ts):
+            raw_date = record.get("date")
+            if isinstance(raw_date, str) and len(raw_date) == 10:
+                if min_guard and raw_date < min_guard:
+                    continue
+                if max_guard and raw_date > max_guard:
+                    continue
+
+        rec_day = _local_day(record, tz=tz_obj)
+        if not rec_day:
+            continue
+        if since is not None and rec_day < since:
+            continue
+        if until is not None and rec_day > until:
+            continue
+
+        if min_day is None or rec_day < min_day:
+            min_day = rec_day
+        if max_day is None or rec_day > max_day:
+            max_day = rec_day
+
+        requests += 1
+        rec_model = str(record.get("model") or "unknown")
+        actual_models_seen.add(rec_model)
+
+        # Replay exact billing vector when conserved; otherwise fall back to
+        # non-negative integer token fields so minimal synthetic records still simulate.
+        b_parts, uncertain = readers.billing_view(record)
+        if not uncertain:
+            replay_parts = b_parts
+        else:
+            replay_parts = [
+                _safe_int(record.get("input")),
+                _safe_int(record.get("output")),
+                _safe_int(record.get("cache_read")),
+                _safe_int(record.get("cache_write")),
+                _reasoning_tokens(record),
+            ]
+        for idx in range(5):
+            parts_acc[idx] += replay_parts[idx]
+
+        rec_total = _safe_int(record.get("total"))
+        if rec_total == 0 and any(replay_parts):
+            rec_total = sum(replay_parts)
+        total_tokens += rec_total
+
+        priced_parts, resolved_rates = outcomes._model_rates(record, rates_table)
+        if priced_parts is not None and resolved_rates is not None:
+            actual_priced_requests += 1
+            actual_priced_tokens += rec_total
+            rec_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            actual_cost_dec += rec_cost
+        else:
+            actual_unpriced_tokens += rec_total
+
+    if actual_priced_requests > 0:
+        actual_cost_opt: Optional[Decimal] = actual_cost_dec
+        actual_cost_json: Optional[float] = round(float(actual_cost_dec), 6)
+    elif requests == 0:
+        actual_cost_opt = Decimal(0)
+        actual_cost_json = 0.0
+    else:
+        actual_cost_opt = None
+        actual_cost_json = None
+
+    if models is not None:
+        candidate_models = _dedupe_keep_order(models)
+    else:
+        candidate_models = [m for m in DEFAULT_BASKET if m in rates_table]
+
+    model_rows = [
+        _simulate_model(
+            name,
+            parts_acc,
+            actual_cost_opt,
+            rates_table,
+            builtin_rates,
+            builtin_entries,
+            catalog,
+        )
+        for name in candidate_models
+    ]
+    model_rows.sort(
+        key=lambda row: (
+            0 if row["known"] else 1,
+            row["simulated_cost_usd"] if row["simulated_cost_usd"] is not None else float("inf"),
+            0 if row["complete"] else 1,
+            row["model"],
+        )
+    )
+
+    cheapest_complete: Optional[str] = None
+    for row in model_rows:
+        if row["known"] and row["complete"]:
+            cheapest_complete = row["model"]
+            break
+
+    period_start = since if since is not None else (min_day or anchor.isoformat())
+    period_end = until if until is not None else (max_day or anchor.isoformat())
+    if days is None and min_day and max_day:
+        computed_days = (date.fromisoformat(max_day) - date.fromisoformat(min_day)).days + 1
+    else:
+        computed_days = days if days is not None else 0
+
+    return {
+        "schema": COMPARE_SCHEMA,
+        "period": period,
+        "period_start": period_start,
+        "period_end": period_end,
+        "days": computed_days,
+        "timezone": tz_label,
+        "demo": bool(demo),
+        "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+        "workload": {
+            "input_tokens": parts_acc[0],
+            "output_tokens": parts_acc[1],
+            "cache_read_tokens": parts_acc[2],
+            "cache_write_tokens": parts_acc[3],
+            "reasoning_tokens": parts_acc[4],
+            "total_tokens": total_tokens,
+            "requests": requests,
+            "actual_cost_usd": actual_cost_json,
+            "actual_priced_tokens": actual_priced_tokens,
+            "actual_unpriced_tokens": actual_unpriced_tokens,
+            "actual_models": sorted(actual_models_seen),
+        },
+        "models": model_rows,
+        "cheapest_complete": cheapest_complete,
+    }
+
+
+def _display_width(value: str) -> int:
+    width = 0
+    for ch in value:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad(value: str, width: int) -> str:
+    return value + " " * max(0, width - _display_width(value))
+
+
+def _rpad(value: str, width: int) -> str:
+    return " " * max(0, width - _display_width(value)) + value
+
+
+def _clean_label(value: Any) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ")
+
+
+def _md_cell(value: Any) -> str:
+    return _clean_label(value).replace("|", "\\|").replace("`", "\\`")
+
+
+def _fmt_int(value: int) -> str:
+    return f"{int(value):,}"
+
+
+def _fmt_usd(value: float) -> str:
+    return f"${value:,.2f}"
+
+
+def _fmt_signed_usd(value: float) -> str:
+    if value > 0:
+        return f"+${value:,.2f}"
+    if value < 0:
+        return f"-${abs(value):,.2f}"
+    return "$0.00"
+
+
+def _fmt_pct(value: float) -> str:
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:.1f}%"
+
+
+def _fmt_coverage(row: Dict[str, Any], lang: str) -> str:
+    if not row["known"]:
+        return _t(lang, "cov_unknown")
+    if row["complete"]:
+        return _t(lang, "cov_full")
+    sep = "、" if lang == "zh" else ", "
+    labels = [_t(lang, f"part_{part}") for part in row["missing_parts"]]
+    return _t(lang, "cov_partial", parts=sep.join(labels))
+
+
+def _fmt_actual_line(workload: Dict[str, Any], lang: str) -> str:
+    actual = workload["actual_cost_usd"]
+    unpriced = workload["actual_unpriced_tokens"]
+    if actual is None:
+        return _t(lang, "actual_line", cost=_t(lang, "actual_unpriced_only", unpriced=_fmt_int(unpriced)))
+    cost_s = _fmt_usd(actual)
+    if unpriced > 0:
+        cost_s += _t(lang, "actual_unpriced_suffix", unpriced=_fmt_int(unpriced))
+    return _t(lang, "actual_line", cost=cost_s)
+
+
+def _fmt_vs_actual(row: Dict[str, Any], dash: str) -> str:
+    if not row["known"] or row["delta_usd"] is None:
+        return dash
+    base = _fmt_signed_usd(row["delta_usd"])
+    if row["delta_pct"] is not None:
+        return f"{base} ({_fmt_pct(row['delta_pct'])})"
+    return base
+
+
+def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
+    period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
+    title_key = "title_demo" if report.get("demo") else "title"
+    lines = [_t(lang, title_key, period=period_label)]
+    if report["period"] == "all":
+        lines.append(_t(lang, "window_line_all", since=report["period_start"], until=report["period_end"]))
+    else:
+        lines.append(_t(lang, "window_line", since=report["period_start"], until=report["period_end"], days=report["days"]))
+    if report.get("sources_filter"):
+        lines.append(_t(lang, "source_line", sources=", ".join(report["sources_filter"])))
+    w = report["workload"]
+    lines.append(_t(
+        lang, "workload_line",
+        inp=_fmt_int(w["input_tokens"]),
+        out=_fmt_int(w["output_tokens"]),
+        cr=_fmt_int(w["cache_read_tokens"]),
+        cw=_fmt_int(w["cache_write_tokens"]),
+        rs=_fmt_int(w["reasoning_tokens"]),
+        reqs=_fmt_int(w["requests"]),
+    ))
+    if w["requests"] > 0:
+        lines.append(_fmt_actual_line(w, lang))
+    return lines
+
+
+def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
+    """Render an aligned bilingual terminal cost comparison table."""
+    lang = "zh" if lang == "zh" else "en"
+    dash = _t(lang, "dash")
+    lines = _header_lines(report, lang)
+    w = report["workload"]
+    if w["requests"] == 0:
+        lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    table_rows: List[Tuple[str, str, str, str]] = []
+    for row in report["models"]:
+        model_s = _clean_label(row["label"])
+        sim_s = _fmt_usd(row["simulated_cost_usd"]) if row["known"] and row["simulated_cost_usd"] is not None else dash
+        vs_s = _fmt_vs_actual(row, dash)
+        cov_s = _fmt_coverage(row, lang)
+        table_rows.append((model_s, sim_s, vs_s, cov_s))
+
+    headers = (
+        _t(lang, "col_model"),
+        _t(lang, "col_sim_cost"),
+        _t(lang, "col_vs_actual"),
+        _t(lang, "col_coverage"),
+    )
+    widths = [
+        max([_display_width(headers[i])] + [_display_width(r[i]) for r in table_rows])
+        for i in range(4)
+    ]
+
+    lines.append("")
+    lines.append(
+        f"  {_pad(headers[0], widths[0])}  {_rpad(headers[1], widths[1])}  "
+        f"{_rpad(headers[2], widths[2])}  {headers[3]}"
+    )
+    for model_s, sim_s, vs_s, cov_s in table_rows:
+        lines.append(
+            f"  {_pad(model_s, widths[0])}  {_rpad(sim_s, widths[1])}  "
+            f"{_rpad(vs_s, widths[2])}  {cov_s}"
+        )
+
+    footnote_key = "footnote_demo" if report.get("demo") else "footnote"
+    lines.extend(["", _t(lang, footnote_key)])
+    return "\n".join(lines)
+
+
+def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
+    """Render an escaped GitHub-flavored Markdown comparison table."""
+    lang = "zh" if lang == "zh" else "en"
+    dash = _t(lang, "dash")
+    header = _header_lines(report, lang)
+    lines = [f"## {header[0]}", ""]
+    for meta in header[1:]:
+        cleaned_meta = ": ".join(part.strip() for part in meta.split(":", 1)) if ":" in meta else meta
+        lines.append(f"- {cleaned_meta}")
+    lines.append("")
+
+    if report["workload"]["requests"] == 0:
+        lines.append(_t(lang, "empty"))
+        return "\n".join(lines)
+
+    lines.extend([
+        (
+            f"| {_t(lang, 'col_model')} | {_t(lang, 'col_sim_cost')} | "
+            f"{_t(lang, 'col_delta')} | {_t(lang, 'col_change')} | {_t(lang, 'col_coverage')} |"
+        ),
+        "|---|---:|---:|---:|---|",
+    ])
+    for row in report["models"]:
+        model_s = f"`{_md_cell(row['label'])}`"
+        if row["known"] and row["simulated_cost_usd"] is not None:
+            sim_s = _fmt_usd(row["simulated_cost_usd"])
+        else:
+            sim_s = dash
+        delta_s = _fmt_signed_usd(row["delta_usd"]) if row["known"] and row["delta_usd"] is not None else dash
+        pct_s = _fmt_pct(row["delta_pct"]) if row["known"] and row["delta_pct"] is not None else dash
+        cov_s = _md_cell(_fmt_coverage(row, lang))
+        lines.append(f"| {model_s} | {sim_s} | {delta_s} | {pct_s} | {cov_s} |")
+
+    footnote_key = "footnote_demo" if report.get("demo") else "footnote"
+    lines.extend(["", f"> {_t(lang, footnote_key)}"])
+    return "\n".join(lines)
+
+
+def _build_help_parser(lang: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tokens compare",
+        description=_t(lang, "help_desc"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_t(lang, "help_examples"),
+    )
+    parser.add_argument("--period", choices=VALID_PERIODS, default="week", help=_t(lang, "help_period"))
+    parser.add_argument("--models", metavar="M1,M2,...", action="append", help=_t(lang, "help_models"))
+    parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
+    parser.add_argument("--format", choices=VALID_FORMATS, default="term", help=_t(lang, "help_format"))
+    parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
+    parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
+    parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
+    parser.add_argument("--no-cache", action="store_true", help=_t(lang, "help_no_cache"))
+    return parser
+
+
+def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[Optional[Dict[str, Any]], int]:
+    lang = _error_lang(_lang_hint(raw_argv))
+    args_list = list(raw_argv)
+    tokens: List[str] = []
+    removed_cmd = False
+    i = 0
+    while i < len(args_list):
+        tok = args_list[i]
+        if tok in ("-h", "--help"):
+            _build_help_parser(lang).print_help()
+            return None, 0
+        if not removed_cmd and tok == "compare":
+            removed_cmd = True
+            i += 1
+            continue
+        tokens.append(tok)
+        if tok in _VALUE_FLAGS and i + 1 < len(args_list):
+            tokens.append(args_list[i + 1])
+            i += 2
+            continue
+        i += 1
+
+    opts: Dict[str, Any] = {
+        "period": "week",
+        "models": None,
+        "sources": [],
+        "format": "term",
+        "demo": False,
+        "lang": None,
+        "timezone": None,
+        "no_cache": False,
+    }
+    collected_models: List[str] = []
+    saw_models = False
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--demo":
+            opts["demo"] = True
+            i += 1
+            continue
+        if tok == "--no-cache":
+            opts["no_cache"] = True
+            i += 1
+            continue
+        if tok in _VALUE_FLAGS:
+            if i + 1 >= len(tokens):
+                return None, _fail(lang, "err_missing_value", flag=tok)
+            flag, value = tok, tokens[i + 1]
+            i += 2
+        elif any(tok.startswith(f + "=") for f in _VALUE_FLAGS):
+            flag, value = tok.split("=", 1)
+            i += 1
+        else:
+            return None, _fail(lang, "err_unrecognized", args=tok)
+
+        if flag == "--period":
+            if value not in VALID_PERIODS:
+                return None, _fail(lang, "err_invalid_period", value=repr(value))
+            opts["period"] = value
+        elif flag == "--format":
+            if value not in VALID_FORMATS:
+                return None, _fail(lang, "err_invalid_format", value=repr(value))
+            opts["format"] = value
+        elif flag == "--models":
+            saw_models = True
+            parsed = _parse_models_value(value)
+            if not parsed:
+                return None, _fail(lang, "err_invalid_models", value=repr(value))
+            collected_models.extend(parsed)
+        elif flag == "--source":
+            if value != "auto" and value not in valid_sources:
+                sep = "、" if lang == "zh" else ", "
+                choices = sep.join(sorted(valid_sources) + ["auto"])
+                return None, _fail(lang, "err_invalid_source", value=repr(value), choices=choices)
+            opts["sources"].append(value)
+        elif flag == "--lang":
+            if value not in lang_module.SUPPORTED:
+                return None, _fail(lang, "err_invalid_lang", value=repr(value))
+            opts["lang"] = value
+            lang = value
+        elif flag == "--timezone":
+            opts["timezone"] = value
+
+    if saw_models:
+        opts["models"] = _dedupe_keep_order(collected_models)
+    opts["lang"] = opts["lang"] or lang
+    return opts, 0
+
+
+def run_cli(
+    raw_argv: Sequence[str],
+    *,
+    records_loader: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+    today: Optional[date] = None,
+) -> int:
+    """Entry point for ``tokens compare``."""
+    from . import readers, sources as source_registry
+
+    valid_sources = sorted(source_registry.NAMES)
+    opts, rc = _parse_argv(raw_argv, valid_sources)
+    if opts is None:
+        return rc
+
+    if opts["timezone"]:
+        try:
+            config.set_timezone(opts["timezone"])
+        except ValueError:
+            return _fail(opts["lang"], "err_invalid_tz", value=repr(opts["timezone"]))
+
+    tz_obj, _tz_label = _resolve_tz(opts["timezone"])
+    anchor = today or datetime.now(tz_obj).date()
+
+    if opts["demo"]:
+        records = _demo_records(anchor, tz_obj)
+        source_filter = opts["sources"] if opts["sources"] and "auto" not in opts["sources"] else None
+    else:
+        selected_sources, _detected, _skipped, _auto = source_registry.resolve(
+            opts["sources"] or config.DEFAULT_SOURCES
+        )
+        if records_loader is not None:
+            records = records_loader(sources=selected_sources, use_cache=not opts["no_cache"])
+        else:
+            try:
+                records = readers.read_all(sources=selected_sources, use_cache=not opts["no_cache"])
+            except readers.CollectionIncompleteError:
+                print(_t(opts["lang"], "err_incomplete"), file=sys.stderr)
+                return 1
+        source_filter = selected_sources if opts["sources"] else None
+
+    report = build_compare(
+        records,
+        period=opts["period"],
+        models=opts["models"],
+        sources=source_filter,
+        demo=opts["demo"],
+        today=anchor,
+        tz_name=opts["timezone"],
+    )
+
+    if opts["format"] == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif opts["format"] == "md":
+        print(format_markdown(report, lang=opts["lang"]))
+    else:
+        print(format_terminal(report, lang=opts["lang"]))
+    return 0

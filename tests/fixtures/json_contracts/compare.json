@@ -1,0 +1,45 @@
+{
+  "schema": "integer",
+  "period": "string",
+  "period_start": "string",
+  "period_end": "string",
+  "days": "integer",
+  "timezone": "string",
+  "demo": "boolean",
+  "sources_filter": [
+    "string"
+  ],
+  "workload": {
+    "input_tokens": "integer",
+    "output_tokens": "integer",
+    "cache_read_tokens": "integer",
+    "cache_write_tokens": "integer",
+    "reasoning_tokens": "integer",
+    "total_tokens": "integer",
+    "requests": "integer",
+    "actual_cost_usd": "number|null",
+    "actual_priced_tokens": "integer",
+    "actual_unpriced_tokens": "integer",
+    "actual_models": [
+      "string"
+    ]
+  },
+  "models": [
+    {
+      "model": "string",
+      "label": "string",
+      "vendor": "string|null",
+      "known": "boolean",
+      "rate_source": "string|null",
+      "complete": "boolean",
+      "missing_parts": [
+        "string"
+      ],
+      "rates_per_m": "object|null",
+      "simulated_cost_usd": "number|null",
+      "delta_usd": "number|null",
+      "delta_pct": "number|null"
+    }
+  ],
+  "cheapest_complete": "string|null"
+}
