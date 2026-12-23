@@ -1772,8 +1772,8 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         else:
             status = f"{row['readable']}/{row['files']} readable files"
         display_root = (
-            source_registry.display_path("pi")
-            if row["source"] == "pi"
+            source_registry.display_path(row["source"])
+            if row["source"] in ("pi", "qwen")
             else row["root"]
         )
         print(f"    {row['source']:<7} {status} — {display_root}")
@@ -1788,8 +1788,8 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         if row["exists"] and not row["readable"]:
             state = "unreadable"
         display_root = (
-            source_registry.display_path("pi")
-            if row.get("source") == "pi"
+            source_registry.display_path(row["source"])
+            if row.get("source") in ("pi", "qwen")
             else row["root"]
         )
         print(f"    {row['label']:<12} {state:<9} {display_root} ({row['files']} candidates)")

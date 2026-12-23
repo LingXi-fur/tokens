@@ -103,6 +103,15 @@ SOURCES = (
         quota_supported=False, size_exempt=False, strict_discovery=False,
         short_label="Pi", color="#30B0C7",
     ),
+    Source(
+        name="qwen", label="Qwen Code",
+        root=lambda: _qwen_root(), root_kind="dir",
+        files_name="qwen_files", parse_name="qwen_parse",
+        billing_keys_name="_QWEN_BILLING_KEYS", billing_name="_qwen_billing",
+        docs_path="~/.qwen/tmp",
+        quota_supported=False, size_exempt=False, strict_discovery=False,
+        short_label="Qwen", color="#AF52DE",
+    ),
 )
 
 
@@ -134,6 +143,37 @@ def _pi_root():
 def _pi_roots():
     from . import pi_usage
     return pi_usage._get_roots()
+
+
+def _qwen_root():
+    from . import qwen_usage
+    return qwen_usage._get_root()
+
+
+def _qwen_roots():
+    from . import qwen_usage
+    return qwen_usage._get_roots()
+
+
+def _redact_home_prefix(raw_path, env_map, plat, is_win, norm, home_token):
+    home_candidates = (
+        [env_map.get("USERPROFILE"), env_map.get("HOME")]
+        if is_win
+        else [env_map.get("HOME"), env_map.get("USERPROFILE")]
+    )
+    for candidate in home_candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        home_norm = norm(candidate.strip()).rstrip("\\/")
+        if not home_norm:
+            continue
+        cmp_raw = raw_path.lower() if plat in ("win32", "darwin") else raw_path
+        cmp_home = home_norm.lower() if plat in ("win32", "darwin") else home_norm
+        if cmp_raw == cmp_home:
+            return home_token
+        if cmp_raw.startswith(cmp_home + ("\\" if is_win else "/")):
+            return home_token + raw_path[len(home_norm):]
+    return raw_path
 
 
 BY_NAME = {source.name: source for source in SOURCES}
@@ -238,6 +278,20 @@ def display_path(source, env=None, platform=None):
                     break
             return norm(pathmod.join(raw_override, "sessions"))
         return pathmod.join(home_token, ".pi", "agent", "sessions")
+    if name == "qwen":
+        override = env_map.get("TOKENS_QWEN_DIR")
+        if isinstance(override, str) and override.strip():
+            raw_override = _redact_home_prefix(
+                norm(override.strip()), env_map, plat, is_win, norm, home_token
+            )
+            return norm(raw_override)
+        qwen_home = env_map.get("QWEN_HOME")
+        if isinstance(qwen_home, str) and qwen_home.strip():
+            raw_home = _redact_home_prefix(
+                norm(qwen_home.strip()), env_map, plat, is_win, norm, home_token
+            )
+            return norm(pathmod.join(raw_home, "tmp"))
+        return pathmod.join(home_token, ".qwen", "tmp")
     return source.docs_path if isinstance(source, Source) else name
 
 
@@ -250,8 +304,10 @@ def source_roots(source):
     Code, and Kilo Code globalStorage ``tasks`` directories across VS Code,
     VS Code Insiders, Cursor, Windsurf, and VSCodium unless
     ``TOKENS_CLINE_DIR`` overrides them; Pi scans ``~/.pi/agent/sessions`` (or
-    ``$PI_CODING_AGENT_DIR/sessions`` and ``$PI_CODING_AGENT_DIR`` when set).
-    Any readable root detects the source.
+    ``$PI_CODING_AGENT_DIR/sessions`` and ``$PI_CODING_AGENT_DIR`` when set);
+    Qwen Code scans ``~/.qwen/tmp`` and ``~/.qwen/usage`` (or
+    ``$QWEN_HOME/tmp`` & ``$QWEN_HOME/usage``, or ``$TOKENS_QWEN_DIR`` &
+    ``$TOKENS_QWEN_DIR/usage``). Any readable root detects the source.
     """
     if source.name == "codex":
         return (config.CODEX_SESSIONS, config.CODEX_ARCHIVED_SESSIONS)
@@ -261,6 +317,8 @@ def source_roots(source):
         return _cline_roots()
     if source.name == "pi":
         return _pi_roots()
+    if source.name == "qwen":
+        return _qwen_roots()
     return (source.root(),)
 
 

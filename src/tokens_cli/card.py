@@ -43,6 +43,7 @@ SOURCE_LABELS = {
     "antigravity": "Antigravity",
     "cline": "Cline",
     "pi": "Pi",
+    "qwen": "Qwen Code",
 }
 
 THEMES = {

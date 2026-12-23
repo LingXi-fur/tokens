@@ -97,6 +97,7 @@ SOURCES: tuple[str, ...] = (
     "gemini",
     "opencode",
     "pi",
+    "qwen",
 )
 PRICING_SOURCES: tuple[str, ...] = ("official", "litellm", "openrouter", "all")
 

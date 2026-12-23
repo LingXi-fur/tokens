@@ -40,6 +40,11 @@ def install():
     pi_empty_dir = os.path.join(cache_dir, "pi-agent-empty")
     os.environ.setdefault("PI_CODING_AGENT_DIR", pi_empty_dir)
     config.PI_SESSIONS_DIR = os.path.join(pi_empty_dir, "sessions")
+    # Never read a developer's real ~/.qwen directory during tests.
+    qwen_empty_dir = os.path.join(cache_dir, "qwen-empty")
+    os.environ.setdefault("TOKENS_QWEN_DIR", qwen_empty_dir)
+    os.environ.setdefault("QWEN_HOME", qwen_empty_dir)
+    config.QWEN_TMP_DIR = os.path.join(qwen_empty_dir, "tmp")
     atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
 
 

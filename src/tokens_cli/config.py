@@ -226,6 +226,41 @@ def resolve_pi_sessions_dir(env=None, home=None, platform=None):
 PI_SESSIONS_DIR = resolve_pi_sessions_dir(home=HOME)
 
 
+def resolve_qwen_dir(env=None, home=None, platform=None):
+    """Effective ``qwen`` root directory: ``$TOKENS_QWEN_DIR``, ``$QWEN_HOME/tmp``, or ``~/.qwen/tmp``."""
+    env_map = _env(env)
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    override = env_map.get("TOKENS_QWEN_DIR")
+    if isinstance(override, str) and override.strip():
+        return pathmod.normpath(override.strip())
+    qwen_home = env_map.get("QWEN_HOME")
+    if isinstance(qwen_home, str) and qwen_home.strip():
+        return pathmod.normpath(pathmod.join(qwen_home.strip(), "tmp"))
+    return pathmod.normpath(pathmod.join(_home(home), ".qwen", "tmp"))
+
+
+def resolve_qwen_usage_dir(env=None, home=None, platform=None):
+    """Effective ``qwen`` usage JSONL directory (``<root>/usage``)."""
+    env_map = _env(env)
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    override = env_map.get("TOKENS_QWEN_DIR")
+    if isinstance(override, str) and override.strip():
+        return pathmod.normpath(pathmod.join(override.strip(), "usage"))
+    qwen_home = env_map.get("QWEN_HOME")
+    if isinstance(qwen_home, str) and qwen_home.strip():
+        return pathmod.normpath(pathmod.join(qwen_home.strip(), "usage"))
+    return pathmod.normpath(pathmod.join(_home(home), ".qwen", "usage"))
+
+
+QWEN_TMP_DIR = resolve_qwen_dir(home=HOME)
+
+
 def _cache_root():
     if sys.platform == "win32":
         return os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local"))
