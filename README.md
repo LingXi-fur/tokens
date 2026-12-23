@@ -22,14 +22,16 @@ Track usage, estimated spend, budgets, subscription quotas, and 7-day code outco
 Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![Synthetic Bento tokens dashboard preview with quota rings and model breakdown](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/)
 
-> The demo uses synthetic data and includes no real local logs. See the [v0.4.2 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) for current quota/insight fixes, and the [v0.5.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) for upcoming features (Cline & Roo Code, `tokens mcp`, `tokens budget`, `tokens diff`, `tokens setup starship|tmux`, and the 2× Retina PNG share card). Costs are estimates based on reference prices.
+> The demo uses synthetic data and includes no real local logs. [v0.4.2](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) adds a Peak button. Compare your busiest day with the daily average, then inspect tool shares, cache hits and tokens. Press Esc to return. Costs are estimates based on reference prices.
 
 First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
+
+**Development preview** · The published 0.4.2 wheel supports five tools. Cline/Roo Code, MCP, budget and diff commands require the 0.5.0 candidate source.
 
 ## Quickstart
 
@@ -39,17 +41,17 @@ No logs yet? Try the [browser demo](https://lingxi-fur.github.io/tokens/demo/) o
 
 ### 1. Install the stable release with `pipx`
 
-Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.1 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
+Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.2 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> [Release notes (0.4.2)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Upcoming 0.5.0 notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
+> [Release notes (0.4.2)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Upcoming 0.5.0 notes](docs/release-notes-0.5.0.md). Run `tokens demo --open` to explore the dashboard without local logs.
 
-### 2. Clone and run from source (includes latest 0.5.0 features)
+### 2. Clone and run from source
 
 ```sh
 git clone https://github.com/LingXi-fur/tokens.git
@@ -140,7 +142,7 @@ See [Data and privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html
 - [Dashboard guide](https://lingxi-fur.github.io/tokens/dashboard.html) (Bento overview, quota rings, 2× PNG share card, Deep Analysis, Token Mountain)
 - [CLI reference](https://lingxi-fur.github.io/tokens/cli.html)
 - [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html) · [Data & privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html) · [Architecture](https://lingxi-fur.github.io/tokens/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/faq.html)
-- [0.5.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.5.0 release notes](docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## Development
 

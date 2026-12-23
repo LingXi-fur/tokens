@@ -315,7 +315,7 @@ class DocsDemoTests(unittest.TestCase):
     def test_quickstart_release_command_matches_both_readmes(self):
         command = (
             "uvx --from https://github.com/LingXi-fur/tokens/releases/download/"
-            "v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl tokens serve --open --port 0"
+            "v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0"
         )
         for locale, readme in (("", "README.md"), ("zh/", "README.zh-CN.md")):
             with self.subTest(locale=locale):
@@ -325,12 +325,12 @@ class DocsDemoTests(unittest.TestCase):
                 self.assertIn("<code>" + command + "</code>", page)
                 self.assertIn('id="preview-docs"', page)
                 self.assertIn("python3 scripts/build_docs_demo.py", page)
-                self.assertIn("v0.4.1", (docs / "index.html").read_text(encoding="utf-8"))
-                self.assertIn("v0.4.1", page.split('id="release-wheel"')[1].split("<pre>")[0])
+                self.assertIn("v0.4.2", (docs / "index.html").read_text(encoding="utf-8"))
+                self.assertIn("v0.4.2", page.split('id="release-wheel"')[1].split("<pre>")[0])
                 self.assertIn("pipx install " + command.split()[2] + "\n", text)
                 self.assertNotIn("codex/tokens-040-candidate", text)
-                self.assertIn("releases/tag/v0.4.1", page)
-                self.assertIn("ai_cli_tokens-0.4.1-py3-none-any.whl", page.split('id="release-wheel"')[1])
+                self.assertIn("releases/tag/v0.4.2", page)
+                self.assertIn("ai_cli_tokens-0.4.2-py3-none-any.whl", page.split('id="release-wheel"')[1])
                 self.assertIn(command, text.split("readme-preview.png")[0])
                 self.assertIn(f"/tokens/{locale}getting-started.html#quickstart", text)
                 self.assertIn('href="getting-started.html#quickstart"',

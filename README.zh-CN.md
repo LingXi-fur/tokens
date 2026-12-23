@@ -22,14 +22,16 @@
 或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl tokens serve --open --port 0
 ```
 
 [![tokens 暗色 Bento 合成数据看板预览：套餐额度双环与按模型明细](https://raw.githubusercontent.com/LingXi-fur/tokens/main/docs/assets/readme-preview.png)](https://lingxi-fur.github.io/tokens/demo/?lang=zh)
 
-> 演示页使用合成数据，不含真实本地日志。当前额度与视图修复见 [v0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md)，即将发布的 0.5.0 亮点（Cline / Roo Code、`tokens mcp`、`tokens budget`、`tokens diff`、`tokens setup starship|tmux` 与 2× Retina PNG 分享卡）见 [v0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md)。费用均为参考估算。
+> 演示使用合成数据，不含真实本地日志。[v0.4.2 正式版](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2) 新增「峰值日」。点一下就能对比当天与日均花费，查看工具构成、缓存命中率和 Token 用量。按 Esc 返回总览。费用按参考价格估算，实际扣费请以供应商账单为准。
 
 试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
+
+**开发版预览** · 公开的 0.4.2 安装包支持五类工具。Cline/Roo Code、MCP、budget 和 diff 命令需使用 0.5.0 候选源码。
 
 ## 快速开始
 
@@ -39,17 +41,17 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_
 
 ### 1. 用 `pipx` 安装稳定版
 
-用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.1 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1)。发布页也提供 `SHA256SUMS` 供校验。
+用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.2 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2)。发布页也提供 `SHA256SUMS` 供校验。
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.1/ai_cli_tokens-0.4.1-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.2/ai_cli_tokens-0.4.2-py3-none-any.whl
 tokens doctor
 tokens serve --open
 ```
 
-> [0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.5.0 预告说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md)。运行 `tokens demo --open` 即可无日志体验看板。
+> [0.4.2 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.5.0 预告说明](docs/release-notes-0.5.0.zh-CN.md)。运行 `tokens demo --open` 即可无日志体验看板。
 
-### 2. 克隆源码直接运行（含最新 0.5.0 功能）
+### 2. 克隆源码直接运行
 
 ```sh
 git clone https://github.com/LingXi-fur/tokens.git
@@ -140,7 +142,7 @@ tokens mcp --print-config --client claude  # 生成可直接粘贴的只读 MCP 
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（Bento 首屏、额度双环、2× PNG 分享卡、深度分析、Token 山境）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.5.0 发布说明](docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [0.4.1](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.1.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 
