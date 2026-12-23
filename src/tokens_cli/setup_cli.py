@@ -1,20 +1,47 @@
-"""Safe, reversible setup helpers (e.g. wiring Claude Code's statusLine).
+"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux).
 
 Keeps top-level imports strictly stdlib + ``lang`` so ``tokens setup`` stays
-fast and never reads or scans local AI CLI logs.  The target settings path is
+fast and never reads or scans local AI CLI logs.  The Claude settings path is
 delegated to ``doctor.claude_settings_path()`` so setup and doctor always agree
 on ``~/.claude/settings.json`` (including ``CLAUDE_CONFIG_DIR`` overrides).
 """
 from datetime import datetime, timezone
+import difflib
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 
 from . import lang as lang_module
 
 DEFAULT_COMMAND = "tokens line --stdin-session"
+DEFAULT_LINE_COMMAND = "tokens line"
 TARGET_CLAUDE_STATUSLINE = "claude-statusline"
+TARGET_STARSHIP = "starship"
+TARGET_TMUX = "tmux"
+
+STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
+STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
+TMUX_MARKER_START = "# >>> tokens-managed tmux >>>"
+TMUX_MARKER_END = "# <<< tokens-managed tmux <<<"
+
+_TOML_TABLE_RE = re.compile(r"^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$")
+_TOML_CUSTOM_TOKENS_TABLE_RE = re.compile(
+    r"^\s*\[\s*custom\s*\.\s*(?:tokens|\"tokens\"|'tokens')\s*\]\s*(?:#.*)?$"
+)
+_TOML_CUSTOM_TOKENS_SUB_RE = re.compile(
+    r"^\s*\[{1,2}\s*custom\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[^\]]+)?\s*\]{1,2}\s*(?:#.*)?$"
+)
+_TOML_INLINE_CUSTOM_TOKENS_RE = re.compile(
+    r"^\s*custom\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[A-Za-z0-9_\"'-]+)*\s*="
+)
+_TOML_COMMAND_VALUE_RE = re.compile(
+    r'^\s*command\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$'
+)
+_TMUX_SET_STATUS_RE = re.compile(r"#\(([^)]*)\)")
+
 _VALUE_FLAGS_BEFORE_SETUP = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
@@ -45,6 +72,44 @@ _SETUP_TEXT = {
         "write_failed": "Failed to update {path}: {error}.",
         "empty_command": "--command must not be empty",
         "control_command": "--command must not contain control characters",
+        "unsafe_tmux_command": "--command contains unsafe tmux quoting characters ({detail})",
+        "starship_installed": "Configured Starship prompt module [custom.tokens] in {path}",
+        "starship_installed_next": "Open a new shell (or run `starship prompt`) to verify. Make sure `tokens serve` is running (e.g. `tokens service install`).",
+        "starship_already_configured": "Starship [custom.tokens] is already configured in {path} ({command}).",
+        "starship_would_install": "[dry-run] Would add tokens-managed [custom.tokens] block to {path}",
+        "starship_would_replace": "[dry-run] Would back up and update tokens-managed [custom.tokens] in {path}",
+        "starship_would_uninstall": "[dry-run] Would remove tokens-managed block from {path}",
+        "starship_uninstalled": "Removed tokens-managed [custom.tokens] block from {path}",
+        "starship_uninstall_missing": "Nothing to uninstall: Starship config file does not exist ({path}).",
+        "starship_uninstall_not_configured": "Nothing to uninstall: no tokens-managed block found in {path}.",
+        "starship_uninstall_external": "Skipped uninstall: [custom.tokens] in {path} is not managed by tokens markers.",
+        "starship_refuse_external": (
+            "Refusing to overwrite existing unmanaged [custom.tokens] in {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
+        "starship_ambiguous_external": (
+            "Refusing to modify {path}: existing [custom.tokens] definition is ambiguous "
+            "(multiple or inline entries). Edit it manually and retry."
+        ),
+        "tmux_installed": "Configured tmux status-right segment in {path}",
+        "tmux_installed_next": "Run `tmux source-file {path}` to reload inside tmux. Make sure `tokens serve` is running (e.g. `tokens service install`).",
+        "tmux_already_configured": "tmux status-right segment is already configured in {path} ({command}).",
+        "tmux_would_install": "[dry-run] Would add tokens-managed status-right block to {path}",
+        "tmux_would_replace": "[dry-run] Would back up and update tokens-managed status-right block in {path}",
+        "tmux_would_uninstall": "[dry-run] Would remove tokens-managed block from {path}",
+        "tmux_uninstalled": "Removed tokens-managed block from {path}",
+        "tmux_uninstall_missing": "Nothing to uninstall: tmux config file does not exist ({path}).",
+        "tmux_uninstall_not_configured": "Nothing to uninstall: no tokens-managed block found in {path}.",
+        "tmux_uninstall_external": "Skipped uninstall: existing `tokens line` entry in {path} is not managed by tokens markers.",
+        "tmux_refuse_external": (
+            "Refusing to add duplicate `tokens line` entry in {path}: found unmanaged reference ({command}). "
+            "Pass --force to back up the file and add the managed block anyway."
+        ),
+        "invalid_markers": (
+            "Refusing to modify {path}: tokens-managed marker block is malformed ({reason}). "
+            "Fix or remove the marker comments manually and retry."
+        ),
+        "printed": "Printed {target} integration snippet.",
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -69,6 +134,44 @@ _SETUP_TEXT = {
         "write_failed": "更新 {path} 失败：{error}。",
         "empty_command": "--command 不能为空",
         "control_command": "--command 不能包含控制字符",
+        "unsafe_tmux_command": "--command 包含不安全的 tmux 引号或定界符（{detail}）",
+        "starship_installed": "已在 {path} 配置 Starship 提示符模块 [custom.tokens]",
+        "starship_installed_next": "重新打开终端（或运行 `starship prompt`）验证；请确保 `tokens serve` 正在运行（例如 `tokens service install`）。",
+        "starship_already_configured": "{path} 已配置 Starship [custom.tokens]（{command}），无需修改。",
+        "starship_would_install": "[演练] 将在 {path} 添加由 tokens 管理的 [custom.tokens] 配置块",
+        "starship_would_replace": "[演练] 将备份并更新 {path} 中的 [custom.tokens] 配置块",
+        "starship_would_uninstall": "[演练] 将从 {path} 移除由 tokens 管理的配置块",
+        "starship_uninstalled": "已从 {path} 移除由 tokens 管理的 [custom.tokens] 配置块",
+        "starship_uninstall_missing": "无需卸载：Starship 配置文件不存在（{path}）。",
+        "starship_uninstall_not_configured": "无需卸载：{path} 中未找到由 tokens 管理的配置块。",
+        "starship_uninstall_external": "已跳过卸载：{path} 中的 [custom.tokens] 不是由 tokens 标记管理的。",
+        "starship_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管 [custom.tokens]。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
+        "starship_ambiguous_external": (
+            "已拒绝修改 {path}：现有的 [custom.tokens] 定义存在歧义（多处定义或内联键）。"
+            "请手动整理后重试。"
+        ),
+        "tmux_installed": "已在 {path} 配置 tmux status-right 片段",
+        "tmux_installed_next": "可在 tmux 内运行 `tmux source-file {path}` 立即生效；请确保 `tokens serve` 正在运行（例如 `tokens service install`）。",
+        "tmux_already_configured": "{path} 已配置 tmux status-right 片段（{command}），无需修改。",
+        "tmux_would_install": "[演练] 将在 {path} 添加由 tokens 管理的 status-right 配置块",
+        "tmux_would_replace": "[演练] 将备份并更新 {path} 中的 status-right 配置块",
+        "tmux_would_uninstall": "[演练] 将从 {path} 移除由 tokens 管理的配置块",
+        "tmux_uninstalled": "已从 {path} 移除由 tokens 管理的配置块",
+        "tmux_uninstall_missing": "无需卸载：tmux 配置文件不存在（{path}）。",
+        "tmux_uninstall_not_configured": "无需卸载：{path} 中未找到由 tokens 管理的配置块。",
+        "tmux_uninstall_external": "已跳过卸载：{path} 中已有的 `tokens line` 配置不是由 tokens 标记管理的。",
+        "tmux_refuse_external": (
+            "已拒绝在 {path} 中重复添加 `tokens line`：检测到未托管的引用（{command}）。"
+            "如确认继续添加（会先自动备份原文件），请加 --force。"
+        ),
+        "invalid_markers": (
+            "已拒绝修改 {path}：tokens 托管标记块格式异常（{reason}）。"
+            "请手动修复或删除标记注释后重试。"
+        ),
+        "printed": "已输出 {target} 集成配置片段。",
     },
 }
 
@@ -83,23 +186,54 @@ _SETUP_HELP = {
             "Existing keys are preserved and a timestamped backup is created "
             "before modifying an existing file."
         ),
+        "starship_help": "configure Starship [custom.tokens] prompt module",
+        "starship_desc": (
+            "Safely add or remove a delimited tokens-managed [custom.tokens] block in "
+            "~/.config/starship.toml (honoring STARSHIP_CONFIG). "
+            "Existing content outside the markers is preserved byte-for-byte, and a "
+            "timestamped backup is created before modifying an existing file."
+        ),
+        "tmux_help": "configure tmux status-right segment running `tokens line`",
+        "tmux_desc": (
+            "Safely add or remove a delimited tokens-managed `set -ag status-right` block "
+            "in ~/.config/tmux/tmux.conf (if present) or ~/.tmux.conf (honoring TOKENS_TMUX_CONF). "
+            "Existing content outside the markers is preserved byte-for-byte, and a "
+            "timestamped backup is created before modifying an existing file."
+        ),
         "help": "show this help message and exit",
         "lang": "output language (en or zh)",
-        "dry_run": "show planned action and JSON diff without modifying any file",
-        "uninstall": "remove only a tokens-managed statusLine entry (with backup)",
-        "force": "back up and replace an existing custom statusLine entry",
+        "dry_run": "show planned action and diff without modifying any file",
+        "uninstall": "remove only a tokens-managed entry or block (with backup)",
+        "force": "back up and replace/override an existing unmanaged configuration",
+        "print_snippet": "print the integration snippet to stdout without modifying any file",
         "command": "command for statusLine (default: tokens line --stdin-session)",
+        "line_command": "command to run (default: tokens line)",
         "json": "print machine-readable JSON",
         "ex_setup": (
             "Examples:\n"
             "  tokens setup claude-statusline --dry-run\n"
-            "  tokens setup claude-statusline"
+            "  tokens setup starship --dry-run\n"
+            "  tokens setup tmux --dry-run"
         ),
         "ex_claude": (
             "Examples:\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup claude-statusline\n"
             "  tokens setup claude-statusline --uninstall"
+        ),
+        "ex_starship": (
+            "Examples:\n"
+            "  tokens setup starship --print\n"
+            "  tokens setup starship --dry-run\n"
+            "  tokens setup starship\n"
+            "  tokens setup starship --uninstall"
+        ),
+        "ex_tmux": (
+            "Examples:\n"
+            "  tokens setup tmux --print\n"
+            "  tokens setup tmux --dry-run\n"
+            "  tokens setup tmux\n"
+            "  tokens setup tmux --uninstall"
         ),
     },
     "zh": {
@@ -111,23 +245,52 @@ _SETUP_HELP = {
             "（遵循 CLAUDE_CONFIG_DIR）。修改现有文件前会先创建带时间戳的备份，"
             "并完整保留其他所有字段。"
         ),
+        "starship_help": "配置 Starship [custom.tokens] 提示符模块",
+        "starship_desc": (
+            "安全地向 ~/.config/starship.toml 添加或移除由 tokens 标记界定的 [custom.tokens] 配置块"
+            "（遵循 STARSHIP_CONFIG）。标记之外的所有内容按字节原样保留，"
+            "修改现有文件前会先创建带时间戳的备份。"
+        ),
+        "tmux_help": "配置运行 `tokens line` 的 tmux status-right 片段",
+        "tmux_desc": (
+            "安全地向 ~/.config/tmux/tmux.conf（存在时）或 ~/.tmux.conf 添加或移除由 tokens 标记界定的 "
+            "`set -ag status-right` 配置块（遵循 TOKENS_TMUX_CONF）。标记之外的所有内容按字节原样保留，"
+            "修改现有文件前会先创建带时间戳的备份。"
+        ),
         "help": "显示此帮助信息并退出",
         "lang": "输出语言（en 或 zh）",
-        "dry_run": "演练模式：显示计划动作与 JSON 差异，不修改任何文件",
-        "uninstall": "仅移除由 tokens 管理的 statusLine 配置（会先备份）",
-        "force": "备份并替换现有的自定义 statusLine 配置",
+        "dry_run": "演练模式：显示计划动作与差异，不修改任何文件",
+        "uninstall": "仅移除由 tokens 管理的配置或标记块（会先备份）",
+        "force": "备份并替换/覆盖现有的未托管配置",
+        "print_snippet": "仅将配置片段输出到 stdout，不修改任何文件",
         "command": "statusLine 执行命令（默认：tokens line --stdin-session）",
+        "line_command": "要执行的命令（默认：tokens line）",
         "json": "输出机器可读 JSON",
         "ex_setup": (
             "示例：\n"
             "  tokens setup claude-statusline --dry-run\n"
-            "  tokens setup claude-statusline"
+            "  tokens setup starship --dry-run\n"
+            "  tokens setup tmux --dry-run"
         ),
         "ex_claude": (
             "示例：\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup claude-statusline\n"
             "  tokens setup claude-statusline --uninstall"
+        ),
+        "ex_starship": (
+            "示例：\n"
+            "  tokens setup starship --print\n"
+            "  tokens setup starship --dry-run\n"
+            "  tokens setup starship\n"
+            "  tokens setup starship --uninstall"
+        ),
+        "ex_tmux": (
+            "示例：\n"
+            "  tokens setup tmux --print\n"
+            "  tokens setup tmux --dry-run\n"
+            "  tokens setup tmux\n"
+            "  tokens setup tmux --uninstall"
         ),
     },
 }
@@ -148,6 +311,25 @@ def settings_path():
     return doctor.claude_settings_path()
 
 
+def starship_config_path():
+    """Return the Starship config path, honoring ``STARSHIP_CONFIG``."""
+    override = os.environ.get("STARSHIP_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".config", "starship.toml")
+
+
+def tmux_config_path():
+    """Return the tmux config path, honoring ``TOKENS_TMUX_CONF`` and XDG fallback."""
+    override = os.environ.get("TOKENS_TMUX_CONF", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    xdg_path = os.path.join(os.path.expanduser("~"), ".config", "tmux", "tmux.conf")
+    if os.path.lexists(xdg_path):
+        return xdg_path
+    return os.path.join(os.path.expanduser("~"), ".tmux.conf")
+
+
 def timestamp_stamp(now=None):
     """Return a UTC timestamp suitable for backup filenames."""
     dt = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
@@ -158,9 +340,79 @@ def validate_command(command):
     """Validate --command value."""
     if not isinstance(command, str) or not command.strip():
         raise ValueError("empty_command")
-    if any(ch in command for ch in ("\x00", "\n", "\r")):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in command):
         raise ValueError("control_command")
     return command.strip()
+
+
+def _has_balanced_quotes(text):
+    """Return True if single and double quotes in *text* are balanced."""
+    quote = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and quote == '"' and i + 1 < n:
+            i += 2
+            continue
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+        elif ch == quote:
+            quote = None
+        i += 1
+    return quote is None
+
+
+def validate_tmux_command(command):
+    """Validate --command for safe embedding in tmux `status-right " #(...)"`."""
+    cleaned = validate_command(command)
+    if ")" in cleaned:
+        raise ValueError("unsafe_tmux_command:)")
+    if "#(" in cleaned or "#{" in cleaned:
+        raise ValueError("unsafe_tmux_command:#")
+    if "`" in cleaned:
+        raise ValueError("unsafe_tmux_command:`")
+    if not _has_balanced_quotes(cleaned):
+        raise ValueError("unsafe_tmux_command:quotes")
+    return cleaned
+
+
+def _escape_toml_string(value):
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _escape_tmux_double_quoted(value):
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _unescape_double_quoted(value):
+    return re.sub(r'\\([\\"])', r"\1", value)
+
+
+def render_starship_block(command=DEFAULT_LINE_COMMAND):
+    """Render the delimited Starship [custom.tokens] TOML block (LF lines)."""
+    escaped = _escape_toml_string(validate_command(command))
+    return "\n".join([
+        STARSHIP_MARKER_START,
+        "[custom.tokens]",
+        f'command = "{escaped}"',
+        'when = "command -v tokens >/dev/null 2>&1"',
+        'format = "[$output]($style) "',
+        'style = "dimmed white"',
+        'shell = ["sh", "-c"]',
+        STARSHIP_MARKER_END,
+    ])
+
+
+def render_tmux_block(command=DEFAULT_LINE_COMMAND):
+    """Render the delimited tmux status-right block (LF lines)."""
+    escaped = _escape_tmux_double_quoted(validate_tmux_command(command))
+    return "\n".join([
+        TMUX_MARKER_START,
+        f'set -ag status-right " #({escaped})"',
+        TMUX_MARKER_END,
+    ])
 
 
 def extract_statusline_command(value):
@@ -282,6 +534,239 @@ def _read_settings(path):
     return True, parsed, None, None
 
 
+def _atomic_write_text(target_path, content, *, mode=0o644):
+    """Atomically write UTF-8 text preserving exact line endings and POSIX mode."""
+    directory = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tokens-setup-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        if os.name == "posix" and mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_text_file(path):
+    """Return ``(exists, text, mode, error_state, error_detail)`` without modifying disk."""
+    if not os.path.lexists(path):
+        return False, "", None, None, None
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.name == "posix" else None
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            raw = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return True, None, None, "unreadable", str(exc)
+    return True, raw, mode, None, None
+
+
+def _format_text_diff(before_text, after_text, path):
+    """Build a unified diff between *before_text* and *after_text*."""
+    return "\n".join(difflib.unified_diff(
+        before_text.splitlines(keepends=False),
+        after_text.splitlines(keepends=False),
+        fromfile=f"{path} (before)",
+        tofile=f"{path} (after)",
+        lineterm="",
+    ))
+
+
+def _line_ending(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _normalize_block_lines(lines):
+    return [line.rstrip("\r\n") for line in lines]
+
+
+def _find_managed_block(lines, start_marker, end_marker):
+    """Locate a unique delimited marker block in *lines* (keepends=True).
+
+    Returns ``("none", None)``, ``("found", (start_idx, end_idx))``, or
+    ``("corrupt", reason)``.
+    """
+    starts = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == start_marker]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r\n") == end_marker]
+    if not starts and not ends:
+        return "none", None
+    if len(starts) != 1 or len(ends) != 1:
+        return "corrupt", "duplicate or unpaired markers"
+    if starts[0] >= ends[0]:
+        return "corrupt", "end marker appears before start marker"
+    return "found", (starts[0], ends[0])
+
+
+def _append_managed_block(raw, block_lf):
+    """Append *block_lf* to *raw*, preserving all existing bytes verbatim."""
+    nl = _line_ending(raw)
+    block = block_lf.replace("\n", nl)
+    if not raw:
+        return block + nl
+    if raw.endswith(("\r\n\r\n", "\n\n")):
+        sep = ""
+    elif raw.endswith(("\r\n", "\n")):
+        sep = nl
+    else:
+        sep = nl + nl
+    return raw + sep + block + nl
+
+
+def _replace_line_span(lines, start_idx, end_idx_exclusive, block_lf, *, keep_trailing_blank=False):
+    """Replace ``lines[start_idx:end_idx_exclusive]`` with *block_lf*."""
+    nl = "\r\n" if lines[start_idx].endswith("\r\n") else "\n"
+    suffix_lines = lines[end_idx_exclusive:]
+    had_trailing_nl = lines[end_idx_exclusive - 1].endswith(("\r\n", "\n"))
+    trailing_blank = ""
+    if keep_trailing_blank and end_idx_exclusive > start_idx:
+        last_line = lines[end_idx_exclusive - 1]
+        if last_line.strip() == "" and last_line.endswith(("\r\n", "\n")):
+            trailing_blank = last_line
+    rendered = block_lf.replace("\n", nl)
+    if had_trailing_nl or suffix_lines or trailing_blank:
+        rendered += nl
+    return "".join(lines[:start_idx]) + rendered + trailing_blank + "".join(suffix_lines)
+
+
+def _remove_managed_block(lines, start_idx, end_idx):
+    """Remove ``lines[start_idx:end_idx + 1]`` preserving all other bytes."""
+    prefix = "".join(lines[:start_idx])
+    suffix = "".join(lines[end_idx + 1:])
+    nl = "\r\n" if lines[start_idx].endswith("\r\n") else "\n"
+    if not suffix and prefix.endswith(nl + nl):
+        prefix = prefix[:-len(nl)]
+    return prefix + suffix
+
+
+def _advance_toml_multiline(line, state):
+    """Track TOML triple-quoted string state across lines."""
+    i = 0
+    n = len(line)
+    while i < n:
+        if state is None:
+            ch = line[i]
+            if ch == "#":
+                return None
+            if line.startswith('"""', i):
+                state = '"""'
+                i += 3
+                continue
+            if line.startswith("'''", i):
+                state = "'''"
+                i += 3
+                continue
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if line[i] == "\\":
+                        i += 2
+                        continue
+                    if line[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "'":
+                i += 1
+                while i < n and line[i] != "'":
+                    i += 1
+                i += 1
+                continue
+            i += 1
+        else:
+            if state == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(state, i):
+                state = None
+                i += 3
+                continue
+            i += 1
+    return state
+
+
+def _scan_external_starship_tokens(lines):
+    """Detect unmanaged ``[custom.tokens]`` definitions in TOML *lines*.
+
+    Returns ``("none", None)``, ``("single", (start_idx, end_idx_excl, prev_cmd))``,
+    or ``("ambiguous", detail)``.
+    """
+    state = None
+    tables = []
+    ambiguous = None
+    current_start = None
+    current_cmd = None
+    for idx, line in enumerate(lines):
+        if state is not None:
+            state = _advance_toml_multiline(line, state)
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if _TOML_TABLE_RE.match(line):
+            if current_start is not None:
+                tables.append((current_start, idx, current_cmd))
+                current_start = None
+                current_cmd = None
+            if _TOML_CUSTOM_TOKENS_TABLE_RE.match(line):
+                current_start = idx
+                current_cmd = None
+            elif _TOML_CUSTOM_TOKENS_SUB_RE.match(line):
+                ambiguous = line.strip()
+        elif _TOML_INLINE_CUSTOM_TOKENS_RE.match(line):
+            ambiguous = line.strip()
+        elif current_start is not None and current_cmd is None:
+            m_cmd = _TOML_COMMAND_VALUE_RE.match(line)
+            if m_cmd:
+                current_cmd = _unescape_double_quoted(m_cmd.group(1))
+        state = _advance_toml_multiline(line, state)
+    if current_start is not None:
+        tables.append((current_start, len(lines), current_cmd))
+    if ambiguous is not None or len(tables) > 1:
+        detail = ambiguous or "[custom.tokens]"
+        return "ambiguous", detail
+    if len(tables) == 1:
+        return "single", tables[0]
+    return "none", None
+
+
+def _extract_starship_command_from_lines(lines):
+    for line in lines:
+        m = _TOML_COMMAND_VALUE_RE.match(line)
+        if m:
+            return _unescape_double_quoted(m.group(1))
+    return None
+
+
+def _scan_external_tmux_tokens(lines):
+    """Return the first active unmanaged line referencing ``tokens line``, or None."""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "tokens line" in stripped:
+            return stripped
+    return None
+
+
+def _extract_tmux_command_from_lines(lines):
+    for line in lines:
+        m = _TMUX_SET_STATUS_RE.search(line)
+        if m:
+            return _unescape_double_quoted(m.group(1))
+    return None
+
+
 def _result(
     *,
     action,
@@ -289,6 +774,7 @@ def _result(
     path,
     command,
     settings_exists,
+    target=TARGET_CLAUDE_STATUSLINE,
     changed=False,
     would_change=False,
     dry_run=False,
@@ -298,26 +784,27 @@ def _result(
     diff=None,
     message="",
     exit_code=0,
+    extra=None,
 ):
-    return (
-        exit_code,
-        {
-            "action": action,
-            "target": TARGET_CLAUDE_STATUSLINE,
-            "state": state,
-            "path": path,
-            "settings_exists": bool(settings_exists),
-            "backup_path": backup_path,
-            "command": command,
-            "changed": bool(changed),
-            "would_change": bool(would_change),
-            "dry_run": bool(dry_run),
-            "forced": bool(forced),
-            "previous_command": previous_command,
-            "diff": diff,
-            "message": message,
-        },
-    )
+    payload = {
+        "action": action,
+        "target": target,
+        "state": state,
+        "path": path,
+        "settings_exists": bool(settings_exists),
+        "backup_path": backup_path,
+        "command": command,
+        "changed": bool(changed),
+        "would_change": bool(would_change),
+        "dry_run": bool(dry_run),
+        "forced": bool(forced),
+        "previous_command": previous_command,
+        "diff": diff,
+        "message": message,
+    }
+    if extra:
+        payload.update(extra)
+    return exit_code, payload
 
 
 def plan_claude_statusline(
@@ -553,11 +1040,553 @@ def plan_claude_statusline(
     )
 
 
+def plan_starship(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Starship [custom.tokens] setup/uninstall."""
+    target_path = starship_config_path() if path is None else os.fspath(path)
+    desired_cmd = DEFAULT_LINE_COMMAND if command is None else validate_command(command)
+    block_lf = render_starship_block(desired_cmd)
+
+    if print_snippet:
+        return _result(
+            action="print",
+            target=TARGET_STARSHIP,
+            state="printed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=os.path.lexists(target_path),
+            dry_run=False,
+            forced=force,
+            message=_text(lang, "printed", target=TARGET_STARSHIP),
+            extra={"snippet": block_lf},
+        )
+
+    action = "uninstall" if uninstall else "install"
+    exists, raw, mode, err_state, err_detail = _read_text_file(target_path)
+    if err_state is not None:
+        return _result(
+            action=action,
+            target=TARGET_STARSHIP,
+            state=err_state,
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, err_state, path=target_path, error=err_detail),
+            exit_code=1,
+        )
+
+    lines = raw.splitlines(keepends=True)
+    marker_state, marker_info = _find_managed_block(
+        lines, STARSHIP_MARKER_START, STARSHIP_MARKER_END
+    )
+    if marker_state == "corrupt":
+        return _result(
+            action=action,
+            target=TARGET_STARSHIP,
+            state="invalid_markers",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, "invalid_markers", path=target_path, reason=marker_info),
+            exit_code=1,
+        )
+
+    if uninstall:
+        if not exists:
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=False,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "starship_uninstall_missing", path=target_path),
+            )
+        if marker_state == "none":
+            ext_kind, ext_info = _scan_external_starship_tokens(lines)
+            if ext_kind != "none":
+                prev_cmd = ext_info[2] if ext_kind == "single" else None
+                return _result(
+                    action=action,
+                    target=TARGET_STARSHIP,
+                    state="external_config",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=force,
+                    previous_command=prev_cmd,
+                    message=_text(lang, "starship_uninstall_external", path=target_path),
+                )
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "starship_uninstall_not_configured", path=target_path),
+            )
+
+        start_idx, end_idx = marker_info
+        prev_cmd = _extract_starship_command_from_lines(lines[start_idx:end_idx + 1])
+        updated = _remove_managed_block(lines, start_idx, end_idx)
+        diff = _format_text_diff(raw, updated, target_path)
+        if dry_run:
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="would_uninstall",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                would_change=True,
+                dry_run=True,
+                forced=force,
+                previous_command=prev_cmd,
+                diff=diff,
+                message=_text(lang, "starship_would_uninstall", path=target_path),
+            )
+        try:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+            _atomic_write_text(target_path, updated, mode=mode if mode is not None else 0o644)
+        except OSError as exc:
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="write_failed",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=False,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+                exit_code=1,
+            )
+        return _result(
+            action=action,
+            target=TARGET_STARSHIP,
+            state="uninstalled",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            changed=True,
+            would_change=True,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, "starship_uninstalled", path=target_path),
+        )
+
+    # Install path
+    prev_cmd = None
+    replacing = False
+    if marker_state == "found":
+        start_idx, end_idx = marker_info
+        existing_block_lines = lines[start_idx:end_idx + 1]
+        prev_cmd = _extract_starship_command_from_lines(existing_block_lines)
+        if _normalize_block_lines(existing_block_lines) == block_lf.split("\n"):
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="already_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "starship_already_configured", path=target_path, command=prev_cmd or desired_cmd),
+            )
+        updated = _replace_line_span(lines, start_idx, end_idx + 1, block_lf)
+        replacing = True
+    else:
+        ext_kind, ext_info = _scan_external_starship_tokens(lines)
+        if ext_kind == "ambiguous":
+            return _result(
+                action=action,
+                target=TARGET_STARSHIP,
+                state="conflict",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "starship_ambiguous_external", path=target_path),
+                exit_code=1,
+            )
+        if ext_kind == "single":
+            tbl_start, tbl_end, prev_cmd = ext_info
+            if not force:
+                return _result(
+                    action=action,
+                    target=TARGET_STARSHIP,
+                    state="conflict",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=False,
+                    previous_command=prev_cmd,
+                    message=_text(lang, "starship_refuse_external", path=target_path),
+                    exit_code=1,
+                )
+            updated = _replace_line_span(
+                lines, tbl_start, tbl_end, block_lf, keep_trailing_blank=True
+            )
+            replacing = True
+        else:
+            updated = _append_managed_block(raw, block_lf)
+
+    diff = _format_text_diff(raw, updated, target_path)
+    if dry_run:
+        msg_key = "starship_would_replace" if replacing else "starship_would_install"
+        return _result(
+            action=action,
+            target=TARGET_STARSHIP,
+            state="would_replace" if replacing else "would_install",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            would_change=True,
+            dry_run=True,
+            forced=force,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, msg_key, path=target_path),
+        )
+
+    backup_path = None
+    write_mode = mode if (exists and mode is not None) else 0o644
+    try:
+        if exists:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+        _atomic_write_text(target_path, updated, mode=write_mode)
+    except OSError as exc:
+        return _result(
+            action=action,
+            target=TARGET_STARSHIP,
+            state="write_failed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+            exit_code=1,
+        )
+    return _result(
+        action=action,
+        target=TARGET_STARSHIP,
+        state="installed",
+        path=target_path,
+        command=desired_cmd,
+        settings_exists=True,
+        changed=True,
+        would_change=True,
+        dry_run=False,
+        forced=force,
+        backup_path=backup_path,
+        previous_command=prev_cmd,
+        diff=diff,
+        message=_text(lang, "starship_installed", path=target_path),
+    )
+
+
+def plan_tmux(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) tmux status-right setup/uninstall."""
+    target_path = tmux_config_path() if path is None else os.fspath(path)
+    desired_cmd = DEFAULT_LINE_COMMAND if command is None else validate_tmux_command(command)
+    block_lf = render_tmux_block(desired_cmd)
+
+    if print_snippet:
+        return _result(
+            action="print",
+            target=TARGET_TMUX,
+            state="printed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=os.path.lexists(target_path),
+            dry_run=False,
+            forced=force,
+            message=_text(lang, "printed", target=TARGET_TMUX),
+            extra={"snippet": block_lf},
+        )
+
+    action = "uninstall" if uninstall else "install"
+    exists, raw, mode, err_state, err_detail = _read_text_file(target_path)
+    if err_state is not None:
+        return _result(
+            action=action,
+            target=TARGET_TMUX,
+            state=err_state,
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, err_state, path=target_path, error=err_detail),
+            exit_code=1,
+        )
+
+    lines = raw.splitlines(keepends=True)
+    marker_state, marker_info = _find_managed_block(
+        lines, TMUX_MARKER_START, TMUX_MARKER_END
+    )
+    if marker_state == "corrupt":
+        return _result(
+            action=action,
+            target=TARGET_TMUX,
+            state="invalid_markers",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, "invalid_markers", path=target_path, reason=marker_info),
+            exit_code=1,
+        )
+
+    if uninstall:
+        if not exists:
+            return _result(
+                action=action,
+                target=TARGET_TMUX,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=False,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "tmux_uninstall_missing", path=target_path),
+            )
+        if marker_state == "none":
+            ext_line = _scan_external_tmux_tokens(lines)
+            if ext_line is not None:
+                return _result(
+                    action=action,
+                    target=TARGET_TMUX,
+                    state="external_config",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=force,
+                    previous_command=ext_line,
+                    message=_text(lang, "tmux_uninstall_external", path=target_path),
+                )
+            return _result(
+                action=action,
+                target=TARGET_TMUX,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "tmux_uninstall_not_configured", path=target_path),
+            )
+
+        start_idx, end_idx = marker_info
+        prev_cmd = _extract_tmux_command_from_lines(lines[start_idx:end_idx + 1])
+        updated = _remove_managed_block(lines, start_idx, end_idx)
+        diff = _format_text_diff(raw, updated, target_path)
+        if dry_run:
+            return _result(
+                action=action,
+                target=TARGET_TMUX,
+                state="would_uninstall",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                would_change=True,
+                dry_run=True,
+                forced=force,
+                previous_command=prev_cmd,
+                diff=diff,
+                message=_text(lang, "tmux_would_uninstall", path=target_path),
+            )
+        try:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+            _atomic_write_text(target_path, updated, mode=mode if mode is not None else 0o644)
+        except OSError as exc:
+            return _result(
+                action=action,
+                target=TARGET_TMUX,
+                state="write_failed",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=False,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+                exit_code=1,
+            )
+        return _result(
+            action=action,
+            target=TARGET_TMUX,
+            state="uninstalled",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            changed=True,
+            would_change=True,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, "tmux_uninstalled", path=target_path),
+        )
+
+    # Install path
+    prev_cmd = None
+    replacing = False
+    if marker_state == "found":
+        start_idx, end_idx = marker_info
+        existing_block_lines = lines[start_idx:end_idx + 1]
+        prev_cmd = _extract_tmux_command_from_lines(existing_block_lines)
+        if _normalize_block_lines(existing_block_lines) == block_lf.split("\n"):
+            return _result(
+                action=action,
+                target=TARGET_TMUX,
+                state="already_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "tmux_already_configured", path=target_path, command=prev_cmd or desired_cmd),
+            )
+        updated = _replace_line_span(lines, start_idx, end_idx + 1, block_lf)
+        replacing = True
+    else:
+        ext_line = _scan_external_tmux_tokens(lines)
+        if ext_line is not None:
+            prev_cmd = ext_line
+            if not force:
+                return _result(
+                    action=action,
+                    target=TARGET_TMUX,
+                    state="conflict",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=False,
+                    previous_command=ext_line,
+                    message=_text(lang, "tmux_refuse_external", path=target_path, command=ext_line),
+                    exit_code=1,
+                )
+            replacing = True
+        updated = _append_managed_block(raw, block_lf)
+
+    diff = _format_text_diff(raw, updated, target_path)
+    if dry_run:
+        msg_key = "tmux_would_replace" if replacing else "tmux_would_install"
+        return _result(
+            action=action,
+            target=TARGET_TMUX,
+            state="would_replace" if replacing else "would_install",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            would_change=True,
+            dry_run=True,
+            forced=force,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, msg_key, path=target_path),
+        )
+
+    backup_path = None
+    write_mode = mode if (exists and mode is not None) else 0o644
+    try:
+        if exists:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+        _atomic_write_text(target_path, updated, mode=write_mode)
+    except OSError as exc:
+        return _result(
+            action=action,
+            target=TARGET_TMUX,
+            state="write_failed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+            exit_code=1,
+        )
+    return _result(
+        action=action,
+        target=TARGET_TMUX,
+        state="installed",
+        path=target_path,
+        command=desired_cmd,
+        settings_exists=True,
+        changed=True,
+        would_change=True,
+        dry_run=False,
+        forced=force,
+        backup_path=backup_path,
+        previous_command=prev_cmd,
+        diff=diff,
+        message=_text(lang, "tmux_installed", path=target_path),
+    )
+
+
+def _format_command_error(lang, err_key):
+    if err_key.startswith("unsafe_tmux_command:"):
+        detail = err_key.split(":", 1)[1]
+        return _text(lang, "unsafe_tmux_command", detail=detail)
+    return _text(lang, err_key)
+
+
 def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, err_stream=None):
     out = sys.stdout if stream is None else stream
     err = sys.stderr if err_stream is None else err_stream
     if as_json:
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return exit_code
+    if payload["state"] == "printed" and "snippet" in payload:
+        out.write(payload["snippet"] + "\n")
         return exit_code
     target_stream = err if exit_code != 0 else out
     target_stream.write(payload["message"] + "\n")
@@ -567,8 +1596,30 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
     if payload.get("dry_run") and payload.get("diff"):
         out.write(payload["diff"] + "\n")
     if exit_code == 0 and payload["state"] == "installed":
-        out.write(_text(lang, "installed_next") + "\n")
+        target = payload.get("target")
+        if target == TARGET_STARSHIP:
+            out.write(_text(lang, "starship_installed_next") + "\n")
+        elif target == TARGET_TMUX:
+            out.write(_text(lang, "tmux_installed_next", path=payload["path"]) + "\n")
+        else:
+            out.write(_text(lang, "installed_next") + "\n")
     return exit_code
+
+
+def _add_common_flags(subparser, text, *, default_command, command_help_key, include_print=False):
+    subparser.add_argument("--dry-run", action="store_true", help=text("dry_run"))
+    subparser.add_argument("--uninstall", action="store_true", help=text("uninstall"))
+    subparser.add_argument("--force", action="store_true", help=text("force"))
+    if include_print:
+        subparser.add_argument("--print", dest="print_snippet", action="store_true",
+                               help=text("print_snippet"))
+    subparser.add_argument("--command", default=default_command, metavar="CMD",
+                           help=text(command_help_key))
+    subparser.add_argument("--json", action="store_true", help=text("json"))
+    import argparse
+    subparser.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                           help=text("lang"))
+    subparser.add_argument("-h", "--help", action="help", help=text("help"))
 
 
 def build_parser(lang="en"):
@@ -595,14 +1646,35 @@ def build_parser(lang="en"):
         add_help=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_claude.add_argument("--dry-run", action="store_true", help=text("dry_run"))
-    p_claude.add_argument("--uninstall", action="store_true", help=text("uninstall"))
-    p_claude.add_argument("--force", action="store_true", help=text("force"))
-    p_claude.add_argument("--command", default=DEFAULT_COMMAND, metavar="CMD", help=text("command"))
-    p_claude.add_argument("--json", action="store_true", help=text("json"))
-    p_claude.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
-                          help=text("lang"))
-    p_claude.add_argument("-h", "--help", action="help", help=text("help"))
+    _add_common_flags(
+        p_claude, text, default_command=DEFAULT_COMMAND, command_help_key="command"
+    )
+
+    p_starship = subparsers.add_parser(
+        TARGET_STARSHIP,
+        help=text("starship_help"),
+        description=text("starship_desc"),
+        epilog=text("ex_starship"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_starship, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
+
+    p_tmux = subparsers.add_parser(
+        TARGET_TMUX,
+        help=text("tmux_help"),
+        description=text("tmux_desc"),
+        epilog=text("ex_tmux"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_tmux, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
     return parser
 
 
@@ -637,7 +1709,7 @@ def _strip_setup_command(raw_argv):
 
 
 def run_cli(argv, *, stream=None, err_stream=None):
-    """Entry point for `tokens setup claude-statusline`."""
+    """Entry point for `tokens setup <target>`."""
     from .cli import cli_error_language, cli_lang_hint
 
     raw = list(argv)
@@ -650,17 +1722,39 @@ def run_cli(argv, *, stream=None, err_stream=None):
         parser.error(str(exc))
 
     try:
-        cmd = validate_command(args.command)
+        if args.target == TARGET_TMUX:
+            cmd = validate_tmux_command(args.command)
+        else:
+            cmd = validate_command(args.command)
     except ValueError as exc:
-        parser.error(_text(resolved_lang, str(exc)))
+        parser.error(_format_command_error(resolved_lang, str(exc)))
 
-    exit_code, payload = plan_claude_statusline(
-        command=cmd,
-        uninstall=args.uninstall,
-        force=args.force,
-        dry_run=args.dry_run,
-        lang=resolved_lang,
-    )
+    if args.target == TARGET_STARSHIP:
+        exit_code, payload = plan_starship(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_TMUX:
+        exit_code, payload = plan_tmux(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    else:
+        exit_code, payload = plan_claude_statusline(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            lang=resolved_lang,
+        )
     return _emit_result(
         exit_code,
         payload,
