@@ -808,7 +808,6 @@
               (msg ? '<span class="pricing-action-status" data-kind="' + esc(st.kind) + '">' + esc(msg) + '</span>' : '');
             const btn = document.getElementById('bento-pricing-fetch-btn');
             if (btn) btn.addEventListener('click', () => ui.fetchCatalog({ force: true }));
-            ui.maybeAutoSync(currentAgg.pendingModelCount);
           } else {
             pricingActionEl.innerHTML = '<span class="pricing-offline-hint">' + esc(ui.offlineHintText()) + '</span>';
           }
@@ -1711,6 +1710,8 @@
     renderMiniKpis();
     renderBentoQuotaRings();
     renderBentoModels();
+    // Discovery is independent of the visible metric, selected day and tool filter.
+    if (DATA.cost?.schema === 1) window.__pricingUi?.maybeAutoSync(allToolsAgg.pendingModelCount);
   }
 
   /* ---- Interactive Event Bindings ---- */

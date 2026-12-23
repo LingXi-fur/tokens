@@ -396,6 +396,69 @@ class PricingUiBrowserTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_auto_sync_in_token_view_recovers_and_reports_no_matches(self):
+        html, _, _ = _build_dashboard_html(live=True, language="en")
+        page = self._browser.new_page()
+        page.set_default_timeout(4000)
+        posts = []
+        url = "http://127.0.0.1:8765/"
+
+        def refresh(route):
+            posts.append(route.request.post_data_json)
+            if len(posts) == 1:
+                route.fulfill(status=502, json={"ok": False, "error": "fetch_failed"})
+            else:
+                route.fulfill(json={"ok": True, "matched_count": 0, "total_count": 3000})
+
+        try:
+            page.route("**/*", lambda route: route.abort())
+            page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.route(url + "api/pricing/refresh", refresh)
+            page.goto(url)
+            page.evaluate("window.__liveRefreshPricingSnapshot = async () => true")
+            page.locator('#bento-metric-seg [data-metric="tokens"]').click()
+            page.evaluate("openCostEditor()")
+            self.assertEqual(posts, [])
+            page.locator("#cost-pricing-sync").check()
+            page.wait_for_function("window.__pricingUi.getState().errorCode === 'fetch_failed'")
+            self.assertEqual(posts, [{}])
+            page.evaluate("window.__bentoOnRender()")
+            self.assertEqual(posts, [{}])
+            page.evaluate("() => { const now = Date.now(); Date.now = () => now + 65000; window.__bentoOnRender(); }")
+            page.wait_for_function("window.__pricingUi.getState().kind === 'ok'")
+            self.assertEqual(posts, [{}, {}])
+            self.assertIn("no exact match", page.locator("#cost-pricing-status").inner_text())
+            self.assertIn("no exact match", page.locator("#pop-pricing-sync-sub").text_content())
+            page.evaluate("window.__bentoOnRender()")
+            self.assertEqual(posts, [{}, {}])
+        finally:
+            page.close()
+
+    def test_sync_storage_blocked_is_scoped_to_page_and_can_be_disabled(self):
+        html, _, _ = _build_dashboard_html(live=True, language="zh")
+        page = self._browser.new_page()
+        page.set_default_timeout(4000)
+        try:
+            page.route("**/*", lambda route: route.abort())
+            page.route("http://127.0.0.1:8765/", lambda r: r.fulfill(
+                content_type="text/html; charset=utf-8", body=html))
+            page.goto("http://127.0.0.1:8765/")
+            page.evaluate("""() => {
+                const set = Storage.prototype.setItem;
+                Storage.prototype.setItem = function(k,v) {
+                  if(k==='tk-pricing-sync-v1') throw new Error('denied');
+                  return set.call(this,k,v);
+                };
+                window.__pricingUi.setSyncEnabled(true);
+            }""")
+            self.assertTrue(page.evaluate("window.__pricingUi.syncEnabled()"))
+            self.assertIn("当前页面", page.locator("#pop-pricing-sync-sub").text_content())
+            page.evaluate("window.__pricingUi.setSyncEnabled(false)")
+            self.assertFalse(page.evaluate("window.__pricingUi.syncEnabled()"))
+            self.assertIsNone(page.evaluate("localStorage.getItem('tk-pricing-sync-v1')"))
+        finally:
+            page.close()
+
     def test_mobile_settings_have_an_opaque_background(self):
         html, _, _ = _build_dashboard_html(live=False, language="en")
         for width in (320, 390):
