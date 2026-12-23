@@ -1092,6 +1092,7 @@
     if (rect.width < 10 || rect.height < 10) return;
 
     if (isMountainActive()) {
+      hideBudgetWaterline();
       drawMountainChart(stage, canvas, rect);
       return;
     }
@@ -1119,7 +1120,11 @@
 
     const daily = currentAgg.daily;
     const { money: useCost, values: vals, mean, peak } = chartStats();
-    const maxVal = Math.max(...vals, useCost ? 0.01 : 1) * 1.12;
+    const peakVal = Math.max(...vals, useCost ? 0.01 : 1);
+    const bt = getBudgetTargets();
+    const dailyTarget = (useCost && isUsdCurrency() && bt && bt.daily !== null) ? bt.daily : null;
+    const waterlineCapped = dailyTarget !== null && dailyTarget > peakVal * 3;
+    const maxVal = (dailyTarget !== null && !waterlineCapped ? Math.max(peakVal, dailyTarget) : peakVal) * 1.12;
 
     const padL = 48, padR = 12, padT = 14, padB = 26;
     const plotW = Math.max(10, W - padL - padR);
@@ -1150,11 +1155,14 @@
     }
 
     if (!daily.length) {
+      hideBudgetWaterline();
       chartGeom = { pts: [], padL, padR, padT, padB, plotW, plotH };
       document.getElementById('bento-chart-tooltip').hidden = true;
       document.getElementById('bento-chart-span').textContent = '';
       return;
     }
+
+    renderBudgetWaterline({ dailyTarget, peakVal, maxVal, waterlineCapped, padL, padR, padT, plotH });
 
     if (peak >= 0 && ctx.setLineDash) {
       const y = padT + plotH * (1 - mean / maxVal);
@@ -3327,6 +3335,168 @@
   }
 
   /* ===== #150 v0.6.0: Dynamic Island Floating Dock, Border Beam, and ⌘K Command Palette ===== */
+  /* ===== #166 Liquid Glass Phase 3: Read-Only Daily Budget Waterline & Dock Pill ===== */
+  function getBudgetTargets() {
+    const bt = DATA && DATA.budget_targets;
+    if (!bt || typeof bt !== 'object') return null;
+    const rawM = bt.monthly_usd;
+    const rawD = bt.daily_usd;
+    const monthly = (typeof rawM === 'number' && Number.isFinite(rawM) && rawM > 0) ? rawM : null;
+    const daily = (typeof rawD === 'number' && Number.isFinite(rawD) && rawD > 0) ? rawD : null;
+    if (monthly === null && daily === null) return null;
+    const warn = (typeof bt.warn_percent === 'number' && Number.isInteger(bt.warn_percent) && bt.warn_percent >= 1 && bt.warn_percent <= 100)
+      ? bt.warn_percent
+      : 80;
+    return { monthly, daily, warn };
+  }
+
+  function isUsdCurrency() {
+    return (typeof costPrices === 'undefined' || !costPrices || !costPrices.currency || costPrices.currency === 'USD');
+  }
+
+  function fmtBudgetLimitUsd(val) {
+    if (!Number.isFinite(val)) return '—';
+    if (val >= 1000) return '$' + val.toLocaleString('en-US', { maximumFractionDigits: Number.isInteger(val) ? 0 : 2 });
+    return Number.isInteger(val) ? '$' + val : '$' + val.toFixed(2);
+  }
+
+  function hideBudgetWaterline() {
+    const el = document.getElementById('bento-budget-waterline');
+    if (!el) return;
+    el.hidden = true;
+    el.classList.remove('is-capped', 'is-over', 'is-edge-top', 'is-edge-bottom');
+    el.removeAttribute('aria-label');
+  }
+
+  function renderBudgetWaterline(opts) {
+    const el = document.getElementById('bento-budget-waterline');
+    const badge = document.getElementById('bento-budget-waterline-badge');
+    if (!el || !badge) return;
+    const { dailyTarget, peakVal, maxVal, waterlineCapped, padL, padR, padT, plotH } = opts;
+    if (dailyTarget === null || !Number.isFinite(dailyTarget) || dailyTarget <= 0 || !Number.isFinite(maxVal) || maxVal <= 0) {
+      hideBudgetWaterline();
+      return;
+    }
+    const en = isEn();
+    const limitStr = fmtBudgetLimitUsd(dailyTarget);
+    const isOver = !waterlineCapped && peakVal >= dailyTarget;
+
+    el.hidden = false;
+    el.style.left = padL + 'px';
+    el.style.right = padR + 'px';
+    el.classList.toggle('is-capped', !!waterlineCapped);
+    el.classList.toggle('is-over', isOver);
+    el.classList.remove('is-edge-top', 'is-edge-bottom');
+
+    if (waterlineCapped) {
+      el.style.top = '2px';
+      badge.textContent = en ? `Daily ${limitStr} (> max)` : `日预算 ${limitStr}（高于上限）`;
+      el.setAttribute(
+        'aria-label',
+        en
+          ? `Daily budget ${limitStr} is above the current chart scale`
+          : `日预算 ${limitStr} 高于当前图表纵轴上限`
+      );
+      return;
+    }
+
+    const y = padT + plotH * (1 - dailyTarget / maxVal);
+    el.style.top = y.toFixed(1) + 'px';
+    if (y < padT + 11) el.classList.add('is-edge-top');
+    else if (y > padT + plotH - 11) el.classList.add('is-edge-bottom');
+    badge.textContent = en ? `Daily ${limitStr}` : `日预算 ${limitStr}`;
+    el.setAttribute(
+      'aria-label',
+      en
+        ? (isOver ? `Daily budget ${limitStr} (exceeded on peak day)` : `Daily budget ${limitStr}`)
+        : (isOver ? `日预算 ${limitStr}（峰值日已超支）` : `日预算 ${limitStr}`)
+    );
+  }
+
+  function computeBudgetDockStatus() {
+    const bt = getBudgetTargets();
+    if (!bt || !isUsdCurrency() || !DATA.cost || typeof CostCore === 'undefined') return null;
+    const rawRefDay = (typeof DATA.calendar_day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(DATA.calendar_day))
+      ? DATA.calendar_day
+      : anchorDay();
+    if (!rawRefDay) return null;
+    const refMonth = rawRefDay.slice(0, 7);
+    const monthDays = new Set();
+    const todayDays = new Set([rawRefDay]);
+    if (Array.isArray(DATA.cost.rows)) {
+      for (let i = 0; i < DATA.cost.rows.length; i++) {
+        const d = DATA.cost.rows[i][0];
+        if (typeof d === 'string' && d.startsWith(refMonth) && d <= rawRefDay) monthDays.add(d);
+      }
+    }
+    const sources = new Set();
+    if (Array.isArray(DATA.cost.models)) {
+      DATA.cost.models.forEach(m => { if (m && m.source) sources.add(m.source); });
+    }
+    const models = new Set(DATA.models || []);
+    if (Array.isArray(DATA.cost.models)) {
+      DATA.cost.models.forEach(m => { if (m && m.identity) models.add(m.identity); });
+    }
+    const cfg = (typeof costPrices !== 'undefined' && costPrices) || CostCore.defaultConfig();
+
+    let monthlyInfo = null;
+    if (bt.monthly !== null) {
+      const mView = CostCore.compute(DATA.cost, { days: monthDays, models, sources, config: cfg, catalog: DATA.pricing_catalog });
+      const mSpent = mView && mView.supported ? Number(mView.subtotal || 0n) / 1e12 : 0;
+      const mFull = !!(mView && mView.supported && mView.fullEstimate === true && (mView.pendingCount || 0) === 0);
+      monthlyInfo = {
+        kind: 'monthly',
+        limit: bt.monthly,
+        spent: mSpent,
+        pct: (mSpent / bt.monthly) * 100,
+        isFull: mFull,
+      };
+    }
+
+    let dailyInfo = null;
+    if (bt.daily !== null) {
+      const dView = CostCore.compute(DATA.cost, { days: todayDays, models, sources, config: cfg, catalog: DATA.pricing_catalog });
+      const dSpent = dView && dView.supported ? Number(dView.subtotal || 0n) / 1e12 : 0;
+      const dFull = !!(dView && dView.supported && dView.fullEstimate === true && (dView.pendingCount || 0) === 0);
+      dailyInfo = {
+        kind: 'daily',
+        limit: bt.daily,
+        spent: dSpent,
+        pct: (dSpent / bt.daily) * 100,
+        isFull: dFull,
+      };
+    }
+
+    let chosen = monthlyInfo || dailyInfo;
+    if (monthlyInfo && dailyInfo && dailyInfo.pct >= bt.warn && dailyInfo.pct > monthlyInfo.pct) {
+      chosen = dailyInfo;
+    }
+    if (!chosen) return null;
+    const tone = chosen.pct >= 100 ? 'over' : (chosen.pct >= bt.warn ? 'warn' : 'ok');
+    return { ...chosen, warn: bt.warn, tone };
+  }
+
+  function focusSpendHeroFromDock() {
+    if (isDeepAnalysisOpen() && typeof setDeepAnalysisOpen === 'function') {
+      setDeepAnalysisOpen(false, true);
+    }
+    if (bentoState.metric !== 'cost') {
+      bentoState.metric = 'cost';
+      document.querySelectorAll('#bento-metric-seg button').forEach(b => {
+        b.setAttribute('aria-pressed', String(b.dataset.metric === 'cost'));
+      });
+      updateHeroReadout(false);
+      drawBentoChart();
+    }
+    const hero = document.querySelector('.bento-hero-card');
+    if (hero) {
+      if (!hero.hasAttribute('tabindex')) hero.setAttribute('tabindex', '-1');
+      const reduced = isReducedMotion();
+      hero.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+      setTimeout(() => { try { hero.focus({ preventScroll: true }); } catch (_) {} }, reduced ? 0 : 180);
+    }
+  }
+
   function isDeepAnalysisOpen() {
     const deep = document.getElementById('deep-analysis-view');
     return !!(deep && !deep.hidden);
@@ -3364,6 +3534,7 @@
     const valEl = document.getElementById('dock-metric-val');
     const subEl = document.getElementById('dock-metric-sub');
     const quotaEl = document.getElementById('dock-quota-pill');
+    const budgetEl = document.getElementById('dock-budget-pill');
     const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
     if (valEl) valEl.textContent = useCost ? fmtScaledCost(currentAgg.costScaled) : fmtTokensCompact(currentAgg.tokens);
     if (subEl) subEl.textContent = useCost ? fmtTokensCompact(currentAgg.tokens) : '';
@@ -3387,6 +3558,35 @@
         quotaEl.textContent = '';
         quotaEl.removeAttribute('data-warn');
         quotaEl.hidden = true;
+      }
+    }
+
+    if (budgetEl) {
+      const bStatus = computeBudgetDockStatus();
+      if (bStatus) {
+        const en = isEn();
+        const tilde = bStatus.isFull ? '' : '~';
+        const pctStr = Math.round(bStatus.pct) + '%';
+        const isDaily = bStatus.kind === 'daily';
+        budgetEl.textContent = en
+          ? `${isDaily ? 'Daily' : 'Budget'} ${tilde}${pctStr}`
+          : `${isDaily ? '日预算' : '预算'} ${tilde}${pctStr}`;
+        budgetEl.setAttribute('data-tone', bStatus.tone);
+        const spentStr = fmtFloatCost(bStatus.spent);
+        const limitStr = fmtBudgetLimitUsd(bStatus.limit);
+        const estNote = bStatus.isFull ? '' : (en ? ' (estimated, some unpriced)' : '（估算，含待定价）');
+        const ariaText = en
+          ? `${isDaily ? 'Daily' : 'Monthly'} budget ${tilde}${pctStr}: ${spentStr} / ${limitStr}${estNote}. Click to view spend chart.`
+          : `${isDaily ? '每日' : '月度'}预算 ${tilde}${pctStr}：${spentStr} / ${limitStr}${estNote}。点击返回花费图表。`;
+        budgetEl.setAttribute('aria-label', ariaText);
+        budgetEl.setAttribute('title', ariaText);
+        budgetEl.hidden = false;
+      } else {
+        budgetEl.textContent = '';
+        budgetEl.removeAttribute('data-tone');
+        budgetEl.removeAttribute('aria-label');
+        budgetEl.removeAttribute('title');
+        budgetEl.hidden = true;
       }
     }
 
@@ -3414,6 +3614,7 @@
   document.querySelectorAll('#dock-ranges button[data-dock-range]').forEach(btn => {
     btn.addEventListener('click', () => selectBentoRange(btn.dataset.dockRange));
   });
+  document.getElementById('dock-budget-pill')?.addEventListener('click', focusSpendHeroFromDock);
   document.getElementById('dock-share-btn')?.addEventListener('click', openBentoShareModal);
 
   // ---- Restrained Liquid Glass ⌘K / Ctrl+K Command Palette ----

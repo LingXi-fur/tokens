@@ -8,7 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from tokens_cli import dashboard_wire, report_dashboard
+from tokens_cli import budget_cli, config, dashboard_payload, dashboard_wire, live_snapshot, report_dashboard
+from unittest import mock
 
 try:
     from playwright.sync_api import sync_playwright
@@ -16,19 +17,35 @@ except ImportError:
     sync_playwright = None
 
 
-def _build_fixture_html(*, language: str = "en", include_quota: bool = False) -> str:
+def _build_fixture_html(
+    *,
+    language: str = "en",
+    include_quota: bool = False,
+    budget_targets: dict | None = None,
+    fully_priced: bool = False,
+) -> str:
     today = date(2026, 12, 15)
     tz = timezone(timedelta(hours=8))
     first_day = today - timedelta(days=34)
-    specs = [
-        ("claude", "claude-opus-4.5", 140000),
-        ("gemini", "gemini-2.5-pro", 95000),
-        ("codex", "gpt-5", 65000),
-    ]
+    specs = (
+        [
+            ("claude", "claude-opus-5.5", 140000),
+            ("gemini", "gemini-2.5-pro", 95000),
+            ("codex", "gpt-5.6-sol", 65000),
+        ]
+        if fully_priced
+        else [
+            ("claude", "claude-opus-4.5", 140000),
+            ("gemini", "gemini-2.5-pro", 95000),
+            ("codex", "gpt-5", 65000),
+        ]
+    )
     records = []
     for offset in range(35):
         d = first_day + timedelta(days=offset)
-        for idx, (src, mdl, base) in enumerate(specs):
+        mult = (0.7 + ((offset * 37) % 10) * 0.14) if fully_priced else 1.0
+        for idx, (src, mdl, raw_base) in enumerate(specs):
+            base = int(raw_base * mult)
             out = base // 5
             cr = base // 2
             no_cw = mdl.startswith("gemini-")
@@ -65,7 +82,10 @@ def _build_fixture_html(*, language: str = "en", include_quota: bool = False) ->
         generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
         session_titles={},
         include_quota=False,
+        include_budget=False,
     )
+    if budget_targets is not None:
+        payload["budget_targets"] = budget_targets
     if include_quota:
         payload["quota"] = {
             "entries": [
@@ -589,6 +609,275 @@ class LiquidGlassUiTests(unittest.TestCase):
                     self.assertEqual(cerr_m, [])
                 finally:
                     ctx_m.close()
+
+    def test_budget_targets_payload_privacy_and_live_snapshot_validation(self):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            secret_path = str(Path(cache_dir) / "budget-v1.json")
+            with mock.patch.object(config, "CACHE_DIR", cache_dir):
+                # Unconfigured returns None
+                empty_payload = report_dashboard.build_payload(
+                    [],
+                    sources=["claude"],
+                    generated_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+                    session_titles={},
+                    include_quota=False,
+                )
+                self.assertIsNone(empty_payload["budget_targets"])
+
+                # Save a real budget config containing timestamp and verify payload strips path & updated_at
+                budget_cli.update_budget(
+                    monthly_usd=100.0,
+                    daily_usd=5.0,
+                    warn_percent=80,
+                    cache_dir=cache_dir,
+                    now=datetime(2026, 12, 15, 9, 30, tzinfo=timezone.utc),
+                )
+                payload = report_dashboard.build_payload(
+                    [],
+                    sources=["claude"],
+                    generated_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+                    session_titles={},
+                    include_quota=False,
+                )
+                self.assertEqual(
+                    payload["budget_targets"],
+                    {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80},
+                )
+                self.assertNotIn("config_path", payload["budget_targets"])
+                self.assertNotIn("updated_at", payload["budget_targets"])
+                html = report_dashboard.render_dashboard(
+                    dashboard_wire.encode_payload(payload),
+                    demo=False,
+                    language="en",
+                )
+                self.assertNotIn(secret_path, html)
+                self.assertNotIn("budget-v1.json", html)
+                self.assertNotIn("2026-12-15T09:30:00Z", html)
+
+                # Anonymized & demo payloads never expose personal budget targets
+                anon_payload = report_dashboard.build_payload(
+                    [],
+                    sources=["claude"],
+                    anonymize=True,
+                    generated_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+                    session_titles={},
+                    include_quota=False,
+                )
+                self.assertIsNone(anon_payload["budget_targets"])
+                demo_html = report_dashboard.build_dashboard_html(
+                    [],
+                    sources=["claude"],
+                    demo=True,
+                    generated_at=datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc),
+                    session_titles={},
+                )
+                self.assertNotIn("budget-v1.json", demo_html)
+                self.assertNotIn(secret_path, demo_html)
+
+                # live_snapshot validator accepts valid targets, None, and missing key; rejects leaks/bad values
+                tz_meta = {"name": "UTC", "kind": "fixed", "offset": 0.0}
+                live_snapshot._validate_payload(payload, ["claude"], None, None, tz_meta)
+                live_snapshot._validate_payload(empty_payload, ["claude"], None, None, tz_meta)
+
+                # Backwards compatibility when older snapshot omits budget_targets
+                legacy = dict(payload)
+                legacy.pop("budget_targets")
+                legacy_id_base = dict(legacy)
+                legacy_id_base.pop("generated")
+                legacy_id_base.pop("calendar_day")
+                legacy_id_base["snapshot"] = {
+                    k: v for k, v in legacy["snapshot"].items() if k != "id"
+                }
+                legacy["snapshot"] = {
+                    **legacy_id_base["snapshot"],
+                    "id": dashboard_payload._snapshot_identity(legacy_id_base),
+                }
+                live_snapshot._validate_payload(legacy, ["claude"], None, None, tz_meta)
+
+                for bad_targets in (
+                    {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80, "config_path": "/x"},
+                    {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80, "updated_at": "2026-12-15T00:00:00Z"},
+                    {"monthly_usd": None, "daily_usd": None, "warn_percent": 80},
+                    {"monthly_usd": -1.0, "daily_usd": None, "warn_percent": 80},
+                    {"monthly_usd": 0.0, "daily_usd": None, "warn_percent": 80},
+                    {"monthly_usd": True, "daily_usd": None, "warn_percent": 80},
+                    {"monthly_usd": 100.0, "daily_usd": None, "warn_percent": 0},
+                    {"monthly_usd": 100.0, "daily_usd": None, "warn_percent": 101},
+                    {"monthly_usd": 100.0, "daily_usd": None, "warn_percent": True},
+                ):
+                    with self.subTest(bad_targets=bad_targets):
+                        with self.assertRaises(ValueError):
+                            live_snapshot._budget_targets_shape(bad_targets)
+
+    def test_budget_waterline_and_dock_pill_interactions_and_themes(self):
+        # 1. Unconfigured budget hides both waterline and dock pill cleanly
+        ctx_u, page_u, err_u, cerr_u = self._open(self.html_en, viewport=(1440, 900))
+        try:
+            self.assertTrue(page_u.evaluate("() => document.getElementById('bento-budget-waterline').hidden"))
+            self.assertTrue(page_u.evaluate("() => document.getElementById('dock-budget-pill').hidden"))
+            self.assertEqual(err_u, [])
+            self.assertEqual(cerr_u, [])
+        finally:
+            ctx_u.close()
+
+        # 2. Configured budget renders waterline + dock pill + tones + click navigation + light/dark + mobile
+        with tempfile.TemporaryDirectory() as tmp:
+            p_ok = Path(tmp) / "budget_ok.html"
+            p_warn = Path(tmp) / "budget_warn.html"
+            p_over = Path(tmp) / "budget_over.html"
+            p_est = Path(tmp) / "budget_est.html"
+            p_zh = Path(tmp) / "budget_zh.html"
+
+            # Daily spend in fully_priced fixture peaks at ~$2.80/day (~$30/15d for Dec 2026)
+            p_ok.write_text(
+                _build_fixture_html(
+                    language="en",
+                    fully_priced=True,
+                    budget_targets={"monthly_usd": 60.0, "daily_usd": 4.0, "warn_percent": 80},
+                ),
+                encoding="utf-8",
+            )
+            p_warn.write_text(
+                _build_fixture_html(
+                    language="en",
+                    fully_priced=True,
+                    budget_targets={"monthly_usd": 33.0, "daily_usd": 3.5, "warn_percent": 80},
+                ),
+                encoding="utf-8",
+            )
+            p_over.write_text(
+                _build_fixture_html(
+                    language="en",
+                    fully_priced=True,
+                    budget_targets={"monthly_usd": 20.0, "daily_usd": 2.2, "warn_percent": 80},
+                ),
+                encoding="utf-8",
+            )
+            p_est.write_text(
+                _build_fixture_html(
+                    language="en",
+                    fully_priced=False,
+                    budget_targets={"monthly_usd": 10.0, "daily_usd": 0.5, "warn_percent": 80},
+                ),
+                encoding="utf-8",
+            )
+            p_zh.write_text(
+                _build_fixture_html(
+                    language="zh",
+                    fully_priced=True,
+                    budget_targets={"monthly_usd": 60.0, "daily_usd": 4.0, "warn_percent": 80},
+                ),
+                encoding="utf-8",
+            )
+
+            # Check OK tone, waterline visibility, metric toggle, capped scaling, CNY hide, click nav
+            ctx, page, errs, cerrs = self._open(p_ok, viewport=(1440, 900))
+            try:
+                wl = page.locator("#bento-budget-waterline")
+                self.assertFalse(wl.evaluate("el => el.hidden"))
+                self.assertIn("Daily $4", page.locator("#bento-budget-waterline-badge").inner_text())
+                self.assertFalse(wl.evaluate("el => el.classList.contains('is-capped')"))
+                self.assertFalse(wl.evaluate("el => el.classList.contains('is-over')"))
+
+                pill = page.locator("#dock-budget-pill")
+                self.assertFalse(pill.evaluate("el => el.hidden"))
+                self.assertEqual(pill.get_attribute("data-tone"), "ok")
+                self.assertTrue(pill.inner_text().startswith("Budget "))
+                self.assertNotIn("~", pill.inner_text())
+
+                # Verify light theme renders distinct readable badge & pill colors
+                page.evaluate("() => applyTheme('light', true)")
+                page.wait_for_function(
+                    """() => getComputedStyle(document.getElementById('dock-budget-pill')).color === 'rgb(29, 126, 54)'
+                        && getComputedStyle(document.getElementById('bento-budget-waterline-badge')).color === 'rgb(154, 67, 0)'"""
+                )
+                page.evaluate("() => applyTheme('dark', true)")
+                page.wait_for_function(
+                    """() => getComputedStyle(document.getElementById('dock-budget-pill')).color === 'rgb(48, 209, 88)'
+                        && getComputedStyle(document.getElementById('bento-budget-waterline-badge')).color === 'rgb(255, 179, 64)'"""
+                )
+
+                # Switching to Tokens hides waterline (unit mismatch guard)
+                page.evaluate("() => window.__BENTO__.setMetric('tokens')")
+                self.assertTrue(wl.evaluate("el => el.hidden"))
+
+                # Scroll down so dock is visible, click budget pill -> switches back to cost & scrolls to hero
+                page.evaluate("() => window.scrollTo(0, 320)")
+                page.wait_for_function("() => document.getElementById('bento-glass-dock').classList.contains('is-visible')")
+                page.click("#dock-budget-pill")
+                page.wait_for_function("() => window.__BENTO__.state.metric === 'cost'")
+                page.wait_for_function("() => !document.getElementById('bento-budget-waterline').hidden")
+
+                # Switching currency to CNY hides both waterline and dock budget pill honestly
+                page.evaluate("() => { costPrices = Object.assign({}, costPrices, { currency: 'CNY' }); window.__BENTO__.render(true); }")
+                self.assertTrue(wl.evaluate("el => el.hidden"))
+                self.assertTrue(pill.evaluate("el => el.hidden"))
+
+                # Back to USD with huge daily target (> 3x peak) triggers capped top chip
+                page.evaluate(
+                    """() => {
+                        costPrices = Object.assign({}, costPrices, { currency: 'USD' });
+                        DATA.budget_targets = { monthly_usd: 500, daily_usd: 50, warn_percent: 80 };
+                        window.__BENTO__.render(true);
+                    }"""
+                )
+                self.assertFalse(wl.evaluate("el => el.hidden"))
+                self.assertTrue(wl.evaluate("el => el.classList.contains('is-capped')"))
+                self.assertIn("> max", page.locator("#bento-budget-waterline-badge").inner_text())
+
+                self.assertEqual(errs, [])
+                self.assertEqual(cerrs, [])
+            finally:
+                ctx.close()
+
+            # Check WARN tone & OVER tone (with coral waterline)
+            for path, expected_tone, expect_over in (
+                (p_warn, "warn", False),
+                (p_over, "over", True),
+            ):
+                with self.subTest(tone=expected_tone):
+                    ctx_t, page_t, e_t, ce_t = self._open(path, viewport=(1440, 900))
+                    try:
+                        self.assertEqual(page_t.get_attribute("#dock-budget-pill", "data-tone"), expected_tone)
+                        self.assertEqual(
+                            page_t.evaluate("() => document.getElementById('bento-budget-waterline').classList.contains('is-over')"),
+                            expect_over,
+                        )
+                        self.assertEqual(e_t, [])
+                        self.assertEqual(ce_t, [])
+                    finally:
+                        ctx_t.close()
+
+            # Check honest '~' prefix when unpriced tokens exist
+            ctx_e, page_e, e_e, ce_e = self._open(p_est, viewport=(1440, 900))
+            try:
+                self.assertIn("~", page_e.locator("#dock-budget-pill").inner_text())
+                self.assertEqual(e_e, [])
+                self.assertEqual(ce_e, [])
+            finally:
+                ctx_e.close()
+
+            # Check Chinese localization & mobile 390px zero horizontal overflow
+            ctx_zh, page_zh, e_zh, ce_zh = self._open(p_zh, viewport=(1440, 900))
+            try:
+                self.assertIn("日预算 $4", page_zh.locator("#bento-budget-waterline-badge").inner_text())
+                self.assertIn("预算 ", page_zh.locator("#dock-budget-pill").inner_text())
+                self.assertEqual(e_zh, [])
+                self.assertEqual(ce_zh, [])
+            finally:
+                ctx_zh.close()
+
+            ctx_m, page_m, e_m, ce_m = self._open(p_over, viewport=(390, 844))
+            try:
+                self.assertFalse(page_m.evaluate("() => document.getElementById('bento-budget-waterline').hidden"))
+                self.assertFalse(page_m.evaluate("() => document.documentElement.scrollWidth > window.innerWidth"))
+                page_m.evaluate("() => window.scrollTo(0, 320)")
+                page_m.wait_for_function("() => document.getElementById('bento-glass-dock').classList.contains('is-visible')")
+                self.assertFalse(page_m.evaluate("() => document.documentElement.scrollWidth > window.innerWidth"))
+                self.assertEqual(e_m, [])
+                self.assertEqual(ce_m, [])
+            finally:
+                ctx_m.close()
 
 
 if __name__ == "__main__":

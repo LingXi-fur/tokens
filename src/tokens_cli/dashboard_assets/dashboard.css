@@ -2042,6 +2042,19 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-glass-ring-glow-inner:rgba(14,116,144,.20);
   --tk-glass-ring-glow-warn:rgba(168,74,0,.22);
   --tk-glass-ring-glow-error:rgba(201,18,36,.20);
+  --tk-budget-ok-bg:rgba(29,126,54,.11);
+  --tk-budget-ok-border:rgba(29,126,54,.24);
+  --tk-budget-ok-ink:#1D7E36;
+  --tk-budget-warn-bg:rgba(178,80,0,.11);
+  --tk-budget-warn-border:rgba(178,80,0,.28);
+  --tk-budget-warn-ink:#9A4300;
+  --tk-budget-over-bg:rgba(201,18,36,.10);
+  --tk-budget-over-border:rgba(201,18,36,.28);
+  --tk-budget-over-ink:#C91224;
+  --tk-budget-line:rgba(178,80,0,.58);
+  --tk-budget-line-over:rgba(201,18,36,.62);
+  --tk-budget-badge-bg:rgba(248,248,252,.94);
+  --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.88),0 2px 6px rgba(0,0,0,.07);
 }
 @media (prefers-color-scheme:dark){
   :root:not([data-theme=light]){
@@ -2069,6 +2082,19 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
     --tk-glass-ring-glow-inner:rgba(100,210,255,.32);
     --tk-glass-ring-glow-warn:rgba(255,159,10,.40);
     --tk-glass-ring-glow-error:rgba(255,69,58,.38);
+    --tk-budget-ok-bg:rgba(48,209,88,.14);
+    --tk-budget-ok-border:rgba(48,209,88,.28);
+    --tk-budget-ok-ink:#30D158;
+    --tk-budget-warn-bg:rgba(255,159,10,.16);
+    --tk-budget-warn-border:rgba(255,159,10,.30);
+    --tk-budget-warn-ink:#FFB340;
+    --tk-budget-over-bg:rgba(255,69,58,.16);
+    --tk-budget-over-border:rgba(255,69,58,.32);
+    --tk-budget-over-ink:#FF6961;
+    --tk-budget-line:rgba(255,159,10,.58);
+    --tk-budget-line-over:rgba(255,69,58,.64);
+    --tk-budget-badge-bg:rgba(28,28,32,.90);
+    --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.16),0 2px 8px rgba(0,0,0,.32);
   }
 }
 :root[data-theme=dark]{
@@ -2096,6 +2122,19 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   --tk-glass-ring-glow-inner:rgba(100,210,255,.32);
   --tk-glass-ring-glow-warn:rgba(255,159,10,.40);
   --tk-glass-ring-glow-error:rgba(255,69,58,.38);
+  --tk-budget-ok-bg:rgba(48,209,88,.14);
+  --tk-budget-ok-border:rgba(48,209,88,.28);
+  --tk-budget-ok-ink:#30D158;
+  --tk-budget-warn-bg:rgba(255,159,10,.16);
+  --tk-budget-warn-border:rgba(255,159,10,.30);
+  --tk-budget-warn-ink:#FFB340;
+  --tk-budget-over-bg:rgba(255,69,58,.16);
+  --tk-budget-over-border:rgba(255,69,58,.32);
+  --tk-budget-over-ink:#FF6961;
+  --tk-budget-line:rgba(255,159,10,.58);
+  --tk-budget-line-over:rgba(255,69,58,.64);
+  --tk-budget-badge-bg:rgba(28,28,32,.90);
+  --tk-budget-badge-rim:inset 0 1px 0 rgba(255,255,255,.16),0 2px 8px rgba(0,0,0,.32);
 }
 
 /* Header subtle Command Palette trigger pill (inside .brand so .topbar-controls stays 3) */
@@ -2147,6 +2186,24 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 }
 .dock-quota-pill[data-warn="true"]{background:rgba(255,159,10,.18);color:var(--status-warning)}
 .dock-quota-pill[hidden]{display:none}
+.dock-budget-pill{
+  display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:var(--radius-pill);
+  border:1px solid var(--tk-budget-ok-border);
+  background:var(--tk-budget-ok-bg);color:var(--tk-budget-ok-ink);
+  font-family:var(--font-sans);font-size:11px;font-weight:600;line-height:1;
+  white-space:nowrap;flex-shrink:0;cursor:pointer;
+  transition:background 150ms ease,border-color 150ms ease,color 150ms ease,transform 150ms ease;
+}
+.dock-budget-pill:hover{filter:brightness(1.06)}
+.dock-budget-pill:active{transform:scale(.95)}
+.dock-budget-pill:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.dock-budget-pill[data-tone="warn"]{
+  background:var(--tk-budget-warn-bg);border-color:var(--tk-budget-warn-border);color:var(--tk-budget-warn-ink);
+}
+.dock-budget-pill[data-tone="over"]{
+  background:var(--tk-budget-over-bg);border-color:var(--tk-budget-over-border);color:var(--tk-budget-over-ink);
+}
+.dock-budget-pill[hidden]{display:none}
 .dock-sep{width:1px;height:18px;background:var(--separator);flex-shrink:0}
 .dock-ranges{display:inline-flex;align-items:center;gap:2px;flex-shrink:0}
 .dock-ranges button{
@@ -2172,7 +2229,7 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 .dock-share-btn{background:var(--tk-glass-active);color:var(--text-primary)}
 @media(max-width:520px){
   .bento-glass-dock{padding:5px 6px 5px 10px;gap:5px;bottom:max(12px,env(safe-area-inset-bottom,0px))}
-  .dock-metric-sub,.dock-sep-tail,.dock-kbd,.dock-quota-pill{display:none!important}
+  .dock-metric-sub,.dock-sep-tail,.dock-kbd,.dock-quota-pill,.dock-budget-pill{display:none!important}
   .dock-metric strong{font-size:12px}
   .dock-ranges button{height:30px;min-width:30px;padding:0 7px;font-size:11.5px}
   .dock-icon-btn{height:30px;min-width:30px;padding:0 6px}
@@ -2317,9 +2374,47 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
   .bento-card::before{display:none!important}
 }
 
+/* 6. #166 Daily Budget Waterline (Restrained Dashed Hairline + Frosted Pill Badge) */
+.tk-budget-waterline{
+  position:absolute;left:48px;right:12px;top:0;z-index:3;pointer-events:none;
+  display:flex;align-items:center;justify-content:flex-end;height:0;
+}
+.tk-budget-waterline[hidden]{display:none}
+.tk-budget-waterline-line{
+  position:absolute;left:0;right:0;top:0;height:0;
+  border-top:1px dashed var(--tk-budget-line);
+}
+.tk-budget-waterline.is-over .tk-budget-waterline-line{
+  border-top-color:var(--tk-budget-line-over);
+}
+.tk-budget-waterline.is-capped .tk-budget-waterline-line{display:none}
+.tk-budget-waterline-badge{
+  position:relative;z-index:1;
+  display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:var(--radius-pill);
+  font-family:var(--font-sans);font-size:10.5px;font-weight:600;line-height:1;letter-spacing:.005em;
+  white-space:nowrap;
+  background:var(--tk-budget-badge-bg);
+  color:var(--tk-budget-warn-ink);
+  border:1px solid var(--tk-budget-warn-border);
+  box-shadow:var(--tk-budget-badge-rim);
+  transform:translateY(-50%);
+}
+.tk-budget-waterline.is-edge-top .tk-budget-waterline-badge{transform:translateY(0)}
+.tk-budget-waterline.is-edge-bottom .tk-budget-waterline-badge{transform:translateY(-100%)}
+.tk-budget-waterline.is-capped{height:auto;top:2px}
+.tk-budget-waterline.is-capped .tk-budget-waterline-badge{transform:none}
+.tk-budget-waterline.is-over .tk-budget-waterline-badge{
+  color:var(--tk-budget-over-ink);
+  border-color:var(--tk-budget-over-border);
+}
+.bento-hero-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:520px){
+  .tk-budget-waterline-badge{font-size:10px;height:17px;padding:0 6px}
+}
+
 /* Reduced motion & reduced transparency graceful fallbacks */
 @media (prefers-reduced-motion:reduce){
-  .bento-glass-dock,.tk-cmdk-modal,.tk-cmdk-sheet,.bento-share-preview,.bento-cmdk-pill,.ring-arc,.ring-arc-sheen,.storage-seg,.tool-row{transition:none!important}
+  .bento-glass-dock,.tk-cmdk-modal,.tk-cmdk-sheet,.bento-share-preview,.bento-cmdk-pill,.ring-arc,.ring-arc-sheen,.storage-seg,.tool-row,.dock-budget-pill,.tk-budget-waterline-badge{transition:none!important}
   .bento-share-preview{transform:none!important}
   .bento-share-sheen,.bento-hero-card.tk-border-beam::after,.bento-card::before{display:none!important}
   .tk-kpi-roll{animation:none!important}
@@ -2330,6 +2425,11 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
     -webkit-backdrop-filter:none!important;
     backdrop-filter:none!important;
     border-color:var(--separator-strong)!important;
+  }
+  .tk-budget-waterline-badge{
+    background:var(--tk-glass-bg-solid)!important;
+    border-color:var(--separator-strong)!important;
+    box-shadow:none!important;
   }
   .tk-cmdk-modal{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 }

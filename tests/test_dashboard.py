@@ -2468,6 +2468,7 @@ if(!editableTarget({tagName:'INPUT'})||!editableTarget({tagName:'select'})||!edi
             key for key in re.findall(r"tk-[a-z0-9-]+", report_dashboard._TEMPLATE)
             if key not in ("tk-motion-change", "tk-border-beam", "tk-kpi-roll")
             and not key.startswith(("tk-glass-", "tk-cmdk-"))
+            and (key == "tk-budget-v1" or not key.startswith("tk-budget-"))
         }
         self.assertEqual(
             {"tk-theme", "tk-motion", "tk-mods", "tk-sources-v1", "tk-achievements-v2", "tk-almanac-v1", "tk-lang", "tk-cost-v1", "tk-budget-v1", "tk-credits-v1", "tk-subscriptions-v1", "tk-hud-v1", "tk-dig-v1", "tk-sub-v1", "tk-mountain-v1", "tk-pricing-sync-v1"},
