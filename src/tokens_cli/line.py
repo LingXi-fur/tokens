@@ -50,6 +50,7 @@ SHORT_SOURCE_LABELS = {
     "opencode": "OpenCode",
     "antigravity": "Antigravity",
     "cline": "Cline",
+    "pi": "Pi",
 }
 _COST_COMPONENTS = ("input", "output", "cache_read", "cache_write", "thoughts")
 _BASELINE_MIN_DAYS = 3

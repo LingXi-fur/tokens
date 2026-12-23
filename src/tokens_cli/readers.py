@@ -862,6 +862,33 @@ def _cline_billing(usage):
     return _billing_result(present, values, parts, reasons)
 
 
+# pi-coding-agent (pi-mono) session JSONL assistant message.usage:
+# input = usage.input, output = usage.output, cache_read = usage.cacheRead,
+# cache_write = usage.cacheWrite; total = usage.totalTokens (or component sum).
+_PI_BILLING_KEYS = {
+    "input": "input",
+    "output": "output",
+    "cache_read": "cacheRead",
+    "cache_write": "cacheWrite",
+}
+
+
+def _pi_billing(usage):
+    present, values = _field_evidence(usage, _PI_BILLING_KEYS)
+    reasons = []
+    for name in ("input", "output", "cache_read", "cache_write"):
+        if present[name] and values[name] is None:
+            reasons.append("invalid_" + name)
+    parts = None
+    if not reasons:
+        inp = values["input"] if present["input"] else 0
+        outp = values["output"] if present["output"] else 0
+        cache_read = values["cache_read"] if present["cache_read"] else 0
+        cache_write = values["cache_write"] if present["cache_write"] else 0
+        parts = [inp, outp, cache_read, cache_write, 0]
+    return _billing_result(present, values, parts, reasons)
+
+
 # ---------- Optional CCR model resolution ----------
 # Claude logs may contain request aliases (for example a Claude tier name) or
 # an actual backend name. A local CCR router can resolve aliases for its owner.
@@ -1773,6 +1800,24 @@ def cline_parse(path):
     return cline_parse_state(path)[0]
 
 
+# ---------- pi (pi-coding-agent / pi-mono) ----------
+
+def pi_files():
+    from . import pi_usage
+    return pi_usage.discover()
+
+
+def pi_parse_state(path):
+    from . import pi_usage
+    records, partial = pi_usage.parse_state(path)
+    return ([_sanitize_token_record(record, "pi") for record in records],
+            partial)
+
+
+def pi_parse(path):
+    return pi_parse_state(path)[0]
+
+
 # ---------- Codex ----------
 
 def codex_files():
@@ -2596,6 +2641,8 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             recs, partial = antigravity_parse_state(path)
                         elif src == "cline" and parse_fn is cline_parse:
                             recs, partial = cline_parse_state(path)
+                        elif src == "pi" and parse_fn is pi_parse:
+                            recs, partial = pi_parse_state(path)
                         else:
                             recs = parse_fn(path)
                             if src == "claude":

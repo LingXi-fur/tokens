@@ -1771,7 +1771,12 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
             status = "no log files"
         else:
             status = f"{row['readable']}/{row['files']} readable files"
-        print(f"    {row['source']:<7} {status} — {row['root']}")
+        display_root = (
+            source_registry.display_path("pi")
+            if row["source"] == "pi"
+            else row["root"]
+        )
+        print(f"    {row['source']:<7} {status} — {display_root}")
         if row["source"] == "codex":
             support = "available" if row["decompressor_available"] else "unavailable"
             print(f"            {row['compressed_files']} compressed archives; zstd {support}")
@@ -1782,7 +1787,12 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         state = "found" if row["exists"] else "not found"
         if row["exists"] and not row["readable"]:
             state = "unreadable"
-        print(f"    {row['label']:<12} {state:<9} {row['root']} ({row['files']} candidates)")
+        display_root = (
+            source_registry.display_path("pi")
+            if row.get("source") == "pi"
+            else row["root"]
+        )
+        print(f"    {row['label']:<12} {state:<9} {display_root} ({row['files']} candidates)")
         if row.get("source") == "cline" and cline_state is not None:
             print("      " + _format_cline_editors_line(cline_state, lang=lang))
             printed_cline_editors = True

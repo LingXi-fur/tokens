@@ -151,12 +151,13 @@ class ResolverTests(_PathCase):
                         os.environ, {
                             "TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag"),
                             "TOKENS_CLINE_DIR": os.path.join(tmp, "no-cline"),
+                            "PI_CODING_AGENT_DIR": os.path.join(tmp, "no-pi"),
                         }
                     ):
                         detected, skipped = sources.detect()
                         self.assertEqual([], detected)
                         self.assertEqual(
-                            {"claude", "gemini", "codex", "opencode", "antigravity", "cline"},
+                            {"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi"},
                             {row["name"] for row in skipped},
                         )
                         self.assertEqual([], readers.claude_files())

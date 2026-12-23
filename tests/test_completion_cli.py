@@ -128,7 +128,7 @@ class CompletionGenerationTests(unittest.TestCase):
                         self.assertIn(f"-l {flag.lstrip('-')}", out, f"{shell} missing flag {flag}")
                     else:
                         self.assertIn(flag, out, f"{shell} missing flag {flag}")
-                for source in ("claude", "gemini", "codex", "opencode", "antigravity", "cline", "auto"):
+                for source in ("claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "auto"):
                     self.assertIn(source, out, f"{shell} missing source {source}")
                 for psource in ("official", "litellm", "openrouter", "all"):
                     self.assertIn(psource, out, f"{shell} missing pricing source {psource}")

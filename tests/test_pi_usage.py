@@ -1,0 +1,516 @@
+from tests import _hermetic  # noqa: F401
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from tokens_cli import (  # noqa: E402
+    card,
+    completion_cli,
+    config,
+    doctor,
+    line,
+    pi_usage,
+    quota,
+    readers,
+    sources,
+    wrapped_cli,
+)
+
+
+def _write_jsonl(path: Path, entries) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        entry if isinstance(entry, str) else json.dumps(entry, ensure_ascii=False)
+        for entry in entries
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+class PiDiscoveryTests(unittest.TestCase):
+    def test_platform_default_paths_and_env_override(self):
+        self.assertEqual(
+            "/synthetic/home/.pi/agent/sessions",
+            config.resolve_pi_sessions_dir(env={}, home="/synthetic/home", platform="linux"),
+        )
+        self.assertEqual(
+            "/synthetic/home/.pi/agent/sessions",
+            config.resolve_pi_sessions_dir(env={}, home="/synthetic/home", platform="darwin"),
+        )
+        self.assertEqual(
+            r"C:\SyntheticUser\.pi\agent\sessions",
+            config.resolve_pi_sessions_dir(env={}, home=r"C:\SyntheticUser", platform="win32"),
+        )
+        self.assertEqual(
+            "/custom/pi/sessions",
+            config.resolve_pi_sessions_dir(
+                env={"PI_CODING_AGENT_DIR": "/custom/pi"},
+                home="/synthetic/home",
+                platform="linux",
+            ),
+        )
+        self.assertEqual(
+            r"D:\custom-pi\sessions",
+            config.resolve_pi_sessions_dir(
+                env={"PI_CODING_AGENT_DIR": r"D:\custom-pi"},
+                home=r"C:\SyntheticUser",
+                platform="win32",
+            ),
+        )
+
+    def test_display_path_is_compact_and_never_leaks_home(self):
+        darwin_hint = sources.display_path("pi", env={"HOME": "/Users/realuser"}, platform="darwin")
+        linux_hint = sources.display_path("pi", env={"HOME": "/home/realuser"}, platform="linux")
+        win_hint = sources.display_path(
+            "pi", env={"USERPROFILE": r"C:\Users\runneradmin"}, platform="win32"
+        )
+        self.assertEqual("~/.pi/agent/sessions", darwin_hint)
+        self.assertEqual("~/.pi/agent/sessions", linux_hint)
+        self.assertEqual(r"%USERPROFILE%\.pi\agent\sessions", win_hint)
+        self.assertNotIn("realuser", darwin_hint)
+        self.assertNotIn("realuser", linux_hint)
+        self.assertNotIn("runneradmin", win_hint)
+
+        # Override inside HOME / USERPROFILE is compacted.
+        self.assertEqual(
+            "~/my-pi/sessions",
+            sources.display_path(
+                "pi",
+                env={"HOME": "/Users/alice", "PI_CODING_AGENT_DIR": "/Users/alice/my-pi"},
+                platform="darwin",
+            ),
+        )
+        self.assertEqual(
+            r"%USERPROFILE%\my-pi\sessions",
+            sources.display_path(
+                "pi",
+                env={
+                    "USERPROFILE": r"C:\Users\Alice",
+                    "PI_CODING_AGENT_DIR": r"c:\users\alice\my-pi",
+                },
+                platform="win32",
+            ),
+        )
+        self.assertEqual(
+            "/synthetic/pi/sessions",
+            sources.display_path(
+                "pi",
+                env={"HOME": "/Users/alice", "PI_CODING_AGENT_DIR": "/synthetic/pi"},
+                platform="linux",
+            ),
+        )
+
+    def test_discover_recursive_override_and_symlink_safety(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent_dir = root / "pi-agent"
+            sessions_dir = agent_dir / "sessions"
+            outside = root / "outside.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+            outside_dir = root / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "escape.jsonl").write_text("{}\n", encoding="utf-8")
+
+            f_nested = _write_jsonl(
+                sessions_dir / "--Users-demo-repo--" / "2026-12-20T10-00-00_s1.jsonl",
+                [],
+            )
+            f_direct = _write_jsonl(agent_dir / "--direct--" / "s2.jsonl", [])
+            f_top = _write_jsonl(agent_dir / "s3.jsonl", [])
+            # Non-jsonl file must be ignored.
+            (sessions_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+
+            # Symlinks escaping root must be skipped safely.
+            try:
+                os.symlink(outside, sessions_dir / "escape-file.jsonl")
+                os.symlink(outside_dir, sessions_dir / "escape-dir")
+            except (OSError, NotImplementedError):
+                pass
+
+            with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}, clear=False), \
+                    mock.patch("builtins.open", side_effect=AssertionError("discover must not open files")):
+                found = pi_usage.discover()
+
+            self.assertEqual(sorted([str(f_nested), str(f_direct), str(f_top)]), found)
+            self.assertFalse(any("escape" in p for p in found))
+            self.assertFalse(any("notes.txt" in p for p in found))
+
+    def test_hermetic_isolates_pi_coding_agent_dir(self):
+        env_val = os.environ.get("PI_CODING_AGENT_DIR", "")
+        self.assertTrue(env_val)
+        self.assertIn("tokens-tests-cache-", env_val)
+        self.assertFalse(os.path.exists(env_val))
+
+
+class PiParseAndPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.agent_dir = self.root / "pi-agent"
+        self.sessions_dir = self.agent_dir / "sessions"
+        self.cache_dir = self.root / "cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.patches = [
+            mock.patch.object(config, "PI_SESSIONS_DIR", str(self.sessions_dir)),
+            mock.patch.object(config, "CACHE_DIR", str(self.cache_dir)),
+            mock.patch.object(config, "CACHE_FILE", str(self.cache_dir / "records-v8.json")),
+            mock.patch.object(config, "TZ", ZoneInfo("UTC")),
+            mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(self.agent_dir)}, clear=False),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def test_tree_model_inheritance_dedup_normalization_and_privacy(self):
+        ts_ms = int(datetime(2026, 12, 20, 10, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        log = _write_jsonl(
+            self.sessions_dir / "--Users-alice-secret-repo--" / "2026-12-20_fallback-stem.jsonl",
+            [
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": "pi-session-001",
+                    "timestamp": "2026-12-20T10:00:00.000Z",
+                    "cwd": "/Users/alice/SECRET_CWD_PATH",
+                },
+                {
+                    "type": "model_change",
+                    "id": "mc-1",
+                    "parentId": None,
+                    "timestamp": "2026-12-20T10:00:01Z",
+                    "provider": "anthropic",
+                    "modelId": "anthropic/claude-sonnet-4.6",
+                },
+                {
+                    "type": "message",
+                    "id": "u-1",
+                    "parentId": "mc-1",
+                    "timestamp": "2026-12-20T10:00:02.000Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "SECRET_USER_PROMPT"}],
+                    },
+                },
+                # Branch A turn 1: no inline model -> inherits mc-1 ("claude-sonnet-4.6")
+                {
+                    "type": "message",
+                    "id": "a-1",
+                    "parentId": "u-1",
+                    "timestamp": "2026-12-20T10:00:05.5Z",  # 1-digit frac (Py3.9 test)
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "SECRET_THINKING"},
+                            {"type": "text", "text": "SECRET_ASSISTANT_PROSE"},
+                            {"type": "toolCall", "arguments": {"cmd": "SECRET_TOOL_ARG"}},
+                        ],
+                        "usage": {
+                            "input": 100,
+                            "output": 50,
+                            "cacheRead": 200,
+                            "cacheWrite": 30,
+                            "totalTokens": 380,
+                        },
+                    },
+                },
+                # Exact duplicate entry id -> deduplicated.
+                {
+                    "type": "message",
+                    "id": "a-1",
+                    "parentId": "u-1",
+                    "timestamp": "2026-12-20T10:00:05.5Z",
+                    "message": {
+                        "role": "assistant",
+                        "usage": {
+                            "input": 999,
+                            "output": 999,
+                            "totalTokens": 1998,
+                        },
+                    },
+                },
+                # Branch B forks from u-1 and changes model.
+                {
+                    "type": "model_change",
+                    "id": "mc-2",
+                    "parentId": "u-1",
+                    "timestamp": "2026-12-20T10:01:00.000Z",
+                    "provider": "openai",
+                    "modelId": "gpt-5.1",
+                },
+                # Branch B turn: inherits mc-2 ("gpt-5.1"), totalTokens=0 computed from components.
+                {
+                    "type": "message",
+                    "id": "a-2",
+                    "parentId": "mc-2",
+                    "timestamp": "2026-12-20T10:01:10.1234Z",  # 4-digit frac (Py3.9 test)
+                    "message": {
+                        "role": "assistant",
+                        "content": "SECRET_BRANCH_B",
+                        "usage": {
+                            "input": 40,
+                            "output": 10,
+                            "cacheRead": 5,
+                            "cacheWrite": 2,
+                            "totalTokens": 0,
+                        },
+                    },
+                },
+                # Branch A turn 2 AFTER mc-2 in file order -> MUST still inherit mc-1 ("claude-sonnet-4.6"), NOT mc-2!
+                {
+                    "type": "message",
+                    "id": "a-3",
+                    "parentId": "a-1",
+                    "timestamp": None,
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": ts_ms,  # epoch ms fallback
+                        "usage": {"input": 20, "output": 5},
+                    },
+                },
+                # Inline model with reseller prefix preserved; uppercase first-party stripped.
+                {
+                    "type": "message",
+                    "id": "a-4",
+                    "parentId": "a-3",
+                    "timestamp": "2026-12-20T10:06:00.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "provider": "bedrock",
+                        "model": "bedrock/anthropic.claude-sonnet-4.6",
+                        "usage": {"input": 10, "output": 4, "totalTokens": 14},
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "a-5",
+                    "parentId": "a-4",
+                    "timestamp": "2026-12-20T10:07:00.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "ANTHROPIC/claude-opus-4.6",
+                        "usage": {"input": 15, "output": 5, "totalTokens": 20},
+                    },
+                },
+                # Orphan parentId falls back to last seen model_change ("gpt-5.1").
+                {
+                    "type": "message",
+                    "id": "a-6",
+                    "parentId": "missing-node",
+                    "timestamp": "2026-12-20T10:08:00.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "usage": {"input": 7, "output": 3, "totalTokens": 10},
+                    },
+                },
+            ],
+        )
+
+        records, partial = pi_usage.parse_state(str(log))
+        self.assertEqual(0, partial)
+        self.assertEqual(6, len(records))
+
+        r0, r1, r2, r3, r4, r5 = records
+        for rec in records:
+            self.assertEqual(readers._RECORD_FIELDS, set(rec.keys()))
+            self.assertNotIn("cwd", rec)
+            self.assertEqual("pi", rec["source"])
+            self.assertEqual("pi-session-001", rec["session"])
+            self.assertTrue(readers._cached_billing_valid(rec["billing"], "pi"))
+
+        self.assertEqual("claude-sonnet-4.6", r0["model"])
+        self.assertEqual(380, r0["total"])
+        self.assertEqual([100, 50, 200, 30, 0], r0["billing"]["parts"])
+        self.assertFalse(r0["billing"]["uncertain"])
+        self.assertEqual(([100, 50, 200, 30, 0], False), readers.billing_view(r0))
+
+        self.assertEqual("gpt-5.1", r1["model"])
+        self.assertEqual(57, r1["total"])
+        self.assertEqual([40, 10, 5, 2, 0], r1["billing"]["parts"])
+
+        self.assertEqual("claude-sonnet-4.6", r2["model"])
+        self.assertEqual(25, r2["total"])
+        self.assertEqual("2026-12-20", r2["date"])
+
+        self.assertEqual("bedrock/anthropic.claude-sonnet-4.6", r3["model"])
+        self.assertEqual("claude-opus-4.6", r4["model"])
+        self.assertEqual("gpt-5.1", r5["model"])
+
+        serialized = json.dumps(records, ensure_ascii=False)
+        for canary in (
+            "SECRET_CWD_PATH",
+            "SECRET_USER_PROMPT",
+            "SECRET_THINKING",
+            "SECRET_ASSISTANT_PROSE",
+            "SECRET_TOOL_ARG",
+            "SECRET_BRANCH_B",
+        ):
+            self.assertNotIn(canary, serialized)
+
+    def test_malformed_lines_zero_negative_and_cyclic_parents(self):
+        log = _write_jsonl(
+            self.sessions_dir / "fallback-name.jsonl",
+            [
+                "",
+                "{corrupt json",
+                "[]",
+                "123",
+                # Cyclic parentIds must terminate cleanly and fall back to "unknown".
+                {"type": "message", "id": "c-1", "parentId": "c-2", "timestamp": "2026-12-20T12:00:00Z", "message": {"role": "user", "content": "hi"}},
+                {"type": "message", "id": "c-2", "parentId": "c-1", "timestamp": "2026-12-20T12:00:01Z", "message": {"role": "assistant", "usage": {"input": 10, "output": 2}}},
+                # Zero-token assistant entry -> skipped without incrementing partial.
+                {"type": "message", "id": "z-1", "timestamp": "2026-12-20T12:00:02Z", "message": {"role": "assistant", "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}}},
+                # Negative / bool / float / string tokens -> skipped & partial++.
+                {"type": "message", "id": "bad-neg", "timestamp": "2026-12-20T12:00:03Z", "message": {"role": "assistant", "usage": {"input": -1, "output": 5}}},
+                {"type": "message", "id": "bad-bool", "timestamp": "2026-12-20T12:00:04Z", "message": {"role": "assistant", "usage": {"input": True, "output": 5}}},
+                {"type": "message", "id": "bad-float", "timestamp": "2026-12-20T12:00:05Z", "message": {"role": "assistant", "usage": {"input": 1.5, "output": 5}}},
+                {"type": "message", "id": "bad-str", "timestamp": "2026-12-20T12:00:06Z", "message": {"role": "assistant", "usage": {"input": "10", "output": 5}}},
+                # Missing timestamp -> skipped & partial++ & MISSING_TIME_COUNT++.
+                {"type": "message", "id": "no-ts", "message": {"role": "assistant", "usage": {"input": 10, "output": 2}}},
+                # Invalid/zero/missing-ts entry must NOT shadow a later valid entry with the same id.
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:07Z", "message": {"role": "assistant", "usage": {"input": 0, "output": 0}}},
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:08Z", "message": {"role": "assistant", "usage": {"input": 8, "output": 4}}},
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:09Z", "message": {"role": "assistant", "usage": {"input": 99, "output": 99}}},
+            ],
+        )
+        before_missing = pi_usage.MISSING_TIME_COUNT
+        before_zero = pi_usage.ZERO_TOKEN_COUNT
+        records, partial = pi_usage.parse_state(str(log))
+        self.assertEqual(2, len(records))
+        self.assertEqual("fallback-name", records[0]["session"])
+        self.assertEqual("unknown", records[0]["model"])
+        self.assertEqual(12, records[0]["total"])
+        self.assertEqual(12, records[1]["total"])
+        # 3 corrupt lines + 4 invalid token entries + 1 missing ts = 8
+        self.assertEqual(8, partial)
+        self.assertEqual(before_missing + 1, pi_usage.MISSING_TIME_COUNT)
+        self.assertEqual(before_zero + 2, pi_usage.ZERO_TOKEN_COUNT)
+
+    def test_dual_timezone_date_bucketing(self):
+        # 2026-12-20T20:00:00Z -> 2026-12-20 in UTC, 2026-12-21 in Asia/Shanghai.
+        log = _write_jsonl(
+            self.sessions_dir / "tz.jsonl",
+            [
+                {
+                    "type": "message",
+                    "id": "tz-1",
+                    "timestamp": "2026-12-20T20:00:00Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "claude-sonnet-4.6",
+                        "usage": {"input": 10, "output": 5, "totalTokens": 15},
+                    },
+                }
+            ],
+        )
+        with mock.patch.object(config, "TZ", ZoneInfo("UTC")):
+            utc_recs = pi_usage.parse(str(log))
+        with mock.patch.object(config, "TZ", ZoneInfo("Asia/Shanghai")):
+            sh_recs = pi_usage.parse(str(log))
+        self.assertEqual("2026-12-20", utc_recs[0]["date"])
+        self.assertTrue(utc_recs[0]["ts"].endswith("+00:00"))
+        self.assertEqual("2026-12-21", sh_recs[0]["date"])
+        self.assertTrue(sh_recs[0]["ts"].endswith("+08:00"))
+
+    def test_read_all_cache_roundtrip_and_source_registry_metadata(self):
+        _write_jsonl(
+            self.sessions_dir / "--repo--" / "s1.jsonl",
+            [
+                {"type": "session", "id": "sess-cache", "timestamp": "2026-12-20T09:00:00Z"},
+                {
+                    "type": "message",
+                    "id": "m1",
+                    "timestamp": "2026-12-20T09:01:00Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gpt-5.1",
+                        "usage": {"input": 50, "output": 20, "cacheRead": 10, "cacheWrite": 5},
+                    },
+                },
+            ],
+        )
+        cold = readers.read_all(sources=["pi"], use_cache=True)
+        warm = readers.read_all(sources=["pi"], use_cache=True)
+        self.assertEqual(1, len(cold))
+        self.assertEqual(cold, warm)
+        self.assertEqual(85, cold[0]["total"])
+
+        meta = sources.BY_NAME["pi"]
+        self.assertEqual("Pi", meta.label)
+        self.assertEqual("Pi", meta.short_label)
+        self.assertTrue(meta.color.startswith("#"))
+        self.assertFalse(meta.quota_supported)
+        self.assertNotIn("pi", quota.DEFAULT_SOURCES)
+        self.assertEqual("Pi", card.SOURCE_LABELS["pi"])
+        self.assertEqual("Pi", line.SHORT_SOURCE_LABELS["pi"])
+        self.assertEqual("Pi", wrapped_cli._SOURCE_LABELS["pi"])
+        for shell in completion_cli.SHELLS:
+            self.assertIn("pi", completion_cli.generate(shell))
+
+    def test_doctor_discovers_pi_and_uses_compact_display_path(self):
+        fake_home = str(self.root / "fake-home")
+        fake_agent = str(Path(fake_home) / "custom-pi")
+        _write_jsonl(
+            Path(fake_agent) / "sessions" / "--proj--" / "doc.jsonl",
+            [
+                {
+                    "type": "session",
+                    "id": "doc-sess",
+                    "timestamp": "2026-12-20T12:00:00Z",
+                    "cwd": "/Users/secret/project",
+                },
+                {
+                    "type": "message",
+                    "id": "d1",
+                    "timestamp": "2026-12-20T12:00:05Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": "SECRET_DOCTOR_CONTENT",
+                        "model": "claude-sonnet-4.6",
+                        "usage": {"input": 100, "output": 20},
+                    },
+                },
+            ],
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": fake_home, "PI_CODING_AGENT_DIR": fake_agent},
+            clear=False,
+        ):
+            report = doctor.collect(sources=["pi"])
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                doctor.print_report(report)
+        text = buf.getvalue()
+        src_rows = {row["source"]: row for row in report["sources"]}
+        self.assertTrue(src_rows["pi"]["exists"])
+        self.assertEqual(1, src_rows["pi"]["files"])
+        self.assertEqual(1, src_rows["pi"]["readable"])
+        self.assertIn("~/custom-pi/sessions", text)
+        pi_lines = [
+            ln for ln in text.splitlines()
+            if ln.lstrip().startswith(("pi ", "Pi "))
+        ]
+        self.assertEqual(2, len(pi_lines), text)
+        for ln in pi_lines:
+            self.assertIn("~/custom-pi/sessions", ln)
+            self.assertNotIn("fake-home", ln)
+        self.assertNotIn("SECRET_DOCTOR_CONTENT", text)
+        self.assertNotIn("/Users/secret/project", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

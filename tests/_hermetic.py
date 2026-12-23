@@ -34,6 +34,10 @@ def install():
     config.CACHE_DIR = cache_dir
     config.CACHE_FILE = os.path.join(cache_dir, cache_name)
     config._TOKENS_TEST_CACHE_DIR = cache_dir
+    # Never read a developer's real ~/.pi/agent directory during tests.
+    pi_empty_dir = os.path.join(cache_dir, "pi-agent-empty")
+    os.environ.setdefault("PI_CODING_AGENT_DIR", pi_empty_dir)
+    config.PI_SESSIONS_DIR = os.path.join(pi_empty_dir, "sessions")
     atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
 
 

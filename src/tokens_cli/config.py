@@ -201,6 +201,31 @@ OPENCODE_DB = resolve_opencode_db(home=HOME)
 CLINE_DIRS = resolve_cline_dirs(home=HOME)
 
 
+def resolve_pi_agent_dir(env=None, home=None, platform=None):
+    """Effective ``pi`` agent directory: ``$PI_CODING_AGENT_DIR`` or ``~/.pi/agent``."""
+    env_map = _env(env)
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    override = env_map.get("PI_CODING_AGENT_DIR")
+    if isinstance(override, str) and override.strip():
+        return pathmod.normpath(override.strip())
+    return pathmod.normpath(pathmod.join(_home(home), ".pi", "agent"))
+
+
+def resolve_pi_sessions_dir(env=None, home=None, platform=None):
+    """Effective ``pi`` sessions directory: ``<agent_dir>/sessions``."""
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    return pathmod.normpath(pathmod.join(resolve_pi_agent_dir(env=env, home=home, platform=platform), "sessions"))
+
+
+PI_SESSIONS_DIR = resolve_pi_sessions_dir(home=HOME)
+
+
 def _cache_root():
     if sys.platform == "win32":
         return os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local"))
