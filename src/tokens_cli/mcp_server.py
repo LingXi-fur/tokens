@@ -251,7 +251,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                 },
                 "additionalProperties": False,
@@ -279,7 +279,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                     "timezone": {
                         "type": "string",
@@ -327,7 +327,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                     "timezone": {
                         "type": "string",

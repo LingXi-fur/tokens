@@ -640,6 +640,32 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         with self.assertRaises(readers.CorruptSourceFile):
             qwen_usage.parse_state(str(bad2))
 
+    def test_jsonl_invalid_entry_does_not_shadow_valid_request_id(self):
+        usage_file = self.tmp_dir / "usage" / "token-usage-2026-12.jsonl"
+        usage_file.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            json.dumps({
+                "requestId": "req-shadow-1",
+                "sessionId": "s-shadow",
+                "timestamp": "not-a-timestamp",
+                "model": "qwen3-coder-plus",
+                "usage": {"input_tokens": 500, "output_tokens": 100},
+            }),
+            json.dumps({
+                "requestId": "req-shadow-1",
+                "sessionId": "s-shadow",
+                "timestamp": "2026-12-20T10:00:00Z",
+                "model": "qwen3-coder-plus",
+                "usage": {"input_tokens": 500, "output_tokens": 100},
+            }),
+        ]
+        usage_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        records, partial = qwen_usage.parse_state(str(usage_file))
+        self.assertEqual(1, len(records))
+        self.assertEqual(1, partial)
+        self.assertEqual("qwen3-coder-plus", records[0]["model"])
+        self.assertEqual(600, records[0]["total"])
+
 
 if __name__ == "__main__":
     unittest.main()
