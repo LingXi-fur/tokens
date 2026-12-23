@@ -597,6 +597,16 @@ class PricingCatalogTests(unittest.TestCase):
                 "input_cost_per_token": 0.000006,
                 "output_cost_per_token": 0.000030,
             },
+            "vertex_ai/mistral-resold-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+            },
+            "vertex_ai/us/gemini-regional-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+            },
             "together_ai/deepseek-resold-x": {
                 "litellm_provider": "together_ai",
                 "input_cost_per_token": 0.000007,
@@ -665,6 +675,8 @@ class PricingCatalogTests(unittest.TestCase):
             ("azure/gpt-resold-x", "gpt-resold-x"),
             ("vertex_ai/llama-resold-x", "llama-resold-x"),
             ("vertex_ai/gpt-resold-x", "gpt-resold-x"),
+            ("vertex_ai/mistral-resold-x", "mistral-resold-x"),
+            ("vertex_ai/us/gemini-regional-x", "gemini-regional-x"),
             ("together_ai/deepseek-resold-x", "deepseek-resold-x"),
         ):
             with self.subTest(reseller=prefixed):

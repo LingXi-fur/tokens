@@ -6082,7 +6082,7 @@ function pricingFormatStateText(){
     const rem=pricingRemainingUnpricedCount();
     if(n===0){
       return rem>0
-        ?costT('公开价目表已更新（暂无当前待定价模型，可点「设置单价」手动填写）','Catalog updated (no public rates for remaining models yet — set manually in Set Prices)')
+        ?costT('公开价目表已更新（暂未收录剩余待定价模型，可点「设置单价」手动填写）','Catalog updated (no public rates for remaining models yet — set manually in Set Prices)')
         :costT('公开价目表已更新，当前所有模型均已有单价','Catalog updated — all current models are priced');
     }
     const base=n!=null
