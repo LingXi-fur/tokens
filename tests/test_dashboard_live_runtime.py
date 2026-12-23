@@ -1315,6 +1315,9 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         page.locator('#range-presets [data-range="today"]').click()
         page.wait_for_function("()=>state.range==='today'&&rangeInfo().since==='2026-07-02'")
         page.evaluate("document.getElementById('daily-table-details').open=true")
+        page.wait_for_function(
+            "()=>document.getElementById('daily-tbody').innerText.includes('2026-07-02')"
+        )
         self.assertIn("2026-07-02", page.locator("#daily-tbody").inner_text())
         self.assertNotIn("2026-07-01", page.locator("#daily-tbody").inner_text())
         models_before = page.evaluate("[...state.models]")

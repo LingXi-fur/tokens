@@ -10,17 +10,21 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "setup", "pricing", "digest", "top", "export", "card"]
+            "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
+            "diff"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
+    "budget_cli": ".budget_cli",
     "card": ".card",
     "config": ".config",
     "demo": ".demo",
+    "diff_cli": ".diff_cli",
     "digest": ".digest",
     "doctor": ".doctor",
     "export_cli": ".export_cli",
     "live_dashboard": ".live_dashboard",
+    "mcp_server": ".mcp_server",
     "outcomes": ".outcomes",
     "pricing_catalog": ".pricing_catalog",
     "quota": ".quota",
@@ -40,6 +44,7 @@ _VALUE_FLAGS = frozenset({
     "--limit",
     "--kind",
     "--theme",
+    "--period",
 })
 
 # Bad CLI input must be one localized line on stderr with exit code 2, never
@@ -64,6 +69,8 @@ _CLI_TEXT = {
         "expected_timezone": "an IANA zone name such as Europe/Berlin",
         "expected_integer": "an integer >= 1",
         "expected_number": "a number >= 1",
+        "expected_positive_usd": "a finite positive USD amount",
+        "expected_warn_pct": "an integer between 1 and 100",
         "expected_port": "an integer between {low} and 65535",
         "since_after_until": "--since must not be after --until ({since} > {until})",
         "req_models": "--models requires doctor mode",
@@ -98,6 +105,8 @@ _CLI_TEXT = {
         "expected_timezone": "IANA 时区名称，例如 Europe/Berlin",
         "expected_integer": ">= 1 的整数",
         "expected_number": ">= 1 的数字",
+        "expected_positive_usd": "有限的正数美元金额",
+        "expected_warn_pct": "1 到 100 之间的整数",
         "expected_port": "{low} 到 65535 之间的整数",
         "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
         "req_models": "--models 只能用于 doctor 模式",
@@ -136,6 +145,8 @@ _INVALID_CHOICE_RE = re.compile(r"^invalid choice: (.+) \(choose from (.+)\)$")
 _TYPE_PATTERNS = (
     (re.compile(r"^expected an integer >= 1 \(got (.+)\)$"), "expected_integer", {}),
     (re.compile(r"^expected a number >= 1 \(got (.+)\)$"), "expected_number", {}),
+    (re.compile(r"^expected a finite positive USD amount \(got (.+)\)$"), "expected_positive_usd", {}),
+    (re.compile(r"^expected an integer between 1 and 100 \(got (.+)\)$"), "expected_warn_pct", {}),
     (re.compile(r"^expected an integer between 0 and 65535 \(got (.+)\)$"), "expected_port", {"low": "0"}),
     (re.compile(r"^expected an integer between 1 and 65535 \(got (.+)\)$"), "expected_port", {"low": "1"}),
     (re.compile(r"^expected a date in YYYY-MM-DD format \(got (.+)\)$"), "expected_iso_date", {}),
@@ -332,6 +343,21 @@ def _is_pricing_argv(raw_argv):
     return _first_positional(raw_argv) == "pricing"
 
 
+def _is_budget_argv(raw_argv):
+    """Return True when argv invokes the `tokens budget` subcommand."""
+    return _first_positional(raw_argv) == "budget"
+
+
+def _is_mcp_argv(raw_argv):
+    """Return True when argv invokes the `tokens mcp` subcommand."""
+    return _first_positional(raw_argv) == "mcp"
+
+
+def _is_diff_argv(raw_argv):
+    """Return True when argv invokes the `tokens diff` subcommand."""
+    return _first_positional(raw_argv) == "diff"
+
+
 def compute_window(mode, now, days, weeks, months):
     _ensure_cli_imports()
     if mode == "day":
@@ -398,7 +424,7 @@ _HELP_TEXT = {
         "no_bom": "with export --csv, omit the UTF-8 BOM",
         "theme": "with card, visual theme: dark or light (default: dark)",
         "demo": "with card, use synthetic demo data without reading local AI CLI logs",
-        "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
+        "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}",
         "day": "with digest, report only today",
         "copy": "with digest, copy the Markdown to the clipboard",
         "interval": "live Dashboard check interval in seconds (default: 300)",
@@ -463,7 +489,7 @@ _HELP_TEXT = {
         "no_bom": "与 export --csv 联用：不写 UTF-8 BOM",
         "theme": "与 card 联用：视觉主题 dark 或 light（默认 dark）",
         "demo": "与 card 联用：使用合成演示数据，不读取本机 AI CLI 日志",
-        "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota}",
+        "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}",
         "day": "与 digest 联用：只统计今天",
         "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
         "interval": "实时 Dashboard 检查间隔秒数（默认 300）",
@@ -1070,6 +1096,15 @@ def main(argv=None):
     if _is_pricing_argv(raw_argv):
         pricing_module = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
         return pricing_module.run_cli(raw_argv)
+    if _is_budget_argv(raw_argv):
+        budget_module = globals().get("budget_cli") or __getattr__("budget_cli")
+        return budget_module.run_cli(raw_argv)
+    if _is_mcp_argv(raw_argv):
+        mcp_module = globals().get("mcp_server") or __getattr__("mcp_server")
+        return mcp_module.run_cli(raw_argv)
+    if _is_diff_argv(raw_argv):
+        diff_module = globals().get("diff_cli") or __getattr__("diff_cli")
+        return diff_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1107,6 +1142,12 @@ def main(argv=None):
         return setup_cli.run_cli(raw_argv)
     if args.range == "pricing":
         return pricing_catalog.run_cli(raw_argv)
+    if args.range == "budget":
+        return budget_cli.run_cli(raw_argv)
+    if args.range == "mcp":
+        return mcp_server.run_cli(raw_argv)
+    if args.range == "diff":
+        return diff_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(

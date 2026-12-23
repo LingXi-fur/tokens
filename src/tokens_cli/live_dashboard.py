@@ -560,6 +560,7 @@ class LiveDashboard:
                 if self._wire is wire:
                     self._line_cache = (wire, summary)
             result = dict(summary)
+        result["budget"] = line_module.compute_line_budget(result)
         if session_id is not None:
             valid_sid = line_module.validate_session_id(session_id)
             entry = (
@@ -608,6 +609,7 @@ class LiveDashboard:
                 return {
                     "ok": False,
                     "error": res.get("error") or "fetch_failed",
+                    "errors": dict(res.get("errors") or {}),
                     "message": res.get("message") or "Could not fetch public pricing catalog.",
                 }
             self._pricing_last_refresh_at = time.monotonic()

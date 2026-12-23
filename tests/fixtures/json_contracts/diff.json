@@ -1,0 +1,122 @@
+{
+  "schema": "integer",
+  "period": "string",
+  "days": "integer",
+  "timezone": "string",
+  "anonymized": "boolean",
+  "sources_filter": [
+    "string"
+  ],
+  "windows": {
+    "current": {
+      "since": "string",
+      "until": "string"
+    },
+    "previous": {
+      "since": "string",
+      "until": "string"
+    }
+  },
+  "metrics": {
+    "total_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "input_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "output_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "cache_read_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "cache_write_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "reasoning_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "requests": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "cost_usd": {
+      "current": "number",
+      "previous": "number",
+      "delta": "number",
+      "delta_pct": "number|null"
+    },
+    "unpriced_tokens": {
+      "current": "integer",
+      "previous": "integer",
+      "delta": "integer",
+      "delta_pct": "number|null"
+    },
+    "cache_hit_rate": {
+      "current": "number|null",
+      "previous": "number|null",
+      "delta": "number|null",
+      "delta_pct": "number|null"
+    }
+  },
+  "sources": [
+    {
+      "source": "string",
+      "label": "string",
+      "current_tokens": "integer",
+      "previous_tokens": "integer",
+      "delta_tokens": "integer",
+      "delta_tokens_pct": "number|null",
+      "current_cost_usd": "number",
+      "previous_cost_usd": "number",
+      "delta_cost_usd": "number",
+      "delta_cost_pct": "number|null",
+      "current_unpriced_tokens": "integer",
+      "previous_unpriced_tokens": "integer",
+      "current_requests": "integer",
+      "previous_requests": "integer",
+      "current_cache_hit_rate": "number|null",
+      "previous_cache_hit_rate": "number|null"
+    }
+  ],
+  "models": [
+    {
+      "model": "string",
+      "label": "string",
+      "current_tokens": "integer",
+      "previous_tokens": "integer",
+      "delta_tokens": "integer",
+      "delta_tokens_pct": "number|null",
+      "current_cost_usd": "number",
+      "previous_cost_usd": "number",
+      "delta_cost_usd": "number",
+      "delta_cost_pct": "number|null",
+      "current_unpriced_tokens": "integer",
+      "previous_unpriced_tokens": "integer",
+      "current_requests": "integer",
+      "previous_requests": "integer",
+      "current_cache_hit_rate": "number|null",
+      "previous_cache_hit_rate": "number|null"
+    }
+  ]
+}

@@ -148,12 +148,15 @@ class ResolverTests(_PathCase):
                         GEMINI_TMP=gemini,
                         OPENCODE_DB=opencode,
                     ), mock.patch.dict(
-                        os.environ, {"TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag")}
+                        os.environ, {
+                            "TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag"),
+                            "TOKENS_CLINE_DIR": os.path.join(tmp, "no-cline"),
+                        }
                     ):
                         detected, skipped = sources.detect()
                         self.assertEqual([], detected)
                         self.assertEqual(
-                            {"claude", "gemini", "codex", "opencode", "antigravity"},
+                            {"claude", "gemini", "codex", "opencode", "antigravity", "cline"},
                             {row["name"] for row in skipped},
                         )
                         self.assertEqual([], readers.claude_files())

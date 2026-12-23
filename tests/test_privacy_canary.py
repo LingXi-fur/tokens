@@ -71,7 +71,7 @@ from tokens_cli import (  # noqa: E402
 
 CANARY = "CANARY-7f3a9c-正文不许出现"
 CLAUDE_TITLE_CANARY = "CANARY-TITLE-7f3a9c-首行正文"
-ALL_SOURCES = ("claude", "codex", "gemini", "opencode", "antigravity")
+ALL_SOURCES = ("claude", "codex", "gemini", "opencode", "antigravity", "cline")
 CLAUDE_SID = "claude-canary-session-001"
 GIT_EMAIL = "synthetic-canary@example.com"
 GIT_NAME = "Synthetic Canary"
@@ -847,6 +847,59 @@ def _write_antigravity_dbs(
     return [conv_db, summary_db]
 
 
+def _write_cline_logs(home: Path, epoch_ms: int) -> list[Path]:
+    """Create synthetic Cline ui_messages.json and api_conversation_history.json."""
+    task_dir = (
+        home
+        / ".config"
+        / "Code"
+        / "User"
+        / "globalStorage"
+        / "saoudrizwan.claude-dev"
+        / "tasks"
+        / "cline-canary-task-001"
+    )
+    task_dir.mkdir(parents=True, exist_ok=True)
+    ui_messages = task_dir / "ui_messages.json"
+    history = task_dir / "api_conversation_history.json"
+    messages = [
+        {
+            "ts": epoch_ms,
+            "type": "say",
+            "say": "text",
+            "text": f"Cline用户消息 {CANARY}",
+        },
+        {
+            "ts": epoch_ms + 1000,
+            "type": "say",
+            "say": "api_req_started",
+            "text": json.dumps(
+                {
+                    "request": f"Cline请求正文 {CANARY}",
+                    "tokensIn": 180,
+                    "tokensOut": 60,
+                    "cacheWrites": 20,
+                    "cacheReads": 40,
+                    "model": "claude-sonnet-4.6",
+                },
+                ensure_ascii=False,
+            ),
+        },
+        {
+            "ts": epoch_ms + 2000,
+            "type": "say",
+            "say": "text",
+            "text": f"Cline助手回复 {CANARY}",
+        },
+    ]
+    ui_messages.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    history.write_text(
+        json.dumps([{"role": "user", "content": f"Cline历史正文 {CANARY}"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return [ui_messages, history]
+
+
 # ---------- Node.js Cost CSV runner (browser-free) ----------
 
 def _generate_cost_csv_via_node(payload: dict) -> str:
@@ -968,9 +1021,19 @@ class PrivacyCanaryTests(unittest.TestCase):
             _write_gemini_logs(self.fake_home, self.proj_dir, self.proj_file, self.ts_iso),
             _write_opencode_db(self.fake_home, self.proj_dir, self.proj_file, self.epoch_ms),
             _write_antigravity_dbs(self.fake_home, self.proj_file, self.epoch),
+            _write_cline_logs(self.fake_home, self.epoch_ms),
         ):
             self.input_files.update(path.resolve() for path in created)
 
+        cline_tasks_dir = (
+            self.fake_home
+            / ".config"
+            / "Code"
+            / "User"
+            / "globalStorage"
+            / "saoudrizwan.claude-dev"
+            / "tasks"
+        )
         env_patch = mock.patch.dict(
             os.environ,
             {
@@ -981,6 +1044,7 @@ class PrivacyCanaryTests(unittest.TestCase):
                 "TOKENS_ANTIGRAVITY_DIR": str(
                     self.fake_home / ".gemini" / "antigravity" / "conversations"
                 ),
+                "TOKENS_CLINE_DIR": str(cline_tasks_dir),
                 "TOKENS_PROJECT_ROOTS": "",
                 "TOKENS_ATB_REPOS": "",
             },
@@ -994,6 +1058,7 @@ class PrivacyCanaryTests(unittest.TestCase):
             CODEX_SESSIONS=str(self.fake_home / ".codex" / "sessions"),
             CODEX_ARCHIVED_SESSIONS=str(self.fake_home / ".codex" / "archived_sessions"),
             OPENCODE_DB=str(self.fake_home / ".local" / "share" / "opencode" / "opencode.db"),
+            CLINE_DIRS=(str(cline_tasks_dir),),
             CACHE_DIR=str(self.cache_dir),
             CACHE_FILE=str(self.cache_dir / "records-v8.json"),
             OUT_DIR=str(self.out_dir),

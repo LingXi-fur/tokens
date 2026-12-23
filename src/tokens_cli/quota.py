@@ -53,13 +53,14 @@ ANTIGRAVITY_CLI_CACHE_TTL = 300.0
 ANTIGRAVITY_CACHE_NAME = "antigravity-quota-v1.json"
 ANTIGRAVITY_CACHE_SCHEMA = 1
 
-_SOURCE_ORDER = ("claude", "codex", "antigravity", "gemini", "opencode")
+_SOURCE_ORDER = ("claude", "codex", "antigravity", "gemini", "opencode", "cline")
 _SOURCE_LABELS = {
     "claude": "Claude Code",
     "codex": "Codex",
     "antigravity": "Antigravity",
     "gemini": "Gemini CLI",
     "opencode": "OpenCode",
+    "cline": "Cline",
 }
 
 
@@ -1245,6 +1246,16 @@ def summarize_gemini():
     }
 
 
+def summarize_cline():
+    return {
+        "kind": "none",
+        "available": False,
+        "reason": "no_local_quota_signal",
+        "windows": [],
+        "events": [],
+    }
+
+
 # ---------- unified entries ----------
 
 def _entry(source, *, group=None, window=None, window_minutes=None,
@@ -1397,6 +1408,15 @@ def build_entries(report, now):
                 reason=gem.get("reason") or "no_local_quota_signal",
             ))
 
+        elif source == "cline":
+            cline = report.get("cline") or {}
+            entries.append(_entry(
+                "cline",
+                signal="none",
+                status="unavailable",
+                reason=cline.get("reason") or "no_local_quota_signal",
+            ))
+
         elif source == "opencode":
             oc = report.get("opencode") or {}
             oc_events = oc.get("events") or []
@@ -1488,6 +1508,11 @@ def summarize_sources(sources, scan, records, now):
         **summarize_gemini(),
     }
 
+    cline_block = {
+        "selected": "cline" in selected,
+        **summarize_cline(),
+    }
+
     report = {
         "generated_at": now.isoformat(),
         "timezone": config.timezone_name(),
@@ -1498,6 +1523,7 @@ def summarize_sources(sources, scan, records, now):
         "antigravity": antigravity_block,
         "gemini": gemini_block,
         "opencode": opencode_block,
+        "cline": cline_block,
         "parsed_files": scan.get("parsed_files", 0),
     }
     report["entries"] = build_entries(report, now)
@@ -1695,6 +1721,7 @@ _TEXT = {
         "antigravity_none_cli_unavailable": "Antigravity: no local quota signal (`agy usage` returned no quota data)",
         "antigravity_none_generic": "Antigravity: no local quota signal (Antigravity Desktop writes no local quota file)",
         "gemini_none": "Gemini CLI: no local quota signal (Gemini CLI queries daily quota in memory only; nothing is written to disk)",
+        "cline_none": "Cline: no local quota signal (Cline and Roo Code store no subscription quota snapshots locally)",
         "opencode_events": "OpenCode (limit events only; quota depends on upstream provider)",
         "opencode_none": "OpenCode: no local quota signal (quota depends on upstream provider; no local percentage or recent 429 events)",
         "unsupported": "{source}: no local quota signal",
@@ -1756,6 +1783,7 @@ _TEXT = {
         "antigravity_none_cli_unavailable": "Antigravity：该工具没有本地额度信号（`agy usage` 未返回额度数据）",
         "antigravity_none_generic": "Antigravity：该工具没有本地额度信号（Antigravity 桌面版不落盘额度文件）",
         "gemini_none": "Gemini CLI：该工具没有本地额度信号（Gemini CLI 仅在交互会话内存查询每日额度，不写入本地文件）",
+        "cline_none": "Cline：该工具没有本地额度信号（Cline / Roo Code 不在本地保存订阅额度快照）",
         "opencode_events": "OpenCode（仅撞限事件，无官方百分比；额度取决于所用服务商）",
         "opencode_none": "OpenCode：该工具没有本地额度信号（额度取决于所用服务商，本地无额度百分比或近期 429 撞限记录）",
         "unsupported": "{source}：该工具没有本地额度信号",
@@ -2035,6 +2063,11 @@ def _print_gemini(text):
     print(text["gemini_none"])
 
 
+def _print_cline(text):
+    print()
+    print(text["cline_none"])
+
+
 def _print_opencode(report, text, now):
     oc = report.get("opencode") or {}
     print()
@@ -2076,6 +2109,10 @@ def print_report(report, lang="en"):
         _print_gemini(text)
     if (report.get("opencode") or {}).get("selected"):
         _print_opencode(report, text, now)
+    if (report.get("cline") or {}).get("selected"):
+        _print_cline(text)
     for source in report.get("unsupported", []):
+        if source == "cline" and (report.get("cline") or {}).get("selected"):
+            continue
         print()
         print(text["unsupported"].format(source=source.title()))

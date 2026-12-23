@@ -208,6 +208,68 @@ return {
         self.assertIsNone(out["alreadyCatalog"])
         self.assertIsNone(out["unknown"])
 
+    def test_pricing_state_text_and_snapshot_timeout(self):
+        dash_js = ROOT / "src" / "tokens_cli" / "dashboard_assets" / "dashboard.js"
+        source = dash_js.read_text(encoding="utf-8")
+        # Raised snapshot refresh timeout avoids spurious snapshot_failed on large real datasets.
+        self.assertIn("setTimeout(()=>active.abort(),20000)", source)
+        start = source.index("function pricingRemainingUnpricedCount(){")
+        end = source.index("function pricingCatalogBadgeHtml(")
+        snippet = source[start:end]
+        js_expr = f"""
+const fs = require('fs');
+const vm = require('vm');
+let lang = 'zh';
+let pendingCount = 3;
+const sandbox = {{
+  costT: (zh, en) => (lang === 'zh' ? zh : en),
+  costPrices: {{}},
+  DATA: {{ cost: {{}} }},
+  costView: () => ({{ pendingCount }}),
+  pricingPendingSnapshot: null,
+  pricingRefreshState: {{ kind: 'idle', matchedCount: null, errorCode: null, errorDetail: null }},
+}};
+vm.runInNewContext({json.dumps(snippet)}, sandbox, {{ filename: 'pricing_state.js' }});
+const check = (l, st, rem) => {{
+  lang = l;
+  pendingCount = rem;
+  Object.assign(sandbox.pricingRefreshState, st);
+  return sandbox.pricingFormatStateText();
+}};
+const out = {{
+  zhZeroPending: check('zh', {{ kind: 'ok', matchedCount: 0, errorCode: null, errorDetail: null }}, 3),
+  enZeroPending: check('en', {{ kind: 'ok', matchedCount: 0, errorCode: null, errorDetail: null }}, 3),
+  zhZeroAllPriced: check('zh', {{ kind: 'ok', matchedCount: 0, errorCode: null, errorDetail: null }}, 0),
+  enZeroAllPriced: check('en', {{ kind: 'ok', matchedCount: 0, errorCode: null, errorDetail: null }}, 0),
+  zhMatchedPending: check('zh', {{ kind: 'ok', matchedCount: 1, errorCode: null, errorDetail: null }}, 3),
+  enMatchedPending: check('en', {{ kind: 'ok', matchedCount: 1, errorCode: null, errorDetail: null }}, 3),
+  zhMatchedDone: check('zh', {{ kind: 'ok', matchedCount: 1, errorCode: null, errorDetail: null }}, 0),
+  enMatchedDone: check('en', {{ kind: 'ok', matchedCount: 1, errorCode: null, errorDetail: null }}, 0),
+  zhTimeout: check('zh', {{ kind: 'error', matchedCount: null, errorCode: 'fetch_failed', errorDetail: 'timeout' }}, 3),
+  enTimeout: check('en', {{ kind: 'error', matchedCount: null, errorCode: 'fetch_failed', errorDetail: 'timeout' }}, 3),
+  zhGenericErr: check('zh', {{ kind: 'error', matchedCount: null, errorCode: 'fetch_failed', errorDetail: null }}, 3),
+}};
+process.stdout.write(JSON.stringify(out));
+"""
+        proc = _node.run_node(js_expr, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+        out = json.loads(proc.stdout)
+        self.assertIn("公开价目表已更新", out["zhZeroPending"])
+        self.assertIn("设置单价", out["zhZeroPending"])
+        self.assertIn("Set Prices", out["enZeroPending"])
+        self.assertIn("均已有单价", out["zhZeroAllPriced"])
+        self.assertIn("all current models are priced", out["enZeroAllPriced"])
+        self.assertIn("命中 1 个模型", out["zhMatchedPending"])
+        self.assertIn("仍有 3 个模型未收录公开价", out["zhMatchedPending"])
+        self.assertIn("1 matched", out["enMatchedPending"])
+        self.assertIn("3 still not in public catalog", out["enMatchedPending"])
+        self.assertNotIn("仍有", out["zhMatchedDone"])
+        self.assertNotIn("still not in public catalog", out["enMatchedDone"])
+        self.assertIn("超时", out["zhTimeout"])
+        self.assertIn("拉取失败", out["zhTimeout"])
+        self.assertIn("timeout", out["enTimeout"])
+        self.assertNotIn("超时", out["zhGenericErr"])
+
 
 def _build_records():
     today = date(2026, 12, 22)

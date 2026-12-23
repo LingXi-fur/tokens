@@ -1,0 +1,1008 @@
+"""Zero-dependency local read-only MCP server (JSON-RPC 2.0 over stdio).
+
+Hard guarantees:
+- Pure Python standard library plus lazy-imported internal ``tokens_cli`` modules.
+- Strictly read-only: never writes configs, caches, or user files.
+- Zero network: never calls HTTP endpoints or live quota CLI probes.
+- Privacy-first: returns only aggregated numeric, model, source, quota, and
+  catalog metadata; never conversation text, prompt text, raw session IDs,
+  project paths, or local cache paths.
+"""
+from __future__ import annotations
+
+import base64
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sys
+
+from . import __version__, lang as lang_module
+
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "ai-cli-tokens"
+JSONRPC_VERSION = "2.0"
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+VALID_PERIODS = ("day", "week", "month", "all")
+VALID_CLIENTS = ("claude", "cursor", "generic")
+MAX_TOP_MODELS = 15
+DEFAULT_DAYS = 7
+MIN_DAYS = 1
+MAX_DAYS = 90
+MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+
+_CONTENT_LENGTH_RE = re.compile(rb"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
+_VALUE_FLAGS_BEFORE_MCP = frozenset({
+    "--since", "--until", "--days", "--weeks", "--months", "--source",
+    "--output", "--timezone", "--lang", "--interval", "--port", "--format",
+    "--limit", "--kind", "--theme",
+})
+
+_HELP_TEXT = {
+    "en": {
+        "description": (
+            "Run a zero-dependency, strictly read-only, zero-network MCP server "
+            "over stdio (JSON-RPC 2.0) exposing aggregated token usage, daily "
+            "trends, cached quota status, and local pricing catalog metadata."
+        ),
+        "print_config": "print a ready-to-paste MCP client JSON snippet and exit (no file writes)",
+        "client": "target client format for --print-config: claude, cursor, or generic (default: generic)",
+        "lang": "help output language (en or zh)",
+        "help": "show this help message and exit",
+        "ex": (
+            "Examples:\n"
+            "  tokens mcp\n"
+            "  tokens mcp --print-config --client claude\n"
+            "  tokens mcp --print-config --client cursor"
+        ),
+    },
+    "zh": {
+        "description": (
+            "启动零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），"
+            "仅暴露聚合 token 用量、每日趋势、本地缓存额度与本地价目表元数据。"
+        ),
+        "print_config": "打印可直接粘贴的 MCP 客户端 JSON 配置片段并退出（不写任何文件）",
+        "client": "--print-config 的目标客户端：claude、cursor 或 generic（默认：generic）",
+        "lang": "帮助输出语言（en 或 zh）",
+        "help": "显示此帮助信息并退出",
+        "ex": (
+            "示例：\n"
+            "  tokens mcp\n"
+            "  tokens mcp --print-config --client claude\n"
+            "  tokens mcp --print-config --client cursor"
+        ),
+    },
+}
+
+
+class ToolArgumentError(ValueError):
+    """Raised when a tool call passes invalid arguments."""
+
+
+class _ModelAliases:
+    """Call-scoped keyed HMAC aliases for anonymizing model names."""
+
+    def __init__(self):
+        self._key = secrets.token_bytes(32)
+        self._cache = {}
+        self._used = set()
+
+    def get(self, name):
+        value = str(name) if name else "unknown"
+        existing = self._cache.get(value)
+        if existing is not None:
+            return existing
+        digest = hmac.new(
+            self._key,
+            f"tokens/model/v1\0{value}".encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        token = base64.b32encode(digest).decode("ascii").rstrip("=")
+        length = 10
+        while True:
+            alias = f"Model-{token[:length]}"
+            if alias not in self._used:
+                break
+            length += 2
+        self._used.add(alias)
+        self._cache[value] = alias
+        return alias
+
+
+def _help(lang, key):
+    return _HELP_TEXT["zh" if lang == "zh" else "en"][key]
+
+
+def build_client_config(client="generic"):
+    """Return a ready-to-paste MCP client configuration dictionary."""
+    if client not in VALID_CLIENTS:
+        choices = ", ".join(VALID_CLIENTS)
+        raise ValueError(f"invalid client {client!r}; choose from {choices}")
+    return {
+        "mcpServers": {
+            "tokens": {
+                "command": "tokens",
+                "args": ["mcp"],
+            }
+        }
+    }
+
+
+def _tool_definitions():
+    return [
+        {
+            "name": "tokens_usage_summary",
+            "description": (
+                "Return aggregated local token usage and estimated reference USD cost "
+                "for a period (day, week, month, or all), optionally filtered by source. "
+                "Read-only, zero network, never returns conversation text or file paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "period": {
+                        "type": "string",
+                        "enum": list(VALID_PERIODS),
+                        "default": "week",
+                        "description": (
+                            "Window in the local timezone: day (today), week (last 7 days), "
+                            "month (last 30 days), or all (all available history)."
+                        ),
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                    },
+                    "anonymize": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Pseudonymize model identifiers in the returned summary.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_daily_usage",
+            "description": (
+                "Return consecutive daily token and estimated cost buckets (1..90 days, "
+                "default 7), optionally filtered by source. Read-only, zero network."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "minimum": MIN_DAYS,
+                        "maximum": MAX_DAYS,
+                        "default": DEFAULT_DAYS,
+                        "description": "Number of days to include ending today (1..90).",
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_quota_status",
+            "description": (
+                "Return strictly read-only local cached subscription quota snapshots, "
+                "reset times, and freshness per source (never hits network or spawns CLI probes)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_pricing_status",
+            "description": (
+                "Return read-only local pricing catalog metadata (cache presence, update time, "
+                "cached model count, bundled official model count). Zero network, no file paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def _safe_nonneg_int(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _round_cost(value):
+    return round(float(value), 6)
+
+
+def _check_unexpected_keys(args, allowed):
+    extra = sorted(set(args.keys()) - set(allowed))
+    if extra:
+        raise ToolArgumentError(f"unexpected argument(s): {', '.join(extra)}")
+
+
+def _validate_source(value, source_registry):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ToolArgumentError("source must be a non-empty string")
+    name = value.strip()
+    if name not in source_registry.NAMES:
+        choices = ", ".join(sorted(source_registry.NAMES))
+        raise ToolArgumentError(f"unknown source {name!r}; choose from {choices}")
+    return name
+
+
+def _resolve_sources(source_filter, source_registry):
+    if source_filter is not None:
+        return [source_filter]
+    detected, _skipped = source_registry.detect()
+    return [src.name for src in detected]
+
+
+def _record_day(record, local_dt_fn):
+    ts = record.get("ts")
+    if ts:
+        dt = local_dt_fn(ts)
+        if dt is not None:
+            return dt.date().isoformat()
+    raw_date = record.get("date")
+    if isinstance(raw_date, str) and len(raw_date) == 10:
+        return raw_date
+    return None
+
+
+def _period_bounds(period, today):
+    if period == "day":
+        day_str = today.isoformat()
+        return day_str, day_str
+    if period == "week":
+        return (today - timedelta(days=6)).isoformat(), today.isoformat()
+    if period == "month":
+        return (today - timedelta(days=29)).isoformat(), today.isoformat()
+    return None, None
+
+
+def _extract_reasoning(record, parts, uncertain):
+    if not uncertain and parts[4]:
+        return _safe_nonneg_int(parts[4])
+    for key in ("reasoning", "thoughts"):
+        val = _safe_nonneg_int(record.get(key))
+        if val:
+            return val
+    billing = record.get("billing")
+    if isinstance(billing, dict):
+        raw = billing.get("raw")
+        if isinstance(raw, dict):
+            for key in ("reasoning", "thoughts"):
+                val = _safe_nonneg_int(raw.get(key))
+                if val:
+                    return val
+    return 0
+
+
+def _record_cost_and_parts(record, rates_table, outcomes_mod, readers_mod):
+    parts, rates = outcomes_mod._model_rates(record, rates_table)
+    if parts is None:
+        view_parts, uncertain = readers_mod.billing_view(record)
+        return None, _extract_reasoning(record, view_parts, uncertain)
+    million = Decimal(1_000_000)
+    amount = sum(
+        (Decimal(part) * rate for part, rate in zip(parts, rates)
+         if rate is not None and part),
+        Decimal(0),
+    ) / million
+    return amount, _extract_reasoning(record, parts, False)
+
+
+def _read_records_readonly(selected_sources, readers_mod):
+    if not selected_sources:
+        return []
+    return readers_mod.read_all(sources=selected_sources, use_cache=False)
+
+
+def _tool_usage_summary(arguments, *, now=None):
+    from . import config, outcomes, readers, sources as source_registry, top
+
+    _check_unexpected_keys(arguments, ("period", "source", "anonymize"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        choices = ", ".join(VALID_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    anonymize = arguments.get("anonymize", False)
+    if not isinstance(anonymize, bool):
+        raise ToolArgumentError("anonymize must be a boolean")
+
+    today = (now or datetime.now(config.TZ)).astimezone(config.TZ).date()
+    since, until = _period_bounds(period, today)
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+    rates_table = outcomes._reference_rates()
+
+    since_guard = (
+        (date.fromisoformat(since) - timedelta(days=1)).isoformat()
+        if since else None
+    )
+    until_guard = (
+        (date.fromisoformat(until) + timedelta(days=1)).isoformat()
+        if until else None
+    )
+
+    totals = {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "total": 0,
+    }
+    total_cost = Decimal(0)
+    requests = 0
+    priced_tokens = 0
+    unpriced_tokens = 0
+    priced_models = set()
+    unpriced_models = set()
+    by_source = defaultdict(lambda: {
+        "requests": 0,
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "total": 0,
+        "cost": Decimal(0),
+    })
+    by_model = defaultdict(lambda: {
+        "requests": 0,
+        "total": 0,
+        "cost": Decimal(0),
+        "priced": False,
+    })
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_date = record.get("date")
+        if isinstance(raw_date, str) and len(raw_date) == 10:
+            if since_guard and raw_date < since_guard:
+                continue
+            if until_guard and raw_date > until_guard:
+                continue
+        rec_day = _record_day(record, top._local_dt)
+        if since and (rec_day is None or rec_day < since):
+            continue
+        if until and (rec_day is None or rec_day > until):
+            continue
+
+        src = record.get("source")
+        if not isinstance(src, str) or not src:
+            src = "unknown"
+        if source_filter is not None and src != source_filter:
+            continue
+        model = record.get("model")
+        model_name = model if isinstance(model, str) and model else "unknown"
+
+        inp = _safe_nonneg_int(record.get("input"))
+        out = _safe_nonneg_int(record.get("output"))
+        cread = _safe_nonneg_int(record.get("cache_read"))
+        cwrite = _safe_nonneg_int(record.get("cache_write"))
+        total = _safe_nonneg_int(record.get("total"))
+        cost, reasoning = _record_cost_and_parts(record, rates_table, outcomes, readers)
+
+        requests += 1
+        totals["input"] += inp
+        totals["output"] += out
+        totals["cache_read"] += cread
+        totals["cache_write"] += cwrite
+        totals["reasoning"] += reasoning
+        totals["total"] += total
+
+        sb = by_source[src]
+        sb["requests"] += 1
+        sb["input"] += inp
+        sb["output"] += out
+        sb["cache_read"] += cread
+        sb["cache_write"] += cwrite
+        sb["reasoning"] += reasoning
+        sb["total"] += total
+
+        mb = by_model[model_name]
+        mb["requests"] += 1
+        mb["total"] += total
+
+        if cost is not None:
+            total_cost += cost
+            sb["cost"] += cost
+            mb["cost"] += cost
+            mb["priced"] = True
+            priced_tokens += total
+            priced_models.add(model_name)
+        else:
+            unpriced_tokens += total
+            unpriced_models.add(model_name)
+
+    # A model with at least one priced record counts as priced; only models
+    # with zero priced records count as unpriced.
+    unpriced_only_models = unpriced_models - priced_models
+
+    source_rows = [
+        {
+            "source": src,
+            "requests": bucket["requests"],
+            "input": bucket["input"],
+            "output": bucket["output"],
+            "cache_read": bucket["cache_read"],
+            "cache_write": bucket["cache_write"],
+            "reasoning": bucket["reasoning"],
+            "total": bucket["total"],
+            "cost_usd": _round_cost(bucket["cost"]),
+        }
+        for src, bucket in sorted(
+            by_source.items(),
+            key=lambda kv: (-kv[1]["cost"], -kv[1]["total"], kv[0]),
+        )
+    ]
+
+    aliases = _ModelAliases() if anonymize else None
+    sorted_models = sorted(
+        by_model.items(),
+        key=lambda kv: (-kv[1]["cost"], -kv[1]["total"], kv[0]),
+    )[:MAX_TOP_MODELS]
+    top_models = [
+        {
+            "model": aliases.get(name) if aliases is not None else name,
+            "requests": bucket["requests"],
+            "total": bucket["total"],
+            "cost_usd": _round_cost(bucket["cost"]),
+            "priced": bucket["priced"],
+        }
+        for name, bucket in sorted_models
+    ]
+
+    return {
+        "period": period,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "source_filter": source_filter,
+        "anonymized": anonymize,
+        "requests": requests,
+        "tokens": totals,
+        "cost_usd": _round_cost(total_cost),
+        "pricing": {
+            "priced_models": len(priced_models),
+            "unpriced_models": len(unpriced_only_models),
+            "priced_tokens": priced_tokens,
+            "unpriced_tokens": unpriced_tokens,
+        },
+        "by_source": source_rows,
+        "top_models": top_models,
+    }
+
+
+def _tool_daily_usage(arguments, *, now=None):
+    from . import config, outcomes, readers, sources as source_registry, top
+
+    _check_unexpected_keys(arguments, ("days", "source"))
+    days = arguments.get("days", DEFAULT_DAYS)
+    if isinstance(days, bool) or not isinstance(days, int) or not (MIN_DAYS <= days <= MAX_DAYS):
+        raise ToolArgumentError(f"days must be an integer between {MIN_DAYS} and {MAX_DAYS}")
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+
+    today = (now or datetime.now(config.TZ)).astimezone(config.TZ).date()
+    start_date = today - timedelta(days=days - 1)
+    since = start_date.isoformat()
+    until = today.isoformat()
+    since_guard = (start_date - timedelta(days=1)).isoformat()
+    until_guard = (today + timedelta(days=1)).isoformat()
+
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+    rates_table = outcomes._reference_rates()
+
+    buckets = {
+        (start_date + timedelta(days=offset)).isoformat(): {
+            "total_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost": Decimal(0),
+            "requests": 0,
+        }
+        for offset in range(days)
+    }
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_date = record.get("date")
+        if isinstance(raw_date, str) and len(raw_date) == 10:
+            if raw_date < since_guard or raw_date > until_guard:
+                continue
+        rec_day = _record_day(record, top._local_dt)
+        bucket = buckets.get(rec_day)
+        if bucket is None:
+            continue
+        if source_filter is not None and record.get("source") != source_filter:
+            continue
+        bucket["total_tokens"] += _safe_nonneg_int(record.get("total"))
+        bucket["input_tokens"] += _safe_nonneg_int(record.get("input"))
+        bucket["output_tokens"] += _safe_nonneg_int(record.get("output"))
+        bucket["requests"] += 1
+        cost, _reasoning = _record_cost_and_parts(record, rates_table, outcomes, readers)
+        if cost is not None:
+            bucket["cost"] += cost
+
+    rows = [
+        {
+            "date": day_key,
+            "total_tokens": data["total_tokens"],
+            "input_tokens": data["input_tokens"],
+            "output_tokens": data["output_tokens"],
+            "cost_usd": _round_cost(data["cost"]),
+            "requests": data["requests"],
+        }
+        for day_key, data in sorted(buckets.items())
+    ]
+
+    return {
+        "days": days,
+        "since": since,
+        "until": until,
+        "timezone": config.timezone_name(),
+        "source_filter": source_filter,
+        "buckets": rows,
+    }
+
+
+def _age_seconds(observed_at, now_ts, quota_mod):
+    epoch = quota_mod._epoch(observed_at)
+    if epoch is None:
+        return None
+    delta = int(now_ts - epoch)
+    return max(0, delta)
+
+
+def _freshness_label(status, age):
+    if status == "current":
+        return "fresh" if age is not None else "unknown"
+    if status == "expired":
+        return "expired"
+    if status == "hit":
+        return "limit_hit"
+    return "unavailable"
+
+
+def _tool_quota_status(arguments, *, now=None):
+    from . import config, quota, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("source",))
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+
+    current_now = (now or datetime.now(config.TZ)).astimezone(config.TZ)
+    now_ts = current_now.timestamp()
+    selected = [source_filter] if source_filter is not None else list(quota.DEFAULT_SOURCES)
+
+    # Read ONLY cached quota files; never hit network, never spawn CLI probes,
+    # never scan raw transcripts, and never copy cache dict keys (file paths).
+    claude_official = quota.load_claude_official_cache() if "claude" in selected else None
+    agy_cached = quota._load_antigravity_cache(current_now) if "antigravity" in selected else None
+    scan_cache = quota._load_cache()
+
+    claude_events = []
+    codex_snapshots = []
+    opencode_events = []
+    claude_files = 0
+    codex_files = 0
+
+    for entry in scan_cache.values():
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        items = entry.get("items")
+        if not isinstance(items, list):
+            continue
+        if kind == "claude" and "claude" in selected:
+            claude_files += 1
+            claude_events.extend(item for item in items if isinstance(item, dict))
+        elif kind == "codex" and "codex" in selected:
+            codex_files += 1
+            codex_snapshots.extend(item for item in items if isinstance(item, dict))
+        elif kind == "opencode" and "opencode" in selected:
+            opencode_events.extend(item for item in items if isinstance(item, dict))
+
+    scan = {
+        "claude_official": claude_official,
+        "claude_events": claude_events,
+        "claude_files": claude_files,
+        "codex_snapshots": codex_snapshots,
+        "codex_files": codex_files,
+        "opencode_events": opencode_events,
+        "antigravity": agy_cached,
+        "parsed_files": 0,
+    }
+    report = quota.summarize_sources(selected, scan, [], current_now)
+    grouped = defaultdict(list)
+    for entry in report.get("entries") or ():
+        src = entry.get("source")
+        if src:
+            grouped[src].append(entry)
+
+    sources_out = []
+    for src in selected:
+        rows = grouped.get(src) or []
+        windows = []
+        best_status = "unavailable"
+        best_signal = "none"
+        latest_obs = None
+        latest_obs_ep = None
+        reason = None
+
+        for row in rows:
+            status = row.get("status") or "unavailable"
+            signal = row.get("signal") or "none"
+            obs = row.get("observed_at")
+            obs_ep = quota._epoch(obs)
+            if obs_ep is not None and (latest_obs_ep is None or obs_ep > latest_obs_ep):
+                latest_obs_ep = obs_ep
+                latest_obs = obs
+            age = _age_seconds(obs, now_ts, quota)
+            if status != "unavailable":
+                windows.append({
+                    "group": row.get("group"),
+                    "window": row.get("window"),
+                    "window_minutes": row.get("window_minutes"),
+                    "used_percent": row.get("used_percent"),
+                    "resets_at": row.get("resets_at"),
+                    "status": status,
+                    "signal": signal,
+                    "observed_at": obs,
+                    "age_seconds": age,
+                    "freshness": _freshness_label(status, age),
+                })
+                if best_status == "unavailable":
+                    best_status = status
+                    best_signal = signal
+                elif status == "current" and best_status != "current":
+                    best_status = status
+                    best_signal = signal
+            else:
+                reason = row.get("reason") or reason
+
+        if best_status == "unavailable" and not reason:
+            reason = "no_cached_quota"
+
+        overall_age = _age_seconds(latest_obs, now_ts, quota)
+        sources_out.append({
+            "source": src,
+            "status": best_status,
+            "signal": best_signal,
+            "observed_at": latest_obs,
+            "age_seconds": overall_age,
+            "freshness": _freshness_label(best_status, overall_age),
+            "windows": windows,
+            "reason": None if best_status != "unavailable" else reason,
+        })
+
+    return {
+        "generated_at": current_now.isoformat(),
+        "timezone": config.timezone_name(),
+        "source_filter": source_filter,
+        "read_only_cache": True,
+        "sources": sources_out,
+    }
+
+
+def _tool_pricing_status(arguments):
+    from . import pricing_catalog
+
+    _check_unexpected_keys(arguments, ())
+    status = pricing_catalog.status_summary()
+    bundled_count = len(pricing_catalog.builtin_reference_names())
+    # Omit local cache path from MCP output to uphold privacy-first guarantees.
+    return {
+        "cache_present": bool(status.get("exists")),
+        "fetched_at": status.get("updated_at"),
+        "sources": list(status.get("sources") or ()),
+        "total_cached_models": int(status.get("total_count") or 0),
+        "bundled_official_model_count": bundled_count,
+        "offline": bool(status.get("offline")),
+    }
+
+
+_TOOLS = {
+    "tokens_usage_summary": _tool_usage_summary,
+    "tokens_daily_usage": _tool_daily_usage,
+    "tokens_quota_status": _tool_quota_status,
+    "tokens_pricing_status": _tool_pricing_status,
+}
+
+
+def _jsonrpc_result(req_id, result):
+    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": result}
+
+
+def _jsonrpc_error(req_id, code, message):
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "id": req_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _tool_error_result(message):
+    return {
+        "content": [{"type": "text", "text": message}],
+        "isError": True,
+    }
+
+
+def _is_valid_id(value):
+    return value is None or isinstance(value, str) or (
+        isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
+def handle_message(raw_text, *, err_stream=None):
+    """Process one JSON-RPC 2.0 message string; return response dict or None."""
+    try:
+        msg = json.loads(raw_text)
+    except (ValueError, TypeError, RecursionError):
+        return _jsonrpc_error(None, PARSE_ERROR, "Parse error")
+
+    if not isinstance(msg, dict):
+        return _jsonrpc_error(None, INVALID_REQUEST, "Invalid Request")
+
+    has_id = "id" in msg
+    req_id = msg.get("id")
+    if has_id and not _is_valid_id(req_id):
+        return _jsonrpc_error(None, INVALID_REQUEST, "Invalid Request")
+
+    if msg.get("jsonrpc") != JSONRPC_VERSION:
+        return _jsonrpc_error(req_id if has_id else None, INVALID_REQUEST, "Invalid Request")
+
+    method = msg.get("method")
+    if not isinstance(method, str) or not method:
+        return _jsonrpc_error(req_id if has_id else None, INVALID_REQUEST, "Invalid Request")
+
+    # Notifications carry no id and must never receive a response.
+    if not has_id:
+        return None
+
+    params = msg.get("params")
+    if method == "initialize":
+        if params is not None and not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        client_proto = (params or {}).get("protocolVersion")
+        proto = (client_proto if isinstance(client_proto, str) and client_proto.strip()
+                 else DEFAULT_PROTOCOL_VERSION)
+        return _jsonrpc_result(req_id, {
+            "protocolVersion": proto,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": __version__},
+        })
+
+    if method == "ping":
+        return _jsonrpc_result(req_id, {})
+
+    if method == "tools/list":
+        if params is not None and not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        return _jsonrpc_result(req_id, {"tools": _tool_definitions()})
+
+    if method == "tools/call":
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: tool name required")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: arguments must be an object")
+        handler = _TOOLS.get(tool_name)
+        if handler is None:
+            return _jsonrpc_result(req_id, _tool_error_result(f"Unknown tool: {tool_name}"))
+        try:
+            payload = handler(arguments)
+        except ToolArgumentError as exc:
+            return _jsonrpc_result(req_id, _tool_error_result(str(exc)))
+        except Exception as exc:
+            if err_stream is not None:
+                try:
+                    err_stream.write(f"tokens mcp: tool {tool_name} failed ({type(exc).__name__})\n")
+                    err_stream.flush()
+                except OSError:
+                    pass
+            return _jsonrpc_error(req_id, INTERNAL_ERROR, f"Internal error ({type(exc).__name__})")
+        return _jsonrpc_result(req_id, {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                }
+            ],
+            "structuredContent": payload,
+            "isError": False,
+        })
+
+    return _jsonrpc_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method}")
+
+
+def _write_framed(out_stream, response, framing):
+    body = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "content-length":
+        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        out_stream.write(header + body)
+    else:
+        out_stream.write(body + b"\n")
+    out_stream.flush()
+
+
+def _read_exact(stream, length):
+    chunks = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def serve_stdio(*, in_stream=None, out_stream=None, err_stream=None):
+    """Run the JSON-RPC 2.0 MCP loop supporting NDJSON and Content-Length framing."""
+    inp = sys.stdin.buffer if in_stream is None else in_stream
+    out = sys.stdout.buffer if out_stream is None else out_stream
+    err = sys.stderr if err_stream is None else err_stream
+
+    while True:
+        line = inp.readline()
+        if not line:
+            break
+        stripped = line.rstrip(b"\r\n")
+        if not stripped:
+            continue
+
+        match = _CONTENT_LENGTH_RE.match(stripped)
+        if match is not None:
+            framing = "content-length"
+            length = int(match.group(1))
+            if length > MAX_CONTENT_LENGTH:
+                _write_framed(
+                    out,
+                    _jsonrpc_error(None, PARSE_ERROR, "Message exceeds maximum size"),
+                    framing,
+                )
+                break
+            # Consume remaining headers until empty line.
+            while True:
+                hdr = inp.readline()
+                if not hdr or hdr.rstrip(b"\r\n") == b"":
+                    break
+            raw_bytes = _read_exact(inp, length)
+            if len(raw_bytes) < length:
+                _write_framed(
+                    out,
+                    _jsonrpc_error(None, PARSE_ERROR, "Truncated Content-Length body"),
+                    framing,
+                )
+                break
+        else:
+            framing = "ndjson"
+            raw_bytes = stripped
+
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            _write_framed(
+                out,
+                _jsonrpc_error(None, PARSE_ERROR, "Invalid UTF-8 payload"),
+                framing,
+            )
+            continue
+
+        response = handle_message(raw_text, err_stream=err)
+        if response is not None:
+            _write_framed(out, response, framing)
+
+    return 0
+
+
+def build_parser(lang="en"):
+    import argparse
+    from .cli import parser_class
+
+    text = lambda key: _help(lang, key)  # noqa: E731
+    parser = parser_class(lang)(
+        prog="tokens mcp",
+        description=text("description"),
+        epilog=text("ex"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--print-config", action="store_true", help=text("print_config"))
+    parser.add_argument("--client", choices=VALID_CLIENTS, default="generic", help=text("client"))
+    parser.add_argument("--lang", choices=lang_module.SUPPORTED, default=None, help=text("lang"))
+    parser.add_argument("-h", "--help", action="help", help=text("help"))
+    return parser
+
+
+def _strip_mcp_command(raw_argv):
+    result = []
+    removed = False
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if not removed:
+            if tok == "--":
+                if i + 1 < n and raw_argv[i + 1] == "mcp":
+                    removed = True
+                    result.extend(raw_argv[i + 2:])
+                    break
+                result.extend(raw_argv[i:])
+                break
+            if tok in _VALUE_FLAGS_BEFORE_MCP and i + 1 < n:
+                result.append(tok)
+                result.append(raw_argv[i + 1])
+                i += 2
+                continue
+            if tok == "mcp":
+                removed = True
+                i += 1
+                continue
+        result.append(tok)
+        i += 1
+    return result
+
+
+def run_cli(argv, *, in_stream=None, out_stream=None, err_stream=None, text_stream=None):
+    """Entry point for ``tokens mcp [--print-config [--client ...]]``."""
+    from .cli import cli_error_language, cli_lang_hint
+
+    raw = list(argv)
+    parser = build_parser(cli_error_language(cli_lang_hint(raw)))
+    args = parser.parse_args(_strip_mcp_command(raw))
+    try:
+        lang_module.resolve_lang(getattr(args, "lang", None))
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    if args.print_config:
+        snippet = json.dumps(build_client_config(args.client), indent=2) + "\n"
+        target = sys.stdout if text_stream is None else text_stream
+        target.write(snippet)
+        target.flush()
+        return 0
+
+    return serve_stdio(
+        in_stream=in_stream,
+        out_stream=out_stream,
+        err_stream=err_stream,
+    )

@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Add **Cline & Roo Code** (`cline`) as the 6th auto-discovered local usage source (override via `TOKENS_CLINE_DIR`), reading only `api_req_started` token/model metadata from `ui_messages.json` with strict privacy guards (never opening `api_conversation_history.json` or storing `request` text) (#136). / 新增 **Cline 与 Roo Code**（`cline`）作为第 6 个自动发现的本地用量来源（支持 `TOKENS_CLINE_DIR` 覆盖），仅只读提取 `ui_messages.json` 中 `api_req_started` 的 token/模型元数据，严格隐私隔离（绝不打开 `api_conversation_history.json`，绝不存储 `request` 正文）（#136）。
+- Add `tokens budget` (`status|set|clear`) for offline monthly/daily spend tracking with `0600` atomic config, burn-rate projections, honest unpriced-token accounting, and `{budget}` statusLine support (#137). / 新增离线 `tokens budget`（`status|set|clear`）预算跟踪命令（`0600` 原子配置、日均燃烧率与月末预测、诚实单列未估价 token），并在 `/api/line` 与 `tokens line --format` 中支持 `{budget}` 占位符（#137）。
+- Add `tokens mcp`, a zero-dependency, strictly read-only, zero-network MCP stdio server (JSON-RPC 2.0) exposing aggregated usage, daily trends, cached quota status, and local pricing metadata (#138). / 新增 `tokens mcp`：零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），仅暴露聚合用量、每日趋势、本地缓存额度与本地价目表元数据（#138）。
+- Add reversible `tokens setup starship` and `tokens setup tmux` helpers with delimited managed blocks, byte-for-byte/CRLF preservation, `0600` timestamped backups, conflict guards (`--force`), `--dry-run`/`--print`/`--uninstall`, and safe `--command` validation/escaping (#139). / 新增可逆的 `tokens setup starship` 与 `tokens setup tmux` 集成命令，支持标记界定托管块、标记外内容与 LF/CRLF 按字节保留、`0600` 带时间戳备份、冲突保护（`--force`）、`--dry-run`/`--print`/`--uninstall`，以及安全的 `--command` 校验与转义（#139）。
+- Add an offline `docs/pricing.json` validator and LiteLLM sync tool (`scripts/sync_pricing_catalog.py`) plus a weekly GitHub Actions PR refresh workflow (`.github/workflows/refresh-pricing.yml`) (#140). / 新增离线 `docs/pricing.json` 校验与 LiteLLM 同步工具（`scripts/sync_pricing_catalog.py`）及每周 GitHub Actions PR 刷新工作流（`.github/workflows/refresh-pricing.yml`）（#140）。
+- One-click anonymized 2× Retina PNG share card inside the Bento dashboard (client-side Canvas 2D, dark/light switch, download and clipboard copy with fallback, bilingual UI, `Synthetic demo` badge) (#134). / Bento 看板内一键生成匿名 2× Retina PNG 分享卡片（纯前端 Canvas 2D、深浅色切换、保存与复制图片含降级提示、中英双语、演示模式自动标注「合成演示」）（#134）。
+- Add first-party vendor bare-name indexing for LiteLLM catalogs, offline `tokens pricing search`, and read-only `pricing_catalog` cache status in `tokens doctor` (`--json` and terminal) (#135). / 为 LiteLLM 价目表补齐一手厂商前缀裸名索引，新增纯离线 `tokens pricing search` 子命令，并在 `tokens doctor`（终端与 `--json`）展示公开价目表缓存状态（#135）。
+- Add `tokens diff` (`--period day|week|month`, `--markdown`, `--json`, `--source`, `--timezone`, `--anonymize`, `--lang`) for strictly offline period-over-period comparison of spend, tokens, cache hit rate, tools, and top model movers (#141). / 新增严格离线的 `tokens diff` 周期对比命令（支持 `day|week|month`、Markdown/JSON 导出、来源筛选、时区与双语），对比花费、token、缓存命中率、工具与主要变动模型（#141）。
+
+### Changed
+
+- Reconcile the `v0.5.0` showcase documentation and bilingual quick-start pages with verified `v0.4.2` installation links and the expanded CLI surface (#143). / 对齐 `v0.5.0` 展示文档与双语快速上手页，保持已验证的 `v0.4.2` 安装链接与最新命令说明（#143）。
+
+### Fixed
+
+- Parallelize `tokens pricing update` (`--source all`) across official and LiteLLM catalogs with sanitized fetch error classification (including `unsupported_encoding`), add lower-priority `vertex_ai/gemini-*` and `vertex_ai/claude-*` bare-name fallback with case-insensitive matching and deterministic sorted parse order, prevent cached bare rates from overriding built-in references for first-party prefixed keys, and improve unmatched-model UX (#142, T081, R52). / 并行化 `tokens pricing update`（`--source all`）对官方与 LiteLLM 目录的拉取并脱敏错误分类（含 `unsupported_encoding`），补充低优先级且大小写不敏感、排序确定的 `vertex_ai/gemini-*` / `vertex_ai/claude-*` 裸名兜底，阻止缓存裸名费率覆盖内置官方参考价，并改进未匹配模型提示（#142、T081、R52）。
+- Harden `tokens diff` so `--timezone` governs both window anchoring and record bucketing, alias-resolved rates are preserved during cost aggregation (never silently dropped as `$0`), and valid `ts` timestamps are not prematurely filtered out by stale `date` strings across timezone boundaries (T084). / 加固 `tokens diff`：`--timezone` 同时作用于时间窗口锚点与记录分桶，保留经别名解析的费率避免误计为 `$0`，并避免过期 `date` 字段在跨时区边界误过滤带有效 `ts` 的记录（T084）。
+- Harden `.github/workflows/refresh-pricing.yml` with top-level `permissions: {}`, a least-privilege two-job split (`validate-and-sync` read-only with `persist-credentials: false`, `open-pr` write-only gated on artifact diff), zero force-pushes with unique dated branches, an existing-open-PR skip guard that never clobbers maintainer edits, and full `check_catalog_file()` validation of `--catalog` targets in `scripts/sync_pricing_catalog.py` even when `--check` points at another file (T085). / 加固 `.github/workflows/refresh-pricing.yml`：顶层设为 `permissions: {}`，拆分为最小权限双任务（只读校验同步且 `persist-credentials: false`，仅在有变更时由 `open-pr` 提 PR），移除所有强推并改用带日期与运行 ID 的唯一分支，存在未关闭机器人 PR 时跳过以避免覆盖维护者修改；同时确保 `scripts/sync_pricing_catalog.py` 在 `--check` 指向其他文件时仍对 `--catalog` 目标执行完整 `check_catalog_file()` 校验（T085）。
+
 ## [0.4.2] - 2026-12-23
 
 ### Fixed
