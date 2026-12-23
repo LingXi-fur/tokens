@@ -26,11 +26,11 @@ document.documentElement.dataset.demoLang = document.documentElement.lang.starts
 </script>
 <div class="demo-start" data-i18n-skip>
   <div lang="en">
-    <span>Sample preview <small>· No local logs read</small> <span class="demo-version">v0.3.0 uses the previous layout</span></span>
+    <span>Sample preview <small>· No local logs read</small> <span class="demo-version">v0.4.0 dashboard</span></span>
     <a href="../getting-started.html#quickstart">Run locally <span aria-hidden="true">→</span></a>
   </div>
   <div lang="zh-CN">
-    <span>合成数据预览 <small>· 未读取本机日志</small> <span class="demo-version">v0.3.0 使用上一版看板</span></span>
+    <span>合成数据预览 <small>· 未读取本机日志</small> <span class="demo-version">v0.4.0 看板</span></span>
     <a href="../zh/getting-started.html#quickstart">在本机运行 <span aria-hidden="true">→</span></a>
   </div>
 </div>"""
