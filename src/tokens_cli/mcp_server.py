@@ -21,6 +21,8 @@ import re
 import secrets
 import sys
 
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from . import __version__, lang as lang_module
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -34,6 +36,7 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 VALID_PERIODS = ("day", "week", "month", "all")
+VALID_DIFF_PERIODS = ("day", "week", "month")
 VALID_CLIENTS = ("claude", "cursor", "generic")
 MAX_TOP_MODELS = 15
 DEFAULT_DAYS = 7
@@ -53,7 +56,8 @@ _HELP_TEXT = {
         "description": (
             "Run a zero-dependency, strictly read-only, zero-network MCP server "
             "over stdio (JSON-RPC 2.0) exposing aggregated token usage, daily "
-            "trends, cached quota status, and local pricing catalog metadata."
+            "trends, cached quota status, local pricing catalog metadata, "
+            "spend budget status, and period-over-period diffs."
         ),
         "print_config": "print a ready-to-paste MCP client JSON snippet and exit (no file writes)",
         "client": "target client format for --print-config: claude, cursor, or generic (default: generic)",
@@ -69,7 +73,7 @@ _HELP_TEXT = {
     "zh": {
         "description": (
             "启动零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），"
-            "仅暴露聚合 token 用量、每日趋势、本地缓存额度与本地价目表元数据。"
+            "仅暴露聚合 token 用量、每日趋势、本地缓存额度、本地价目表元数据、预算状态与周期对比。"
         ),
         "print_config": "打印可直接粘贴的 MCP 客户端 JSON 配置片段并退出（不写任何文件）",
         "client": "--print-config 的目标客户端：claude、cursor 或 generic（默认：generic）",
@@ -225,6 +229,66 @@ def _tool_definitions():
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "tokens_budget_status",
+            "description": (
+                "Return strictly read-only monthly and daily estimated USD spend vs "
+                "configured local budget limits, burn rate, month-end projection, and "
+                "unpriced token counts. Zero network, no file writes, never returns "
+                "local config or cache file paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_period_diff",
+            "description": (
+                "Return strictly read-only period-over-period comparison of tokens, "
+                "estimated USD spend, unpriced tokens, requests, cache hit rate, "
+                "per-source deltas, and top model movers (day, week, or month). "
+                "Zero network, no file writes, never returns prompts or local paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "period": {
+                        "type": "string",
+                        "enum": list(VALID_DIFF_PERIODS),
+                        "default": "week",
+                        "description": (
+                            "Comparison window in the local timezone: day (today vs yesterday), "
+                            "week (last 7 days vs prior 7 days), or month (last 30 days vs prior 30 days)."
+                        ),
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline).",
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                    "anonymize": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Pseudonymize model identifiers in the returned movers list.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -254,6 +318,21 @@ def _validate_source(value, source_registry):
         choices = ", ".join(sorted(source_registry.NAMES))
         raise ToolArgumentError(f"unknown source {name!r}; choose from {choices}")
     return name
+
+
+def _validate_timezone(value, config_mod):
+    if value is None:
+        return config_mod.TZ, config_mod.timezone_name()
+    if not isinstance(value, str) or not value.strip():
+        raise ToolArgumentError("timezone must be a non-empty IANA timezone string")
+    name = value.strip()
+    try:
+        tz_obj = ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        raise ToolArgumentError(
+            f"unknown timezone {name!r}; expected an IANA zone name such as Europe/Berlin"
+        ) from None
+    return tz_obj, getattr(tz_obj, "key", name)
 
 
 def _resolve_sources(source_filter, source_registry):
@@ -733,11 +812,100 @@ def _tool_pricing_status(arguments):
     }
 
 
+def _tool_budget_status(arguments, *, now=None):
+    from . import budget_cli, config, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("timezone", "source"))
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+
+    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
+    today = current_now.date()
+    cfg = budget_cli.load_budget()
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+
+    if tz_arg is not None and records:
+        reindexed = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            ts = rec.get("ts")
+            if isinstance(ts, str) and ts:
+                try:
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=tz_obj)
+                    else:
+                        dt = dt.astimezone(tz_obj)
+                    rec_copy = dict(rec)
+                    rec_copy["date"] = dt.date().isoformat()
+                    reindexed.append(rec_copy)
+                    continue
+                except ValueError:
+                    pass
+            reindexed.append(rec)
+        records = reindexed
+
+    report = budget_cli.compute_status(
+        records,
+        today=today,
+        tz_name=tz_label,
+        budget_cfg=cfg,
+    )
+    # Strip local filesystem path to uphold MCP privacy-first guarantees.
+    report.pop("config_path", None)
+    report["source_filter"] = source_filter
+    return report
+
+
+def _tool_period_diff(arguments, *, now=None):
+    from . import config, diff_cli, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("period", "source", "timezone", "anonymize"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_DIFF_PERIODS:
+        choices = ", ".join(VALID_DIFF_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+    anonymize = arguments.get("anonymize", False)
+    if not isinstance(anonymize, bool):
+        raise ToolArgumentError("anonymize must be a boolean")
+
+    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
+    today = current_now.date()
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+
+    diff = diff_cli.build_diff(
+        records,
+        period=period,
+        sources=[source_filter] if source_filter is not None else None,
+        anonymize=anonymize,
+        today=today,
+        tz_name=tz_label if tz_arg is not None else None,
+    )
+    models = diff["models"][:MAX_TOP_MODELS]
+    if anonymize:
+        aliases = _ModelAliases()
+        for row in models:
+            alias = aliases.get(row.get("model"))
+            row["model"] = alias
+            row["label"] = alias
+    diff["models"] = models
+    return diff
+
+
 _TOOLS = {
     "tokens_usage_summary": _tool_usage_summary,
     "tokens_daily_usage": _tool_daily_usage,
     "tokens_quota_status": _tool_quota_status,
     "tokens_pricing_status": _tool_pricing_status,
+    "tokens_budget_status": _tool_budget_status,
+    "tokens_period_diff": _tool_period_diff,
 }
 
 
@@ -982,9 +1150,27 @@ def _strip_mcp_command(raw_argv):
     return result
 
 
+def _ensure_utf8_stdio(stream):
+    reconfigure = getattr(stream, "reconfigure", None)
+    if not callable(reconfigure):
+        return
+    encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+    if encoding == "utf8":
+        return
+    try:
+        reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def run_cli(argv, *, in_stream=None, out_stream=None, err_stream=None, text_stream=None):
     """Entry point for ``tokens mcp [--print-config [--client ...]]``."""
     from .cli import cli_error_language, cli_lang_hint
+
+    if text_stream is None:
+        _ensure_utf8_stdio(sys.stdout)
+    if err_stream is None:
+        _ensure_utf8_stdio(sys.stderr)
 
     raw = list(argv)
     parser = build_parser(cli_error_language(cli_lang_hint(raw)))
