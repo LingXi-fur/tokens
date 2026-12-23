@@ -28,7 +28,7 @@ SRC = ROOT / "src"
 CONTRACTS = Path(__file__).resolve().parent / "fixtures" / "json_contracts"
 COMMANDS = ("doctor", "doctor_models", "quota", "outcomes", "line", "top",
             "service_status", "setup_claude_statusline", "pricing_status",
-            "budget_status", "diff", "badge")
+            "budget_status", "diff", "badge", "wrapped")
 TYPE_NAMES = {"string", "integer", "number", "boolean", "null", "object",
               "array", "any"}
 
@@ -147,6 +147,7 @@ else:
         "top": ["top", "--json"],
         "diff": ["diff", "--json"],
         "badge": ["badge", "--json"],
+        "wrapped": ["wrapped", "--format", "json"],
     }[name]
     text = run(argv)
 print(json.dumps(json.loads(text), ensure_ascii=False))

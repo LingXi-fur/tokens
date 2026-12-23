@@ -25,6 +25,7 @@ LOGIC_TESTS = (
     "tests.test_badge_cli",
     "tests.test_budget_cli",
     "tests.test_diff_cli",
+    "tests.test_wrapped_cli",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",
     "tests.test_agy_usage_envelope", "tests.test_pricing_evidence",
     "tests.test_quota", "tests.test_readers", "tests.test_hermetic_guard",
