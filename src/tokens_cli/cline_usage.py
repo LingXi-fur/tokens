@@ -1,4 +1,4 @@
-"""Read-only Cline (and Roo Code) VS Code usage reader.
+"""Read-only Cline, Roo Code, and Kilo Code editor usage reader.
 
 STRICT PRIVACY: Only ``ui_messages.json`` files are ever opened (never
 ``api_conversation_history.json``). Only entries with ``type == "say"`` and
@@ -23,6 +23,7 @@ import json
 import math
 import os
 import stat
+import sys
 
 from . import config, readers
 
@@ -35,7 +36,7 @@ _MODEL_KEYS = ("model", "apiModelId")
 
 
 def resolve_default_roots(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
-    """Default VS Code globalStorage tasks roots for Cline and Roo Code."""
+    """Default editor globalStorage tasks roots for Cline, Roo Code, and Kilo Code."""
     env_map = {} if env is None else env
     if "TOKENS_CLINE_DIR" in env_map:
         env_map = {k: v for k, v in env_map.items() if k != "TOKENS_CLINE_DIR"}
@@ -43,8 +44,19 @@ def resolve_default_roots(env=None, home: str | None = None, platform: str | Non
 
 
 def resolve_roots(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
-    """Effective Cline/Roo Code tasks roots (honors ``TOKENS_CLINE_DIR``)."""
+    """Effective Cline-family tasks roots (honors ``TOKENS_CLINE_DIR``)."""
     return config.resolve_cline_dirs(env=env, home=home, platform=platform)
+
+
+def _canon_key(path: str, *, fallback_abs: bool = False) -> str:
+    try:
+        key = os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError):
+        base = os.path.abspath(path) if fallback_abs else path
+        key = os.path.normcase(base)
+    if sys.platform in ("win32", "darwin"):
+        key = key.lower()
+    return key
 
 
 def _dedup_roots(roots) -> tuple[str, ...]:
@@ -52,10 +64,7 @@ def _dedup_roots(roots) -> tuple[str, ...]:
     out: list[str] = []
     for root in roots:
         cleaned = os.path.normpath(root)
-        try:
-            key = os.path.normcase(os.path.realpath(cleaned))
-        except (OSError, ValueError):
-            key = os.path.normcase(cleaned)
+        key = _canon_key(cleaned)
         if key in seen:
             continue
         seen.add(key)
@@ -113,10 +122,7 @@ def discover() -> list[str]:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            try:
-                key = os.path.normcase(os.path.realpath(candidate))
-            except (OSError, ValueError):
-                key = os.path.normcase(os.path.abspath(candidate))
+            key = _canon_key(candidate, fallback_abs=True)
             if key in seen:
                 continue
             seen.add(key)
@@ -147,7 +153,7 @@ def _extract_model(meta: dict) -> str:
 
 
 def parse_state(path: str) -> tuple[list[dict], int]:
-    """Return ``(records, partial)`` for one Cline/Roo Code ``ui_messages.json``.
+    """Return ``(records, partial)`` for one Cline/Roo Code/Kilo Code ``ui_messages.json``.
 
     Structurally unreadable or non-list JSON raises ``readers.CorruptSourceFile("cline")``
     so ``read_all`` counts it as ``parse_error`` without caching an empty file.
