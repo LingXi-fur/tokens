@@ -800,6 +800,20 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     return opts, 0
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure non-UTF-8 text stdio streams so Chinese output never crashes on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("_", "-")
+        if encoding and encoding not in ("utf-8", "utf8"):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def run_cli(
     raw_argv: Sequence[str],
     *,
@@ -807,6 +821,7 @@ def run_cli(
     today: Optional[date] = None,
 ) -> int:
     """Entry point for ``tokens badge``."""
+    _ensure_utf8_stdio()
     from . import sources as source_registry
 
     valid_sources = sorted(source_registry.NAMES)

@@ -535,6 +535,37 @@ class BadgeCliTests(unittest.TestCase):
         self.assertIn("示例", out_zh)
         self.assertIn("徽章", out_zh)
 
+    def test_cp1252_zh_output_help_and_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["USERPROFILE"] = tmp
+            env["PYTHONPATH"] = str(SRC_DIR)
+            env["PYTHONIOENCODING"] = "cp1252"
+
+            cases = [
+                (["badge", "--demo", "--lang", "zh", "--metric", "streak"], 0, "18 天", ""),
+                (["badge", "--demo", "--lang", "zh", "--metric", "streak", "--json"], 0, "连续编码", ""),
+                (["badge", "--lang", "zh", "--help"], 0, "示例", ""),
+                (["badge", "--metric", "bogus", "--lang", "zh"], 2, "", "参数错误："),
+            ]
+            for argv, expected_rc, out_needle, err_needle in cases:
+                with self.subTest(argv=argv):
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "tokens_cli", *argv],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=30,
+                    )
+                    self.assertEqual(expected_rc, proc.returncode, proc.stderr)
+                    if out_needle:
+                        self.assertIn(out_needle, proc.stdout)
+                    if err_needle:
+                        self.assertIn(err_needle, proc.stderr)
+                    self.assertNotIn("UnicodeEncodeError", proc.stderr)
+
     def test_subprocess_cli_dispatch_and_demo(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()
