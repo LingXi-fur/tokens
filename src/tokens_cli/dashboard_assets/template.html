@@ -194,6 +194,19 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
       </div>
 
       <div class="hero-chart-pane">
+        <div class="day-insight num" id="day-insight" hidden>
+          <div class="day-stats">
+            <span id="day-mean"></span>
+            <strong id="day-delta"></strong>
+          </div>
+          <button type="button" id="day-peak" aria-controls="bento-chart-stage" hidden>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12 6 4l3.5 6 2-3 3.5 5"/>
+              <path d="M6 3 2 7l4 4M2 7h8a4 4 0 0 1 0 8"/>
+            </svg>
+            <span id="day-action"></span>
+          </button>
+        </div>
         <div class="chart-stage" id="bento-chart-stage" tabindex="0" role="application" aria-label="每日趋势图，使用左右方向键查看单日，按 Esc 返回总览">
           <canvas id="bento-trend-canvas"></canvas>
           <div class="chart-tooltip" id="bento-chart-tooltip" hidden>

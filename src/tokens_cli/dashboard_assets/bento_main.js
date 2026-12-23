@@ -143,6 +143,8 @@
     liveEl.textContent = en
       ? `${d.date}: ${primary}${secPart}, ${fmtInt(d.calls)} calls`
       : `${d.date}：${primary}${secPart}，${fmtInt(d.calls)} 次调用`;
+    const delta = document.getElementById('day-delta');
+    if (!isMountainActive() && delta?.textContent) liveEl.textContent += ' · ' + delta.textContent;
   }
 
   function syncMountainControlsUI() {
@@ -729,10 +731,66 @@
     allToolsAgg = aggregateWindow(currDays, null, bentoState.showInactive);
   }
 
+  // Use exactly the chart's displayed days, including days with zero activity.
+  let statsCache;
+  function chartStats() {
+    const money = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    if (statsCache && statsCache.daily === currentAgg.daily && statsCache.money === money) return statsCache;
+    const values = currentAgg.daily.map(d => money ? d.cost : d.tokens);
+    const mean = values.reduce((a, b) => a + b, 0) / (values.length || 1);
+    const peak = values.filter(v => v > 0).length > 1 ? values.indexOf(Math.max(...values)) : -1;
+    statsCache = { daily: currentAgg.daily, money, values, mean, peak };
+    return statsCache;
+  }
+
+  const peakButton = document.getElementById('day-peak');
+  function updateDayInsight(idx) {
+    const strip = document.getElementById('day-insight');
+    if (!strip || !peakButton) return;
+    strip.hidden = isMountainActive();
+    if (strip.hidden) return;
+    const { money, values, mean, peak } = chartStats();
+    const en = isEn();
+    const partial = money && currentAgg.pendingModelCount > 0;
+    const avg = document.getElementById('day-mean');
+    const label = money ? (en ? 'Est. daily avg' : '估算日均') : (en ? 'Daily avg' : '日均');
+    const amount = mean ? (money ? fmtFloatCost(mean) : fmtTokensCompact(mean) + ' Token') : '—';
+    const fallback = !money && bentoState.metric === 'cost' && mean > 0;
+    avg.textContent = (fallback ? (en ? 'Showing tokens · ' : '改用 Token · ') : '') + label + ' ' + amount + (partial ? (en ? ' · priced only' : ' · 仅已定价') : '');
+    const delta = document.getElementById('day-delta');
+    const compare = peak >= 0 && idx !== null && values[idx] !== undefined;
+    const pct = compare ? Math.round((values[idx] / mean - 1) * 100) : 0;
+    const diff = (pct > 0 ? '+' : '') + pct + '%';
+    delta.textContent = compare ? (en ? diff + ' vs avg' : '较日均 ' + diff) : '';
+    const pinned = bentoState.lockedIdx !== null;
+    peakButton.hidden = !pinned && peak < 0;
+    peakButton.classList.toggle('is-reset', pinned);
+    const date = peak >= 0 ? currentAgg.daily[peak].date : '';
+    document.getElementById('day-action').textContent = pinned
+      ? (en ? 'Reset' : '返回总览')
+      : (en ? 'Peak ' : '峰值日 ') + (bentoState.range === 'all' ? date : date.slice(5));
+  }
+
+  function togglePeakDay() {
+    if (!currentAgg || isMountainActive()) return;
+    const next = bentoState.lockedIdx === null ? chartStats().peak : null;
+    if (next === -1) return;
+    bentoState.lockedIdx = next;
+    bentoState.hoverIdx = null;
+    updateHeroReadout(false);
+    announceChartDay(next);
+    drawBentoChart();
+  }
+  peakButton?.addEventListener('click', togglePeakDay);
+  document.querySelector('.bento-hero-card')?.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && bentoState.lockedIdx !== null) togglePeakDay();
+  });
+
   function updateHeroReadout(instant) {
     if (!currentAgg) return;
     const en = isEn();
     const idx = bentoState.hoverIdx !== null ? bentoState.hoverIdx : bentoState.lockedIdx;
+    updateDayInsight(idx);
     const activeDay = (idx !== null && currentAgg.daily[idx]) ? currentAgg.daily[idx] : null;
     const useCost = bentoState.metric === 'cost';
 
@@ -1000,13 +1058,12 @@
     const colAreaTop = cs.getPropertyValue('--accent-area-top').trim() || 'rgba(10,132,255,0.20)';
     const colAreaBot = cs.getPropertyValue('--accent-area-bot').trim() || 'rgba(10,132,255,0)';
     const colSep = cs.getPropertyValue('--separator').trim() || 'rgba(84,84,88,0.58)';
-    const colTert = cs.getPropertyValue('--text-tertiary').trim() || '#6E6E73';
+    const colTert = cs.getPropertyValue('--text-secondary').trim() || '#6E6E73';
     const colBarMuted = cs.getPropertyValue('--rank-4').trim() || '#48484A';
     const colSurface = cs.getPropertyValue('--bg-surface').trim() || '#1C1C1E';
 
     const daily = currentAgg.daily;
-    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
-    const vals = daily.map(d => useCost ? d.cost : d.tokens);
+    const { money: useCost, values: vals, mean, peak } = chartStats();
     const maxVal = Math.max(...vals, useCost ? 0.01 : 1) * 1.12;
 
     const padL = 48, padR = 12, padT = 14, padB = 26;
@@ -1044,6 +1101,17 @@
       return;
     }
 
+    if (peak >= 0 && ctx.setLineDash) {
+      const y = padT + plotH * (1 - mean / maxVal);
+      ctx.save();
+      ctx.strokeStyle = cs.getPropertyValue('--day-guide').trim() || colAccent;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.restore();
+    }
     const pts = daily.map((d, i) => {
       const x = daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW;
       const y = padT + plotH - (vals[i] / maxVal) * plotH;
@@ -1064,7 +1132,14 @@
         const bx = cx - barW / 2;
         const by = padT + plotH - bh;
         const isActive = activeIdx !== null ? (i === activeIdx) : (i === maxI && p.v > 0);
-        ctx.fillStyle = isActive ? colAccent : colBarMuted;
+        if (isActive) {
+          const tint = ctx.createLinearGradient(0, by, 0, by + bh);
+          tint.addColorStop(0, cs.getPropertyValue('--day-tip').trim() || colAccent);
+          tint.addColorStop(1, colAccent);
+          ctx.fillStyle = tint;
+        } else {
+          ctx.fillStyle = cs.getPropertyValue('--day-bar').trim() || colBarMuted;
+        }
         roundTopRect(ctx, bx, by, barW, bh, 4);
         ctx.fill();
       });

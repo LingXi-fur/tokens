@@ -339,6 +339,34 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_day_peak_ties_metric_switch_reset_and_single_day(self):
+        ctx, page, requests, errors = self._open_page(390, 844)
+        try:
+            page.evaluate("window.__BENTO__.setRange('7d')")
+            page.click('#bento-metric-seg [data-metric="tokens"]')
+            # This fixture has equal token totals on all seven displayed days.
+            peak = page.locator("#day-peak")
+            self.assertIn("12-09", peak.inner_text())
+            self.assertIn("Token", page.inner_text("#day-mean"))
+            peak.press("Enter")
+            self.assertEqual(page.evaluate("__BENTO__.state.lockedIdx"), 0)
+            self.assertIn("0%", page.inner_text("#day-delta"))
+            self.assertIn("0%", page.inner_text("#bento-chart-live"))
+            page.click('#bento-metric-seg [data-metric="cost"]')
+            self.assertEqual(page.evaluate("__BENTO__.state.lockedIdx"), 0)
+            page.keyboard.press("Escape")
+            self.assertIsNone(page.evaluate("__BENTO__.state.lockedIdx"))
+            self.assertFalse(page.inner_text("#day-delta"))
+            peak.click()
+            peak.click()
+            self.assertIsNone(page.evaluate("__BENTO__.state.lockedIdx"))
+            page.evaluate("window.__BENTO__.setRange('today')")
+            self.assertTrue(peak.is_hidden())
+            self.assertEqual(requests, [])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
     def test_mobile_390_order_touch_targets_and_no_overflow(self):
         ctx, page, _, errors = self._open_page(390, 844)
         try:
