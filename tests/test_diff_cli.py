@@ -234,6 +234,49 @@ class DiffWindowAndMathTests(unittest.TestCase):
         self.assertIn("| 指标 |", md_zh)
         self.assertIn("### 主要变动模型", md_zh)
 
+    def test_reasoning_tokens_from_billing_parts_and_raw_and_md_escape(self):
+        # Real readers omit top-level "reasoning": Gemini/OpenCode store thoughts in
+        # billing.parts[4], while Codex stores reasoning in billing.raw["reasoning"].
+        opencode_rec = {
+            "ts": "2026-12-23T10:00:00Z",
+            "date": "2026-12-23",
+            "source": "opencode",
+            "model": "claude-sonnet-5",
+            "input": 1000,
+            "output": 700,
+            "cache_read": 0,
+            "cache_write": 0,
+            "total": 1700,
+            "billing": {
+                "v": readers.BILLING_SCHEMA,
+                "parts": [1000, 300, 0, 0, 400],
+                "uncertain": False,
+            },
+        }
+        codex_rec = {
+            "ts": "2026-12-23T11:00:00Z",
+            "date": "2026-12-23",
+            "source": "codex",
+            "model": "unpriced|pipe`model",
+            "input": 2000,
+            "output": 800,
+            "cache_read": 0,
+            "cache_write": 0,
+            "total": 2800,
+            "billing": {
+                "v": readers.BILLING_SCHEMA,
+                "parts": [2000, 800, 0, 0, 0],
+                "uncertain": False,
+                "raw": {"reasoning": 250},
+            },
+        }
+        report = diff_cli.build_diff(
+            [opencode_rec, codex_rec], period="day", today=date(2026, 12, 23)
+        )
+        self.assertEqual(650, report["metrics"]["reasoning_tokens"]["current"])
+        md = diff_cli.format_markdown(report, lang="en")
+        self.assertIn(r"unpriced\|pipe\`model", md)
+
 
 class DiffCliEntrypointTests(unittest.TestCase):
     def test_cli_json_markdown_zero_network_and_bad_inputs(self):

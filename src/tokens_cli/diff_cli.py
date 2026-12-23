@@ -254,6 +254,27 @@ def _empty_bucket() -> Dict[str, Any]:
     }
 
 
+def _reasoning_tokens(record: Dict[str, Any]) -> int:
+    """Extract reasoning/thoughts tokens from direct key, billing.parts[4], or billing.raw."""
+    direct = _safe_int(record.get("reasoning"))
+    if direct:
+        return direct
+    billing = record.get("billing")
+    if isinstance(billing, dict):
+        b_parts = billing.get("parts")
+        if isinstance(b_parts, (list, tuple)) and len(b_parts) > 4:
+            val = _safe_int(b_parts[4])
+            if val:
+                return val
+        raw = billing.get("raw")
+        if isinstance(raw, dict):
+            for key in ("reasoning", "thoughts"):
+                val = _safe_int(raw.get(key))
+                if val:
+                    return val
+    return 0
+
+
 def _add_record(
     bucket: Dict[str, Any],
     record: Dict[str, Any],
@@ -266,7 +287,7 @@ def _add_record(
     bucket["output_tokens"] += _safe_int(record.get("output"))
     bucket["cache_read_tokens"] += _safe_int(record.get("cache_read"))
     bucket["cache_write_tokens"] += _safe_int(record.get("cache_write"))
-    bucket["reasoning_tokens"] += _safe_int(record.get("reasoning"))
+    bucket["reasoning_tokens"] += _reasoning_tokens(record)
     bucket["requests"] += 1
     if parts is None:
         bucket["unpriced_tokens"] += total
@@ -681,6 +702,10 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
     return "\n".join(lines)
 
 
+def _md_cell(value: Any) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
+
+
 def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
     """Render GitHub-flavored Markdown comparison tables."""
     lang = "zh" if lang == "zh" else "en"
@@ -734,7 +759,7 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
                 row["current_cost_usd"], row["previous_cost_usd"], row["delta_cost_pct"], lang
             )
             lines.append(
-                f"| {row['label']} | {_fmt_usd(row['current_cost_usd'])} | {_fmt_usd(row['previous_cost_usd'])} | "
+                f"| {_md_cell(row['label'])} | {_fmt_usd(row['current_cost_usd'])} | {_fmt_usd(row['previous_cost_usd'])} | "
                 f"{pct_s} | {_fmt_int(row['current_tokens'])} | {_fmt_int(row['previous_tokens'])} | "
                 f"{_fmt_pct_rate(row['current_cache_hit_rate'], dash)} |"
             )
@@ -753,7 +778,7 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
                 row["current_cost_usd"], row["previous_cost_usd"], row["delta_cost_pct"], lang
             )
             lines.append(
-                f"| `{row['label']}` | {_fmt_usd(row['current_cost_usd'])} | {_fmt_usd(row['previous_cost_usd'])} | "
+                f"| `{_md_cell(row['label'])}` | {_fmt_usd(row['current_cost_usd'])} | {_fmt_usd(row['previous_cost_usd'])} | "
                 f"{_fmt_signed_usd(row['delta_cost_usd'])} | {pct_s} | {_fmt_int(row['current_tokens'])} |"
             )
         lines.append("")
