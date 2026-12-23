@@ -606,7 +606,12 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         )
         with mock.patch.dict(
             os.environ,
-            {"HOME": fake_home, "TOKENS_QWEN_DIR": "", "QWEN_HOME": fake_qwen},
+            {
+                "HOME": fake_home,
+                "USERPROFILE": fake_home,
+                "TOKENS_QWEN_DIR": "",
+                "QWEN_HOME": fake_qwen,
+            },
             clear=False,
         ):
             report = doctor.collect(sources=["qwen"])
@@ -617,13 +622,18 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         src_rows = {row["source"]: row for row in report["sources"]}
         self.assertEqual(1, src_rows["qwen"]["files"])
         self.assertEqual(1, src_rows["qwen"]["readable"])
+        expected_display = (
+            "%USERPROFILE%\\custom-qwen\\tmp"
+            if os.name == "nt"
+            else "~/custom-qwen/tmp"
+        )
         qwen_lines = [
             ln for ln in text.splitlines()
             if ln.lstrip().startswith(("qwen ", "Qwen Code "))
         ]
         self.assertEqual(2, len(qwen_lines), text)
         for ln in qwen_lines:
-            self.assertIn("~/custom-qwen/tmp", ln)
+            self.assertIn(expected_display, ln)
             self.assertNotIn("fake-home", ln)
         self.assertNotIn("SECRET_DOCTOR_CONTENT", text)
         self.assertNotIn("/Users/secret/project", text)

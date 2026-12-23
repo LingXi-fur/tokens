@@ -2039,8 +2039,9 @@ class SetupMacIntegrationsTests(unittest.TestCase):
             "import sys\n"
             "from tokens_cli import cli\n"
             "for target in ('swiftbar', 'raycast'):\n"
+            "    sys.argv = ['tokens', 'setup', target, '--print']\n"
             "    try:\n"
-            "        cli.main(['setup', target, '--print'])\n"
+            "        cli.main()\n"
             "    except SystemExit as e:\n"
             "        assert e.code == 0\n"
             "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
@@ -2054,9 +2055,10 @@ class SetupMacIntegrationsTests(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
-        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        self.assertEqual(0, proc.returncode, (proc.stderr or "") + (proc.stdout or ""))
 
 
 class SetupMcpExtraTests(unittest.TestCase):
@@ -2792,8 +2794,9 @@ class SetupDesktopBarTests(unittest.TestCase):
             "import sys\n"
             "from tokens_cli import cli\n"
             "for target in ('sketchybar', 'waybar'):\n"
+            "    sys.argv = ['tokens', 'setup', target, '--print']\n"
             "    try:\n"
-            "        cli.main(['setup', target, '--print'])\n"
+            "        cli.main()\n"
             "    except SystemExit as e:\n"
             "        assert e.code == 0\n"
             "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
@@ -2807,9 +2810,10 @@ class SetupDesktopBarTests(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
-        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+        self.assertEqual(0, proc.returncode, (proc.stderr or "") + (proc.stdout or ""))
 
     def test_generated_scripts_safe_with_unset_home_and_unicode_line_seps(self) -> None:
         bash = shutil.which("bash")

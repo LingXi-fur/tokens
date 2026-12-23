@@ -487,7 +487,7 @@ class PiParseAndPrivacyTests(unittest.TestCase):
         )
         with mock.patch.dict(
             os.environ,
-            {"HOME": fake_home, "PI_CODING_AGENT_DIR": fake_agent},
+            {"HOME": fake_home, "USERPROFILE": fake_home, "PI_CODING_AGENT_DIR": fake_agent},
             clear=False,
         ):
             report = doctor.collect(sources=["pi"])
@@ -499,14 +499,19 @@ class PiParseAndPrivacyTests(unittest.TestCase):
         self.assertTrue(src_rows["pi"]["exists"])
         self.assertEqual(1, src_rows["pi"]["files"])
         self.assertEqual(1, src_rows["pi"]["readable"])
-        self.assertIn("~/custom-pi/sessions", text)
+        expected_display = (
+            "%USERPROFILE%\\custom-pi\\sessions"
+            if os.name == "nt"
+            else "~/custom-pi/sessions"
+        )
+        self.assertIn(expected_display, text)
         pi_lines = [
             ln for ln in text.splitlines()
             if ln.lstrip().startswith(("pi ", "Pi "))
         ]
         self.assertEqual(2, len(pi_lines), text)
         for ln in pi_lines:
-            self.assertIn("~/custom-pi/sessions", ln)
+            self.assertIn(expected_display, ln)
             self.assertNotIn("fake-home", ln)
         self.assertNotIn("SECRET_DOCTOR_CONTENT", text)
         self.assertNotIn("/Users/secret/project", text)
