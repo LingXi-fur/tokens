@@ -238,6 +238,13 @@ class _SnapshotState:
 
 def _start_server(html):
     state = _SnapshotState(html)
+    stopping = threading.Event()
+
+    class _Server(ThreadingHTTPServer):
+        def shutdown(self):
+            # Cancel delayed responses before they can write into a later test.
+            stopping.set()
+            super().shutdown()
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -246,6 +253,13 @@ def _start_server(html):
 
         def log_message(self, *args):
             return
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                # The browser can reset an idle connection after a successful GET.
+                self.close_connection = True
 
         def do_GET(self):
             path = self.path.split("?")[0]
@@ -288,8 +302,9 @@ def _start_server(html):
             try:
                 if gate is not None:
                     gate.wait(30)
-                if response.get("delay"):
-                    time.sleep(float(response["delay"]))
+                if response.get("delay") and stopping.wait(float(response["delay"])):
+                    self.close_connection = True
+                    return
                 if response.get("hangup"):
                     return self._drop()
                 etag = response.get("etag")
@@ -311,12 +326,14 @@ def _start_server(html):
                     self.end_headers()
                     self.wfile.write(payload)
                 except OSError:
-                    pass  # the page aborted this request (watchdog / cancel)
+                    # The page aborted the request. Do not read another request
+                    # from a reset keep-alive connection.
+                    self.close_connection = True
             finally:
                 if done is not None:
                     done.set()
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd = _Server(("127.0.0.1", 0), _Handler)
     httpd.daemon_threads = True
     # Small poll_interval so httpd.shutdown() returns promptly in cleanup.
     thread = threading.Thread(
@@ -420,8 +437,9 @@ class DashboardLiveRuntimeTests(unittest.TestCase):
         state.default = default
         state.status_default = status_default
         self._httpd = httpd
-        self.addCleanup(httpd.shutdown)
+        # Cleanups run in reverse order, after the browser context closes.
         self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
         context = self._browser.new_context(
             viewport=viewport or {"width": 1280, "height": 820},
             color_scheme="light",
