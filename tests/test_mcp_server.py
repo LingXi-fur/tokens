@@ -1,6 +1,7 @@
 """Tests for `tokens mcp` zero-dependency local read-only MCP server."""
 from __future__ import annotations
 
+from tests import _hermetic  # noqa: F401
 from datetime import datetime, timedelta, timezone
 import io
 import json

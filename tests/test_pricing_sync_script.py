@@ -1,6 +1,7 @@
 """Offline unit tests for scripts/sync_pricing_catalog.py and refresh-pricing.yml."""
 from __future__ import annotations
 
+from tests import _hermetic  # noqa: F401
 import copy
 import json
 import os
