@@ -516,6 +516,289 @@ class PricingCatalogTests(unittest.TestCase):
         self.assertEqual(400, r_bad.status)
         self.assertEqual(b"", b_bad)
 
+    def test_litellm_first_party_prefix_indexing_and_reseller_exclusion(self):
+        raw_litellm = {
+            "anthropic/claude-custom-x": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000010,
+            },
+            "openai/gpt-custom-x": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+            },
+            "gemini/gemini-custom-x": {
+                "litellm_provider": "gemini",
+                "input_cost_per_token": 0.0000005,
+                "output_cost_per_token": 0.000002,
+            },
+            "google/gemini-google-x": {
+                "litellm_provider": "google",
+                "input_cost_per_token": 0.0000005,
+                "output_cost_per_token": 0.000002,
+            },
+            "deepseek/deepseek-custom-x": {
+                "litellm_provider": "deepseek",
+                "input_cost_per_token": 0.0000002,
+                "output_cost_per_token": 0.000001,
+            },
+            "moonshot/kimi-custom-x": {
+                "litellm_provider": "moonshot",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000003,
+            },
+            "zai/glm-custom-x": {
+                "litellm_provider": "zai",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+            },
+            "zhipu/glm-zhipu-x": {
+                "litellm_provider": "zhipu",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000004,
+            },
+            "stepfun/step-custom-x": {
+                "litellm_provider": "stepfun",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+            },
+            # Prefixed appears before exact bare -> exact bare MUST win.
+            "anthropic/claude-exact-wins": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000009,
+                "output_cost_per_token": 0.000090,
+            },
+            "claude-exact-wins": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+            },
+            # Resellers must keep exact keys and NEVER populate bare suffixes.
+            "bedrock/claude-resold-x": {
+                "litellm_provider": "bedrock",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000020,
+            },
+            "azure/gpt-resold-x": {
+                "litellm_provider": "azure",
+                "input_cost_per_token": 0.000005,
+                "output_cost_per_token": 0.000025,
+            },
+            "vertex_ai/gemini-resold-x": {
+                "litellm_provider": "vertex_ai",
+                "input_cost_per_token": 0.000006,
+                "output_cost_per_token": 0.000030,
+            },
+            "together_ai/deepseek-resold-x": {
+                "litellm_provider": "together_ai",
+                "input_cost_per_token": 0.000007,
+                "output_cost_per_token": 0.000035,
+            },
+        }
+        parsed = pricing_catalog.parse_litellm_catalog(raw_litellm, fallback_date="2026-12-22")
+
+        for prefixed, bare in (
+            ("anthropic/claude-custom-x", "claude-custom-x"),
+            ("openai/gpt-custom-x", "gpt-custom-x"),
+            ("gemini/gemini-custom-x", "gemini-custom-x"),
+            ("google/gemini-google-x", "gemini-google-x"),
+            ("deepseek/deepseek-custom-x", "deepseek-custom-x"),
+            ("moonshot/kimi-custom-x", "kimi-custom-x"),
+            ("zai/glm-custom-x", "glm-custom-x"),
+            ("zhipu/glm-zhipu-x", "glm-zhipu-x"),
+            ("stepfun/step-custom-x", "step-custom-x"),
+        ):
+            with self.subTest(prefixed=prefixed):
+                self.assertIn(prefixed, parsed)
+                self.assertIn(bare, parsed)
+                self.assertEqual(parsed[prefixed]["rates"], parsed[bare]["rates"])
+
+        # Exact bare entry wins over prefixed entry.
+        self.assertEqual(["3", "15", "", "", ""], parsed["claude-exact-wins"]["rates"])
+        self.assertEqual(["9", "90", "", "", ""], parsed["anthropic/claude-exact-wins"]["rates"])
+
+        # Reseller prefixes never leak bare keys.
+        for prefixed, bare in (
+            ("bedrock/claude-resold-x", "claude-resold-x"),
+            ("azure/gpt-resold-x", "gpt-resold-x"),
+            ("vertex_ai/gemini-resold-x", "gemini-resold-x"),
+            ("together_ai/deepseek-resold-x", "deepseek-resold-x"),
+        ):
+            with self.subTest(reseller=prefixed):
+                self.assertIn(prefixed, parsed)
+                self.assertNotIn(bare, parsed)
+
+        # Official catalog overrides LiteLLM bare entry when merged.
+        raw_official = {
+            "schema": 1,
+            "date": "2026-12-22",
+            "prices": {
+                "claude-custom-x": {
+                    "vendor": "anthropic",
+                    "rates": ["1.25", "6.25", "0.125", "", ""],
+                },
+            },
+        }
+        pricing_catalog.update_catalog(
+            source="all",
+            cache_dir=self.cache_dir,
+            fetcher=lambda url: raw_official if url == pricing_catalog.OFFICIAL_URL else raw_litellm,
+            now=datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc),
+        )
+        loaded = pricing_catalog.load_catalog(self.cache_dir)
+        self.assertEqual("official_catalog", loaded["prices"]["claude-custom-x"]["catalog"])
+        self.assertEqual(["1.25", "6.25", "0.125", "", ""], loaded["prices"]["claude-custom-x"]["rates"])
+
+        # lookup_catalog_entry: exact first, then single-slash <prefix>/<bare>, zero fuzzy.
+        self.assertEqual(
+            ["9", "90", "", "", ""],
+            pricing_catalog.lookup_catalog_entry(loaded, "anthropic/claude-exact-wins")["rates"],
+        )
+        self.assertEqual(
+            ["3", "15", "", "", ""],
+            pricing_catalog.lookup_catalog_entry(loaded, "custom-router/claude-exact-wins")["rates"],
+        )
+        self.assertIsNone(pricing_catalog.lookup_catalog_entry(loaded, "a/b/claude-exact-wins"))
+        self.assertIsNone(pricing_catalog.lookup_catalog_entry(loaded, "claude-exact-win"))
+
+        # filter_catalog_for_models uses lookup_catalog_entry and keeps caller key.
+        filtered = pricing_catalog.filter_catalog_for_models(
+            loaded, ["custom-router/gpt-custom-x", "deepseek-custom-x"]
+        )
+        self.assertIn("custom-router/gpt-custom-x", filtered["prices"])
+        self.assertEqual(["1", "4", "", "", ""], filtered["prices"]["custom-router/gpt-custom-x"]["rates"])
+        self.assertIn("deepseek-custom-x", filtered["prices"])
+
+        # outcomes._reference_rates exposes bare key even from a legacy cache containing only prefixed keys.
+        legacy_catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-22T12:00:00Z",
+            "sources": ["litellm"],
+            "prices": {
+                "anthropic/legacy-only-model": {
+                    "vendor": "anthropic",
+                    "rates": ["2.5", "12.5", "0.25", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-22",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "bedrock/legacy-resold-model": {
+                    "vendor": "bedrock",
+                    "rates": ["8", "40", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-22",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(legacy_catalog, cache_dir=self.cache_dir)
+        rates = outcomes._reference_rates()
+        self.assertEqual([Decimal("2.5"), Decimal("12.5"), Decimal("0.25"), None, None], rates["legacy-only-model"])
+        self.assertIn("bedrock/legacy-resold-model", rates)
+        self.assertNotIn("legacy-resold-model", rates)
+
+    def test_cli_pricing_search_offline_json_zh_and_bad_args(self):
+        # Strictly zero network allowed during search.
+        with mock.patch.object(
+            pricing_catalog, "_https_get_json",
+            side_effect=AssertionError("pricing search must stay strictly offline"),
+        ):
+            # 1. Uncached search falls back to built-in official rates + prints update hint.
+            rc_en, out_en, err_en = self._run_cli(["pricing", "search", "claude"])
+            self.assertEqual(0, rc_en, err_en)
+            self.assertIn("official", out_en)
+            self.assertIn("tokens pricing update", out_en)
+
+            rc_zh, out_zh, err_zh = self._run_cli(["pricing", "search", "claude", "--lang", "zh"])
+            self.assertEqual(0, rc_zh, err_zh)
+            self.assertIn("tokens pricing update", out_zh)
+            self.assertIn("提示", out_zh)
+
+            # 2. Populate local cache with LiteLLM + OpenRouter entries.
+            pricing_catalog.update_catalog(
+                source="litellm",
+                cache_dir=self.cache_dir,
+                fetcher=lambda _url: {
+                    "anthropic/claude-catalog-extra": {
+                        "litellm_provider": "anthropic",
+                        "input_cost_per_token": 0.000002,
+                        "output_cost_per_token": 0.000008,
+                        "cache_read_input_token_cost": 0.0000002,
+                        "output_cost_per_reasoning_token": 0.000008,
+                    },
+                    "claude-opus-5.5": {
+                        "litellm_provider": "anthropic",
+                        "input_cost_per_token": 0.000999,
+                        "output_cost_per_token": 0.000999,
+                    },
+                    "acme-vendor-model": {
+                        "litellm_provider": "acmevendor",
+                        "input_cost_per_token": 0.000001,
+                        "output_cost_per_token": 0.000003,
+                    },
+                },
+                now=datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc),
+            )
+
+            # Built-in official wins over cached LiteLLM on claude-opus-5.5.
+            rc_j, out_j, err_j = self._run_cli(["pricing", "search", "claude-opus-5.5", "--json"])
+            self.assertEqual(0, rc_j, err_j)
+            data_j = json.loads(out_j)
+            self.assertTrue(data_j["cached"])
+            self.assertEqual("2026-12-22T10:00:00Z", data_j["updated_at"])
+            first = data_j["results"][0]
+            self.assertEqual("claude-opus-5.5", first["model"])
+            self.assertEqual("official", first["source"])
+            self.assertEqual("4", first["rates"]["input"])
+            self.assertEqual("20", first["rates"]["output"])
+
+            # Cached LiteLLM search matches by model & vendor, --limit works.
+            rc_lim, out_lim, _ = self._run_cli(["pricing", "search", "claude", "--limit", "2", "--json"])
+            self.assertEqual(0, rc_lim)
+            data_lim = json.loads(out_lim)
+            self.assertEqual(2, len(data_lim["results"]))
+            self.assertGreater(data_lim["total_matches"], 2)
+
+            rc_lim_txt, out_lim_txt, _ = self._run_cli(["pricing", "search", "claude", "--limit", "2"])
+            self.assertEqual(0, rc_lim_txt)
+            self.assertIn("--limit N", out_lim_txt)
+            self.assertNotIn("not cached yet", out_lim_txt)
+
+            # Vendor match (case-insensitive).
+            rc_v, out_v, _ = self._run_cli(["pricing", "search", "ACMEVENDOR", "--json"])
+            self.assertEqual(0, rc_v)
+            data_v = json.loads(out_v)
+            self.assertEqual(["acme-vendor-model"], [r["model"] for r in data_v["results"]])
+            self.assertEqual("litellm", data_v["results"][0]["source"])
+
+            # No matches exits 0 cleanly.
+            rc_none, out_none, _ = self._run_cli(["pricing", "search", "zzz-nonexistent-xyz"])
+            self.assertEqual(0, rc_none)
+            self.assertIn("zzz-nonexistent-xyz", out_none)
+
+            # Help text lists search in both languages.
+            rc_he, out_he, _ = self._run_cli(["pricing", "--help"])
+            self.assertEqual(0, rc_he)
+            self.assertIn("search", out_he)
+            rc_hz, out_hz, _ = self._run_cli(["pricing", "--help", "--lang", "zh"])
+            self.assertEqual(0, rc_hz)
+            self.assertIn("search", out_hz)
+
+            # Bad args exit code 2.
+            for bad_argv in (
+                ["pricing", "search", ""],
+                ["pricing", "search", "   "],
+                ["pricing", "search", "claude", "--limit", "0"],
+                ["pricing", "search", "claude", "--limit", "-3"],
+                ["pricing", "search", "claude", "--limit", "abc"],
+            ):
+                with self.subTest(bad_argv=bad_argv):
+                    rc_bad, _, _ = self._run_cli(bad_argv)
+                    self.assertEqual(2, rc_bad)
+
 
 if __name__ == "__main__":
     unittest.main()
