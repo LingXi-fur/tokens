@@ -43,9 +43,10 @@
 - **Bento 2× Retina PNG 分享卡片（`#134`）：** Hero 按钮弹出中英双语弹窗，支持深浅色切换、保存 PNG（`tokens-card-<range>.png`）及复制图片（含剪贴板降级提示）。仅从 `currentAgg` 取聚合数据，绝不含项目名、仓库路径、`cwd`、会话 ID 或标题。
 - **`tokens setup starship` 与 `tokens setup tmux`（`#139`）：** 管理 `~/.config/starship.toml`（支持 `STARSHIP_CONFIG`）与 `~/.config/tmux/tmux.conf` / `~/.tmux.conf`（支持 `TOKENS_TMUX_CONF`）中的 `# >>> tokens-managed starship|tmux >>>` 配置块。默认拒绝覆盖非托管冲突（需 `--force`），拦阻损坏或半截标记，并对 `--command` 做控制字符与注入校验。
 
-### 公开价目表 v2 与每周自动校验（`#135`、`#140`）
+### 公开价目表 v2 与每周自动校验（`#135`、`#140`、`#142`）
 
-- **一手厂商前缀裸名匹配（`#135`）：** `parse_litellm_catalog()` 与 `outcomes._reference_rates()` 仅为 `anthropic/`、`openai/`、`gemini/`、`google/`、`deepseek/`、`moonshot/`、`zai/`、`zhipu/`、`stepfun/` 补齐裸名键，绝不覆盖官方参考价，也不索引 `bedrock/`、`azure/`、`vertex_ai/`、`together_ai/` 等转售前缀。
+- **一手厂商前缀裸名匹配（`#135`、`#142`）：** `parse_litellm_catalog()` 与 `outcomes._reference_rates()` 仅为 `anthropic/`、`openai/`、`gemini/`、`google/`、`deepseek/`、`moonshot/`、`zai/`、`zhipu/`、`stepfun/` 补齐裸名键，并补充低优先级 `vertex_ai/gemini-*` 与 `vertex_ai/claude-*` 回退匹配（`#142`），绝不覆盖官方参考价，也不索引 `bedrock/`、`azure/`、`together_ai/`、`vertex_ai/mistral-*` 或多级区域前缀（如 `vertex_ai/us/gemini-*`）。
+- **并行拉取与更清晰的未收录模型提示（`#142`）：** `official` 与 `litellm` 改为并行拉取并返回脱敏错误分类（`timeout`、`network_error`、`http_NNN`、`invalid_json`），将实时快照刷新超时从 10s 提升至 20s，并在仍有剩余待定价模型未收录于公开价目表时给出明确的中英文状态文案。
 - **`tokens pricing search <query> [--limit N] [--json] [--lang en|zh]`：** 纯离线搜索内置官方参考价与本地价目表缓存。
 - **`tokens doctor` 价目表状态：** 在终端（中英文）与 `--json` 新增只读 `pricing_catalog` 字段（`cached`、`updated_at`、`total_count`、`sources`），存在未定价模型且未缓存时打印引导提示。
 - **`scripts/sync_pricing_catalog.py` 与 `.github/workflows/refresh-pricing.yml`（`#140`）：** 纯标准库离线 `--check` 校验器（对齐 `docs/pricing.json` 的 `schema: 1` 与 5 槽位十进制字符串费率，拒绝 `NaN`/`Infinity`/重复键/本机路径）、`--sync-from` / `--fetch` LiteLLM 同步（默认 `--add-missing-only`、可选 `--update-existing`、零 diff 幂等、`--dry-run` 默认），以及每周一 PR-only GitHub Actions 工作流（`bot/pricing-catalog-refresh`，绝不直推 `main`）。
