@@ -3329,6 +3329,7 @@
   let cmdkItems = [];
   let cmdkLastFocus = null;
   let cmdkStatusTimer = 0;
+  let cmdkFocusTimer = 0;
 
   function cmdkIsOpen() {
     const modal = document.getElementById('tk-cmdk-modal');
@@ -3636,12 +3637,18 @@
     modal.classList.add('open');
     modal.setAttribute('aria-hidden', 'false');
     syncDockVisibility();
-    setTimeout(() => { input.focus(); }, 10);
+    clearTimeout(cmdkFocusTimer);
+    cmdkFocusTimer = setTimeout(() => {
+      cmdkFocusTimer = 0;
+      if (cmdkIsOpen()) input.focus();
+    }, 10);
   }
 
   function closeCmdK(skipRestoreFocus) {
     const modal = document.getElementById('tk-cmdk-modal');
     if (!modal || !modal.classList.contains('open')) return;
+    clearTimeout(cmdkFocusTimer);
+    cmdkFocusTimer = 0;
     modal.classList.remove('open');
     modal.setAttribute('aria-hidden', 'true');
     const opener = cmdkLastFocus;
