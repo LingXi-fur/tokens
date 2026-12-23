@@ -340,10 +340,8 @@ def parse_state(path: str) -> tuple[list[dict], int]:
             if not isinstance(raw_usage, dict):
                 continue
 
-            if entry_id:
-                if entry_id in seen_assistant_ids:
-                    continue
-                seen_assistant_ids.add(entry_id)
+            if entry_id and entry_id in seen_assistant_ids:
+                continue
 
             # Metadata-only usage extraction; never retain content/cost/prose.
             usage_present: dict[str, int] = {}
@@ -380,6 +378,9 @@ def parse_state(path: str) -> tuple[list[dict], int]:
                 MISSING_TIME_COUNT += 1
                 partial += 1
                 continue
+
+            if entry_id:
+                seen_assistant_ids.add(entry_id)
 
             model = _normalize_model(message.get("model"), message.get("provider"))
             if not model:

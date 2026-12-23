@@ -380,19 +380,24 @@ class PiParseAndPrivacyTests(unittest.TestCase):
                 {"type": "message", "id": "bad-str", "timestamp": "2026-12-20T12:00:06Z", "message": {"role": "assistant", "usage": {"input": "10", "output": 5}}},
                 # Missing timestamp -> skipped & partial++ & MISSING_TIME_COUNT++.
                 {"type": "message", "id": "no-ts", "message": {"role": "assistant", "usage": {"input": 10, "output": 2}}},
+                # Invalid/zero/missing-ts entry must NOT shadow a later valid entry with the same id.
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:07Z", "message": {"role": "assistant", "usage": {"input": 0, "output": 0}}},
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:08Z", "message": {"role": "assistant", "usage": {"input": 8, "output": 4}}},
+                {"type": "message", "id": "shadow-id", "timestamp": "2026-12-20T12:00:09Z", "message": {"role": "assistant", "usage": {"input": 99, "output": 99}}},
             ],
         )
         before_missing = pi_usage.MISSING_TIME_COUNT
         before_zero = pi_usage.ZERO_TOKEN_COUNT
         records, partial = pi_usage.parse_state(str(log))
-        self.assertEqual(1, len(records))
+        self.assertEqual(2, len(records))
         self.assertEqual("fallback-name", records[0]["session"])
         self.assertEqual("unknown", records[0]["model"])
         self.assertEqual(12, records[0]["total"])
+        self.assertEqual(12, records[1]["total"])
         # 3 corrupt lines + 4 invalid token entries + 1 missing ts = 8
         self.assertEqual(8, partial)
         self.assertEqual(before_missing + 1, pi_usage.MISSING_TIME_COUNT)
-        self.assertEqual(before_zero + 1, pi_usage.ZERO_TOKEN_COUNT)
+        self.assertEqual(before_zero + 2, pi_usage.ZERO_TOKEN_COUNT)
 
     def test_dual_timezone_date_bucketing(self):
         # 2026-12-20T20:00:00Z -> 2026-12-20 in UTC, 2026-12-21 in Asia/Shanghai.
@@ -495,7 +500,14 @@ class PiParseAndPrivacyTests(unittest.TestCase):
         self.assertEqual(1, src_rows["pi"]["files"])
         self.assertEqual(1, src_rows["pi"]["readable"])
         self.assertIn("~/custom-pi/sessions", text)
-        self.assertNotIn("fake-home", text)
+        pi_lines = [
+            ln for ln in text.splitlines()
+            if ln.lstrip().startswith(("pi ", "Pi "))
+        ]
+        self.assertEqual(2, len(pi_lines), text)
+        for ln in pi_lines:
+            self.assertIn("~/custom-pi/sessions", ln)
+            self.assertNotIn("fake-home", ln)
         self.assertNotIn("SECRET_DOCTOR_CONTENT", text)
         self.assertNotIn("/Users/secret/project", text)
 
