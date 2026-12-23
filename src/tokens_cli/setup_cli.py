@@ -1,4 +1,4 @@
-"""Safe, reversible setup helpers (Claude Code statusLine, Starship, tmux, MCP, SwiftBar, Raycast).
+"""Safe, reversible setup helpers (statusLine, Starship, tmux, MCP, status bars).
 
 Keeps top-level imports strictly stdlib + ``lang`` so ``tokens setup`` stays
 fast and never reads or scans local AI CLI logs.  The Claude settings path is
@@ -29,17 +29,28 @@ TARGET_STARSHIP = "starship"
 TARGET_TMUX = "tmux"
 TARGET_MCP_CLAUDE = "mcp-claude"
 TARGET_MCP_CURSOR = "mcp-cursor"
+TARGET_MCP_CODEX = "mcp-codex"
+TARGET_MCP_GEMINI = "mcp-gemini"
+TARGET_MCP_WINDSURF = "mcp-windsurf"
 TARGET_SWIFTBAR = "swiftbar"
 TARGET_RAYCAST = "raycast"
+TARGET_SKETCHYBAR = "sketchybar"
+TARGET_WAYBAR = "waybar"
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
 TMUX_MARKER_START = "# >>> tokens-managed tmux >>>"
 TMUX_MARKER_END = "# <<< tokens-managed tmux <<<"
+CODEX_MCP_MARKER_START = "# >>> tokens mcp-codex >>>"
+CODEX_MCP_MARKER_END = "# <<< tokens mcp-codex <<<"
 SWIFTBAR_SCRIPT_NAME = "tokens.5m.sh"
 RAYCAST_SCRIPT_NAME = "tokens-summary.sh"
+SKETCHYBAR_SCRIPT_NAME = "tokens.sh"
+WAYBAR_SCRIPT_NAME = "tokens-waybar.sh"
 SWIFTBAR_MARKER = "# tokens-managed: swiftbar"
 RAYCAST_MARKER = "# tokens-managed: raycast"
+SKETCHYBAR_MARKER = "# tokens-managed: sketchybar"
+WAYBAR_MARKER = "# tokens-managed: waybar"
 TOKENS_COMMAND_PREFIX = "# tokens-command: "
 _UNSAFE_UNQUOTED_SHELL_CHARS = frozenset(";|&><()")
 
@@ -53,9 +64,23 @@ _TOML_CUSTOM_TOKENS_SUB_RE = re.compile(
 _TOML_INLINE_CUSTOM_TOKENS_RE = re.compile(
     r"^\s*custom\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[A-Za-z0-9_\"'-]+)*\s*="
 )
+_TOML_CODEX_MCP_TABLE_RE = re.compile(
+    r"^\s*\[\s*mcp_servers\s*\.\s*(?:tokens|\"tokens\"|'tokens')\s*\]\s*(?:#.*)?$"
+)
+_TOML_CODEX_MCP_SUB_RE = re.compile(
+    r"^\s*\[{1,2}\s*mcp_servers\s*\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[^\]]+)?\s*\]{1,2}\s*(?:#.*)?$"
+)
+_TOML_INLINE_CODEX_MCP_RE = re.compile(
+    r"^\s*mcp_servers\s*(?:\.\s*(?:tokens|\"tokens\"|'tokens')(?:\s*\.\s*[A-Za-z0-9_\"'-]+)*\s*=|=\s*\{)"
+)
+_WINDOWS_PATH_RE = re.compile(r'(?:^|[\s"\'])(?:[A-Za-z]:\\|\\\\[^\\])')
 _TOML_COMMAND_VALUE_RE = re.compile(
     r'^\s*command\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$'
 )
+_TOML_ARGS_VALUE_RE = re.compile(
+    r"^\s*args\s*=\s*\[(.*)\]\s*(?:#.*)?$"
+)
+_TOML_QUOTED_ITEM_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _TMUX_SET_STATUS_RE = re.compile(r"#\(([^)]*)\)")
 
 _VALUE_FLAGS_BEFORE_SETUP = frozenset({
@@ -168,6 +193,50 @@ _SETUP_TEXT = {
             "Refusing to overwrite existing unmanaged script at {path}. "
             "Pass --force to back up the file and replace it."
         ),
+        "codex_mcp_installed": "Configured Codex MCP server [mcp_servers.tokens] in {path}",
+        "codex_mcp_installed_next": "Restart Codex CLI (or reload MCP servers) to pick up the read-only `tokens` MCP server.",
+        "codex_mcp_already_configured": "Codex MCP server [mcp_servers.tokens] is already configured in {path} ({command}).",
+        "codex_mcp_would_install": "[dry-run] Would add tokens-managed [mcp_servers.tokens] block to {path}",
+        "codex_mcp_would_replace": "[dry-run] Would back up and update tokens-managed [mcp_servers.tokens] block in {path}",
+        "codex_mcp_would_uninstall": "[dry-run] Would remove tokens-managed [mcp_servers.tokens] block from {path}",
+        "codex_mcp_uninstalled": "Removed tokens-managed [mcp_servers.tokens] block from {path}",
+        "codex_mcp_uninstall_missing": "Nothing to uninstall: Codex config file does not exist ({path}).",
+        "codex_mcp_uninstall_not_configured": "Nothing to uninstall: no tokens-managed [mcp_servers.tokens] block found in {path}.",
+        "codex_mcp_uninstall_external": "Skipped uninstall: [mcp_servers.tokens] in {path} is not managed by tokens markers.",
+        "codex_mcp_refuse_external": (
+            "Refusing to overwrite existing unmanaged [mcp_servers.tokens] in {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
+        "codex_mcp_ambiguous_external": (
+            "Refusing to modify {path}: existing [mcp_servers.tokens] definition is ambiguous "
+            "(multiple, nested, or inline entries). Edit it manually and retry."
+        ),
+        "sketchybar_installed": "Installed SketchyBar plugin script in {path}",
+        "sketchybar_installed_next": "Wire {path} into your SketchyBar item (`sketchybar --add item tokens right --set tokens update_freq=300 script=\"{path}\"`). Make sure `tokens serve` is running.",
+        "sketchybar_already_configured": "SketchyBar plugin is already configured in {path} ({command}).",
+        "sketchybar_would_install": "[dry-run] Would write executable SketchyBar plugin to {path}",
+        "sketchybar_would_replace": "[dry-run] Would back up and replace SketchyBar plugin at {path}",
+        "sketchybar_would_uninstall": "[dry-run] Would back up and remove tokens-managed SketchyBar plugin {path}",
+        "sketchybar_uninstalled": "Removed tokens-managed SketchyBar plugin {path}",
+        "sketchybar_uninstall_missing": "Nothing to uninstall: SketchyBar plugin does not exist ({path}).",
+        "sketchybar_uninstall_external": "Skipped uninstall: {path} is not managed by tokens.",
+        "sketchybar_refuse_external": (
+            "Refusing to overwrite existing unmanaged script at {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
+        "waybar_installed": "Installed Waybar module script in {path}",
+        "waybar_installed_next": "Add this custom module snippet to your Waybar config.jsonc and make sure `tokens serve` is running:",
+        "waybar_already_configured": "Waybar module script is already configured in {path} ({command}).",
+        "waybar_would_install": "[dry-run] Would write executable Waybar module script to {path}",
+        "waybar_would_replace": "[dry-run] Would back up and replace Waybar module script at {path}",
+        "waybar_would_uninstall": "[dry-run] Would back up and remove tokens-managed Waybar module script {path}",
+        "waybar_uninstalled": "Removed tokens-managed Waybar module script {path}",
+        "waybar_uninstall_missing": "Nothing to uninstall: Waybar module script does not exist ({path}).",
+        "waybar_uninstall_external": "Skipped uninstall: {path} is not managed by tokens.",
+        "waybar_refuse_external": (
+            "Refusing to overwrite existing unmanaged script at {path}. "
+            "Pass --force to back up the file and replace it."
+        ),
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -272,6 +341,50 @@ _SETUP_TEXT = {
             "已拒绝覆盖 {path} 中现有的未托管脚本。"
             "如确认替换（会先自动备份原文件），请加 --force。"
         ),
+        "codex_mcp_installed": "已在 {path} 配置 Codex MCP 服务 [mcp_servers.tokens]",
+        "codex_mcp_installed_next": "重启 Codex CLI（或重载 MCP 服务）即可启用只读的 `tokens` MCP 服务。",
+        "codex_mcp_already_configured": "{path} 已配置 Codex MCP 服务 [mcp_servers.tokens]（{command}），无需修改。",
+        "codex_mcp_would_install": "[演练] 将在 {path} 添加由 tokens 管理的 [mcp_servers.tokens] 配置块",
+        "codex_mcp_would_replace": "[演练] 将备份并更新 {path} 中的 [mcp_servers.tokens] 配置块",
+        "codex_mcp_would_uninstall": "[演练] 将从 {path} 移除由 tokens 管理的 [mcp_servers.tokens] 配置块",
+        "codex_mcp_uninstalled": "已从 {path} 移除由 tokens 管理的 [mcp_servers.tokens] 配置块",
+        "codex_mcp_uninstall_missing": "无需卸载：Codex 配置文件不存在（{path}）。",
+        "codex_mcp_uninstall_not_configured": "无需卸载：{path} 中未找到由 tokens 管理的 [mcp_servers.tokens] 配置块。",
+        "codex_mcp_uninstall_external": "已跳过卸载：{path} 中的 [mcp_servers.tokens] 不是由 tokens 标记管理的。",
+        "codex_mcp_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管 [mcp_servers.tokens]。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
+        "codex_mcp_ambiguous_external": (
+            "已拒绝修改 {path}：现有的 [mcp_servers.tokens] 定义存在歧义（多处定义、子表或内联键）。"
+            "请手动整理后重试。"
+        ),
+        "sketchybar_installed": "已在 {path} 安装 SketchyBar 插件脚本",
+        "sketchybar_installed_next": "可在 SketchyBar 配置中绑定 {path}（`sketchybar --add item tokens right --set tokens update_freq=300 script=\"{path}\"`），并确保 `tokens serve` 正在运行。",
+        "sketchybar_already_configured": "{path} 已配置 SketchyBar 插件脚本（{command}），无需修改。",
+        "sketchybar_would_install": "[演练] 将在 {path} 写入可执行的 SketchyBar 插件脚本",
+        "sketchybar_would_replace": "[演练] 将备份并替换 {path} 中的 SketchyBar 插件脚本",
+        "sketchybar_would_uninstall": "[演练] 将备份并移除由 tokens 管理的 SketchyBar 插件脚本 {path}",
+        "sketchybar_uninstalled": "已移除由 tokens 管理的 SketchyBar 插件脚本 {path}",
+        "sketchybar_uninstall_missing": "无需卸载：SketchyBar 插件脚本不存在（{path}）。",
+        "sketchybar_uninstall_external": "已跳过卸载：{path} 不是由 tokens 管理的脚本。",
+        "sketchybar_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管脚本。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
+        "waybar_installed": "已在 {path} 安装 Waybar 模块脚本",
+        "waybar_installed_next": "将以下自定义模块片段添加到 Waybar 的 config.jsonc，并确保 `tokens serve` 正在运行：",
+        "waybar_already_configured": "{path} 已配置 Waybar 模块脚本（{command}），无需修改。",
+        "waybar_would_install": "[演练] 将在 {path} 写入可执行的 Waybar 模块脚本",
+        "waybar_would_replace": "[演练] 将备份并替换 {path} 中的 Waybar 模块脚本",
+        "waybar_would_uninstall": "[演练] 将备份并移除由 tokens 管理的 Waybar 模块脚本 {path}",
+        "waybar_uninstalled": "已移除由 tokens 管理的 Waybar 模块脚本 {path}",
+        "waybar_uninstall_missing": "无需卸载：Waybar 模块脚本不存在（{path}）。",
+        "waybar_uninstall_external": "已跳过卸载：{path} 不是由 tokens 管理的脚本。",
+        "waybar_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管脚本。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
     },
 }
 
@@ -315,6 +428,28 @@ _SETUP_HELP = {
             "top-level keys and sibling MCP servers are preserved, and a private "
             "0600 timestamped backup is created before modifying an existing file."
         ),
+        "mcp_codex_help": "register the read-only `tokens mcp` server in Codex CLI",
+        "mcp_codex_desc": (
+            "Safely add or remove a delimited tokens-managed [mcp_servers.tokens] block "
+            "in ~/.codex/config.toml (honoring TOKENS_CODEX_CONFIG first, then "
+            "CODEX_HOME/config.toml). Existing content outside the markers is preserved "
+            "byte-for-byte, and a private 0600 timestamped backup is created before "
+            "modifying an existing file."
+        ),
+        "mcp_gemini_help": "register the read-only `tokens mcp` server in Gemini CLI",
+        "mcp_gemini_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "~/.gemini/settings.json (honoring TOKENS_GEMINI_SETTINGS). All other "
+            "top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
+        "mcp_windsurf_help": "register the read-only `tokens mcp` server in Windsurf",
+        "mcp_windsurf_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "~/.codeium/windsurf/mcp_config.json (honoring TOKENS_WINDSURF_MCP_CONFIG). "
+            "All other top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
         "swiftbar_help": "install a managed SwiftBar/xbar menu bar plugin (`tokens.5m.sh`)",
         "swiftbar_desc": (
             "Safely install or remove an executable tokens-managed SwiftBar plugin "
@@ -333,6 +468,23 @@ _SETUP_HELP = {
             "overwritten without --force, and a private 0600 timestamped backup is "
             "created before replacing or removing an existing file."
         ),
+        "sketchybar_help": "install a managed SketchyBar plugin (`tokens.sh`)",
+        "sketchybar_desc": (
+            "Safely install or remove an executable tokens-managed SketchyBar plugin "
+            "script `tokens.sh` in ~/.config/sketchybar/plugins (honoring "
+            "TOKENS_SKETCHYBAR_DIR, then XDG_CONFIG_HOME/sketchybar/plugins). Existing "
+            "unmanaged scripts are never overwritten without --force, and a private 0600 "
+            "timestamped backup is created before replacing or removing an existing file."
+        ),
+        "waybar_help": "install a managed Waybar JSON module script (`tokens-waybar.sh`)",
+        "waybar_desc": (
+            "Safely install or remove an executable tokens-managed Waybar custom module "
+            "script `tokens-waybar.sh` in ~/.config/waybar/scripts (honoring "
+            "TOKENS_WAYBAR_DIR, then XDG_CONFIG_HOME/waybar/scripts). Outputs valid "
+            "Waybar JSON with safe escaping and prints a copyable config.jsonc snippet. "
+            "Existing unmanaged scripts are never overwritten without --force, and a "
+            "private 0600 timestamped backup is created before replacing or removing."
+        ),
         "help": "show this help message and exit",
         "lang": "output language (en or zh)",
         "dry_run": "show planned action and diff without modifying any file",
@@ -350,8 +502,13 @@ _SETUP_HELP = {
             "  tokens setup tmux --dry-run\n"
             "  tokens setup mcp-claude --dry-run\n"
             "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup mcp-codex --dry-run\n"
+            "  tokens setup mcp-gemini --dry-run\n"
+            "  tokens setup mcp-windsurf --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
-            "  tokens setup raycast --dry-run"
+            "  tokens setup raycast --dry-run\n"
+            "  tokens setup sketchybar --dry-run\n"
+            "  tokens setup waybar --dry-run"
         ),
         "ex_claude": (
             "Examples:\n"
@@ -400,6 +557,41 @@ _SETUP_HELP = {
             "  tokens setup raycast --dry-run\n"
             "  tokens setup raycast\n"
             "  tokens setup raycast --uninstall"
+        ),
+        "ex_mcp_codex": (
+            "Examples:\n"
+            "  tokens setup mcp-codex --print\n"
+            "  tokens setup mcp-codex --dry-run\n"
+            "  tokens setup mcp-codex\n"
+            "  tokens setup mcp-codex --uninstall"
+        ),
+        "ex_mcp_gemini": (
+            "Examples:\n"
+            "  tokens setup mcp-gemini --print\n"
+            "  tokens setup mcp-gemini --dry-run\n"
+            "  tokens setup mcp-gemini\n"
+            "  tokens setup mcp-gemini --uninstall"
+        ),
+        "ex_mcp_windsurf": (
+            "Examples:\n"
+            "  tokens setup mcp-windsurf --print\n"
+            "  tokens setup mcp-windsurf --dry-run\n"
+            "  tokens setup mcp-windsurf\n"
+            "  tokens setup mcp-windsurf --uninstall"
+        ),
+        "ex_sketchybar": (
+            "Examples:\n"
+            "  tokens setup sketchybar --print\n"
+            "  tokens setup sketchybar --dry-run\n"
+            "  tokens setup sketchybar\n"
+            "  tokens setup sketchybar --uninstall"
+        ),
+        "ex_waybar": (
+            "Examples:\n"
+            "  tokens setup waybar --print\n"
+            "  tokens setup waybar --dry-run\n"
+            "  tokens setup waybar\n"
+            "  tokens setup waybar --uninstall"
         ),
     },
     "zh": {
@@ -435,6 +627,24 @@ _SETUP_HELP = {
             "（遵循 TOKENS_CURSOR_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
             "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
         ),
+        "mcp_codex_help": "在 Codex CLI 中注册只读 `tokens mcp` 服务",
+        "mcp_codex_desc": (
+            "安全地向 ~/.codex/config.toml 添加或移除由 tokens 标记界定的 [mcp_servers.tokens] 配置块"
+            "（优先遵循 TOKENS_CODEX_CONFIG，其次 CODEX_HOME/config.toml）。"
+            "标记之外的所有内容按字节原样保留，修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_gemini_help": "在 Gemini CLI 中注册只读 `tokens mcp` 服务",
+        "mcp_gemini_desc": (
+            "安全地向 ~/.gemini/settings.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 TOKENS_GEMINI_SETTINGS）。完整保留所有其他顶层键及兄弟 MCP 服务；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_windsurf_help": "在 Windsurf 中注册只读 `tokens mcp` 服务",
+        "mcp_windsurf_desc": (
+            "安全地向 ~/.codeium/windsurf/mcp_config.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 TOKENS_WINDSURF_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
         "swiftbar_help": "安装由 tokens 管理的 SwiftBar/xbar 菜单栏插件（`tokens.5m.sh`）",
         "swiftbar_desc": (
             "安全地在 ~/Library/Application Support/SwiftBar/Plugins 安装或移除可执行的 "
@@ -449,6 +659,20 @@ _SETUP_HELP = {
             "inline Script Command 脚本 `tokens-summary.sh`（遵循 TOKENS_RAYCAST_DIR）。"
             "未托管脚本在未加 --force 时绝不会被覆盖；替换或移除现有文件前会先创建 "
             "0600 私有权限的时间戳备份。"
+        ),
+        "sketchybar_help": "安装由 tokens 管理的 SketchyBar 插件脚本（`tokens.sh`）",
+        "sketchybar_desc": (
+            "安全地在 ~/.config/sketchybar/plugins 安装或移除可执行的 tokens 托管 "
+            "SketchyBar 插件脚本 `tokens.sh`（优先遵循 TOKENS_SKETCHYBAR_DIR，其次 "
+            "XDG_CONFIG_HOME/sketchybar/plugins）。未托管脚本在未加 --force 时绝不会被覆盖；"
+            "替换或移除现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "waybar_help": "安装由 tokens 管理的 Waybar JSON 模块脚本（`tokens-waybar.sh`）",
+        "waybar_desc": (
+            "安全地在 ~/.config/waybar/scripts 安装或移除可执行的 tokens 托管 Waybar "
+            "自定义模块脚本 `tokens-waybar.sh`（优先遵循 TOKENS_WAYBAR_DIR，其次 "
+            "XDG_CONFIG_HOME/waybar/scripts）。安全转义输出合法 Waybar JSON 并打印可复制的 "
+            "config.jsonc 片段。未托管脚本在未加 --force 时绝不会被覆盖；替换或移除前先创建 0600 备份。"
         ),
         "help": "显示此帮助信息并退出",
         "lang": "输出语言（en 或 zh）",
@@ -467,8 +691,13 @@ _SETUP_HELP = {
             "  tokens setup tmux --dry-run\n"
             "  tokens setup mcp-claude --dry-run\n"
             "  tokens setup mcp-cursor --dry-run\n"
+            "  tokens setup mcp-codex --dry-run\n"
+            "  tokens setup mcp-gemini --dry-run\n"
+            "  tokens setup mcp-windsurf --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
-            "  tokens setup raycast --dry-run"
+            "  tokens setup raycast --dry-run\n"
+            "  tokens setup sketchybar --dry-run\n"
+            "  tokens setup waybar --dry-run"
         ),
         "ex_claude": (
             "示例：\n"
@@ -517,6 +746,41 @@ _SETUP_HELP = {
             "  tokens setup raycast --dry-run\n"
             "  tokens setup raycast\n"
             "  tokens setup raycast --uninstall"
+        ),
+        "ex_mcp_codex": (
+            "示例：\n"
+            "  tokens setup mcp-codex --print\n"
+            "  tokens setup mcp-codex --dry-run\n"
+            "  tokens setup mcp-codex\n"
+            "  tokens setup mcp-codex --uninstall"
+        ),
+        "ex_mcp_gemini": (
+            "示例：\n"
+            "  tokens setup mcp-gemini --print\n"
+            "  tokens setup mcp-gemini --dry-run\n"
+            "  tokens setup mcp-gemini\n"
+            "  tokens setup mcp-gemini --uninstall"
+        ),
+        "ex_mcp_windsurf": (
+            "示例：\n"
+            "  tokens setup mcp-windsurf --print\n"
+            "  tokens setup mcp-windsurf --dry-run\n"
+            "  tokens setup mcp-windsurf\n"
+            "  tokens setup mcp-windsurf --uninstall"
+        ),
+        "ex_sketchybar": (
+            "示例：\n"
+            "  tokens setup sketchybar --print\n"
+            "  tokens setup sketchybar --dry-run\n"
+            "  tokens setup sketchybar\n"
+            "  tokens setup sketchybar --uninstall"
+        ),
+        "ex_waybar": (
+            "示例：\n"
+            "  tokens setup waybar --print\n"
+            "  tokens setup waybar --dry-run\n"
+            "  tokens setup waybar\n"
+            "  tokens setup waybar --uninstall"
         ),
     },
 }
@@ -579,6 +843,37 @@ def cursor_mcp_config_path():
     return os.path.join(os.path.expanduser("~"), ".cursor", "mcp.json")
 
 
+def codex_mcp_config_path():
+    """Return the Codex CLI config.toml path.
+
+    Honors ``TOKENS_CODEX_CONFIG`` first, then ``CODEX_HOME/config.toml``,
+    falling back to ``~/.codex/config.toml``.
+    """
+    override = os.environ.get("TOKENS_CODEX_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if codex_home:
+        return os.path.join(os.path.expanduser(codex_home), "config.toml")
+    return os.path.join(os.path.expanduser("~"), ".codex", "config.toml")
+
+
+def gemini_settings_path():
+    """Return the Gemini CLI settings.json path, honoring ``TOKENS_GEMINI_SETTINGS``."""
+    override = os.environ.get("TOKENS_GEMINI_SETTINGS", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "settings.json")
+
+
+def windsurf_mcp_config_path():
+    """Return the Windsurf MCP config path, honoring ``TOKENS_WINDSURF_MCP_CONFIG``."""
+    override = os.environ.get("TOKENS_WINDSURF_MCP_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".codeium", "windsurf", "mcp_config.json")
+
+
 def swiftbar_plugins_dir():
     """Return the SwiftBar/xbar plugins directory.
 
@@ -619,6 +914,49 @@ def raycast_scripts_dir():
 def raycast_script_path():
     """Return the managed Raycast Script Command path (``tokens-summary.sh``)."""
     return os.path.join(raycast_scripts_dir(), RAYCAST_SCRIPT_NAME)
+
+
+def _xdg_config_home():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.expanduser(xdg)
+    return os.path.join(os.path.expanduser("~"), ".config")
+
+
+def sketchybar_plugins_dir():
+    """Return the SketchyBar plugins directory.
+
+    Honors ``TOKENS_SKETCHYBAR_DIR`` first, then
+    ``$XDG_CONFIG_HOME/sketchybar/plugins``, falling back to
+    ``~/.config/sketchybar/plugins``.
+    """
+    override = os.environ.get("TOKENS_SKETCHYBAR_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(_xdg_config_home(), "sketchybar", "plugins")
+
+
+def sketchybar_script_path():
+    """Return the managed SketchyBar plugin path (``tokens.sh``)."""
+    return os.path.join(sketchybar_plugins_dir(), SKETCHYBAR_SCRIPT_NAME)
+
+
+def waybar_scripts_dir():
+    """Return the Waybar scripts directory.
+
+    Honors ``TOKENS_WAYBAR_DIR`` first, then
+    ``$XDG_CONFIG_HOME/waybar/scripts``, falling back to
+    ``~/.config/waybar/scripts``.
+    """
+    override = os.environ.get("TOKENS_WAYBAR_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(_xdg_config_home(), "waybar", "scripts")
+
+
+def waybar_script_path():
+    """Return the managed Waybar module script path (``tokens-waybar.sh``)."""
+    return os.path.join(waybar_scripts_dir(), WAYBAR_SCRIPT_NAME)
 
 
 def timestamp_stamp(now=None):
@@ -709,6 +1047,127 @@ def _format_shell_array_items(command):
     cleaned = validate_shell_command(command)
     parts = shlex.split(cleaned, posix=True)
     return " ".join(shlex.quote(part) for part in parts)
+
+
+def _split_codex_mcp_command(cleaned):
+    """Split a Codex MCP command string, preserving Windows path backslashes."""
+    if _WINDOWS_PATH_RE.search(cleaned):
+        raw_parts = shlex.split(cleaned, posix=False)
+        parts = []
+        for token in raw_parts:
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+                parts.append(token[1:-1])
+            else:
+                parts.append(token)
+        return parts
+    return shlex.split(cleaned, posix=True)
+
+
+def validate_codex_mcp_command(command):
+    """Validate --command for safe embedding in Codex TOML ``[mcp_servers.tokens]``."""
+    cleaned = validate_command(command)
+    try:
+        parts = _split_codex_mcp_command(cleaned)
+    except ValueError:
+        raise ValueError("unsafe_shell_command:quotes") from None
+    if not parts:
+        raise ValueError("empty_command")
+    return cleaned
+
+
+def render_sketchybar_script(command=DEFAULT_LINE_COMMAND):
+    """Render the managed SketchyBar plugin script (LF lines, trailing LF)."""
+    cleaned = validate_shell_command(command)
+    cmd_items = _format_shell_array_items(cleaned)
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        SKETCHYBAR_MARKER,
+        f"{TOKENS_COMMAND_PREFIX}{cleaned}",
+        "",
+        "set -u",
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        "",
+        f"TOKENS_CMD=({cmd_items})",
+        'label="Tk —"',
+        'output=""',
+        'if output="$("${TOKENS_CMD[@]}" 2>/dev/null)" && [ -n "$output" ]; then',
+        "    line=\"$(printf '%s\\n' \"$output\" | head -n 1)\"",
+        '    case "$line" in',
+        '        Tk*) label="$line" ;;',
+        '        *) label="Tk ${line}" ;;',
+        "    esac",
+        "fi",
+        'if command -v sketchybar >/dev/null 2>&1; then',
+        '    sketchybar --set "${NAME:-tokens}" label="$label"',
+        "else",
+        "    printf '%s\\n' \"$label\"",
+        "fi",
+        "",
+    ])
+
+
+def render_waybar_script(command=DEFAULT_LINE_COMMAND):
+    """Render the managed Waybar custom module JSON script (LF lines, trailing LF)."""
+    cleaned = validate_shell_command(command)
+    cmd_items = _format_shell_array_items(cleaned)
+    return "\n".join([
+        "#!/usr/bin/env bash",
+        WAYBAR_MARKER,
+        f"{TOKENS_COMMAND_PREFIX}{cleaned}",
+        "",
+        "set -u",
+        'export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin}"',
+        "",
+        f"TOKENS_CMD=({cmd_items})",
+        'text="Tk —"',
+        'tooltip="Local AI token usage summary"',
+        'output=""',
+        'if output="$("${TOKENS_CMD[@]}" 2>/dev/null)" && [ -n "$output" ]; then',
+        "    line=\"$(printf '%s\\n' \"$output\" | head -n 1)\"",
+        '    case "$line" in',
+        '        Tk*) text="$line" ;;',
+        '        *) text="Tk ${line}" ;;',
+        "    esac",
+        '    tooltip="$output"',
+        "fi",
+        "",
+        "if command -v python3 >/dev/null 2>&1; then",
+        '    TOKENS_WAYBAR_TEXT="$text" TOKENS_WAYBAR_TOOLTIP="$tooltip" python3 -c \'',
+        "import json, os, sys",
+        'payload = json.dumps({"text": os.environ["TOKENS_WAYBAR_TEXT"], "tooltip": os.environ["TOKENS_WAYBAR_TOOLTIP"], "class": "tokens"}, ensure_ascii=False)',
+        'sys.stdout.buffer.write((payload + "\\n").encode("utf-8"))',
+        "'",
+        "else",
+        "    esc() {",
+        '        local s="$1"',
+        "        s=\"$(printf '%sX' \"$s\" | tr -d '\\000-\\010\\013\\014\\016-\\037')\"",
+        '        s="${s%X}"',
+        '        s="${s//\\\\/\\\\\\\\}"',
+        '        s="${s//\\"/\\\\\\"}"',
+        "        s=\"${s//$'\\r'/\\\\r}\"",
+        "        s=\"${s//$'\\n'/\\\\n}\"",
+        "        s=\"${s//$'\\t'/\\\\t}\"",
+        "        printf '%s' \"$s\"",
+        "    }",
+        "    printf '{\"text\": \"%s\", \"tooltip\": \"%s\", \"class\": \"tokens\"}\\n' \"$(esc \"$text\")\" \"$(esc \"$tooltip\")\"",
+        "fi",
+        "",
+    ])
+
+
+def render_waybar_config_snippet(script_path=None):
+    """Render a copyable Waybar ``config.jsonc`` custom module snippet."""
+    path = waybar_script_path() if script_path is None else os.fspath(script_path)
+    escaped_path = json.dumps(path, ensure_ascii=False)
+    return "\n".join([
+        '"custom/tokens": {',
+        f'  "exec": {escaped_path},',
+        '  "return-type": "json",',
+        '  "interval": 300,',
+        '  "tooltip": true,',
+        '  "on-click": "xdg-open http://127.0.0.1:8765"',
+        "}",
+    ])
 
 
 def render_swiftbar_script(command=DEFAULT_LINE_COMMAND):
@@ -818,6 +1277,23 @@ def render_starship_block(command=DEFAULT_LINE_COMMAND):
         'style = "dimmed white"',
         'shell = ["sh", "-c"]',
         STARSHIP_MARKER_END,
+    ])
+
+
+def render_codex_mcp_block(command=DEFAULT_MCP_COMMAND):
+    """Render the delimited Codex [mcp_servers.tokens] TOML block (LF lines)."""
+    cleaned = validate_codex_mcp_command(command)
+    parts = _split_codex_mcp_command(cleaned)
+    cmd_exec = parts[0]
+    args = parts[1:] + list(MCP_ARGS)
+    escaped_exec = _escape_toml_string(cmd_exec)
+    args_toml = ", ".join(f'"{_escape_toml_string(item)}"' for item in args)
+    return "\n".join([
+        CODEX_MCP_MARKER_START,
+        "[mcp_servers.tokens]",
+        f'command = "{escaped_exec}"',
+        f"args = [{args_toml}]",
+        CODEX_MCP_MARKER_END,
     ])
 
 
@@ -1175,8 +1651,8 @@ def _advance_toml_multiline(line, state):
     return state
 
 
-def _scan_external_starship_tokens(lines):
-    """Detect unmanaged ``[custom.tokens]`` definitions in TOML *lines*.
+def _scan_external_toml_section(lines, table_re, sub_re, inline_re, label):
+    """Detect unmanaged TOML table definitions matching *table_re* in *lines*.
 
     Returns ``("none", None)``, ``("single", (start_idx, end_idx_excl, prev_cmd))``,
     or ``("ambiguous", detail)``.
@@ -1198,12 +1674,12 @@ def _scan_external_starship_tokens(lines):
                 tables.append((current_start, idx, current_cmd))
                 current_start = None
                 current_cmd = None
-            if _TOML_CUSTOM_TOKENS_TABLE_RE.match(line):
+            if table_re.match(line):
                 current_start = idx
                 current_cmd = None
-            elif _TOML_CUSTOM_TOKENS_SUB_RE.match(line):
+            elif sub_re.match(line):
                 ambiguous = line.strip()
-        elif _TOML_INLINE_CUSTOM_TOKENS_RE.match(line):
+        elif inline_re.match(line):
             ambiguous = line.strip()
         elif current_start is not None and current_cmd is None:
             m_cmd = _TOML_COMMAND_VALUE_RE.match(line)
@@ -1213,11 +1689,33 @@ def _scan_external_starship_tokens(lines):
     if current_start is not None:
         tables.append((current_start, len(lines), current_cmd))
     if ambiguous is not None or len(tables) > 1:
-        detail = ambiguous or "[custom.tokens]"
+        detail = ambiguous or label
         return "ambiguous", detail
     if len(tables) == 1:
         return "single", tables[0]
     return "none", None
+
+
+def _scan_external_starship_tokens(lines):
+    """Detect unmanaged ``[custom.tokens]`` definitions in TOML *lines*."""
+    return _scan_external_toml_section(
+        lines,
+        _TOML_CUSTOM_TOKENS_TABLE_RE,
+        _TOML_CUSTOM_TOKENS_SUB_RE,
+        _TOML_INLINE_CUSTOM_TOKENS_RE,
+        "[custom.tokens]",
+    )
+
+
+def _scan_external_codex_mcp_tokens(lines):
+    """Detect unmanaged ``[mcp_servers.tokens]`` definitions in TOML *lines*."""
+    return _scan_external_toml_section(
+        lines,
+        _TOML_CODEX_MCP_TABLE_RE,
+        _TOML_CODEX_MCP_SUB_RE,
+        _TOML_INLINE_CODEX_MCP_RE,
+        "[mcp_servers.tokens]",
+    )
 
 
 def _extract_starship_command_from_lines(lines):
@@ -1226,6 +1724,28 @@ def _extract_starship_command_from_lines(lines):
         if m:
             return _unescape_double_quoted(m.group(1))
     return None
+
+
+def _extract_codex_mcp_command_from_lines(lines):
+    cmd = None
+    args = None
+    for line in lines:
+        if cmd is None:
+            m_cmd = _TOML_COMMAND_VALUE_RE.match(line)
+            if m_cmd:
+                cmd = _unescape_double_quoted(m_cmd.group(1))
+        if args is None:
+            m_args = _TOML_ARGS_VALUE_RE.match(line)
+            if m_args:
+                args = [
+                    _unescape_double_quoted(match.group(1))
+                    for match in _TOML_QUOTED_ITEM_RE.finditer(m_args.group(1))
+                ]
+    if cmd is None:
+        return None
+    if args and len(args) > 1 and args[-1] == MCP_ARGS[0]:
+        return " ".join(shlex.quote(part) for part in [cmd, *args[:-1]])
+    return cmd
 
 
 def _scan_external_tmux_tokens(lines):
@@ -2387,6 +2907,341 @@ def plan_mcp_cursor(
     )
 
 
+def plan_mcp_gemini(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Gemini CLI MCP registration in ``~/.gemini/settings.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_GEMINI,
+        client_label="Gemini CLI",
+        default_path_fn=gemini_settings_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_windsurf(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Windsurf MCP registration in ``~/.codeium/windsurf/mcp_config.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_WINDSURF,
+        client_label="Windsurf",
+        default_path_fn=windsurf_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_codex(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Codex CLI ``[mcp_servers.tokens]`` setup/uninstall."""
+    target_path = codex_mcp_config_path() if path is None else os.fspath(path)
+    desired_cmd = DEFAULT_MCP_COMMAND if command is None else validate_codex_mcp_command(command)
+    block_lf = render_codex_mcp_block(desired_cmd)
+
+    if print_snippet:
+        return _result(
+            action="print",
+            target=TARGET_MCP_CODEX,
+            state="printed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=os.path.lexists(target_path),
+            dry_run=False,
+            forced=force,
+            message=_text(lang, "printed", target=TARGET_MCP_CODEX),
+            extra={"snippet": block_lf},
+        )
+
+    action = "uninstall" if uninstall else "install"
+    exists, raw, mode, err_state, err_detail = _read_text_file(target_path)
+    if err_state is not None:
+        return _result(
+            action=action,
+            target=TARGET_MCP_CODEX,
+            state=err_state,
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, err_state, path=target_path, error=err_detail),
+            exit_code=1,
+        )
+
+    lines = raw.splitlines(keepends=True)
+    marker_state, marker_info = _find_managed_block(
+        lines, CODEX_MCP_MARKER_START, CODEX_MCP_MARKER_END
+    )
+    if marker_state == "corrupt":
+        return _result(
+            action=action,
+            target=TARGET_MCP_CODEX,
+            state="invalid_markers",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=dry_run,
+            forced=force,
+            message=_text(lang, "invalid_markers", path=target_path, reason=marker_info),
+            exit_code=1,
+        )
+
+    write_mode = mode if (exists and mode is not None) else 0o600
+
+    if uninstall:
+        if not exists:
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=False,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "codex_mcp_uninstall_missing", path=target_path),
+            )
+        if marker_state == "none":
+            ext_kind, ext_info = _scan_external_codex_mcp_tokens(lines)
+            if ext_kind != "none":
+                prev_cmd = ext_info[2] if ext_kind == "single" else None
+                return _result(
+                    action=action,
+                    target=TARGET_MCP_CODEX,
+                    state="external_config",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=force,
+                    previous_command=prev_cmd,
+                    message=_text(lang, "codex_mcp_uninstall_external", path=target_path),
+                )
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="not_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "codex_mcp_uninstall_not_configured", path=target_path),
+            )
+
+        start_idx, end_idx = marker_info
+        prev_cmd = _extract_codex_mcp_command_from_lines(lines[start_idx:end_idx + 1])
+        updated = _remove_managed_block(lines, start_idx, end_idx)
+        diff = _format_text_diff(raw, updated, target_path)
+        if dry_run:
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="would_uninstall",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                would_change=True,
+                dry_run=True,
+                forced=force,
+                previous_command=prev_cmd,
+                diff=diff,
+                message=_text(lang, "codex_mcp_would_uninstall", path=target_path),
+            )
+        try:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+            _atomic_write_text(target_path, updated, mode=write_mode)
+        except OSError as exc:
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="write_failed",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=False,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+                exit_code=1,
+            )
+        return _result(
+            action=action,
+            target=TARGET_MCP_CODEX,
+            state="uninstalled",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=True,
+            changed=True,
+            would_change=True,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, "codex_mcp_uninstalled", path=target_path),
+        )
+
+    # Install path
+    prev_cmd = None
+    replacing = False
+    if marker_state == "found":
+        start_idx, end_idx = marker_info
+        existing_block_lines = lines[start_idx:end_idx + 1]
+        prev_cmd = _extract_codex_mcp_command_from_lines(existing_block_lines)
+        if _normalize_block_lines(existing_block_lines) == block_lf.split("\n"):
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="already_configured",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                previous_command=prev_cmd,
+                message=_text(
+                    lang,
+                    "codex_mcp_already_configured",
+                    path=target_path,
+                    command=prev_cmd or desired_cmd,
+                ),
+            )
+        updated = _replace_line_span(lines, start_idx, end_idx + 1, block_lf)
+        replacing = True
+    else:
+        ext_kind, ext_info = _scan_external_codex_mcp_tokens(lines)
+        if ext_kind == "ambiguous":
+            return _result(
+                action=action,
+                target=TARGET_MCP_CODEX,
+                state="conflict",
+                path=target_path,
+                command=desired_cmd,
+                settings_exists=True,
+                dry_run=dry_run,
+                forced=force,
+                message=_text(lang, "codex_mcp_ambiguous_external", path=target_path),
+                exit_code=1,
+            )
+        if ext_kind == "single":
+            tbl_start, tbl_end, prev_cmd = ext_info
+            if not force:
+                return _result(
+                    action=action,
+                    target=TARGET_MCP_CODEX,
+                    state="conflict",
+                    path=target_path,
+                    command=desired_cmd,
+                    settings_exists=True,
+                    dry_run=dry_run,
+                    forced=False,
+                    previous_command=prev_cmd,
+                    message=_text(lang, "codex_mcp_refuse_external", path=target_path),
+                    exit_code=1,
+                )
+            updated = _replace_line_span(
+                lines, tbl_start, tbl_end, block_lf, keep_trailing_blank=True
+            )
+            replacing = True
+        else:
+            updated = _append_managed_block(raw, block_lf)
+
+    diff = _format_text_diff(raw, updated, target_path)
+    if dry_run:
+        msg_key = "codex_mcp_would_replace" if replacing else "codex_mcp_would_install"
+        return _result(
+            action=action,
+            target=TARGET_MCP_CODEX,
+            state="would_replace" if replacing else "would_install",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            would_change=True,
+            dry_run=True,
+            forced=force,
+            previous_command=prev_cmd,
+            diff=diff,
+            message=_text(lang, msg_key, path=target_path),
+        )
+
+    backup_path = None
+    try:
+        if exists:
+            backup_path = _write_private_backup(target_path, stamp=stamp)
+        _atomic_write_text(target_path, updated, mode=write_mode)
+    except OSError as exc:
+        return _result(
+            action=action,
+            target=TARGET_MCP_CODEX,
+            state="write_failed",
+            path=target_path,
+            command=desired_cmd,
+            settings_exists=exists,
+            dry_run=False,
+            forced=force,
+            backup_path=backup_path,
+            previous_command=prev_cmd,
+            message=_text(lang, "write_failed", path=target_path, error=str(exc)),
+            exit_code=1,
+        )
+    return _result(
+        action=action,
+        target=TARGET_MCP_CODEX,
+        state="installed",
+        path=target_path,
+        command=desired_cmd,
+        settings_exists=True,
+        changed=True,
+        would_change=True,
+        dry_run=False,
+        forced=force,
+        backup_path=backup_path,
+        previous_command=prev_cmd,
+        diff=diff,
+        message=_text(lang, "codex_mcp_installed", path=target_path),
+    )
+
+
 def _plan_script(
     *,
     target,
@@ -2663,6 +3518,67 @@ def plan_raycast(
     )
 
 
+def plan_sketchybar(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) SketchyBar plugin setup/uninstall."""
+    return _plan_script(
+        target=TARGET_SKETCHYBAR,
+        marker=SKETCHYBAR_MARKER,
+        default_path_fn=sketchybar_script_path,
+        render_fn=render_sketchybar_script,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_waybar(
+    *,
+    path=None,
+    command=DEFAULT_LINE_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Waybar JSON module script setup/uninstall."""
+    exit_code, payload = _plan_script(
+        target=TARGET_WAYBAR,
+        marker=WAYBAR_MARKER,
+        default_path_fn=waybar_script_path,
+        render_fn=render_waybar_script,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+    if payload.get("state") in (
+        "printed", "installed", "already_configured", "would_install", "would_replace"
+    ):
+        payload["config_snippet"] = render_waybar_config_snippet(payload["path"])
+    return exit_code, payload
+
+
 def _format_command_error(lang, err_key):
     if err_key.startswith("unsafe_tmux_command:"):
         detail = err_key.split(":", 1)[1]
@@ -2681,6 +3597,10 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
         return exit_code
     if payload["state"] == "printed" and "snippet" in payload:
         out.write(payload["snippet"] + "\n")
+        if payload.get("target") == TARGET_WAYBAR and payload.get("config_snippet"):
+            out.write("\n# config.jsonc:\n")
+            for line in payload["config_snippet"].splitlines():
+                out.write(f"# {line}\n")
         return exit_code
     target_stream = err if exit_code != 0 else out
     target_stream.write(payload["message"] + "\n")
@@ -2699,10 +3619,22 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
             out.write(_text(lang, "mcp_installed_next", client="Claude Code") + "\n")
         elif target == TARGET_MCP_CURSOR:
             out.write(_text(lang, "mcp_installed_next", client="Cursor") + "\n")
+        elif target == TARGET_MCP_CODEX:
+            out.write(_text(lang, "codex_mcp_installed_next") + "\n")
+        elif target == TARGET_MCP_GEMINI:
+            out.write(_text(lang, "mcp_installed_next", client="Gemini CLI") + "\n")
+        elif target == TARGET_MCP_WINDSURF:
+            out.write(_text(lang, "mcp_installed_next", client="Windsurf") + "\n")
         elif target == TARGET_SWIFTBAR:
             out.write(_text(lang, "swiftbar_installed_next") + "\n")
         elif target == TARGET_RAYCAST:
             out.write(_text(lang, "raycast_installed_next", dir=os.path.dirname(payload["path"])) + "\n")
+        elif target == TARGET_SKETCHYBAR:
+            out.write(_text(lang, "sketchybar_installed_next", path=payload["path"]) + "\n")
+        elif target == TARGET_WAYBAR:
+            out.write(_text(lang, "waybar_installed_next") + "\n")
+            if payload.get("config_snippet"):
+                out.write(payload["config_snippet"] + "\n")
         else:
             out.write(_text(lang, "installed_next") + "\n")
     return exit_code
@@ -2804,6 +3736,45 @@ def build_parser(lang="en"):
         command_help_key="mcp_command", include_print=True,
     )
 
+    p_mcp_codex = subparsers.add_parser(
+        TARGET_MCP_CODEX,
+        help=text("mcp_codex_help"),
+        description=text("mcp_codex_desc"),
+        epilog=text("ex_mcp_codex"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_codex, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_gemini = subparsers.add_parser(
+        TARGET_MCP_GEMINI,
+        help=text("mcp_gemini_help"),
+        description=text("mcp_gemini_desc"),
+        epilog=text("ex_mcp_gemini"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_gemini, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_windsurf = subparsers.add_parser(
+        TARGET_MCP_WINDSURF,
+        help=text("mcp_windsurf_help"),
+        description=text("mcp_windsurf_desc"),
+        epilog=text("ex_mcp_windsurf"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_windsurf, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
     p_swiftbar = subparsers.add_parser(
         TARGET_SWIFTBAR,
         help=text("swiftbar_help"),
@@ -2827,6 +3798,32 @@ def build_parser(lang="en"):
     )
     _add_common_flags(
         p_raycast, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
+
+    p_sketchybar = subparsers.add_parser(
+        TARGET_SKETCHYBAR,
+        help=text("sketchybar_help"),
+        description=text("sketchybar_desc"),
+        epilog=text("ex_sketchybar"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_sketchybar, text, default_command=DEFAULT_LINE_COMMAND,
+        command_help_key="line_command", include_print=True,
+    )
+
+    p_waybar = subparsers.add_parser(
+        TARGET_WAYBAR,
+        help=text("waybar_help"),
+        description=text("waybar_desc"),
+        epilog=text("ex_waybar"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_waybar, text, default_command=DEFAULT_LINE_COMMAND,
         command_help_key="line_command", include_print=True,
     )
     return parser
@@ -2878,7 +3875,11 @@ def run_cli(argv, *, stream=None, err_stream=None):
     try:
         if args.target == TARGET_TMUX:
             cmd = validate_tmux_command(args.command)
-        elif args.target in (TARGET_SWIFTBAR, TARGET_RAYCAST):
+        elif args.target == TARGET_MCP_CODEX:
+            cmd = validate_codex_mcp_command(args.command)
+        elif args.target in (
+            TARGET_SWIFTBAR, TARGET_RAYCAST, TARGET_SKETCHYBAR, TARGET_WAYBAR
+        ):
             cmd = validate_shell_command(args.command)
         else:
             cmd = validate_command(args.command)
@@ -2921,6 +3922,33 @@ def run_cli(argv, *, stream=None, err_stream=None):
             print_snippet=args.print_snippet,
             lang=resolved_lang,
         )
+    elif args.target == TARGET_MCP_CODEX:
+        exit_code, payload = plan_mcp_codex(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_GEMINI:
+        exit_code, payload = plan_mcp_gemini(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_WINDSURF:
+        exit_code, payload = plan_mcp_windsurf(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
     elif args.target == TARGET_SWIFTBAR:
         exit_code, payload = plan_swiftbar(
             command=cmd,
@@ -2932,6 +3960,24 @@ def run_cli(argv, *, stream=None, err_stream=None):
         )
     elif args.target == TARGET_RAYCAST:
         exit_code, payload = plan_raycast(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_SKETCHYBAR:
+        exit_code, payload = plan_sketchybar(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_WAYBAR:
+        exit_code, payload = plan_waybar(
             command=cmd,
             uninstall=args.uninstall,
             force=args.force,
