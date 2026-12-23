@@ -5,6 +5,8 @@ Stores only numeric limits, warning percentage, and a UTC timestamp in
 atomic ``os.replace()``).  Never reads message bodies and never makes network
 requests.
 """
+from __future__ import annotations
+
 import calendar
 from datetime import datetime
 from decimal import Decimal
@@ -28,7 +30,24 @@ _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
     "--limit", "--kind", "--theme",
 })
-_ACTIONS = ("status", "set", "clear")
+_ACTIONS = ("status", "set", "clear", "check")
+_CHECK_FAIL_ON = ("over", "warn")
+_CHECK_FORMATS = ("term", "json", "github-summary")
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_WARN = 10
+EXIT_OVER = 11
+
+# Deterministic synthetic dataset for `tokens budget check --demo` (never reads logs or disk).
+_DEMO_MONTHLY_USD = 100.0
+_DEMO_DAILY_USD = 10.0
+_DEMO_WARN_PERCENT = 80
+_DEMO_MONTH_SPENT_USD = 84.50
+_DEMO_TODAY_SPENT_USD = 6.40
+_DEMO_MONTH_PRICED_TOKENS = 14_200_000
+_DEMO_TODAY_PRICED_TOKENS = 980_000
+_DEMO_MONTH_UNPRICED_TOKENS = 125_000
+_DEMO_TODAY_UNPRICED_TOKENS = 25_000
 
 _BUDGET_TEXT = {
     "en": {
@@ -52,6 +71,34 @@ _BUDGET_TEXT = {
         "clear_missing": "No budget config to remove ({path}).",
         "err_need_limit": "specify at least one of --monthly or --daily",
         "err_incomplete": "Local log collection is incomplete; budget spend could not be computed.",
+        "err_format_conflict": "--json cannot be combined with --format {fmt}",
+        "check_demo_tag": " [Demo]",
+        "check_verdict_ok": "PASS",
+        "check_verdict_warn": "WARN",
+        "check_verdict_over": "OVER",
+        "check_verdict_unconfigured": "UNCONFIGURED",
+        "check_heading": "Spend budget check: {verdict}{demo_tag} ({month}, {days_elapsed}/{days_in_month} days, {days_left} left)",
+        "check_unconfigured_heading": "Spend budget check: {verdict}{demo_tag}",
+        "check_unconfigured_hint": "  Set one with tokens budget set --monthly 100 or pass --monthly / --daily.",
+        "check_policy": "  Policy:   --fail-on {fail_on} (exit {exit_code})",
+        "check_reasons": "  Reasons:  {reasons}",
+        "reason_monthly_over": "Monthly spend reached or exceeded limit",
+        "reason_daily_over": "Daily spend reached or exceeded limit",
+        "reason_monthly_warn": "Monthly spend reached warning threshold",
+        "reason_daily_warn": "Daily spend reached warning threshold",
+        "reason_unconfigured": "No budget limits configured",
+        "gh_title": "### tokens budget check — {verdict}{demo_tag}",
+        "gh_headers": "| Scope | Spent | Limit | Utilization | Status |",
+        "gh_sep": "| --- | ---: | ---: | ---: | --- |",
+        "gh_monthly_row": "| Monthly ({month}) | {spent} | {limit} | {pct} | {status} |",
+        "gh_daily_row": "| Daily ({day}) | {spent} | {limit} | {pct} | {status} |",
+        "gh_pace": "- Pace: {burn}/day · Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
+        "gh_policy": "- Fail policy: `--fail-on {fail_on}` (exit {exit_code})",
+        "gh_triggers": "- Triggers: {codes}",
+        "gh_warn_pct": "- Warning threshold: {warn_pct}%",
+        "gh_unpriced": "- Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
+        "gh_estimate": "- Estimated with official reference prices, not actual billing.",
+        "gh_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100` or pass `--monthly` / `--daily`.",
     },
     "zh": {
         "not_configured": "尚未设置预算。",
@@ -74,6 +121,34 @@ _BUDGET_TEXT = {
         "clear_missing": "没有需要删除的预算配置（{path}）。",
         "err_need_limit": "请至少指定 --monthly 或 --daily 其中一项",
         "err_incomplete": "本地日志读取不完整，无法计算当前预算花费。",
+        "err_format_conflict": "--json 不能与 --format {fmt} 同时使用",
+        "check_demo_tag": " [示例]",
+        "check_verdict_ok": "PASS",
+        "check_verdict_warn": "WARN",
+        "check_verdict_over": "OVER",
+        "check_verdict_unconfigured": "UNCONFIGURED",
+        "check_heading": "花费预算门禁：{verdict}{demo_tag}（{month}，已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
+        "check_unconfigured_heading": "花费预算门禁：{verdict}{demo_tag}",
+        "check_unconfigured_hint": "  可用 tokens budget set --monthly 100 设置，或传入 --monthly / --daily 临时上限。",
+        "check_policy": "  策略：--fail-on {fail_on}（退出码 {exit_code}）",
+        "check_reasons": "  原因：{reasons}",
+        "reason_monthly_over": "本月花费已达到或超过月度上限",
+        "reason_daily_over": "今日花费已达到或超过每日上限",
+        "reason_monthly_warn": "本月花费已达到提醒阈值",
+        "reason_daily_warn": "今日花费已达到提醒阈值",
+        "reason_unconfigured": "尚未配置预算上限",
+        "gh_title": "### tokens budget check — {verdict}{demo_tag}",
+        "gh_headers": "| 范围 | 花费 | 上限 | 占比 | 状态 |",
+        "gh_sep": "| --- | ---: | ---: | ---: | --- |",
+        "gh_monthly_row": "| 本月（{month}） | {spent} | {limit} | {pct} | {status} |",
+        "gh_daily_row": "| 今日（{day}） | {spent} | {limit} | {pct} | {status} |",
+        "gh_pace": "- 日均：{burn}/天 · 预计月末：{projected}（已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
+        "gh_policy": "- 失败策略：`--fail-on {fail_on}`（退出码 {exit_code}）",
+        "gh_triggers": "- 触发项：{codes}",
+        "gh_warn_pct": "- 提醒阈值：{warn_pct}%",
+        "gh_unpriced": "- 说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
+        "gh_estimate": "- 金额按官方参考价估算，不是实际扣费。",
+        "gh_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100` 或传入 `--monthly` / `--daily`。",
     },
 }
 
@@ -87,11 +162,19 @@ _BUDGET_HELP = {
         "status_help": "show current month and today spend vs configured budget",
         "set_help": "set or update monthly/daily USD budget limits and warning threshold",
         "clear_help": "remove the saved budget configuration",
+        "check_help": "evaluate spend limits as a read-only CI/cron/pre-push gate",
         "source": "log source; repeat to combine sources (default: auto)",
         "timezone": "IANA timezone, for example Europe/Berlin",
         "monthly": "monthly budget limit in USD (finite positive number)",
         "daily": "daily budget limit in USD (finite positive number)",
         "warn_pct": "warning threshold percentage (integer 1..100, default: 80)",
+        "warn_override": "ephemeral warning threshold percentage (integer 1..100)",
+        "monthly_override": "ephemeral monthly limit in USD for this check only (not saved)",
+        "daily_override": "ephemeral daily limit in USD for this check only (not saved)",
+        "fail_on": "exit nonzero on over (exit 11) or warn (exit 10; default: over)",
+        "format": "output format: term, json, or github-summary (default: term)",
+        "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
+        "demo": "use deterministic synthetic demo data without reading local logs or config",
         "json": "print machine-readable JSON",
         "lang": "output language (en or zh)",
         "help": "show this help message and exit",
@@ -100,6 +183,7 @@ _BUDGET_HELP = {
             "  tokens budget status\n"
             "  tokens budget set --monthly 100\n"
             "  tokens budget set --daily 10 --warn-pct 85\n"
+            "  tokens budget check --fail-on warn\n"
             "  tokens budget clear"
         ),
         "ex_status": (
@@ -116,6 +200,13 @@ _BUDGET_HELP = {
             "Examples:\n"
             "  tokens budget clear\n"
             "  tokens budget clear --json"
+        ),
+        "ex_check": (
+            "Examples:\n"
+            "  tokens budget check\n"
+            "  tokens budget check --monthly 150 --daily 20 --fail-on warn\n"
+            "  tokens budget check --demo --format github-summary\n"
+            "  tokens budget check --allow-unconfigured --json"
         ),
     },
     "zh": {
@@ -127,11 +218,19 @@ _BUDGET_HELP = {
         "status_help": "查看本月与今日花费相对预算的进度",
         "set_help": "设置或更新月度/每日美元预算上限与提醒阈值",
         "clear_help": "删除已保存的预算配置",
+        "check_help": "作为只读 CI/cron/git hook 门禁检查预算是否超限或触发告警",
         "source": "日志来源；可重复指定以合并多个来源（默认：auto）",
         "timezone": "IANA 时区，例如 Europe/Berlin",
         "monthly": "月度预算上限（美元，有限正数）",
         "daily": "每日预算上限（美元，有限正数）",
         "warn_pct": "提醒阈值百分比（1..100 整数，默认 80）",
+        "warn_override": "仅本次检查生效的临时提醒阈值百分比（1..100 整数）",
+        "monthly_override": "仅本次检查生效的临时月度上限（美元，不写入磁盘）",
+        "daily_override": "仅本次检查生效的临时每日上限（美元，不写入磁盘）",
+        "fail_on": "失败策略：over（超限退出 11）或 warn（告警退出 10，默认：over）",
+        "format": "输出格式：term、json 或 github-summary（默认：term）",
+        "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
+        "demo": "使用确定性示例数据，不读取本地日志或预算配置",
         "json": "输出机器可读 JSON",
         "lang": "输出语言（en 或 zh）",
         "help": "显示此帮助信息并退出",
@@ -140,6 +239,7 @@ _BUDGET_HELP = {
             "  tokens budget status\n"
             "  tokens budget set --monthly 100\n"
             "  tokens budget set --daily 10 --warn-pct 85\n"
+            "  tokens budget check --fail-on warn\n"
             "  tokens budget clear"
         ),
         "ex_status": (
@@ -156,6 +256,13 @@ _BUDGET_HELP = {
             "示例：\n"
             "  tokens budget clear\n"
             "  tokens budget clear --json"
+        ),
+        "ex_check": (
+            "示例：\n"
+            "  tokens budget check\n"
+            "  tokens budget check --monthly 150 --daily 20 --fail-on warn\n"
+            "  tokens budget check --demo --format github-summary\n"
+            "  tokens budget check --allow-unconfigured --json"
         ),
     },
 }
@@ -492,6 +599,354 @@ def format_status(report, lang="en"):
     return "\n".join(lines)
 
 
+def resolve_effective_budget(
+    saved_cfg,
+    *,
+    monthly_usd=None,
+    daily_usd=None,
+    warn_percent=None,
+    demo=False,
+):
+    """Merge saved (or demo) limits with ephemeral overrides without writing disk."""
+    overrides = {}
+    if monthly_usd is not None:
+        overrides["monthly_usd"] = monthly_usd
+    if daily_usd is not None:
+        overrides["daily_usd"] = daily_usd
+    if warn_percent is not None:
+        overrides["warn_percent"] = warn_percent
+
+    if demo:
+        base_monthly = _DEMO_MONTHLY_USD
+        base_daily = _DEMO_DAILY_USD
+        base_warn = _DEMO_WARN_PERCENT
+    elif saved_cfg is not None:
+        base_monthly = saved_cfg["monthly_usd"]
+        base_daily = saved_cfg["daily_usd"]
+        base_warn = saved_cfg["warn_percent"]
+    else:
+        base_monthly = None
+        base_daily = None
+        base_warn = DEFAULT_WARN_PERCENT
+
+    next_monthly = base_monthly if monthly_usd is None else monthly_usd
+    next_daily = base_daily if daily_usd is None else daily_usd
+    next_warn = base_warn if warn_percent is None else warn_percent
+    if next_monthly is None and next_daily is None:
+        return None, overrides
+    return {
+        "schema": BUDGET_SCHEMA,
+        "monthly_usd": next_monthly,
+        "daily_usd": next_daily,
+        "warn_percent": next_warn,
+        "updated_at": None if demo else (saved_cfg["updated_at"] if saved_cfg else None),
+    }, overrides
+
+
+def build_demo_status(*, today, tz_name=None, budget_cfg=None):
+    """Build a deterministic offline demo spend status without reading logs or cache."""
+    month_str = today.strftime("%Y-%m")
+    today_str = today.isoformat()
+    days_in_month = calendar.monthrange(today.year, today.month)[1]
+    days_elapsed = max(1, today.day)
+    days_left = max(0, days_in_month - today.day)
+
+    month_spent_usd = _DEMO_MONTH_SPENT_USD
+    today_spent_usd = _DEMO_TODAY_SPENT_USD
+    daily_burn_usd = round(month_spent_usd / days_elapsed, 6)
+    projected_month_usd = round(month_spent_usd / days_elapsed * days_in_month, 6)
+
+    configured = budget_cfg is not None
+    monthly_usd = budget_cfg["monthly_usd"] if configured else None
+    daily_usd = budget_cfg["daily_usd"] if configured else None
+    warn_percent = budget_cfg["warn_percent"] if configured else _DEMO_WARN_PERCENT
+    month_percent = (
+        round(month_spent_usd / monthly_usd * 100.0, 1)
+        if monthly_usd is not None else None
+    )
+    daily_percent = (
+        round(today_spent_usd / daily_usd * 100.0, 1)
+        if daily_usd is not None else None
+    )
+    warn = bool(
+        (month_percent is not None and month_percent >= warn_percent)
+        or (daily_percent is not None and daily_percent >= warn_percent)
+    )
+
+    return {
+        "schema": BUDGET_SCHEMA,
+        "configured": configured,
+        "timezone": tz_name or config.timezone_name(),
+        "month": month_str,
+        "today": today_str,
+        "days_elapsed": days_elapsed,
+        "days_in_month": days_in_month,
+        "days_left": days_left,
+        "monthly_usd": monthly_usd,
+        "month_spent_usd": month_spent_usd,
+        "month_percent": month_percent,
+        "daily_usd": daily_usd,
+        "today_spent_usd": today_spent_usd,
+        "daily_percent": daily_percent,
+        "warn_percent": warn_percent,
+        "warn": warn,
+        "daily_burn_usd": daily_burn_usd,
+        "projected_month_usd": projected_month_usd,
+        "unpriced_tokens": _DEMO_MONTH_UNPRICED_TOKENS,
+        "today_unpriced_tokens": _DEMO_TODAY_UNPRICED_TOKENS,
+        "priced_tokens": _DEMO_MONTH_PRICED_TOKENS,
+        "today_priced_tokens": _DEMO_TODAY_PRICED_TOKENS,
+        "updated_at": None,
+    }
+
+
+def compute_check(
+    status_report,
+    *,
+    fail_on="over",
+    allow_unconfigured=False,
+    demo=False,
+    ephemeral_overrides=None,
+):
+    """Evaluate a privacy-safe spend gate verdict from a status dict.
+
+    Boundary semantics:
+    - ``over`` triggers inclusively when ``spent >= limit`` for monthly or daily.
+    - ``warn`` triggers inclusively when ``percent >= warn_percent`` (consistent
+      with ``compute_status``) and the corresponding scope is not already ``over``.
+    """
+    configured = bool(status_report.get("configured"))
+    monthly_usd = status_report.get("monthly_usd")
+    daily_usd = status_report.get("daily_usd")
+    warn_percent = status_report.get("warn_percent", DEFAULT_WARN_PERCENT)
+    month_spent_usd = status_report.get("month_spent_usd", 0.0)
+    today_spent_usd = status_report.get("today_spent_usd", 0.0)
+    month_percent = status_report.get("month_percent")
+    daily_percent = status_report.get("daily_percent")
+
+    reasons = []
+    if not configured:
+        status = "unconfigured"
+        reasons.append("unconfigured")
+        exit_code = EXIT_OK if allow_unconfigured else EXIT_USAGE
+    else:
+        monthly_over = monthly_usd is not None and month_spent_usd >= monthly_usd
+        daily_over = daily_usd is not None and today_spent_usd >= daily_usd
+        monthly_warn = (
+            not monthly_over
+            and month_percent is not None
+            and month_percent >= warn_percent
+        )
+        daily_warn = (
+            not daily_over
+            and daily_percent is not None
+            and daily_percent >= warn_percent
+        )
+        if monthly_over:
+            reasons.append("monthly_over")
+        if daily_over:
+            reasons.append("daily_over")
+        if monthly_warn:
+            reasons.append("monthly_warn")
+        if daily_warn:
+            reasons.append("daily_warn")
+
+        if monthly_over or daily_over:
+            status = "over"
+            exit_code = EXIT_OVER
+        elif monthly_warn or daily_warn:
+            status = "warn"
+            exit_code = EXIT_WARN if fail_on == "warn" else EXIT_OK
+        else:
+            status = "ok"
+            exit_code = EXIT_OK
+
+    return {
+        "schema": BUDGET_SCHEMA,
+        "action": "check",
+        "status": status,
+        "exit_code": exit_code,
+        "fail_on": fail_on,
+        "reasons": reasons,
+        "timezone": status_report.get("timezone"),
+        "month": status_report.get("month"),
+        "today": status_report.get("today"),
+        "days_elapsed": status_report.get("days_elapsed"),
+        "days_in_month": status_report.get("days_in_month"),
+        "days_left": status_report.get("days_left"),
+        "limits": {
+            "monthly_usd": monthly_usd,
+            "daily_usd": daily_usd,
+            "warn_percent": warn_percent,
+        },
+        "spend": {
+            "month_usd": month_spent_usd,
+            "today_usd": today_spent_usd,
+            "month_percent": month_percent,
+            "daily_percent": daily_percent,
+            "daily_burn_usd": status_report.get("daily_burn_usd", 0.0),
+        },
+        "projected_month_usd": status_report.get("projected_month_usd", 0.0),
+        "unpriced_tokens": status_report.get("unpriced_tokens", 0),
+        "today_unpriced_tokens": status_report.get("today_unpriced_tokens", 0),
+        "priced_tokens": status_report.get("priced_tokens", 0),
+        "today_priced_tokens": status_report.get("today_priced_tokens", 0),
+        "demo": bool(demo),
+        "ephemeral_overrides": dict(ephemeral_overrides or {}),
+    }
+
+
+def _scope_badge(reasons, limit, over_code, warn_code):
+    if limit is None:
+        return "—"
+    if over_code in reasons:
+        return "OVER"
+    if warn_code in reasons:
+        return "WARN"
+    return "OK"
+
+
+def format_check_term(result, lang="en"):
+    """Format a ``budget check`` verdict for terminal output (never leaks paths)."""
+    status = result["status"]
+    verdict = _text(lang, f"check_verdict_{status}")
+    demo_tag = _text(lang, "check_demo_tag") if result.get("demo") else ""
+    if status == "unconfigured":
+        return "\n".join([
+            _text(lang, "check_unconfigured_heading", verdict=verdict, demo_tag=demo_tag),
+            _text(lang, "check_unconfigured_hint"),
+            _text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
+        ])
+
+    limits = result["limits"]
+    spend = result["spend"]
+    lines = [
+        _text(
+            lang,
+            "check_heading",
+            verdict=verdict,
+            demo_tag=demo_tag,
+            month=result["month"],
+            days_elapsed=result["days_elapsed"],
+            days_in_month=result["days_in_month"],
+            days_left=result["days_left"],
+        )
+    ]
+    if limits["monthly_usd"] is not None:
+        pct = spend["month_percent"]
+        lines.append(_text(
+            lang,
+            "monthly_line",
+            bar=progress_bar(pct),
+            spent=_format_usd(spend["month_usd"]),
+            limit=_format_usd(limits["monthly_usd"], trim_whole=True),
+            pct=f"{pct:.1f}" if pct is not None else "0.0",
+        ))
+    else:
+        lines.append(_text(lang, "month_spent", spent=_format_usd(spend["month_usd"])))
+
+    if limits["daily_usd"] is not None:
+        pct = spend["daily_percent"]
+        lines.append(_text(
+            lang,
+            "daily_line",
+            bar=progress_bar(pct),
+            spent=_format_usd(spend["today_usd"]),
+            limit=_format_usd(limits["daily_usd"], trim_whole=True),
+            pct=f"{pct:.1f}" if pct is not None else "0.0",
+        ))
+    else:
+        lines.append(_text(lang, "today_spent", spent=_format_usd(spend["today_usd"])))
+
+    lines.append(_text(
+        lang,
+        "pace_line",
+        burn=_format_usd(spend["daily_burn_usd"]),
+        projected=_format_usd(result["projected_month_usd"]),
+    ))
+    lines.append(_text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]))
+    if result["reasons"]:
+        sep = "；" if lang == "zh" else "; "
+        human_reasons = sep.join(_text(lang, f"reason_{code}") for code in result["reasons"])
+        lines.append(_text(lang, "check_reasons", reasons=human_reasons))
+    if result["unpriced_tokens"] > 0:
+        lines.append(_text(lang, "unpriced_note", tokens=result["unpriced_tokens"]))
+    lines.append(_text(lang, "estimate_note"))
+    return "\n".join(lines)
+
+
+def format_check_github_summary(result, lang="en"):
+    """Format a ``budget check`` verdict as GitHub Actions Job Summary Markdown."""
+    status = result["status"]
+    verdict = _text(lang, f"check_verdict_{status}")
+    demo_tag = _text(lang, "check_demo_tag") if result.get("demo") else ""
+    title = _text(lang, "gh_title", verdict=verdict, demo_tag=demo_tag)
+    if status == "unconfigured":
+        return "\n".join([
+            title,
+            "",
+            _text(lang, "gh_unconfigured"),
+            "",
+            _text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
+        ])
+
+    limits = result["limits"]
+    spend = result["spend"]
+    reasons = result["reasons"]
+
+    m_limit = _format_usd(limits["monthly_usd"], trim_whole=True) if limits["monthly_usd"] is not None else "—"
+    m_pct = f"{spend['month_percent']:.1f}%" if spend["month_percent"] is not None else "—"
+    m_status = _scope_badge(reasons, limits["monthly_usd"], "monthly_over", "monthly_warn")
+
+    d_limit = _format_usd(limits["daily_usd"], trim_whole=True) if limits["daily_usd"] is not None else "—"
+    d_pct = f"{spend['daily_percent']:.1f}%" if spend["daily_percent"] is not None else "—"
+    d_status = _scope_badge(reasons, limits["daily_usd"], "daily_over", "daily_warn")
+
+    lines = [
+        title,
+        "",
+        _text(lang, "gh_headers"),
+        _text(lang, "gh_sep"),
+        _text(
+            lang,
+            "gh_monthly_row",
+            month=result["month"],
+            spent=_format_usd(spend["month_usd"]),
+            limit=m_limit,
+            pct=m_pct,
+            status=m_status,
+        ),
+        _text(
+            lang,
+            "gh_daily_row",
+            day=result["today"],
+            spent=_format_usd(spend["today_usd"]),
+            limit=d_limit,
+            pct=d_pct,
+            status=d_status,
+        ),
+        "",
+        _text(
+            lang,
+            "gh_pace",
+            burn=_format_usd(spend["daily_burn_usd"]),
+            projected=_format_usd(result["projected_month_usd"]),
+            days_elapsed=result["days_elapsed"],
+            days_in_month=result["days_in_month"],
+            days_left=result["days_left"],
+        ),
+        _text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
+    ]
+    if reasons:
+        codes = ", ".join(f"`{code}`" for code in reasons)
+        lines.append(_text(lang, "gh_triggers", codes=codes))
+    lines.append(_text(lang, "gh_warn_pct", warn_pct=limits["warn_percent"]))
+    if result["unpriced_tokens"] > 0:
+        lines.append(_text(lang, "gh_unpriced", tokens=result["unpriced_tokens"]))
+    lines.append(_text(lang, "gh_estimate"))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # CLI parsing and dispatch
 # ---------------------------------------------------------------------------
@@ -586,6 +1041,37 @@ def build_parser(lang="en"):
                          help=text("lang"))
     p_clear.add_argument("-h", "--help", action="help", help=text("help"))
 
+    p_check = subparsers.add_parser(
+        "check",
+        help=text("check_help"),
+        description=text("check_help"),
+        epilog=text("ex_check"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_check.add_argument("--fail-on", choices=_CHECK_FAIL_ON, default="over",
+                         help=text("fail_on"))
+    p_check.add_argument("--monthly", type=_parse_positive_usd_arg, default=None,
+                         metavar="USD", help=text("monthly_override"))
+    p_check.add_argument("--daily", type=_parse_positive_usd_arg, default=None,
+                         metavar="USD", help=text("daily_override"))
+    p_check.add_argument("--warn", "--warn-pct", dest="warn_pct",
+                         type=_parse_warn_pct_arg, default=None,
+                         metavar="PCT", help=text("warn_override"))
+    p_check.add_argument("--format", choices=_CHECK_FORMATS, default=None,
+                         help=text("format"))
+    p_check.add_argument("--json", action="store_true", help=text("json"))
+    p_check.add_argument("--allow-unconfigured", action="store_true",
+                         help=text("allow_unconfigured"))
+    p_check.add_argument("--demo", action="store_true", help=text("demo"))
+    p_check.add_argument("--source", action="append",
+                         choices=sorted(source_registry.NAMES) + ["auto"],
+                         help=text("source"))
+    p_check.add_argument("--timezone", metavar="ZONE", help=text("timezone"))
+    p_check.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                         help=text("lang"))
+    p_check.add_argument("-h", "--help", action="help", help=text("help"))
+
     return parser
 
 
@@ -651,7 +1137,7 @@ def _default_status_action(stripped):
 
 
 def run_cli(argv, *, stream=None, err_stream=None):
-    """Entry point for ``tokens budget [status|set|clear]``."""
+    """Entry point for ``tokens budget [status|set|clear|check]``."""
     from .cli import cli_error_language, cli_lang_hint, cli_message
 
     out = sys.stdout if stream is None else stream
@@ -737,5 +1223,93 @@ def run_cli(argv, *, stream=None, err_stream=None):
         else:
             out.write(format_status(report, lang=resolved_lang) + "\n")
         return 0
+
+    if action == "check":
+        if args.json and args.format is not None and args.format != "json":
+            parser.error(_text(resolved_lang, "err_format_conflict", fmt=args.format))
+        output_format = "json" if args.json else (args.format or "term")
+        if args.timezone:
+            try:
+                config.set_timezone(args.timezone)
+            except ValueError:
+                parser.fail("invalid_value", flag="--timezone", value=repr(args.timezone),
+                            expected=cli_message(resolved_lang, "expected_timezone"))
+        today = datetime.now(config.TZ).date()
+        tz_name = config.timezone_name()
+        if args.demo:
+            effective_cfg, overrides = resolve_effective_budget(
+                None,
+                monthly_usd=args.monthly,
+                daily_usd=args.daily,
+                warn_percent=args.warn_pct,
+                demo=True,
+            )
+            status_report = build_demo_status(today=today, tz_name=tz_name, budget_cfg=effective_cfg)
+        else:
+            saved_cfg = load_budget()
+            effective_cfg, overrides = resolve_effective_budget(
+                saved_cfg,
+                monthly_usd=args.monthly,
+                daily_usd=args.daily,
+                warn_percent=args.warn_pct,
+                demo=False,
+            )
+            if effective_cfg is None:
+                days_in_month = calendar.monthrange(today.year, today.month)[1]
+                status_report = {
+                    "schema": BUDGET_SCHEMA,
+                    "configured": False,
+                    "timezone": tz_name,
+                    "month": today.strftime("%Y-%m"),
+                    "today": today.isoformat(),
+                    "days_elapsed": max(1, today.day),
+                    "days_in_month": days_in_month,
+                    "days_left": max(0, days_in_month - today.day),
+                    "monthly_usd": None,
+                    "month_spent_usd": 0.0,
+                    "month_percent": None,
+                    "daily_usd": None,
+                    "today_spent_usd": 0.0,
+                    "daily_percent": None,
+                    "warn_percent": DEFAULT_WARN_PERCENT,
+                    "warn": False,
+                    "daily_burn_usd": 0.0,
+                    "projected_month_usd": 0.0,
+                    "unpriced_tokens": 0,
+                    "today_unpriced_tokens": 0,
+                    "priced_tokens": 0,
+                    "today_priced_tokens": 0,
+                    "updated_at": None,
+                }
+            else:
+                from . import readers, sources as source_registry
+                selected_sources, _detected, _skipped, _auto = source_registry.resolve(
+                    args.source or config.DEFAULT_SOURCES)
+                if selected_sources:
+                    try:
+                        # Strictly read-only: never load or write the scan cache.
+                        records = readers.read_all(sources=selected_sources, use_cache=False)
+                    except readers.CollectionIncompleteError:
+                        err.write(_text(resolved_lang, "err_incomplete") + "\n")
+                        return EXIT_USAGE
+                else:
+                    records = []
+                status_report = compute_status(records, today=today, tz_name=tz_name,
+                                               budget_cfg=effective_cfg)
+
+        result = compute_check(
+            status_report,
+            fail_on=args.fail_on,
+            allow_unconfigured=args.allow_unconfigured,
+            demo=args.demo,
+            ephemeral_overrides=overrides,
+        )
+        if output_format == "json":
+            out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        elif output_format == "github-summary":
+            out.write(format_check_github_summary(result, lang=resolved_lang) + "\n")
+        else:
+            out.write(format_check_term(result, lang=resolved_lang) + "\n")
+        return result["exit_code"]
 
     parser.error(f"unknown action: {action}")

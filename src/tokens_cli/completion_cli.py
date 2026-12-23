@@ -65,6 +65,7 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("status", "Show current monthly and daily budget progress"),
         ("set", "Set monthly, daily, or warning threshold limits"),
         ("clear", "Remove the local budget configuration"),
+        ("check", "Evaluate spend budget as a read-only CI gate"),
     ),
     "service": (
         ("install", "Install and enable the user background service"),
@@ -137,6 +138,9 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--monthly": ("Monthly budget limit in USD", True, None),
     "--daily": ("Daily budget limit in USD", True, None),
     "--warn-pct": ("Budget warning threshold percentage (1-100)", True, None),
+    "--warn": ("Ephemeral budget warning threshold percentage (1-100)", True, None),
+    "--fail-on": ("Budget check failure policy (over or warn)", True, "fail_on"),
+    "--allow-unconfigured": ("Exit 0 when no budget limits are configured", False, None),
     "--env": ("Environment variable KEY=VALUE for service", True, None),
     "--version": ("Show program version and exit", False, None),
     "--help": ("Show help message and exit", False, None),
@@ -156,11 +160,13 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "metric": ("tokens", "cost", "cache", "streak"),
     "style": ("flat", "pill"),
     "client": ("claude", "cursor", "generic"),
+    "fail_on": ("over", "warn"),
 }
 
 # Per-command choice overrides where a flag has narrower choices.
 COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "pricing": {"source": PRICING_SOURCES},
+    "budget": {"format": ("term", "json", "github-summary")},
     "export": {"format": ("csv", "json", "jsonl", "md")},
     "diff": {"period": ("day", "week", "month")},
     "badge": {"period": ("day", "week", "month", "all")},
@@ -215,7 +221,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang", "--help",
     ),
     "pricing": ("--source", "--limit", "--json", "--lang", "--help"),
-    "budget": ("--monthly", "--daily", "--warn-pct", "--source", "--timezone", "--json", "--lang", "--help"),
+    "budget": (
+        "--monthly", "--daily", "--warn-pct", "--warn", "--fail-on", "--format",
+        "--allow-unconfigured", "--demo", "--source", "--timezone", "--json", "--lang", "--help",
+    ),
     "mcp": ("--print-config", "--client", "--lang", "--help"),
     "digest": (
         "--since", "--until", "--source", "--anonymize", "--output",
@@ -348,6 +357,8 @@ def generate_bash() -> str:
     kind_list = " ".join(DEFAULT_CHOICES["kind"])
     theme_list = " ".join(DEFAULT_CHOICES["theme"])
     format_list = " ".join(DEFAULT_CHOICES["format"])
+    budget_format_list = " ".join(COMMAND_FLAG_CHOICES["budget"]["format"])
+    fail_on_list = " ".join(DEFAULT_CHOICES["fail_on"])
     metric_list = " ".join(DEFAULT_CHOICES["metric"])
     style_list = " ".join(DEFAULT_CHOICES["style"])
     client_list = " ".join(DEFAULT_CHOICES["client"])
@@ -426,9 +437,14 @@ _tokens_completions() {{
             return
             ;;
         --format)
-            if [ "$cmd" = "wrapped" ]; then
-                COMPREPLY=( $(compgen -W "{format_list}" -- "$cur") )
-            fi
+            case "$cmd" in
+                wrapped) COMPREPLY=( $(compgen -W "{format_list}" -- "$cur") ) ;;
+                budget) COMPREPLY=( $(compgen -W "{budget_format_list}" -- "$cur") ) ;;
+            esac
+            return
+            ;;
+        --fail-on)
+            COMPREPLY=( $(compgen -W "{fail_on_list}" -- "$cur") )
             return
             ;;
         --theme)

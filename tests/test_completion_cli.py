@@ -22,7 +22,7 @@ SRC = ROOT / "src"
 EXPECTED_SUBCOMMANDS = {
     "setup": ("claude-statusline", "starship", "tmux", "mcp-claude", "mcp-cursor", "swiftbar", "raycast"),
     "pricing": ("update", "status", "search", "clear"),
-    "budget": ("status", "set", "clear"),
+    "budget": ("status", "set", "clear", "check"),
     "service": ("install", "uninstall", "status", "print"),
     "completion": ("bash", "zsh", "fish"),
 }
