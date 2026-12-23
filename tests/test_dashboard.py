@@ -521,10 +521,13 @@ class DashboardTests(unittest.TestCase):
         # 默认暗色：无 URL 参数、无保存偏好时首帧即为暗色
         self.assertIn("(localStorage.getItem('tk-theme')||'dark')", template)
         self.assertIn("let saved='dark';try{saved=localStorage.getItem('tk-theme')||'dark';}", template)
-        # backdrop-filter 只出现在 Spec 5.1 白名单外壳选择器上（≤3 个元素），常规数据卡片保持不透明
+        # backdrop-filter 只出现在白名单外壳选择器上（顶部栏、浮层、提示、#150 浮动 Dock 与 ⌘K 面板），常规数据卡片保持不透明
         rules = re.findall(r"([^{}]+)\{[^{}]*(?<!-webkit-)backdrop-filter:(?!none)[^{}]*\}", css)
         selectors = {sel.strip() for rule in rules for sel in rule.split(",")}
-        self.assertLessEqual(selectors, {"header.topbar", ".popover", ".chart-tooltip"})
+        self.assertLessEqual(
+            selectors,
+            {"header.topbar", ".popover", ".chart-tooltip", ".bento-glass-dock", ".tk-cmdk-modal", ".tk-cmdk-sheet"},
+        )
         self.assertIn(".card{background:var(--surface);", css)
         # 光斑层：固定、置底、不接收指针；只用 transform 动画；减少动效时静止
         aurora = re.search(r"body::before\{[^}]*\}", css).group(0)
@@ -2461,8 +2464,11 @@ if(!editableTarget({tagName:'INPUT'})||!editableTarget({tagName:'select'})||!edi
         view_params = script[view_start:view_end]
         for forbidden in ("trailState", "trail", "cwd", "session"):
             self.assertNotIn(forbidden, view_params)
-        storage_keys = set(re.findall(r"tk-[a-z0-9-]+", report_dashboard._TEMPLATE))
-        storage_keys.discard("tk-motion-change")
+        storage_keys = {
+            key for key in re.findall(r"tk-[a-z0-9-]+", report_dashboard._TEMPLATE)
+            if key not in ("tk-motion-change", "tk-border-beam", "tk-kpi-roll")
+            and not key.startswith(("tk-glass-", "tk-cmdk-"))
+        }
         self.assertEqual(
             {"tk-theme", "tk-motion", "tk-mods", "tk-sources-v1", "tk-achievements-v2", "tk-almanac-v1", "tk-lang", "tk-cost-v1", "tk-budget-v1", "tk-credits-v1", "tk-subscriptions-v1", "tk-hud-v1", "tk-dig-v1", "tk-sub-v1", "tk-mountain-v1", "tk-pricing-sync-v1"},
             storage_keys,
