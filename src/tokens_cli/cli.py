@@ -12,7 +12,7 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped", "completion", "compare"]
+            "diff", "badge", "wrapped", "completion", "compare", "audit", "watch"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -1167,6 +1167,9 @@ def main(argv=None):
     if _is_completion_argv(raw_argv):
         completion_module = globals().get("completion_cli") or __getattr__("completion_cli")
         return completion_module.run_cli(raw_argv)
+    action = _first_positional(raw_argv)
+    if action in ("audit", "watch"):
+        return importlib.import_module(f".{action}_cli", __package__).run_cli(raw_argv)
     if _is_compare_argv(raw_argv):
         compare_module = globals().get("compare_cli") or __getattr__("compare_cli")
         return compare_module.run_cli(raw_argv)

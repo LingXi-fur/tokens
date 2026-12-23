@@ -163,8 +163,8 @@ input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:2px 
       <span class="pill">合成示例数据 · 非真实账单</span>
     </div>
     <div class="actions">
-      <button type="button" class="btn" id="motion" aria-pressed="false">关闭动效</button>
-      <button type="button" class="btn" id="reset">重置视图</button>
+      <button type="button" class="btn" id="motion" aria-label="关闭动效" aria-pressed="false">关闭动效</button>
+      <button type="button" class="btn" id="reset" aria-label="重置视图">重置视图</button>
     </div>
   </header>
 
@@ -214,7 +214,7 @@ input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:2px 
       </div>
       <div class="field">
         <label for="model"><span>模拟目标模型</span><span class="hint" id="base-name"></span></label>
-        <select id="model"></select>
+        <select id="model" aria-label="选择模拟费率"></select>
       </div>
       <div class="field">
         <label for="share"><span>迁移用量比例</span><strong class="accent-mint" id="share-val">100%</strong></label>
@@ -424,6 +424,7 @@ motionBtn.addEventListener("click",()=>{
   const off=document.documentElement.classList.toggle("no-motion");
   motionBtn.setAttribute("aria-pressed",String(off));
   motionBtn.textContent=off?"开启动效":"关闭动效";
+  motionBtn.setAttribute("aria-label",motionBtn.textContent);
 });
 
 $("reset").addEventListener("click",()=>{
@@ -432,6 +433,7 @@ $("reset").addEventListener("click",()=>{
   document.documentElement.classList.remove("no-motion");
   motionBtn.setAttribute("aria-pressed","false");
   motionBtn.textContent="关闭动效";
+  motionBtn.setAttribute("aria-label",motionBtn.textContent);
   selectDay(peakIdx);
   renderSimulator();
 });

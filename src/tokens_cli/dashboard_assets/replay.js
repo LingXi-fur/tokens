@@ -7,11 +7,6 @@
   'use strict';
 
   const PART_COUNT = 5;
-  const CENT_UNIT = 10000000000n; // 10^10 ($0.01 in 10^12-scaled units)
-  const HALF_CENT = 5000000000n;
-  const MICRO4_UNIT = 100000000n; // 10^8 ($0.0001 in 10^12-scaled units)
-  const HALF_MICRO4 = 50000000n;
-
   const PART_LABELS = {
     zh: ['输入', '输出', '缓存读', '缓存写', '思考'],
     en: ['input', 'output', 'cache read', 'cache write', 'thoughts']
@@ -212,37 +207,10 @@
   }
 
   // Add thousands separators to a non-negative integer string.
-  function addCommas(digits) {
-    let out = '';
-    const len = digits.length;
-    for (let i = 0; i < len; i++) {
-      if (i > 0 && (len - i) % 3 === 0) out += ',';
-      out += digits[i];
-    }
-    return out;
-  }
-
-  // Format a 10^12-scaled BigInt USD amount using exact half-up rounding.
   function formatUsd(scaled, signed) {
-    if (typeof scaled !== 'bigint') return '—';
-    if (scaled === 0n) return '$0.00';
-    const neg = scaled < 0n;
-    const abs = neg ? -scaled : scaled;
-    const sign = neg ? '-' : signed ? '+' : '';
-
-    if (abs < CENT_UNIT) {
-      const scaled4 = (abs + HALF_MICRO4) / MICRO4_UNIT;
-      if (scaled4 === 0n) return sign + '<$0.0001';
-      if (scaled4 < 100n) {
-        const frac4 = String(scaled4).padStart(4, '0');
-        return sign + '$0.' + frac4;
-      }
-    }
-
-    const cents = (abs + HALF_CENT) / CENT_UNIT;
-    const whole = cents / 100n;
-    const frac = cents % 100n;
-    return sign + '$' + addCommas(whole.toString()) + '.' + String(frac).padStart(2, '0');
+    const sign = scaled < 0n ? '-' : signed && scaled > 0n ? '+' : '';
+    const abs = scaled < 0n ? -scaled : scaled;
+    return sign + getCore().moneyText(abs, 'USD', abs > 0n && abs < 10000000000n);
   }
 
   function findMissingParts(view, rates, en) {
@@ -293,7 +261,7 @@
     grid.appendChild(
       createMetric(
         doc,
-        en ? 'Original (USD)' : '原价 (USD)',
+        en ? 'Original (USD)' : '当前估算 (USD)',
         res.original !== null ? formatUsd(res.original, false) : '—',
         res.original === null ? 'replay-muted' : ''
       )
@@ -332,17 +300,17 @@
     if (!info.valid || !info.hasUsage) {
       statusText = en
         ? 'No billable token usage in the current filter scope.'
-        : '当前筛选范围无可用 token 负载。';
+        : '当前筛选范围没有可试算的用量。';
     } else if (info.scopeIncomplete) {
       statusText = en
         ? 'Current scope contains hidden, uncertain, or incomplete records; replay total is unavailable.'
-        : '当前筛选范围含隐藏、未知或口径不完整记录，暂不可回放总额。';
+        : '当前用量含隐藏或不完整记录，暂不能试算总额。';
     } else if (res.estimated === null) {
       const missing = findMissingParts(view, rates, en);
       if (missing.length > 0) {
         statusText = en
           ? 'Selected model lacks official rates for active token parts: ' + missing.join(', ') + '.'
-          : '所选模型缺少当前负载所用分项的官方费率：' + missing.join('、') + '。';
+          : '所选模型缺少以下单价，暂不比较差额。缺少的项目为' + missing.join('、') + '。';
       } else {
         statusText = en
           ? 'Simulated total is unavailable for the selected model.'
@@ -391,7 +359,8 @@
       }
     }
     if (!selectedId || !Object.prototype.hasOwnProperty.call(modelById, selectedId)) {
-      selectedId = models.length > 0 ? models[0].id : '';
+      const match = models.find(m => calculate(view, m.rates).estimated !== null);
+      selectedId = match ? match.id : models.length ? models[0].id : '';
     }
 
     const state = {
@@ -410,7 +379,7 @@
       doc,
       'label',
       'replay-label',
-      isEn ? 'Replay with official USD rates' : '按官方 USD 价回放模型'
+      isEn ? 'Replay with official USD rates' : '选择试算模型 · 美元参考价'
     );
     label.setAttribute('for', 'replay-model');
     controls.appendChild(label);
@@ -432,7 +401,9 @@
     } else {
       for (let i = 0; i < models.length; i++) {
         const m = models[i];
-        const text = m.vendorLabel ? m.vendorLabel + ' · ' + m.id : m.id;
+        const missing = findMissingParts(view, m.rates, isEn);
+        const suffix = missing.length ? (isEn ? ' · partial' : ' · 缺价') : '';
+        const text = (m.vendorLabel ? m.vendorLabel + ' · ' + m.id : m.id) + suffix;
         const opt = el(doc, 'option', 'replay-option', text);
         opt.value = m.id;
         if (m.id === state.selectedId) {
@@ -447,6 +418,7 @@
     root.appendChild(controls);
 
     const resultsEl = el(doc, 'div', 'replay-results');
+    resultsEl.setAttribute('aria-live', 'polite');
     root.appendChild(resultsEl);
 
     const noteText = isEn

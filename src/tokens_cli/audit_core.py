@@ -18,6 +18,8 @@ def _finite(val: Any) -> Optional[float]:
 
 
 def _count(val: Any) -> int:
+    if type(val) is int:
+        return max(0, val)
     num = _finite(val)
     return int(num) if num is not None and num > 0 else 0
 
@@ -75,6 +77,7 @@ def findings_for(diff: Dict[str, Any], anonymize: bool = False) -> List[Dict[str
         item = _top_increase(diff.get(rows_key), id_key, code, alias, anon)
         if item is not None:
             findings.append(item)
+    findings.sort(key=lambda item: -item.get("usd", float("inf")))
     hit = _sub(metrics, "cache_hit_rate")
     cur_h, prev_h = _finite(hit.get("current")), _finite(hit.get("previous"))
     if cur_r >= 10 and prev_r >= 10 and cur_h is not None and prev_h is not None and 0.0 <= cur_h <= 1.0 and 0.0 <= prev_h <= 1.0:

@@ -18,10 +18,7 @@ import sys
 import time
 import unicodedata
 
-try:
-    from .line import fetch_line
-except ImportError:  # pragma: no cover - fallback for direct execution
-    from line import fetch_line  # type: ignore
+from .line import fetch_line
 
 
 DEFAULT_PORT = 8765
@@ -75,7 +72,7 @@ _STRINGS = {
         "title": "tokens watch",
         "demo_banner": "[演示 - 合成数据]",
         "reported_at": "上报时间",
-        "today_tokens": "今日tokens",
+        "today_tokens": "今日用量",
         "token_rate": "消耗速率",
         "est_cost": "估算费用",
         "cost_rate": "费用速率",
@@ -164,7 +161,10 @@ def _finite_number(value):
     """Return float if value is a finite non-bool int/float, else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    val = float(value)
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
     return val if math.isfinite(val) else None
 
 
@@ -186,8 +186,8 @@ def _parse_timestamp(value):
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        val = float(value)
-        return ("epoch", val) if math.isfinite(val) else None
+        val = _finite_number(value)
+        return ("epoch", val) if val is not None else None
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -229,6 +229,8 @@ def _compute_rates(current, previous):
     if not _has_snapshot(current) or not _has_snapshot(previous):
         return None, None
 
+    if current.get("timezone") != previous.get("timezone"):
+        return None, None
     cur_day = current.get("day")
     prev_day = previous.get("day")
     if not (isinstance(cur_day, str) and cur_day and cur_day == prev_day):
@@ -238,7 +240,7 @@ def _compute_rates(current, previous):
         previous.get("generated_at"),
         current.get("generated_at"),
     )
-    if dt_sec is None or dt_sec <= 0.0 or dt_sec > MAX_RATE_WINDOW_SECONDS:
+    if dt_sec is None or dt_sec < 1.0 or dt_sec > MAX_RATE_WINDOW_SECONDS:
         return None, None
 
     tokens_per_min = None
@@ -246,8 +248,9 @@ def _compute_rates(current, previous):
     prev_tokens = _non_negative_number(previous.get("tokens"))
     if cur_tokens is not None and prev_tokens is not None:
         delta_tokens = cur_tokens - prev_tokens
-        if delta_tokens >= 0.0:
-            tokens_per_min = delta_tokens * 60.0 / dt_sec
+        if delta_tokens < 0.0:
+            return None, None
+        tokens_per_min = delta_tokens * 60.0 / dt_sec
 
     usd_per_hour = None
     cur_cost = _non_negative_number(current.get("cost_usd"))
@@ -311,6 +314,8 @@ def _format_share(value) -> str:
     val = _finite_number(value)
     if val is None or val < 0.0:
         return DASH
+    if 0 < val < 0.001:
+        return "<0.1%"
     pct = val * 100.0 if val <= 1.0 else val
     return f"{pct:.1f}%"
 
@@ -456,7 +461,7 @@ def render_frame(current, previous=None, *, width=DEFAULT_WIDTH, lang="en") -> s
 def _build_demo_snapshot(step: int, interval: float) -> dict:
     """Build an offline synthetic snapshot for ``--demo`` mode."""
     base_dt = datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
-    elapsed = max(0.0, float(step)) * max(1.0, float(interval))
+    elapsed = step * interval
     cur_dt = base_dt + timedelta(seconds=elapsed)
     tokens = 128400 + int(step * 950)
     cost_usd = round(1.62 + step * 0.012, 4)
@@ -476,7 +481,7 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
         "unpriced_share": 0.0,
         "delta_pct": 12.5,
         "baseline_days": 7,
-        "generated_at": cur_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": cur_dt.isoformat(),
         "budget": {
             "monthly_usd": monthly_limit,
             "month_spent_usd": month_spent,
@@ -596,23 +601,28 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
 
     stdin_fd = None
     old_termios = None
-    if os.name != "nt" and _is_tty(stdin):
-        try:
+    import signal
+    import threading
+
+    handlers = {}
+    previous = None
+    step = 0
+
+    def terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        if os.name != "nt" and _is_tty(stdin):
             import termios
             import tty
 
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    if signal.getsignal(sig) == signal.SIG_DFL:
+                        handlers[sig] = signal.signal(sig, terminate)
             stdin_fd = stdin.fileno()
             old_termios = termios.tcgetattr(stdin_fd)
             tty.setcbreak(stdin_fd)
-        except Exception:
-            stdin_fd = None
-            old_termios = None
-
-    previous = None
-    last_good = None
-    step = 0
-
-    try:
         stdout.write(_ALT_SCREEN_ENTER)
         stdout.flush()
         while True:
@@ -624,16 +634,9 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
             )
             step += 1
 
-            if ok:
-                if (
-                    last_good is not None
-                    and current.get("generated_at") != last_good.get("generated_at")
-                ):
-                    previous = last_good
-                last_good = current
-
             cols = _terminal_width()
             frame = render_frame(current, previous if ok else None, width=cols, lang=lang)
+            previous = current if ok else None
             footer = _truncate_line(strings["quit_hint"], cols)
             stdout.write(_SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
             stdout.flush()
@@ -656,9 +659,11 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
             try:
                 import termios
 
-                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old_termios)
             except Exception:
                 pass
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -701,8 +706,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def run_cli(raw_argv=None) -> int:
     """Entry point for ``tokens watch`` CLI."""
     argv = list(sys.argv[1:] if raw_argv is None else raw_argv)
-    if argv and argv[0] == "watch":
-        argv = argv[1:]
+    if "watch" in argv:
+        argv.remove("watch")
 
     parser = _build_parser()
     try:
@@ -714,11 +719,11 @@ def run_cli(raw_argv=None) -> int:
     if not (1 <= args.port <= 65535):
         sys.stderr.write("error: --port must be between 1 and 65535\n")
         return 2
-    if not math.isfinite(args.interval) or args.interval <= 0.0:
-        sys.stderr.write("error: --interval must be a positive number\n")
+    if not math.isfinite(args.interval) or not 1 <= args.interval <= 3600:
+        sys.stderr.write("error: --interval must be between 1 and 3600 seconds\n")
         return 2
 
-    interactive = _is_tty(sys.stdout)
+    interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
     if args.once or not interactive:
         current, ok = _poll_snapshot(
             args.port,

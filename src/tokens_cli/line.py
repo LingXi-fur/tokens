@@ -309,6 +309,10 @@ def _compute_cost_and_sources(payload, today):
     )
 
     top_source = None
+    # A tiny unpriced fraction must not be confused with complete coverage.
+    if unpriced_tokens and unpriced_share == 0:
+        unpriced_share = unpriced_tokens / total_cost_tokens
+
     top_share = None
     priced_sources = [(src, val) for src, val in source_costs.items() if val > 0]
     if priced_sources and total_cost > 0:

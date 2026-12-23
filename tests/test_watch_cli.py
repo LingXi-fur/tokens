@@ -59,57 +59,12 @@ def _find_control_chars(text: str) -> List[str]:
     return found
 
 
-@contextlib.contextmanager
 def _patch_fetch_line(mock_fn: Callable[..., Any]):
-    """Mock fetch_line on both tokens_cli.line and tokens_cli.watch_cli."""
-    with contextlib.ExitStack() as stack:
-        patched = False
-        try:
-            from tokens_cli import line as line_mod
-        except Exception:
-            line_mod = None
-        if line_mod is not None and hasattr(line_mod, "fetch_line"):
-            stack.enter_context(
-                mock.patch.object(line_mod, "fetch_line", side_effect=mock_fn)
-            )
-            patched = True
-        if hasattr(watch_cli, "fetch_line"):
-            stack.enter_context(
-                mock.patch.object(watch_cli, "fetch_line", side_effect=mock_fn)
-            )
-            patched = True
-        if not patched:
-            raise AssertionError("Could not locate fetch_line to mock")
-        yield
-
-
-def _resolve_cli_runner() -> Callable[[List[str]], Any]:
-    """Locate the public CLI entry point supporting the watch subcommand."""
-    try:
-        import tokens_cli as pkg
-    except Exception:
-        pkg = None
-    if pkg is not None and callable(getattr(pkg, "run_cli", None)):
-        return lambda argv: pkg.run_cli(["watch", *argv])
-
-    try:
-        from tokens_cli import cli as cli_mod
-    except Exception:
-        cli_mod = None
-    if cli_mod is not None and callable(getattr(cli_mod, "run_cli", None)):
-        return lambda argv: cli_mod.run_cli(["watch", *argv])
-
-    for attr in ("main", "run_watch", "run"):
-        fn = getattr(watch_cli, attr, None)
-        if callable(fn):
-            return lambda argv, _fn=fn: _fn(list(argv))
-
-    raise AssertionError("Could not locate watch CLI entry point")
+    return mock.patch.object(watch_cli, "fetch_line", side_effect=mock_fn)
 
 
 def _invoke_watch_non_tty(argv: List[str]) -> Tuple[int, str, str]:
     """Invoke the watch CLI with non-TTY streams and capture exit code/output."""
-    runner = _resolve_cli_runner()
     stdin_buf = _NonTtyStringIO("")
     stdout_buf = _NonTtyStringIO()
     stderr_buf = _NonTtyStringIO()
@@ -118,17 +73,7 @@ def _invoke_watch_non_tty(argv: List[str]) -> Tuple[int, str, str]:
     with mock.patch.object(sys, "stdin", stdin_buf), \
             contextlib.redirect_stdout(stdout_buf), \
             contextlib.redirect_stderr(stderr_buf):
-        try:
-            result = runner(argv)
-            if isinstance(result, int):
-                exit_code = result
-        except SystemExit as exc:
-            if exc.code is None:
-                exit_code = 0
-            elif isinstance(exc.code, int):
-                exit_code = exc.code
-            else:
-                exit_code = 1
+        exit_code = watch_cli.run_cli(["watch", *argv])
 
     return exit_code, stdout_buf.getvalue(), stderr_buf.getvalue()
 
@@ -333,7 +278,7 @@ class WatchCliTests(unittest.TestCase):
 
     def test_non_tty_outputs_single_frame_without_ansi(self) -> None:
         mock_fetch = mock.Mock(
-            return_value=_make_snapshot(tokens=15000, cost_usd=0.85)
+            return_value=(_make_snapshot(tokens=15000, cost_usd=0.85), None)
         )
         with _patch_fetch_line(mock_fetch):
             code, stdout, stderr = _invoke_watch_non_tty(
@@ -377,11 +322,11 @@ class WatchCliTests(unittest.TestCase):
 
     def test_once_mode_renders_mocked_snapshot_and_returns_zero(self) -> None:
         mock_fetch = mock.Mock(
-            return_value=_make_snapshot(
+            return_value=(_make_snapshot(
                 tokens=42000,
                 cost_usd=1.23,
                 top_source_label="Claude",
-            )
+            ), None)
         )
         with _patch_fetch_line(mock_fetch):
             code, stdout, stderr = _invoke_watch_non_tty(
@@ -396,7 +341,7 @@ class WatchCliTests(unittest.TestCase):
         self.assertIn("1.23", stdout)
 
     def test_once_mode_connection_failure_returns_one_with_serve_hint(self) -> None:
-        mock_fetch = mock.Mock(return_value=None)
+        mock_fetch = mock.Mock(return_value=(None, "unavailable"))
         with _patch_fetch_line(mock_fetch):
             code, stdout, stderr = _invoke_watch_non_tty(
                 ["--once", "--port", "8765", "--lang", "en"]

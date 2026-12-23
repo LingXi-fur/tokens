@@ -57,6 +57,14 @@ def _metric_value(metric: object, key: str):
 class AuditAccuracyAndPrivacyTests(unittest.TestCase):
     """Robust unit tests covering audit_cli accuracy, privacy, and CLI behavior."""
 
+    def test_unpriced_only_is_not_free(self):
+        unknown = _make_record(ts="2026-12-23T12:00:00Z", day="2026-12-23",
+                               source="claude", model="no-such-price", inp=50_000)
+        rc, out, _ = _run_cli_capture(["audit", "--timezone", "UTC"], records_loader=lambda: [unknown])
+        self.assertEqual(rc, 0)
+        self.assertIn("Partial estimate", out)
+        self.assertNotIn("$0.00", out)
+
     def test_schema_windows_and_two_period_slicing(self) -> None:
         result = audit_cli.build_audit(
             _sample_records(),

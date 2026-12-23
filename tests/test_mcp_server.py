@@ -411,6 +411,7 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens_pricing_status",
                 "tokens_budget_status",
                 "tokens_period_diff",
+                "tokens_cost_audit",
             ],
         )
         for tool in tools:
@@ -669,7 +670,7 @@ class McpServerUnitTests(unittest.TestCase):
         cl_msgs = _parse_content_length_stream(cl_out.getvalue())
         self.assertEqual(len(cl_msgs), 2)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
-        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 6)
+        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 7)
 
         # Truncated Content-Length body emits -32700 cleanly.
         trunc_out = io.BytesIO()
@@ -751,6 +752,22 @@ class McpServerUnitTests(unittest.TestCase):
 
         # Confirm unconfigured snapshot was untouched before set.
         self.assertEqual(set(before.keys()) | {budget_cli.CACHE_NAME}, set(snap_after_set.keys()))
+
+    def test_audit_is_private_by_default_and_readonly(self):
+        before = _snapshot_dir(self.cache)
+        for period in ("day", "week", "month", "bad"):
+            res = self._call({
+                "jsonrpc": "2.0", "id": 66, "method": "tools/call",
+                "params": {"name": "tokens_cost_audit", "arguments": {"period": period}},
+            })
+            self._assert_no_leaks(res)
+            self.assertEqual(res["result"]["isError"], period == "bad", res)
+            if period != "bad":
+                data = res["result"]["structuredContent"]
+                self.assertEqual(data["period"], period)
+                self.assertIn("findings", data)
+                self.assertIn("unpriced_tokens", data["metrics"])
+        self.assertEqual(before, _snapshot_dir(self.cache))
 
     def test_period_diff_windows_source_timezone_anonymize_and_privacy(self):
         before = _snapshot_dir(self.cache)
@@ -989,7 +1006,7 @@ class McpServerCliSubprocessTests(unittest.TestCase):
 
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        self.assertEqual(len(responses[2]["result"]["tools"]), 6)
+        self.assertEqual(len(responses[2]["result"]["tools"]), 7)
         self.assertEqual(responses[3]["result"]["structuredContent"]["requests"], 3)
         self.assertEqual(len(responses[4]["result"]["structuredContent"]["buckets"]), 7)
         self.assertTrue(responses[5]["result"]["structuredContent"]["read_only_cache"])

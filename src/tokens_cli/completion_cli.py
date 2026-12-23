@@ -40,6 +40,8 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("badge", "Generate a Shields.io-style local SVG badge"),
     ("wrapped", "Build a privacy-safe recap in term, md, svg, or json"),
     ("completion", "Generate bash, zsh, or fish shell tab completions"),
+    ("audit", "Identify changes in estimated costs and cache use"),
+    ("watch", "Watch usage snapshots from the local server"),
     ("compare", "Simulate exact workload cost across candidate models"),
 )
 
@@ -116,6 +118,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--stdin-session": ("Read Claude Code statusLine JSON from stdin", False, None),
     "--day": ("Report only today in digest mode", False, None),
     "--copy": ("Copy Markdown digest to clipboard", False, None),
+    "--once": ("Print a single snapshot", False, None),
     "--interval": ("Live dashboard scan interval in seconds", True, None),
     "--port": ("Live dashboard loopback port", True, None),
     "--period": ("Time period window", True, "period"),
@@ -161,6 +164,7 @@ COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "diff": {"period": ("day", "week", "month")},
     "badge": {"period": ("day", "week", "month", "all")},
     "wrapped": {"period": ("week", "month", "year", "all"), "format": ("term", "md", "svg", "json")},
+    "audit": {"period": ("day", "week", "month")},
     "compare": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
     "line": {"format": ()},
 }
@@ -232,6 +236,8 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--anonymize", "--output", "--lang", "--timezone", "--no-cache", "--help",
     ),
     "completion": ("--lang", "--help"),
+    "audit": ("--period", "--lang", "--json", "--source", "--timezone", "--anonymize", "--demo", "--help"),
+    "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--help"),
     "compare": (
         "--period", "--models", "--source", "--format", "--demo",
         "--lang", "--timezone", "--no-cache", "--help",
