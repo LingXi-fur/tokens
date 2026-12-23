@@ -142,8 +142,16 @@ class ClineDiscoveryTests(unittest.TestCase):
             ),
         )
         darwin_hint = sources.display_path("cline", env={}, platform="darwin")
-        linux_hint = sources.display_path("cline", env={}, platform="linux")
-        win_hint = sources.display_path("cline", env={}, platform="win32")
+        linux_hint = sources.display_path(
+            "cline",
+            env={"XDG_CONFIG_HOME": "/real/home/.config"},
+            platform="linux",
+        )
+        win_hint = sources.display_path(
+            "cline",
+            env={"APPDATA": r"C:\Users\runneradmin\AppData\Roaming"},
+            platform="win32",
+        )
 
         self.assertIn(
             "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks",
@@ -153,6 +161,8 @@ class ClineDiscoveryTests(unittest.TestCase):
             r"%USERPROFILE%\AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev\tasks",
             win_hint,
         )
+        self.assertNotIn("/real/home", linux_hint)
+        self.assertNotIn("runneradmin", win_hint)
         self.assertNotIn("~/", win_hint)
         for hint in (darwin_hint, linux_hint, win_hint):
             for needle in (

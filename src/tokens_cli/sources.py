@@ -179,15 +179,13 @@ def display_path(source, env=None, platform=None):
             if entries:
                 return " / ".join(entries)
         if is_win:
-            appdata = env_map.get("APPDATA") or pathmod.join(home_token, "AppData", "Roaming")
-            base = pathmod.join(appdata, "Code", "User", "globalStorage")
+            base = pathmod.join(home_token, "AppData", "Roaming", "Code", "User", "globalStorage")
         elif plat == "darwin":
             base = pathmod.join(
                 home_token, "Library", "Application Support", "Code", "User", "globalStorage"
             )
         else:
-            xdg = env_map.get("XDG_CONFIG_HOME") or pathmod.join(home_token, ".config")
-            base = pathmod.join(xdg, "Code", "User", "globalStorage")
+            base = pathmod.join(home_token, ".config", "Code", "User", "globalStorage")
         ext_paths = " / ".join(
             norm(pathmod.join(base, ext_id, "tasks"))
             for ext_id in config.CLINE_EXTENSION_IDS
