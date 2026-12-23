@@ -17,7 +17,7 @@ Track usage, estimated spend, subscription quotas, and 7-day code outcomes acros
 
 </div>
 
-**[Explore the live demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Compare estimated spend by tool using synthetic data.
+**[Explore the live demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Use the sample data to see which tool accounts for the most tokens, then compare its share of estimated spend.
 
 Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
 
@@ -33,11 +33,13 @@ First time trying tokens? [Tell us where you got stuck](https://github.com/LingX
 
 ## Quickstart
 
-Requires **Python 3.9+** on macOS, Linux, or Windows (Windows additionally uses the data-only `tzdata` package for consistent IANA timezones). No logs yet? Run the [browser demo](https://lingxi-fur.github.io/tokens/demo/) or `./run demo --open`.
+Use **Python 3.9+** on macOS, Linux or Windows. The commands below download the release from GitHub. On Windows the installer also fetches `tzdata` for time zone support.
+
+No logs yet? Try the [browser demo](https://lingxi-fur.github.io/tokens/demo/) or run `tokens demo --open` after installing. The local demo uses sample data and works offline.
 
 ### 1. Install the stable release with `pipx`
 
-Install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
+Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
 
 ```sh
 pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl

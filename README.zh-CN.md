@@ -17,7 +17,7 @@
 
 </div>
 
-**[打开在线演示](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，用合成数据对比各工具的估算费用，无需安装或登录。
+**[打开在线演示](https://lingxi-fur.github.io/tokens/demo/?lang=zh)**，无需安装或登录。用合成数据找出消耗 Token 最多的工具，再看看它的估算费用占比。
 
 或用 [uv](https://docs.astral.sh/uv/) 直接读取本机日志启动（仅监听 `127.0.0.1`，按 `Ctrl+C` 停止）：
 
@@ -33,11 +33,13 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_
 
 ## 快速开始
 
-环境要求：macOS、Linux 或 Windows 上的 **Python 3.9+**（Windows 另需纯数据包 `tzdata` 以稳定使用 IANA 时区）。还没有本机日志？直接打开[在线 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)或运行 `./run demo --open`。
+支持 macOS、Linux 和 Windows，需要 **Python 3.9+**。以下命令会联网从 GitHub 下载安装包，Windows 还会自动安装时区数据包 `tzdata`。
+
+还没有本机日志？可以先打开[在线 Demo](https://lingxi-fur.github.io/tokens/demo/?lang=zh)，或在安装后运行 `tokens demo --open` 离线体验合成数据。
 
 ### 1. 用 `pipx` 安装稳定版
 
-用 `pipx` 安装与上方 `uvx` 相同的 [v0.4.0 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0)。发布页也提供 `SHA256SUMS` 供校验。
+用 [pipx](https://pipx.pypa.io/stable/installation/) 安装与上方 `uvx` 相同的 [v0.4.0 安装包](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0)。发布页也提供 `SHA256SUMS` 供校验。
 
 ```sh
 pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
