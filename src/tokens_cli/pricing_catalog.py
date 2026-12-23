@@ -10,11 +10,13 @@ Hard guarantees:
   dropped.
 - Local cache is written atomically with ``0600`` permissions on POSIX.
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import urllib.error
@@ -54,6 +56,8 @@ FIRST_PARTY_VENDOR_PREFIXES = (
     "zhipu/",
     "stepfun/",
 )
+VERTEX_AI_PREFIX = "vertex_ai/"
+VERTEX_AI_FIRST_PARTY_BARE_PREFIXES = ("gemini-", "claude-")
 DEFAULT_SEARCH_LIMIT = 20
 _OFFICIAL_LABEL = "tokens pricing.json"
 _BUILTIN_OFFICIAL_LABEL = "built-in official"
@@ -423,8 +427,10 @@ def first_party_bare_name(model_name):
     """Return bare model suffix when *model_name* has a first-party vendor prefix.
 
     Only prefixes in ``FIRST_PARTY_VENDOR_PREFIXES`` are eligible; third-party
-    resellers (``bedrock/``, ``azure/``, ``vertex_ai/``, ``together_ai/``, etc.)
-    return ``None`` to avoid regional/reseller price skew.
+    resellers (``bedrock/``, ``azure/``, ``together_ai/``, etc.) return
+    ``None`` to avoid regional/reseller price skew. ``vertex_ai/gemini-*`` and
+    ``vertex_ai/claude-*`` are handled separately at lower priority by
+    :func:`vertex_ai_bare_name`.
     """
     if not isinstance(model_name, str) or not model_name:
         return None
@@ -434,6 +440,22 @@ def first_party_bare_name(model_name):
             if bare and "/" not in bare:
                 return bare
             return None
+    return None
+
+
+def vertex_ai_bare_name(model_name):
+    """Return bare suffix for ``vertex_ai/gemini-*`` or ``vertex_ai/claude-*``.
+
+    Used strictly as a lower-priority fallback after official curated rates,
+    exact bare LiteLLM entries, and ``FIRST_PARTY_VENDOR_PREFIXES`` (since
+    models such as ``gemini-3-pro-preview`` may appear only under
+    ``vertex_ai/`` in LiteLLM).
+    """
+    if not isinstance(model_name, str) or not model_name.startswith(VERTEX_AI_PREFIX):
+        return None
+    bare = model_name[len(VERTEX_AI_PREFIX):]
+    if bare and "/" not in bare and bare.startswith(VERTEX_AI_FIRST_PARTY_BARE_PREFIXES):
+        return bare
     return None
 
 
@@ -483,6 +505,12 @@ def parse_litellm_catalog(data, fallback_date=None):
     # never overwriting an exact bare entry.
     for key, entry in list(out.items()):
         bare = first_party_bare_name(key)
+        if bare and bare not in out:
+            out[bare] = {**entry, "rates": list(entry["rates"])}
+    # Third pass: lower-priority fallback for vertex_ai/gemini-* and
+    # vertex_ai/claude-* when no exact or first-party bare key exists.
+    for key, entry in list(out.items()):
+        bare = vertex_ai_bare_name(key)
         if bare and bare not in out:
             out[bare] = {**entry, "rates": list(entry["rates"])}
     return out
@@ -644,6 +672,33 @@ def _source_urls(env=None):
     }
 
 
+def _classify_fetch_error(exc):
+    """Return a concise sanitized error reason without URLs or headers."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        if isinstance(code, int):
+            return f"http_{code}"
+        return "http_error"
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return "timeout"
+        if isinstance(reason, str) and "timed out" in reason.lower():
+            return "timeout"
+        return "network_error"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(exc, ValueError):
+        text = str(exc).strip()
+        if text in ("empty_url", "https_required", "query_forbidden", "response_too_large"):
+            return text
+        if re.match(r"^http_\d{3}\Z", text):
+            return text
+    return _clean_text(type(exc).__name__, 40)
+
+
 def update_catalog(source="all", cache_dir=None, fetcher=None, env=None, now=None, lang="en"):
     """Explicitly fetch static public pricing JSONs and update local cache."""
     if source not in VALID_SOURCES:
@@ -672,30 +727,39 @@ def update_catalog(source="all", cache_dir=None, fetcher=None, env=None, now=Non
     }
 
     parsed_by_source = {}
-    succeeded = []
     errors = {}
 
-    def _try_source(name):
+    def _fetch_one(name):
         try:
             raw = fetch(urls[name])
             entries = parsers[name](raw, fallback_date=date_part)
             if not entries:
-                errors[name] = "empty_catalog"
-                return False
-            parsed_by_source[name] = entries
-            succeeded.append(name)
-            return True
+                return name, None, "empty_catalog"
+            return name, entries, None
         except Exception as exc:
-            errors[name] = _clean_text(type(exc).__name__, 40)
+            return name, None, _classify_fetch_error(exc)
+
+    def _record_result(name, entries, err):
+        if err is not None:
+            errors[name] = err
             return False
+        parsed_by_source[name] = entries
+        return True
 
     if source == "all":
-        _try_source("official")
-        if not _try_source("litellm"):
-            _try_source("openrouter")
+        # Fetch official and LiteLLM in parallel so worst-case latency is
+        # bounded by a single request timeout rather than the sum of both.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_official = pool.submit(_fetch_one, "official")
+            f_litellm = pool.submit(_fetch_one, "litellm")
+            _record_result(*f_official.result())
+            litellm_ok = _record_result(*f_litellm.result())
+        if not litellm_ok:
+            _record_result(*_fetch_one("openrouter"))
     else:
-        _try_source(source)
+        _record_result(*_fetch_one(source))
 
+    succeeded = [name for name in ("official", "litellm", "openrouter") if name in parsed_by_source]
     if not succeeded:
         return {
             "ok": False,
