@@ -1028,6 +1028,10 @@ class SnapshotStore:
             os.path.abspath(os.fspath(path))
             for path in source_registry.source_roots(source_registry.BY_NAME["cline"])
         ]
+        roots["PI_SESSIONS_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["pi"])
+        ]
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,
             "timezone": tz,

@@ -60,6 +60,7 @@ _SOURCE_LABELS = {
     "opencode": "OpenCode",
     "antigravity": "Antigravity",
     "cline": "Cline",
+    "pi": "Pi",
 }
 
 _WEEKDAYS = {
