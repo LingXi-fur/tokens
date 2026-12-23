@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
-            "outcomes", "line", "service", "setup", "pricing", "budget", "digest", "top", "export", "card"]
+            "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -22,6 +22,7 @@ _LAZY_MODULES = {
     "doctor": ".doctor",
     "export_cli": ".export_cli",
     "live_dashboard": ".live_dashboard",
+    "mcp_server": ".mcp_server",
     "outcomes": ".outcomes",
     "pricing_catalog": ".pricing_catalog",
     "quota": ".quota",
@@ -342,6 +343,11 @@ def _is_pricing_argv(raw_argv):
 def _is_budget_argv(raw_argv):
     """Return True when argv invokes the `tokens budget` subcommand."""
     return _first_positional(raw_argv) == "budget"
+
+
+def _is_mcp_argv(raw_argv):
+    """Return True when argv invokes the `tokens mcp` subcommand."""
+    return _first_positional(raw_argv) == "mcp"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1085,6 +1091,9 @@ def main(argv=None):
     if _is_budget_argv(raw_argv):
         budget_module = globals().get("budget_cli") or __getattr__("budget_cli")
         return budget_module.run_cli(raw_argv)
+    if _is_mcp_argv(raw_argv):
+        mcp_module = globals().get("mcp_server") or __getattr__("mcp_server")
+        return mcp_module.run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1124,6 +1133,8 @@ def main(argv=None):
         return pricing_catalog.run_cli(raw_argv)
     if args.range == "budget":
         return budget_cli.run_cli(raw_argv)
+    if args.range == "mcp":
+        return mcp_server.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
