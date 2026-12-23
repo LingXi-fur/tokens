@@ -34,7 +34,7 @@ EXPECTED_SUBCOMMANDS = {
         "sketchybar",
         "waybar",
     ),
-    "pricing": ("update", "status", "search", "clear"),
+    "pricing": ("update", "status", "search", "clear", "override"),
     "budget": ("status", "set", "clear", "check"),
     "service": ("install", "uninstall", "status", "print"),
     "completion": ("bash", "zsh", "fish"),

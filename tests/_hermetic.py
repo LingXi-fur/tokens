@@ -27,6 +27,8 @@ def install():
     config.TZ = ZoneInfo("UTC")
     # Never invoke external quota CLIs (such as `agy usage`) from unrelated tests.
     os.environ.setdefault("TOKENS_QUOTA_DISABLE_CLI", "1")
+    # Never inherit a host user's custom pricing overrides file during tests.
+    os.environ.pop("TOKENS_PRICING_OVERRIDES_FILE", None)
     if getattr(config, "_TOKENS_TEST_CACHE_DIR", None):
         return
     cache_dir = tempfile.mkdtemp(prefix="tokens-tests-cache-")

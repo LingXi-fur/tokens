@@ -67,6 +67,7 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("status", "Show local pricing catalog cache status"),
         ("search", "Search built-in and cached model prices offline"),
         ("clear", "Delete the local pricing catalog cache"),
+        ("override", "Manage local custom model pricing overrides"),
     ),
     "budget": (
         ("status", "Show current monthly and daily budget progress"),
