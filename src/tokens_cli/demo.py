@@ -66,6 +66,16 @@ def build_demo_quota(generated_at=None, sources=None):
     expired_observed = generated_at - timedelta(days=2)
     entries = [
         quota._entry(
+            "codex",
+            window="week",
+            window_minutes=quota.WEEK_WINDOW_MINUTES,
+            used_percent=37.0,
+            resets_at=(generated_at + timedelta(days=3)).isoformat(),
+            signal="official",
+            status="current",
+            observed_at=generated_at.isoformat(),
+        ),
+        quota._entry(
             "claude",
             window="5h",
             window_minutes=quota.SHORT_WINDOW_MINUTES,

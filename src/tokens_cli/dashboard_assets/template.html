@@ -272,15 +272,15 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
     </div>
 
     <!-- 第二行：套餐额度同心双环横排（诚实 4 状态，390px 下 order: 2 紧凑双环） -->
-    <section class="bento-card bento-quota-card" id="bento-section-quota" aria-label="套餐额度监控">
+    <section class="bento-card bento-quota-card" id="bento-section-quota" hidden aria-label="套餐额度监控">
       <div class="bento-card-head">
         <div>
           <h2 class="bento-card-title" id="bento-quota-title">套餐额度</h2>
-          <p class="bento-card-sub" id="bento-quota-sub">外环为 5 小时滚动窗口，内环为每周累计；点击工具联动筛选</p>
+          <p class="bento-card-sub" id="bento-quota-sub"></p>
         </div>
         <div class="quota-legend" aria-hidden="true">
-          <span class="legend-item"><i class="legend-dot" style="background:var(--accent)"></i><span id="bento-leg-5h">外环 5h</span></span>
-          <span class="legend-item"><i class="legend-dot" style="background:var(--accent-ring-inner)"></i><span id="bento-leg-week">内环每周</span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent)"></i><span id="bento-leg-5h"></span></span>
+          <span class="legend-item"><i class="legend-dot" style="background:var(--accent-ring-inner)"></i><span id="bento-leg-week"></span></span>
           <span class="legend-item"><i class="legend-dot" style="background:var(--status-warning)"></i><span id="bento-leg-warn">≥80% 预警</span></span>
         </div>
       </div>
@@ -288,7 +288,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
       <div class="ring-grid" id="bento-ring-grid"></div>
 
       <div class="quota-foot">
-        <span id="bento-quota-honest-note">实心环 = 官方快照 · 虚线「估」= 估算 · 灰环 = 已过期 · 空环 = 无本地信号</span>
+        <span id="bento-quota-honest-note"></span>
         <button type="button" class="text-action" id="bento-toggle-inactive-btn" hidden></button>
       </div>
     </section>

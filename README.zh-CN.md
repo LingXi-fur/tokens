@@ -82,7 +82,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 ## 为什么选 `tokens`？
 
 - **五大 AI 编程工具一站自动发现** — 默认按 `--source auto` 自动启用可读的 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity，遵循 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME` 与 `OPENCODE_DB`，所有日志始终留在本机。
-- **暗色优先苹果风 Bento 看板** — 首屏聚焦大字花费/Token 主指标、可刷选每日趋势图、工具构成分段条、四状态诚实**套餐额度**同心双环（实心弧官方、虚线 `Est` 估算、灰环已过期、空环无本地信号）与按模型明细；「全部」范围提供纯 Canvas 2D **Token 山境**可选视图，支持柔光浅色切换，完整报表、额度追踪、订阅回本、数据寻迹与导出收进**深度分析**页。
+- **暗色优先苹果风 Bento 看板** — 首屏聚焦大字花费/Token 主指标、可刷选每日趋势图、工具构成分段条、按实际周期显示的**套餐额度**（只有周额度时显示单环，无百分比时隐藏）与按模型明细；「全部」范围提供纯 Canvas 2D **Token 山境**可选视图，支持柔光浅色切换，完整报表、额度追踪、订阅回本、数据寻迹与导出收进**深度分析**页。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与按模型/工具性价比对比（仅按精确别名/前缀规则合并写法）；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算每张任务成本。
 - **可选的公开价目表** — 页面默认内嵌官方 USD 参考价（零联网）。需要补充新模型时，运行 `tokens pricing update` 或在 `tokens serve` 看板里一键点击**拉取公开价目表**（精选 `docs/pricing.json` → LiteLLM / OpenRouter 整表静态 HTTPS GET，**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用公开价格下载。「设置单价」弹窗还支持离线相似模型一键填充草稿。
 - **终端状态栏与日常工作流** — `tokens line` 提供 300ms 一行摘要给 shell 提示符、tmux 和 Claude Code `statusLine`（配合 `tokens setup claude-statusline`）；`tokens top` 排行最烧钱会话；`tokens digest` 生成 ≤30 行周报；`tokens export` 导出防公式注入 CSV/JSONL；`tokens service` 让 `tokens serve` 开机自启并支持可选烧钱提醒（`TOKENS_ALERTS=1`）。
@@ -95,7 +95,7 @@ tokens setup claude-statusline             # 自动做 0600 备份并原子写�
 | `tokens day \| week \| month \| all` | 终端统计报告，附 14 周期迷你走势图（支持 `--since 7d`、`--until`、`--source`、`--lang`）。 |
 | `tokens serve --open` | 本机回环实时看板，监听 `127.0.0.1`（默认每 `300` 秒扫描）。 |
 | `tokens dashboard --open` | 生成自包含离线 HTML 快照（加 `--anonymize` 做假名化分享副本）。 |
-| `tokens demo --open` | 使用四状态额度环与已定价合成模型生成演示看板，不读本机日志。 |
+| `tokens demo --open` | 使用单环和双环额度示例与已定价合成模型生成演示看板，不读本机日志。 |
 | `tokens card` | 生成 1200×630 SVG 摘要卡片（`--theme dark\|light`、`--demo`、`--output -`）。 |
 | `tokens outcomes` | 只读统计 git 提交、每 `$1` 7 天留存行、返工税及可选 `atb` 任务成本。 |
 | `tokens quota` | 统一订阅额度视图（Claude 官方/估算、Codex 快照、可选 `agy usage`、OpenCode 429）。 |

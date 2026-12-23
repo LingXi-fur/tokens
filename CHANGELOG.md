@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
+### Fixed
+
+- Price discovery works in token view. The editor lists unmatched models and keeps verified zero rates distinct from missing prices.
+- Quota cards show only reported percentages. Weekly-only snapshots use one ring, and Antigravity model groups stay separate when reading structured `agy usage` output.
+
+### Added
+
+- Compare a selected day with the daily average, jump to peak usage and inspect the tool breakdown without leaving the chart.
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed
@@ -272,7 +283,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Documentation states that local-first reports can remain sensitive and that pseudonymization is not guaranteed anonymity.
 - Public preview assets use synthetic data and contain no local identifiers.
 
-[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.2
 [0.4.1]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1
 [0.4.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0
 [0.3.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0

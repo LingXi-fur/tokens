@@ -257,12 +257,12 @@ class DashboardBentoRedesignTests(unittest.TestCase):
         finally:
             ctx.close()
 
-    def test_storage_bar_filter_quota_four_states_and_model_expand(self):
+    def test_storage_bar_filter_quota_visibility_and_model_expand(self):
         ctx, page, _, errors = self._open_page(1440, 900)
         try:
             self.assertEqual(errors, [])
 
-            # Quota 4 states directly from DATA.quota.entries + inactive Codex folded
+            # Only numeric quotas directly from DATA.quota.entries + inactive Codex folded
             quota_info = page.evaluate(
                 """() => {
                     const tiles = [...document.querySelectorAll('#bento-ring-grid .ring-tile')];
@@ -284,7 +284,7 @@ class DashboardBentoRedesignTests(unittest.TestCase):
                     };
                 }"""
             )
-            self.assertEqual(quota_info["count"], 4)
+            self.assertEqual(quota_info["count"], 3)
             by_tool = {s["tool"]: s for s in quota_info["states"]}
             self.assertEqual(by_tool["claude"]["state"], "estimated")
             self.assertTrue(by_tool["claude"]["hasDashed"])
@@ -295,20 +295,18 @@ class DashboardBentoRedesignTests(unittest.TestCase):
             self.assertFalse(by_tool["antigravity"]["hasStale"])
             self.assertEqual(by_tool["gemini"]["state"], "stale")
             self.assertTrue(by_tool["gemini"]["hasStale"])
-            self.assertEqual(by_tool["opencode"]["state"], "no_signal")
-            self.assertFalse(by_tool["opencode"]["hasArc"])
-            self.assertIn("无百分比信号", by_tool["opencode"]["text"])
+            self.assertNotIn("opencode", by_tool)
             self.assertFalse(quota_info["inactiveHidden"])
             self.assertIn("Codex", quota_info["inactiveText"])
 
             # Expand inactive Codex
             page.click("#bento-toggle-inactive-btn")
             self.assertEqual(
-                page.locator("#bento-ring-grid .ring-tile").count(), 5
+                page.locator("#bento-ring-grid .ring-tile").count(), 4
             )
             page.click("#bento-toggle-inactive-btn")
             self.assertEqual(
-                page.locator("#bento-ring-grid .ring-tile").count(), 4
+                page.locator("#bento-ring-grid .ring-tile").count(), 3
             )
 
             # Storage bar segment click filters hero & model rows; click again clears

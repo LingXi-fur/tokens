@@ -1390,7 +1390,7 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         reason = agy_signal.get("reason") or ""
         reason_text = (agy_text["reasons"].get(reason)
                        or agy_text["unknown_reason"]).format(
-                           timeout=quota.ANTIGRAVITY_CLI_TIMEOUT)
+                           timeout=quota.agy_timeout())
         agy_detail = agy_text["installed_unreadable"].format(reason=reason_text)
     else:
         agy_detail = agy_text["not_installed"]
