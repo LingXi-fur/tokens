@@ -170,6 +170,7 @@ class CliTests(unittest.TestCase):
             until="2026-07-31",
             sources=["claude", "gemini"],
             anonymize=True,
+            language=lang_module.resolve_lang(),
             collection_report={},
         )
 
@@ -367,6 +368,91 @@ class CliTests(unittest.TestCase):
             if entry["source"] == "opencode"
         }
         self.assertEqual({"deepseek-v4.1-flash", "kimi-k3"}, opencode_cost_models)
+
+    def test_demo_language_flag_and_defaults_control_html_and_stdout(self):
+        cases = [
+            ("explicit_en_overrides_zh_locale", {"LANG": "zh_CN.UTF-8"}, ["--lang", "en"], "en"),
+            ("explicit_zh_overrides_en_locale", {"LANG": "en_US.UTF-8"}, ["--lang", "zh"], "zh"),
+            ("env_tokens_lang_zh_overrides_en_locale",
+             {"LANG": "en_US.UTF-8", "TOKENS_LANG": "zh"}, [], "zh"),
+            ("env_tokens_lang_en_overrides_zh_locale",
+             {"LANG": "zh_CN.UTF-8", "TOKENS_LANG": "en"}, [], "en"),
+            ("locale_zh_default", {"LANG": "zh_CN.UTF-8"}, [], "zh"),
+            ("locale_c_default_en", {"LANG": "C"}, [], "en"),
+        ]
+        for label, env, extra_args, expected_lang in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                stdout = io.StringIO()
+                out_dir = os.path.join(tmp, "out")
+                home_dir = os.path.join(tmp, "home")
+                os.makedirs(home_dir, exist_ok=True)
+                run_env = {"HOME": home_dir, **env}
+                with mock.patch.dict("os.environ", run_env, clear=True), \
+                        mock.patch("sys.stdout", stdout):
+                    result = cli.main(["demo", "--output", out_dir, "--timezone", "UTC", *extra_args])
+                self.assertEqual(0, result)
+                html_path = Path(out_dir) / "dashboard-demo.html"
+                html = html_path.read_text(encoding="utf-8")
+                expected_tag = "<html lang=zh-CN>" if expected_lang == "zh" else "<html lang=en>"
+                self.assertIn(expected_tag, html)
+                # Browser-persisted language preference remains intact.
+                self.assertIn("localStorage.getItem('tk-lang')", html)
+                text = stdout.getvalue()
+                if expected_lang == "zh":
+                    self.assertIn(f"合成演示 Dashboard：{html_path}", text)
+                    self.assertIn("仅使用生成的示例数据，未读取任何本机 AI CLI 日志。", text)
+                    self.assertNotIn("Synthetic demo Dashboard:", text)
+                else:
+                    self.assertIn(f"Synthetic demo Dashboard: {html_path}", text)
+                    self.assertIn("Uses generated sample data only; no local AI CLI logs were read.", text)
+                    self.assertNotIn("合成演示 Dashboard：", text)
+
+    def test_static_dashboard_language_flag_and_defaults_control_html(self):
+        records = [{
+            "source": "claude",
+            "ts": "2026-07-01T12:00:00+00:00",
+            "date": "2026-07-01",
+            "model": "claude-sonnet-4-5",
+            "input": 100,
+            "output": 50,
+            "cache_read": 0,
+            "cache_write": 0,
+            "total": 150,
+            "session": "ses-1",
+            "cwd": "/synthetic/project-a",
+        }]
+        cases = [
+            ("dashboard_explicit_en", ["dashboard", "--lang", "en"], {"LANG": "zh_CN.UTF-8"}, "en"),
+            ("dashboard_explicit_zh", ["dashboard", "--lang", "zh"], {"LANG": "en_US.UTF-8"}, "zh"),
+            ("flag_explicit_en", ["--dashboard", "--lang", "en"], {"LANG": "zh_CN.UTF-8"}, "en"),
+            ("flag_explicit_zh", ["--dashboard", "--lang", "zh"], {"LANG": "en_US.UTF-8"}, "zh"),
+            ("dashboard_env_tokens_lang_zh", ["dashboard"],
+             {"LANG": "en_US.UTF-8", "TOKENS_LANG": "zh"}, "zh"),
+            ("dashboard_env_tokens_lang_en", ["dashboard"],
+             {"LANG": "zh_CN.UTF-8", "TOKENS_LANG": "en"}, "en"),
+            ("dashboard_locale_zh_default", ["dashboard"], {"LANG": "zh_CN.UTF-8"}, "zh"),
+            ("dashboard_locale_c_default_en", ["dashboard"], {"LANG": "C"}, "en"),
+        ]
+        for label, base_args, env, expected_lang in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                out_dir = os.path.join(tmp, "out")
+                home_dir = os.path.join(tmp, "home")
+                os.makedirs(home_dir, exist_ok=True)
+                run_env = {"HOME": home_dir, **env}
+                stdout = io.StringIO()
+                with mock.patch.dict("os.environ", run_env, clear=True), \
+                        mock.patch("tokens_cli.cli.readers.read_all", return_value=records), \
+                        mock.patch("tokens_cli.dashboard_payload.readers.load_session_summaries", return_value={}), \
+                        mock.patch("tokens_cli.dashboard_payload.readers.build_session_index", return_value={}), \
+                        mock.patch("tokens_cli.dashboard_payload.quota.scan_rate_limits", return_value={}), \
+                        mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                        mock.patch("sys.stdout", stdout):
+                    result = cli.main([*base_args, "--output", out_dir, "--timezone", "UTC"])
+                self.assertEqual(0, result)
+                html = (Path(out_dir) / "dashboard.html").read_text(encoding="utf-8")
+                expected_tag = "<html lang=zh-CN>" if expected_lang == "zh" else "<html lang=en>"
+                self.assertIn(expected_tag, html)
+                self.assertIn("localStorage.getItem('tk-lang')", html)
 
     @mock.patch("tokens_cli.cli.readers.read_all", return_value=[{"date": "2026-07-01"}])
     @mock.patch("tokens_cli.cli.report_dashboard.open_path", return_value=False)

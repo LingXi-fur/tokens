@@ -3,9 +3,9 @@
 
 # tokens
 
-**See where your AI coding tokens and dollars actually go — 100% local.**
+**Compare AI coding usage and estimated costs on your machine.**
 
-Track usage, estimated spend, subscription quotas, and 7-day code outcomes across Claude Code, Codex, Gemini CLI, OpenCode, and Antigravity. Zero account, zero telemetry, zero log uploads.
+Track usage, estimated spend, subscription quotas, and 7-day code outcomes across Claude Code, Codex, Gemini CLI, OpenCode, and Antigravity. No sign-up required. Usage logs stay on your machine.
 
 [![Live demo](https://img.shields.io/badge/demo-try%20in%20browser-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@ Track usage, estimated spend, subscription quotas, and 7-day code outcomes acros
 
 </div>
 
-**[Explore the live demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Compare estimated spend by tool using synthetic data.
+**[Explore the live demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.** Use the sample data to see which tool accounts for the most tokens, then compare its share of estimated spend.
 
 Or launch on your own logs (`127.0.0.1` only; stop with `Ctrl+C`) with [uv](https://docs.astral.sh/uv/):
 
@@ -29,13 +29,17 @@ uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_
 
 > The demo uses synthetic data and includes no real local logs. [v0.4.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) includes the redesigned dashboard and quota rings. Costs are estimates based on reference prices.
 
+First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
+
 ## Quickstart
 
-Requires **Python 3.9+** on macOS, Linux, or Windows (Windows additionally uses the data-only `tzdata` package for consistent IANA timezones). No logs yet? Run the [browser demo](https://lingxi-fur.github.io/tokens/demo/) or `./run demo --open`.
+Use **Python 3.9+** on macOS, Linux or Windows. The commands below download the release from GitHub. On Windows the installer also fetches `tzdata` for time zone support.
 
-### 1. Run with `pipx` or a GitHub Release wheel
+No logs yet? Try the [browser demo](https://lingxi-fur.github.io/tokens/demo/) or run `tokens demo --open` after installing. The local demo uses sample data and works offline.
 
-Install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
+### 1. Install the stable release with `pipx`
+
+Use [pipx](https://pipx.pypa.io/stable/installation/) to install the same [v0.4.0 wheel](https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0) as the `uvx` command above. The release includes `SHA256SUMS` for verification.
 
 ```sh
 pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.4.0/ai_cli_tokens-0.4.0-py3-none-any.whl
@@ -80,9 +84,9 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 - **Five AI coding tools in one local view** — Auto-discovers Claude Code, Gemini CLI, Codex, OpenCode, and Antigravity (`--source auto`), honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, and `OPENCODE_DB`. All readable logs stay on your machine.
 - **Dark-first Apple Bento dashboard** — Large-type Spend/Tokens hero, scrubbable daily trend, proportional Tool Breakdown bar, **Subscription Quotas** concentric rings (official solid arc, dashed `Est` estimate, gray expired, empty no-signal), optional All-time **Token Mountain** Canvas 2D view, soft-light mode, and a **Deep Analysis** page holding every historical table, filter, credit tracker, subscription payback calculator, Data Trail, and export.
 - **Measure what spend actually produced (`tokens outcomes`)** — Read-only git analysis reports commits, 7-day surviving lines per `$1`, rework tax, and model/tool value comparisons (merging spellings only by exact alias/prefix rules). Optionally joins [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) (`.taskboard/`) for exact `[from, to)` per-task cost.
-- **Privacy-safe public price catalogs** — Built-in official USD reference rates ship with page assets (zero network by default). Run `tokens pricing update` or click **Fetch latest prices** inside `tokens serve` to pull a static catalog (`docs/pricing.json` → LiteLLM / OpenRouter fallback) with **zero query parameters and zero model names uploaded**. Disable all fetching anytime with `TOKENS_OFFLINE=1`. Unpriced models in the price editor get one-click offline similar-model draft suggestions.
+- **Optional public price catalogs** — Built-in official USD reference rates ship with page assets (zero network by default). Run `tokens pricing update` or click **Fetch latest prices** inside `tokens serve` to pull a static catalog (`docs/pricing.json` → LiteLLM / OpenRouter fallback) with **zero query parameters and zero model names uploaded**. Disable public price downloads with `TOKENS_OFFLINE=1`. Unpriced models in the price editor get one-click offline similar-model draft suggestions.
 - **Everyday terminal & status-bar workflow** — `tokens line` prints a 300 ms one-liner for shell prompts, tmux, and Claude Code's `statusLine` (`tokens setup claude-statusline` wires it up); `tokens top` ranks costliest sessions; `tokens digest` writes a ≤30-line weekly summary; `tokens export` outputs formula-safe CSV/JSONL; `tokens service` runs `tokens serve` at login with optional spend alerts (`TOKENS_ALERTS=1`).
-- **Shareable, always-anonymized SVG cards (`tokens card`)** — Generate a crisp 1200×630 Apple-style dark or soft-light SVG usage summary card (pure Python standard library, zero external fonts/URLs). Project names, paths, session IDs, and message text are never included.
+- **Usage cards (`tokens card`)** come in dark and light SVG themes. Try `tokens card --demo --output sample.svg` with synthetic data. Real cards omit project paths, session IDs, and conversation text. Check the dates, model names, and totals before sharing.
 
 ## Commands at a glance
 
@@ -92,7 +96,7 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 | `tokens serve --open` | Live loopback-only dashboard on `127.0.0.1` (default scan interval `300` s). |
 | `tokens dashboard --open` | Self-contained offline HTML snapshot (add `--anonymize` for pseudonymized sharing). |
 | `tokens demo --open` | Synthetic dashboard with all four quota states and priced demo models; reads no local logs. |
-| `tokens card` | Always-anonymized 1200×630 SVG summary card (`--theme dark\|light`, `--demo`, `--output -`). |
+| `tokens card` | 1200×630 SVG usage summary (`--theme dark\|light`, `--demo`, `--output -`). |
 | `tokens outcomes` | Read-only git commits, 7-day surviving lines per `$1`, rework tax, and optional `atb` task cost. |
 | `tokens quota` | Unified subscription windows (Claude official/estimate, Codex snapshots, optional `agy usage`, OpenCode 429s). |
 | `tokens line` | Fast status-bar one-liner via `/api/line` (`--stdin-session`, `--format "{quota}"`, `--json`). |
@@ -118,8 +122,8 @@ Non-git project folders for Antigravity can be grouped via `TOKENS_PROJECT_ROOTS
 ## Privacy and security
 
 - **Local-first by default:** Reading logs, aggregating, serving (`127.0.0.1` only), and exporting require no account, backend, or telemetry. Core logic uses the Python standard library (Windows adds `tzdata`).
-- **No conversation text read or stored:** Caches, reports, `--json` outputs, `/api/line`, and `tokens card` never include message text, file contents, or raw API keys. An end-to-end privacy canary test verifies this across all five sources.
-- **Default-offline pricing catalog:** Nothing hits the network unless you run `tokens pricing update`, click **Fetch latest prices** in `tokens serve`, or opt into `tk-pricing-sync-v1`. Requests fetch whole static public JSON files with zero query parameters and zero model names. Set `TOKENS_OFFLINE=1` to block all fetching.
+- **Conversation text stays out of reports:** Caches, reports, `--json` outputs, `/api/line`, and `tokens card` never include message text, file contents, or raw API keys. An end-to-end privacy canary test verifies this across all five sources.
+- **Default-offline pricing catalog:** The app downloads the price catalog only when you run `tokens pricing update`, click **Fetch latest prices** in `tokens serve`, or opt into `tk-pricing-sync-v1`. Requests fetch whole static public JSON files with zero query parameters and zero model names. Set `TOKENS_OFFLINE=1` to block pricing downloads. To disable the separate Antigravity quota lookup via `agy usage`, set `TOKENS_QUOTA_DISABLE_CLI=1`.
 - **Honest semantics:** `tokens dashboard --anonymize` performs pseudonymization (not guaranteed anonymity) and writes `dashboard-anonymized.html`. Cache Read is cached-token volume, not guaranteed monetary savings. Cost figures are official-reference or user-entered estimates, not channel invoices.
 - **Hardened loopback server:** `tokens serve` enforces per-connection read timeouts, request/header size caps, `Sec-Fetch-Site` cross-site blocking, and `X-Tokens-Request: 1` CSRF protection on `POST /api/pricing/refresh`.
 

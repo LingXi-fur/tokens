@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+
+- A failed local snapshot read after a price update now keeps the previous data visible. Retry reads the local snapshot without another catalog request. A fresh background snapshot clears the warning.
+- The price editor scrolls on narrow and short screens. Restore prompts distinguish public catalog prices from official references. Offline snapshots leave live sync preferences unchanged.
+- Demo and static dashboards respect the selected language. Synthetic usage cards are labeled and tool shares use consistent rounding.
+
+### Added
+
+- A bilingual first-run issue form for reporting installation, demo and data discovery problems without sharing logs.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
@@ -260,6 +272,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Documentation states that local-first reports can remain sensitive and that pseudonymization is not guaranteed anonymity.
 - Public preview assets use synthetic data and contain no local identifiers.
 
-[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1
+[0.4.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0
 [0.3.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0
 [0.2.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.2.0

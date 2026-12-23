@@ -355,6 +355,170 @@ class PricingUiBrowserTests(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_offline_sync_and_catalog_restore_are_source_aware(self):
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:
+                html, _, _ = _build_dashboard_html(live=False, catalog=_make_catalog(), language=lang)
+                path = Path(tmp) / "dashboard.html"
+                path.write_text(html, encoding="utf-8")
+                width = 320 if lang == "zh" else 390
+                ctx = self._browser.new_context(viewport={"width": width, "height": 680 if width == 320 else 844})
+                try:
+                    page = ctx.new_page()
+                    page.set_default_timeout(5000)
+                    page.route("**/api/**", lambda route: route.abort())
+                    page.goto(path.as_uri())
+                    page.evaluate("openCostEditor()")
+                    for selector in ("#pop-pricing-sync", "#cost-pricing-sync"):
+                        self.assertTrue(page.locator(selector).is_disabled())
+                    page.evaluate("window.__pricingUi.setSyncEnabled(true)")
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-pricing-sync-v1')"))
+                    text = page.locator("#cost-pricing-bar").inner_text()
+                    self.assertIn("tokens pricing clear", text)
+                    self.assertIn("2026-12-22", text)
+                    page.locator("input[data-cost-key*='cat-model-alpha'][data-cost-part='0']").fill("5")
+                    page.locator("button[data-cost-restore*='cat-model-alpha']").click()
+                    confirm = page.locator(".cost-ed-restore-confirm")
+                    label = "公开价目表" if lang == "zh" else "catalog"
+                    self.assertIn(label, confirm.inner_text().lower())
+                    self.assertIn(label, confirm.get_attribute("aria-label").lower())
+                    page.locator("#cost-save").click()
+                    self.assertIn(label, page.locator("#cost-editor-status").inner_text().lower())
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                    confirm.locator("button[data-cost-restore-ok]").click()
+                    self.assertIn(label, page.locator("#cost-editor-status").inner_text().lower())
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                    page.locator("#cost-cancel").click()
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                    page.evaluate("openCostEditor()")
+                    page.locator("#cost-save").click()
+                    self.assertEqual(page.locator("#cost-modal").get_attribute("aria-hidden"), "true")
+                finally:
+                    ctx.close()
+
+    def test_mobile_settings_have_an_opaque_background(self):
+        html, _, _ = _build_dashboard_html(live=False, language="en")
+        for width in (320, 390):
+            with self.subTest(width=width):
+                page = self._browser.new_page(viewport={"width": width, "height": 680}, color_scheme="dark")
+                try:
+                    page.route("**/*", lambda route: route.abort())
+                    page.set_content(html)
+                    page.locator("#mods-btn").click(timeout=4000)
+                    popup = page.locator("#mods-pop")
+                    self.assertTrue(popup.is_visible())
+                    self.assertRegex(popup.evaluate("el => getComputedStyle(el).backgroundColor"), r"^rgb\(")
+                finally:
+                    page.close()
+
+    def test_background_poll_recovers_pending_prices_without_new_usage(self):
+        html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(), language="en")
+        updated = dashboard_wire.decode_payload(wire)
+        updated["pricing_catalog"] = _make_catalog(True)
+        updated_wire = dashboard_wire.encode_payload(updated)
+        page = self._browser.new_page()
+        page.set_default_timeout(4000)
+        url = "http://127.0.0.1:8765/"
+        posts = []
+        revision = 1
+
+        def refresh(route):
+            posts.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True, "matched_count": 1, "revision": 2})
+
+        try:
+            page.route("**/*", lambda route: route.abort())
+            page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.route(url + "api/status", lambda route: route.fulfill(
+                json={"has_snapshot": True, "snapshot": snap_id, "revision": revision}))
+            page.route(url + "api/pricing/refresh", refresh)
+            page.route(url + "api/snapshot", lambda route: route.fulfill(status=500))
+            page.goto(url)
+            page.evaluate("openCostEditor()")
+            page.evaluate("window.__pricingUi.fetchCatalog()")
+            btn = page.locator("#cost-pricing-fetch-btn")
+            self.assertIn("Retry", btn.inner_text())
+            revision = 2
+            page.route(url + "api/snapshot", lambda route: route.fulfill(
+                json={"has_snapshot": True, "snapshot": snap_id, "revision": revision, "wire": updated_wire}))
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function("window.__pricingUi.getState().kind === 'ok'")
+            self.assertNotIn("Retry", btn.inner_text())
+            self.assertNotIn("old data", page.locator("#cost-pricing-status").inner_text())
+            self.assertEqual(page.evaluate("DATA.pricing_catalog"), updated["pricing_catalog"])
+            self.assertEqual(posts, [{}])
+            btn.click()
+            page.wait_for_function("!window.__pricingUi.getState().inFlight")
+            self.assertEqual(posts, [{}, {"force": True}])
+        finally:
+            page.close()
+
+    def test_catalog_success_requires_a_fresh_snapshot(self):
+        for lang, warning, success in (("zh", "页面仍显示旧数据", "命中 1 个模型"),
+                                       ("en", "page still shows old data", "1 matched")):
+            with self.subTest(lang=lang):
+                html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(), language=lang)
+                ctx = self._browser.new_context()
+                try:
+                    page = ctx.new_page()
+                    page.set_default_timeout(5000)
+                    url = "http://127.0.0.1:8765/"
+                    page.route("**/*", lambda route: route.abort())
+                    page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+                    posts = []
+
+                    def refresh(route):
+                        posts.append(route.request.post_data_json)
+                        route.fulfill(json={"ok": True, "matched_count": 1})
+
+                    page.route(url + "api/pricing/refresh", refresh)
+                    page.route(url + "api/snapshot", lambda route: route.fulfill(status=500))
+                    page.goto(url)
+                    page.evaluate("openCostEditor()")
+                    before = page.evaluate("DATA.pricing_catalog")
+                    result = page.evaluate("window.__pricingUi.fetchCatalog({auto: true})")
+                    self.assertIn(warning, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertIn(warning, page.locator("#cost-pricing-status").inner_text())
+                    self.assertNotIn(success, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertEqual(result["error"], "snapshot_failed")
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(before, page.evaluate("DATA.pricing_catalog"))
+                    page.route(url + "api/snapshot", lambda route: route.fulfill(
+                        json={"has_snapshot": True, "snapshot": snap_id, "wire": wire}))
+                    retry = page.locator("#cost-pricing-fetch-btn")
+                    self.assertIn("重试" if lang == "zh" else "Retry", retry.inner_text())
+                    retry.click()
+                    page.wait_for_function("window.__pricingUi.getState().kind === 'ok'")
+                    self.assertIn(success, page.evaluate("window.__pricingUi.stateText()"))
+                    self.assertNotIn(warning, page.locator("#cost-pricing-status").inner_text())
+                    self.assertEqual(posts, [{}])
+                    self.assertTrue(page.evaluate("window.__pricingUi.fetchCatalog({force:true})")["ok"])
+                    self.assertEqual(posts, [{}, {"force": True}])
+                finally:
+                    ctx.close()
+
+    def test_live_price_errors_follow_dashboard_language(self):
+        html, _, _ = _build_dashboard_html(live=True, catalog=_make_catalog(), language="zh")
+        ctx = self._browser.new_context()
+        try:
+            page = ctx.new_page()
+            page.set_default_timeout(5000)
+            url = "http://127.0.0.1:8765/"
+            page.route("**/*", lambda route: route.abort())
+            page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.goto(url)
+            for code, status, expected in (("fetch_failed", 502, "拉取失败"),
+                                           ("refresh_in_progress", 409, "正在拉取")):
+                page.route(url + "api/pricing/refresh", lambda route: route.fulfill(
+                    status=status, json={"ok": False, "error": code, "message": "English fallback"}))
+                page.evaluate("window.__pricingUi.fetchCatalog()")
+                text = page.evaluate("window.__pricingUi.stateText()")
+                self.assertIn(expected, text)
+                self.assertNotIn("English fallback", text)
+                page.unroute(url + "api/pricing/refresh")
+        finally:
+            ctx.close()
+
     def test_live_fetch_and_auto_sync_toggle(self):
         html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(False), language="en")
         updated_catalog = _make_catalog(True)

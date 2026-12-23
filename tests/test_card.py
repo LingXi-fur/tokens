@@ -157,12 +157,14 @@ class CardTests(unittest.TestCase):
 
         svg_en = card.render_svg(summary, theme="dark", lang="en")
         self.assertIn("1.05", svg_en)
-        self.assertIn("Saved ~$3.80 via prompt cache", svg_en)
+        self.assertIn("Estimated cache savings $3.80", svg_en)
+        self.assertNotIn("Saved ~", svg_en)
         self.assertIn("Estimated spend", svg_en)
 
         svg_zh = card.render_svg(summary, theme="dark", lang="zh")
         self.assertIn("1.05", svg_zh)
-        self.assertIn("提示缓存约省 $3.80", svg_zh)
+        self.assertIn("缓存估算价差 $3.80", svg_zh)
+        self.assertNotIn("约省", svg_zh)
         self.assertIn("估算花费", svg_zh)
 
     def test_unpriced_fallback_to_tokens_headline(self):
@@ -186,7 +188,9 @@ class CardTests(unittest.TestCase):
         self.assertIn("Total tokens", svg)
         self.assertIn("1.0M", svg)
         self.assertNotIn("Estimated spend", svg)
+        self.assertNotIn("Estimated cache savings", svg)
         self.assertNotIn("Saved ~", svg)
+        self.assertIn("Cache read 40.0%", svg)
         self.assertIn("no reference price", svg)
 
     def test_tool_and_model_caps_and_other_bucket(self):
@@ -207,7 +211,14 @@ class CardTests(unittest.TestCase):
         summary = card.build_summary(records, "2026-12-22", "2026-12-22")
         svg = card.render_svg(summary, theme="dark", lang="en")
         ET.fromstring(svg)
-        self.assertIn("Other", svg)
+        self.assertIn("Antigravity", svg)
+        self.assertNotIn(">Other<", svg)
+        # A sixth source still fits the layout by merging the tail.
+        extra = _record("2026-12-22", source="extension", model="unpriced-model-6",
+                        inp=1000, out=0, cache_read=0, cache_write=0)
+        overflow = card.build_card(records + [extra], since="2026-12-22", until="2026-12-22")
+        self.assertIn(">Other<", overflow)
+        self.assertNotIn(">extension<", overflow)
         self.assertIn("unpriced-model-1", svg)
         self.assertIn("unpriced-model-4", svg)
         self.assertNotIn("unpriced-model-5", svg)
@@ -328,6 +339,117 @@ class CardTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     cli.main(bad_argv)
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_demo_badge_shown_only_for_demo_cards_in_en_and_zh(self):
+        fixed_now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        for lang, expected_badge, expected_aria in (
+            ("en", "DEMO · Synthetic data", "tokens synthetic demo usage summary card"),
+            ("zh", "演示 · 合成数据", "tokens 合成演示用量摘要卡片"),
+        ):
+            for theme in ("dark", "light"):
+                with mock.patch("tokens_cli.card.datetime") as card_dt:
+                    card_dt.now.return_value = fixed_now
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = cli.main([
+                            "card", "--demo", "--output", "-",
+                            "--timezone", "UTC", "--lang", lang, "--theme", theme,
+                        ])
+                self.assertEqual(rc, 0)
+                demo_svg = buf.getvalue()
+                root = ET.fromstring(demo_svg)
+                self.assertEqual(root.attrib.get("width"), "1200")
+                self.assertEqual(root.attrib.get("height"), "630")
+                self.assertEqual(root.attrib.get("aria-label"), expected_aria)
+                self.assertIn(expected_badge, demo_svg)
+                if theme == "light":
+                    self.assertIsNone(
+                        re.search(r'fill\s*=\s*"#(?:fff|ffffff|white)"', demo_svg, re.IGNORECASE)
+                    )
+
+        real_records = [_record("2026-12-22")]
+        for lang, expected_aria in (
+            ("en", "tokens usage summary card"),
+            ("zh", "tokens 用量摘要卡片"),
+        ):
+            real_svg = card.build_card(
+                real_records,
+                since="2026-12-01",
+                until="2026-12-22",
+                lang=lang,
+            )
+            root = ET.fromstring(real_svg)
+            self.assertEqual(root.attrib.get("aria-label"), expected_aria)
+            self.assertNotIn("DEMO · Synthetic data", real_svg)
+            self.assertNotIn("演示 · 合成数据", real_svg)
+
+    def test_footer_avoids_absolute_privacy_claims_and_cache_pill_has_padding(self):
+        records = [_record("2026-12-22", cache_read=1_000_000)]
+        for lang in ("en", "zh"):
+            svg = card.build_card(
+                records, since="2026-12-01", until="2026-12-22", lang=lang
+            )
+            ET.fromstring(svg)
+            for forbidden in ("100% local", "zero upload", "100% 本地", "零上传"):
+                self.assertNotIn(forbidden, svg)
+            # Cache pill rect at x="84" y="290" should leave generous breathing room
+            rect_match = re.search(r'<rect x="84" y="290" width="(\d+)" height="32"', svg)
+            text_match = re.search(r'<text x="114" y="311"[^>]*>([^<]+)</text>', svg)
+            self.assertIsNotNone(rect_match)
+            self.assertIsNotNone(text_match)
+            pill_w = int(rect_match.group(1))
+            pill_text = text_match.group(1)
+            self.assertGreaterEqual(pill_w - card._visual_px(pill_text, 13), 48)
+
+    def test_full_share_rounding_avoids_101_and_keeps_truncated_models_unforced(self):
+        # Largest-remainder rounding prevents 101% totals for complete partitions
+        self.assertEqual(
+            card._format_full_share_pcts([0.336, 0.198, 0.196, 0.163, 0.107]),
+            ["34%", "20%", "19%", "16%", "11%"],
+        )
+        self.assertEqual(
+            card._format_full_share_pcts([1 / 3, 1 / 3, 1 / 3]),
+            ["34%", "33%", "33%"],
+        )
+        # Tiny (<1%) shares stay "<1%" and remaining integer shares stay <= 99%
+        self.assertEqual(card._format_full_share_pcts([0.996, 0.004]), ["99%", "<1%"])
+        self.assertEqual(
+            card._format_full_share_pcts([0.504, 0.492, 0.004]),
+            ["50%", "49%", "<1%"],
+        )
+        # Incomplete lists are never forced to sum to 100%
+        self.assertEqual(card._format_full_share_pcts([0.40, 0.30]), ["40%", "30%"])
+
+        # End-to-end check on deterministic demo card: tools sum to 100%, top 4 models stay < 100%
+        fixed_now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.card.datetime") as card_dt:
+            card_dt.now.return_value = fixed_now
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "card", "--demo", "--output", "-", "--timezone", "UTC", "--lang", "en",
+                ])
+        self.assertEqual(rc, 0)
+        svg = buf.getvalue()
+        root = ET.fromstring(svg)
+        ns = {"svg": "http://www.w3.org/2000/svg"}
+
+        tool_pcts = []
+        model_pcts = []
+        for elem in root.findall(".//svg:text", ns):
+            y = elem.attrib.get("y")
+            text = (elem.text or "").strip()
+            if y in ("212", "236", "260") and text.endswith("%"):
+                tool_pcts.append(int(text[:-1]))
+            elif y in ("350", "396", "442", "488") and "·" in text:
+                pct_str = text.split("·")[-1].strip()
+                self.assertTrue(pct_str.endswith("%"))
+                model_pcts.append(int(pct_str[:-1]))
+
+        self.assertEqual(len(tool_pcts), 5)
+        self.assertEqual(sum(tool_pcts), 100)
+        self.assertEqual(len(model_pcts), 4)
+        self.assertLess(sum(model_pcts), 100)
 
 
 if __name__ == "__main__":
