@@ -1992,6 +1992,7 @@
     setText('bento-tokens-title', '总 Token', 'Total Tokens');
     setText('bento-quota-title', '套餐额度', 'Subscription Quotas');
     setText('bento-leg-warn', '≥80% 预警', '≥80% Alert');
+    setText('bento-replay-title', '换个模型，费用会变多少？', 'What would another model cost?');
     setText('bento-model-title', '按模型明细', 'Model Breakdown');
     setText('bento-model-sub', '按官方参考价估算，点击任意行展开输入、输出与缓存拆解', 'Official reference estimates · Click any row for token breakdown');
     setText('bento-price-shortcut', '设置单价', 'Set prices');
@@ -2105,6 +2106,16 @@
     syncMountainControlsUI();
   }
 
+  function renderReplay() {
+    const panel = document.getElementById('bento-replay-panel');
+    if (!panel || !globalThis.TokensReplay) return;
+    panel.ontoggle = renderReplay;
+    if (panel.open) {
+      globalThis.TokensReplay.render(document.getElementById('bento-replay'),
+        currentAgg && currentAgg.costView, isEn());
+    }
+  }
+
   function renderBentoAll(instantReel) {
     if (typeof livePrepare !== 'undefined' && livePrepare) return;
     applyBentoI18n();
@@ -2125,6 +2136,7 @@
     renderA11yTable();
     renderBentoQuotaRings();
     renderBentoModels();
+    renderReplay();
     // Discovery is independent of the visible metric, selected day and tool filter.
     if (DATA.cost?.schema === 1) window.__pricingUi?.maybeAutoSync(allToolsAgg.pendingModelCount);
     updateGlassDock();

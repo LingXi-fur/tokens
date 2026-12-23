@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tokens · 本周花费</title>
+<style>
+:root{
+  --bg0:#07111f;--bg1:#0c1b33;--bg2:#102544;
+  --glass:rgba(16,35,64,.58);--glass-hi:rgba(28,56,96,.48);
+  --line:rgba(148,197,255,.18);--line-hi:rgba(148,197,255,.36);
+  --text:#eef6ff;--muted:#9ab2cf;--soft:#7089a8;
+  --mint:#5eead4;--mint-bg:rgba(94,234,212,.14);
+  --orange:#fb923c;--orange-bg:rgba(251,146,60,.16);
+  --radius:18px;--tr:.22s cubic-bezier(.22,1,.36,1);
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;max-width:100%;overflow-x:clip}
+body{
+  min-height:100vh;color:var(--text);
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  background:
+    radial-gradient(680px 380px at 12% -6%,rgba(94,234,212,.14),transparent 62%),
+    radial-gradient(620px 420px at 92% 4%,rgba(251,146,60,.12),transparent 60%),
+    linear-gradient(160deg,var(--bg0),var(--bg1) 52%,var(--bg2));
+}
+.no-motion *,.no-motion *::before,.no-motion *::after{
+  transition:none!important;animation:none!important;scroll-behavior:auto!important;
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition:none!important;animation:none!important}
+}
+.wrap{max-width:1040px;margin:0 auto;padding:24px 16px 36px}
+.top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
+.brand{display:flex;flex-wrap:wrap;align-items:center;gap:10px;min-width:0}
+h1{margin:0;font-size:22px;font-weight:650;letter-spacing:-.01em}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  font-size:12px;color:var(--mint);background:var(--mint-bg);border:1px solid rgba(94,234,212,.28);
+}
+.pill.warn{color:var(--orange);background:var(--orange-bg);border-color:rgba(251,146,60,.34)}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+.btn{
+  appearance:none;border:1px solid var(--line);border-radius:12px;padding:8px 12px;
+  background:rgba(15,32,58,.72);color:var(--text);font:inherit;font-size:13px;cursor:pointer;
+  transition:border-color var(--tr),background var(--tr),transform var(--tr);
+}
+.btn:hover{border-color:var(--line-hi);background:rgba(24,49,86,.82)}
+.btn:focus-visible,select:focus-visible,input[type=range]:focus-visible,.bar-btn:focus-visible{
+  outline:2px solid var(--mint);outline-offset:2px;
+}
+.btn[aria-pressed="true"]{border-color:rgba(94,234,212,.45);color:var(--mint);background:var(--mint-bg)}
+.card{
+  background:linear-gradient(165deg,var(--glass-hi),var(--glass));
+  border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.1),0 18px 40px rgba(3,8,18,.38);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  padding:20px;min-width:0;
+}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.kpi{padding:14px 16px}
+.kpi-label{font-size:13px;color:var(--muted)}
+.kpi-val{margin-top:4px;font-size:24px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.kpi-sub{margin-top:4px;font-size:13px;color:var(--muted)}
+.accent-mint{color:var(--mint)}.accent-orange{color:var(--orange)}
+.grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.95fr);gap:16px;align-items:start}
+.section-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:14px}
+h2{margin:0;font-size:16px;font-weight:650}
+.hint{font-size:13px;color:var(--muted)}
+.chart-box{position:relative;padding-top:16px;margin-bottom:18px}
+.chart-area{
+  position:relative;height:200px;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));
+  gap:8px;align-items:end;padding-top:18px;
+}
+.budget-line{
+  position:absolute;left:0;right:0;border-top:1.5px dashed rgba(251,146,60,.78);
+  pointer-events:none;z-index:2;
+}
+.budget-tag{
+  position:absolute;right:0;top:-22px;padding:1px 7px;border-radius:999px;
+  font-size:12px;color:var(--orange);background:rgba(12,24,44,.9);
+  border:1px solid rgba(251,146,60,.36);font-variant-numeric:tabular-nums;
+}
+.bar-btn{
+  appearance:none;border:1px solid transparent;border-radius:14px;background:transparent;
+  color:var(--text);padding:6px 4px 8px;height:100%;display:flex;flex-direction:column;
+  align-items:center;justify-content:flex-end;gap:6px;cursor:pointer;min-width:0;
+  transition:background var(--tr),border-color var(--tr),transform var(--tr);
+}
+.bar-btn:hover{background:rgba(148,197,255,.08)}
+.bar-btn[aria-pressed="true"]{
+  background:rgba(148,197,255,.13);border-color:rgba(148,197,255,.42);
+}
+.bar-amt{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar-btn[aria-pressed="true"] .bar-amt{color:var(--text);font-weight:650}
+.bar-track{
+  width:100%;max-width:44px;flex:1;display:flex;align-items:flex-end;justify-content:center;
+}
+.bar-fill{
+  width:100%;border-radius:10px 10px 4px 4px;min-height:8px;
+  background:linear-gradient(180deg,#7cf5e2,rgba(45,212,191,.55));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35);
+  transition:height var(--tr),filter var(--tr),box-shadow var(--tr);
+}
+.bar-btn.over .bar-fill{
+  background:linear-gradient(180deg,#fdba74,rgba(249,115,22,.68));
+}
+.bar-btn[aria-pressed="true"] .bar-fill{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 0 18px rgba(94,234,212,.28);
+}
+.bar-btn.over[aria-pressed="true"] .bar-fill{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 0 18px rgba(251,146,60,.34);
+}
+.bar-day{font-size:13px;color:var(--muted)}
+.bar-btn[aria-pressed="true"] .bar-day{color:var(--text);font-weight:650}
+.detail{border-top:1px solid var(--line);padding-top:16px}
+.detail-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px}
+.detail-title{font-size:16px;font-weight:650}
+.detail-delta{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.explain{margin:0 0 14px;color:var(--muted);font-size:14px}
+.tools{display:grid;gap:10px}
+.tool-row{display:grid;gap:5px}
+.tool-meta{display:flex;justify-content:space-between;gap:8px;font-size:14px;font-variant-numeric:tabular-nums}
+.tool-bar{height:7px;border-radius:999px;background:rgba(148,197,255,.12);overflow:hidden}
+.tool-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--mint),#38bdf8);transition:width var(--tr)}
+.tool-row.lead .tool-fill{background:linear-gradient(90deg,var(--orange),#f59e0b)}
+.field{display:grid;gap:8px;margin-bottom:14px}
+label{font-size:14px;color:var(--text);display:flex;justify-content:space-between;gap:8px}
+select{
+  width:100%;max-width:100%;padding:10px 12px;border-radius:12px;
+  border:1px solid var(--line);background:rgba(9,20,38,.86);color:var(--text);font:inherit;
+}
+input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:2px 0}
+.rates{font-size:13px;color:var(--muted);margin-bottom:14px;font-variant-numeric:tabular-nums}
+.result-box{
+  border:1px solid var(--line);border-radius:14px;padding:14px;
+  background:rgba(7,17,33,.56);display:grid;gap:12px;
+}
+.result-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:10px}
+.metric{padding:10px;border-radius:12px;background:rgba(16,35,64,.55);border:1px solid rgba(148,197,255,.12);min-width:0}
+.metric-k{font-size:12px;color:var(--muted)}
+.metric-v{margin-top:4px;font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;word-break:break-word}
+.result-note{margin:0;font-size:13px;color:var(--muted)}
+.foot{margin-top:16px;font-size:13px;color:var(--soft);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px}
+@media (max-width:860px){.grid{grid-template-columns:1fr}}
+@media (max-width:520px){
+  .wrap{padding:16px 12px 28px}
+  .card{padding:15px 12px}
+  .kpis{grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:10px}
+  .kpi-val{font-size:20px}
+  .chart-area{gap:3px;height:184px}
+  .bar-btn{padding:4px 1px 6px;border-radius:10px}
+  .bar-amt{font-size:11px}
+  .bar-day{font-size:12px}
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="top">
+    <div class="brand">
+      <h1>tokens · 本周花费</h1>
+      <span class="pill">合成示例数据 · 非真实账单</span>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn" id="motion" aria-label="关闭动效" aria-pressed="false">关闭动效</button>
+      <button type="button" class="btn" id="reset" aria-label="重置视图">重置视图</button>
+    </div>
+  </header>
+
+  <section class="kpis" aria-label="本周概览">
+    <div class="card kpi">
+      <div class="kpi-label">本周总花费</div>
+      <div class="kpi-val" id="kpi-total">—</div>
+      <div class="kpi-sub" id="kpi-avg">—</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">峰值日</div>
+      <div class="kpi-val accent-orange" id="kpi-peak">—</div>
+      <div class="kpi-sub" id="kpi-peak-sub">—</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">主要花费来源</div>
+      <div class="kpi-val accent-mint" id="kpi-tool">—</div>
+      <div class="kpi-sub" id="kpi-tool-sub">—</div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card" aria-label="7天花费分布">
+      <div class="section-head">
+        <h2>近 7 天花费</h2>
+        <span class="hint">点击或方向键切换日期</span>
+      </div>
+      <div class="chart-box">
+        <div class="chart-area" id="chart" role="group" aria-label="7天花费柱状图">
+          <div class="budget-line" id="budget-line"><span class="budget-tag" id="budget-tag"></span></div>
+        </div>
+      </div>
+      <div class="detail" aria-live="polite">
+        <div class="detail-top">
+          <div class="detail-title" id="day-title">—</div>
+          <div class="detail-delta" id="day-delta">—</div>
+        </div>
+        <p class="explain" id="day-explain">—</p>
+        <div class="tools" id="day-tools"></div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="模型费率试算">
+      <div class="section-head">
+        <h2>换模型试算</h2>
+        <span class="hint">按本周同等用量</span>
+      </div>
+      <div class="field">
+        <label for="model"><span>模拟目标模型</span><span class="hint" id="base-name"></span></label>
+        <select id="model" aria-label="选择模拟费率"></select>
+      </div>
+      <div class="field">
+        <label for="share"><span>迁移用量比例</span><strong class="accent-mint" id="share-val">100%</strong></label>
+        <input id="share" type="range" min="0" max="100" step="5" value="100">
+      </div>
+      <div class="rates" id="rate-info">—</div>
+      <div class="result-box" id="result" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <footer class="foot">
+    <span id="token-summary">—</span>
+    <span>试算按同等输入/输出/缓存用量计算，不代表实际账单或模型质量。</span>
+  </footer>
+</main>
+<script>
+(function(){
+"use strict";
+const DATA={"currency":"$","dailyBudget":12.0,"baselineModel":{"id":"current","name":"当前默认模型（模拟费率）","input":3.0,"output":15.0,"cache":0.3},"models":[{"id":"eco","name":"轻量经济（模拟费率）","input":0.8,"output":4.0,"cache":0.08},{"id":"balanced_nocache","name":"均衡标准（缺缓存价 · 模拟）","input":1.5,"output":6.0,"cache":null},{"id":"flagship","name":"旗舰推理（模拟费率）","input":5.0,"output":20.0,"cache":0.5}],"days":[{"label":"周一","tools":[{"name":"CLI 代理","input":420000,"output":180000,"cache":600000},{"name":"IDE 补全","input":360000,"output":90000,"cache":500000},{"name":"代码评审","input":200000,"output":60000,"cache":200000}]},{"label":"周二","tools":[{"name":"CLI 代理","input":680000,"output":340000,"cache":1100000},{"name":"IDE 补全","input":450000,"output":140000,"cache":700000},{"name":"代码评审","input":260000,"output":80000,"cache":300000}]},{"label":"周三","tools":[{"name":"CLI 代理","input":520000,"output":220000,"cache":800000},{"name":"IDE 补全","input":400000,"output":110000,"cache":600000},{"name":"代码评审","input":220000,"output":70000,"cache":250000}]},{"label":"周四","tools":[{"name":"CLI 代理","input":1100000,"output":620000,"cache":2200000},{"name":"IDE 补全","input":520000,"output":160000,"cache":900000},{"name":"代码评审","input":340000,"output":120000,"cache":400000}]},{"label":"周五","tools":[{"name":"CLI 代理","input":600000,"output":280000,"cache":950000},{"name":"IDE 补全","input":420000,"output":120000,"cache":650000},{"name":"代码评审","input":300000,"output":100000,"cache":350000}]},{"label":"周六","tools":[{"name":"CLI 代理","input":240000,"output":100000,"cache":400000},{"name":"IDE 补全","input":220000,"output":60000,"cache":300000},{"name":"代码评审","input":100000,"output":30000,"cache":100000}]},{"label":"周日","tools":[{"name":"CLI 代理","input":300000,"output":140000,"cache":500000},{"name":"IDE 补全","input":260000,"output":80000,"cache":350000},{"name":"代码评审","input":140000,"output":40000,"cache":150000}]}]};
+const M=1e6;
+const $=id=>document.getElementById(id);
+const fmtMoney=v=>DATA.currency+Math.abs(v).toFixed(2);
+const fmtSigned=v=>(v>0?"+":"-")+DATA.currency+Math.abs(v).toFixed(2);
+const fmtPct=v=>(v>=0?"+":"")+v.toFixed(1)+"%";
+const fmtTok=v=>(v/M).toFixed(2)+"M";
+
+function calcToolCost(t,r){
+  return (t.input*r.input+t.output*r.output+t.cache*(r.cache||0))/M;
+}
+
+const base=DATA.baselineModel;
+const days=DATA.days.map((d,idx)=>{
+  const tools=d.tools.map(t=>{
+    const cost=calcToolCost(t,base);
+    return Object.assign({},t,{cost});
+  }).sort((a,b)=>b.cost-a.cost);
+  const cost=tools.reduce((s,t)=>s+t.cost,0);
+  const input=tools.reduce((s,t)=>s+t.input,0);
+  const output=tools.reduce((s,t)=>s+t.output,0);
+  const cache=tools.reduce((s,t)=>s+t.cache,0);
+  return {idx,label:d.label,tools,cost,input,output,cache};
+});
+
+const weekCost=days.reduce((s,d)=>s+d.cost,0);
+const weekAvg=weekCost/days.length;
+const weekTok={
+  input:days.reduce((s,d)=>s+d.input,0),
+  output:days.reduce((s,d)=>s+d.output,0),
+  cache:days.reduce((s,d)=>s+d.cache,0)
+};
+const overDays=days.filter(d=>d.cost>DATA.dailyBudget).length;
+let peakIdx=0;
+days.forEach((d,i)=>{if(d.cost>days[peakIdx].cost)peakIdx=i;});
+
+const toolTotals={};
+days.forEach(d=>d.tools.forEach(t=>{toolTotals[t.name]=(toolTotals[t.name]||0)+t.cost;}));
+const topToolEntry=Object.entries(toolTotals).sort((a,b)=>b[1]-a[1])[0];
+
+const maxVal=Math.max(DATA.dailyBudget*1.15,...days.map(d=>d.cost));
+let selectedDay=peakIdx;
+const defaultModelId=DATA.models[0].id;
+const defaultShare=100;
+
+$("kpi-total").textContent=fmtMoney(weekCost);
+$("kpi-avg").textContent="日均 "+fmtMoney(weekAvg)+" · 超日预算 "+overDays+" 天";
+$("kpi-peak").textContent=days[peakIdx].label+" "+fmtMoney(days[peakIdx].cost);
+$("kpi-peak-sub").textContent="占本周 "+((days[peakIdx].cost/weekCost)*100).toFixed(1)+"%";
+$("kpi-tool").textContent=topToolEntry[0];
+$("kpi-tool-sub").textContent=fmtMoney(topToolEntry[1])+" · 占本周 "+((topToolEntry[1]/weekCost)*100).toFixed(1)+"%";
+$("base-name").textContent="基准："+base.name;
+$("token-summary").textContent="本周合成用量：输入 "+fmtTok(weekTok.input)+" · 输出 "+fmtTok(weekTok.output)+" · 缓存 "+fmtTok(weekTok.cache);
+
+const modelSel=$("model");
+DATA.models.forEach(m=>{
+  const opt=document.createElement("option");
+  opt.value=m.id;
+  opt.textContent=m.name;
+  modelSel.appendChild(opt);
+});
+modelSel.value=defaultModelId;
+
+const chart=$("chart");
+const budgetPct=(DATA.dailyBudget/maxVal)*100;
+function alignBudget(){
+  const track=chart.querySelector(".bar-track").getBoundingClientRect();
+  const baseline=$("budget-line").offsetParent.getBoundingClientRect().bottom-track.bottom;
+  $("budget-line").style.bottom=(baseline + track.height*budgetPct/100)+"px";
+}
+$("budget-tag").textContent="日预算 "+fmtMoney(DATA.dailyBudget);
+
+const dayBtns=[];
+days.forEach((d,i)=>{
+  const btn=document.createElement("button");
+  btn.type="button";
+  btn.className="bar-btn"+(d.cost>DATA.dailyBudget?" over":"");
+  btn.setAttribute("data-day",String(i));
+  btn.setAttribute("aria-pressed",String(i===selectedDay));
+  btn.setAttribute("aria-label",d.label+" 花费 "+fmtMoney(d.cost)+(d.cost>DATA.dailyBudget?"，超出日预算":""));
+  const hPct=Math.max(8,(d.cost/maxVal)*100);
+  btn.innerHTML=
+    '<span class="bar-amt">'+DATA.currency+d.cost.toFixed(1)+'</span>'+
+    '<span class="bar-track"><span class="bar-fill" style="height:'+hPct.toFixed(1)+'%"></span></span>'+
+    '<span class="bar-day">'+d.label+'</span>';
+  btn.addEventListener("click",()=>selectDay(i));
+  btn.addEventListener("keydown",e=>{
+    let next=null;
+    if(e.key==="ArrowRight")next=(i+1)%days.length;
+    else if(e.key==="ArrowLeft")next=(i+days.length-1)%days.length;
+    else if(e.key==="Home")next=0;
+    else if(e.key==="End")next=days.length-1;
+    if(next!==null){e.preventDefault();selectDay(next);dayBtns[next].focus();}
+  });
+  chart.appendChild(btn);
+  dayBtns.push(btn);
+});
+
+function selectDay(idx){
+  selectedDay=idx;
+  dayBtns.forEach((b,i)=>b.setAttribute("aria-pressed",String(i===idx)));
+  const d=days[idx];
+  const diffBudget=d.cost-DATA.dailyBudget;
+  const budgetPctDiff=(diffBudget/DATA.dailyBudget)*100;
+  let prevText="";
+  if(idx===0){
+    const vsAvg=((d.cost-weekAvg)/weekAvg)*100;
+    prevText="较本周日均 "+fmtPct(vsAvg);
+  }else{
+    const prev=days[idx-1];
+    const diffPrev=d.cost-prev.cost;
+    const prevPct=(diffPrev/prev.cost)*100;
+    prevText="较"+prev.label+" "+(diffPrev===0?fmtMoney(0):fmtSigned(diffPrev))+" ("+fmtPct(prevPct)+")";
+  }
+  const budgetText=diffBudget>0
+    ?"超出日预算 "+fmtMoney(diffBudget)+" ("+fmtPct(budgetPctDiff)+")"
+    :"低于日预算 "+fmtMoney(-diffBudget)+" ("+fmtPct(budgetPctDiff)+")";
+  $("day-title").textContent=d.label+(idx===peakIdx?"（本周峰值）":"")+" · "+fmtMoney(d.cost);
+  $("day-delta").textContent=prevText;
+  const lead=d.tools[0];
+  const leadPct=(lead.cost/d.cost)*100;
+  const outCost=(d.output*base.output)/M;
+  const outPct=(outCost/d.cost)*100;
+  $("day-explain").textContent=
+    budgetText+"。"+lead.name+" 贡献 "+leadPct.toFixed(1)+"%（"+fmtMoney(lead.cost)+"），当日输出 Token 占总花费 "+outPct.toFixed(1)+"%。";
+
+  const list=$("day-tools");
+  list.innerHTML="";
+  d.tools.forEach((t,ti)=>{
+    const share=(t.cost/d.cost)*100;
+    const row=document.createElement("div");
+    row.className="tool-row"+(ti===0?" lead":"");
+    row.innerHTML=
+      '<div class="tool-meta"><span>'+t.name+'</span><span>'+fmtMoney(t.cost)+' · '+share.toFixed(1)+'%</span></div>'+
+      '<div class="tool-bar"><div class="tool-fill" style="width:'+share.toFixed(1)+'%"></div></div>';
+    list.appendChild(row);
+  });
+}
+
+function renderSimulator(){
+  const m=DATA.models.find(x=>x.id===modelSel.value)||DATA.models[0];
+  const sharePct=Number($("share").value);
+  const p=sharePct/100;
+  $("share-val").textContent=sharePct+"%";
+  const cacheLabel=m.cache===null?"缓存 缺失":("缓存 "+fmtMoney(m.cache));
+  $("rate-info").textContent="模拟单价（每 1M）：输入 "+fmtMoney(m.input)+" · 输出 "+fmtMoney(m.output)+" · "+cacheLabel;
+
+  const res=$("result");
+  const missingCache=m.cache===null && p>0;
+  if(missingCache){
+    const knownMig=(weekTok.input*m.input+weekTok.output*m.output)/M;
+    const partialEst=weekCost*(1-p)+knownMig*p;
+    const unpricedCache=weekTok.cache*p;
+    res.innerHTML=
+      '<div><span class="pill warn">部分估算</span></div>'+
+      '<div class="result-grid">'+
+        '<div class="metric"><div class="metric-k">本周估算</div><div class="metric-v">'+fmtMoney(weekCost)+'</div></div>'+
+        '<div class="metric"><div class="metric-k">部分估算（不含缓存）</div><div class="metric-v accent-orange">'+fmtMoney(partialEst)+'</div></div>'+
+        '<div class="metric"><div class="metric-k">差额</div><div class="metric-v">未完整计价</div></div>'+
+      '</div>'+
+      '<p class="result-note">所选模拟费率缺少缓存单价，'+fmtTok(unpricedCache)+' 缓存用量未计价，暂不比较差额。</p>';
+    return;
+  }
+
+  const fullSim=(weekTok.input*m.input+weekTok.output*m.output+weekTok.cache*m.cache)/M;
+  const est=weekCost*(1-p)+fullSim*p;
+  const diff=est-weekCost;
+  const diffPct=(diff/weekCost)*100;
+  const cls=diff<0?"accent-mint":(diff>0?"accent-orange":"");
+  const diffStr=Math.abs(diff)<0.005?fmtMoney(0)+" (0.0%)":fmtSigned(diff)+" ("+fmtPct(diffPct)+")";
+  const summary=diff<0
+    ?"切换 "+sharePct+"% 的用量，估算减少 "+fmtMoney(-diff)+"。"
+    :(diff>0?"切换 "+sharePct+"% 的用量，估算增加 "+fmtMoney(diff)+"。":"迁移比例为 0%，保持当前基准估算。");
+
+  res.innerHTML=
+    '<div class="result-grid">'+
+      '<div class="metric"><div class="metric-k">本周估算</div><div class="metric-v">'+fmtMoney(weekCost)+'</div></div>'+
+      '<div class="metric"><div class="metric-k">切换后估算</div><div class="metric-v">'+fmtMoney(est)+'</div></div>'+
+      '<div class="metric"><div class="metric-k">估算差额</div><div class="metric-v '+cls+'">'+diffStr+'</div></div>'+
+    '</div>'+
+    '<p class="result-note">'+summary+' 仅反映模拟费率差异，不代表实际账单或输出质量。</p>';
+}
+
+modelSel.addEventListener("change",renderSimulator);
+$("share").addEventListener("input",renderSimulator);
+
+const motionBtn=$("motion");
+motionBtn.addEventListener("click",()=>{
+  const off=document.documentElement.classList.toggle("no-motion");
+  motionBtn.setAttribute("aria-pressed",String(off));
+  motionBtn.textContent=off?"开启动效":"关闭动效";
+  motionBtn.setAttribute("aria-label",motionBtn.textContent);
+});
+
+$("reset").addEventListener("click",()=>{
+  modelSel.value=defaultModelId;
+  $("share").value=String(defaultShare);
+  document.documentElement.classList.remove("no-motion");
+  motionBtn.setAttribute("aria-pressed","false");
+  motionBtn.textContent="关闭动效";
+  motionBtn.setAttribute("aria-label",motionBtn.textContent);
+  selectDay(peakIdx);
+  renderSimulator();
+});
+
+alignBudget();
+new ResizeObserver(alignBudget).observe(chart.querySelector(".bar-track"));
+selectDay(peakIdx);
+renderSimulator();
+})();
+</script>
+</body>
+</html>

@@ -1736,6 +1736,21 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 /* Row 3: Per-Model Breakdown (iOS Grouped List) */
 .bento-models-card{grid-column:1 / -1;grid-row:3}
 .model-head-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+/* Model replay inherits the active palette, including high contrast themes. */
+#bento-replay-panel{margin:12px 0;border:1px solid var(--border);border-radius:16px;background:var(--surface-2);color:var(--ink);min-width:0}
+#bento-replay-title{cursor:pointer;font-weight:600;font-size:14px;padding:14px 16px}
+#bento-replay-title::marker{color:var(--accent)}
+.replay-panel{padding:0 16px 14px;overflow-wrap:anywhere}
+.replay-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
+.replay-label,.replay-note,.replay-status,.replay-metric-label{font-size:12px;line-height:1.6;color:var(--muted)}
+.replay-select{flex:1 1 220px;min-width:0;max-width:100%;padding:9px 10px;border-radius:10px;border:1px solid var(--border);color:var(--ink);background:var(--surface);font:inherit;font-size:14px}
+.replay-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:8px;margin:14px 0 8px}
+.replay-metric{display:grid;gap:4px;padding:10px 12px;border-radius:12px;background:var(--surface);border:1px solid var(--border)}
+.replay-metric-value{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums}
+.replay-delta-down{color:var(--accent)}
+.replay-note,.replay-status{margin:6px 0 0}
+.replay-status{color:var(--ink)}
+
 .model-list{display:flex;flex-direction:column}
 .model-head-row{display:grid;grid-template-columns:minmax(0,2.2fr) .9fr .8fr .9fr 24px;gap:12px;padding:0 8px 10px;border-bottom:1px solid var(--separator);font-size:12px;font-weight:500;color:var(--text-secondary)}
 .model-head-row .r{text-align:right}

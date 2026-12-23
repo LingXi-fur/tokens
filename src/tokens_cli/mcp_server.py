@@ -148,7 +148,7 @@ def build_client_config(client="generic"):
 
 
 def _tool_definitions():
-    return [
+    tools = [
         {
             "name": "tokens_usage_summary",
             "description": (
@@ -251,7 +251,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
                     },
                 },
                 "additionalProperties": False,
@@ -279,7 +279,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
                     },
                     "timezone": {
                         "type": "string",
@@ -327,7 +327,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi).",
                     },
                     "timezone": {
                         "type": "string",
@@ -339,6 +339,23 @@ def _tool_definitions():
             },
         },
     ]
+    period_schema = next(t for t in tools if t["name"] == "tokens_period_diff")["inputSchema"]
+    tools.append({
+        "name": "tokens_cost_audit",
+        "description": (
+            "Explain changes in estimated USD costs, pricing coverage and cache use. "
+            "Read-only local aggregates. No prompts or paths. Model names are hidden by default."
+        ),
+        "inputSchema": {
+            **period_schema,
+            "properties": {
+                **period_schema["properties"],
+                "anonymize": {"type": "boolean", "default": True,
+                              "description": "Hide model and custom source names."},
+            },
+        },
+    })
+    return tools
 
 
 def _safe_nonneg_int(value):
@@ -909,8 +926,8 @@ def _tool_budget_status(arguments, *, now=None):
     return report
 
 
-def _tool_period_diff(arguments, *, now=None):
-    from . import config, diff_cli, readers, sources as source_registry
+def _period_inputs(arguments, now, *, private=False):
+    from . import config, readers, sources as source_registry
 
     _check_unexpected_keys(arguments, ("period", "source", "timezone", "anonymize"))
     period = arguments.get("period", "week")
@@ -920,23 +937,34 @@ def _tool_period_diff(arguments, *, now=None):
     source_filter = _validate_source(arguments.get("source"), source_registry)
     tz_arg = arguments.get("timezone")
     tz_obj, tz_label = _validate_timezone(tz_arg, config)
-    anonymize = arguments.get("anonymize", False)
+    anonymize = arguments.get("anonymize", private)
     if not isinstance(anonymize, bool):
         raise ToolArgumentError("anonymize must be a boolean")
 
-    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
-    today = current_now.date()
+    today = (now or datetime.now(tz_obj)).astimezone(tz_obj).date()
     selected = _resolve_sources(source_filter, source_registry)
-    records = _read_records_readonly(selected, readers)
-
-    diff = diff_cli.build_diff(
-        records,
+    return _read_records_readonly(selected, readers), dict(
         period=period,
         sources=[source_filter] if source_filter is not None else None,
         anonymize=anonymize,
         today=today,
         tz_name=tz_label if tz_arg is not None else None,
     )
+
+
+def _tool_cost_audit(arguments, *, now=None):
+    from . import audit_cli
+
+    records, options = _period_inputs(arguments, now, private=True)
+    return audit_cli.build_audit(records, **options)
+
+
+def _tool_period_diff(arguments, *, now=None):
+    from . import diff_cli
+
+    records, options = _period_inputs(arguments, now)
+    anonymize = options["anonymize"]
+    diff = diff_cli.build_diff(records, **options)
     models = diff["models"][:MAX_TOP_MODELS]
     if anonymize:
         aliases = _ModelAliases()
@@ -1037,6 +1065,7 @@ _TOOLS = {
     "tokens_budget_status": _tool_budget_status,
     "tokens_period_diff": _tool_period_diff,
     "tokens_compare_models": _tool_compare_models,
+    "tokens_cost_audit": _tool_cost_audit,
 }
 
 

@@ -2004,6 +2004,7 @@ class LineEndpointTests(unittest.TestCase):
 
         tz = ZoneInfo("UTC")
         cases = [
+            ("tiny_gap", 999_999, 1, 0.000001),
             ("23pct", 770_000, 230_000, 0.23),
             ("exact_5pct", 950_000, 50_000, 0.05),
             ("below_5pct", 950_100, 49_900, 0.0499),
