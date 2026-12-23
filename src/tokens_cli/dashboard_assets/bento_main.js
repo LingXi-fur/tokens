@@ -1972,6 +1972,10 @@
     const dockRanges = document.getElementById('dock-ranges');
     if (dockRanges) {
       dockRanges.setAttribute('aria-label', en ? 'Quick time range' : '快捷时间范围');
+      const r7 = dockRanges.querySelector('[data-dock-range="7d"]');
+      if (r7) r7.textContent = en ? '7d' : '7天';
+      const r30 = dockRanges.querySelector('[data-dock-range="30d"]');
+      if (r30) r30.textContent = en ? '30d' : '30天';
       const rAll = dockRanges.querySelector('[data-dock-range="all"]');
       if (rAll) rAll.textContent = en ? 'All' : '全部';
     }
@@ -3287,8 +3291,7 @@
         }
       }
       if (bestWin) {
-        const lbl = isEn() ? bestWin.shortLabel : bestWin.shortLabel;
-        quotaEl.textContent = `${lbl} ${Math.round(bestWin.pct)}%`;
+        quotaEl.textContent = `${bestWin.shortLabel} ${Math.round(bestWin.pct)}%`;
         quotaEl.setAttribute('data-warn', String(bestWin.pct >= 80));
         quotaEl.hidden = false;
       } else {
