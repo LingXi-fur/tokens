@@ -1610,9 +1610,190 @@ class DoctorEcosystemHealthTests(unittest.TestCase):
                 rc = cli.main(["doctor", "--json"])
         self.assertEqual(0, rc)
         payload = json.loads(buf.getvalue())
-        for key in ("budget", "mcp_integrations", "cline_editors"):
+        for key in ("budget", "pricing_overrides", "mcp_integrations", "cline_editors"):
             self.assertIn(key, report)
             self.assertIn(key, payload)
+
+    def test_pricing_overrides_empty_active_capped_corrupt_and_no_path_leak(self):
+        from tokens_cli import pricing_overrides
+
+        ov_path = Path(pricing_overrides.overrides_path(cache_dir=str(self.cache_dir)))
+
+        # 1. Empty (missing file) — strictly read-only, never creates file
+        with mock.patch.dict(os.environ, {"TOKENS_PRICING_OVERRIDES_FILE": ""}, clear=False):
+            empty_report = doctor.collect(sources=[])
+            self.assertFalse(ov_path.exists())
+            self.assertEqual(
+                {
+                    "configured": False,
+                    "count": 0,
+                    "free_count": 0,
+                    "corrupt": False,
+                    "models": [],
+                },
+                empty_report["pricing_overrides"],
+            )
+            en_empty = self._render(empty_report, lang="en")
+            zh_empty = self._render(empty_report, lang="zh")
+            self.assertIn(
+                "Pricing overrides: none (run 'tokens pricing override set <model> --free' for custom/free models)",
+                en_empty,
+            )
+            self.assertIn("自定义价格覆盖：无", zh_empty)
+            self.assertLess(en_empty.index("Pricing catalog:"), en_empty.index("Pricing overrides:"))
+            self.assertLess(en_empty.index("Pricing overrides:"), en_empty.index("MCP server:"))
+
+            # 2. Active custom + free overrides (sorted, zero path leak)
+            pricing_overrides.set_override(
+                "gemini-4-helium",
+                input_rate="1.25",
+                output_rate="5.0",
+                cache_read="0.25",
+                cache_write="0.5",
+                cache_dir=str(self.cache_dir),
+            )
+            pricing_overrides.set_override(
+                "deepseek-v4.1-flash-free",
+                free=True,
+                cache_dir=str(self.cache_dir),
+            )
+            before_bytes = ov_path.read_bytes()
+            active_report = doctor.collect(sources=[])
+            self.assertEqual(before_bytes, ov_path.read_bytes())
+            self.assertEqual(
+                {
+                    "configured": True,
+                    "count": 2,
+                    "free_count": 1,
+                    "corrupt": False,
+                    "models": ["deepseek-v4.1-flash-free", "gemini-4-helium"],
+                },
+                active_report["pricing_overrides"],
+            )
+            en_active = self._render(active_report, lang="en")
+            zh_active = self._render(active_report, lang="zh")
+            self.assertIn(
+                "Pricing overrides: 2 active (1 free) — deepseek-v4.1-flash-free, gemini-4-helium",
+                en_active,
+            )
+            self.assertIn(
+                "自定义价格覆盖：2 个生效（1 个免费）— deepseek-v4.1-flash-free, gemini-4-helium",
+                zh_active,
+            )
+
+            # doctor --json includes pricing_overrides with zero file paths
+            with mock.patch("tokens_cli.cli.source_registry.resolve", return_value=([], [], [], False)), \
+                    mock.patch("tokens_cli.cli.readers.read_all", return_value=[]):
+                out_json = io.StringIO()
+                with contextlib.redirect_stdout(out_json):
+                    rc = cli.main(["doctor", "--json"])
+            self.assertEqual(0, rc)
+            payload = json.loads(out_json.getvalue())
+            self.assertEqual(active_report["pricing_overrides"], payload["pricing_overrides"])
+            self.assertNotIn("path", payload["pricing_overrides"])
+            self.assertNotIn(str(self.cache_dir), json.dumps(payload["pricing_overrides"]))
+
+            # 3. More than 10 overrides caps models list at 10 and reports (+N more)
+            for idx in range(12):
+                pricing_overrides.set_override(
+                    f"cap-model-{idx:02d}",
+                    free=(idx % 2 == 0),
+                    input_rate=None if idx % 2 == 0 else "1.0",
+                    output_rate=None if idx % 2 == 0 else "2.0",
+                    cache_dir=str(self.cache_dir),
+                )
+            cap_report = doctor.collect(sources=[])
+            cap_info = cap_report["pricing_overrides"]
+            self.assertTrue(cap_info["configured"])
+            self.assertEqual(14, cap_info["count"])
+            self.assertEqual(7, cap_info["free_count"])
+            self.assertFalse(cap_info["corrupt"])
+            self.assertEqual(10, len(cap_info["models"]))
+            self.assertEqual(sorted(cap_info["models"]), cap_info["models"])
+            self.assertIn("(+4 more)", self._render(cap_report, lang="en"))
+            self.assertIn("另 4 个", self._render(cap_report, lang="zh"))
+
+            # 4. Corrupt file resilience (file untouched, corrupt=True)
+            ov_path.write_text("{not-valid-json", encoding="utf-8")
+            corrupt_bytes = ov_path.read_bytes()
+            corrupt_report = doctor.collect(sources=[])
+            self.assertEqual(corrupt_bytes, ov_path.read_bytes())
+            self.assertEqual(
+                {
+                    "configured": False,
+                    "count": 0,
+                    "free_count": 0,
+                    "corrupt": True,
+                    "models": [],
+                },
+                corrupt_report["pricing_overrides"],
+            )
+            self.assertIn("Pricing overrides: corrupt file detected", self._render(corrupt_report, lang="en"))
+            self.assertIn("自定义价格覆盖：检测到损坏文件", self._render(corrupt_report, lang="zh"))
+
+            # 5. Partially corrupt file keeps valid entries and sets corrupt=True
+            ov_path.write_text(
+                json.dumps({
+                    "schema": 1,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "overrides": {
+                        "valid-free": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "free": True, "updated_at": "2026-12-23T00:00:00Z"},
+                        "bad-entry": {"input": -5, "output": 1, "free": False},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            partial_report = doctor.collect(sources=[])
+            self.assertEqual(
+                {
+                    "configured": True,
+                    "count": 1,
+                    "free_count": 1,
+                    "corrupt": True,
+                    "models": ["valid-free"],
+                },
+                partial_report["pricing_overrides"],
+            )
+            self.assertIn("warning: corrupt entries ignored", self._render(partial_report, lang="en"))
+            self.assertIn("警告：已忽略损坏条目", self._render(partial_report, lang="zh"))
+
+        # 6. TOKENS_PRICING_OVERRIDES_FILE canary path must NEVER leak into JSON or text
+        canary_dir = self.home / "CANARY_SECRET_HOME_DIR_98765"
+        canary_file = canary_dir / "CANARY_OVERRIDE_FILE_43210.json"
+        canary_dir.mkdir(parents=True, exist_ok=True)
+        pricing_overrides.set_override(
+            "canary-safe-model",
+            free=True,
+            cache_dir=str(canary_dir),
+        )
+        # Move generated pricing-overrides-v1.json to canary_file name
+        (canary_dir / pricing_overrides.CACHE_NAME).replace(canary_file)
+        with mock.patch.dict(os.environ, {"TOKENS_PRICING_OVERRIDES_FILE": str(canary_file)}, clear=False):
+            env_report = doctor.collect(sources=[])
+        self.assertEqual(
+            {
+                "configured": True,
+                "count": 1,
+                "free_count": 1,
+                "corrupt": False,
+                "models": ["canary-safe-model"],
+            },
+            env_report["pricing_overrides"],
+        )
+        env_ov_blob = json.dumps(env_report["pricing_overrides"], ensure_ascii=False)
+        env_en_text = self._render(env_report, lang="en")
+        env_zh_text = self._render(env_report, lang="zh")
+        for secret in (
+            str(canary_file),
+            str(canary_dir),
+            "CANARY_SECRET_HOME_DIR_98765",
+            "CANARY_OVERRIDE_FILE_43210",
+            str(self.home),
+        ):
+            self.assertNotIn(secret, env_ov_blob)
+            if "CANARY_" in secret:
+                self.assertNotIn(secret, env_en_text)
+                self.assertNotIn(secret, env_zh_text)
 
 
 if __name__ == "__main__":

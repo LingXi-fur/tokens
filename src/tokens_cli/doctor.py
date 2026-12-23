@@ -31,6 +31,7 @@ from . import (
     config,
     outcomes,
     pricing_catalog,
+    pricing_overrides,
     quota,
     readers,
     setup_cli,
@@ -259,6 +260,82 @@ def pricing_catalog_status():
         "total_count": int(summary["total_count"]),
         "sources": list(summary["sources"]),
     }
+
+
+PRICING_OVERRIDES_MAX_MODELS = 10
+
+_OVERRIDES_STATUS_TEXT = {
+    "en": {
+        "none": "Pricing overrides: none (run 'tokens pricing override set <model> --free' for custom/free models)",
+        "active": "Pricing overrides: {count} active ({free} free) — {models}",
+        "active_more": "Pricing overrides: {count} active ({free} free) — {models} (+{more} more)",
+        "corrupt": "Pricing overrides: corrupt file detected (run 'tokens pricing override list' to inspect or 'tokens pricing override clear' to reset)",
+        "corrupt_partial": "Pricing overrides: {count} active ({free} free, warning: corrupt entries ignored) — {models}",
+        "corrupt_partial_more": "Pricing overrides: {count} active ({free} free, warning: corrupt entries ignored) — {models} (+{more} more)",
+    },
+    "zh": {
+        "none": "自定义价格覆盖：无（可用 'tokens pricing override set <model> --free' 为自定义/免费模型设置）",
+        "active": "自定义价格覆盖：{count} 个生效（{free} 个免费）— {models}",
+        "active_more": "自定义价格覆盖：{count} 个生效（{free} 个免费）— {models}（另 {more} 个）",
+        "corrupt": "自定义价格覆盖：检测到损坏文件（请运行 'tokens pricing override list' 检查或 'tokens pricing override clear' 重置）",
+        "corrupt_partial": "自定义价格覆盖：{count} 个生效（{free} 个免费，警告：已忽略损坏条目）— {models}",
+        "corrupt_partial_more": "自定义价格覆盖：{count} 个生效（{free} 个免费，警告：已忽略损坏条目）— {models}（另 {more} 个）",
+    },
+}
+
+
+def _sanitize_override_model(name):
+    if not isinstance(name, str):
+        return ""
+    cleaned = pricing_overrides._CONTROL_RE.sub("", name).strip()
+    return cleaned[:pricing_overrides.MAX_MODEL_LEN]
+
+
+def pricing_overrides_status():
+    """Read-only summary of local ``pricing-overrides-v1.json`` (zero network, no paths)."""
+    store, warning = pricing_overrides.load_overrides_with_warning()
+    raw_overrides = store.get("overrides") if isinstance(store, dict) else None
+    overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
+    models = []
+    free_count = 0
+    for raw_model, spec in sorted(overrides.items()):
+        clean_name = _sanitize_override_model(raw_model)
+        if not clean_name:
+            continue
+        models.append(clean_name)
+        if isinstance(spec, dict) and spec.get("free") is True:
+            free_count += 1
+    count = len(models)
+    return {
+        "configured": count > 0,
+        "count": count,
+        "free_count": free_count,
+        "corrupt": warning is not None,
+        "models": models[:PRICING_OVERRIDES_MAX_MODELS],
+    }
+
+
+def _format_pricing_overrides_line(state, lang="en"):
+    text = _OVERRIDES_STATUS_TEXT.get(lang, _OVERRIDES_STATUS_TEXT["en"])
+    count = int(state.get("count") or 0)
+    free_count = int(state.get("free_count") or 0)
+    corrupt = bool(state.get("corrupt"))
+    models = [
+        cleaned
+        for m in (state.get("models") or ())
+        if (cleaned := _sanitize_override_model(m))
+    ][:PRICING_OVERRIDES_MAX_MODELS]
+    if corrupt and count == 0:
+        return text["corrupt"]
+    if count == 0:
+        return text["none"]
+    joined = ", ".join(models)
+    more = max(0, count - len(models))
+    if corrupt:
+        key = "corrupt_partial_more" if more else "corrupt_partial"
+    else:
+        key = "active_more" if more else "active"
+    return text[key].format(count=count, free=free_count, models=joined, more=more)
 
 
 _BUDGET_STATUS_TEXT = {
@@ -603,6 +680,7 @@ def collect(sources=None):
         "alerts": alerts.doctor_status(),
         "budget": budget_status(),
         "pricing_catalog": pricing_catalog_status(),
+        "pricing_overrides": pricing_overrides_status(),
         "claude_quota_signal": claude_quota_signal(),
         "antigravity_quota_signal": antigravity_quota_signal(),
         "mcp_integrations": mcp_integrations_status(),
@@ -1730,6 +1808,10 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         ))
     else:
         print("  " + catalog_text["missing"])
+    overrides_state = report.get("pricing_overrides")
+    if overrides_state is None:
+        overrides_state = pricing_overrides_status()
+    print("  " + _format_pricing_overrides_line(overrides_state, lang=lang))
     mcp_state = report.get("mcp_integrations")
     if mcp_state is None:
         mcp_state = mcp_integrations_status()
