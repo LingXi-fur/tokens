@@ -565,6 +565,19 @@ class DocsTests(unittest.TestCase):
         for stale in ("六种命令模式", "七种命令模式", "八种命令模式"):
             self.assertNotIn(stale, combined)
 
+    def test_first_run_instructions_share_one_release_wheel(self):
+        wheels = set()
+        for filename in ("README.md", "README.zh-CN.md"):
+            with self.subTest(filename=filename):
+                readme = (ROOT / filename).read_text(encoding="utf-8")
+                wheel = re.search(r"^uvx --from (\S+\.whl) ", readme, re.M)
+                self.assertIsNotNone(wheel)
+                self.assertIn("pipx install " + wheel.group(1) + "\n", readme)
+                self.assertIn("https://github.com/LingXi-fur/tokens/issues/new/choose", readme)
+                wheels.add(wheel.group(1))
+        self.assertEqual(len(wheels), 1)
+        self.assertRegex(wheels.pop(), r"/releases/download/v([0-9.]+)/ai_cli_tokens-\1-py3-none-any\.whl$")
+
     def test_documentation_uses_current_live_refresh_default(self):
         files = [ROOT / "README.md", ROOT / "README.zh-CN.md"] + sorted(
             path for path in DOCS.rglob("*.html")

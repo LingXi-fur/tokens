@@ -9,6 +9,18 @@ All notable changes to this project are documented here. The format follows [Kee
 - One-click anonymized 2× Retina PNG share card inside the Bento dashboard (client-side Canvas 2D, dark/light switch, download and clipboard copy with fallback, bilingual UI, `Synthetic demo` badge) (#134). / Bento 看板内一键生成匿名 2× Retina PNG 分享卡片（纯前端 Canvas 2D、深浅色切换、保存与复制图片含降级提示、中英双语、演示模式自动标注「合成演示」）（#134）。
 - Add first-party vendor bare-name indexing for LiteLLM catalogs, offline `tokens pricing search`, and read-only `pricing_catalog` cache status in `tokens doctor` (`--json` and terminal) (#135). / 为 LiteLLM 价目表补齐一手厂商前缀裸名索引，新增纯离线 `tokens pricing search` 子命令，并在 `tokens doctor`（终端与 `--json`）展示公开价目表缓存状态（#135）。
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+
+- A failed local snapshot read after a price update now keeps the previous data visible. Retry reads the local snapshot without another catalog request. A fresh background snapshot clears the warning.
+- The price editor scrolls on narrow and short screens. Restore prompts distinguish public catalog prices from official references. Offline snapshots leave live sync preferences unchanged.
+- Demo and static dashboards respect the selected language. Synthetic usage cards are labeled and tool shares use consistent rounding.
+
+### Added
+
+- A bilingual first-run issue form for reporting installation, demo and data discovery problems without sharing logs.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
@@ -265,6 +277,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Documentation states that local-first reports can remain sensitive and that pseudonymization is not guaranteed anonymity.
 - Public preview assets use synthetic data and contain no local identifiers.
 
-[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/LingXi-fur/tokens/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.1
+[0.4.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.4.0
 [0.3.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.3.0
 [0.2.0]: https://github.com/LingXi-fur/tokens/releases/tag/v0.2.0

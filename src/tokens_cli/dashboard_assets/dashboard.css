@@ -827,7 +827,11 @@ body[data-live=prepare] #meta{display:none}
 .cost-pager{margin-top:10px}
 .cost-pager .pager-info{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
 /* 单价编辑器 */
-.cost-modal .cost-sheet{width:min(860px,94vw);max-height:88vh;display:flex;flex-direction:column}
+.cost-modal .cost-sheet{width:min(860px,94vw);max-height:88vh;display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain}
+@media(max-width:640px),(max-height:760px){
+  .cost-modal .cost-sheet{display:block}
+  .cost-modal .cost-ed-scroll{overflow:visible;min-height:0}
+}
 .cost-ed-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
 .cost-cur-label{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
 #cost-currency{font:inherit;font-size:12.5px;color:var(--ink);background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:5px 8px}
@@ -1843,7 +1847,7 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
    so .topbar .popover anchors below the sticky bar instead of bottom:12px which clips off top) */
 @media (max-width:640px),(max-height:500px){
   .popover{position:fixed!important;left:12px!important;right:12px!important;top:auto!important;bottom:12px!important;width:auto!important;min-width:0!important;max-height:76vh!important;overflow-y:auto!important}
-  .topbar .popover{top:calc(100% + 6px)!important;bottom:auto!important;max-height:calc(100vh - 130px)!important;max-height:calc(100dvh - 130px)!important}
+  .topbar .popover{top:calc(100% + 6px)!important;background:var(--bg-elevated);backdrop-filter:none;-webkit-backdrop-filter:none;bottom:auto!important;max-height:calc(100vh - 130px)!important;max-height:calc(100dvh - 130px)!important}
   body.deep-mode .hud{bottom:12px!important}
 }
 
