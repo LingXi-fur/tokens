@@ -460,20 +460,23 @@ class BudgetLazyAndSubprocessTests(unittest.TestCase):
              "import sys\n"
              "from tokens_cli import cli\n"
              "try:\n"
-             "    cli.main(['line', '--help'])\n"
+             "    sys.argv = ['tokens', 'line', '--help']\n"
+             "    cli.main()\n"
              "except SystemExit:\n"
              "    pass\n"
              "assert 'tokens_cli.budget_cli' not in sys.modules\n"],
             env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
         )
         self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("tokens: —", proc.stdout)
         # `tokens budget --help` must not import heavy report/reader modules.
         proc2 = subprocess.run(
             [sys.executable, "-c",
              "import sys\n"
              "from tokens_cli import cli\n"
              "try:\n"
-             "    cli.main(['budget', '--help'])\n"
+             "    sys.argv = ['tokens', 'budget', '--help']\n"
+             "    cli.main()\n"
              "except SystemExit:\n"
              "    pass\n"
              "assert 'tokens_cli.budget_cli' in sys.modules\n"
