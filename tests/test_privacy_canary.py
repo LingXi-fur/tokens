@@ -1405,6 +1405,17 @@ class PrivacyCanaryTests(unittest.TestCase):
                 _assert_no_canary(self, csv_text, mode_label, needle=CANARY)
                 _assert_no_canary(self, csv_text, mode_label, needle=CLAUDE_TITLE_CANARY)
 
+        # 4b. Check `tokens export` across all kinds and new formats (json/jsonl/md).
+        for kind in ("daily", "cost", "sessions"):
+            for fmt in ("json", "jsonl", "md"):
+                for extra in ([], ["--anonymize"]):
+                    argv = ["export", "--kind", kind, "--format", fmt, *extra]
+                    exported = self._run_cli(argv)
+                    self.assertTrue(exported.strip(), argv)
+                    label = f"export({kind},{fmt},{'anon' if extra else 'raw'})"
+                    _assert_no_canary(self, exported, label, needle=CANARY)
+                    _assert_no_canary(self, exported, label, needle=CLAUDE_TITLE_CANARY)
+
         # 5. Recursively scan EVERY file in temp HOME (excluding synthetic inputs)
         #    and EVERY file in output directory.
         expected_outputs = {

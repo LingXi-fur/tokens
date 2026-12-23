@@ -3369,6 +3369,18 @@ class ExportFormatAndSecurityTests(unittest.TestCase):
                 out_jsonl = export_cli.render_export([], kind=kind, fmt="jsonl")
                 self.assertEqual("", out_jsonl)
 
+                out_json = export_cli.render_export([], kind=kind, fmt="json")
+                parsed_json = json.loads(out_json)
+                self.assertEqual(export_cli.EXPORT_SCHEMA, parsed_json["schema"])
+                self.assertEqual(kind, parsed_json["kind"])
+                self.assertEqual(list(export_cli.COLUMNS_BY_KIND[kind]), parsed_json["columns"])
+                self.assertEqual([], parsed_json["rows"])
+
+                out_md_en = export_cli.render_export([], kind=kind, fmt="md", lang="en")
+                self.assertIn("No matching records.", out_md_en)
+                out_md_zh = export_cli.render_export([], kind=kind, fmt="md", lang="zh")
+                self.assertIn("无匹配记录。", out_md_zh)
+
                 out_filtered = export_cli.render_export(
                     [_export_rec(day="2026-01-01")],
                     kind=kind, fmt="csv", since="2026-12-01", until="2026-12-31", bom=False,
@@ -3377,6 +3389,133 @@ class ExportFormatAndSecurityTests(unittest.TestCase):
                     [list(export_cli.COLUMNS_BY_KIND[kind])],
                     _parse_export_csv(out_filtered, expect_bom=False),
                 )
+
+    def test_json_and_jsonl_exact_parity_and_line_safety(self):
+        records = [
+            _export_rec(
+                source="claude",
+                day="2026-12-01",
+                model="model\nwith\u2028sep\u2029and\u0085nl",
+                parts=(1000, 500, 100, 0, 0),
+                session="sess-parity-12345678",
+                cwd="/synthetic/repo/pipe|dir`name",
+            ),
+            _export_rec(
+                source="codex",
+                day="2026-12-02",
+                model="claude-sonnet-5.5",
+                parts=(2000, 400, 0, 0, 0),
+                session="sess-parity-87654321",
+                cwd="/synthetic/repo/second",
+            ),
+        ]
+        for kind in export_cli.KINDS:
+            with self.subTest(kind=kind):
+                json_text = export_cli.render_export(records, kind=kind, fmt="json")
+                jsonl_text = export_cli.render_export(records, kind=kind, fmt="jsonl")
+                self.assertFalse(json_text.startswith("\ufeff"))
+                self.assertFalse(jsonl_text.startswith("\ufeff"))
+                self.assertTrue(jsonl_text.endswith("\n"))
+                payload = json.loads(json_text)
+                self.assertEqual(export_cli.EXPORT_SCHEMA, payload["schema"])
+                self.assertEqual(kind, payload["kind"])
+                self.assertEqual(list(export_cli.COLUMNS_BY_KIND[kind]), payload["columns"])
+                lines = jsonl_text.splitlines()
+                self.assertEqual(len(payload["rows"]), len(lines))
+                self.assertEqual(payload["rows"], [json.loads(line) for line in lines])
+                for line in lines:
+                    self.assertFalse(line.endswith(","))
+                    self.assertNotIn("\u2028", line)
+                    self.assertNotIn("\u2029", line)
+                    self.assertNotIn("\u0085", line)
+
+    def test_json_jsonl_md_anonymize_and_no_path_leak_in_md(self):
+        records = [
+            _export_rec(
+                day="2026-12-01",
+                model=f"model-{idx:02d}",
+                parts=((10 - idx) * 1000, 0, 0, 0, 0),
+                session="secret-session-99887766",
+                cwd="/private/client/super-secret-repo",
+                ts=f"2026-12-01T10:{59 - idx:02d}:00+00:00",
+            )
+            for idx in range(10)
+        ]
+        for fmt in ("json", "jsonl", "md"):
+            with self.subTest(fmt=fmt):
+                out = export_cli.render_export(records, kind="sessions", fmt=fmt, anonymize=True)
+                self.assertNotIn("super-secret-repo", out)
+                self.assertNotIn("/private/client", out)
+                self.assertNotIn("secret-s", out)
+                self.assertNotIn("model-08", out)
+                self.assertNotIn("model-09", out)
+                self.assertIn("Session-", out)
+                self.assertIn("Project-", out)
+
+        # Even without --anonymize, Markdown sessions omits absolute project_path.
+        md_plain = export_cli.render_export(records[:1], kind="sessions", fmt="md", anonymize=False)
+        self.assertNotIn("/private/client/super-secret-repo", md_plain)
+        self.assertIn("super-secret-repo", md_plain)
+
+    def test_markdown_format_gfm_escaping_and_i18n(self):
+        self.assertEqual("—", export_cli.md_cell(None))
+        self.assertEqual("true", export_cli.md_cell(True))
+        self.assertEqual("false", export_cli.md_cell(False))
+        self.assertEqual(r"a\\b \| c \`d\` e f", export_cli.md_cell("a\\b | c `d` e\nf"))
+        self.assertEqual("x y z", export_cli.md_cell("x\r\ny\u2028z"))
+
+        records = [
+            _export_rec(
+                source="claude",
+                day="2026-12-01",
+                model="bad|model`name\nline2",
+                parts=(1000, 500, 0, 0, 0),
+                session="12345678-aaaa-bbbb",
+                cwd="/synthetic/projects/pipe|proj`x",
+            ),
+        ]
+        for kind in export_cli.KINDS:
+            expected_cols = len(export_cli.MD_COLUMNS_BY_KIND[kind])
+            for lang, heading_marker in (("en", "## "), ("zh", "## ")):
+                with self.subTest(kind=kind, lang=lang):
+                    md = export_cli.render_export(records, kind=kind, fmt="md", lang=lang)
+                    self.assertFalse(md.startswith("\ufeff"))
+                    lines = md.strip().splitlines()
+                    self.assertTrue(lines[0].startswith(heading_marker))
+                    self.assertEqual("", lines[1])
+                    header_row, sep_row = lines[2], lines[3]
+                    self.assertTrue(header_row.startswith("| ") and header_row.endswith(" |"))
+                    self.assertTrue(sep_row.startswith("| ") and sep_row.endswith(" |"))
+                    # Verify every unescaped pipe splits to expected_cols cells.
+                    def split_gfm(row):
+                        return re.split(r"(?<!\\)\|", row.strip("|"))
+                    self.assertEqual(expected_cols, len(split_gfm(header_row)))
+                    self.assertEqual(expected_cols, len(split_gfm(sep_row)))
+                    for data_row in lines[4:]:
+                        self.assertEqual(expected_cols, len(split_gfm(data_row)), data_row)
+                    if kind == "daily":
+                        self.assertIn(r"bad\|model\`name line2", md)
+                    if lang == "zh":
+                        self.assertRegex(lines[0], r"[\u4e00-\u9fff]")
+
+        # Verify EN Markdown encodes cleanly on legacy Windows cp1252 pipes.
+        md_en = export_cli.render_export(records, kind="cost", fmt="md", lang="en")
+        encoded = md_en.encode("cp1252")
+        self.assertEqual(md_en, encoded.decode("cp1252"))
+
+    def test_atomic_write_leaves_no_partial_or_tmp_file_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "out.jsonl"
+            target.write_text("existing\n", encoding="utf-8")
+            with mock.patch("tokens_cli.export_cli.os.replace", side_effect=OSError("disk full")):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr):
+                    rc = export_cli.run_export(
+                        [_export_rec()], kind="daily", fmt="jsonl", output=str(target),
+                    )
+            self.assertEqual(1, rc)
+            self.assertEqual("existing\n", target.read_text(encoding="utf-8"))
+            self.assertEqual(["out.jsonl"], sorted(p.name for p in Path(tmp).iterdir()))
 
 
 class ExportCliIntegrationTests(unittest.TestCase):
@@ -3442,19 +3581,67 @@ class ExportCliIntegrationTests(unittest.TestCase):
         self.assertEqual(1, rc)
         self.assertIn("incomplete", stderr.getvalue())
 
+    def test_cli_export_format_flag_outputs_and_no_bom(self):
+        records = [_export_rec(day="2026-12-05", model="claude-sonnet-5.5", parts=(1000, 500, 0, 0, 0))]
+        with mock.patch("tokens_cli.cli.source_registry.resolve",
+                        return_value=(["claude"], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=records):
+            out_json = io.StringIO()
+            with mock.patch("sys.stdout", out_json):
+                self.assertEqual(0, cli.main(["export", "--kind", "daily", "--format", "json"]))
+            out_jsonl = io.StringIO()
+            with mock.patch("sys.stdout", out_jsonl):
+                self.assertEqual(0, cli.main(["export", "--kind", "daily", "--format", "jsonl", "--no-bom"]))
+            self.assertEqual(
+                json.loads(out_json.getvalue())["rows"],
+                [json.loads(line) for line in out_jsonl.getvalue().splitlines()],
+            )
+
+            out_md = io.StringIO()
+            with mock.patch("sys.stdout", out_md):
+                self.assertEqual(0, cli.main(["export", "--kind", "cost", "--format", "md", "--lang", "zh"]))
+            self.assertIn("费用汇总", out_md.getvalue())
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "daily.jsonl"
+                self.assertEqual(
+                    0,
+                    cli.main(["export", "--kind", "daily", "--format", "jsonl", "--output", str(out_file)]),
+                )
+                raw = out_file.read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+                self.assertEqual(out_jsonl.getvalue(), raw.decode("utf-8"))
+
     def test_cli_export_flag_validation(self):
         invalid_invocations = [
             ["export", "--csv", "--jsonl"],
+            ["export", "--format", "md", "--csv"],
+            ["export", "--format", "json", "--jsonl"],
             ["day", "--kind", "daily"],
             ["day", "--csv"],
             ["day", "--jsonl"],
             ["day", "--no-bom"],
             ["export", "--kind", "bogus"],
+            ["export", "--format", "bogus"],
         ]
         for argv in invalid_invocations:
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as caught:
                 cli.main(argv)
             self.assertEqual(2, caught.exception.code)
+
+        # Invalid --format emits one localized line listing csv, json, jsonl, md.
+        for lang, expected in (
+            ("en", "csv, json, jsonl, md"),
+            ("zh", "csv、json、jsonl、md"),
+        ):
+            stderr = io.StringIO()
+            with self.subTest(lang=lang), mock.patch("sys.stderr", stderr), \
+                    self.assertRaises(SystemExit) as caught:
+                cli.main(["export", "--format", "parquet", "--lang", lang])
+            self.assertEqual(2, caught.exception.code)
+            lines = stderr.getvalue().strip().splitlines()
+            self.assertEqual(1, len(lines))
+            self.assertIn(expected, lines[0])
 
     def test_export_cli_is_lazy_loaded(self):
         env = os.environ.copy()
@@ -3477,6 +3664,9 @@ class ExportCliIntegrationTests(unittest.TestCase):
                 self.assertIn('id="export"', text)
                 self.assertIn("tokens export", text)
                 self.assertIn("--kind", text)
+                self.assertIn("--format", text)
+                self.assertIn("jsonl", text)
+                self.assertIn("md", text)
                 self.assertIn("--jsonl", text)
                 self.assertIn("--no-bom", text)
 
@@ -4232,7 +4422,7 @@ class BadInputCliTests(unittest.TestCase):
              "--csv 和 --jsonl 不能同时使用"),
             (["day", "--kind", "daily"], "--kind requires export mode", "--kind 只能用于 export 模式"),
             (["day", "--models"], "--models requires doctor mode", "--models 只能用于 doctor 模式"),
-            (["day", "--format", "{cost}"], "--format requires line mode", "--format 只能用于 line 模式"),
+            (["day", "--format", "{cost}"], "--format requires line or export mode", "--format 只能用于 line 或 export 模式"),
             (["day", "--no-bom"], "--no-bom requires export mode", "--no-bom 只能用于 export 模式"),
         ]
         for argv, en_text, zh_text in cases:
@@ -4317,7 +4507,7 @@ class PerCommandHelpTests(unittest.TestCase):
         cases = {
             "day": ("--kind", "--csv", "--jsonl", "--format", "--day", "--copy",
                     "--interval", "--port", "--limit", "--models", "--json"),
-            "export": ("--format", "--day", "--copy", "--interval", "--port",
+            "export": ("--day", "--copy", "--interval", "--port",
                        "--limit", "--models", "--json", "--html", "--dashboard"),
             "line": ("--since", "--until", "--source", "--models", "--kind", "--output"),
             "service": ("--since", "--until", "--format", "--kind", "--limit", "--json"),
@@ -4421,6 +4611,8 @@ class PerCommandHelpTests(unittest.TestCase):
                 listed = self.flags(text) - {"--help", "--version"}
                 for flag in sorted(listed):
                     argv = [command, flag, *sample_values[flag]]
+                    if flag == "--format" and command == "export":
+                        argv = [command, flag, "csv"]
                     if flag == "--anonymize" and command in ("day", "week", "month", "all"):
                         argv.append("--dashboard")
                     with self.subTest(command=command, flag=flag):

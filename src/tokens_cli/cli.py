@@ -83,13 +83,14 @@ _CLI_TEXT = {
         "since_after_until": "--since must not be after --until ({since} > {until})",
         "req_models": "--models requires doctor mode",
         "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
-        "req_format": "--format requires line mode",
+        "req_format": "--format requires line or export mode",
         "req_limit": "--limit requires top mode",
         "req_json": "--json requires doctor, quota, outcomes, line, or top",
         "req_kind": "--kind requires export mode",
         "req_csv_jsonl": "--csv and --jsonl require export mode",
         "req_no_bom": "--no-bom requires export mode",
         "conflict_csv_jsonl": "--csv and --jsonl cannot be used together",
+        "conflict_export_format": "--format cannot be combined with --csv or --jsonl",
         "req_day": "--day requires digest mode",
         "req_copy": "--copy requires digest mode",
         "req_theme": "--theme requires card mode",
@@ -119,13 +120,14 @@ _CLI_TEXT = {
         "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
         "req_models": "--models 只能用于 doctor 模式",
         "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
-        "req_format": "--format 只能用于 line 模式",
+        "req_format": "--format 只能用于 line 或 export 模式",
         "req_limit": "--limit 只能用于 top 模式",
         "req_json": "--json 只能用于 doctor、quota、outcomes、line 或 top",
         "req_kind": "--kind 只能用于 export 模式",
         "req_csv_jsonl": "--csv 和 --jsonl 只能用于 export 模式",
         "req_no_bom": "--no-bom 只能用于 export 模式",
         "conflict_csv_jsonl": "--csv 和 --jsonl 不能同时使用",
+        "conflict_export_format": "--format 不能与 --csv 或 --jsonl 同时使用",
         "req_day": "--day 只能用于 digest 模式",
         "req_copy": "--copy 只能用于 digest 模式",
         "req_theme": "--theme 只能用于 card 模式",
@@ -452,7 +454,8 @@ _HELP_TEXT = {
         "no_bom": "with export --csv, omit the UTF-8 BOM",
         "theme": "with card, visual theme: dark or light (default: dark)",
         "demo": "with card, use synthetic demo data without reading local AI CLI logs",
-        "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}",
+        "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}; with export, output format: csv, json, jsonl, or md",
+        "format_export": "with export, output format: csv, json, jsonl, or md (default: csv)",
         "day": "with digest, report only today",
         "copy": "with digest, copy the Markdown to the clipboard",
         "interval": "live Dashboard check interval in seconds (default: 300)",
@@ -469,7 +472,7 @@ _HELP_TEXT = {
         "cmd_outcomes": "Read-only git outcomes: commits, surviving lines, rework tax, and cost per commit by project, model, and tool.",
         "cmd_digest": "Print a Markdown day or period digest; optionally copy it or write it to a file.",
         "cmd_top": "Rank sessions by token usage and cost.",
-        "cmd_export": "Export aggregated records as CSV or JSON Lines.",
+        "cmd_export": "Export aggregated records as CSV, JSON, JSON Lines, or Markdown.",
         "cmd_card": "Generate a shareable, anonymized 1200x630 SVG usage summary card.",
         "ex_day": "Examples:\n  tokens day --days 7 --source claude\n  tokens day --html --open",
         "ex_week": "Examples:\n  tokens week --weeks 4\n  tokens week --source codex",
@@ -483,7 +486,7 @@ _HELP_TEXT = {
         "ex_outcomes": "Examples:\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
-        "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+        "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
         "ex_card": "Examples:\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
     },
     "zh": {
@@ -517,7 +520,8 @@ _HELP_TEXT = {
         "no_bom": "与 export --csv 联用：不写 UTF-8 BOM",
         "theme": "与 card 联用：视觉主题 dark 或 light（默认 dark）",
         "demo": "与 card 联用：使用合成演示数据，不读取本机 AI CLI 日志",
-        "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}",
+        "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}；与 export 联用：输出格式 csv、json、jsonl 或 md",
+        "format_export": "与 export 联用：输出格式 csv、json、jsonl 或 md（默认 csv）",
         "day": "与 digest 联用：只统计今天",
         "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
         "interval": "实时 Dashboard 检查间隔秒数（默认 300）",
@@ -534,7 +538,7 @@ _HELP_TEXT = {
         "cmd_outcomes": "只读统计 git 投入产出：按项目、模型与工具给出提交、留存行、返工税与每提交成本。",
         "cmd_digest": "输出 Markdown 日报或周期摘要，可复制到剪贴板或写入文件。",
         "cmd_top": "按 token 用量与花费给会话排行。",
-        "cmd_export": "把聚合记录导出为 CSV 或 JSON Lines。",
+        "cmd_export": "把聚合记录导出为 CSV、JSON、JSON Lines 或 Markdown。",
         "cmd_card": "生成可分享的匿名 1200x630 SVG 用量摘要卡片。",
         "ex_day": "示例：\n  tokens day --days 7 --source claude\n  tokens day --html --open",
         "ex_week": "示例：\n  tokens week --weeks 4\n  tokens week --source codex",
@@ -548,7 +552,7 @@ _HELP_TEXT = {
         "ex_outcomes": "示例：\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
-        "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --jsonl --output sessions.jsonl",
+        "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
         "ex_card": "示例：\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
     },
 }
@@ -611,7 +615,7 @@ _COMMAND_OPTIONS = {
     "top": {"--since", "--until", "--source", "--anonymize", "--json", "--limit",
             "--timezone", "--lang", "--no-cache"},
     "export": {"--since", "--until", "--source", "--anonymize", "--output",
-               "--kind", "--csv", "--jsonl", "--no-bom",
+               "--kind", "--format", "--csv", "--jsonl", "--no-bom",
                "--timezone", "--lang", "--no-cache"},
     "card": {"--since", "--until", "--source", "--output", "--theme",
              "--lang", "--demo", "--timezone", "--no-cache"},
@@ -622,7 +626,7 @@ def _help_text(lang, key):
     return _HELP_TEXT["zh" if lang == "zh" else "en"][key]
 
 
-def _add_options(parser, lang, allowed):
+def _add_options(parser, lang, allowed, command=None):
     """Add CLI options in canonical order; ``allowed=None`` adds every option."""
     text = lambda key: _help_text(lang, key)  # noqa: E731
     want = lambda flag: allowed is None or flag in allowed  # noqa: E731
@@ -675,7 +679,10 @@ def _add_options(parser, lang, allowed):
     if want("--demo"):
         parser.add_argument("--demo", action="store_true", help=text("demo"))
     if want("--format"):
-        parser.add_argument("--format", metavar="TEMPLATE", help=text("format"))
+        if command == "export":
+            parser.add_argument("--format", metavar="FORMAT", help=text("format_export"))
+        else:
+            parser.add_argument("--format", metavar="TEMPLATE", help=text("format"))
     if want("--day"):
         parser.add_argument("--day", action="store_true", help=text("day"))
     if want("--copy"):
@@ -719,7 +726,7 @@ def build_command_parser(command, lang="en"):
         add_help=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    _add_options(parser, lang, _COMMAND_OPTIONS[command] | {"--version"})
+    _add_options(parser, lang, _COMMAND_OPTIONS[command] | {"--version"}, command=command)
     _add_help_action(parser, lang)
     return parser
 
@@ -974,7 +981,7 @@ def _configure(args, parser):
         _fail(parser, "req_anonymize")
     if args.models and args.range != "doctor":
         _fail(parser, "req_models")
-    if args.format is not None and args.range != "line":
+    if args.format is not None and args.range not in ("line", "export"):
         _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
         _fail(parser, "req_limit")
@@ -988,6 +995,13 @@ def _configure(args, parser):
         _fail(parser, "req_no_bom")
     if args.csv and args.jsonl:
         _fail(parser, "conflict_csv_jsonl")
+    if args.range == "export" and args.format is not None:
+        if args.csv or args.jsonl:
+            _fail(parser, "conflict_export_format")
+        if args.format not in export_cli.FORMATS:
+            sep = "、" if args.lang == "zh" else ", "
+            _fail(parser, "invalid_choice", flag="--format", value=repr(args.format),
+                  choices=sep.join(export_cli.FORMATS))
     if args.day and args.range != "digest":
         _fail(parser, "req_day")
     if args.copy and args.range != "digest":
@@ -1234,15 +1248,17 @@ def main(argv=None):
                 return 1
         else:
             records = []
+        fmt = args.format if args.format is not None else ("jsonl" if args.jsonl else "csv")
         return export_cli.run_export(
             records,
             kind=args.kind or export_cli.DEFAULT_KIND,
-            fmt="jsonl" if args.jsonl else "csv",
+            fmt=fmt,
             since=args.since,
             until=args.until,
             anonymize=args.anonymize,
             bom=not args.no_bom,
             output=args.output,
+            lang=args.lang,
         )
 
     if args.range == "doctor":
