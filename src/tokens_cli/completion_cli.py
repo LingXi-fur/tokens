@@ -44,6 +44,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("watch", "Watch usage snapshots from the local server"),
     ("compare", "Simulate exact workload cost across candidate models"),
     ("heatmap", "Generate an adaptive privacy-safe SVG contribution heatmap"),
+    ("projects", "Show a fast local project spend and token leaderboard"),
 )
 
 # Nested sub-actions for commands with a second positional verb.
@@ -150,6 +151,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--warn-pct": ("Budget warning threshold percentage (1-100)", True, None),
     "--warn": ("Ephemeral budget warning threshold percentage (1-100)", True, None),
     "--fail-on": ("Budget check failure policy (over or warn)", True, "fail_on"),
+    "--sort": ("Ranking metric (cost, tokens, or calls)", True, "sort"),
     "--allow-unconfigured": ("Exit 0 when no budget limits are configured", False, None),
     "--env": ("Environment variable KEY=VALUE for service", True, None),
     "--version": ("Show program version and exit", False, None),
@@ -171,6 +173,7 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "style": ("flat", "pill"),
     "client": ("claude", "cursor", "generic"),
     "fail_on": ("over", "warn"),
+    "sort": ("cost", "tokens", "calls"),
 }
 
 # Per-command choice overrides where a flag has narrower choices.
@@ -184,6 +187,7 @@ COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "audit": {"period": ("day", "week", "month")},
     "compare": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
     "heatmap": {"theme": ("auto", "light", "dark", "glass")},
+    "projects": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
     "line": {"format": ()},
 }
 
@@ -266,6 +270,11 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "heatmap": (
         "--weeks", "--theme", "--source", "--timezone", "--lang",
         "--output", "--json", "--demo", "--no-cache", "--help",
+    ),
+    "projects": (
+        "--period", "--since", "--until", "--sort", "--limit", "--source",
+        "--format", "--json", "--anonymize", "--demo", "--timezone",
+        "--lang", "--no-cache", "--help",
     ),
 }
 
@@ -372,6 +381,8 @@ def generate_bash() -> str:
     format_list = " ".join(DEFAULT_CHOICES["format"])
     budget_format_list = " ".join(COMMAND_FLAG_CHOICES["budget"]["format"])
     fail_on_list = " ".join(DEFAULT_CHOICES["fail_on"])
+    sort_list = " ".join(DEFAULT_CHOICES["sort"])
+    projects_format_list = " ".join(COMMAND_FLAG_CHOICES["projects"]["format"])
     metric_list = " ".join(DEFAULT_CHOICES["metric"])
     style_list = " ".join(DEFAULT_CHOICES["style"])
     client_list = " ".join(DEFAULT_CHOICES["client"])
@@ -453,11 +464,16 @@ _tokens_completions() {{
             case "$cmd" in
                 wrapped) COMPREPLY=( $(compgen -W "{format_list}" -- "$cur") ) ;;
                 budget) COMPREPLY=( $(compgen -W "{budget_format_list}" -- "$cur") ) ;;
+                projects|compare) COMPREPLY=( $(compgen -W "{projects_format_list}" -- "$cur") ) ;;
             esac
             return
             ;;
         --fail-on)
             COMPREPLY=( $(compgen -W "{fail_on_list}" -- "$cur") )
+            return
+            ;;
+        --sort)
+            COMPREPLY=( $(compgen -W "{sort_list}" -- "$cur") )
             return
             ;;
         --theme)
