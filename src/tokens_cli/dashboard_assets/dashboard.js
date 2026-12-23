@@ -6037,6 +6037,7 @@ function pricingSyncEnabled(){
   try{return localStorage.getItem(PRICING_SYNC_KEY)==='1';}catch(e){return false;}
 }
 function pricingSyncSetEnabled(next){
+  if(!pricingIsLive())return;
   const flag=next?'1':'0';
   try{localStorage.setItem(PRICING_SYNC_KEY,flag);}catch(e){}
   pricingSyncToggleUi();
@@ -6062,7 +6063,10 @@ function pricingFormatStateText(){
   }
   if(pricingRefreshState.kind==='offline')return costT('已启用离线模式（TOKENS_OFFLINE=1），未发起请求','Offline mode enabled (TOKENS_OFFLINE=1); no request sent');
   if(pricingRefreshState.kind==='cooldown')return costT('刚刚已刷新，请稍后再试','Recently refreshed; please wait a moment');
-  if(pricingRefreshState.kind==='error')return pricingRefreshState.text||costT('公开价目表拉取失败，请稍后重试','Failed to fetch public catalog; retry later');
+  if(pricingRefreshState.kind==='error'){
+    if(pricingRefreshState.errorCode==='refresh_in_progress')return costT('正在拉取公开价目表，请稍候','A catalog refresh is already running.');
+    return costT('公开价目表拉取失败，请稍后重试','Failed to fetch the public catalog. Try again later.');
+  }
   return '';
 }
 function pricingCatalogBadgeHtml(ref){
@@ -6071,18 +6075,18 @@ function pricingCatalogBadgeHtml(ref){
   return '<span class="pricing-catalog-badge">'+esc(costT('公开价目表 · '+label,'Catalog · '+label))+'</span>';
 }
 function pricingSyncToggleUi(){
-  const enabled=pricingSyncEnabled();
+  const live=pricingIsLive(),enabled=live&&pricingSyncEnabled();
   const popCb=document.getElementById('pop-pricing-sync');
   const popSw=document.getElementById('pop-pricing-sync-sw');
   const popLbl=document.getElementById('pop-pricing-sync-label');
   const popSub=document.getElementById('pop-pricing-sync-sub');
-  if(popCb)popCb.checked=enabled;
+  if(popCb){popCb.checked=enabled;popCb.disabled=!live;}
   if(popSw)popSw.classList.toggle('on',enabled);
   if(popLbl)popLbl.textContent=costT('自动同步公开价目表','Auto-sync public catalog');
-  if(popSub)popSub.textContent=costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)');
+  if(popSub)popSub.textContent=!live?costT('仅实时看板支持同步','Sync is available only in the live dashboard'):costT('发现未定价模型时整表拉取（默认关闭）','Fetch full catalog when unpriced models appear (off by default)');
   const costCb=document.getElementById('cost-pricing-sync');
   const costLbl=document.getElementById('cost-pricing-sync-label');
-  if(costCb)costCb.checked=enabled;
+  if(costCb){costCb.checked=enabled;costCb.disabled=!live;}
   if(costLbl)costLbl.textContent=costT('发现未定价模型时自动同步公开价目表','Auto-sync public catalog when unpriced models appear');
   const modalActions=document.getElementById('cost-pricing-actions');
   const modalStatus=document.getElementById('cost-pricing-status');
@@ -6094,8 +6098,12 @@ function pricingSyncToggleUi(){
     }
   }
   if(modalStatus){
-    const msg=pricingFormatStateText();
-    modalStatus.textContent=msg;
+    const updated=DATA.pricing_catalog?.updated_at;
+    const hint=live
+      ?costT('同步偏好保存在此浏览器。用 tokens pricing clear 清除本机价格缓存。','This browser stores your sync preference. Run tokens pricing clear to clear the local cache.')
+      :costT('快照不会同步。tokens pricing clear 只清除本机缓存，不改变此快照。','Snapshots do not sync. tokens pricing clear removes the local cache and leaves this snapshot unchanged.');
+    const stamp=updated?costT('目录更新时间 ','Catalog updated ')+updated:'';
+    modalStatus.textContent=[pricingFormatStateText(),stamp,hint].filter(Boolean).join(' · ');
     modalStatus.dataset.kind=pricingRefreshState.kind;
   }
 }
@@ -7553,7 +7561,9 @@ function renderCostEditorList(){
     const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(isCatalogRef?costT('恢复公开价目表','Restore catalog price'):costT('恢复官方参考','Restore official reference'))+'</button>';
     const suggestion=(!m.hidden&&!reference&&!hasCustom)?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
     const suggestBtn=suggestion?'<button type="button" class="ghostbtn cost-ed-suggest-btn" data-cost-suggest="'+esc(key)+'" data-cost-suggest-target="'+esc(suggestion.target)+'">'+esc(costT('套用相似价 ('+suggestion.target+')','Apply similar ('+suggestion.target+')'))+'</button>':'';
-    const restoreConfirm=costPendingRestoreKey===key?'<div class="cost-confirm cost-ed-restore-confirm" role="group" aria-label="'+esc(costT('确认恢复官方参考','Confirm reference restore'))+'"><span>'+esc(costT('确认恢复官方参考？将删除该模型的手填单价与备注（仅此条，其他模型不变）；保存后生效，取消无损。','Restore the official reference? This deletes the custom rates and note for this model only; other models stay unchanged. Applies on save; cancelling is lossless.'))+'</span><div><button type="button" class="ghostbtn strong" data-cost-restore-ok="'+esc(key)+'">'+esc(costT('删除并恢复','Delete and restore'))+'</button> <button type="button" class="ghostbtn" data-cost-restore-cancel="'+esc(key)+'">'+esc(costT('取消','Cancel'))+'</button></div></div>':'';
+    const restoreLabel=isCatalogRef?costT('确认恢复公开价目表','Confirm catalog restore'):costT('确认恢复官方参考','Confirm reference restore');
+    const restoreMessage=isCatalogRef?costT('恢复公开价目表价格？保存后将删除该模型的手填单价与备注。','Restore the catalog price? Saving will remove the custom rates and note for this model only.'):costT('确认恢复官方参考？将删除该模型的手填单价与备注（仅此条，其他模型不变）；保存后生效，取消无损。','Restore the official reference? Saving will remove the custom rates and note for this model only.');
+    const restoreConfirm=costPendingRestoreKey===key?'<div class="cost-confirm cost-ed-restore-confirm" role="group" aria-label="'+esc(restoreLabel)+'"><span>'+esc(restoreMessage)+'</span><div><button type="button" class="ghostbtn strong" data-cost-restore-ok="'+esc(key)+'">'+esc(costT('删除并恢复','Delete and restore'))+'</button> <button type="button" class="ghostbtn" data-cost-restore-cancel="'+esc(key)+'">'+esc(costT('取消','Cancel'))+'</button></div></div>':'';
     const refKindLabel=isCatalogRef?costT('只读公开价目表（USD／M）','Read-only public catalog (USD / M)'):costT('只读官方参考（USD／M）','Read-only official reference (USD / M)');
     const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(refKindLabel+' · '+costReferenceLabel(reference))+(isCatalogRef?' '+pricingCatalogBadgeHtml(reference):'')+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
     const disabled=m.hidden?' disabled':'';
@@ -7777,12 +7787,16 @@ function costSaveDraft(){
     if(okBtn){
       const key=okBtn.dataset.costRestoreOk;
       if(costPendingRestoreKey!==key)return;
+      const model=costRowModelByKey(key);
+      const fromCatalog=model&&costEditorRefFor(model)?.fromCatalog;
       delete costDraft.prices[key];
       costPendingRestoreKey=null;
       renderCostEditorList();
       costFocusRowRate(key);
       const status=document.getElementById('cost-editor-status');
-      if(status)status.textContent=costT('已恢复官方参考：删除该条手填单价与备注（仅此条，其他模型不变）；保存后生效，取消则保持原配置。','Official reference restored: the custom rates and note for this model were deleted (this entry only; other models unchanged). Applies on save; cancelling keeps the old config.');
+      if(status)status.textContent=fromCatalog
+        ?costT('已恢复公开价目表价格，保存后生效。取消将保留原配置。','Catalog price restored. Save to apply or cancel to keep your previous settings.')
+        :costT('已恢复官方参考：删除该条手填单价与备注（仅此条，其他模型不变）；保存后生效，取消则保持原配置。','Official reference restored: the custom rates and note for this model were deleted (this entry only; other models unchanged). Applies on save; cancelling keeps the old config.');
       return;
     }
     const cancelBtn=e.target.closest('button[data-cost-restore-cancel]');

@@ -355,6 +355,60 @@ class PricingUiBrowserTests(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_offline_sync_and_catalog_restore_are_source_aware(self):
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:
+                html, _, _ = _build_dashboard_html(live=False, catalog=_make_catalog(), language=lang)
+                path = Path(tmp) / "dashboard.html"
+                path.write_text(html, encoding="utf-8")
+                ctx = self._browser.new_context()
+                try:
+                    page = ctx.new_page()
+                    page.set_default_timeout(5000)
+                    page.route("**/api/**", lambda route: route.abort())
+                    page.goto(path.as_uri())
+                    page.evaluate("openCostEditor()")
+                    for selector in ("#pop-pricing-sync", "#cost-pricing-sync"):
+                        self.assertTrue(page.locator(selector).is_disabled())
+                    page.evaluate("window.__pricingUi.setSyncEnabled(true)")
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-pricing-sync-v1')"))
+                    text = page.locator("#cost-pricing-bar").inner_text()
+                    self.assertIn("tokens pricing clear", text)
+                    self.assertIn("2026-12-22", text)
+                    page.locator("input[data-cost-key*='cat-model-alpha'][data-cost-part='0']").fill("5")
+                    page.locator("button[data-cost-restore*='cat-model-alpha']").click()
+                    confirm = page.locator(".cost-ed-restore-confirm")
+                    label = "公开价目表" if lang == "zh" else "catalog"
+                    self.assertIn(label, confirm.inner_text().lower())
+                    self.assertIn(label, confirm.get_attribute("aria-label").lower())
+                    confirm.locator("button[data-cost-restore-ok]").click()
+                    self.assertIn(label, page.locator("#cost-editor-status").inner_text().lower())
+                    self.assertIsNone(page.evaluate("localStorage.getItem('tk-cost-v1')"))
+                finally:
+                    ctx.close()
+
+    def test_live_price_errors_follow_dashboard_language(self):
+        html, _, _ = _build_dashboard_html(live=True, catalog=_make_catalog(), language="zh")
+        ctx = self._browser.new_context()
+        try:
+            page = ctx.new_page()
+            page.set_default_timeout(5000)
+            url = "http://127.0.0.1:8765/"
+            page.route("**/*", lambda route: route.abort())
+            page.route(url, lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            page.goto(url)
+            for code, status, expected in (("fetch_failed", 502, "拉取失败"),
+                                           ("refresh_in_progress", 409, "正在拉取")):
+                page.route(url + "api/pricing/refresh", lambda route: route.fulfill(
+                    status=status, json={"ok": False, "error": code, "message": "English fallback"}))
+                page.evaluate("window.__pricingUi.fetchCatalog()")
+                text = page.evaluate("window.__pricingUi.stateText()")
+                self.assertIn(expected, text)
+                self.assertNotIn("English fallback", text)
+                page.unroute(url + "api/pricing/refresh")
+        finally:
+            ctx.close()
+
     def test_live_fetch_and_auto_sync_toggle(self):
         html, wire, snap_id = _build_dashboard_html(live=True, catalog=_make_catalog(False), language="en")
         updated_catalog = _make_catalog(True)
