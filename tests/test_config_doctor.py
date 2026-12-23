@@ -1305,5 +1305,315 @@ class DoctorPricingCatalogTests(unittest.TestCase):
             self.assertEqual(report_cached["pricing_catalog"], payload2["pricing_catalog"])
 
 
+class DoctorEcosystemHealthTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-doctor-eco-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        self.cache_dir = self.root / "cache"
+        self.out_dir = self.root / "out"
+        self.home.mkdir()
+        self.cache_dir.mkdir()
+        self.out_dir.mkdir()
+        self.claude_mcp = self.home / ".claude.json"
+        self.cursor_mcp = self.home / ".cursor" / "mcp.json"
+        self.cline_roots = config.resolve_cline_dirs(env={}, home=str(self.home))
+        for patcher in (
+            mock.patch.object(config, "CACHE_DIR", str(self.cache_dir)),
+            mock.patch.object(config, "CACHE_FILE", str(self.cache_dir / "records.json")),
+            mock.patch.object(config, "OUT_DIR", str(self.out_dir)),
+            mock.patch.object(config, "CLINE_DIRS", self.cline_roots),
+            mock.patch.dict(os.environ, {
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "TOKENS_CLAUDE_MCP_CONFIG": "",
+                "CLAUDE_CONFIG_DIR": "",
+                "TOKENS_CURSOR_MCP_CONFIG": "",
+                "TOKENS_CLINE_DIR": "",
+            }, clear=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _render(self, report, lang="en"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            doctor.print_report(report, lang=lang)
+        return buf.getvalue()
+
+    def _write_json(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def test_budget_unconfigured_configured_and_corrupt_read_only(self):
+        from tokens_cli import budget_cli
+
+        budget_path = Path(budget_cli.budget_config_path(cache_dir=str(self.cache_dir)))
+
+        # 1. Unconfigured — never creates budget-v1.json
+        report = doctor.collect(sources=[])
+        self.assertFalse(budget_path.exists())
+        self.assertEqual(
+            {
+                "configured": False,
+                "invalid": False,
+                "monthly_usd": None,
+                "daily_usd": None,
+                "warn_percent": None,
+            },
+            report["budget"],
+        )
+        en_text = self._render(report, lang="en")
+        zh_text = self._render(report, lang="zh")
+        self.assertIn("Budget: not configured", en_text)
+        self.assertIn("tokens budget set --monthly 50", en_text)
+        self.assertIn("预算：未配置", zh_text)
+        self.assertIn("tokens budget set --monthly 50", zh_text)
+
+        # 2. Configured (monthly + daily)
+        budget_cli.update_budget(monthly_usd=50.0, daily_usd=5.0, cache_dir=str(self.cache_dir))
+        before_bytes = budget_path.read_bytes()
+        report_cfg = doctor.collect(sources=[])
+        self.assertEqual(before_bytes, budget_path.read_bytes())
+        self.assertTrue(report_cfg["budget"]["configured"])
+        self.assertFalse(report_cfg["budget"]["invalid"])
+        self.assertEqual(50.0, report_cfg["budget"]["monthly_usd"])
+        self.assertEqual(5.0, report_cfg["budget"]["daily_usd"])
+        self.assertEqual(80, report_cfg["budget"]["warn_percent"])
+        self.assertIn("Budget: $50.00/mo, $5.00/day", self._render(report_cfg, lang="en"))
+        self.assertIn("预算：$50.00/月，$5.00/天", self._render(report_cfg, lang="zh"))
+
+        # 3. Monthly only and daily only
+        budget_path.unlink()
+        budget_cli.update_budget(monthly_usd=75.0, cache_dir=str(self.cache_dir))
+        self.assertIn("Budget: $75.00/mo", self._render(doctor.collect(sources=[]), lang="en"))
+        self.assertNotIn("/day", self._render(doctor.collect(sources=[]), lang="en"))
+        budget_path.unlink()
+        budget_cli.update_budget(daily_usd=8.5, cache_dir=str(self.cache_dir))
+        self.assertIn("Budget: $8.50/day", self._render(doctor.collect(sources=[]), lang="en"))
+        self.assertNotIn("/mo", self._render(doctor.collect(sources=[]), lang="en"))
+
+        # 4. Corrupt JSON
+        budget_path.write_text("{corrupt", encoding="utf-8")
+        before_corrupt = budget_path.read_bytes()
+        report_bad = doctor.collect(sources=[])
+        self.assertEqual(before_corrupt, budget_path.read_bytes())
+        self.assertFalse(report_bad["budget"]["configured"])
+        self.assertTrue(report_bad["budget"]["invalid"])
+        self.assertIsNone(report_bad["budget"]["monthly_usd"])
+        self.assertIsNone(report_bad["budget"]["daily_usd"])
+        self.assertIn("Budget: invalid config", self._render(report_bad, lang="en"))
+        self.assertIn("预算：配置无效", self._render(report_bad, lang="zh"))
+
+    def test_mcp_integrations_states_precedence_and_secret_isolation(self):
+        # 1. Neither configured
+        report = doctor.collect(sources=[])
+        self.assertEqual({"claude": "not_configured", "cursor": "not_configured"},
+                         report["mcp_integrations"])
+        self.assertIn("MCP server: not configured", self._render(report, lang="en"))
+        self.assertIn("tokens setup mcp-claude", self._render(report, lang="en"))
+        self.assertIn("MCP 服务：未配置", self._render(report, lang="zh"))
+
+        # 2. Claude Code only (with sibling secret server)
+        canary_sibling = "CANARY_SECRET_123"
+        canary_token = "CANARY_SECRET_456"
+        canary_bearer = "CANARY_BEARER_789"
+        self._write_json(self.claude_mcp, {
+            "mcpServers": {
+                "tokens": {"command": "tokens", "args": ["mcp"]},
+                "secret_srv": {
+                    "command": "node",
+                    "args": ["server.js"],
+                    "env": {"API_KEY": canary_sibling},
+                    "headers": {"Authorization": f"Bearer {canary_bearer}"},
+                },
+            }
+        })
+        report_claude = doctor.collect(sources=[])
+        self.assertEqual({"claude": "configured", "cursor": "not_configured"},
+                         report_claude["mcp_integrations"])
+        en_claude = self._render(report_claude, lang="en")
+        zh_claude = self._render(report_claude, lang="zh")
+        self.assertIn("MCP server: configured for Claude Code", en_claude)
+        self.assertIn("tokens setup mcp-cursor", en_claude)
+        self.assertIn("MCP 服务：已配置 Claude Code", zh_claude)
+        self.assertIn("tokens setup mcp-cursor", zh_claude)
+
+        # 3. Both configured (with external Cursor entry first, then managed)
+        self._write_json(self.cursor_mcp, {
+            "mcpServers": {
+                "tokens": {
+                    "command": "custom-tokens",
+                    "args": ["mcp", "--flag"],
+                    "env": {"TOKEN": canary_token},
+                },
+                "other_secret": {"env": {"KEY": canary_sibling}},
+            }
+        })
+        report_ext = doctor.collect(sources=[])
+        self.assertEqual({"claude": "configured", "cursor": "external"},
+                         report_ext["mcp_integrations"])
+        en_ext = self._render(report_ext, lang="en")
+        zh_ext = self._render(report_ext, lang="zh")
+        self.assertIn("Cursor: external", en_ext)
+        self.assertIn("Cursor：外部管理", zh_ext)
+
+        # Strict secret-isolation checks across text (EN/ZH) and JSON!
+        dumped_ext = json.dumps(report_ext, ensure_ascii=False)
+        for canary in (canary_sibling, canary_token, canary_bearer, "secret_srv", "other_secret"):
+            self.assertNotIn(canary, en_claude)
+            self.assertNotIn(canary, zh_claude)
+            self.assertNotIn(canary, en_ext)
+            self.assertNotIn(canary, zh_ext)
+            self.assertNotIn(canary, dumped_ext)
+
+        # Managed Cursor + managed Claude => both configured
+        self._write_json(self.cursor_mcp, {
+            "mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}
+        })
+        report_both = doctor.collect(sources=[])
+        self.assertEqual({"claude": "configured", "cursor": "configured"},
+                         report_both["mcp_integrations"])
+        self.assertIn("MCP server: configured for Claude Code, Cursor",
+                      self._render(report_both, lang="en"))
+        self.assertIn("MCP 服务：已配置 Claude Code、Cursor",
+                      self._render(report_both, lang="zh"))
+
+        # 4. Cursor only
+        self.claude_mcp.unlink()
+        report_cursor = doctor.collect(sources=[])
+        self.assertEqual({"claude": "not_configured", "cursor": "configured"},
+                         report_cursor["mcp_integrations"])
+        self.assertIn("MCP server: configured for Cursor",
+                      self._render(report_cursor, lang="en"))
+        self.assertIn("tokens setup mcp-claude",
+                      self._render(report_cursor, lang="en"))
+        self.assertIn("MCP 服务：已配置 Cursor",
+                      self._render(report_cursor, lang="zh"))
+
+        # 5. Invalid JSON and non-object mcpServers
+        self.claude_mcp.write_text("{broken", encoding="utf-8")
+        self._write_json(self.cursor_mcp, {"mcpServers": []})
+        report_bad = doctor.collect(sources=[])
+        self.assertEqual({"claude": "invalid_json", "cursor": "invalid_json"},
+                         report_bad["mcp_integrations"])
+        self.assertIn("invalid JSON", self._render(report_bad, lang="en"))
+        self.assertIn("JSON 无效", self._render(report_bad, lang="zh"))
+
+        # 6. Env override precedence: TOKENS_CLAUDE_MCP_CONFIG > CLAUDE_CONFIG_DIR > ~/.claude.json
+        cfg_dir = self.root / "claude-cfg"
+        self._write_json(cfg_dir / ".claude.json", {
+            "mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}
+        })
+        override_file = self.root / "override-claude.json"
+        self._write_json(override_file, {
+            "mcpServers": {"tokens": {"command": "other", "args": ["serve"]}}
+        })
+        cursor_override = self.root / "override-cursor.json"
+        self._write_json(cursor_override, {
+            "mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}
+        })
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": str(cfg_dir),
+            "TOKENS_CLAUDE_MCP_CONFIG": "",
+            "TOKENS_CURSOR_MCP_CONFIG": str(cursor_override),
+        }):
+            self.assertEqual({"claude": "configured", "cursor": "configured"},
+                             doctor.mcp_integrations_status())
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": str(cfg_dir),
+            "TOKENS_CLAUDE_MCP_CONFIG": str(override_file),
+            "TOKENS_CURSOR_MCP_CONFIG": str(cursor_override),
+        }):
+            self.assertEqual({"claude": "external", "cursor": "configured"},
+                             doctor.mcp_integrations_status())
+
+    def test_cline_editors_breakdown_multi_editor_and_no_path_leak(self):
+        # 1. None detected
+        empty_report = doctor.collect(sources=[])
+        cline_empty = empty_report["cline_editors"]
+        self.assertEqual(5, cline_empty["supported_editors"])
+        self.assertEqual(3, cline_empty["supported_extensions"])
+        self.assertEqual(0, cline_empty["detected_roots"])
+        self.assertEqual(0, cline_empty["custom_roots"])
+        self.assertEqual([], cline_empty["detected"])
+        self.assertEqual(
+            ["VS Code", "VS Code Insiders", "Cursor", "Windsurf", "VSCodium"],
+            list(cline_empty["by_editor"]),
+        )
+        self.assertIn("Cline editors: none detected (0/15", self._render(empty_report, lang="en"))
+        self.assertIn("Cline 编辑器：未检测到", self._render(empty_report, lang="zh"))
+
+        # 2. Populate VS Code + Cline, Cursor + Kilo Code, VSCodium + Roo Code
+        def _mk(editor_dir, ext_id):
+            matches = [
+                root for root in self.cline_roots
+                if doctor._classify_cline_root(root) == (
+                    doctor._CLINE_EDITOR_LABELS[editor_dir],
+                    doctor._CLINE_EXTENSION_LABELS[ext_id],
+                )
+            ]
+            self.assertEqual(1, len(matches), (editor_dir, ext_id))
+            Path(matches[0]).mkdir(parents=True, exist_ok=True)
+
+        _mk("Code", "saoudrizwan.claude-dev")
+        _mk("Cursor", "kilocode.kilo-code")
+        _mk("VSCodium", "rooveterinaryinc.roo-cline")
+
+        report = doctor.collect(sources=[])
+        info = report["cline_editors"]
+        self.assertEqual(3, info["detected_roots"])
+        self.assertEqual(0, info["custom_roots"])
+        self.assertEqual(
+            [
+                {"editor": "VS Code", "extension": "Cline"},
+                {"editor": "Cursor", "extension": "Kilo Code"},
+                {"editor": "VSCodium", "extension": "Roo Code"},
+            ],
+            info["detected"],
+        )
+        self.assertEqual(["Cline"], info["by_editor"]["VS Code"])
+        self.assertEqual([], info["by_editor"]["VS Code Insiders"])
+        self.assertEqual(["Kilo Code"], info["by_editor"]["Cursor"])
+        self.assertEqual([], info["by_editor"]["Windsurf"])
+        self.assertEqual(["Roo Code"], info["by_editor"]["VSCodium"])
+
+        # JSON payload of cline_editors never contains raw home paths.
+        self.assertNotIn(str(self.home), json.dumps(info, ensure_ascii=False))
+        en_text = self._render(report, lang="en")
+        zh_text = self._render(report, lang="zh")
+        self.assertIn("Cline editors: VS Code (Cline), Cursor (Kilo Code), VSCodium (Roo Code) (3/15 roots)", en_text)
+        self.assertIn("Cline 编辑器：VS Code（Cline），Cursor（Kilo Code），VSCodium（Roo Code）（3/15 个目录）", zh_text)
+
+        # 3. Custom TOKENS_CLINE_DIR counts without leaking raw path
+        custom_dir = self.root / "secret-custom-cline-dir"
+        custom_dir.mkdir()
+        with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": str(custom_dir)}):
+            custom_info = doctor.cline_editors_status()
+        self.assertEqual(1, custom_info["detected_roots"])
+        self.assertEqual(1, custom_info["custom_roots"])
+        self.assertEqual([], custom_info["detected"])
+        self.assertNotIn("secret-custom-cline-dir", json.dumps(custom_info, ensure_ascii=False))
+
+    def test_doctor_zero_network_guard_and_json_contract_keys(self):
+        import urllib.request
+
+        with mock.patch.object(
+            urllib.request, "urlopen",
+            side_effect=AssertionError("tokens doctor must never access the network"),
+        ), mock.patch("tokens_cli.cli.source_registry.resolve", return_value=([], [], [], False)), \
+                mock.patch("tokens_cli.cli.readers.read_all", return_value=[]):
+            report = doctor.collect(sources=[])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["doctor", "--json"])
+        self.assertEqual(0, rc)
+        payload = json.loads(buf.getvalue())
+        for key in ("budget", "mcp_integrations", "cline_editors"):
+            self.assertIn(key, report)
+            self.assertIn(key, payload)
+
+
 if __name__ == "__main__":
     unittest.main()

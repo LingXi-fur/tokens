@@ -11,6 +11,8 @@ be priced, so the doctor report and the cost ledger can never disagree about
 what is unpriced.  It never sees message bodies: only source, model, date and
 token totals leave the reader.
 """
+from __future__ import annotations
+
 import json
 import os
 import shutil
@@ -24,11 +26,14 @@ from decimal import Decimal
 from . import (
     alerts,
     aggregate,
+    budget_cli,
+    cline_usage,
     config,
     outcomes,
     pricing_catalog,
     quota,
     readers,
+    setup_cli,
     sources as source_registry,
 )
 
@@ -256,6 +261,310 @@ def pricing_catalog_status():
     }
 
 
+_BUDGET_STATUS_TEXT = {
+    "en": {
+        "label": "Budget",
+        "not_configured": "not configured (run `tokens budget set --monthly 50`)",
+        "invalid": "invalid config (fix or run `tokens budget clear`)",
+        "monthly": "${amount:,.2f}/mo",
+        "daily": "${amount:,.2f}/day",
+        "sep": ", ",
+        "colon": ": ",
+    },
+    "zh": {
+        "label": "预算",
+        "not_configured": "未配置（可运行 `tokens budget set --monthly 50` 设置）",
+        "invalid": "配置无效（请修复或运行 `tokens budget clear` 重置）",
+        "monthly": "${amount:,.2f}/月",
+        "daily": "${amount:,.2f}/天",
+        "sep": "，",
+        "colon": "：",
+    },
+}
+
+
+def budget_status():
+    """Read-only summary of local ``budget-v1.json`` (zero network, never writes)."""
+    path = budget_cli.budget_config_path(cache_dir=config.CACHE_DIR)
+    if not os.path.lexists(path):
+        return {
+            "configured": False,
+            "invalid": False,
+            "monthly_usd": None,
+            "daily_usd": None,
+            "warn_percent": None,
+        }
+    cfg = budget_cli.load_budget(cache_dir=config.CACHE_DIR)
+    if cfg is None:
+        return {
+            "configured": False,
+            "invalid": True,
+            "monthly_usd": None,
+            "daily_usd": None,
+            "warn_percent": None,
+        }
+    return {
+        "configured": True,
+        "invalid": False,
+        "monthly_usd": cfg["monthly_usd"],
+        "daily_usd": cfg["daily_usd"],
+        "warn_percent": cfg["warn_percent"],
+    }
+
+
+def _format_budget_line(state, lang="en"):
+    text = _BUDGET_STATUS_TEXT.get(lang, _BUDGET_STATUS_TEXT["en"])
+    if state.get("invalid"):
+        return f"{text['label']}{text['colon']}{text['invalid']}"
+    if not state.get("configured"):
+        return f"{text['label']}{text['colon']}{text['not_configured']}"
+    parts = []
+    if state.get("monthly_usd") is not None:
+        parts.append(text["monthly"].format(amount=float(state["monthly_usd"])))
+    if state.get("daily_usd") is not None:
+        parts.append(text["daily"].format(amount=float(state["daily_usd"])))
+    return f"{text['label']}{text['colon']}{text['sep'].join(parts)}"
+
+
+_MCP_STATUS_TEXT = {
+    "en": {
+        "label": "MCP server",
+        "clients": {"claude": "Claude Code", "cursor": "Cursor"},
+        "setups": {"claude": "tokens setup mcp-claude", "cursor": "tokens setup mcp-cursor"},
+        "states": {
+            "configured": "configured",
+            "external": "external",
+            "not_configured": "not configured",
+            "invalid_json": "invalid JSON",
+        },
+        "configured_both": "configured for Claude Code, Cursor",
+        "configured_one": "configured for {client} (run `{setup}` for {other})",
+        "configured_one_issue": "configured for {client} ({other}: {other_state})",
+        "none_clean": "not configured — run `tokens setup mcp-claude` or `tokens setup mcp-cursor`",
+        "none_issues": "{details} — run `tokens setup mcp-claude` or `tokens setup mcp-cursor`",
+        "sep": "; ",
+        "colon": ": ",
+    },
+    "zh": {
+        "label": "MCP 服务",
+        "clients": {"claude": "Claude Code", "cursor": "Cursor"},
+        "setups": {"claude": "tokens setup mcp-claude", "cursor": "tokens setup mcp-cursor"},
+        "states": {
+            "configured": "已配置",
+            "external": "外部管理",
+            "not_configured": "未配置",
+            "invalid_json": "JSON 无效",
+        },
+        "configured_both": "已配置 Claude Code、Cursor",
+        "configured_one": "已配置 {client}（{other} 可运行 `{setup}`）",
+        "configured_one_issue": "已配置 {client}（{other}：{other_state}）",
+        "none_clean": "未配置 — 可运行 `tokens setup mcp-claude` 或 `tokens setup mcp-cursor`",
+        "none_issues": "{details} — 可运行 `tokens setup mcp-claude` 或 `tokens setup mcp-cursor`",
+        "sep": "；",
+        "colon": "：",
+    },
+}
+
+
+def _mcp_client_status(path):
+    """Inspect a client MCP config read-only; return status enum only (zero secrets)."""
+    exists, data, _mode, err_state, _err_detail = setup_cli._read_json_file(path)
+    if not exists:
+        return "not_configured"
+    if err_state is not None:
+        return "invalid_json"
+    if "mcpServers" not in data:
+        return "not_configured"
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return "invalid_json"
+    if setup_cli.MCP_SERVER_NAME not in servers:
+        return "not_configured"
+    entry = servers.get(setup_cli.MCP_SERVER_NAME)
+    return "configured" if setup_cli.is_tokens_managed_mcp_entry(entry) else "external"
+
+
+def mcp_integrations_status():
+    """Read-only MCP server registration status for Claude Code and Cursor.
+
+    Never returns sibling server names, commands, env vars, headers, tokens, or
+    config file paths.
+    """
+    return {
+        "claude": _mcp_client_status(setup_cli.claude_mcp_config_path()),
+        "cursor": _mcp_client_status(setup_cli.cursor_mcp_config_path()),
+    }
+
+
+def _format_mcp_line(state, lang="en"):
+    text = _MCP_STATUS_TEXT.get(lang, _MCP_STATUS_TEXT["en"])
+    claude = state.get("claude", "not_configured")
+    cursor = state.get("cursor", "not_configured")
+    if claude == "configured" and cursor == "configured":
+        body = text["configured_both"]
+    elif claude == "configured":
+        if cursor == "not_configured":
+            body = text["configured_one"].format(
+                client=text["clients"]["claude"],
+                other=text["clients"]["cursor"],
+                setup=text["setups"]["cursor"],
+            )
+        else:
+            body = text["configured_one_issue"].format(
+                client=text["clients"]["claude"],
+                other=text["clients"]["cursor"],
+                other_state=text["states"].get(cursor, cursor),
+            )
+    elif cursor == "configured":
+        if claude == "not_configured":
+            body = text["configured_one"].format(
+                client=text["clients"]["cursor"],
+                other=text["clients"]["claude"],
+                setup=text["setups"]["claude"],
+            )
+        else:
+            body = text["configured_one_issue"].format(
+                client=text["clients"]["cursor"],
+                other=text["clients"]["claude"],
+                other_state=text["states"].get(claude, claude),
+            )
+    elif claude == "not_configured" and cursor == "not_configured":
+        body = text["none_clean"]
+    else:
+        details = text["sep"].join(
+            f"{text['clients'][name]}{text['colon']}{text['states'].get(val, val)}"
+            for name, val in (("claude", claude), ("cursor", cursor))
+            if val != "not_configured"
+        )
+        body = text["none_issues"].format(details=details)
+    return f"{text['label']}{text['colon']}{body}"
+
+
+_CLINE_EDITOR_LABELS = {
+    "Code": "VS Code",
+    "Code - Insiders": "VS Code Insiders",
+    "Cursor": "Cursor",
+    "Windsurf": "Windsurf",
+    "VSCodium": "VSCodium",
+}
+
+_CLINE_EXTENSION_LABELS = {
+    "saoudrizwan.claude-dev": "Cline",
+    "rooveterinaryinc.roo-cline": "Roo Code",
+    "kilocode.kilo-code": "Kilo Code",
+}
+
+_CLINE_EDITOR_LOOKUP = {k.lower(): _CLINE_EDITOR_LABELS[k] for k in config.CLINE_EDITOR_DIRS}
+_CLINE_EXTENSION_LOOKUP = {k.lower(): _CLINE_EXTENSION_LABELS[k] for k in config.CLINE_EXTENSION_IDS}
+
+_CLINE_EDITORS_TEXT = {
+    "en": {
+        "label": "Cline editors",
+        "none": "none detected ({detected}/{total} across {editors} editors × {exts} extensions)",
+        "custom_only": "{custom} custom root(s) detected",
+        "custom_extra": "+{custom} custom",
+        "summary": "{items} ({detected}/{total} roots)",
+        "summary_custom": "{items} ({detected} roots)",
+        "pair": "{editor} ({exts})",
+        "sep": ", ",
+        "ext_sep": ", ",
+        "colon": ": ",
+    },
+    "zh": {
+        "label": "Cline 编辑器",
+        "none": "未检测到（支持 {editors} 款编辑器 × {exts} 款扩展，{detected}/{total}）",
+        "custom_only": "检测到 {custom} 个自定义目录",
+        "custom_extra": "另 {custom} 个自定义目录",
+        "summary": "{items}（{detected}/{total} 个目录）",
+        "summary_custom": "{items}（共 {detected} 个目录）",
+        "pair": "{editor}（{exts}）",
+        "sep": "，",
+        "ext_sep": "、",
+        "colon": "：",
+    },
+}
+
+
+def _classify_cline_root(path):
+    """Return ``(editor_label, extension_label)`` for a standard globalStorage root."""
+    normalized = path.replace("\\", "/").rstrip("/")
+    parts = [part for part in normalized.split("/") if part]
+    if len(parts) < 5 or parts[-1].lower() != "tasks":
+        return None
+    ext_label = _CLINE_EXTENSION_LOOKUP.get(parts[-2].lower())
+    if ext_label is None:
+        return None
+    if parts[-3].lower() != "globalstorage" or parts[-4].lower() != "user":
+        return None
+    editor_label = _CLINE_EDITOR_LOOKUP.get(parts[-5].lower())
+    if editor_label is None:
+        return None
+    return editor_label, ext_label
+
+
+def cline_editors_status():
+    """Read-only breakdown of existing Cline-family editor/extension task roots.
+
+    Returns counts and canonical editor/extension labels only — never raw paths.
+    """
+    by_editor = {_CLINE_EDITOR_LABELS[key]: [] for key in config.CLINE_EDITOR_DIRS}
+    detected = []
+    seen_pairs = set()
+    detected_roots = 0
+    custom_roots = 0
+    for root in cline_usage._get_roots():
+        if not os.path.isdir(root):
+            continue
+        detected_roots += 1
+        match = _classify_cline_root(root)
+        if match is None:
+            custom_roots += 1
+            continue
+        if match in seen_pairs:
+            continue
+        seen_pairs.add(match)
+        editor_label, ext_label = match
+        by_editor[editor_label].append(ext_label)
+        detected.append({"editor": editor_label, "extension": ext_label})
+    return {
+        "supported_editors": len(config.CLINE_EDITOR_DIRS),
+        "supported_extensions": len(config.CLINE_EXTENSION_IDS),
+        "detected_roots": detected_roots,
+        "custom_roots": custom_roots,
+        "detected": detected,
+        "by_editor": by_editor,
+    }
+
+
+def _format_cline_editors_line(state, lang="en"):
+    text = _CLINE_EDITORS_TEXT.get(lang, _CLINE_EDITORS_TEXT["en"])
+    editors_count = int(state.get("supported_editors") or len(config.CLINE_EDITOR_DIRS))
+    exts_count = int(state.get("supported_extensions") or len(config.CLINE_EXTENSION_IDS))
+    total_slots = editors_count * exts_count
+    detected_roots = int(state.get("detected_roots") or 0)
+    custom_roots = int(state.get("custom_roots") or 0)
+    by_editor = state.get("by_editor") or {}
+    groups = [
+        text["pair"].format(editor=editor, exts=text["ext_sep"].join(exts))
+        for editor, exts in by_editor.items()
+        if exts
+    ]
+    if not groups and not custom_roots:
+        body = text["none"].format(
+            detected=detected_roots, total=total_slots,
+            editors=editors_count, exts=exts_count,
+        )
+    elif not groups:
+        body = text["custom_only"].format(custom=custom_roots)
+    elif custom_roots:
+        items = text["sep"].join(groups + [text["custom_extra"].format(custom=custom_roots)])
+        body = text["summary_custom"].format(items=items, detected=detected_roots)
+    else:
+        items = text["sep"].join(groups)
+        body = text["summary"].format(items=items, detected=detected_roots, total=total_slots)
+    return f"{text['label']}{text['colon']}{body}"
+
+
 def collect(sources=None):
     selected = list(sources) if sources is not None else list(readers.SOURCES)
     source_rows = []
@@ -292,9 +601,12 @@ def collect(sources=None):
         "cache": config.CACHE_FILE,
         "cache_parent_writable": _parent_writable(config.CACHE_FILE),
         "alerts": alerts.doctor_status(),
+        "budget": budget_status(),
         "pricing_catalog": pricing_catalog_status(),
         "claude_quota_signal": claude_quota_signal(),
         "antigravity_quota_signal": antigravity_quota_signal(),
+        "mcp_integrations": mcp_integrations_status(),
+        "cline_editors": cline_editors_status(),
         "sources": source_rows,
         "discovery": _discovery_rows(),
     }
@@ -1405,6 +1717,10 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
               f"minimum ${alert_state['minimum_usd']:,.2f})")
     else:
         print("  Alerts:   off (set TOKENS_ALERTS=1 to enable)")
+    budget_state = report.get("budget")
+    if budget_state is None:
+        budget_state = budget_status()
+    print("  " + _format_budget_line(budget_state, lang=lang))
     catalog_state = report.get("pricing_catalog") or pricing_catalog_status()
     catalog_text = _CATALOG_STATUS_TEXT.get(lang, _CATALOG_STATUS_TEXT["en"])
     if catalog_state.get("cached"):
@@ -1414,6 +1730,10 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         ))
     else:
         print("  " + catalog_text["missing"])
+    mcp_state = report.get("mcp_integrations")
+    if mcp_state is None:
+        mcp_state = mcp_integrations_status()
+    print("  " + _format_mcp_line(mcp_state, lang=lang))
     signal = report.get("claude_quota_signal") or claude_quota_signal()
     signal_text = _CLAUDE_QUOTA_TEXT.get(lang, _CLAUDE_QUOTA_TEXT["en"])
     signal_state = signal.get("state")
@@ -1455,12 +1775,19 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         if row["source"] == "codex":
             support = "available" if row["decompressor_available"] else "unavailable"
             print(f"            {row['compressed_files']} compressed archives; zstd {support}")
+    cline_state = report.get("cline_editors")
+    printed_cline_editors = False
     print("  Source discovery:")
     for row in report.get("discovery", []):
         state = "found" if row["exists"] else "not found"
         if row["exists"] and not row["readable"]:
             state = "unreadable"
         print(f"    {row['label']:<12} {state:<9} {row['root']} ({row['files']} candidates)")
+        if row.get("source") == "cline" and cline_state is not None:
+            print("      " + _format_cline_editors_line(cline_state, lang=lang))
+            printed_cline_editors = True
+    if cline_state is not None and not printed_cline_editors:
+        print("    " + _format_cline_editors_line(cline_state, lang=lang))
     if coverage is not None:
         print_pricing_coverage(coverage, lang=lang)
     if attribution is not None:
