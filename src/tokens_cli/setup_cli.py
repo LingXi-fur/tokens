@@ -3692,7 +3692,7 @@ def _status_claude_settings_path():
             os.path.dirname(config_mod.CLAUDE_PROJECTS),
             "settings.json",
         )
-    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if cfg_dir:
         return os.path.join(os.path.expanduser(cfg_dir), "settings.json")
     return os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
