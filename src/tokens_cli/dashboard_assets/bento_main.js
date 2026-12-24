@@ -3929,18 +3929,18 @@
         ok: en ? 'Copied Liquid Glass heatmap CLI' : '已复制液态玻璃热力图命令',
       },
       {
-        cmd: 'tokens card --theme dark --output card.svg',
-        label: en ? 'Copy SVG summary card CLI' : '复制 SVG 摘要卡片命令',
+        cmd: 'tokens card --skin glass --output card.svg',
+        label: en ? 'Copy Liquid Glass card CLI' : '复制液态玻璃卡片命令',
         hint: 'Card',
-        keywords: 'copy cli card svg summary share dark 卡片 摘要 命令 复制',
-        ok: en ? 'Copied SVG card CLI' : '已复制 SVG 卡片命令',
+        keywords: 'copy cli card svg glass skin summary share 液态玻璃 卡片 摘要 命令 复制',
+        ok: en ? 'Copied Liquid Glass card CLI' : '已复制液态玻璃卡片命令',
       },
       {
-        cmd: 'tokens service status',
-        label: en ? 'Copy service status check CLI' : '复制服务状态检查命令',
+        cmd: 'tokens setup status',
+        label: en ? 'Copy setup status check CLI' : '复制本机集成状态检查命令',
         hint: 'CLI',
-        keywords: 'copy cli service status check health setup integration 服务 状态 集成 检查 命令 复制',
-        ok: en ? 'Copied service status CLI' : '已复制服务状态命令',
+        keywords: 'copy cli setup status list check health integration 本机 集成 状态 检查 命令 复制',
+        ok: en ? 'Copied setup status CLI' : '已复制集成状态命令',
       },
     ];
     cliSnippets.forEach(s => {

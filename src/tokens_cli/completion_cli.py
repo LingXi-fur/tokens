@@ -154,7 +154,8 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--warn-pct": ("Budget warning threshold percentage (1-100)", True, None),
     "--warn": ("Ephemeral budget warning threshold percentage (1-100)", True, None),
     "--fail-on": ("Budget check failure policy (over or warn)", True, "fail_on"),
-    "--sort": ("Ranking metric (cost, tokens, or calls)", True, "sort"),
+    "--sort": ("Ranking metric (cost, tokens, calls, delta, or name)", True, "sort"),
+    "--top": ("Maximum number of top candidate rows (1-50)", True, None),
     "--allow-unconfigured": ("Exit 0 when no budget limits are configured", False, None),
     "--env": ("Environment variable KEY=VALUE for service", True, None),
     "--version": ("Show program version and exit", False, None),
@@ -189,7 +190,11 @@ COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "badge": {"period": ("day", "week", "month", "all")},
     "wrapped": {"period": ("week", "month", "year", "all"), "format": ("term", "md", "svg", "json")},
     "audit": {"period": ("day", "week", "month")},
-    "compare": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
+    "compare": {
+        "period": ("day", "week", "month", "all"),
+        "format": ("term", "md", "json"),
+        "sort": ("cost", "delta", "name"),
+    },
     "heatmap": {"theme": ("auto", "light", "dark", "glass")},
     "projects": {"period": ("day", "week", "month", "all"), "format": ("term", "md", "json")},
     "line": {"format": ()},
@@ -268,7 +273,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "audit": ("--period", "--lang", "--json", "--source", "--timezone", "--anonymize", "--demo", "--help"),
     "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--help"),
     "compare": (
-        "--period", "--models", "--source", "--format", "--demo",
+        "--period", "--models", "--source", "--format", "--sort", "--top", "--demo",
         "--lang", "--timezone", "--no-cache", "--help",
     ),
     "heatmap": (
@@ -387,6 +392,7 @@ def generate_bash() -> str:
     budget_format_list = " ".join(COMMAND_FLAG_CHOICES["budget"]["format"])
     fail_on_list = " ".join(DEFAULT_CHOICES["fail_on"])
     sort_list = " ".join(DEFAULT_CHOICES["sort"])
+    compare_sort_list = " ".join(COMMAND_FLAG_CHOICES["compare"]["sort"])
     projects_format_list = " ".join(COMMAND_FLAG_CHOICES["projects"]["format"])
     metric_list = " ".join(DEFAULT_CHOICES["metric"])
     style_list = " ".join(DEFAULT_CHOICES["style"])
@@ -478,7 +484,11 @@ _tokens_completions() {{
             return
             ;;
         --sort)
-            COMPREPLY=( $(compgen -W "{sort_list}" -- "$cur") )
+            if [ "$cmd" = "compare" ]; then
+                COMPREPLY=( $(compgen -W "{compare_sort_list}" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "{sort_list}" -- "$cur") )
+            fi
             return
             ;;
         --theme)

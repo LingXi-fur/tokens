@@ -892,10 +892,10 @@ class LiquidGlassUiTests(unittest.TestCase):
                 (
                     ("README heatmap CLI", "tokens heatmap --weeks 20 --theme auto --output heatmap.svg", "Copied heatmap CLI"),
                     ("Liquid Glass heatmap CLI", "tokens heatmap --weeks 20 --theme glass --output heatmap-glass.svg", "Copied Liquid Glass heatmap CLI"),
-                    ("SVG summary card CLI", "tokens card --theme dark --output card.svg", "Copied SVG card CLI"),
-                    ("service status check CLI", "tokens service status", "Copied service status CLI"),
+                    ("Liquid Glass card CLI", "tokens card --skin glass --output card.svg", "Copied Liquid Glass card CLI"),
+                    ("setup status check CLI", "tokens setup status", "Copied setup status CLI"),
                 ),
-                "Run: tokens service status",
+                "Run: tokens setup status",
             ),
             (
                 self.html_zh,
@@ -908,10 +908,10 @@ class LiquidGlassUiTests(unittest.TestCase):
                 (
                     ("README 热力图命令", "tokens heatmap --weeks 20 --theme auto --output heatmap.svg", "已复制热力图命令"),
                     ("液态玻璃热力图命令", "tokens heatmap --weeks 20 --theme glass --output heatmap-glass.svg", "已复制液态玻璃热力图命令"),
-                    ("SVG 摘要卡片命令", "tokens card --theme dark --output card.svg", "已复制 SVG 卡片命令"),
-                    ("服务状态检查命令", "tokens service status", "已复制服务状态命令"),
+                    ("液态玻璃卡片命令", "tokens card --skin glass --output card.svg", "已复制液态玻璃卡片命令"),
+                    ("本机集成状态检查命令", "tokens setup status", "已复制集成状态命令"),
                 ),
-                "请运行：tokens service status",
+                "请运行：tokens setup status",
             ),
         )
         for (
