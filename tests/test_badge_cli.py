@@ -31,7 +31,14 @@ def _parse_svg(svg_text):
     return root
 
 
-def _assert_safe_svg(testcase, svg_text, *, expected_rx=None, expected_palette=None):
+def _assert_safe_svg(
+    testcase,
+    svg_text,
+    *,
+    expected_rx=None,
+    expected_palette=None,
+    expect_auto=None,
+):
     root = _parse_svg(svg_text)
     testcase.assertEqual("img", root.attrib.get("role"))
     testcase.assertTrue(root.attrib.get("aria-label"))
@@ -39,9 +46,16 @@ def _assert_safe_svg(testcase, svg_text, *, expected_rx=None, expected_palette=N
     testcase.assertIsNotNone(title)
     testcase.assertEqual(root.attrib.get("aria-label"), title.text)
 
-    # Zero scripts, images, foreignObjects, or external URLs.
-    for forbidden in ("script", "image", "foreignObject"):
-        testcase.assertIsNone(root.find(f".//{SVG_NS}{forbidden}"))
+    # Zero scripts, images, foreignObjects, gradients, filters, or external URLs.
+    for forbidden in (
+        "script",
+        "image",
+        "foreignObject",
+        "linearGradient",
+        "radialGradient",
+        "filter",
+    ):
+        testcase.assertIsNone(root.find(f".//{SVG_NS}{forbidden}"), f"forbidden tag: {forbidden}")
     without_xmlns = svg_text.replace('xmlns="http://www.w3.org/2000/svg"', "")
     testcase.assertNotIn("http://", without_xmlns)
     testcase.assertNotIn("https://", without_xmlns)
@@ -54,6 +68,17 @@ def _assert_safe_svg(testcase, svg_text, *, expected_rx=None, expected_palette=N
     if expected_palette is not None:
         testcase.assertIn(expected_palette["label_bg"], svg_text.lower())
         testcase.assertIn(expected_palette["value_bg"], svg_text.lower())
+
+    if expect_auto is True:
+        style_el = root.find(f"{SVG_NS}style")
+        testcase.assertIsNotNone(style_el)
+        css = style_el.text or ""
+        testcase.assertIn("@media (prefers-color-scheme: dark)", css)
+        testcase.assertIn("--lbg:", css)
+        testcase.assertIn("var(--lbg)", css)
+    elif expect_auto is False:
+        testcase.assertNotIn("@media (prefers-color-scheme: dark)", svg_text)
+        testcase.assertIsNone(root.find(f"{SVG_NS}style"))
     return root
 
 
@@ -174,12 +199,27 @@ class BadgeCliTests(unittest.TestCase):
                                 ])
                             self.assertEqual(0, rc, err)
                             self.assertEqual("", err)
-                            _assert_safe_svg(
+                            palette = None
+                            if theme != "auto":
+                                palette = (
+                                    badge_cli.GLASS_PALETTES[theme]
+                                    if style == "glass"
+                                    else badge_cli.PALETTES[theme]
+                                )
+                            root = _assert_safe_svg(
                                 self,
                                 out,
                                 expected_rx=badge_cli.STYLE_RX[style],
-                                expected_palette=badge_cli.PALETTES[theme],
+                                expected_palette=palette,
+                                expect_auto=(theme == "auto"),
                             )
+                            if style == "glass":
+                                lines = root.findall(f".//{SVG_NS}line")
+                                self.assertGreaterEqual(len(lines), 3)
+                                self.assertTrue(
+                                    any(ln.attrib.get("stroke-linecap") == "round" for ln in lines)
+                                )
+                                self.assertIn("tabular-nums", out)
 
     def test_demo_deterministic_and_localized(self):
         rc1, out1, err1 = self._run(["badge", "--demo", "--metric", "tokens", "--period", "month"])
@@ -524,21 +564,108 @@ class BadgeCliTests(unittest.TestCase):
                 self.assertEqual(1, len(lines), err)
                 self.assertTrue(lines[0].startswith("参数错误："), err)
 
+        # Confirm invalid --style and --theme messages list glass and auto.
+        for lang_args in ([], ["--lang", "zh"]):
+            rc_s, _out_s, err_s = self._run(["badge", "--style", "neon"] + lang_args)
+            rc_t, _out_t, err_t = self._run(["badge", "--theme", "rainbow"] + lang_args)
+            self.assertEqual((2, 2), (rc_s, rc_t))
+            self.assertIn("glass", err_s)
+            self.assertIn("auto", err_t)
+
+    def test_glass_style_and_auto_theme_contracts(self):
+        # Byte-for-byte backward compatibility for default flat + dark.
+        expected_default = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="127" height="20" '
+            'viewBox="0 0 127 20" role="img" aria-label="AI tokens: 124.8M">'
+            '<title>AI tokens: 124.8M</title>'
+            '<clipPath id="r"><rect width="127" height="20" rx="4" fill="#fff"/></clipPath>'
+            '<g clip-path="url(#r)"><rect width="70" height="20" fill="#1c1c1e"/>'
+            '<rect x="70" width="57" height="20" fill="#0a84ff"/></g>'
+            '<rect x="0.25" y="0.25" width="126.50" height="19.50" rx="4" '
+            'fill="none" stroke="#3a3a3c" stroke-width="0.5"/>'
+            '<g text-anchor="middle" font-family="Verdana, Geneva, &quot;DejaVu Sans&quot;, '
+            '&quot;PingFang SC&quot;, &quot;Hiragino Sans GB&quot;, &quot;Microsoft YaHei&quot;, '
+            'sans-serif" font-size="11" font-weight="500">'
+            '<text x="35.0" y="14" fill="#f5f5f7">AI tokens</text>'
+            '<text x="98.5" y="14" fill="#ffffff">124.8M</text></g></svg>\n'
+        )
+        rc_def, out_def, err_def = self._run(["badge", "--demo"])
+        self.assertEqual(0, rc_def, err_def)
+        self.assertEqual(expected_default, out_def)
+
+        # Glass + explicit dark/light contain direct palette colors, zero @media.
+        for theme in ("dark", "light"):
+            svg, w, h = badge_cli.render_svg("AI tokens", "124.8M", style="glass", theme=theme)
+            self.assertEqual((127, 20), (w, h))
+            root = _assert_safe_svg(
+                self,
+                svg,
+                expected_rx=10,
+                expected_palette=badge_cli.GLASS_PALETTES[theme],
+                expect_auto=False,
+            )
+            spec_lines = [
+                ln for ln in root.findall(f".//{SVG_NS}line")
+                if ln.attrib.get("stroke-linecap") == "round"
+            ]
+            self.assertEqual(2, len(spec_lines))
+            self.assertIn("tabular-nums", svg)
+
+        # Auto theme across all 3 styles embeds both light and dark palettes.
+        for style in badge_cli.VALID_STYLES:
+            with self.subTest(style=style):
+                svg, _w, _h = badge_cli.render_svg("AI tokens", "124.8M", style=style, theme="auto")
+                _assert_safe_svg(
+                    self,
+                    svg,
+                    expected_rx=badge_cli.STYLE_RX[style],
+                    expect_auto=True,
+                )
+                palettes = badge_cli.GLASS_PALETTES if style == "glass" else badge_cli.PALETTES
+                for mode in ("light", "dark"):
+                    self.assertIn(palettes[mode]["label_bg"], svg.lower())
+                    self.assertIn(palettes[mode]["value_bg"], svg.lower())
+
+        # Narrowest possible glass badge stays geometrically valid.
+        narrow_svg, narrow_w, _h = badge_cli.render_svg("a", "1", style="glass", theme="auto")
+        narrow_root = _assert_safe_svg(self, narrow_svg, expected_rx=10, expect_auto=True)
+        self.assertGreaterEqual(narrow_w, badge_cli.MIN_SEGMENT_WIDTH * 2)
+        for ln in narrow_root.findall(f".//{SVG_NS}line"):
+            if ln.attrib.get("stroke-linecap") == "round":
+                self.assertLess(float(ln.attrib["x1"]), float(ln.attrib["x2"]))
+
+        # JSON contract preserves exact keys/types with style=glass, theme=auto.
+        contract = json.loads(JSON_CONTRACT_PATH.read_text(encoding="utf-8"))
+        rc_j, out_j, err_j = self._run([
+            "badge", "--demo", "--style", "glass", "--theme", "auto", "--json",
+        ])
+        self.assertEqual(0, rc_j, err_j)
+        payload = json.loads(out_j)
+        self.assertEqual(set(contract.keys()), set(payload.keys()))
+        self.assertEqual("glass", payload["style"])
+        self.assertEqual("auto", payload["theme"])
+        self.assertNotIn("<svg", out_j)
+
     def test_help_en_and_zh(self):
         rc_en, out_en, err_en = self._run(["badge", "--help"])
         self.assertEqual(0, rc_en, err_en)
         self.assertIn("--metric", out_en)
         self.assertIn("--demo", out_en)
+        self.assertIn("glass", out_en)
+        self.assertIn("auto", out_en)
 
         rc_zh, out_zh, err_zh = self._run(["badge", "--help", "--lang", "zh"])
         self.assertEqual(0, rc_zh, err_zh)
         self.assertIn("示例", out_zh)
         self.assertIn("徽章", out_zh)
+        self.assertIn("glass", out_zh)
+        self.assertIn("auto", out_zh)
 
     def test_cp1252_zh_output_help_and_error(self):
         # Default Windows pipe (no PYTHONIOENCODING) switches to UTF-8 so ZH text works.
         cases = [
             (["tokens", "badge", "--demo", "--lang", "zh", "--metric", "streak"], 0, "18 天", ""),
+            (["tokens", "badge", "--demo", "--lang", "zh", "--metric", "streak", "--style", "glass", "--theme", "auto"], 0, "18 天", ""),
             (["tokens", "badge", "--demo", "--lang", "zh", "--metric", "streak", "--json"], 0, "连续编码", ""),
             (["tokens", "badge", "--lang", "zh", "--help"], 0, "示例", ""),
             (["tokens", "badge", "--metric", "bogus", "--lang", "zh"], 2, "", "参数错误："),
@@ -603,6 +730,24 @@ class BadgeCliTests(unittest.TestCase):
                 proc.stdout,
                 expected_rx=10,
                 expected_palette=badge_cli.PALETTES["light"],
+            )
+
+
+            proc_glass = subprocess.run(
+                [sys.executable, "-m", "tokens_cli", "badge", "--demo", "--style", "glass", "--theme", "auto"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(0, proc_glass.returncode, proc_glass.stderr)
+            self.assertEqual("", proc_glass.stderr)
+            _assert_safe_svg(
+                self,
+                proc_glass.stdout,
+                expected_rx=10,
+                expect_auto=True,
             )
 
 

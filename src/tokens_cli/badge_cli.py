@@ -32,8 +32,8 @@ from . import config, lang as lang_module
 BADGE_SCHEMA = 1
 VALID_METRICS = ("tokens", "cost", "cache", "streak")
 VALID_PERIODS = ("day", "week", "month", "all")
-VALID_STYLES = ("flat", "pill")
-VALID_THEMES = ("dark", "light")
+VALID_STYLES = ("flat", "pill", "glass")
+VALID_THEMES = ("dark", "light", "auto")
 
 PERIOD_DAYS: Dict[str, Optional[int]] = {
     "day": 1,
@@ -46,6 +46,7 @@ BADGE_HEIGHT = 20
 STYLE_RX = {
     "flat": 4,
     "pill": 10,
+    "glass": 10,
 }
 FONT_SIZE = 11
 SEGMENT_PAD_X = 8
@@ -69,6 +70,39 @@ PALETTES = {
         "value_bg": "#007aff",
         "value_text": "#ffffff",
         "border": "#d1d1d6",
+    },
+}
+
+GLASS_PALETTES = {
+    "dark": {
+        "label_bg": "#1c2026",
+        "label_text": "#e8ecf1",
+        "value_bg": "#233042",
+        "value_text": "#d8eaff",
+        "bg_opacity": "0.88",
+        "border": "#ffffff",
+        "border_opacity": "0.18",
+        "divider": "#ffffff",
+        "divider_opacity": "0.14",
+        "specular": "#ffffff",
+        "specular_opacity": "0.24",
+        "rim": "#000000",
+        "rim_opacity": "0.28",
+    },
+    "light": {
+        "label_bg": "#f3f5f8",
+        "label_text": "#1c222a",
+        "value_bg": "#e4ecf6",
+        "value_text": "#0f4c81",
+        "bg_opacity": "0.90",
+        "border": "#1d232b",
+        "border_opacity": "0.16",
+        "divider": "#1d232b",
+        "divider_opacity": "0.10",
+        "specular": "#ffffff",
+        "specular_opacity": "0.88",
+        "rim": "#1d232b",
+        "rim_opacity": "0.06",
     },
 }
 
@@ -141,8 +175,8 @@ _TEXT = {
         ),
         "help_metric": "metric to show: tokens (default), cost, cache, or streak",
         "help_period": "window for tokens/cost/cache: day, week, month (default), or all",
-        "help_style": "badge shape: flat (default, rx=4) or pill (rx=10)",
-        "help_theme": "color palette: dark (default) or light",
+        "help_style": "badge shape: flat (default, rx=4), pill (rx=10), or glass (liquid glass capsule, rx=10)",
+        "help_theme": "color palette: dark (default), light, or auto (adapts to light/dark preference)",
         "help_label": "custom left-side label text (XML-escaped)",
         "help_source": "limit to a tool source (repeatable)",
         "help_demo": "use deterministic sample values without reading local logs",
@@ -154,13 +188,13 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens badge --demo --output badge.svg\n"
-            "  tokens badge --metric cost --period month --style pill --theme light\n"
+            "  tokens badge --metric cost --period month --style glass --theme auto\n"
             "  tokens badge --metric streak --lang zh --json"
         ),
         "err_invalid_metric": "invalid value for --metric: {value}; choose from tokens, cost, cache, streak",
         "err_invalid_period": "invalid value for --period: {value}; choose from day, week, month, all",
-        "err_invalid_style": "invalid value for --style: {value}; choose from flat, pill",
-        "err_invalid_theme": "invalid value for --theme: {value}; choose from dark, light",
+        "err_invalid_style": "invalid value for --style: {value}; choose from flat, pill, glass",
+        "err_invalid_theme": "invalid value for --theme: {value}; choose from dark, light, auto",
         "err_invalid_label": "invalid value for --label: must be non-empty without control characters",
         "err_invalid_output": "invalid value for --output: {value}; must be a valid path without control characters",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
@@ -182,8 +216,8 @@ _TEXT = {
         ),
         "help_metric": "展示指标：tokens（默认）、cost、cache 或 streak",
         "help_period": "tokens/cost/cache 统计窗口：day、week、month（默认）或 all",
-        "help_style": "徽章形状：flat（默认，rx=4）或 pill（rx=10）",
-        "help_theme": "配色主题：dark（默认）或 light",
+        "help_style": "徽章形状：flat（默认，rx=4）、pill（rx=10）或 glass（液态玻璃胶囊，rx=10）",
+        "help_theme": "配色主题：dark（默认）、light 或 auto（自动跟随浅色/深色模式）",
         "help_label": "自定义左侧标签文案（自动进行 XML 转义）",
         "help_source": "仅统计指定工具来源（可重复）",
         "help_demo": "使用确定性示例数值，不读取本机日志",
@@ -195,13 +229,13 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens badge --demo --output badge.svg\n"
-            "  tokens badge --metric cost --period month --style pill --theme light\n"
+            "  tokens badge --metric cost --period month --style glass --theme auto\n"
             "  tokens badge --metric streak --lang zh --json"
         ),
         "err_invalid_metric": "--metric 的值 {value} 无效；可选值：tokens、cost、cache、streak",
         "err_invalid_period": "--period 的值 {value} 无效；可选值：day、week、month、all",
-        "err_invalid_style": "--style 的值 {value} 无效；可选值：flat、pill",
-        "err_invalid_theme": "--theme 的值 {value} 无效；可选值：dark、light",
+        "err_invalid_style": "--style 的值 {value} 无效；可选值：flat、pill、glass",
+        "err_invalid_theme": "--theme 的值 {value} 无效；可选值：dark、light、auto",
         "err_invalid_label": "--label 的值无效；不能为空且不能包含控制字符",
         "err_invalid_output": "--output 的值 {value} 无效；必须是不含控制字符的有效路径",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
@@ -397,6 +431,52 @@ def badge_dimensions(label: str, value: str) -> Tuple[int, int, int, int]:
     return label_w, value_w, label_w + value_w, BADGE_HEIGHT
 
 
+def _auto_css_block(style: str) -> str:
+    """Build inline CSS custom-property rules for ``--theme auto``."""
+    if style == "glass":
+        lt = GLASS_PALETTES["light"]
+        dk = GLASS_PALETTES["dark"]
+        return (
+            f":root{{--lbg:{lt['label_bg']};--ltx:{lt['label_text']};"
+            f"--vbg:{lt['value_bg']};--vtx:{lt['value_text']};"
+            f"--bg-o:{lt['bg_opacity']};"
+            f"--bdr:{lt['border']};--bdr-o:{lt['border_opacity']};"
+            f"--div:{lt['divider']};--div-o:{lt['divider_opacity']};"
+            f"--spec:{lt['specular']};--spec-o:{lt['specular_opacity']};"
+            f"--rim:{lt['rim']};--rim-o:{lt['rim_opacity']}}}"
+            f"@media (prefers-color-scheme: dark){{:root{{"
+            f"--lbg:{dk['label_bg']};--ltx:{dk['label_text']};"
+            f"--vbg:{dk['value_bg']};--vtx:{dk['value_text']};"
+            f"--bg-o:{dk['bg_opacity']};"
+            f"--bdr:{dk['border']};--bdr-o:{dk['border_opacity']};"
+            f"--div:{dk['divider']};--div-o:{dk['divider_opacity']};"
+            f"--spec:{dk['specular']};--spec-o:{dk['specular_opacity']};"
+            f"--rim:{dk['rim']};--rim-o:{dk['rim_opacity']}}}}}"
+            ".lbg{fill:var(--lbg);fill-opacity:var(--bg-o)}"
+            ".vbg{fill:var(--vbg);fill-opacity:var(--bg-o)}"
+            ".ltx{fill:var(--ltx)}"
+            ".vtx{fill:var(--vtx)}"
+            ".bdr{stroke:var(--bdr);stroke-opacity:var(--bdr-o)}"
+            ".div{stroke:var(--div);stroke-opacity:var(--div-o)}"
+            ".spec{stroke:var(--spec);stroke-opacity:var(--spec-o)}"
+            ".rim{stroke:var(--rim);stroke-opacity:var(--rim-o)}"
+        )
+    lt = PALETTES["light"]
+    dk = PALETTES["dark"]
+    return (
+        f":root{{--lbg:{lt['label_bg']};--ltx:{lt['label_text']};"
+        f"--vbg:{lt['value_bg']};--vtx:{lt['value_text']};--bdr:{lt['border']}}}"
+        f"@media (prefers-color-scheme: dark){{:root{{"
+        f"--lbg:{dk['label_bg']};--ltx:{dk['label_text']};"
+        f"--vbg:{dk['value_bg']};--vtx:{dk['value_text']};--bdr:{dk['border']}}}}}"
+        ".lbg{fill:var(--lbg)}"
+        ".vbg{fill:var(--vbg)}"
+        ".ltx{fill:var(--ltx)}"
+        ".vtx{fill:var(--vtx)}"
+        ".bdr{stroke:var(--bdr)}"
+    )
+
+
 def render_svg(
     label: str,
     value: str,
@@ -407,10 +487,9 @@ def render_svg(
     """Render a standalone Shields.io-style SVG badge. Returns ``(svg, width, height)``."""
     if style not in STYLE_RX:
         raise ValueError(f"invalid style: {style!r}")
-    if theme not in PALETTES:
+    if theme not in VALID_THEMES:
         raise ValueError(f"invalid theme: {theme!r}")
 
-    palette = PALETTES[theme]
     rx = STYLE_RX[style]
     label_w, value_w, total_w, height = badge_dimensions(label, value)
 
@@ -419,7 +498,111 @@ def render_svg(
     aria = _xml_esc(f"{label}: {value}")
     label_x = label_w / 2.0
     value_x = label_w + value_w / 2.0
+    style_tag = f"<style>{_auto_css_block(style)}</style>" if theme == "auto" else ""
 
+    if style == "glass":
+        clip_id = f"rg-{label_w}-{value_w}"
+        rim_x1 = min(float(rx), max(1.0, total_w / 2.0 - 1.0))
+        rim_x2 = total_w - rim_x1
+        bot_x1 = min(float(rx), max(1.0, total_w / 2.0 - 1.0))
+        bot_x2 = total_w - bot_x1
+        if theme == "auto":
+            label_rect = f'<rect class="lbg" width="{label_w}" height="{height}"/>'
+            value_rect = f'<rect class="vbg" x="{label_w}" width="{value_w}" height="{height}"/>'
+            divider = (
+                f'<line class="div" x1="{label_w}" y1="3.5" x2="{label_w}" y2="{height - 3.5:.1f}" '
+                f'stroke-width="0.65"/>'
+            )
+            specular = (
+                f'<line class="spec" x1="{rim_x1:.1f}" y1="1.05" x2="{rim_x2:.1f}" y2="1.05" '
+                f'stroke-width="0.6" stroke-linecap="round"/>'
+            )
+            bottom_rim = (
+                f'<line class="rim" x1="{bot_x1:.1f}" y1="{height - 1.05:.2f}" '
+                f'x2="{bot_x2:.1f}" y2="{height - 1.05:.2f}" '
+                f'stroke-width="0.5" stroke-linecap="round"/>'
+            )
+            border = (
+                f'<rect class="bdr" x="0.375" y="0.375" width="{total_w - 0.75:.2f}" '
+                f'height="{height - 0.75:.2f}" rx="{rx - 0.375:.3f}" fill="none" stroke-width="0.75"/>'
+            )
+            label_txt = f'<text class="ltx" x="{label_x:.1f}" y="14">{esc_label}</text>'
+            value_txt = f'<text class="vtx" x="{value_x:.1f}" y="14">{esc_value}</text>'
+        else:
+            gp = GLASS_PALETTES[theme]
+            label_rect = (
+                f'<rect width="{label_w}" height="{height}" '
+                f'fill="{gp["label_bg"]}" fill-opacity="{gp["bg_opacity"]}"/>'
+            )
+            value_rect = (
+                f'<rect x="{label_w}" width="{value_w}" height="{height}" '
+                f'fill="{gp["value_bg"]}" fill-opacity="{gp["bg_opacity"]}"/>'
+            )
+            divider = (
+                f'<line x1="{label_w}" y1="3.5" x2="{label_w}" y2="{height - 3.5:.1f}" '
+                f'stroke="{gp["divider"]}" stroke-opacity="{gp["divider_opacity"]}" stroke-width="0.65"/>'
+            )
+            specular = (
+                f'<line x1="{rim_x1:.1f}" y1="1.05" x2="{rim_x2:.1f}" y2="1.05" '
+                f'stroke="{gp["specular"]}" stroke-opacity="{gp["specular_opacity"]}" '
+                f'stroke-width="0.6" stroke-linecap="round"/>'
+            )
+            bottom_rim = (
+                f'<line x1="{bot_x1:.1f}" y1="{height - 1.05:.2f}" '
+                f'x2="{bot_x2:.1f}" y2="{height - 1.05:.2f}" '
+                f'stroke="{gp["rim"]}" stroke-opacity="{gp["rim_opacity"]}" '
+                f'stroke-width="0.5" stroke-linecap="round"/>'
+            )
+            border = (
+                f'<rect x="0.375" y="0.375" width="{total_w - 0.75:.2f}" '
+                f'height="{height - 0.75:.2f}" rx="{rx - 0.375:.3f}" fill="none" '
+                f'stroke="{gp["border"]}" stroke-opacity="{gp["border_opacity"]}" stroke-width="0.75"/>'
+            )
+            label_txt = f'<text x="{label_x:.1f}" y="14" fill="{gp["label_text"]}">{esc_label}</text>'
+            value_txt = f'<text x="{value_x:.1f}" y="14" fill="{gp["value_text"]}">{esc_value}</text>'
+
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{height}" '
+            f'viewBox="0 0 {total_w} {height}" role="img" aria-label="{aria}">'
+            f'<title>{aria}</title>'
+            f'{style_tag}'
+            f'<clipPath id="{clip_id}"><rect width="{total_w}" height="{height}" rx="{rx}" fill="#fff"/></clipPath>'
+            f'<g clip-path="url(#{clip_id})">'
+            f'{label_rect}{value_rect}{divider}'
+            f'</g>'
+            f'{border}{specular}{bottom_rim}'
+            f'<g text-anchor="middle" font-family="{_xml_esc(FONT_STACK)}" '
+            f'font-size="{FONT_SIZE}" font-weight="500" style="font-variant-numeric:tabular-nums">'
+            f'{label_txt}{value_txt}'
+            f'</g>'
+            f'</svg>\n'
+        )
+        return svg, total_w, height
+
+    if theme == "auto":
+        clip_id = f"ra-{rx}-{label_w}-{value_w}"
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{height}" '
+            f'viewBox="0 0 {total_w} {height}" role="img" aria-label="{aria}">'
+            f'<title>{aria}</title>'
+            f'{style_tag}'
+            f'<clipPath id="{clip_id}"><rect width="{total_w}" height="{height}" rx="{rx}" fill="#fff"/></clipPath>'
+            f'<g clip-path="url(#{clip_id})">'
+            f'<rect class="lbg" width="{label_w}" height="{height}"/>'
+            f'<rect class="vbg" x="{label_w}" width="{value_w}" height="{height}"/>'
+            f'</g>'
+            f'<rect class="bdr" x="0.25" y="0.25" width="{total_w - 0.5:.2f}" height="{height - 0.5:.2f}" '
+            f'rx="{rx}" fill="none" stroke-width="0.5"/>'
+            f'<g text-anchor="middle" font-family="{_xml_esc(FONT_STACK)}" '
+            f'font-size="{FONT_SIZE}" font-weight="500">'
+            f'<text class="ltx" x="{label_x:.1f}" y="14">{esc_label}</text>'
+            f'<text class="vtx" x="{value_x:.1f}" y="14">{esc_value}</text>'
+            f'</g>'
+            f'</svg>\n'
+        )
+        return svg, total_w, height
+
+    palette = PALETTES[theme]
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{height}" '
         f'viewBox="0 0 {total_w} {height}" role="img" aria-label="{aria}">'

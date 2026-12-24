@@ -2338,14 +2338,20 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 /* 4. 3-Skin Holographic 3D Tilt Preview for Bento Share Card */
 .bento-share-head-controls{flex-wrap:wrap;justify-content:flex-end}
 .bento-share-preview-stage{
-  perspective:900px;width:100%;
+  perspective:900px;width:100%;display:flex;justify-content:center;
 }
 .bento-share-preview{
-  position:relative;border-radius:18px;overflow:hidden;
+  position:relative;width:100%;border-radius:18px;overflow:hidden;
   transform:rotateX(var(--tilt-x,0deg)) rotateY(var(--tilt-y,0deg));
   transform-style:preserve-3d;
   transition:transform 260ms cubic-bezier(.22,1,.36,1),box-shadow 260ms ease;
   will-change:transform;
+}
+.bento-share-preview[data-aspect="square"]{
+  width:min(100%,460px,54vh);
+}
+.bento-share-preview[data-aspect="square"] canvas{
+  aspect-ratio:1 / 1;
 }
 .bento-share-preview.is-tilting{transition:box-shadow 180ms ease}
 .bento-share-preview[data-skin="glass"]{
@@ -2367,7 +2373,8 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 :root[data-theme="light"] .bento-share-sheen{mix-blend-mode:soft-light}
 .bento-share-preview[data-skin="ink"] .bento-share-sheen{display:none}
 @media(max-width:640px){
-  .bento-share-head-controls{width:100%;justify-content:space-between}
+  .bento-share-head-controls{width:100%;justify-content:space-between;gap:6px}
+  .bento-share-aspect-seg button,
   .bento-share-skin-seg button{min-height:36px;padding:0 9px;font-size:12px}
 }
 
