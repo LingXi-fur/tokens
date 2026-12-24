@@ -818,6 +818,67 @@ class McpServerUnitTests(unittest.TestCase):
         # Confirm unconfigured snapshot was untouched before set.
         self.assertEqual(set(before.keys()) | {budget_cli.CACHE_NAME}, set(snap_after_set.keys()))
 
+    def test_budget_status_per_tool_parity_and_no_config_path(self):
+        from tokens_cli import budget_cli
+
+        budget_cli.update_budget(
+            monthly_usd=100.0,
+            tool_monthly_usd={"claude": 0.0001, "codex": 50.0},
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        snap = _snapshot_dir(self.cache)
+
+        # Tool call without source filter returns both configured tools.
+        res_all = self._call({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {}},
+        })
+        self._assert_no_leaks(res_all)
+        self.assertFalse(res_all["result"]["isError"])
+        data = res_all["result"]["structuredContent"]
+        self.assertNotIn("config_path", data)
+        self.assertEqual(data["tool_monthly_usd"], {"claude": 0.0001, "codex": 50.0})
+        self.assertEqual([row["source"] for row in data["tool_budgets"]], ["claude", "codex"])
+        claude_row = data["tool_budgets"][0]
+        self.assertEqual(
+            {"source", "limit_usd", "spent_usd", "percent", "warn", "over", "unpriced_tokens"},
+            set(claude_row.keys()),
+        )
+        self.assertTrue(claude_row["over"])
+        self.assertTrue(data["warn"])
+
+        # Tool call with source filter evaluates only that tool's cap.
+        res_codex = self._call({
+            "jsonrpc": "2.0",
+            "id": 54,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {"source": "codex"}},
+        })
+        self._assert_no_leaks(res_codex)
+        codex_data = res_codex["result"]["structuredContent"]
+        self.assertNotIn("config_path", codex_data)
+        self.assertEqual([row["source"] for row in codex_data["tool_budgets"]], ["codex"])
+        self.assertFalse(codex_data["tool_budgets"][0]["over"])
+
+        # Resource tokens://budget/status exposes identical additive keys and strips config_path.
+        res_uri = self._call({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "resources/read",
+            "params": {"uri": "tokens://budget/status"},
+        })
+        self._assert_no_leaks(res_uri)
+        uri_data = json.loads(res_uri["result"]["contents"][0]["text"])
+        self.assertNotIn("config_path", uri_data)
+        self.assertEqual(uri_data["tool_monthly_usd"], {"claude": 0.0001, "codex": 50.0})
+        self.assertEqual([row["source"] for row in uri_data["tool_budgets"]], ["claude", "codex"])
+
+        # Strictly read-only.
+        self.assertEqual(snap, _snapshot_dir(self.cache))
+
     def test_audit_is_private_by_default_and_readonly(self):
         before = _snapshot_dir(self.cache)
         for period in ("day", "week", "month", "bad"):
