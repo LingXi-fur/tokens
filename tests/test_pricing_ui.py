@@ -1410,6 +1410,158 @@ class PricingUiBrowserTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_live_cost_modal_disables_cli_buttons_during_catalog_refresh(self):
+        import os
+        import threading
+        from tokens_cli import live_dashboard
+
+        today = date.today()
+        tz = timezone.utc
+
+        def _rec(src, model, inp, out):
+            return {
+                "source": src,
+                "model": model,
+                "ts": datetime.combine(today, time(10, 0), tzinfo=tz).isoformat(),
+                "date": today.isoformat(),
+                "input": inp,
+                "output": out,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": inp + out,
+                "cwd": "/tmp/demo-refresh-lock",
+                "session": f"sess-{src}-{model}",
+                "billing": {
+                    "v": 1,
+                    "present": {"input": True, "output": True, "cache_read": True, "cache_write": True, "thoughts": False},
+                    "raw": {"input": inp, "output": out, "cache_read": 0, "cache_write": 0, "thoughts": 0},
+                    "parts": [inp, out, 0, 0, 0],
+                    "uncertain": False,
+                    "reasons": [],
+                },
+            }
+
+        records = [
+            _rec("opencode", "refresh-lock-model", 1_000_000, 100_000),
+            _rec("claude", "refresh-lock-override", 500_000, 50_000),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / pricing_overrides.CACHE_NAME
+            pricing_overrides.set_override(
+                "refresh-lock-override",
+                input_rate="1",
+                output_rate="4",
+                cache_dir=tmp,
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path),
+                    pricing_catalog.ENV_OFFLINE: "1",
+                },
+                clear=False,
+            ):
+                dashboard = live_dashboard.LiveDashboard(["opencode", "claude"], use_cache=False)
+                with mock.patch.object(dashboard, "_file_signature", return_value=(("f", 1, 1),)), \
+                        mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=()), \
+                        mock.patch.object(live_dashboard.readers, "read_all", return_value=records):
+                    dashboard.refresh(force=True)
+                dashboard.start = lambda _interval: None
+                dashboard.stop = lambda timeout=None: None
+                server = live_dashboard.LiveDashboardServer(0, dashboard, 300.0)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                host, port = server.server_address
+                base_url = f"http://{host}:{port}/"
+                ctx = self._browser.new_context(viewport={"width": 1280, "height": 900})
+                page = ctx.new_page()
+                page.set_default_timeout(5000)
+                try:
+                    page.goto(base_url, wait_until="domcontentloaded")
+                    page.wait_for_selector("#bento-model-rows .model-item")
+
+                    page.evaluate("openCostEditor()")
+                    page.wait_for_selector("#cost-editor-list .cost-ed-row")
+
+                    row = page.locator("#cost-editor-list .cost-ed-row", has_text="refresh-lock-model").first
+                    free_btn = row.locator("button[data-cost-cli-free]")
+                    save_btn = row.locator("button[data-cost-cli-save]")
+                    ov_row = page.locator("#cost-editor-list .cost-ed-row", has_text="refresh-lock-override").first
+                    rm_btn = ov_row.locator("button[data-cost-cli-remove]")
+
+                    # Initially all CLI buttons are enabled
+                    self.assertFalse(free_btn.is_disabled())
+                    self.assertFalse(save_btn.is_disabled())
+                    self.assertFalse(rm_btn.is_disabled())
+
+                    # Pause the in-flight POST /api/pricing/refresh (mirroring the PR #21 gate pattern)
+                    page.evaluate(
+                        """() => {
+                            const origFetch = window.fetch.bind(window);
+                            let release = null;
+                            const gate = {
+                                paused: false,
+                                release() {
+                                    if (release) {
+                                        const fn = release;
+                                        release = null;
+                                        fn();
+                                    }
+                                },
+                                restore() {
+                                    window.fetch = origFetch;
+                                    delete window.__pricingRefreshGate;
+                                },
+                            };
+                            window.__pricingRefreshGate = gate;
+                            window.fetch = function(input, init) {
+                                const url = typeof input === "string"
+                                    ? input
+                                    : (input && input.url) || String(input);
+                                const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+                                if (method === "POST" && url.includes("/api/pricing/refresh") && !gate.paused) {
+                                    gate.paused = true;
+                                    return new Promise((resolve) => {
+                                        release = resolve;
+                                    }).then(() => origFetch(input, init));
+                                }
+                                return origFetch(input, init);
+                            };
+                        }"""
+                    )
+                    try:
+                        # Trigger catalog refresh while #cost-modal is open
+                        page.evaluate("() => { window.__refreshPromise = window.__pricingUi.fetchCatalog({force: true}); }")
+                        page.wait_for_function(
+                            "() => !!(window.__pricingRefreshGate && window.__pricingRefreshGate.paused)"
+                        )
+                        self.assertTrue(page.evaluate("window.__pricingUi.getState().inFlight"))
+                        self.assertTrue(free_btn.is_disabled())
+                        self.assertTrue(save_btn.is_disabled())
+                        self.assertTrue(rm_btn.is_disabled())
+                    finally:
+                        page.evaluate(
+                            """() => {
+                                const gate = window.__pricingRefreshGate;
+                                if (gate) {
+                                    gate.restore();
+                                    gate.release();
+                                }
+                            }"""
+                        )
+
+                    # Once refresh finishes, row CLI buttons re-enable symmetrically
+                    page.wait_for_function("() => !window.__pricingUi.getState().inFlight")
+                    self.assertFalse(free_btn.is_disabled())
+                    self.assertFalse(save_btn.is_disabled())
+                    self.assertFalse(rm_btn.is_disabled())
+                finally:
+                    ctx.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(5)
+
 
 if __name__ == "__main__":
     unittest.main()
