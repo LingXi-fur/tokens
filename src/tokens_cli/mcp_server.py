@@ -247,7 +247,8 @@ def _tool_definitions():
             "name": "tokens_budget_status",
             "description": (
                 "Return strictly read-only monthly and daily estimated USD spend vs "
-                "configured local budget limits, burn rate, month-end projection, and "
+                "configured local budget limits, burn rate, month-end projection, "
+                "projected cap-hit date, per-source spend attribution, and "
                 "unpriced token counts. Zero network, no file writes, never returns "
                 "local config or cache file paths."
             ),
@@ -1300,7 +1301,8 @@ def _resource_definitions():
             "name": "Budget status",
             "description": (
                 "Current monthly and daily spend targets, estimated spend, burn rate, "
-                "and warning state without any local config file paths."
+                "projected cap-hit date, per-source spend attribution, and warning "
+                "state without any local config file paths."
             ),
             "mimeType": "application/json",
         },
