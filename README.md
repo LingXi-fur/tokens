@@ -5,7 +5,7 @@
 
 **Compare AI coding usage and estimated costs on your machine.**
 
-Track usage, estimated spend, budgets, subscription quotas, and 7-day code outcomes across **7 auto-discovered tools** — Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, **Cline / Roo / Kilo Code** (5 editors), and **Pi**. No sign-up required. Usage logs stay on your machine.
+Track usage, estimated spend, budgets, subscription quotas, and 7-day code outcomes across **8 auto-discovered tools** — Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, **Cline / Roo / Kilo Code** (5 editors), **Pi**, and **Qwen Code**. No sign-up required. Usage logs stay on your machine.
 
 [![Live demo](https://img.shields.io/badge/demo-try%20in%20browser-2f6fd6)](https://lingxi-fur.github.io/tokens/demo/)
 [![CI](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml/badge.svg)](https://github.com/LingXi-fur/tokens/actions/workflows/ci.yml)
@@ -31,7 +31,7 @@ uvx --from ai-cli-tokens tokens serve --open --port 0
 
 First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
 
-**[Stable release v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 Draft Notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md)**: Liquid Glass Phases 1–3 with daily budget waterline, BigInt Model Replay, `pi` 7th source, `tokens heatmap`, `tokens wrapped`, `tokens badge`, `tokens watch`, `tokens audit`, `tokens compare`, `tokens budget check`, `tokens mcp` v3 (8 tools / 5 resources / 3 prompts), and 12 reversible `tokens setup` targets.
+**[Stable release v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 Draft Notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md)**: Liquid Glass Phases 1–3 with daily budget waterline, BigInt Model Replay, `pi` & `qwen` (8 sources), `tokens pricing override` (`--free` + dashboard `Override` badge), `tokens projects`, `tokens heatmap`, `tokens wrapped`, `tokens badge`, `tokens watch`, `tokens audit`, `tokens compare`, `tokens budget check`, `tokens mcp` v3.1 (8 tools / 6 resources / 3 prompts), and 12 reversible `tokens setup` targets.
 
 ## Quickstart
 
@@ -102,14 +102,14 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 
 ## Why `tokens`?
 
-- **Seven AI coding tools in one local view** — Auto-discovers Claude Code, Gemini CLI, Codex, OpenCode, Antigravity, **Cline / Roo / Kilo Code** (15 roots across VS Code, Insiders, Cursor, Windsurf, VSCodium), and **Pi** (`--source auto`), honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `OPENCODE_DB`, `TOKENS_ANTIGRAVITY_DIR`, `TOKENS_CLINE_DIR`, and `PI_CODING_AGENT_DIR`. All readable logs stay on your machine.
+- **Eight AI coding tools in one local view** — Auto-discovers Claude Code, Gemini CLI, Codex, OpenCode, Antigravity, **Cline / Roo / Kilo Code** (15 roots across VS Code, Insiders, Cursor, Windsurf, VSCodium), **Pi**, and **Qwen Code** (`--source auto`), honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `OPENCODE_DB`, `TOKENS_ANTIGRAVITY_DIR`, `TOKENS_CLINE_DIR`, `PI_CODING_AGENT_DIR`, and `TOKENS_QWEN_DIR` / `QWEN_HOME`. All readable logs stay on your machine.
 - **Apple Liquid Glass Bento dashboard + BigInt Model Replay** — Floating glass dock, `⌘K` command palette, luminous Subscription Quota rings for reported windows, **read-only Daily Budget Waterline** & dock budget pill (honestly hidden in demo/anonymized/non-USD views), pure-`BigInt` **"What would another model cost?"** replay (`replay.js`, zero floats/network/storage), optional **Token Mountain**, 3-skin 3D tilt **2× Retina PNG share card** (`Glass`, `Titanium`, `Ink`), and a **Deep Analysis** page with Data Trail, Signal Dock, Exactness Key, credit expiry tracker, and exports.
 - **Shareable, zero-network README visuals** — Generate adaptive contribution heatmaps (`tokens heatmap`), Shields.io-style SVG badges (`tokens badge`), and `term`/`md`/`1200×630 SVG`/`json` period recaps (`tokens wrapped`) with zero prompts, repo names, paths, or session IDs.
-- **Zero-dependency local read-only MCP v3 server (`tokens mcp`)** — Exposes **8 read-only tools** (incl. `tokens_budget_status`, `tokens_period_diff`, `tokens_compare_models`, `tokens_cost_audit`), **5 `tokens://*` Resources**, and **3 bilingual Prompts** over stdio JSON-RPC 2.0 with zero network calls and zero cache writes.
-- **Budgets, CI gates, audits & model simulation** — Set offline spend caps (`tokens budget set`), gate CI/cron (`tokens budget check`, exit `10`/`11`), explain spend shifts (`tokens audit`, `tokens diff`), watch live `/api/line` snapshots (`tokens watch`), and replay exact local token mixes across candidate models (`tokens compare`).
+- **Zero-dependency local read-only MCP v3.1 server (`tokens mcp`)** — Exposes **8 read-only tools** (incl. `tokens_budget_status`, `tokens_period_diff`, `tokens_compare_models`, `tokens_cost_audit`), **6 `tokens://*` Resources** (incl. `tokens://summary/month`), and **3 bilingual Prompts** over stdio JSON-RPC 2.0 with zero network calls and zero cache writes.
+- **Budgets, CI gates, audits, project leaderboards & model simulation** — Set offline spend caps (`tokens budget set`), gate CI/cron (`tokens budget check`, exit `10`/`11`), rank repo spend (`tokens projects`), explain spend shifts (`tokens audit`, `tokens diff`), watch live `/api/line` snapshots (`tokens watch`), and replay exact local token mixes across candidate models (`tokens compare`).
 - **12 reversible integrations (`tokens setup`)** — Safely wire `claude-statusline`, `starship`, `tmux`, `swiftbar`, `raycast`, `sketchybar`, `waybar`, `mcp-claude`, `mcp-cursor`, `mcp-codex`, `mcp-gemini`, and `mcp-windsurf` with `--dry-run`, `--uninstall`, `0600` backups, and conflict guards.
 - **Measure what spend actually produced (`tokens outcomes`)** — Read-only git analysis reports commits, 7-day surviving lines per `$1`, rework tax, and model/tool value comparisons. Optionally joins [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) (`.taskboard/`) for exact `[from, to)` per-task cost.
-- **Optional public price catalogs (`tokens pricing`)** — Built-in official USD reference rates ship with page assets (zero network by default). Run `tokens pricing update` or click **Fetch latest prices** inside `tokens serve` to pull a static catalog with **zero query parameters and zero model names uploaded**. Disable with `TOKENS_OFFLINE=1`.
+- **Offline custom overrides & optional public price catalogs (`tokens pricing`)** — Built-in official USD reference rates ship with page assets (zero network by default). Set local custom or `--free` model rates (`tokens pricing override set <model> --free`, mode `0600`, applied across CLI & dashboard with an `Override` badge), or explicitly run `tokens pricing update` / click **Fetch latest prices** inside `tokens serve` to pull a static catalog with **zero query parameters and zero model names uploaded**. Disable with `TOKENS_OFFLINE=1`.
 
 ## Commands at a glance
 
@@ -119,12 +119,12 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 | `tokens serve --open` / `dashboard` | Live loopback-only Liquid Glass dashboard (`127.0.0.1`, default `300` s) or offline HTML snapshot (`--anonymize`). |
 | `tokens demo --open` / `watch` | Synthetic dashboard preview, or live terminal watcher polling loopback `/api/line` (`--once`, `--demo`). |
 | `tokens heatmap` / `badge` / `wrapped` | Adaptive GitHub README SVG heatmap (`4–52` weeks), Shields.io-style SVG badges, and privacy-safe `term`/`md`/`svg`/`json` recaps. |
-| `tokens card` / `compare` | 1200×630 SVG card (`--theme dark\|light`), or offline model cost simulator replaying exact local workload buckets. |
-| `tokens mcp` | Zero-dependency, read-only, zero-network stdio MCP v3 server (8 tools, 5 `tokens://*` Resources, 3 bilingual Prompts). |
+| `tokens card` / `compare` / `projects` | 1200×630 SVG card, offline model cost simulator, and fast project-basename spend & token leaderboard (`--format term\|md\|json`). |
+| `tokens mcp` | Zero-dependency, read-only, zero-network stdio MCP v3.1 server (8 tools, 6 `tokens://*` Resources, 3 bilingual Prompts). |
 | `tokens budget status \| set \| clear \| check` | Offline monthly/daily USD budgets (`0600`), dashboard waterline, `{budget}` token, and read-only CI gate (`--fail-on warn\|over`, `github-summary`). |
 | `tokens diff` / `audit` | Period-over-period spend & efficiency comparison and change-driver audit (`--period day\|week\|month`, `--json`, `--anonymize`). |
 | `tokens setup <target>` | 12 reversible helpers (`claude-statusline`, `starship`, `tmux`, `swiftbar`, `raycast`, `sketchybar`, `waybar`, `mcp-claude\|cursor\|codex\|gemini\|windsurf`). |
-| `tokens pricing update \| search \| status \| clear` | Manage and offline-search the optional public USD price catalog cache (`pricing-catalog-v1.json`). |
+| `tokens pricing update \| search \| override \| status \| clear` | Manage local custom/`--free` rate overrides (`pricing-overrides-v1.json`) and optional public USD price catalog cache (`pricing-catalog-v1.json`). |
 | `tokens outcomes` / `quota` | Read-only git commits, 7-day surviving lines per `$1`, rework tax, and optional `atb` task cost; unified subscription quota windows. |
 | `tokens line` / `top` / `digest` | Fast status-bar one-liner via `/api/line`, costliest sessions, and ≤30-line Markdown summary. |
 | `tokens export` / `completion` | Multi-format exports (`--format csv\|json\|jsonl\|md`, atomic write) and zero-dependency `bash\|zsh\|fish` completions. |
@@ -143,6 +143,7 @@ Full option lists, relative date aliases, JSON output contracts, and examples li
 | Antigravity | `~/.gemini/antigravity{,-cli}/conversations/*.db` | Inferred | Yes | `input + output + cache read` (thinking inside `output`); read-only; infers repo from file/cwd evidence. |
 | Cline / Roo / Kilo Code | VS Code / Insiders / Cursor / Windsurf / VSCodium `globalStorage/*/tasks/*/ui_messages.json` (15 roots) | No | Yes | `input + output + cache read + cache write`; reads `api_req_started` metadata only (override: `TOKENS_CLINE_DIR`). |
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` (`PI_CODING_AGENT_DIR`) | No | Yes | `input + output + cache read + cache write`; never reads prompts, tool outputs, or `cwd`. |
+| Qwen Code | `~/.qwen/tmp/**/chats/session-*.json`, `usage/token-usage-*.jsonl` (`TOKENS_QWEN_DIR` / `QWEN_HOME`) | No | Yes | Matches Gemini CLI & DashScope/OpenAI usage semantics with cross-format dedup; never reads prompts or `cwd`. |
 
 Non-git project folders for Antigravity can be grouped via `TOKENS_PROJECT_ROOTS`. Exact billing semantics per source are explained in [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html), and repository architecture in [Architecture](https://lingxi-fur.github.io/tokens/architecture.html).
 
