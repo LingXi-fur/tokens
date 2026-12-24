@@ -31,7 +31,7 @@ uvx --from ai-cli-tokens tokens serve --open --port 0
 
 试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
 
-**[稳定发布 v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 发布说明（草案）](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md)**：液态玻璃 Phase 1–3 与每日预算水位线、BigInt 模型费用回放、`pi` 与 `qwen`（8 大来源）、`tokens pricing override`（`--free` 与看板 `本地覆写` 徽标）、`tokens projects`、`tokens heatmap`、`tokens wrapped`、`tokens badge`、`tokens watch`、`tokens audit`、`tokens compare`、`tokens budget check`、`tokens mcp` v3.1（8 工具 / 6 资源 / 3 双语提示模板）与 12 个可逆 `tokens setup` 目标。
+**[稳定发布 v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 发布说明（草案）](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md)**：液态玻璃 Phase 1–3 与每日预算水位线、BigInt 模型费用回放、`pi` 与 `qwen`（8 大来源）、`tokens pricing override`（`--free`、看板 `本地覆写` 徽标与实时单价弹窗一键同步 CLI）、`tokens projects`、`tokens heatmap`、`tokens wrapped`、`tokens badge`、`tokens watch`、`tokens audit`、`tokens compare`、`tokens budget check`、`tokens mcp` v3.2（9 工具 / 7 资源 / 4 双语提示模板）与 12 个可逆 `tokens setup` 目标。
 
 ## 快速开始
 
@@ -105,11 +105,11 @@ tokens badge --metric tokens --period month --output badge.svg
 - **八个 AI 编程工具一站本地查看** — 自动发现 Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、**Cline / Roo / Kilo Code**（覆盖 VS Code、Insiders、Cursor、Windsurf、VSCodium 共 15 个根目录）、**Pi** 与 **Qwen Code**（`--source auto`），尊重 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`、`TOKENS_ANTIGRAVITY_DIR`、`TOKENS_CLINE_DIR`、`PI_CODING_AGENT_DIR` 与 `TOKENS_QWEN_DIR` / `QWEN_HOME`。所有可读日志均留在本机。
 - **Apple 液态玻璃 Bento 看板 + BigInt 模型费用回放** — 底部浮动玻璃坞、`⌘K` 命令面板、发光套餐额度环、**只读每日预算水位线**与坞内预算胶囊（`demo` / `anonymize` / 非 USD 下诚实隐藏）、纯 `BigInt` **「换个模型，费用会变多少？」**回放（`replay.js`，零浮点/联网/存储）、可选「Token 山境」、三材质 3D 倾斜 **2× Retina PNG 分享卡**（液态玻璃 / 钛金属 / 极简墨），以及收拢数据寻迹、额度到期追踪与导出的**深度分析**页。
 - **可公开分享的零联网 README 视觉产物** — 生成自适应贡献热力图（`tokens heatmap`）、Shields.io 风格 SVG 徽章（`tokens badge`）与 `term`/`md`/`1200×630 SVG`/`json` 周期回顾（`tokens wrapped`），不含提示词、仓库名、路径或会话 ID。
-- **零依赖本地只读 MCP v3.1 服务器（`tokens mcp`）** — 通过 stdio JSON-RPC 2.0 暴露 **8 个只读工具**（含 `tokens_budget_status`、`tokens_period_diff`、`tokens_compare_models`、`tokens_cost_audit`）、**6 个 `tokens://*` Resources**（含 `tokens://summary/month`）与 **3 个双语 Prompts**，全程零联网、不写缓存。
+- **零依赖本地只读 MCP v3.2 服务器（`tokens mcp`）** — 通过 stdio JSON-RPC 2.0 暴露 **9 个只读工具**（含 `tokens_budget_status`、`tokens_period_diff`、`tokens_compare_models`、`tokens_cost_audit`、`tokens_project_breakdown`）、**7 个 `tokens://*` Resources**（含 `tokens://summary/month`、`tokens://projects/top`）与 **4 个双语 Prompts**，全程零联网、不写缓存。
 - **预算、CI 门禁、项目排行、审计与模型模拟** — 离线设预算上限（`tokens budget set`）、CI / 定时任务门禁（`tokens budget check`，退出码 `10`/`11`）、快速仓库花费排行（`tokens projects`）、定位花费变化（`tokens audit`、`tokens diff`）、终端实时监视 `/api/line`（`tokens watch`），并离线回放真实负载对比候选模型（`tokens compare`）。
 - **12 个可逆生态接入目标（`tokens setup`）** — 安全接入 `claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude`、`mcp-cursor`、`mcp-codex`、`mcp-gemini`、`mcp-windsurf`，统一支持 `--dry-run`、`--uninstall`、`0600` 备份与冲突保护。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与模型/工具性价比对比；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算任务成本。
-- **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。
+- **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。
 
 ## 命令一览
 
@@ -120,7 +120,7 @@ tokens badge --metric tokens --period month --output badge.svg
 | `tokens demo --open` / `watch` | 合成数据演示看板，或终端实时监视本机 `/api/line`（`--once`、`--demo`）。 |
 | `tokens heatmap` / `badge` / `wrapped` | 自适应 GitHub README SVG 热力图（`4–52` 周）、Shields.io 风格徽章与隐私安全 `term`/`md`/`svg`/`json` 回顾。 |
 | `tokens card` / `compare` / `projects` | 1200×630 SVG 摘要卡、离线模型成本模拟，以及快速按项目目录名统计花费与 Token 排行榜（`--format term\|md\|json`）。 |
-| `tokens mcp` | 零依赖、只读、零联网 stdio MCP v3.1 服务器（8 工具、6 `tokens://*` 资源、3 双语提示模板）。 |
+| `tokens mcp` | 零依赖、只读、零联网 stdio MCP v3.2 服务器（9 工具、7 `tokens://*` 资源、4 双语提示模板）。 |
 | `tokens budget status \| set \| clear \| check` | 离线月/日预算（`0600`）、看板水位线、`{budget}` 占位符与只读 CI 门禁（`--fail-on warn\|over`、`github-summary`）。 |
 | `tokens diff` / `audit` | 前后等长周期花费与效率对比及变化归因审计（`--period day\|week\|month`、`--json`、`--anonymize`）。 |
 | `tokens setup <target>` | 12 个可逆接入目标（`claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude\|cursor\|codex\|gemini\|windsurf`）。 |
