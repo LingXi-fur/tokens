@@ -1,6 +1,4 @@
-# tokens 0.6.0 发布说明（草案）
-
-> **草案说明：** 目标版本 `v0.6.0`。本文汇总基于 `v0.5.0` 的完整统一里程碑（`#144`–`#175`，共 32 项能力），在 `v0.6.0` 正式打标前仍可能修订。
+# tokens 0.6.0 发布说明
 
 `tokens` 0.6.0 带来 **8 个本地自动发现数据源**（新增 `pi` 与 `qwen`）、**全链路（CLI + 看板 BigInt + 实时单价弹窗一键同步）离线自定义与 `--free` 免费模型定价覆写**、**快速项目花费排行 `tokens projects`**、配备**只读预算水位线**与 **BigInt 模型费用回放**的 **Apple 液态玻璃 Bento 看板**、**适合 GitHub README 的自适应热力图与徽章**、**只读 MCP v3.2 服务**（9 工具 + 7 资源 + 4 双语提示模板）、**12 个可逆生态接入目标**以及 **CI 预算门禁**，全程保持本地零联网扫描。
 
@@ -139,7 +137,6 @@
 - **`#144`–`#175` 无破坏性 CLI 参数变更或缓存版本提升**；`v0.5.0` 的全部 MCP 工具名与 `export --csv`/`--jsonl` 保持向后兼容。
 - **升级后请重启 `tokens serve`**，以启用液态玻璃 Phase 1–3、`replay.js`、每日预算水位线、回环 `POST /api/pricing/overrides` 单价弹窗同步及扩展后的自动发现（`pi`、`qwen` 与 15 个 Cline 家族根目录）。
 - **新增可选环境变量：** `PI_CODING_AGENT_DIR`、`TOKENS_QWEN_DIR`、`QWEN_HOME`、`TOKENS_CLINE_DIR`（覆盖全部 15 个根目录）、`TOKENS_CLAUDE_MCP_CONFIG`、`TOKENS_CURSOR_MCP_CONFIG`、`TOKENS_CODEX_CONFIG`、`TOKENS_GEMINI_SETTINGS`、`TOKENS_WINDSURF_MCP_CONFIG`、`TOKENS_SWIFTBAR_DIR`、`TOKENS_RAYCAST_DIR`、`TOKENS_SKETCHYBAR_DIR`、`TOKENS_WAYBAR_DIR`。
-- **版本号说明：** 预集成阶段 `pyproject.toml` 仍保留 `0.5.0`，待 `v0.6.0` 正式发版时统一更新。
 
 ## 已知限制
 

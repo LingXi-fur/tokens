@@ -1,6 +1,6 @@
 # tokens
 
-Compare token usage and estimated costs across Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, and Cline or Roo Code. The dashboard reads local usage records. You can [try the synthetic demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.
+Compare token usage and estimated costs across 8 auto-discovered local AI coding tools: Claude Code, Codex, Gemini CLI, OpenCode, Antigravity, Cline / Roo / Kilo Code (5 editors), Pi, and Qwen Code. The dashboard reads local usage records on `127.0.0.1` only. You can [try the synthetic demo](https://lingxi-fur.github.io/tokens/demo/) without installing anything.
 
 ## Run once with uv
 
@@ -20,9 +20,11 @@ Use Python 3.9 or later on macOS, Linux or Windows. Stop the local server with C
 
 ## Explore your usage
 
-- Run `tokens diff --period week` to compare this week with the previous one.
-- Check your spending with `tokens budget status` or look up a local rate with `tokens pricing search gemini`.
-- Connect a compatible assistant to `tokens mcp` to query aggregate metrics over standard input and output.
+- Open the **Liquid Glass Bento dashboard** (`tokens serve --open`) with a floating glass dock, `⌘K` command palette, read-only daily budget waterline, BigInt **"What would another model cost?"** replay, and 3-skin 2× Retina PNG share cards.
+- Rank project spend offline (`tokens projects`), compare periods (`tokens diff --period week`, `tokens audit`), watch live loopback snapshots (`tokens watch`), or replay your workload across candidate models (`tokens compare`).
+- Set offline budgets and CI gates (`tokens budget set`, `tokens budget check --fail-on warn`) or manage local custom and `--free` model rates (`tokens pricing override set <model> --free`, also synced one-click inside the live Cost Modal).
+- Generate zero-network GitHub README visuals: `tokens heatmap`, `tokens badge`, and `tokens wrapped`.
+- Wire 12 reversible integrations (`tokens setup claude-statusline|starship|tmux|swiftbar|raycast|sketchybar|waybar|mcp-claude|mcp-cursor|mcp-codex|mcp-gemini|mcp-windsurf`) or connect a compatible assistant to read-only `tokens mcp` (9 tools, 7 `tokens://*` resources, 4 bilingual prompts over stdio).
 
 Prices are estimates. Check unmatched models separately and use your provider’s bill for actual charges. Review any dashboard before sharing it.
 
