@@ -1131,6 +1131,232 @@ class PricingUiBrowserTests(unittest.TestCase):
                 finally:
                     ctx.close()
 
+    def test_live_cost_modal_cli_override_sync_e2e_and_gates(self):
+        import os
+        import threading
+        from tokens_cli import live_dashboard
+
+        today = date.today()
+        tz = timezone.utc
+
+        def _rec(src, model, inp, out, cr=0, cw=0):
+            return {
+                "source": src,
+                "model": model,
+                "ts": datetime.combine(today, time(10, 0), tzinfo=tz).isoformat(),
+                "date": today.isoformat(),
+                "input": inp,
+                "output": out,
+                "cache_read": cr,
+                "cache_write": cw,
+                "total": inp + out + cr + cw,
+                "cwd": "/tmp/demo-live-sync",
+                "session": f"sess-{src}-{model}",
+                "billing": {
+                    "v": 1,
+                    "present": {"input": True, "output": True, "cache_read": True, "cache_write": True, "thoughts": False},
+                    "raw": {"input": inp, "output": out, "cache_read": cr, "cache_write": cw, "thoughts": 0},
+                    "parts": [inp, out, cr, cw, 0],
+                    "uncertain": False,
+                    "reasons": [],
+                },
+            }
+
+        records = [
+            _rec("opencode", "live-free-model", 1_000_000, 0),
+            _rec("claude", "live-custom-model", 1_000_000, 500_000),
+            _rec("opencode", "evil<img src=x onerror=window.__xss=1>", 100_000, 0),
+        ]
+
+        # 1) Live non-anonymized server E2E (EN desktop + ZH 390px mobile)
+        for lang, viewport, lbl_save, lbl_free, lbl_remove, lbl_badge in (
+            ("en", {"width": 1280, "height": 900}, "Save to CLI", "Mark $0 (Free)", "Remove CLI override", "Override"),
+            ("zh", {"width": 390, "height": 844}, "同步到 CLI", "设为免费", "移除 CLI 覆写", "本地覆写"),
+        ):
+            with self.subTest(lang=lang, viewport=viewport):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ov_path = Path(tmp) / pricing_overrides.CACHE_NAME
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path),
+                            pricing_catalog.ENV_OFFLINE: "1",
+                        },
+                        clear=False,
+                    ):
+                        dashboard = live_dashboard.LiveDashboard(["opencode", "claude"], use_cache=False)
+                        with mock.patch.object(dashboard, "_file_signature", return_value=(("f", 1, 1),)), \
+                                mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=()), \
+                                mock.patch.object(live_dashboard.readers, "read_all", return_value=records):
+                            dashboard.refresh(force=True)
+                        # Serve requested language without altering live mode or API handlers
+                        orig_page = dashboard.page
+
+                        def _page(interval, _orig=orig_page, _lang=lang):
+                            with dashboard._lock:
+                                wire = dashboard._wire
+                                live_meta = {
+                                    "enabled": True,
+                                    "interval": interval,
+                                    "poll_interval": 60,
+                                    "has_snapshot": True,
+                                    "refreshing": False,
+                                    "checked_at": dashboard._checked_at,
+                                    "error": None,
+                                    "error_details": None,
+                                    "restored": False,
+                                    "storage_warning": None,
+                                    "scan": None,
+                                    "snapshot": dashboard._snapshot_id,
+                                    "revision": dashboard._revision,
+                                    "etag": f'"live-{dashboard._revision}"',
+                                }
+                            return report_dashboard.render_dashboard(wire, live=live_meta, language=_lang)
+
+                        dashboard.page = _page
+                        dashboard.start = lambda _interval: None
+                        dashboard.stop = lambda timeout=None: None
+                        server = live_dashboard.LiveDashboardServer(0, dashboard, 300.0)
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+                        host, port = server.server_address
+                        base_url = f"http://{host}:{port}/"
+                        ctx = self._browser.new_context(viewport=viewport)
+                        page = ctx.new_page()
+                        page.set_default_timeout(5000)
+                        console_errors = []
+                        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+                        page.on("pageerror", lambda err: console_errors.append(str(err)))
+                        try:
+                            page.goto(base_url, wait_until="domcontentloaded")
+                            page.wait_for_selector("#bento-model-rows .model-item")
+
+                            # Open Cost Modal
+                            page.evaluate("openCostEditor()")
+                            page.wait_for_selector("#cost-editor-list .cost-ed-row")
+
+                            # Click Mark $0 (Free) on live-free-model
+                            free_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-free-model").first
+                            free_btn = free_row.locator("button[data-cost-cli-free]")
+                            self.assertEqual(free_btn.inner_text().strip(), lbl_free)
+                            free_btn.click()
+
+                            page.wait_for_function(
+                                "() => !!(DATA.pricing_catalog && DATA.pricing_catalog.prices && DATA.pricing_catalog.prices['live-free-model'])"
+                            )
+                            self.assertTrue(ov_path.exists())
+                            if os.name == "posix":
+                                self.assertEqual(0o600, os.stat(ov_path).st_mode & 0o777)
+                            saved_free = json.loads(ov_path.read_text(encoding="utf-8"))
+                            self.assertTrue(saved_free["overrides"]["live-free-model"]["free"])
+
+                            # Placeholder shows 0 and Remove CLI override button appears
+                            free_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-free-model").first
+                            self.assertEqual(
+                                free_row.locator('input.cost-rate[data-cost-part="0"]').get_attribute("placeholder"),
+                                "0",
+                            )
+                            self.assertEqual(free_row.locator("button[data-cost-cli-remove]").inner_text().strip(), lbl_remove)
+
+                            # Free model row shows $0.00 + Override badge; Hero stays honestly '—' while other models are unpriced
+                            self.assertEqual(page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), "—")
+                            model_free = page.locator("#bento-model-rows .model-item", has_text="live-free-model").first.inner_text()
+                            self.assertIn("$0.00", model_free)
+                            self.assertIn(lbl_badge, model_free)
+
+                            # Enter custom rates on live-custom-model: 1M * $2 + 0.5M * $10 = $7.00
+                            custom_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-custom-model").first
+                            custom_row.locator('input.cost-rate[data-cost-part="0"]').fill("2")
+                            custom_row.locator('input.cost-rate[data-cost-part="1"]').fill("10")
+                            save_btn = custom_row.locator("button[data-cost-cli-save]")
+                            self.assertEqual(save_btn.inner_text().strip(), lbl_save)
+                            save_btn.click()
+
+                            page.wait_for_function(
+                                "() => !!(DATA.pricing_catalog && DATA.pricing_catalog.prices && DATA.pricing_catalog.prices['live-custom-model'])"
+                            )
+                            saved_custom = json.loads(ov_path.read_text(encoding="utf-8"))
+                            self.assertEqual(saved_custom["overrides"]["live-custom-model"]["input"], 2.0)
+                            self.assertEqual(saved_custom["overrides"]["live-custom-model"]["output"], 10.0)
+                            self.assertEqual(page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), "$7.00")
+                            model_custom = page.locator("#bento-model-rows .model-item", has_text="live-custom-model").first.inner_text()
+                            self.assertIn("$7.00", model_custom)
+                            self.assertIn(lbl_badge, model_custom)
+
+                            # Evil model name with HTML metacharacters must never execute XSS
+                            evil_row = page.locator("#cost-editor-list .cost-ed-row", has_text="evil<img").first
+                            evil_row.locator("button[data-cost-cli-free]").click()
+                            page.wait_for_function(
+                                "() => !!(DATA.pricing_catalog && DATA.pricing_catalog.prices && DATA.pricing_catalog.prices['evil<img src=x onerror=window.__xss=1>'])"
+                            )
+                            self.assertIsNone(page.evaluate("window.__xss ?? null"))
+
+                            # Mobile 390px horizontal overflow check with modal open
+                            overflow = page.evaluate(
+                                "document.documentElement.scrollWidth > document.documentElement.clientWidth + 1"
+                            )
+                            self.assertFalse(overflow, f"horizontal overflow in {lang}/{viewport}")
+
+                            # Remove CLI override for live-custom-model -> reverts live
+                            custom_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-custom-model").first
+                            custom_row.locator("button[data-cost-cli-remove]").click()
+                            page.wait_for_function(
+                                "() => !(DATA.pricing_catalog && DATA.pricing_catalog.prices && DATA.pricing_catalog.prices['live-custom-model'])"
+                            )
+                            after_rm = json.loads(ov_path.read_text(encoding="utf-8"))
+                            self.assertNotIn("live-custom-model", after_rm["overrides"])
+                            self.assertEqual(page.locator("#bento-hero-value .reel-root").get_attribute("aria-label"), "—")
+                            model_custom_after = page.locator("#bento-model-rows .model-item", has_text="live-custom-model").first.inner_text()
+                            self.assertNotIn(lbl_badge, model_custom_after)
+
+                            self.assertEqual(console_errors, [])
+                        finally:
+                            ctx.close()
+                            server.shutdown()
+                            server.server_close()
+                            thread.join(5)
+
+        # 2) Completely ABSENT in offline snapshot, demo snapshot, and anonymized live snapshot
+        payload_raw = dashboard_payload.build_payload(
+            records,
+            sources=["opencode", "claude"],
+            generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
+            session_titles={},
+            include_quota=False,
+        )
+        wire_raw = dashboard_wire.encode_payload(payload_raw)
+        payload_anon = dashboard_payload.build_payload(
+            records,
+            sources=["opencode", "claude"],
+            generated_at=datetime.combine(today, time(12, 0), tzinfo=tz),
+            session_titles={},
+            anonymize=True,
+            include_quota=False,
+        )
+        wire_anon = dashboard_wire.encode_payload(payload_anon)
+        cases = (
+            ("offline", report_dashboard.render_dashboard(wire_raw, live={"enabled": False, "interval": 0}, demo=False, language="en")),
+            ("demo", report_dashboard.render_dashboard(wire_raw, live={"enabled": False, "interval": 0}, demo=True, language="en")),
+            ("anonymize_live", report_dashboard.render_dashboard(wire_anon, live={"enabled": True, "interval": 300}, demo=False, language="en")),
+        )
+        for name, html in cases:
+            with self.subTest(gate=name):
+                ctx = self._browser.new_context(viewport={"width": 1280, "height": 900})
+                page = ctx.new_page()
+                page.set_default_timeout(5000)
+                try:
+                    page.route("**/*", lambda route: route.abort())
+                    page.route("http://127.0.0.1:8768/", lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=html))
+                    page.goto("http://127.0.0.1:8768/", wait_until="domcontentloaded")
+                    page.evaluate("openCostEditor()")
+                    page.wait_for_selector("#cost-editor-list .cost-ed-row")
+                    self.assertEqual(page.locator(".cost-ed-cli-actions").count(), 0, name)
+                    self.assertEqual(page.locator("button[data-cost-cli-save]").count(), 0, name)
+                    self.assertEqual(page.locator("button[data-cost-cli-free]").count(), 0, name)
+                    self.assertEqual(page.locator("button[data-cost-cli-remove]").count(), 0, name)
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
