@@ -51,6 +51,7 @@ _VALUE_FLAGS = frozenset({
     "--limit",
     "--kind",
     "--theme",
+    "--skin",
     "--period",
     "--metric",
     "--style",
@@ -96,6 +97,7 @@ _CLI_TEXT = {
         "req_day": "--day requires digest mode",
         "req_copy": "--copy requires digest mode",
         "req_theme": "--theme requires card mode",
+        "req_skin": "--skin requires card or wrapped mode",
         "req_demo": "--demo requires card mode",
     },
     "zh": {
@@ -133,6 +135,7 @@ _CLI_TEXT = {
         "req_day": "--day 只能用于 digest 模式",
         "req_copy": "--copy 只能用于 digest 模式",
         "req_theme": "--theme 只能用于 card 模式",
+        "req_skin": "--skin 只能用于 card 或 wrapped 模式",
         "req_demo": "--demo 只能用于 card 模式",
     },
 }
@@ -465,6 +468,7 @@ _HELP_TEXT = {
         "jsonl": "with export, write JSON Lines instead of CSV",
         "no_bom": "with export --csv, omit the UTF-8 BOM",
         "theme": "with card, visual theme: dark or light (default: dark)",
+        "skin": "with card, surface finish: classic, glass, titanium, or ink (default: classic)",
         "demo": "with card, use synthetic demo data without reading local AI CLI logs",
         "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}; with export, output format: csv, json, jsonl, or md",
         "format_export": "with export, output format: csv, json, jsonl, or md (default: csv)",
@@ -499,7 +503,7 @@ _HELP_TEXT = {
         "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
-        "ex_card": "Examples:\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
+        "ex_card": "Examples:\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --skin glass --lang zh --output -",
     },
     "zh": {
         "description": "本地优先的 token 用量与花费分析，支持 Claude Code、Gemini CLI、Codex、OpenCode 与 Antigravity。",
@@ -531,6 +535,7 @@ _HELP_TEXT = {
         "jsonl": "与 export 联用：输出 JSON Lines 而不是 CSV",
         "no_bom": "与 export --csv 联用：不写 UTF-8 BOM",
         "theme": "与 card 联用：视觉主题 dark 或 light（默认 dark）",
+        "skin": "与 card 联用：材质皮肤 classic、glass、titanium 或 ink（默认 classic）",
         "demo": "与 card 联用：使用合成演示数据，不读取本机 AI CLI 日志",
         "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}；与 export 联用：输出格式 csv、json、jsonl 或 md",
         "format_export": "与 export 联用：输出格式 csv、json、jsonl 或 md（默认 csv）",
@@ -565,7 +570,7 @@ _HELP_TEXT = {
         "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
-        "ex_card": "示例：\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --lang zh --output -",
+        "ex_card": "示例：\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --skin glass --lang zh --output -",
     },
 }
 
@@ -594,6 +599,7 @@ _OPTION_HELP = (
     ("--jsonl", "jsonl"),
     ("--no-bom", "no_bom"),
     ("--theme", "theme"),
+    ("--skin", "skin"),
     ("--demo", "demo"),
     ("--format", "format"),
     ("--day", "day"),
@@ -629,7 +635,7 @@ _COMMAND_OPTIONS = {
     "export": {"--since", "--until", "--source", "--anonymize", "--output",
                "--kind", "--format", "--csv", "--jsonl", "--no-bom",
                "--timezone", "--lang", "--no-cache"},
-    "card": {"--since", "--until", "--source", "--output", "--theme",
+    "card": {"--since", "--until", "--source", "--output", "--theme", "--skin",
              "--lang", "--demo", "--timezone", "--no-cache"},
 }
 
@@ -688,6 +694,9 @@ def _add_options(parser, lang, allowed, command=None):
         parser.add_argument("--no-bom", action="store_true", help=text("no_bom"))
     if want("--theme"):
         parser.add_argument("--theme", choices=("dark", "light"), default=None, help=text("theme"))
+    if want("--skin"):
+        parser.add_argument("--skin", choices=("classic", "glass", "titanium", "ink"),
+                            default=None, help=text("skin"))
     if want("--demo"):
         parser.add_argument("--demo", action="store_true", help=text("demo"))
     if want("--format"):
@@ -1020,6 +1029,8 @@ def _configure(args, parser):
         _fail(parser, "req_copy")
     if args.theme is not None and args.range != "card":
         _fail(parser, "req_theme")
+    if args.skin is not None and args.range != "card":
+        _fail(parser, "req_skin")
     if args.demo and args.range != "card":
         _fail(parser, "req_demo")
 
