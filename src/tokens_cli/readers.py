@@ -862,6 +862,79 @@ def _cline_billing(usage):
     return _billing_result(present, values, parts, reasons)
 
 
+# pi-coding-agent (pi-mono) session JSONL assistant message.usage:
+# input = usage.input, output = usage.output, cache_read = usage.cacheRead,
+# cache_write = usage.cacheWrite; total = usage.totalTokens (or component sum).
+_PI_BILLING_KEYS = {
+    "input": "input",
+    "output": "output",
+    "cache_read": "cacheRead",
+    "cache_write": "cacheWrite",
+}
+
+
+def _pi_billing(usage):
+    present, values = _field_evidence(usage, _PI_BILLING_KEYS)
+    reasons = []
+    for name in ("input", "output", "cache_read", "cache_write"):
+        if present[name] and values[name] is None:
+            reasons.append("invalid_" + name)
+    parts = None
+    if not reasons:
+        inp = values["input"] if present["input"] else 0
+        outp = values["output"] if present["output"] else 0
+        cache_read = values["cache_read"] if present["cache_read"] else 0
+        cache_write = values["cache_write"] if present["cache_write"] else 0
+        parts = [inp, outp, cache_read, cache_write, 0]
+    return _billing_result(present, values, parts, reasons)
+
+
+# Qwen Code (QwenLM/qwen-code):
+# Canonical Gemini-derived schema where `input` includes `cached`, `thoughts`
+# is billed as its own component, `tool > 0` is unattributed, and `cache_write`
+# is optional (0 when absent). Usage JSONL logs are normalized into this same
+# contract before calling `_qwen_billing` so `_cached_billing_valid` round-trips
+# identically across both session JSON and usage JSONL files.
+_QWEN_BILLING_KEYS = {
+    "input": "input",
+    "output": "output",
+    "cache_read": "cached",
+    "cache_write": "cache_write",
+    "thoughts": "thoughts",
+    "tool": "tool",
+    "total": "total",
+}
+
+
+def _qwen_billing(tokens):
+    present, values = _field_evidence(tokens, _QWEN_BILLING_KEYS)
+    reasons = []
+    blocked = _missing_or_invalid(
+        present, values, ("input", "output", "cache_read", "thoughts", "tool", "total"),
+        reasons)
+    if present["cache_write"] and values["cache_write"] is None:
+        reasons.append("invalid_cache_write")
+        blocked = True
+    parts = None
+    if not blocked:
+        inp = values["input"]
+        outp = values["output"]
+        cached = values["cache_read"]
+        cache_write = values["cache_write"] if present["cache_write"] else 0
+        thoughts = values["thoughts"]
+        tool = values["tool"]
+        total = values["total"]
+        if cached > inp:
+            reasons.append("cache_exceeds_input")
+        if tool > 0:
+            reasons.append("unattributed_tool")
+        if total != inp + outp + thoughts + tool + cache_write:
+            reasons.append("total_mismatch")
+        if not reasons:
+            parts = [inp - cached, outp, cached, cache_write, thoughts]
+    return _billing_result(present, values, parts, reasons)
+
+
 # ---------- Optional CCR model resolution ----------
 # Claude logs may contain request aliases (for example a Claude tier name) or
 # an actual backend name. A local CCR router can resolve aliases for its owner.
@@ -1773,6 +1846,42 @@ def cline_parse(path):
     return cline_parse_state(path)[0]
 
 
+# ---------- pi (pi-coding-agent / pi-mono) ----------
+
+def pi_files():
+    from . import pi_usage
+    return pi_usage.discover()
+
+
+def pi_parse_state(path):
+    from . import pi_usage
+    records, partial = pi_usage.parse_state(path)
+    return ([_sanitize_token_record(record, "pi") for record in records],
+            partial)
+
+
+def pi_parse(path):
+    return pi_parse_state(path)[0]
+
+
+# ---------- qwen (QwenLM/qwen-code) ----------
+
+def qwen_files():
+    from . import qwen_usage
+    return qwen_usage.discover()
+
+
+def qwen_parse_state(path):
+    from . import qwen_usage
+    records, partial = qwen_usage.parse_state(path)
+    return ([_sanitize_token_record(record, "qwen") for record in records],
+            partial)
+
+
+def qwen_parse(path):
+    return qwen_parse_state(path)[0]
+
+
 # ---------- Codex ----------
 
 def codex_files():
@@ -2427,6 +2536,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
     out = []
     retained = 0
     codex_seen = {}
+    qwen_session_keys = set()
     changed = False
 
     if use_cache and cache.get("_v") != CACHE_VERSION:
@@ -2596,6 +2706,10 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             recs, partial = antigravity_parse_state(path)
                         elif src == "cline" and parse_fn is cline_parse:
                             recs, partial = cline_parse_state(path)
+                        elif src == "pi" and parse_fn is pi_parse:
+                            recs, partial = pi_parse_state(path)
+                        elif src == "qwen" and parse_fn is qwen_parse:
+                            recs, partial = qwen_parse_state(path)
                         else:
                             recs = parse_fn(path)
                             if src == "claude":
@@ -2659,6 +2773,20 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             codex_seen[token] = record
                         selected.append(record)
                     recs = selected
+                if src == "qwen":
+                    if os.fspath(path).lower().endswith(".jsonl"):
+                        recs = [
+                            record for record in recs
+                            if (record.get("session"), record.get("ts"),
+                                record.get("model"), record.get("total"))
+                            not in qwen_session_keys
+                        ]
+                    else:
+                        for record in recs:
+                            qwen_session_keys.add((
+                                record.get("session"), record.get("ts"),
+                                record.get("model"), record.get("total"),
+                            ))
                 retained = _extend_records(out, recs, retained, record_sizes)
                 if memo_round is not None and not disk_warm:
                     if src == "claude" and not warm and memo_proof != [True]:

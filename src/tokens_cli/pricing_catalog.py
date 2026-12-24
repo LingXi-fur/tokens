@@ -107,6 +107,24 @@ _PRICING_TEXT = {
         "search_unit": "USD per 1M tokens ({shown}/{total} matches for {query!r})",
         "search_more": "... showing {shown} of {total} matches (use --limit N to show more)",
         "search_hint_update": "Hint: local pricing catalog not cached yet; run `tokens pricing update` to include LiteLLM/OpenRouter rates.",
+        "ov_set_ok": "Saved pricing override for {model} ({summary}) to {path}",
+        "ov_set_free": "free ($0 / 1M)",
+        "ov_set_rates": "in={inp} out={out} cache_r={cr} cache_w={cw} USD/1M",
+        "ov_list_empty": "No custom pricing overrides configured.",
+        "ov_list_header": "Custom pricing overrides ({count}, USD per 1M tokens):",
+        "ov_list_path": "  File: {path}",
+        "ov_list_corrupt": "Warning: override file could not be read and was ignored ({warning}).",
+        "ov_removed": "Removed pricing override for {model}.",
+        "ov_remove_missing": "No pricing override found for {model}.",
+        "ov_cleared": "Cleared {count} pricing override(s) and removed {path}.",
+        "ov_clear_missing": "No pricing overrides file to remove ({path}).",
+        "ov_err_model": "invalid model ID: must be 1..160 non-whitespace characters without control characters",
+        "ov_err_rate": "invalid {field} rate: must be a finite number in [0, 100000] with at most 6 decimal places",
+        "ov_err_need_rates": "specify --free or both --input and --output",
+        "ov_err_free_conflict": "--free cannot be combined with non-zero rate flags",
+        "ov_header_type": "mode",
+        "ov_mode_free": "free",
+        "ov_mode_custom": "custom",
     },
     "zh": {
         "offline_disabled": "已设置 TOKENS_OFFLINE=1，已禁止拉取公开价目表。",
@@ -135,6 +153,24 @@ _PRICING_TEXT = {
         "search_unit": "美元 / 百万 token（匹配 {query!r}，显示 {shown}/{total}）",
         "search_more": "... 已显示 {shown}/{total} 条匹配（可用 --limit N 显示更多）",
         "search_hint_update": "提示：本地公开价目表尚未缓存；可运行 `tokens pricing update` 以纳入 LiteLLM / OpenRouter 单价。",
+        "ov_set_ok": "已保存 {model} 的自定义定价（{summary}）：{path}",
+        "ov_set_free": "免费（$0 / 百万 token）",
+        "ov_set_rates": "输入={inp} 输出={out} 缓存读={cr} 缓存写={cw} 美元/百万 token",
+        "ov_list_empty": "尚未配置自定义模型定价覆盖。",
+        "ov_list_header": "自定义模型定价覆盖（共 {count} 项，美元 / 百万 token）：",
+        "ov_list_path": "  文件：{path}",
+        "ov_list_corrupt": "警告：覆盖文件无法读取，已安全忽略（{warning}）。",
+        "ov_removed": "已移除 {model} 的自定义定价覆盖。",
+        "ov_remove_missing": "未找到 {model} 的自定义定价覆盖。",
+        "ov_cleared": "已清空 {count} 项自定义定价覆盖并删除 {path}。",
+        "ov_clear_missing": "没有需要清理的自定义定价覆盖文件（{path}）。",
+        "ov_err_model": "模型 ID 无效：必须是 1..160 个字符、非纯空白且不含控制字符",
+        "ov_err_rate": "{field} 单价无效：必须是 [0, 100000] 内的有限数字，最多 6 位小数",
+        "ov_err_need_rates": "请指定 --free，或同时指定 --input 和 --output",
+        "ov_err_free_conflict": "--free 不能与非零单价参数同时使用",
+        "ov_header_type": "模式",
+        "ov_mode_free": "免费",
+        "ov_mode_custom": "自定义",
     },
 }
 
@@ -184,6 +220,45 @@ _PRICING_HELP = {
             "  tokens pricing clear\n"
             "  tokens pricing clear --json"
         ),
+        "override_help": "manage local custom model pricing overrides (offline)",
+        "override_action_help": "pricing override action",
+        "ov_set_help": "set custom USD/1M rates or mark a model as free",
+        "ov_list_help": "list saved custom model pricing overrides",
+        "ov_remove_help": "remove one custom model pricing override",
+        "ov_clear_help": "remove all custom model pricing overrides",
+        "ov_model_help": "exact model identifier (max 160 chars)",
+        "ov_input_help": "input rate in USD per 1M tokens (0..100000)",
+        "ov_output_help": "output rate in USD per 1M tokens (0..100000)",
+        "ov_cache_read_help": "optional cache read rate in USD per 1M tokens",
+        "ov_cache_write_help": "optional cache write rate in USD per 1M tokens",
+        "ov_free_help": "mark model as free (explicitly sets all rates to 0)",
+        "ov_anonymize_help": "omit local override file path from output",
+        "ex_override": (
+            "Examples:\n"
+            "  tokens pricing override set gemini-4-helium --input 2.5 --output 10\n"
+            "  tokens pricing override set deepseek-v4.1-flash-free --free\n"
+            "  tokens pricing override list --json\n"
+            "  tokens pricing override remove gemini-4-helium\n"
+            "  tokens pricing override clear"
+        ),
+        "ex_ov_set": (
+            "Examples:\n"
+            "  tokens pricing override set gemini-4-helium --input 2.5 --output 10 --cache-read 0.25\n"
+            "  tokens pricing override set deepseek-v4.1-flash-free --free --json"
+        ),
+        "ex_ov_list": (
+            "Examples:\n"
+            "  tokens pricing override list\n"
+            "  tokens pricing override list --json --anonymize"
+        ),
+        "ex_ov_remove": (
+            "Examples:\n"
+            "  tokens pricing override remove gemini-4-helium"
+        ),
+        "ex_ov_clear": (
+            "Examples:\n"
+            "  tokens pricing override clear"
+        ),
     },
     "zh": {
         "description": (
@@ -227,6 +302,45 @@ _PRICING_HELP = {
             "示例：\n"
             "  tokens pricing clear\n"
             "  tokens pricing clear --json"
+        ),
+        "override_help": "管理本地自定义模型定价覆盖（离线）",
+        "override_action_help": "定价覆盖操作",
+        "ov_set_help": "设置自定义美元/百万 token 单价或标记为免费模型",
+        "ov_list_help": "列出已保存的自定义模型定价覆盖",
+        "ov_remove_help": "移除单个自定义模型定价覆盖",
+        "ov_clear_help": "清空全部自定义模型定价覆盖",
+        "ov_model_help": "精确模型标识（最多 160 字符）",
+        "ov_input_help": "输入单价（美元 / 百万 token，0..100000）",
+        "ov_output_help": "输出单价（美元 / 百万 token，0..100000）",
+        "ov_cache_read_help": "可选缓存读单价（美元 / 百万 token）",
+        "ov_cache_write_help": "可选缓存写单价（美元 / 百万 token）",
+        "ov_free_help": "标记为免费模型（显式将所有单价设为 0）",
+        "ov_anonymize_help": "在输出中省略本地覆盖文件路径",
+        "ex_override": (
+            "示例：\n"
+            "  tokens pricing override set gemini-4-helium --input 2.5 --output 10\n"
+            "  tokens pricing override set deepseek-v4.1-flash-free --free\n"
+            "  tokens pricing override list --json\n"
+            "  tokens pricing override remove gemini-4-helium\n"
+            "  tokens pricing override clear"
+        ),
+        "ex_ov_set": (
+            "示例：\n"
+            "  tokens pricing override set gemini-4-helium --input 2.5 --output 10 --cache-read 0.25\n"
+            "  tokens pricing override set deepseek-v4.1-flash-free --free --json"
+        ),
+        "ex_ov_list": (
+            "示例：\n"
+            "  tokens pricing override list\n"
+            "  tokens pricing override list --json --anonymize"
+        ),
+        "ex_ov_remove": (
+            "示例：\n"
+            "  tokens pricing override remove gemini-4-helium"
+        ),
+        "ex_ov_clear": (
+            "示例：\n"
+            "  tokens pricing override clear"
         ),
     },
 }
@@ -938,21 +1052,40 @@ def lookup_catalog_entry(catalog, model_name):
     return _validate_catalog_spec(spec)
 
 
-def filter_catalog_for_models(catalog, model_names, builtin_names=None):
+def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, include_overrides=True):
     """Trim *catalog* down to models present in the report and absent from COST_REFERENCE.
 
-    Returns ``None`` when no valid catalog cache exists; otherwise returns
+    When *include_overrides* is True (default), user overrides from
+    ``pricing-overrides-v1.json`` are also included for any matching report
+    model (tagged ``catalog="user_override"``), taking precedence over both
+    built-in ``COST_REFERENCE`` and cached public catalogs even when no public
+    catalog cache exists yet. Returns ``None`` when neither a valid catalog
+    cache nor any user overrides exist; otherwise returns
     ``{"updated_at": ..., "prices": {...}}``.
     """
-    if not isinstance(catalog, dict):
+    if include_overrides:
+        from . import pricing_overrides
+
+        override_store = pricing_overrides.load_overrides()
+        override_entries = pricing_overrides.to_catalog_entries(override_store)
+    else:
+        override_store = {"updated_at": None, "overrides": {}}
+        override_entries = {}
+    has_catalog = isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict)
+    if not has_catalog and not override_entries:
         return None
-    raw_prices = catalog.get("prices")
-    if not isinstance(raw_prices, dict):
-        return None
+    raw_prices = catalog.get("prices") if has_catalog else {}
     builtin = builtin_reference_names() if builtin_names is None else set(builtin_names)
     matched = {}
     for name in model_names or ():
-        if not isinstance(name, str) or not name or name in builtin:
+        if not isinstance(name, str) or not name:
+            continue
+        if name in override_entries:
+            matched[name] = override_entries[name]
+            continue
+        if not has_catalog:
+            continue
+        if name in builtin:
             continue
         bare = first_party_bare_name(name)
         if bare and bare in builtin and name not in raw_prices:
@@ -960,8 +1093,18 @@ def filter_catalog_for_models(catalog, model_names, builtin_names=None):
         entry = lookup_catalog_entry(catalog, name)
         if entry is not None:
             matched[name] = entry
+    updated_at = (
+        _clean_text(override_store.get("updated_at") or "", 40)
+        if override_entries and not has_catalog
+        else _clean_text(
+            (catalog.get("updated_at") if has_catalog else None)
+            or override_store.get("updated_at")
+            or "",
+            40,
+        )
+    )
     return {
-        "updated_at": _clean_text(catalog.get("updated_at") or "", 40),
+        "updated_at": updated_at,
         "prices": matched,
     }
 
@@ -974,7 +1117,9 @@ def _display_source(entry):
 
 
 def search_catalog(query, *, limit=DEFAULT_SEARCH_LIMIT, cache_dir=None):
-    """Offline case-insensitive substring search across built-in and cached rates."""
+    """Offline case-insensitive substring search across built-in, cached, and overridden rates."""
+    from . import pricing_overrides
+
     if not isinstance(query, str) or not query.strip():
         raise ValueError("empty_query")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -990,8 +1135,11 @@ def search_catalog(query, *, limit=DEFAULT_SEARCH_LIMIT, cache_dir=None):
             entry = _validate_catalog_spec(spec)
             if entry is not None:
                 merged[model] = entry
-    # Built-in official reference rates always win on collision.
+    # Built-in official reference rates win over cached catalogs.
     for model, entry in builtin_reference_entries().items():
+        merged[model] = entry
+    # User overrides take highest precedence.
+    for model, entry in pricing_overrides.to_catalog_entries(cache_dir=cache_dir).items():
         merged[model] = entry
 
     matches = []
@@ -1000,9 +1148,10 @@ def search_catalog(query, *, limit=DEFAULT_SEARCH_LIMIT, cache_dir=None):
         if q_lower in model.lower() or q_lower in vendor.lower():
             source_name = _display_source(entry)
             model_lower = model.lower()
+            source_rank = 0 if source_name == "user_override" else (1 if source_name == "official" else 2)
             sort_key = (
                 0 if model_lower == q_lower else (1 if model_lower.startswith(q_lower) else 2),
-                0 if source_name == "official" else 1,
+                source_rank,
                 model_lower,
             )
             rates = entry["rates"]
@@ -1161,6 +1310,81 @@ def build_parser(lang="en"):
     p_clear.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                          help=text("lang"))
     p_clear.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_override = subparsers.add_parser(
+        "override",
+        help=text("override_help"),
+        description=text("override_help"),
+        epilog=text("ex_override"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_override.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                            help=text("lang"))
+    p_override.add_argument("-h", "--help", action="help", help=text("help"))
+    ov_subparsers = p_override.add_subparsers(
+        dest="override_action", required=True, help=text("override_action_help"),
+    )
+
+    p_ov_set = ov_subparsers.add_parser(
+        "set",
+        help=text("ov_set_help"),
+        description=text("ov_set_help"),
+        epilog=text("ex_ov_set"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ov_set.add_argument("model", help=text("ov_model_help"))
+    p_ov_set.add_argument("--input", dest="input_rate", default=None, help=text("ov_input_help"))
+    p_ov_set.add_argument("--output", dest="output_rate", default=None, help=text("ov_output_help"))
+    p_ov_set.add_argument("--cache-read", dest="cache_read", default=None, help=text("ov_cache_read_help"))
+    p_ov_set.add_argument("--cache-write", dest="cache_write", default=None, help=text("ov_cache_write_help"))
+    p_ov_set.add_argument("--free", action="store_true", help=text("ov_free_help"))
+    p_ov_set.add_argument("--json", action="store_true", help=text("json"))
+    p_ov_set.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                          help=text("lang"))
+    p_ov_set.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_ov_list = ov_subparsers.add_parser(
+        "list",
+        help=text("ov_list_help"),
+        description=text("ov_list_help"),
+        epilog=text("ex_ov_list"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ov_list.add_argument("--anonymize", action="store_true", help=text("ov_anonymize_help"))
+    p_ov_list.add_argument("--json", action="store_true", help=text("json"))
+    p_ov_list.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                           help=text("lang"))
+    p_ov_list.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_ov_remove = ov_subparsers.add_parser(
+        "remove",
+        help=text("ov_remove_help"),
+        description=text("ov_remove_help"),
+        epilog=text("ex_ov_remove"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ov_remove.add_argument("model", help=text("ov_model_help"))
+    p_ov_remove.add_argument("--json", action="store_true", help=text("json"))
+    p_ov_remove.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                             help=text("lang"))
+    p_ov_remove.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_ov_clear = ov_subparsers.add_parser(
+        "clear",
+        help=text("ov_clear_help"),
+        description=text("ov_clear_help"),
+        epilog=text("ex_ov_clear"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ov_clear.add_argument("--json", action="store_true", help=text("json"))
+    p_ov_clear.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                            help=text("lang"))
+    p_ov_clear.add_argument("-h", "--help", action="help", help=text("help"))
 
     return parser
 
@@ -1329,4 +1553,198 @@ def run_cli(argv, *, stream=None, err_stream=None):
         err.write(result["message"] + "\n")
         return 1
 
+    if action == "override":
+        return _run_override_cli(args, parser, resolved_lang, out)
+
     parser.error(f"unknown action: {action}")
+
+
+def _run_override_cli(args, parser, resolved_lang, out):
+    """Dispatch ``tokens pricing override <set|list|remove|clear>``."""
+    from . import pricing_overrides
+
+    ov_action = args.override_action
+    if ov_action == "set":
+        try:
+            model = pricing_overrides.validate_model_id(args.model)
+        except ValueError:
+            parser.error(_text(resolved_lang, "ov_err_model"))
+        if args.free:
+            for field, raw_val in (
+                ("--input", args.input_rate),
+                ("--output", args.output_rate),
+                ("--cache-read", args.cache_read),
+                ("--cache-write", args.cache_write),
+            ):
+                if raw_val is not None:
+                    try:
+                        parsed = pricing_overrides.validate_rate(raw_val, allow_none=False)
+                    except ValueError:
+                        parser.error(_text(resolved_lang, "ov_err_rate", field=field))
+                    if parsed != 0.0:
+                        parser.error(_text(resolved_lang, "ov_err_free_conflict"))
+        else:
+            if args.input_rate is None or args.output_rate is None:
+                parser.error(_text(resolved_lang, "ov_err_need_rates"))
+            for field, raw_val, allow_none in (
+                ("--input", args.input_rate, False),
+                ("--output", args.output_rate, False),
+                ("--cache-read", args.cache_read, True),
+                ("--cache-write", args.cache_write, True),
+            ):
+                try:
+                    pricing_overrides.validate_rate(raw_val, allow_none=allow_none)
+                except ValueError:
+                    parser.error(_text(resolved_lang, "ov_err_rate", field=field))
+        try:
+            entry, path = pricing_overrides.set_override(
+                model,
+                input_rate=args.input_rate,
+                output_rate=args.output_rate,
+                cache_read=args.cache_read,
+                cache_write=args.cache_write,
+                free=bool(args.free),
+            )
+        except ValueError as exc:
+            code = str(exc)
+            if code == "invalid_model_id":
+                parser.error(_text(resolved_lang, "ov_err_model"))
+            if code == "free_rate_conflict":
+                parser.error(_text(resolved_lang, "ov_err_free_conflict"))
+            if code == "need_input_output":
+                parser.error(_text(resolved_lang, "ov_err_need_rates"))
+            parser.error(_text(resolved_lang, "ov_err_rate", field="rate"))
+
+        summary = (
+            _text(resolved_lang, "ov_set_free")
+            if entry["free"]
+            else _text(
+                resolved_lang,
+                "ov_set_rates",
+                inp=_fmt_rate(pricing_overrides.format_rate_str(entry["input"])),
+                out=_fmt_rate(pricing_overrides.format_rate_str(entry["output"])),
+                cr=_fmt_rate(pricing_overrides.format_rate_str(entry["cache_read"])),
+                cw=_fmt_rate(pricing_overrides.format_rate_str(entry["cache_write"])),
+            )
+        )
+        message = _text(resolved_lang, "ov_set_ok", model=entry["model"], summary=summary, path=path)
+        if args.json:
+            payload = {
+                "ok": True,
+                "action": "set",
+                "override": entry,
+                "path": path,
+                "message": message,
+            }
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        out.write(message + "\n")
+        return 0
+
+    if ov_action == "list":
+        store, warning = pricing_overrides.load_overrides_with_warning()
+        path = pricing_overrides.overrides_path()
+        items = [
+            {"model": model, "source": pricing_overrides.OVERRIDE_CATALOG_ID, **spec}
+            for model, spec in sorted(store["overrides"].items())
+        ]
+        if args.json:
+            payload = {
+                "schema": pricing_overrides.OVERRIDES_SCHEMA,
+                "count": len(items),
+                "updated_at": store["updated_at"],
+                "overrides": items,
+            }
+            if not args.anonymize:
+                payload["path"] = path
+            if warning is not None:
+                payload["warning"] = warning
+            out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if warning is not None:
+            out.write(_text(resolved_lang, "ov_list_corrupt", warning=warning) + "\n")
+        if not items:
+            out.write(_text(resolved_lang, "ov_list_empty") + "\n")
+            if not args.anonymize:
+                out.write(_text(resolved_lang, "ov_list_path", path=path) + "\n")
+            return 0
+        out.write(_text(resolved_lang, "ov_list_header", count=len(items)) + "\n")
+        headers = (
+            _text(resolved_lang, "search_header_model"),
+            _text(resolved_lang, "ov_header_type"),
+            _text(resolved_lang, "search_header_input"),
+            _text(resolved_lang, "search_header_output"),
+            _text(resolved_lang, "search_header_cache_read"),
+            _text(resolved_lang, "search_header_cache_write"),
+        )
+        rows = [
+            (
+                item["model"],
+                _text(resolved_lang, "ov_mode_free" if item["free"] else "ov_mode_custom"),
+                _fmt_rate(pricing_overrides.format_rate_str(item["input"])),
+                _fmt_rate(pricing_overrides.format_rate_str(item["output"])),
+                _fmt_rate(pricing_overrides.format_rate_str(item["cache_read"])),
+                _fmt_rate(pricing_overrides.format_rate_str(item["cache_write"])),
+            )
+            for item in items
+        ]
+        widths = [
+            max([_display_width(headers[i])] + [_display_width(r[i]) for r in rows])
+            for i in range(6)
+        ]
+        out.write(
+            f"  {_pad(headers[0], widths[0])}  {_pad(headers[1], widths[1])}  "
+            f"{_rpad(headers[2], widths[2])}  {_rpad(headers[3], widths[3])}  "
+            f"{_rpad(headers[4], widths[4])}  {_rpad(headers[5], widths[5])}\n"
+        )
+        for r in rows:
+            out.write(
+                f"  {_pad(r[0], widths[0])}  {_pad(r[1], widths[1])}  "
+                f"{_rpad(r[2], widths[2])}  {_rpad(r[3], widths[3])}  "
+                f"{_rpad(r[4], widths[4])}  {_rpad(r[5], widths[5])}\n"
+            )
+        if not args.anonymize:
+            out.write(_text(resolved_lang, "ov_list_path", path=path) + "\n")
+        return 0
+
+    if ov_action == "remove":
+        try:
+            model = pricing_overrides.validate_model_id(args.model)
+        except ValueError:
+            parser.error(_text(resolved_lang, "ov_err_model"))
+        removed, path = pricing_overrides.remove_override(model)
+        msg = _text(resolved_lang, "ov_removed" if removed else "ov_remove_missing", model=model)
+        if args.json:
+            out.write(json.dumps({
+                "ok": True,
+                "action": "remove",
+                "model": model,
+                "removed": removed,
+                "path": path,
+                "message": msg,
+            }, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        out.write(msg + "\n")
+        return 0
+
+    if ov_action == "clear":
+        count, existed, path = pricing_overrides.clear_overrides()
+        msg = (
+            _text(resolved_lang, "ov_cleared", count=count, path=path)
+            if existed
+            else _text(resolved_lang, "ov_clear_missing", path=path)
+        )
+        if args.json:
+            out.write(json.dumps({
+                "ok": True,
+                "action": "clear",
+                "removed": existed,
+                "removed_count": count,
+                "path": path,
+                "message": msg,
+            }, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        out.write(msg + "\n")
+        return 0
+
+    parser.error(f"unknown override action: {ov_action}")

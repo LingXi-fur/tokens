@@ -112,74 +112,87 @@ def _builtin_reference_rates():
     return rates
 
 
-def _reference_rates():
-    """Return official rates from cost_core.js, with optional catalog fallback.
+def _reference_rates(*, include_overrides=True):
+    """Return official rates from cost_core.js, with optional catalog fallback
+    and highest-priority local user overrides.
 
-    Built-in official prices always keep highest priority and are never
-    overridden by the optional local ``pricing-catalog-v1.json`` cache.
+    Built-in official prices always keep priority over the optional local
+    ``pricing-catalog-v1.json`` cache. User overrides in
+    ``pricing-overrides-v1.json`` take highest precedence when
+    *include_overrides* is True so preview, free, self-hosted, or
+    custom-negotiated models price cleanly everywhere.
     A missing vendor rate ('') never becomes a guessed zero.
     """
     builtin = _builtin_reference_rates()
     aliases = getattr(_builtin_reference_rates, "_aliases", {})
     _reference_rates._aliases = aliases
-    from . import pricing_catalog
+    from . import pricing_catalog, pricing_overrides
     cache_path = pricing_catalog.catalog_cache_path()
     try:
         st = os.stat(cache_path)
-        sig = (cache_path, st.st_mtime_ns, st.st_size)
+        cat_sig = (cache_path, st.st_mtime_ns, st.st_size)
     except OSError:
+        cat_sig = None
+    ov_sig = pricing_overrides.override_file_signature() if include_overrides else None
+    if cat_sig is None and ov_sig is None:
         _reference_rates._cache = builtin
         _reference_rates._catalog_sig = None
         return builtin
+    sig = (cat_sig, ov_sig, bool(include_overrides))
     if getattr(_reference_rates, "_catalog_sig", None) == sig:
         cached = getattr(_reference_rates, "_cache", None)
         if cached is not None:
             return cached
     merged = {}
-    catalog = pricing_catalog.load_catalog()
-    if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
-        prices = catalog["prices"]
-        for model, spec in prices.items():
-            if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
-                continue
-            raw_rates = spec.get("rates")
-            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
-                continue
-            merged[model] = [
-                None if value == "" else Decimal(value)
-                for value in raw_rates
-            ]
-        # Second pass: also expose bare keys for first-party vendor prefixes
-        # from already-cached catalogs without overriding exact/built-in rates.
-        for model, spec in prices.items():
-            if not isinstance(model, str) or not isinstance(spec, dict):
-                continue
-            bare = pricing_catalog.first_party_bare_name(model)
-            if not bare or bare in builtin or bare in merged:
-                continue
-            raw_rates = spec.get("rates")
-            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
-                continue
-            merged[bare] = [
-                None if value == "" else Decimal(value)
-                for value in raw_rates
-            ]
-        # Third pass: lower-priority fallback for vertex_ai/gemini-* and
-        # vertex_ai/claude-* from already-cached catalogs.
-        for model, spec in prices.items():
-            if not isinstance(model, str) or not isinstance(spec, dict):
-                continue
-            bare = pricing_catalog.vertex_ai_bare_name(model)
-            if not bare or bare in builtin or bare in merged:
-                continue
-            raw_rates = spec.get("rates")
-            if not isinstance(raw_rates, list) or len(raw_rates) != 5:
-                continue
-            merged[bare] = [
-                None if value == "" else Decimal(value)
-                for value in raw_rates
-            ]
+    if cat_sig is not None:
+        catalog = pricing_catalog.load_catalog()
+        if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
+            prices = catalog["prices"]
+            for model, spec in prices.items():
+                if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
+                    continue
+                raw_rates = spec.get("rates")
+                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                    continue
+                merged[model] = [
+                    None if value == "" else Decimal(value)
+                    for value in raw_rates
+                ]
+            # Second pass: also expose bare keys for first-party vendor prefixes
+            # from already-cached catalogs without overriding exact/built-in rates.
+            for model, spec in prices.items():
+                if not isinstance(model, str) or not isinstance(spec, dict):
+                    continue
+                bare = pricing_catalog.first_party_bare_name(model)
+                if not bare or bare in builtin or bare in merged:
+                    continue
+                raw_rates = spec.get("rates")
+                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                    continue
+                merged[bare] = [
+                    None if value == "" else Decimal(value)
+                    for value in raw_rates
+                ]
+            # Third pass: lower-priority fallback for vertex_ai/gemini-* and
+            # vertex_ai/claude-* from already-cached catalogs.
+            for model, spec in prices.items():
+                if not isinstance(model, str) or not isinstance(spec, dict):
+                    continue
+                bare = pricing_catalog.vertex_ai_bare_name(model)
+                if not bare or bare in builtin or bare in merged:
+                    continue
+                raw_rates = spec.get("rates")
+                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                    continue
+                merged[bare] = [
+                    None if value == "" else Decimal(value)
+                    for value in raw_rates
+                ]
     merged.update(builtin)
+    if ov_sig is not None:
+        override_rates = pricing_overrides.to_decimal_rates()
+        if override_rates:
+            merged.update(override_rates)
     _reference_rates._cache = merged
     _reference_rates._catalog_sig = sig
     return merged
@@ -853,7 +866,7 @@ def session_windows(records, rates_table=None, reasons=None, model_of=None):
 
 def build_outcomes(records, since=None, until=None, anonymize=False,
                    aliases=None, now=None, model_of=None, records_key=None,
-                   atb_background=False):
+                   atb_background=False, include_pricing_overrides=True):
     """Compute the outcomes block for the report range.
 
     since/until are ISO days in the reporting timezone; the git window covers
@@ -867,7 +880,9 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
     pass entirely.  Callers must pass None when records may not be represented
     by the records cache (for example a --no-cache read).
     """
-    rates_table = _reference_rates()
+    rates_table = _reference_rates(
+        include_overrides=bool(include_pricing_overrides and not anonymize)
+    )
     reasons = {key: 0 for key in _STATUS_REASONS + _INFO_REASONS}
     generated = now or datetime.now(config.TZ)
     now_epoch = generated.timestamp()

@@ -1,0 +1,64 @@
+{
+  "schema": "integer",
+  "period": "string",
+  "period_start": "string",
+  "period_end": "string",
+  "timezone": "string",
+  "demo": "boolean",
+  "anonymized": "boolean",
+  "sources_filter": [
+    "string"
+  ],
+  "total_tokens": "integer",
+  "input_tokens": "integer",
+  "output_tokens": "integer",
+  "cache_read_tokens": "integer",
+  "cache_write_tokens": "integer",
+  "reasoning_tokens": "integer",
+  "requests": "integer",
+  "cost_usd": "number",
+  "unpriced_tokens": "integer",
+  "cache_hit_rate": "number|null",
+  "cache_savings_usd": "number",
+  "active_days": "integer",
+  "longest_streak_days": "integer",
+  "current_streak_days": "integer",
+  "peak_day": {
+    "date": "string",
+    "total_tokens": "integer",
+    "cost_usd": "number"
+  },
+  "busiest_weekday": "string|null",
+  "busiest_weekday_index": "integer|null",
+  "peak_hour": "integer|null",
+  "coding_persona": "string|null",
+  "coding_persona_id": "string|null",
+  "top_sources": [
+    {
+      "source": "string",
+      "label": "string",
+      "total_tokens": "integer",
+      "token_share_pct": "number",
+      "requests": "integer",
+      "cost_usd": "number",
+      "unpriced_tokens": "integer"
+    }
+  ],
+  "top_models": [
+    {
+      "model": "string",
+      "label": "string",
+      "total_tokens": "integer",
+      "token_share_pct": "number",
+      "requests": "integer",
+      "cost_usd": "number",
+      "unpriced_tokens": "integer"
+    }
+  ],
+  "activity": [
+    {
+      "label": "string",
+      "tokens": "integer"
+    }
+  ]
+}

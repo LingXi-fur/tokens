@@ -27,6 +27,8 @@ def install():
     config.TZ = ZoneInfo("UTC")
     # Never invoke external quota CLIs (such as `agy usage`) from unrelated tests.
     os.environ.setdefault("TOKENS_QUOTA_DISABLE_CLI", "1")
+    # Never inherit a host user's custom pricing overrides file during tests.
+    os.environ.pop("TOKENS_PRICING_OVERRIDES_FILE", None)
     if getattr(config, "_TOKENS_TEST_CACHE_DIR", None):
         return
     cache_dir = tempfile.mkdtemp(prefix="tokens-tests-cache-")
@@ -34,6 +36,15 @@ def install():
     config.CACHE_DIR = cache_dir
     config.CACHE_FILE = os.path.join(cache_dir, cache_name)
     config._TOKENS_TEST_CACHE_DIR = cache_dir
+    # Never read a developer's real ~/.pi/agent directory during tests.
+    pi_empty_dir = os.path.join(cache_dir, "pi-agent-empty")
+    os.environ.setdefault("PI_CODING_AGENT_DIR", pi_empty_dir)
+    config.PI_SESSIONS_DIR = os.path.join(pi_empty_dir, "sessions")
+    # Never read a developer's real ~/.qwen directory during tests.
+    qwen_empty_dir = os.path.join(cache_dir, "qwen-empty")
+    os.environ.setdefault("TOKENS_QWEN_DIR", qwen_empty_dir)
+    os.environ.setdefault("QWEN_HOME", qwen_empty_dir)
+    config.QWEN_TMP_DIR = os.path.join(qwen_empty_dir, "tmp")
     atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
 
 

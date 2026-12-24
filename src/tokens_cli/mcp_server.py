@@ -17,9 +17,12 @@ from decimal import Decimal
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
+
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import __version__, lang as lang_module
 
@@ -34,8 +37,11 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 VALID_PERIODS = ("day", "week", "month", "all")
+VALID_DIFF_PERIODS = ("day", "week", "month")
+VALID_PROMPT_LANGS = ("en", "zh")
 VALID_CLIENTS = ("claude", "cursor", "generic")
 MAX_TOP_MODELS = 15
+MAX_UNPRICED_MODELS = 50
 DEFAULT_DAYS = 7
 MIN_DAYS = 1
 MAX_DAYS = 90
@@ -53,7 +59,9 @@ _HELP_TEXT = {
         "description": (
             "Run a zero-dependency, strictly read-only, zero-network MCP server "
             "over stdio (JSON-RPC 2.0) exposing aggregated token usage, daily "
-            "trends, cached quota status, and local pricing catalog metadata."
+            "trends, cached quota status, local pricing catalog metadata, "
+            "spend budget status, period-over-period diffs, model cost "
+            "comparisons, read-only tokens://* resources, and bilingual prompts."
         ),
         "print_config": "print a ready-to-paste MCP client JSON snippet and exit (no file writes)",
         "client": "target client format for --print-config: claude, cursor, or generic (default: generic)",
@@ -69,7 +77,8 @@ _HELP_TEXT = {
     "zh": {
         "description": (
             "启动零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），"
-            "仅暴露聚合 token 用量、每日趋势、本地缓存额度与本地价目表元数据。"
+            "仅暴露聚合 token 用量、每日趋势、本地缓存额度、本地价目表元数据、预算状态、"
+            "周期对比、模型成本模拟、只读 tokens://* 资源与双语提示词。"
         ),
         "print_config": "打印可直接粘贴的 MCP 客户端 JSON 配置片段并退出（不写任何文件）",
         "client": "--print-config 的目标客户端：claude、cursor 或 generic（默认：generic）",
@@ -139,7 +148,7 @@ def build_client_config(client="generic"):
 
 
 def _tool_definitions():
-    return [
+    tools = [
         {
             "name": "tokens_usage_summary",
             "description": (
@@ -161,7 +170,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                     "anonymize": {
                         "type": "boolean",
@@ -190,7 +199,7 @@ def _tool_definitions():
                     },
                     "source": {
                         "type": "string",
-                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
                     },
                 },
                 "additionalProperties": False,
@@ -217,7 +226,8 @@ def _tool_definitions():
             "name": "tokens_pricing_status",
             "description": (
                 "Return read-only local pricing catalog metadata (cache presence, update time, "
-                "cached model count, bundled official model count). Zero network, no file paths."
+                "cached model count, bundled official model count, and user override counts). "
+                "Zero network, no file paths."
             ),
             "inputSchema": {
                 "type": "object",
@@ -225,7 +235,128 @@ def _tool_definitions():
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "tokens_budget_status",
+            "description": (
+                "Return strictly read-only monthly and daily estimated USD spend vs "
+                "configured local budget limits, burn rate, month-end projection, and "
+                "unpriced token counts. Zero network, no file writes, never returns "
+                "local config or cache file paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_period_diff",
+            "description": (
+                "Return strictly read-only period-over-period comparison of tokens, "
+                "estimated USD spend, unpriced tokens, requests, cache hit rate, "
+                "per-source deltas, and top model movers (day, week, or month). "
+                "Zero network, no file writes, never returns prompts or local paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "period": {
+                        "type": "string",
+                        "enum": list(VALID_DIFF_PERIODS),
+                        "default": "week",
+                        "description": (
+                            "Comparison window in the local timezone: day (today vs yesterday), "
+                            "week (last 7 days vs prior 7 days), or month (last 30 days vs prior 30 days)."
+                        ),
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                    "anonymize": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Pseudonymize model identifiers in the returned movers list.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "tokens_compare_models",
+            "description": (
+                "Simulate offline what-if USD cost of replaying your local token & cache "
+                "workload on a target model, optionally filtered by source model, tool "
+                "source, period, and timezone. Strictly read-only, zero network, never "
+                "returns prompts or local paths."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "description": (
+                            "Target model id or first-party prefixed name to simulate "
+                            "(e.g. gpt-6-luna, claude-sonnet-5.5)."
+                        ),
+                    },
+                    "from_model": {
+                        "type": "string",
+                        "description": "Optional source model filter to replay only records from that model.",
+                    },
+                    "period": {
+                        "type": "string",
+                        "enum": list(VALID_PERIODS),
+                        "default": "week",
+                        "description": (
+                            "Window in the local timezone: day (today), week (last 7 days), "
+                            "month (last 30 days), or all (all available history)."
+                        ),
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
+                    },
+                    "timezone": {
+                        "type": "string",
+                        "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                    },
+                },
+                "required": ["to"],
+                "additionalProperties": False,
+            },
+        },
     ]
+    period_schema = next(t for t in tools if t["name"] == "tokens_period_diff")["inputSchema"]
+    tools.append({
+        "name": "tokens_cost_audit",
+        "description": (
+            "Explain changes in estimated USD costs, pricing coverage and cache use. "
+            "Read-only local aggregates. No prompts or paths. Model names are hidden by default."
+        ),
+        "inputSchema": {
+            **period_schema,
+            "properties": {
+                **period_schema["properties"],
+                "anonymize": {"type": "boolean", "default": True,
+                              "description": "Hide model and custom source names."},
+            },
+        },
+    })
+    return tools
 
 
 def _safe_nonneg_int(value):
@@ -254,6 +385,21 @@ def _validate_source(value, source_registry):
         choices = ", ".join(sorted(source_registry.NAMES))
         raise ToolArgumentError(f"unknown source {name!r}; choose from {choices}")
     return name
+
+
+def _validate_timezone(value, config_mod):
+    if value is None:
+        return config_mod.TZ, config_mod.timezone_name()
+    if not isinstance(value, str) or not value.strip():
+        raise ToolArgumentError("timezone must be a non-empty IANA timezone string")
+    name = value.strip()
+    try:
+        tz_obj = ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        raise ToolArgumentError(
+            f"unknown timezone {name!r}; expected an IANA zone name such as Europe/Berlin"
+        ) from None
+    return tz_obj, getattr(tz_obj, "key", name)
 
 
 def _resolve_sources(source_filter, source_registry):
@@ -716,12 +862,27 @@ def _tool_quota_status(arguments, *, now=None):
     }
 
 
+def _user_overrides_counts():
+    from . import pricing_overrides
+
+    store = pricing_overrides.load_overrides()
+    raw_overrides = store.get("overrides") if isinstance(store, dict) else None
+    overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
+    total = len(overrides)
+    free_count = sum(
+        1 for spec in overrides.values()
+        if isinstance(spec, dict) and spec.get("free") is True
+    )
+    return total, free_count
+
+
 def _tool_pricing_status(arguments):
     from . import pricing_catalog
 
     _check_unexpected_keys(arguments, ())
     status = pricing_catalog.status_summary()
     bundled_count = len(pricing_catalog.builtin_reference_names())
+    override_count, free_override_count = _user_overrides_counts()
     # Omit local cache path from MCP output to uphold privacy-first guarantees.
     return {
         "cache_present": bool(status.get("exists")),
@@ -729,8 +890,194 @@ def _tool_pricing_status(arguments):
         "sources": list(status.get("sources") or ()),
         "total_cached_models": int(status.get("total_count") or 0),
         "bundled_official_model_count": bundled_count,
+        "user_overrides_count": override_count,
+        "user_free_overrides_count": free_override_count,
         "offline": bool(status.get("offline")),
     }
+
+
+def _tool_budget_status(arguments, *, now=None):
+    from . import budget_cli, config, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("timezone", "source"))
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+
+    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
+    today = current_now.date()
+    cfg = budget_cli.load_budget()
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+
+    if tz_arg is not None and records:
+        reindexed = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            ts = rec.get("ts")
+            if isinstance(ts, str) and ts:
+                try:
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=tz_obj)
+                    else:
+                        dt = dt.astimezone(tz_obj)
+                    rec_copy = dict(rec)
+                    rec_copy["date"] = dt.date().isoformat()
+                    reindexed.append(rec_copy)
+                    continue
+                except ValueError:
+                    pass
+            reindexed.append(rec)
+        records = reindexed
+
+    report = budget_cli.compute_status(
+        records,
+        today=today,
+        tz_name=tz_label,
+        budget_cfg=cfg,
+    )
+    # Strip local filesystem path to uphold MCP privacy-first guarantees.
+    report.pop("config_path", None)
+    report["source_filter"] = source_filter
+    return report
+
+
+def _period_inputs(arguments, now, *, private=False):
+    from . import config, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("period", "source", "timezone", "anonymize"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_DIFF_PERIODS:
+        choices = ", ".join(VALID_DIFF_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+    anonymize = arguments.get("anonymize", private)
+    if not isinstance(anonymize, bool):
+        raise ToolArgumentError("anonymize must be a boolean")
+
+    today = (now or datetime.now(tz_obj)).astimezone(tz_obj).date()
+    selected = _resolve_sources(source_filter, source_registry)
+    return _read_records_readonly(selected, readers), dict(
+        period=period,
+        sources=[source_filter] if source_filter is not None else None,
+        anonymize=anonymize,
+        today=today,
+        tz_name=tz_label if tz_arg is not None else None,
+    )
+
+
+def _tool_cost_audit(arguments, *, now=None):
+    from . import audit_cli
+
+    records, options = _period_inputs(arguments, now, private=True)
+    return audit_cli.build_audit(records, **options)
+
+
+def _tool_period_diff(arguments, *, now=None):
+    from . import diff_cli
+
+    records, options = _period_inputs(arguments, now)
+    anonymize = options["anonymize"]
+    diff = diff_cli.build_diff(records, **options)
+    models = diff["models"][:MAX_TOP_MODELS]
+    if anonymize:
+        aliases = _ModelAliases()
+        for row in models:
+            alias = aliases.get(row.get("model"))
+            row["model"] = alias
+            row["label"] = alias
+    diff["models"] = models
+    return diff
+
+
+def _cache_hit_rate(tokens):
+    denom = (
+        tokens["input"]
+        + tokens["cache_read"]
+        + tokens["cache_write"]
+    )
+    if denom <= 0:
+        return None
+    return round(tokens["cache_read"] / denom, 6)
+
+
+def _clean_text_snippet(value, limit=80):
+    text = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ")
+    return text[:limit]
+
+
+def _validate_nonempty_str(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ToolArgumentError(f"{field} must be a non-empty string")
+    return value.strip()
+
+
+def _validate_prompt_lang(value):
+    if value is None:
+        return "en"
+    if not isinstance(value, str) or value not in VALID_PROMPT_LANGS:
+        choices = ", ".join(VALID_PROMPT_LANGS)
+        raise ToolArgumentError(f"lang must be one of {choices}")
+    return value
+
+
+def _tool_compare_models(arguments, *, now=None):
+    from . import compare_cli, config, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("to", "from_model", "period", "source", "timezone"))
+    if "to" not in arguments:
+        raise ToolArgumentError("to is required")
+    target_model = _validate_nonempty_str(arguments.get("to"), "to")
+
+    from_model_raw = arguments.get("from_model")
+    from_model = None
+    if from_model_raw is not None:
+        from_model = _validate_nonempty_str(from_model_raw, "from_model")
+
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        choices = ", ".join(VALID_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+
+    current_now = (now or datetime.now(tz_obj)).astimezone(tz_obj)
+    today = current_now.date()
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+    if from_model is not None:
+        records = [
+            rec for rec in records
+            if isinstance(rec, dict) and str(rec.get("model") or "") == from_model
+        ]
+
+    report = compare_cli.build_compare(
+        records,
+        period=period,
+        models=[target_model],
+        sources=[source_filter] if source_filter is not None else None,
+        today=today,
+        tz_name=tz_label if tz_arg is not None else None,
+    )
+    row = report["models"][0] if report.get("models") else None
+    if row is None or not row.get("known"):
+        raise ToolArgumentError(
+            "unknown or unpriced target model; "
+            "check local catalog coverage with tokens_pricing_status or tokens://pricing/health"
+        )
+    workload = report.get("workload")
+    if isinstance(workload, dict) and isinstance(workload.get("actual_models"), list):
+        workload["actual_models"] = [
+            _clean_text_snippet(name, 120) for name in workload["actual_models"]
+        ]
+    report["target_model"] = target_model
+    report["from_model"] = from_model
+    return report
 
 
 _TOOLS = {
@@ -738,6 +1085,387 @@ _TOOLS = {
     "tokens_daily_usage": _tool_daily_usage,
     "tokens_quota_status": _tool_quota_status,
     "tokens_pricing_status": _tool_pricing_status,
+    "tokens_budget_status": _tool_budget_status,
+    "tokens_period_diff": _tool_period_diff,
+    "tokens_compare_models": _tool_compare_models,
+    "tokens_cost_audit": _tool_cost_audit,
+}
+
+
+# ---------------------------------------------------------------------------
+# Read-only MCP resources (tokens://*)
+# ---------------------------------------------------------------------------
+
+def _resource_definitions():
+    return [
+        {
+            "uri": "tokens://summary/today",
+            "name": "Today's usage summary",
+            "description": (
+                "Aggregate token counts, requests, estimated USD spend, cache hit rate, "
+                "and top tools/models for today (read-only, no paths or prompts)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://summary/week",
+            "name": "7-day usage summary",
+            "description": (
+                "Aggregate token counts, requests, estimated USD spend, cache hit rate, "
+                "and top tools/models for the last 7 days (read-only, no paths or prompts)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://summary/month",
+            "name": "30-day usage summary",
+            "description": (
+                "Aggregate token counts, requests, estimated USD spend, cache hit rate, "
+                "and top tools/models for the last 30 days (read-only, no paths or prompts)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://budget/status",
+            "name": "Budget status",
+            "description": (
+                "Current monthly and daily spend targets, estimated spend, burn rate, "
+                "and warning state without any local config file paths."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://models/top",
+            "name": "Top models (30 days)",
+            "description": (
+                "Top models over the last 30 days with token totals, request counts, "
+                "estimated USD spend, and priced flags."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://pricing/health",
+            "name": "Pricing catalog health",
+            "description": (
+                "Local pricing catalog schema version, cache counts, bundled official "
+                "count, user override counts, and unpriced model summary (no local paths or URLs)."
+            ),
+            "mimeType": "application/json",
+        },
+    ]
+
+
+def _resource_summary(period, *, now=None):
+    summary = _tool_usage_summary({"period": period}, now=now)
+    summary["cache_hit_rate"] = _cache_hit_rate(summary["tokens"])
+    return summary
+
+
+def _resource_budget_status(*, now=None):
+    return _tool_budget_status({}, now=now)
+
+
+def _resource_models_top(*, now=None):
+    summary = _tool_usage_summary({"period": "month"}, now=now)
+    return {
+        "period": "month",
+        "since": summary["since"],
+        "until": summary["until"],
+        "timezone": summary["timezone"],
+        "requests": summary["requests"],
+        "total_tokens": summary["tokens"]["total"],
+        "cost_usd": summary["cost_usd"],
+        "pricing": summary["pricing"],
+        "models": summary["top_models"],
+    }
+
+
+def _resource_pricing_health(*, now=None):
+    from . import config, outcomes, pricing_catalog, readers, sources as source_registry, top
+
+    status = pricing_catalog.status_summary()
+    bundled_count = len(pricing_catalog.builtin_reference_names())
+    today = (now or datetime.now(config.TZ)).astimezone(config.TZ).date()
+    since, until = _period_bounds("month", today)
+    since_guard = (date.fromisoformat(since) - timedelta(days=1)).isoformat()
+    until_guard = (date.fromisoformat(until) + timedelta(days=1)).isoformat()
+
+    selected = _resolve_sources(None, source_registry)
+    records = _read_records_readonly(selected, readers)
+    rates_table = outcomes._reference_rates()
+
+    priced_models = set()
+    unpriced_models = set()
+    unpriced_tokens = 0
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_date = record.get("date")
+        if isinstance(raw_date, str) and len(raw_date) == 10:
+            if raw_date < since_guard or raw_date > until_guard:
+                continue
+        rec_day = _record_day(record, top._local_dt)
+        if rec_day is None or rec_day < since or rec_day > until:
+            continue
+        model = record.get("model")
+        model_name = _clean_text_snippet(model, 120) if isinstance(model, str) and model else "unknown"
+        cost, _reasoning = _record_cost_and_parts(record, rates_table, outcomes, readers)
+        if cost is not None:
+            priced_models.add(model_name)
+        else:
+            unpriced_models.add(model_name)
+            unpriced_tokens += _safe_nonneg_int(record.get("total"))
+
+    unpriced_only = sorted(unpriced_models - priced_models)
+    override_count, free_override_count = _user_overrides_counts()
+    return {
+        "catalog_schema": int(pricing_catalog.CATALOG_SCHEMA),
+        "cache_present": bool(status.get("exists")),
+        "fetched_at": status.get("updated_at"),
+        "sources": list(status.get("sources") or ()),
+        "total_cached_models": int(status.get("total_count") or 0),
+        "bundled_official_model_count": bundled_count,
+        "user_overrides_count": override_count,
+        "user_free_overrides_count": free_override_count,
+        "offline": bool(status.get("offline")),
+        "window_period": "month",
+        "unpriced_model_count": len(unpriced_only),
+        "unpriced_models": unpriced_only[:MAX_UNPRICED_MODELS],
+        "unpriced_tokens": unpriced_tokens,
+    }
+
+
+_RESOURCES = {
+    "tokens://summary/today": lambda *, now=None: _resource_summary("day", now=now),
+    "tokens://summary/week": lambda *, now=None: _resource_summary("week", now=now),
+    "tokens://summary/month": lambda *, now=None: _resource_summary("month", now=now),
+    "tokens://budget/status": _resource_budget_status,
+    "tokens://models/top": _resource_models_top,
+    "tokens://pricing/health": _resource_pricing_health,
+}
+
+
+# ---------------------------------------------------------------------------
+# Bilingual grounded MCP prompts
+# ---------------------------------------------------------------------------
+
+def _prompt_definitions():
+    return [
+        {
+            "name": "weekly-spend-review",
+            "description": (
+                "Structured cost review grounded in sanitized usage summary and "
+                "period-over-period diff JSON (English or Chinese)."
+            ),
+            "arguments": [
+                {
+                    "name": "lang",
+                    "description": "Prompt language: en (default) or zh.",
+                    "required": False,
+                },
+                {
+                    "name": "period",
+                    "description": "Window to review: day, week (default), or month.",
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "model-switch-advisor",
+            "description": (
+                "Analyze potential savings and trade-offs of switching models using "
+                "offline simulation or top-model pricing data (English or Chinese)."
+            ),
+            "arguments": [
+                {
+                    "name": "target_model",
+                    "description": "Optional target model id to simulate with offline reference rates.",
+                    "required": False,
+                },
+                {
+                    "name": "period",
+                    "description": "Workload window: day, week (default), month, or all.",
+                    "required": False,
+                },
+                {
+                    "name": "lang",
+                    "description": "Prompt language: en (default) or zh.",
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "budget-health-check",
+            "description": (
+                "Assess budget pacing, daily burn rate, projected month-end spend, "
+                "and unpriced token exposure (English or Chinese)."
+            ),
+            "arguments": [
+                {
+                    "name": "lang",
+                    "description": "Prompt language: en (default) or zh.",
+                    "required": False,
+                },
+            ],
+        },
+    ]
+
+
+def _prompt_weekly_spend_review(arguments, *, now=None):
+    _check_unexpected_keys(arguments, ("lang", "period"))
+    lang = _validate_prompt_lang(arguments.get("lang"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_DIFF_PERIODS:
+        choices = ", ".join(VALID_DIFF_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+
+    summary = _resource_summary(period, now=now)
+    diff = _tool_period_diff({"period": period}, now=now)
+    summary_json = json.dumps(summary, ensure_ascii=False, indent=2)
+    diff_json = json.dumps(diff, ensure_ascii=False, indent=2)
+
+    if lang == "zh":
+        description = "基于脱敏聚合用量与周期对比数据的费用复盘"
+        text = (
+            f"请基于以下本地脱敏聚合数据，对我的 {period} 周期 AI CLI token 花费做一次结构化复盘。\n"
+            "要求：\n"
+            "1. 总结总花费、总 token、请求数、缓存命中率以及环比变化。\n"
+            "2. 指出推动费用变化最大的工具来源和模型。\n"
+            "3. 明确标注未估价 token（若有），切勿将其视为 $0。\n"
+            "4. 给出 2-3 条具体、可执行的降本或缓存优化建议。\n\n"
+            f"### 聚合用量摘要 (summary)\n```json\n{summary_json}\n```\n\n"
+            f"### 周期环比对比 (diff)\n```json\n{diff_json}\n```"
+        )
+    else:
+        description = "Structured spend review grounded in sanitized summary and period diff data"
+        text = (
+            f"Review my AI CLI token spend for the '{period}' window using only the "
+            "sanitized local aggregate data below.\n"
+            "Please cover:\n"
+            "1. Total estimated USD cost, tokens, requests, cache hit rate, and period-over-period change.\n"
+            "2. Biggest spend and volume drivers by source and model.\n"
+            "3. Explicit note of any unpriced tokens (never treat them as $0).\n"
+            "4. Two to three concrete, actionable cost or caching optimizations.\n\n"
+            f"### Aggregate Summary\n```json\n{summary_json}\n```\n\n"
+            f"### Period-over-Period Diff\n```json\n{diff_json}\n```"
+        )
+    return {
+        "description": description,
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": text}},
+        ],
+    }
+
+
+def _prompt_model_switch_advisor(arguments, *, now=None):
+    from . import compare_cli, outcomes
+
+    _check_unexpected_keys(arguments, ("target_model", "period", "lang"))
+    lang = _validate_prompt_lang(arguments.get("lang"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        choices = ", ".join(VALID_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    target_raw = arguments.get("target_model")
+    target_model = (
+        _validate_nonempty_str(target_raw, "target_model")
+        if target_raw is not None else None
+    )
+
+    if target_model is not None:
+        grounded_label_en = f"Offline Simulation for `{target_model}`"
+        grounded_label_zh = f"`{target_model}` 离线成本模拟"
+        grounded = _tool_compare_models({"to": target_model, "period": period}, now=now)
+    else:
+        summary = _tool_usage_summary({"period": period}, now=now)
+        pricing_info = _tool_pricing_status({})
+        rates_table = outcomes._reference_rates()
+        candidates = [m for m in compare_cli.DEFAULT_BASKET if m in rates_table]
+        grounded_label_en = "Top Models & Available Pricing Summary"
+        grounded_label_zh = "常用模型与本地参考价摘要"
+        grounded = {
+            "period": period,
+            "since": summary["since"],
+            "until": summary["until"],
+            "requests": summary["requests"],
+            "cost_usd": summary["cost_usd"],
+            "pricing": summary["pricing"],
+            "top_models": summary["top_models"],
+            "pricing_status": pricing_info,
+            "benchmark_candidates": candidates,
+        }
+
+    grounded_json = json.dumps(grounded, ensure_ascii=False, indent=2)
+    if lang == "zh":
+        description = "基于本地参考价的模型切换成本评估建议"
+        text = (
+            f"请根据以下脱敏本地聚合数据，评估我在 {period} 周期内切换模型的可行性与成本影响。\n"
+            "要求：\n"
+            "1. 分析当前真实负载与缓存占比，说明估算金额和未估价部分（若有）。\n"
+            "2. 如果包含目标模型模拟结果，说明差额、覆盖度（missing_parts）以及是否值得切换。\n"
+            "3. 如果未指定目标模型，从基准候选列表中推荐 1-2 个适合降本对比的模型并说明理由。\n"
+            "4. 提醒仅基于相同 token 数离线估算，未计入分词器与质量差异。\n\n"
+            f"### {grounded_label_zh}\n```json\n{grounded_json}\n```"
+        )
+    else:
+        description = "Model switch savings and trade-off advisor grounded in offline reference rates"
+        text = (
+            f"Evaluate model-switching options for my '{period}' workload using only "
+            "the sanitized local aggregate data below.\n"
+            "Please cover:\n"
+            "1. Current workload shape (cost, cache share, and any unpriced tokens).\n"
+            "2. If a target simulation is provided, explain the cost delta, coverage/missing_parts, and trade-offs.\n"
+            "3. If no target model was specified, suggest 1-2 candidate models worth simulating from benchmark_candidates.\n"
+            "4. Note that offline simulation replays identical token counts without modeling tokenization or quality differences.\n\n"
+            f"### {grounded_label_en}\n```json\n{grounded_json}\n```"
+        )
+    return {
+        "description": description,
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": text}},
+        ],
+    }
+
+
+def _prompt_budget_health_check(arguments, *, now=None):
+    _check_unexpected_keys(arguments, ("lang",))
+    lang = _validate_prompt_lang(arguments.get("lang"))
+    budget = _tool_budget_status({}, now=now)
+    budget_json = json.dumps(budget, ensure_ascii=False, indent=2)
+
+    if lang == "zh":
+        description = "基于本地脱敏预算状态的预算健康度检查"
+        text = (
+            "请根据以下脱敏预算状态 JSON，评估我当前的 AI CLI 花费节奏与预算风险。\n"
+            "要求：\n"
+            "1. 总结本月与今日已花费、日均消耗、预计月末花费及预算使用率（若已配置）。\n"
+            "2. 指出告警状态以及未估价 token 占比可能带来的低估风险。\n"
+            "3. 给出 2 条简明建议（例如调整预算上限、控制高成本模型使用或优化缓存）。\n\n"
+            f"### 预算状态\n```json\n{budget_json}\n```"
+        )
+    else:
+        description = "Budget pacing and risk assessment grounded in sanitized local budget status"
+        text = (
+            "Assess my AI CLI spend pacing and budget health using only the sanitized "
+            "budget status JSON below.\n"
+            "Please cover:\n"
+            "1. Month-to-date and daily spend, daily burn rate, projected month-end spend, and limit utilization (if configured).\n"
+            "2. Warning state and any underestimation risk from unpriced tokens.\n"
+            "3. Two concise recommendations (budget threshold tuning, model mix, or cache hygiene).\n\n"
+            f"### Budget Status\n```json\n{budget_json}\n```"
+        )
+    return {
+        "description": description,
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": text}},
+        ],
+    }
+
+
+_PROMPTS = {
+    "weekly-spend-review": _prompt_weekly_spend_review,
+    "model-switch-advisor": _prompt_model_switch_advisor,
+    "budget-health-check": _prompt_budget_health_check,
 }
 
 
@@ -801,12 +1529,95 @@ def handle_message(raw_text, *, err_stream=None):
                  else DEFAULT_PROTOCOL_VERSION)
         return _jsonrpc_result(req_id, {
             "protocolVersion": proto,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {},
+                "resources": {"subscribe": False, "listChanged": False},
+                "prompts": {"listChanged": False},
+            },
             "serverInfo": {"name": SERVER_NAME, "version": __version__},
         })
 
     if method == "ping":
         return _jsonrpc_result(req_id, {})
+
+    if method == "resources/list":
+        if params is not None and not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        return _jsonrpc_result(req_id, {"resources": _resource_definitions()})
+
+    if method == "resources/read":
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: uri must be a non-empty string")
+        uri = uri.strip()
+        handler = _RESOURCES.get(uri)
+        if handler is None:
+            valid_uris = ", ".join(_RESOURCES)
+            return _jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                f"Unknown resource URI; choose from {valid_uris}",
+            )
+        try:
+            payload = handler()
+        except Exception as exc:
+            if err_stream is not None:
+                try:
+                    err_stream.write(f"tokens mcp: resource {uri} failed ({type(exc).__name__})\n")
+                    err_stream.flush()
+                except OSError:
+                    pass
+            return _jsonrpc_error(req_id, INTERNAL_ERROR, f"Internal error ({type(exc).__name__})")
+        return _jsonrpc_result(req_id, {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                }
+            ]
+        })
+
+    if method == "prompts/list":
+        if params is not None and not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        return _jsonrpc_result(req_id, {"prompts": _prompt_definitions()})
+
+    if method == "prompts/get":
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params")
+        prompt_name = params.get("name")
+        if not isinstance(prompt_name, str) or not prompt_name.strip():
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: prompt name required")
+        prompt_name = prompt_name.strip()
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return _jsonrpc_error(req_id, INVALID_PARAMS, "Invalid params: arguments must be an object")
+        handler = _PROMPTS.get(prompt_name)
+        if handler is None:
+            valid_prompts = ", ".join(_PROMPTS)
+            return _jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                f"Unknown prompt; choose from {valid_prompts}",
+            )
+        try:
+            result = handler(arguments)
+        except ToolArgumentError as exc:
+            return _jsonrpc_error(req_id, INVALID_PARAMS, f"Invalid params: {exc}")
+        except Exception as exc:
+            if err_stream is not None:
+                try:
+                    err_stream.write(f"tokens mcp: prompt {prompt_name} failed ({type(exc).__name__})\n")
+                    err_stream.flush()
+                except OSError:
+                    pass
+            return _jsonrpc_error(req_id, INTERNAL_ERROR, f"Internal error ({type(exc).__name__})")
+        return _jsonrpc_result(req_id, result)
 
     if method == "tools/list":
         if params is not None and not isinstance(params, dict):
@@ -982,9 +1793,29 @@ def _strip_mcp_command(raw_argv):
     return result
 
 
+def _ensure_utf8_stdio(stream):
+    if os.environ.get("PYTHONIOENCODING"):
+        return
+    reconfigure = getattr(stream, "reconfigure", None)
+    if not callable(reconfigure):
+        return
+    encoding = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+    if encoding == "utf8":
+        return
+    try:
+        reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def run_cli(argv, *, in_stream=None, out_stream=None, err_stream=None, text_stream=None):
     """Entry point for ``tokens mcp [--print-config [--client ...]]``."""
     from .cli import cli_error_language, cli_lang_hint
+
+    if text_stream is None:
+        _ensure_utf8_stdio(sys.stdout)
+    if err_stream is None:
+        _ensure_utf8_stdio(sys.stderr)
 
     raw = list(argv)
     parser = build_parser(cli_error_language(cli_lang_hint(raw)))

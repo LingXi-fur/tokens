@@ -395,8 +395,9 @@
     const costEntryByKey = new Map();
     if (costView && Array.isArray(costView.entries)) {
       costView.entries.forEach(e => {
-        const k = e.source + '::' + e.model;
-        costEntryByKey.set(k, e);
+        if (e && e.model && typeof e.model.source === 'string' && typeof e.model.model === 'string') {
+          costEntryByKey.set(e.model.source + '::' + e.model.model, e);
+        }
       });
     }
 
@@ -548,11 +549,18 @@
       pendingModelCount = costView.pendingCount || 0;
       costEntryByKey.forEach((e, k) => {
         const mb = modelMap.get(k);
-        if (mb && e.status === 'priced') {
-          mb.costScaled = e.cost || 0n;
+        if (!mb) return;
+        if (e.fullPriced) {
+          mb.costScaled = e.costScaled || 0n;
           mb.priced = true;
           mb.pending = false;
+        } else {
+          mb.costScaled = 0n;
+          mb.priced = false;
+          mb.pending = true;
         }
+        mb.isUserOverride = !!(e.reference && e.reference.catalog === 'user_override');
+        mb.reference = e.reference || null;
       });
     }
 
@@ -1092,6 +1100,7 @@
     if (rect.width < 10 || rect.height < 10) return;
 
     if (isMountainActive()) {
+      hideBudgetWaterline();
       drawMountainChart(stage, canvas, rect);
       return;
     }
@@ -1119,7 +1128,11 @@
 
     const daily = currentAgg.daily;
     const { money: useCost, values: vals, mean, peak } = chartStats();
-    const maxVal = Math.max(...vals, useCost ? 0.01 : 1) * 1.12;
+    const peakVal = Math.max(...vals, useCost ? 0.01 : 1);
+    const bt = getBudgetTargets();
+    const dailyTarget = (useCost && isUsdCurrency() && bt && bt.daily !== null) ? bt.daily : null;
+    const waterlineCapped = dailyTarget !== null && dailyTarget > peakVal * 3;
+    const maxVal = (dailyTarget !== null && !waterlineCapped ? Math.max(peakVal, dailyTarget) : peakVal) * 1.12;
 
     const padL = 48, padR = 12, padT = 14, padB = 26;
     const plotW = Math.max(10, W - padL - padR);
@@ -1150,11 +1163,14 @@
     }
 
     if (!daily.length) {
+      hideBudgetWaterline();
       chartGeom = { pts: [], padL, padR, padT, padB, plotW, plotH };
       document.getElementById('bento-chart-tooltip').hidden = true;
       document.getElementById('bento-chart-span').textContent = '';
       return;
     }
+
+    renderBudgetWaterline({ dailyTarget, peakVal, maxVal, waterlineCapped, padL, padR, padT, plotH });
 
     if (peak >= 0 && ctx.setLineDash) {
       const y = padT + plotH * (1 - mean / maxVal);
@@ -1323,10 +1339,12 @@
     }
 
     if (!tools.length) {
+      clearToolHoverFocus();
       bar.innerHTML = '';
       legend.innerHTML = `<div class="bento-empty">${en ? 'No tool usage in this range' : '该时间范围内暂无工具用量'}</div>`;
       return;
     }
+    clearToolHoverFocus();
 
     bar.innerHTML = tools.map((tr, i) => {
       const val = useCost ? tr.cost : tr.tokens;
@@ -1360,22 +1378,71 @@
     const bindItem = btn => {
       btn.addEventListener('click', () => {
         const id = btn.dataset.tool;
+        clearToolHoverFocus();
         bentoState.toolFilter = bentoState.toolFilter === id ? null : id;
         bentoState.hoverIdx = null;
         bentoState.lockedIdx = null;
         renderBentoAll(false);
       });
-      btn.addEventListener('pointerenter', () => highlightModelSource(btn.dataset.tool));
-      btn.addEventListener('pointerleave', () => highlightModelSource(null));
+      btn.addEventListener('pointerenter', () => {
+        toolHoverState.hovered = btn.dataset.tool || null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('pointerleave', () => {
+        if (toolHoverState.hovered === btn.dataset.tool) toolHoverState.hovered = null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('focus', () => {
+        toolHoverState.focused = btn.dataset.tool || null;
+        applyToolHoverFocus();
+      });
+      btn.addEventListener('blur', () => {
+        if (toolHoverState.focused === btn.dataset.tool) toolHoverState.focused = null;
+        applyToolHoverFocus();
+      });
     };
     bar.querySelectorAll('.storage-seg').forEach(bindItem);
     legend.querySelectorAll('.tool-row').forEach(bindItem);
+  }
+
+  const toolHoverState = { hovered: null, focused: null };
+
+  function clearToolHoverFocus() {
+    toolHoverState.hovered = null;
+    toolHoverState.focused = null;
+    applyToolHoverFocus();
+  }
+
+  function applyToolHoverFocus() {
+    const active = toolHoverState.hovered || toolHoverState.focused || null;
+    const card = document.querySelector('.bento-tools-card');
+    if (card) {
+      if (active) card.setAttribute('data-tk-glass-hover-tool', active);
+      else card.removeAttribute('data-tk-glass-hover-tool');
+    }
+    document.querySelectorAll('#bento-storage-bar .storage-seg, #bento-storage-legend .tool-row').forEach(el => {
+      el.classList.toggle('is-dimmed', !!active && el.dataset.tool !== active);
+    });
+    highlightModelSource(active);
   }
 
   function highlightModelSource(src) {
     document.querySelectorAll('#bento-model-rows .model-trigger').forEach(el => {
       el.classList.toggle('is-hl', !!src && el.dataset.source === src);
     });
+  }
+
+  let lastKpiTokensStr = '';
+  function setKpiTokensText(el, nextText) {
+    if (!el) return;
+    const changed = lastKpiTokensStr && lastKpiTokensStr !== nextText;
+    lastKpiTokensStr = nextText;
+    el.textContent = nextText;
+    if (changed && !isReducedMotion()) {
+      el.classList.remove('tk-kpi-roll');
+      void el.offsetWidth;
+      el.classList.add('tk-kpi-roll');
+    }
   }
 
   /* ---- Mini KPIs: Cache Hit & Total Tokens ---- */
@@ -1390,7 +1457,7 @@
       cacheEl.textContent = day.tokens ? rate.toFixed(1) + '%' : '—';
       savedEl.textContent = (en ? 'Read ' : '缓存读 ') + fmtTokensCompact(day.cr);
       barEl.style.width = Math.min(100, rate).toFixed(1) + '%';
-      document.getElementById('bento-kpi-tokens').textContent = fmtTokensCompact(day.tokens);
+      setKpiTokensText(document.getElementById('bento-kpi-tokens'), fmtTokensCompact(day.tokens));
       document.getElementById('bento-kpi-calls').textContent = fmtInt(day.calls) + (en ? ' calls' : ' 次调用');
       document.getElementById('bento-kpi-today').textContent = day.date;
       return;
@@ -1412,7 +1479,7 @@
     const tokEl = document.getElementById('bento-kpi-tokens');
     const callsEl = document.getElementById('bento-kpi-calls');
     const todayEl = document.getElementById('bento-kpi-today');
-    if (tokEl) tokEl.textContent = fmtTokensCompact(currentAgg.tokens);
+    if (tokEl) setKpiTokensText(tokEl, fmtTokensCompact(currentAgg.tokens));
     const avg = currentAgg.tokens / Math.max(currentAgg.daily.length, 1);
     if (callsEl) {
       callsEl.textContent = en
@@ -1579,13 +1646,25 @@
     return defaultColor;
   }
 
+  function resolveQuotaArcTone(win, defaultColor) {
+    if (win.ringState === 'stale') return 'stale';
+    const pct = Math.max(0, Math.min(100, win.pct));
+    if (pct >= 100) return 'error';
+    if (pct >= 80) return 'warn';
+    return defaultColor === 'var(--accent-ring-inner)' ? 'inner' : 'accent';
+  }
+
   function renderQuotaArcSvg(win, radius, strokeWidth, color, maskId, animateFirst) {
     const circ = 2 * Math.PI * radius;
     const pct = Math.max(0, Math.min(100, win.pct));
     const offset = circ * (1 - pct / 100);
     const isEst = win.ringState === 'estimated';
     const isStale = win.ringState === 'stale';
-    const arcCls = isEst ? 'ring-arc is-estimated' : (isStale ? 'ring-arc is-stale' : 'ring-arc');
+    const tone = resolveQuotaArcTone(win, color);
+    const isLuminous = !isEst && !isStale && pct > 0;
+    const arcCls = isEst
+      ? 'ring-arc is-estimated'
+      : (isStale ? 'ring-arc is-stale' : (isLuminous ? 'ring-arc is-luminous' : 'ring-arc is-zero'));
 
     if (isEst) {
       return `
@@ -1602,12 +1681,39 @@
           stroke-dasharray="6 3.5" opacity="0.88" mask="url(#${maskId})"/>
       `;
     }
+    if (!isLuminous) {
+      return `
+        <circle cx="52" cy="52" r="${radius}" stroke="${color}" stroke-width="${strokeWidth}"
+          stroke-dasharray="${circ.toFixed(2)}"
+          stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+          data-target-offset="${offset.toFixed(2)}"
+          data-ring-tone="${tone}"
+          class="${arcCls}"/>
+      `;
+    }
+    const gradId = `${maskId}-grad`;
+    const cStart = `var(--tk-glass-ring-${tone}-start)`;
+    const cEnd = `var(--tk-glass-ring-${tone}-end)`;
+    const arcPath = `M ${52 + radius} 52 A ${radius} ${radius} 0 1 1 ${52 - radius} 52 A ${radius} ${radius} 0 1 1 ${52 + radius} 52`;
     return `
+      <defs>
+        <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" style="stop-color:${cStart}"/>
+          <stop offset="100%" style="stop-color:${cEnd}"/>
+        </linearGradient>
+      </defs>
       <circle cx="52" cy="52" r="${radius}" stroke="${color}" stroke-width="${strokeWidth}"
         stroke-dasharray="${circ.toFixed(2)}"
         stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
         data-target-offset="${offset.toFixed(2)}"
+        data-ring-tone="${tone}"
         class="${arcCls}"/>
+      <path d="${arcPath}" stroke="url(#${gradId})" stroke-width="${strokeWidth}"
+        stroke-dasharray="${circ.toFixed(2)}"
+        stroke-dashoffset="${(animateFirst ? circ : offset).toFixed(2)}"
+        data-target-offset="${offset.toFixed(2)}"
+        data-ring-tone="${tone}"
+        class="ring-arc-sheen" aria-hidden="true"/>
     `;
   }
 
@@ -1801,6 +1907,9 @@
         ? fmtScaledCost(m.costScaled)
         : (m.uncertain ? (en ? 'Unverified' : '口径未确认') : (en ? 'Unpriced' : '待定价'));
       const savedText = m.savedScaled > 0n ? fmtScaledCost(m.savedScaled) : '—';
+      const overrideBadge = m.isUserOverride
+        ? `<span class="pricing-catalog-badge pricing-override-badge">${esc(en ? 'Override' : '本地覆写')}</span>`
+        : '';
       return `
         <div class="model-item">
           <button type="button" class="model-trigger" data-model="${esc(m.key)}" data-source="${esc(m.source)}" aria-expanded="${isExp}">
@@ -1808,7 +1917,7 @@
               <span class="tool-badge" aria-hidden="true">${TOOL_ICONS[m.source] || TOOL_ICONS.other}</span>
               <span class="model-text-wrap">
                 <span class="model-label">${esc(m.name)}</span>
-                <span class="model-source">${esc(sourceLabel(m.source))}</span>
+                <span class="model-meta-row"><span class="model-source">${esc(sourceLabel(m.source))}</span>${overrideBadge}</span>
               </span>
             </span>
             <span class="r num">${esc(fmtTokensCompact(m.tokens))}</span>
@@ -1902,6 +2011,7 @@
     setText('bento-tokens-title', '总 Token', 'Total Tokens');
     setText('bento-quota-title', '套餐额度', 'Subscription Quotas');
     setText('bento-leg-warn', '≥80% 预警', '≥80% Alert');
+    setText('bento-replay-title', '换个模型，费用会变多少？', 'What would another model cost?');
     setText('bento-model-title', '按模型明细', 'Model Breakdown');
     setText('bento-model-sub', '按官方参考价估算，点击任意行展开输入、输出与缓存拆解', 'Official reference estimates · Click any row for token breakdown');
     setText('bento-price-shortcut', '设置单价', 'Set prices');
@@ -1938,6 +2048,55 @@
       if (dBtn) dBtn.textContent = en ? 'Dark' : '深色';
       if (lBtn) lBtn.textContent = en ? 'Light' : '浅色';
     }
+    const shareSkinSeg = document.getElementById('bento-share-skin-seg');
+    if (shareSkinSeg) {
+      shareSkinSeg.setAttribute('aria-label', en ? 'Card finish' : '卡片材质');
+      const gBtn = shareSkinSeg.querySelector('[data-share-skin="glass"]');
+      const tBtn = shareSkinSeg.querySelector('[data-share-skin="titanium"]');
+      const iBtn = shareSkinSeg.querySelector('[data-share-skin="ink"]');
+      if (gBtn) gBtn.textContent = en ? 'Glass' : '液态玻璃';
+      if (tBtn) tBtn.textContent = en ? 'Titanium' : '钛金属';
+      if (iBtn) iBtn.textContent = en ? 'Ink' : '极简墨';
+    }
+    const cmdkBtn = document.getElementById('bento-cmdk-btn');
+    if (cmdkBtn) {
+      const lbl = en ? 'Open command palette (⌘K)' : '打开命令面板 (⌘K)';
+      cmdkBtn.setAttribute('aria-label', lbl);
+      cmdkBtn.setAttribute('title', lbl);
+    }
+    const dockEl = document.getElementById('bento-glass-dock');
+    if (dockEl) dockEl.setAttribute('aria-label', en ? 'Floating quick bar' : '快捷浮动栏');
+    const dockRanges = document.getElementById('dock-ranges');
+    if (dockRanges) {
+      dockRanges.setAttribute('aria-label', en ? 'Quick time range' : '快捷时间范围');
+      const r7 = dockRanges.querySelector('[data-dock-range="7d"]');
+      if (r7) r7.textContent = en ? '7d' : '7天';
+      const r30 = dockRanges.querySelector('[data-dock-range="30d"]');
+      if (r30) r30.textContent = en ? '30d' : '30天';
+      const rAll = dockRanges.querySelector('[data-dock-range="all"]');
+      if (rAll) rAll.textContent = en ? 'All' : '全部';
+    }
+    const dockCmdk = document.getElementById('dock-cmdk-btn');
+    if (dockCmdk) {
+      dockCmdk.setAttribute('aria-label', en ? 'Command palette (⌘K)' : '命令面板 (⌘K)');
+      dockCmdk.setAttribute('title', en ? 'Command palette (⌘K)' : '命令面板 (⌘K)');
+    }
+    const dockShare = document.getElementById('dock-share-btn');
+    if (dockShare) {
+      dockShare.setAttribute('aria-label', en ? 'Share card' : '分享匿名卡片');
+      dockShare.setAttribute('title', en ? 'Share card' : '分享匿名卡片');
+    }
+    setText('tk-cmdk-title', '命令面板', 'Command Palette');
+    setText('tk-cmdk-empty', '未找到匹配的命令', 'No matching commands');
+    setText('tk-cmdk-hint-nav', '选择', 'Navigate');
+    setText('tk-cmdk-hint-run', '执行', 'Run');
+    setText('tk-cmdk-hint-close', '关闭', 'Close');
+    const cmdkInput = document.getElementById('tk-cmdk-input');
+    if (cmdkInput) {
+      cmdkInput.placeholder = en
+        ? 'Search ranges, theme, tools, models, or actions…'
+        : '搜索范围、主题、工具、模型或操作…';
+    }
     const shareClose = document.getElementById('bento-share-close');
     if (shareClose) shareClose.setAttribute('aria-label', en ? 'Close share card dialog' : '关闭分享卡片弹窗');
     const shareCanvas = document.getElementById('bento-share-canvas');
@@ -1966,6 +2125,16 @@
     syncMountainControlsUI();
   }
 
+  function renderReplay() {
+    const panel = document.getElementById('bento-replay-panel');
+    if (!panel || !globalThis.TokensReplay) return;
+    panel.ontoggle = renderReplay;
+    if (panel.open) {
+      globalThis.TokensReplay.render(document.getElementById('bento-replay'),
+        currentAgg && currentAgg.costView, isEn());
+    }
+  }
+
   function renderBentoAll(instantReel) {
     if (typeof livePrepare !== 'undefined' && livePrepare) return;
     applyBentoI18n();
@@ -1986,8 +2155,11 @@
     renderA11yTable();
     renderBentoQuotaRings();
     renderBentoModels();
+    renderReplay();
     // Discovery is independent of the visible metric, selected day and tool filter.
     if (DATA.cost?.schema === 1) window.__pricingUi?.maybeAutoSync(allToolsAgg.pendingModelCount);
+    updateGlassDock();
+    syncBorderBeam();
     if (shareModalIsOpen()) renderBentoShareModalPreview();
   }
 
@@ -2071,13 +2243,16 @@
   // Deep analysis open/close & Settings shortcuts
   document.getElementById('open-deep-analysis-btn')?.addEventListener('click', () => {
     if (typeof setDeepAnalysisOpen === 'function') setDeepAnalysisOpen(true);
+    syncDockVisibility();
   });
   document.getElementById('close-deep-analysis-btn')?.addEventListener('click', () => {
     if (typeof setDeepAnalysisOpen === 'function') setDeepAnalysisOpen(false, true);
+    syncDockVisibility();
   });
   document.getElementById('pop-deep-btn')?.addEventListener('click', () => {
     closeModsPopover();
     if (typeof setDeepAnalysisOpen === 'function') setDeepAnalysisOpen(true);
+    syncDockVisibility();
   });
   document.getElementById('bento-price-shortcut')?.addEventListener('click', () => {
     if (typeof openCostEditor === 'function') openCostEditor();
@@ -2328,6 +2503,7 @@
   };
 
   let shareCardTheme = 'dark';
+  let shareCardSkin = 'glass';
   let shareLastFocus = null;
 
   function shareCleanLabel(value, maxWidth) {
@@ -2540,8 +2716,29 @@
     const ctx = canvas.getContext('2d');
     if (!ctx) return false;
     const theme = (opts && opts.theme === 'light') ? 'light' : 'dark';
+    const skin = (opts && (opts.skin === 'titanium' || opts.skin === 'ink')) ? opts.skin : 'glass';
     const en = opts && opts.lang ? opts.lang === 'en' : isEn();
-    const p = SHARE_THEMES[theme];
+    const basePalette = SHARE_THEMES[theme];
+    const p = Object.assign({}, basePalette);
+    if (skin === 'ink') {
+      p.accent = theme === 'dark' ? '#F5F5F7' : '#1D1D1F';
+      p.textOnAccent = theme === 'dark' ? '#111113' : '#FFFFFF';
+      p.sparkPeak = theme === 'dark' ? '#F5F5F7' : '#1D1D1F';
+      p.sparkBar = theme === 'dark' ? 'rgba(245,245,247,0.34)' : 'rgba(29,29,31,0.28)';
+      p.series = theme === 'dark'
+        ? ['#F5F5F7', '#A1A1A6', '#7C7C82', '#5A5A60', '#3E3E42']
+        : ['#1D1D1F', '#5A5A60', '#7E7E84', '#A4A4AA', '#C6C6CC'];
+      p.hairline = theme === 'dark' ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.14)';
+    } else if (skin === 'titanium') {
+      p.accent = theme === 'dark' ? '#D1D1D6' : '#48484A';
+      p.textOnAccent = theme === 'dark' ? '#1C1C1E' : '#F5F5F7';
+      p.sparkPeak = theme === 'dark' ? '#E5E5EA' : '#2C2C2E';
+      p.sparkBar = theme === 'dark' ? 'rgba(209,209,214,0.36)' : 'rgba(72,72,74,0.30)';
+      p.series = theme === 'dark'
+        ? ['#E5E5EA', '#B4B4BC', '#8E8E96', '#696970', '#4A4A50']
+        : ['#3A3A3C', '#5C5C62', '#818187', '#A4A4AC', '#C5C5CC'];
+      p.hairline = theme === 'dark' ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.14)';
+    }
     const hasPricing = !!summary.hasPricing;
     const isEmpty = summary.totalCalls === 0 && summary.totalTokens === 0;
     const curSym = summary.currencySymbol || '$';
@@ -2595,9 +2792,52 @@
     ctx.setTransform(SHARE_CARD_SCALE, 0, 0, SHARE_CARD_SCALE, 0, 0);
     ctx.textBaseline = 'alphabetic';
 
-    // Flat background canvas (no gradients, no blur)
-    ctx.fillStyle = p.canvas;
-    ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+    // Backdrop canvas per selected skin (keeps outer corner pixels pure #000/#E8E8ED on glass skin)
+    if (skin === 'titanium') {
+      const bgGrad = ctx.createLinearGradient(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      if (theme === 'dark') {
+        bgGrad.addColorStop(0, '#1B1C20');
+        bgGrad.addColorStop(0.5, '#111216');
+        bgGrad.addColorStop(1, '#202126');
+      } else {
+        bgGrad.addColorStop(0, '#DFDFE5');
+        bgGrad.addColorStop(0.5, '#ECECF0');
+        bgGrad.addColorStop(1, '#D6D6DD');
+      }
+      ctx.fillStyle = bgGrad;
+      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      ctx.save();
+      ctx.strokeStyle = theme === 'dark' ? 'rgba(255,255,255,0.024)' : 'rgba(0,0,0,0.022)';
+      ctx.lineWidth = 1;
+      for (let by = 6; by < SHARE_CARD_H; by += 8) {
+        ctx.beginPath();
+        ctx.moveTo(0, by + 0.5);
+        ctx.lineTo(SHARE_CARD_W, by + 0.5);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (skin === 'ink') {
+      ctx.fillStyle = theme === 'dark' ? '#09090B' : '#F4F4F2';
+      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+    } else {
+      ctx.fillStyle = p.canvas;
+      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      // Restrained interior ambient glow kept well clear of outer corner pixels
+      ctx.save();
+      const aura = ctx.createRadialGradient(340, 290, 24, 340, 290, 440);
+      if (theme === 'dark') {
+        aura.addColorStop(0, 'rgba(10,132,255,0.22)');
+        aura.addColorStop(0.55, 'rgba(10,132,255,0.06)');
+        aura.addColorStop(1, 'rgba(0,0,0,0)');
+      } else {
+        aura.addColorStop(0, 'rgba(0,102,204,0.13)');
+        aura.addColorStop(0.55, 'rgba(0,102,204,0.03)');
+        aura.addColorStop(1, 'rgba(232,232,237,0)');
+      }
+      ctx.fillStyle = aura;
+      ctx.fillRect(24, 24, SHARE_CARD_W - 48, SHARE_CARD_H - 48);
+      ctx.restore();
+    }
 
     // Top row: brand mark + subtitle
     fillStrokeRoundRect(ctx, 48, 36, 40, 40, 11, p.accent, null, 0);
@@ -2629,9 +2869,48 @@
     ctx.textAlign = 'center';
     ctx.fillText(truncateCanvasText(ctx, periodText, periodPillW - 24), periodPillX + periodPillW / 2, 61);
 
-    // Two Bento cards
-    fillStrokeRoundRect(ctx, 48, 108, 560, 432, 24, p.card, p.hairline, 1);
-    fillStrokeRoundRect(ctx, 628, 108, 524, 432, 24, p.card, p.hairline, 1);
+    // Two Bento cards with skin-specific surface & specular top rim
+    const drawShareBentoCard = (cx, cy, cw, ch) => {
+      if (skin === 'glass') {
+        const cardFill = theme === 'dark' ? 'rgba(28,28,32,0.88)' : 'rgba(248,248,252,0.88)';
+        const borderCol = theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(60,60,67,0.12)';
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, cardFill, borderCol, 1);
+        ctx.save();
+        canvasRoundRectPath(ctx, cx + 1, cy + 1, cw - 2, ch - 2, 23);
+        ctx.clip();
+        const topRim = ctx.createLinearGradient(cx, cy, cx, cy + 28);
+        topRim.addColorStop(0, theme === 'dark' ? 'rgba(255,255,255,0.13)' : 'rgba(255,255,255,0.75)');
+        topRim.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.fillStyle = topRim;
+        ctx.fillRect(cx, cy, cw, 28);
+        ctx.restore();
+      } else if (skin === 'titanium') {
+        const tg = ctx.createLinearGradient(cx, cy, cx + cw, cy + ch);
+        if (theme === 'dark') {
+          tg.addColorStop(0, '#26272C');
+          tg.addColorStop(0.5, '#1D1E22');
+          tg.addColorStop(1, '#292A30');
+        } else {
+          tg.addColorStop(0, '#F7F7F9');
+          tg.addColorStop(0.5, '#ECECF0');
+          tg.addColorStop(1, '#F2F2F5');
+        }
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, tg, p.hairline, 1.25);
+        ctx.save();
+        ctx.strokeStyle = theme === 'dark' ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.85)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx + 24, cy + 1.5);
+        ctx.lineTo(cx + cw - 24, cy + 1.5);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        const inkCard = theme === 'dark' ? '#111114' : '#FFFFFF';
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, inkCard, p.hairline, 1.25);
+      }
+    };
+    drawShareBentoCard(48, 108, 560, 432);
+    drawShareBentoCard(628, 108, 524, 432);
 
     // ---- Left Hero Card ----
     ctx.textAlign = 'left';
@@ -2895,12 +3174,21 @@
     });
   }
 
+  function syncShareSkinButtons() {
+    document.querySelectorAll('#bento-share-skin-seg button[data-share-skin]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.shareSkin === shareCardSkin));
+    });
+    const preview = document.getElementById('bento-share-preview');
+    if (preview) preview.setAttribute('data-skin', shareCardSkin);
+  }
+
   function renderBentoShareModalPreview() {
     const canvas = document.getElementById('bento-share-canvas');
     if (!canvas) return null;
     syncShareThemeButtons();
+    syncShareSkinButtons();
     const summary = buildBentoShareCardData();
-    renderBentoShareCardCanvas(canvas, summary, { theme: shareCardTheme, lang: isEn() ? 'en' : 'zh' });
+    renderBentoShareCardCanvas(canvas, summary, { theme: shareCardTheme, skin: shareCardSkin, lang: isEn() ? 'en' : 'zh' });
     return summary;
   }
 
@@ -2912,6 +3200,7 @@
     setShareStatus('', '');
     applyBentoI18n();
     renderBentoShareModalPreview();
+    resetShareTilt();
     const dlBtn = document.getElementById('bento-share-download');
     if (typeof openModal === 'function') {
       openModal(modal, dlBtn, shareLastFocus);
@@ -2921,11 +3210,13 @@
       document.body.classList.add('modal-open');
       if (dlBtn) dlBtn.focus();
     }
+    syncDockVisibility();
   }
 
   function closeBentoShareModal() {
     const modal = document.getElementById('bento-share-modal');
     if (!modal || !modal.classList.contains('open')) return;
+    resetShareTilt();
     if (typeof closeModal === 'function') {
       closeModal(modal);
     } else {
@@ -2936,6 +3227,7 @@
       }
       if (shareLastFocus && document.contains(shareLastFocus)) shareLastFocus.focus();
     }
+    syncDockVisibility();
   }
 
   function downloadBentoSharePng() {
@@ -3015,6 +3307,731 @@
       renderBentoShareModalPreview();
     });
   });
+  document.querySelectorAll('#bento-share-skin-seg button[data-share-skin]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.shareSkin;
+      shareCardSkin = (next === 'titanium' || next === 'ink') ? next : 'glass';
+      setShareStatus('', '');
+      renderBentoShareModalPreview();
+    });
+  });
+
+  // Pointer-driven subtle 3D tilt + holographic specular sheen (max ±5deg)
+  const shareTiltStage = document.getElementById('bento-share-tilt-stage');
+  const sharePreviewCard = document.getElementById('bento-share-preview');
+  function resetShareTilt() {
+    if (!sharePreviewCard) return;
+    sharePreviewCard.classList.remove('is-tilting');
+    sharePreviewCard.style.setProperty('--tilt-x', '0deg');
+    sharePreviewCard.style.setProperty('--tilt-y', '0deg');
+    sharePreviewCard.style.setProperty('--sheen-op', '0');
+  }
+  if (shareTiltStage && sharePreviewCard) {
+    shareTiltStage.addEventListener('pointermove', e => {
+      if (isReducedMotion() || e.pointerType === 'touch') return;
+      const rect = sharePreviewCard.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const px = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const py = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const tiltY = ((px - 0.5) * 10).toFixed(2);
+      const tiltX = ((0.5 - py) * 10).toFixed(2);
+      sharePreviewCard.classList.add('is-tilting');
+      sharePreviewCard.style.setProperty('--tilt-x', tiltX + 'deg');
+      sharePreviewCard.style.setProperty('--tilt-y', tiltY + 'deg');
+      sharePreviewCard.style.setProperty('--sheen-x', (px * 100).toFixed(1) + '%');
+      sharePreviewCard.style.setProperty('--sheen-y', (py * 100).toFixed(1) + '%');
+      sharePreviewCard.style.setProperty('--sheen-op', shareCardSkin === 'ink' ? '0' : '1');
+    });
+    shareTiltStage.addEventListener('pointerleave', resetShareTilt);
+  }
+
+  /* ===== #150 v0.6.0: Dynamic Island Floating Dock, Border Beam, and ⌘K Command Palette ===== */
+  /* ===== #166 Liquid Glass Phase 3: Read-Only Daily Budget Waterline & Dock Pill ===== */
+  function getBudgetTargets() {
+    const bt = DATA && DATA.budget_targets;
+    if (!bt || typeof bt !== 'object') return null;
+    const rawM = bt.monthly_usd;
+    const rawD = bt.daily_usd;
+    const monthly = (typeof rawM === 'number' && Number.isFinite(rawM) && rawM > 0) ? rawM : null;
+    const daily = (typeof rawD === 'number' && Number.isFinite(rawD) && rawD > 0) ? rawD : null;
+    if (monthly === null && daily === null) return null;
+    const warn = (typeof bt.warn_percent === 'number' && Number.isInteger(bt.warn_percent) && bt.warn_percent >= 1 && bt.warn_percent <= 100)
+      ? bt.warn_percent
+      : 80;
+    return { monthly, daily, warn };
+  }
+
+  function isUsdCurrency() {
+    return (typeof costPrices === 'undefined' || !costPrices || !costPrices.currency || costPrices.currency === 'USD');
+  }
+
+  function fmtBudgetLimitUsd(val) {
+    if (!Number.isFinite(val)) return '—';
+    if (val >= 1000) return '$' + val.toLocaleString('en-US', { maximumFractionDigits: Number.isInteger(val) ? 0 : 2 });
+    return Number.isInteger(val) ? '$' + val : '$' + val.toFixed(2);
+  }
+
+  function hideBudgetWaterline() {
+    const el = document.getElementById('bento-budget-waterline');
+    if (!el) return;
+    el.hidden = true;
+    el.classList.remove('is-capped', 'is-over', 'is-edge-top', 'is-edge-bottom');
+    el.removeAttribute('aria-label');
+  }
+
+  function renderBudgetWaterline(opts) {
+    const el = document.getElementById('bento-budget-waterline');
+    const badge = document.getElementById('bento-budget-waterline-badge');
+    if (!el || !badge) return;
+    const { dailyTarget, peakVal, maxVal, waterlineCapped, padL, padR, padT, plotH } = opts;
+    if (dailyTarget === null || !Number.isFinite(dailyTarget) || dailyTarget <= 0 || !Number.isFinite(maxVal) || maxVal <= 0) {
+      hideBudgetWaterline();
+      return;
+    }
+    const en = isEn();
+    const limitStr = fmtBudgetLimitUsd(dailyTarget);
+    const isOver = !waterlineCapped && peakVal >= dailyTarget;
+
+    el.hidden = false;
+    el.style.left = padL + 'px';
+    el.style.right = padR + 'px';
+    el.classList.toggle('is-capped', !!waterlineCapped);
+    el.classList.toggle('is-over', isOver);
+    el.classList.remove('is-edge-top', 'is-edge-bottom');
+
+    if (waterlineCapped) {
+      el.style.top = '2px';
+      badge.textContent = en ? `Daily ${limitStr} (> max)` : `日预算 ${limitStr}（高于上限）`;
+      el.setAttribute(
+        'aria-label',
+        en
+          ? `Daily budget ${limitStr} is above the current chart scale`
+          : `日预算 ${limitStr} 高于当前图表纵轴上限`
+      );
+      return;
+    }
+
+    const y = padT + plotH * (1 - dailyTarget / maxVal);
+    el.style.top = y.toFixed(1) + 'px';
+    if (y < padT + 11) el.classList.add('is-edge-top');
+    else if (y > padT + plotH - 11) el.classList.add('is-edge-bottom');
+    badge.textContent = en ? `Daily ${limitStr}` : `日预算 ${limitStr}`;
+    el.setAttribute(
+      'aria-label',
+      en
+        ? (isOver ? `Daily budget ${limitStr} (exceeded on peak day)` : `Daily budget ${limitStr}`)
+        : (isOver ? `日预算 ${limitStr}（峰值日已超支）` : `日预算 ${limitStr}`)
+    );
+  }
+
+  function computeBudgetDockStatus() {
+    const bt = getBudgetTargets();
+    if (!bt || !isUsdCurrency() || !DATA.cost || typeof CostCore === 'undefined') return null;
+    const rawRefDay = (typeof DATA.calendar_day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(DATA.calendar_day))
+      ? DATA.calendar_day
+      : anchorDay();
+    if (!rawRefDay) return null;
+    const refMonth = rawRefDay.slice(0, 7);
+    const monthDays = new Set();
+    const todayDays = new Set([rawRefDay]);
+    if (Array.isArray(DATA.cost.rows)) {
+      for (let i = 0; i < DATA.cost.rows.length; i++) {
+        const d = DATA.cost.rows[i][0];
+        if (typeof d === 'string' && d.startsWith(refMonth) && d <= rawRefDay) monthDays.add(d);
+      }
+    }
+    const sources = new Set();
+    if (Array.isArray(DATA.cost.models)) {
+      DATA.cost.models.forEach(m => { if (m && m.source) sources.add(m.source); });
+    }
+    const models = new Set(DATA.models || []);
+    if (Array.isArray(DATA.cost.models)) {
+      DATA.cost.models.forEach(m => { if (m && m.identity) models.add(m.identity); });
+    }
+    const cfg = (typeof costPrices !== 'undefined' && costPrices) || CostCore.defaultConfig();
+
+    let monthlyInfo = null;
+    if (bt.monthly !== null) {
+      const mView = CostCore.compute(DATA.cost, { days: monthDays, models, sources, config: cfg, catalog: DATA.pricing_catalog });
+      const mSpent = mView && mView.supported ? Number(mView.subtotal || 0n) / 1e12 : 0;
+      const mFull = !!(mView && mView.supported && mView.fullEstimate === true && (mView.pendingCount || 0) === 0);
+      monthlyInfo = {
+        kind: 'monthly',
+        limit: bt.monthly,
+        spent: mSpent,
+        pct: (mSpent / bt.monthly) * 100,
+        isFull: mFull,
+      };
+    }
+
+    let dailyInfo = null;
+    if (bt.daily !== null) {
+      const dView = CostCore.compute(DATA.cost, { days: todayDays, models, sources, config: cfg, catalog: DATA.pricing_catalog });
+      const dSpent = dView && dView.supported ? Number(dView.subtotal || 0n) / 1e12 : 0;
+      const dFull = !!(dView && dView.supported && dView.fullEstimate === true && (dView.pendingCount || 0) === 0);
+      dailyInfo = {
+        kind: 'daily',
+        limit: bt.daily,
+        spent: dSpent,
+        pct: (dSpent / bt.daily) * 100,
+        isFull: dFull,
+      };
+    }
+
+    let chosen = monthlyInfo || dailyInfo;
+    if (monthlyInfo && dailyInfo && dailyInfo.pct >= bt.warn && dailyInfo.pct > monthlyInfo.pct) {
+      chosen = dailyInfo;
+    }
+    if (!chosen) return null;
+    const tone = chosen.pct >= 100 ? 'over' : (chosen.pct >= bt.warn ? 'warn' : 'ok');
+    return { ...chosen, warn: bt.warn, tone };
+  }
+
+  function focusSpendHeroFromDock() {
+    if (isDeepAnalysisOpen() && typeof setDeepAnalysisOpen === 'function') {
+      setDeepAnalysisOpen(false, true);
+    }
+    if (bentoState.metric !== 'cost') {
+      bentoState.metric = 'cost';
+      document.querySelectorAll('#bento-metric-seg button').forEach(b => {
+        b.setAttribute('aria-pressed', String(b.dataset.metric === 'cost'));
+      });
+      updateHeroReadout(false);
+      drawBentoChart();
+    }
+    const hero = document.querySelector('.bento-hero-card');
+    if (hero) {
+      if (!hero.hasAttribute('tabindex')) hero.setAttribute('tabindex', '-1');
+      const reduced = isReducedMotion();
+      hero.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+      setTimeout(() => { try { hero.focus({ preventScroll: true }); } catch (_) {} }, reduced ? 0 : 180);
+    }
+  }
+
+  function isDeepAnalysisOpen() {
+    const deep = document.getElementById('deep-analysis-view');
+    return !!(deep && !deep.hidden);
+  }
+
+  function selectBentoRange(nextRange) {
+    if (!['today', '7d', '30d', 'all'].includes(nextRange)) return;
+    bentoState.range = nextRange;
+    bentoState.hoverIdx = null;
+    bentoState.lockedIdx = null;
+    if (nextRange !== 'all') cancelTerrainGrowth();
+    if (typeof applyRange === 'function') {
+      const mapped = nextRange === 'today' ? 'today' : (nextRange === '7d' ? 'last7' : 'all');
+      if (state.range !== mapped && applyRange(mapped)) return;
+    }
+    renderBentoAll(false);
+  }
+
+  function syncDockVisibility() {
+    const dock = document.getElementById('bento-glass-dock');
+    if (!dock) return;
+    const anyModalOpen = !!(
+      shareModalIsOpen() ||
+      cmdkIsOpen() ||
+      document.querySelector('.modal.open,.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open')
+    );
+    const shouldShow = (window.scrollY > 140) && !isDeepAnalysisOpen() && !anyModalOpen;
+    dock.classList.toggle('is-visible', shouldShow);
+    dock.setAttribute('aria-hidden', String(!shouldShow));
+  }
+
+  function updateGlassDock() {
+    const dock = document.getElementById('bento-glass-dock');
+    if (!dock || !currentAgg) return;
+    const valEl = document.getElementById('dock-metric-val');
+    const subEl = document.getElementById('dock-metric-sub');
+    const quotaEl = document.getElementById('dock-quota-pill');
+    const budgetEl = document.getElementById('dock-budget-pill');
+    const useCost = bentoState.metric === 'cost' && currentAgg.hasPricedCost;
+    if (valEl) valEl.textContent = useCost ? fmtScaledCost(currentAgg.costScaled) : fmtTokensCompact(currentAgg.tokens);
+    if (subEl) subEl.textContent = useCost ? fmtTokensCompact(currentAgg.tokens) : '';
+
+    // Micro quota pill strictly honors v0.4.2 hide-empty rule (valid reported window only)
+    if (quotaEl) {
+      const visibleTools = availableToolIds().filter(id => bentoState.showInactive || active7dSet.has(id));
+      const qItems = visibleTools.flatMap(mapQuotaFromPayload);
+      let bestWin = null;
+      for (const item of qItems) {
+        const fresh = item.windows.find(w => w.ringState !== 'stale' && isValidQuotaPercent(w.pct));
+        if (fresh && (!bestWin || fresh.pct > bestWin.pct)) {
+          bestWin = fresh;
+        }
+      }
+      if (bestWin) {
+        quotaEl.textContent = `${bestWin.shortLabel} ${Math.round(bestWin.pct)}%`;
+        quotaEl.setAttribute('data-warn', String(bestWin.pct >= 80));
+        quotaEl.hidden = false;
+      } else {
+        quotaEl.textContent = '';
+        quotaEl.removeAttribute('data-warn');
+        quotaEl.hidden = true;
+      }
+    }
+
+    if (budgetEl) {
+      const bStatus = computeBudgetDockStatus();
+      if (bStatus) {
+        const en = isEn();
+        const tilde = bStatus.isFull ? '' : '~';
+        const pctStr = Math.round(bStatus.pct) + '%';
+        const isDaily = bStatus.kind === 'daily';
+        budgetEl.textContent = en
+          ? `${isDaily ? 'Daily' : 'Budget'} ${tilde}${pctStr}`
+          : `${isDaily ? '日预算' : '预算'} ${tilde}${pctStr}`;
+        budgetEl.setAttribute('data-tone', bStatus.tone);
+        const spentStr = fmtFloatCost(bStatus.spent);
+        const limitStr = fmtBudgetLimitUsd(bStatus.limit);
+        const estNote = bStatus.isFull ? '' : (en ? ' (estimated, some unpriced)' : '（估算，含待定价）');
+        const ariaText = en
+          ? `${isDaily ? 'Daily' : 'Monthly'} budget ${tilde}${pctStr}: ${spentStr} / ${limitStr}${estNote}. Click to view spend chart.`
+          : `${isDaily ? '每日' : '月度'}预算 ${tilde}${pctStr}：${spentStr} / ${limitStr}${estNote}。点击返回花费图表。`;
+        budgetEl.setAttribute('aria-label', ariaText);
+        budgetEl.setAttribute('title', ariaText);
+        budgetEl.hidden = false;
+      } else {
+        budgetEl.textContent = '';
+        budgetEl.removeAttribute('data-tone');
+        budgetEl.removeAttribute('aria-label');
+        budgetEl.removeAttribute('title');
+        budgetEl.hidden = true;
+      }
+    }
+
+    document.querySelectorAll('#dock-ranges button[data-dock-range]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.dockRange === bentoState.range));
+    });
+    syncDockVisibility();
+  }
+
+  function syncBorderBeam() {
+    const heroCard = document.querySelector('.bento-hero-card');
+    if (!heroCard) return;
+    const pricingBusy = !!(window.__pricingUi && typeof window.__pricingUi.getState === 'function' && window.__pricingUi.getState().inFlight);
+    const beacon = document.getElementById('live-beacon');
+    const liveBusy = !!(beacon && (beacon.classList.contains('syncing') || beacon.classList.contains('scanning') || beacon.classList.contains('prepare')));
+    heroCard.classList.toggle('tk-border-beam', !isReducedMotion() && (pricingBusy || liveBusy));
+  }
+
+  // Scroll listener (passive) + live-beacon observer for border beam
+  window.addEventListener('scroll', syncDockVisibility, { passive: true });
+  const liveBeaconEl = document.getElementById('live-beacon');
+  if (liveBeaconEl && typeof MutationObserver === 'function') {
+    new MutationObserver(syncBorderBeam).observe(liveBeaconEl, { attributes: true, attributeFilter: ['class'] });
+  }
+  document.querySelectorAll('#dock-ranges button[data-dock-range]').forEach(btn => {
+    btn.addEventListener('click', () => selectBentoRange(btn.dataset.dockRange));
+  });
+  document.getElementById('dock-budget-pill')?.addEventListener('click', focusSpendHeroFromDock);
+  document.getElementById('dock-share-btn')?.addEventListener('click', openBentoShareModal);
+
+  // ---- Restrained Liquid Glass ⌘K / Ctrl+K Command Palette ----
+  let cmdkActiveIdx = 0;
+  let cmdkItems = [];
+  let cmdkLastFocus = null;
+  let cmdkStatusTimer = 0;
+  let cmdkFocusTimer = 0;
+
+  function cmdkIsOpen() {
+    const modal = document.getElementById('tk-cmdk-modal');
+    return !!(modal && modal.classList.contains('open'));
+  }
+
+  function setCmdkStatus(msg) {
+    const el = document.getElementById('tk-cmdk-status');
+    if (!el) return;
+    clearTimeout(cmdkStatusTimer);
+    el.textContent = msg || '';
+    if (msg) cmdkStatusTimer = setTimeout(() => { el.textContent = ''; }, 1800);
+  }
+
+  function copyMcpConfigText() {
+    const snippet = JSON.stringify({ mcpServers: { tokens: { command: 'tokens', args: ['mcp'] } } }, null, 2);
+    const en = isEn();
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(snippet).then(() => {
+        setCmdkStatus(en ? 'Copied MCP config' : '已复制 MCP 配置');
+      }).catch(() => {
+        setCmdkStatus(en ? 'Run: tokens mcp --print-config' : '请运行：tokens mcp --print-config');
+      });
+    } else {
+      setCmdkStatus(en ? 'Run: tokens mcp --print-config' : '请运行：tokens mcp --print-config');
+    }
+  }
+
+  function buildCmdkCatalog() {
+    const en = isEn();
+    const gRange = en ? 'Range' : '时间范围';
+    const gView = en ? 'Appearance' : '外观与语言';
+    const gAct = en ? 'Actions' : '快捷操作';
+    const gTool = en ? 'Tools' : '工具筛选';
+    const gModel = en ? 'Models' : '模型单价';
+    const items = [];
+
+    const rangeEntries = [
+      ['today', en ? 'Range: Today' : '切换范围：今日', 'Today'],
+      ['7d', en ? 'Range: Last 7 days' : '切换范围：近 7 天', '7d'],
+      ['30d', en ? 'Range: Last 30 days' : '切换范围：近 30 天', '30d'],
+      ['all', en ? 'Range: All time' : '切换范围：全部', 'All'],
+    ];
+    rangeEntries.forEach(([key, label, hint]) => {
+      items.push({
+        group: gRange,
+        label,
+        hint: bentoState.range === key ? (en ? 'Active' : '当前') : hint,
+        keywords: `range ${key} ${hint} 时间 范围 ${label}`.toLowerCase(),
+        run: () => { selectBentoRange(key); closeCmdK(); },
+      });
+    });
+
+    items.push({
+      group: gView,
+      label: en ? 'Theme: Dark' : '主题：深色',
+      hint: 'Dark',
+      keywords: 'theme dark 暗色 深色 主题 night',
+      run: () => {
+        if (typeof applyTheme === 'function') applyTheme('dark', true);
+        else {
+          document.documentElement.setAttribute('data-theme', 'dark');
+          try { localStorage.setItem('tk-theme', 'dark'); } catch (_) {}
+        }
+        drawBentoChart();
+        closeCmdK();
+      },
+    });
+    items.push({
+      group: gView,
+      label: en ? 'Theme: Light' : '主题：柔和浅色',
+      hint: 'Light',
+      keywords: 'theme light 浅色 亮色 主题 day',
+      run: () => {
+        if (typeof applyTheme === 'function') applyTheme('light', true);
+        else {
+          document.documentElement.setAttribute('data-theme', 'light');
+          try { localStorage.setItem('tk-theme', 'light'); } catch (_) {}
+        }
+        drawBentoChart();
+        closeCmdK();
+      },
+    });
+    items.push({
+      group: gView,
+      label: en ? 'Language: 中文 (Chinese)' : '语言：English (英文)',
+      hint: en ? 'ZH' : 'EN',
+      keywords: 'language lang zh en 中文 英文 语言 english chinese',
+      run: () => {
+        const langBtn = document.getElementById('lang-btn');
+        if (langBtn) langBtn.click();
+        closeCmdK();
+      },
+    });
+
+    items.push({
+      group: gAct,
+      label: en ? 'Share 2× PNG Card' : '分享 2× PNG 匿名卡片',
+      hint: 'PNG',
+      keywords: 'share png card export 分享 卡片 导出',
+      run: () => { closeCmdK(true); openBentoShareModal(); },
+    });
+    items.push({
+      group: gAct,
+      label: en ? 'Set Model Prices' : '设置模型单价',
+      hint: 'USD/CNY',
+      keywords: 'price pricing cost 单价 价格 费用',
+      run: () => {
+        closeCmdK(true);
+        if (typeof openCostEditor === 'function') openCostEditor();
+        else document.getElementById('pop-price-btn')?.click();
+      },
+    });
+    if (window.__pricingUi && typeof window.__pricingUi.isLive === 'function' && window.__pricingUi.isLive()) {
+      items.push({
+        group: gAct,
+        label: en ? 'Fetch Public Prices' : '拉取公开价目表',
+        hint: 'Live',
+        keywords: 'fetch sync public prices 公开 价目表 同步 拉取',
+        run: () => {
+          closeCmdK(true);
+          document.getElementById('bento-pricing-fetch-btn')?.click();
+        },
+      });
+    }
+    items.push({
+      group: gAct,
+      label: en ? 'Copy tokens mcp config' : '复制 tokens mcp 配置',
+      hint: 'JSON',
+      keywords: 'mcp copy json config cursor claude 复制 配置',
+      run: () => { copyMcpConfigText(); },
+    });
+    if (typeof TerrainCore !== 'undefined') {
+      items.push({
+        group: gAct,
+        label: en ? 'Toggle Token Mountain View' : '切换 Token 山境视图',
+        hint: 'All',
+        keywords: 'mountain terrain 2.5d 山境 地形 视图',
+        run: () => {
+          if (bentoState.range !== 'all') selectBentoRange('all');
+          setMountainPreference(!bentoState.mountainPref, true);
+          closeCmdK();
+        },
+      });
+    }
+    items.push({
+      group: gAct,
+      label: en ? 'Open Deep Analysis' : '打开深度分析与数据体检',
+      hint: 'Detail',
+      keywords: 'deep analysis detail 深度 分析 体检 详版',
+      run: () => {
+        closeCmdK(true);
+        document.getElementById('open-deep-analysis-btn')?.click();
+      },
+    });
+
+    // Tools filter entries
+    const toolIds = availableToolIds();
+    if (bentoState.toolFilter) {
+      items.push({
+        group: gTool,
+        label: en ? 'Show all tools (clear filter)' : '显示全部工具（清除筛选）',
+        hint: 'Reset',
+        keywords: 'clear reset all tools 全部 清除 筛选 工具',
+        run: () => {
+          bentoState.toolFilter = null;
+          renderBentoAll(false);
+          closeCmdK();
+        },
+      });
+    }
+    toolIds.forEach(id => {
+      const name = sourceLabel(id);
+      items.push({
+        group: gTool,
+        label: en ? `Filter tool: ${name}` : `筛选工具：${name}`,
+        hint: bentoState.toolFilter === id ? (en ? 'Active' : '当前') : id,
+        keywords: `tool filter ${id} ${name} 工具 筛选`.toLowerCase(),
+        run: () => {
+          bentoState.toolFilter = bentoState.toolFilter === id ? null : id;
+          renderBentoAll(false);
+          closeCmdK();
+        },
+      });
+    });
+
+    // Model entries jump to Set Prices modal filtered to that model
+    const seenModels = new Set();
+    const models = (currentAgg && Array.isArray(currentAgg.models)) ? currentAgg.models : [];
+    models.slice(0, 20).forEach(m => {
+      const mName = String(m.name || '').trim();
+      if (!mName || seenModels.has(mName)) return;
+      seenModels.add(mName);
+      items.push({
+        group: gModel,
+        label: mName,
+        hint: en ? 'Price' : '去设价',
+        keywords: `model price ${mName} 模型 单价`.toLowerCase(),
+        run: () => {
+          closeCmdK(true);
+          if (typeof openCostEditor === 'function') openCostEditor();
+          else document.getElementById('pop-price-btn')?.click();
+          setTimeout(() => {
+            const search = document.getElementById('cost-editor-search');
+            if (search) {
+              search.value = mName;
+              search.dispatchEvent(new Event('input', { bubbles: true }));
+              search.focus();
+            }
+          }, 20);
+        },
+      });
+    });
+
+    return items;
+  }
+
+  function fuzzyMatchCmdk(item, query) {
+    if (!query) return true;
+    const hay = `${item.label} ${item.hint} ${item.keywords}`.toLowerCase();
+    const q = query.trim().toLowerCase();
+    if (!q) return true;
+    if (hay.includes(q)) return true;
+    // Subsequence match for crisp instant fuzzy search
+    let qi = 0;
+    for (let i = 0; i < hay.length && qi < q.length; i++) {
+      if (hay[i] === q[qi]) qi++;
+    }
+    return qi === q.length;
+  }
+
+  function syncCmdkSelection() {
+    const list = document.getElementById('tk-cmdk-list');
+    const input = document.getElementById('tk-cmdk-input');
+    if (!list) return;
+    const rows = [...list.querySelectorAll('.tk-cmdk-item')];
+    rows.forEach((row, i) => {
+      const active = i === cmdkActiveIdx;
+      row.classList.toggle('is-active', active);
+      row.setAttribute('aria-selected', String(active));
+      if (active && typeof row.scrollIntoView === 'function') {
+        row.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    if (input) {
+      if (rows.length && rows[cmdkActiveIdx]) input.setAttribute('aria-activedescendant', rows[cmdkActiveIdx].id);
+      else input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function renderCmdkList(query) {
+    const list = document.getElementById('tk-cmdk-list');
+    const empty = document.getElementById('tk-cmdk-empty');
+    if (!list) return;
+    const all = buildCmdkCatalog();
+    cmdkItems = all.filter(item => fuzzyMatchCmdk(item, query));
+    cmdkActiveIdx = 0;
+    if (!cmdkItems.length) {
+      list.innerHTML = '';
+      if (empty) empty.hidden = false;
+      syncCmdkSelection();
+      return;
+    }
+    if (empty) empty.hidden = true;
+    let lastGroup = '';
+    const html = [];
+    cmdkItems.forEach((item, idx) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        html.push(`<li class="tk-cmdk-group" role="presentation">${esc(item.group)}</li>`);
+      }
+      html.push(
+        `<li class="tk-cmdk-item${idx === 0 ? ' is-active' : ''}" id="tk-cmdk-opt-${idx}" role="option" aria-selected="${idx === 0}" data-cmdk-idx="${idx}">` +
+        `<span class="tk-cmdk-item-main"><span class="tk-cmdk-item-dot" aria-hidden="true"></span><span class="tk-cmdk-item-label">${esc(item.label)}</span></span>` +
+        `<span class="tk-cmdk-item-hint">${esc(item.hint || '')}</span>` +
+        `</li>`
+      );
+    });
+    list.innerHTML = html.join('');
+    list.querySelectorAll('.tk-cmdk-item').forEach(li => {
+      li.addEventListener('click', () => {
+        const idx = Number(li.dataset.cmdkIdx);
+        if (Number.isInteger(idx) && cmdkItems[idx]) cmdkItems[idx].run();
+      });
+      li.addEventListener('mouseenter', () => {
+        const idx = Number(li.dataset.cmdkIdx);
+        if (Number.isInteger(idx)) {
+          cmdkActiveIdx = idx;
+          syncCmdkSelection();
+        }
+      });
+    });
+    syncCmdkSelection();
+  }
+
+  function openCmdK(opener) {
+    const modal = document.getElementById('tk-cmdk-modal');
+    const input = document.getElementById('tk-cmdk-input');
+    if (!modal || !input) return;
+    cmdkLastFocus = opener || document.activeElement;
+    applyBentoI18n();
+    input.value = '';
+    setCmdkStatus('');
+    renderCmdkList('');
+    modal.classList.add('open');
+    modal.setAttribute('aria-hidden', 'false');
+    syncDockVisibility();
+    clearTimeout(cmdkFocusTimer);
+    cmdkFocusTimer = setTimeout(() => {
+      cmdkFocusTimer = 0;
+      if (cmdkIsOpen()) input.focus();
+    }, 10);
+  }
+
+  function closeCmdK(skipRestoreFocus) {
+    const modal = document.getElementById('tk-cmdk-modal');
+    if (!modal || !modal.classList.contains('open')) return;
+    clearTimeout(cmdkFocusTimer);
+    cmdkFocusTimer = 0;
+    modal.classList.remove('open');
+    modal.setAttribute('aria-hidden', 'true');
+    const opener = cmdkLastFocus;
+    cmdkLastFocus = null;
+    syncDockVisibility();
+    if (!skipRestoreFocus && opener && document.contains(opener) && typeof opener.focus === 'function') {
+      opener.focus();
+    }
+  }
+
+  document.getElementById('bento-cmdk-btn')?.addEventListener('click', function () { openCmdK(this); });
+  document.getElementById('dock-cmdk-btn')?.addEventListener('click', function () { openCmdK(this); });
+  document.getElementById('tk-cmdk-modal')?.addEventListener('click', e => {
+    if (e.target && e.target.id === 'tk-cmdk-modal') closeCmdK();
+  });
+  document.getElementById('tk-cmdk-input')?.addEventListener('input', e => {
+    renderCmdkList(e.target.value);
+  });
+
+  window.__tkHandleCmdK = function (e) {
+    const isModK = (e.metaKey || e.ctrlKey) && (e.key === 'k' || e.key === 'K');
+    const target = e.target;
+    const isTyping = !!(
+      target && (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable
+      )
+    );
+
+    if (cmdkIsOpen()) {
+      if (isModK) {
+        e.preventDefault();
+        closeCmdK();
+        return true;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeCmdK();
+        return true;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (cmdkItems.length) {
+          cmdkActiveIdx = (cmdkActiveIdx + 1) % cmdkItems.length;
+          syncCmdkSelection();
+        }
+        return true;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (cmdkItems.length) {
+          cmdkActiveIdx = (cmdkActiveIdx - 1 + cmdkItems.length) % cmdkItems.length;
+          syncCmdkSelection();
+        }
+        return true;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (cmdkItems[cmdkActiveIdx]) cmdkItems[cmdkActiveIdx].run();
+        return true;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        document.getElementById('tk-cmdk-input')?.focus();
+        return true;
+      }
+      return false;
+    }
+
+    if (isModK && !isDeepAnalysisOpen()) {
+      if (isTyping) return true; // ignore ⌘K while typing inside inputs/textareas
+      e.preventDefault();
+      openCmdK(document.activeElement);
+      return true;
+    }
+    return false;
+  };
 
   const shareModalEl = document.getElementById('bento-share-modal');
   if (shareModalEl) {
@@ -3079,8 +4096,79 @@
       announceChartDay(null);
       drawBentoChart();
     },
+    openCmdK() { openCmdK(document.activeElement); },
+    closeCmdK() { closeCmdK(); },
+    setShareSkin(skin) {
+      shareCardSkin = (skin === 'titanium' || skin === 'ink') ? skin : 'glass';
+      renderBentoShareModalPreview();
+    },
     render(instant) { renderBentoAll(!!instant); },
   };
+
+  // #151 Restrained Pointer Specular Edge Highlight (rAF-throttled, single delegated listener)
+  (function initCardSpecularEdge() {
+    const root = document.getElementById('bento-view');
+    if (!root) return;
+    const finePointerMQ = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(hover: hover) and (pointer: fine)')
+      : null;
+    let rafId = 0;
+    let pending = null;
+    let activeCard = null;
+
+    function clearLit() {
+      if (activeCard) {
+        activeCard.classList.remove('tk-glass-lit');
+        activeCard = null;
+      }
+    }
+
+    function allowSpecular() {
+      return !isReducedMotion() && (!finePointerMQ || finePointerMQ.matches);
+    }
+
+    root.addEventListener('pointermove', e => {
+      if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+      if (!allowSpecular()) {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        pending = null;
+        clearLit();
+        return;
+      }
+      const card = e.target && typeof e.target.closest === 'function' ? e.target.closest('.bento-card') : null;
+      pending = { card, clientX: e.clientX, clientY: e.clientY };
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const job = pending;
+        pending = null;
+        if (!job || !job.card || !allowSpecular()) {
+          clearLit();
+          return;
+        }
+        if (activeCard && activeCard !== job.card) activeCard.classList.remove('tk-glass-lit');
+        const rect = job.card.getBoundingClientRect();
+        const x = job.clientX - rect.left;
+        const y = job.clientY - rect.top;
+        job.card.style.setProperty('--tk-glass-mx', `${x.toFixed(1)}px`);
+        job.card.style.setProperty('--tk-glass-my', `${y.toFixed(1)}px`);
+        job.card.classList.add('tk-glass-lit');
+        activeCard = job.card;
+      });
+    }, { passive: true });
+
+    root.addEventListener('pointerleave', () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      pending = null;
+      clearLit();
+    }, { passive: true });
+
+    root.addEventListener('pointercancel', () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      pending = null;
+      clearLit();
+    }, { passive: true });
+  })();
 
   // Initial render
   renderBentoAll(true);

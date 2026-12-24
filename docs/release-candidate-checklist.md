@@ -11,7 +11,7 @@
 ## 源码白名单暂存区（clean staging）：
 
 - [ ] 从干净的候选提交构建。用受控清单逐项比较源码与包内全部 `src/tokens_cli` 模块，包含 `card.py`、`setup_cli.py` 和 `pricing_catalog.py`。
-- [ ] 核对内联资产 `bento_main.js`, `budget_core.js`, `calendar_core.js`, `cost_core.js`, `credit_core.js`, `dashboard.css`, `dashboard.js`, `insight_core.js`, `period_core.js`, `subscription_core.js`, `template.html`, `terrain_core.js`。
+- [ ] 核对内联资产 `bento_main.js`, `budget_core.js`, `calendar_core.js`, `cost_core.js`, `replay.js`, `credit_core.js`, `dashboard.css`, `dashboard.js`, `insight_core.js`, `period_core.js`, `subscription_core.js`, `template.html`, `terrain_core.js`。
 - [ ] 按 `MANIFEST.in` 验证源码发行包。排除测试、开发工具、本机配置、未跟踪文件和日志。拒绝绝对路径、越界路径、符号链接及敏感内容。
 
 ## 工具与依赖（离线纪律）：

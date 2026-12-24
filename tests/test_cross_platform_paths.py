@@ -151,12 +151,15 @@ class ResolverTests(_PathCase):
                         os.environ, {
                             "TOKENS_ANTIGRAVITY_DIR": os.path.join(tmp, "no-ag"),
                             "TOKENS_CLINE_DIR": os.path.join(tmp, "no-cline"),
+                            "PI_CODING_AGENT_DIR": os.path.join(tmp, "no-pi"),
+                            "TOKENS_QWEN_DIR": os.path.join(tmp, "no-qwen"),
+                            "QWEN_HOME": os.path.join(tmp, "no-qwen"),
                         }
                     ):
                         detected, skipped = sources.detect()
                         self.assertEqual([], detected)
                         self.assertEqual(
-                            {"claude", "gemini", "codex", "opencode", "antigravity", "cline"},
+                            {"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen"},
                             {row["name"] for row in skipped},
                         )
                         self.assertEqual([], readers.claude_files())
@@ -487,6 +490,96 @@ class AntigravityPathsAndRootsTests(unittest.TestCase):
                         ["antigravity"], directory=os.path.join(tmp, "snap")
                     )._fingerprint()
                 self.assertNotEqual(fp_defaults, fp_custom)
+
+
+class ClineForksPathsAndRootsTests(unittest.TestCase):
+    EDITORS = ("Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium")
+    EXT_IDS = ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code")
+
+    def test_all_editors_and_extensions_across_platforms(self):
+        darwin = config.resolve_cline_dirs(env={}, home="/mac-home/tester", platform="darwin")
+        self.assertEqual(
+            tuple(
+                f"/mac-home/tester/Library/Application Support/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in self.EDITORS
+                for ext in self.EXT_IDS
+            ),
+            darwin,
+        )
+
+        linux_default = config.resolve_cline_dirs(env={}, home="/home/tester", platform="linux")
+        self.assertEqual(
+            tuple(
+                f"/home/tester/.config/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in self.EDITORS
+                for ext in self.EXT_IDS
+            ),
+            linux_default,
+        )
+
+        linux_xdg = config.resolve_cline_dirs(
+            env={"XDG_CONFIG_HOME": "/xdg-cfg"}, home="/home/tester", platform="linux"
+        )
+        self.assertEqual(
+            tuple(
+                f"/xdg-cfg/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in self.EDITORS
+                for ext in self.EXT_IDS
+            ),
+            linux_xdg,
+        )
+
+        win_default = config.resolve_cline_dirs(env={}, home=r"C:\Users\tester", platform="win32")
+        self.assertEqual(
+            tuple(
+                rf"C:\Users\tester\AppData\Roaming\{editor}\User\globalStorage\{ext}\tasks"
+                for editor in self.EDITORS
+                for ext in self.EXT_IDS
+            ),
+            win_default,
+        )
+        for path in win_default:
+            self.assertNotIn("/", path)
+
+        win_appdata = config.resolve_cline_dirs(
+            env={"APPDATA": "D:/Roaming"}, home=r"C:\Users\tester", platform="win32"
+        )
+        self.assertEqual(
+            tuple(
+                rf"D:\Roaming\{editor}\User\globalStorage\{ext}\tasks"
+                for editor in self.EDITORS
+                for ext in self.EXT_IDS
+            ),
+            win_appdata,
+        )
+        for path in win_appdata:
+            self.assertNotIn("/", path)
+
+    def test_override_and_case_folding_rules(self):
+        self.assertEqual(
+            (r"D:\custom\kilo", r"D:\custom\cursor"),
+            config.resolve_cline_dirs(
+                env={"TOKENS_CLINE_DIR": r"D:\custom\kilo;d:/custom/kilo/;D:\custom\cursor"},
+                home=r"C:\Users\tester",
+                platform="win32",
+            ),
+        )
+        self.assertEqual(
+            ("/custom/Cursor", "/custom/Windsurf"),
+            config.resolve_cline_dirs(
+                env={"TOKENS_CLINE_DIR": "/custom/Cursor:/custom/cursor/:/custom/Windsurf"},
+                home="/mac-home/tester",
+                platform="darwin",
+            ),
+        )
+        self.assertEqual(
+            ("/custom/Cursor", "/custom/cursor"),
+            config.resolve_cline_dirs(
+                env={"TOKENS_CLINE_DIR": "/custom/Cursor:/custom/cursor/"},
+                home="/home/tester",
+                platform="linux",
+            ),
+        )
 
 
 if __name__ == "__main__":

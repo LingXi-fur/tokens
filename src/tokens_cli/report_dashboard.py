@@ -17,7 +17,7 @@ from .opener import open_path
 
 def build_payload(records, since=None, until=None, sources=None, anonymize=False,
                   generated_at=None, session_titles=None, collection_report=None,
-                  include_quota=True):
+                  include_quota=True, include_budget=True, include_pricing_overrides=True):
     return dashboard_payload.build_payload(
         records,
         since=since,
@@ -28,6 +28,8 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         session_titles=session_titles,
         collection_report=collection_report,
         include_quota=include_quota,
+        include_budget=include_budget,
+        include_pricing_overrides=include_pricing_overrides,
     )
 
 
@@ -45,7 +47,7 @@ def _read_asset(name):
 def _dashboard_template():
     # 纯核心必须先于 dashboard.js 内联；bento_main.js 挂载在 dashboard.js 之后；资产保持 classic script 与离线自包含。
     script = "\n;\n".join(_read_asset(name) for name in (
-        "cost_core.js", "calendar_core.js", "budget_core.js", "credit_core.js", "subscription_core.js", "period_core.js", "insight_core.js", "terrain_core.js", "dashboard.js", "bento_main.js",
+        "cost_core.js", "replay.js", "calendar_core.js", "budget_core.js", "credit_core.js", "subscription_core.js", "period_core.js", "insight_core.js", "terrain_core.js", "dashboard.js", "bento_main.js",
     ))
     if "</script" in script:
         raise ValueError("dashboard script assets must not contain '</script'")
@@ -99,8 +101,10 @@ def build_dashboard_html(records, since=None, until=None, sources=None,
         generated_at=generated_at,
         session_titles=session_titles,
         collection_report=collection_report,
-        # 合成 Demo 不读取本机任何额度快照。
+        # 合成 Demo 不读取本机任何额度快照、预算配置或自定义定价覆写。
         include_quota=not demo,
+        include_budget=not demo,
+        include_pricing_overrides=not demo,
     )
     if demo:
         from . import demo as demo_module

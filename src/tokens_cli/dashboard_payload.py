@@ -8,7 +8,7 @@ import secrets
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from . import aggregate, config, outcomes, pricing_catalog, quota, readers, sources as source_registry
+from . import aggregate, budget_cli, config, outcomes, pricing_catalog, quota, readers, sources as source_registry
 
 
 LIGHT_PALETTE = [
@@ -389,10 +389,30 @@ def _snapshot_identity(payload):
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
+def _load_budget_targets():
+    """Return read-only numeric budget targets; paths and timestamps never enter."""
+    cfg = budget_cli.load_budget()
+    if not isinstance(cfg, dict):
+        return None
+    monthly = cfg.get("monthly_usd")
+    daily = cfg.get("daily_usd")
+    warn_percent = cfg.get("warn_percent")
+    if monthly is None and daily is None:
+        return None
+    if type(warn_percent) is not int or not (1 <= warn_percent <= 100):
+        return None
+    return {
+        "monthly_usd": float(monthly) if monthly is not None else None,
+        "daily_usd": float(daily) if daily is not None else None,
+        "warn_percent": warn_percent,
+    }
+
+
 def build_payload(records, since=None, until=None, sources=None, anonymize=False,
                   aliases=None, generated_at=None, session_titles=None,
                   collection_report=None, include_quota=True,
-                  atb_background=False):
+                  atb_background=False, include_budget=True,
+                  include_pricing_overrides=True):
     records = tuple(records)
     model_registry, model_slots = _model_registry(records)
     overflow_names = {
@@ -919,8 +939,14 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         # 额度燃尽预测（#41）：与 tokens quota 同一口径；静态报告是生成时
         # 的快照，serve 每次刷新都会重建。没有 Codex/Claude 数据时为 null。
         "quota": quota_block,
-        # 可选的本地公开价目表缓存（#130）：默认未缓存时为 null；存在时
-        # 仅保留本报告中用到且不在内置 COST_REFERENCE 中的模型条目。
+        # 可选的只读预算目标（#166）：仅含数值上限与提醒阈值，不含路径或时间戳。
+        "budget_targets": (
+            _load_budget_targets()
+            if include_budget and not anonymize
+            else None
+        ),
+        # 可选的本地公开价目表缓存（#130）与本地自定义定价覆写（#168/#171）：
+        # 匿名或 Demo 快照绝不读取或泄露本机 pricing-overrides-v1.json。
         "pricing_catalog": pricing_catalog.filter_catalog_for_models(
             pricing_catalog.load_catalog(),
             [
@@ -928,6 +954,7 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
                 for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
                 if isinstance(entry, dict) and isinstance(entry.get("model"), str)
             ],
+            include_overrides=bool(include_pricing_overrides and not anonymize),
         ),
         # 投入产出（只读 git）：金额用看板费用账本同一份官方参考价；
         # 结构由 live_snapshot 白名单校验，#32 的"今日简报"读这里。
@@ -948,6 +975,7 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
                       if anonymize else None),
             records_key=outcomes.records_fingerprint(since, until),
             atb_background=atb_background,
+            include_pricing_overrides=bool(include_pricing_overrides and not anonymize),
         ),
     }
     # 恒形状：day 行总带 request_models（缺省 {}），week/month 不带。

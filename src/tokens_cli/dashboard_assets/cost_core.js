@@ -184,7 +184,9 @@ function costSanitizeCatalogEntry(raw){
   const vendor=costCleanMetaText(raw.vendor||'',40);
   const date=costCleanMetaText(raw.date||'',32);
   const tier=costCleanMetaText(raw.tier||('Catalog rate ('+catalogLabel+')'),200);
-  return {vendor,rates,catalog,catalog_label:catalogLabel,date,tier,fromCatalog:true};
+  const entry={vendor,rates,catalog,catalog_label:catalogLabel,date,tier,fromCatalog:true};
+  if(catalog==='user_override')entry.userOverride=true;
+  return entry;
 }
 function costCatalogFor(model,catalog){
   if(!model||model.hidden||!catalog||typeof catalog!=='object'||Array.isArray(catalog))return null;
@@ -209,15 +211,16 @@ function costReferenceFor(model){
   if(canonical===model.model)return reference;
   return Object.assign({},reference,{alias:canonical,tier:COST_ALIAS_NOTE});
 }
-/* 严格优先级：① 手填覆盖（config.prices） > ② 内置官方核对价（COST_REFERENCE） > ③ 外部公开价目表（catalog.prices，仅 USD 且参考开关开启时生效） */
+/* 严格优先级：① 手填覆盖（config.prices） > ② 本地 CLI 覆写（catalog.prices 中 catalog==='user_override'） > ③ 内置官方核对价（COST_REFERENCE） > ④ 外部公开价目表（catalog.prices），②–④ 仅 USD 且参考开关开启时生效 */
 function costEffectivePrice(model,config,catalog){
   if(model.hidden)return {entry:null,reference:null};
   const key=costModelKey(model);
   if(Object.prototype.hasOwnProperty.call(config.prices,key))return {entry:config.prices[key],reference:null};
   if(config.currency==='USD'&&config.reference===true){
+    const catRef=costCatalogFor(model,catalog);
+    if(catRef&&catRef.catalog==='user_override')return {entry:{rates:catRef.rates,note:''},reference:catRef};
     const official=costReferenceFor(model);
     if(official)return {entry:{rates:official.rates,note:''},reference:official};
-    const catRef=costCatalogFor(model,catalog);
     if(catRef)return {entry:{rates:catRef.rates,note:''},reference:catRef};
   }
   return {entry:null,reference:null};
@@ -225,6 +228,12 @@ function costEffectivePrice(model,config,catalog){
 const COST_SUGGEST_PREFIX_RE=/^(?:anthropic|openai|google|openrouter|deepseek|moonshot|zhipu|zai|stepfun|meta-llama|mistralai|qwen|x-ai)\//i;
 const COST_SUGGEST_SUFFIX_RE=/(?:-\d{4}-\d{2}-\d{2}|-\d{8}|-latest|-preview|-exp|-thinking|-high|-medium|-low)$/i;
 function costExactLookup(name,catalog){
+  if(catalog&&typeof catalog==='object'&&!Array.isArray(catalog)&&catalog.prices&&typeof catalog.prices==='object'&&!Array.isArray(catalog.prices)){
+    if(Object.prototype.hasOwnProperty.call(catalog.prices,name)){
+      const clean=costSanitizeCatalogEntry(catalog.prices[name]);
+      if(clean&&clean.catalog==='user_override')return {target:name,rates:clean.rates.slice(),source:'user_override',label:clean.catalog_label};
+    }
+  }
   const canonical=costCanonicalModel(name);
   if(Object.prototype.hasOwnProperty.call(COST_REFERENCE.prices,canonical)){
     const ref=COST_REFERENCE.prices[canonical];

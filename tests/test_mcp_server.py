@@ -317,6 +317,10 @@ def _make_isolated_env(home_dir: Path, cache_dir: Path) -> dict[str, str]:
     env["CODEX_HOME"] = str(home_dir / ".codex")
     env["GEMINI_CLI_HOME"] = str(home_dir / "gemini-home")
     env["TOKENS_ANTIGRAVITY_DIR"] = str(home_dir / "missing-antigravity")
+    env["TOKENS_QWEN_DIR"] = str(home_dir / "missing-qwen")
+    env.pop("QWEN_HOME", None)
+    env["PI_CODING_AGENT_DIR"] = str(home_dir / "missing-pi")
+    env.pop("TOKENS_PRICING_OVERRIDES_FILE", None)
     env["TOKENS_QUOTA_DISABLE_CLI"] = "1"
     env["TOKENS_OFFLINE"] = "1"
     src_path = str(Path(__file__).resolve().parent.parent / "src")
@@ -337,6 +341,7 @@ class McpServerUnitTests(unittest.TestCase):
         self.gemini_tmp = self.home / ".gemini" / "tmp"
         self.opencode_db = self.home / ".local" / "share" / "opencode" / "opencode.db"
         self.agy_dir = self.home / "missing-agy"
+        self.qwen_home = self.home / ".qwen"
         self.now_dt = datetime.now(config.TZ)
 
         _write_claude_fixture(self.claude_projects, self.now_dt)
@@ -352,8 +357,13 @@ class McpServerUnitTests(unittest.TestCase):
             mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", str(self.codex_archived)),
             mock.patch.object(config, "GEMINI_TMP", str(self.gemini_tmp)),
             mock.patch.object(config, "OPENCODE_DB", str(self.opencode_db)),
+            mock.patch.object(config, "QWEN_TMP_DIR", str(self.qwen_home / "tmp")),
+            mock.patch.object(config, "CCR_ROUTER_FILE", str(self.home / "missing-ccr-router.js")),
             mock.patch.dict(os.environ, {
                 "TOKENS_ANTIGRAVITY_DIR": str(self.agy_dir),
+                "TOKENS_QWEN_DIR": "",
+                "QWEN_HOME": str(self.qwen_home),
+                "TOKENS_PRICING_OVERRIDES_FILE": "",
                 "TOKENS_QUOTA_DISABLE_CLI": "1",
             }, clear=False),
             mock.patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")),
@@ -386,7 +396,14 @@ class McpServerUnitTests(unittest.TestCase):
         })
         self.assertEqual(init["id"], 1)
         self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(init["result"]["capabilities"], {"tools": {"listChanged": False}})
+        self.assertEqual(
+            init["result"]["capabilities"],
+            {
+                "tools": {},
+                "resources": {"subscribe": False, "listChanged": False},
+                "prompts": {"listChanged": False},
+            },
+        )
         self.assertEqual(init["result"]["serverInfo"], {"name": "ai-cli-tokens", "version": __version__})
 
         init_fallback = self._call({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})
@@ -400,7 +417,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": "p1", "result": {}})
 
         listed = self._call({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-        tool_names = [t["name"] for t in listed["result"]["tools"]]
+        tools = listed["result"]["tools"]
+        tool_names = [t["name"] for t in tools]
         self.assertEqual(
             tool_names,
             [
@@ -408,8 +426,16 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens_daily_usage",
                 "tokens_quota_status",
                 "tokens_pricing_status",
+                "tokens_budget_status",
+                "tokens_period_diff",
+                "tokens_compare_models",
+                "tokens_cost_audit",
             ],
         )
+        for tool in tools:
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertIn("properties", tool["inputSchema"])
+            self.assertFalse(tool["inputSchema"].get("additionalProperties", True))
 
         # Malformed JSON -> -32700
         parse_err = mcp_server.handle_message("{not valid json")
@@ -610,6 +636,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(data["sources"], ["official"])
         self.assertEqual(data["total_cached_models"], 1)
         self.assertGreater(data["bundled_official_model_count"], 0)
+        self.assertEqual(data["user_overrides_count"], 0)
+        self.assertEqual(data["user_free_overrides_count"], 0)
         self.assertNotIn("path", data)
 
         (self.cache / pricing_catalog.CACHE_NAME).unlink()
@@ -624,6 +652,8 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertIsNone(missing_data["fetched_at"])
         self.assertEqual(missing_data["total_cached_models"], 0)
         self.assertGreater(missing_data["bundled_official_model_count"], 0)
+        self.assertEqual(missing_data["user_overrides_count"], 0)
+        self.assertEqual(missing_data["user_free_overrides_count"], 0)
         self.assertNotIn("path", missing_data)
 
     def test_ndjson_and_content_length_framing(self):
@@ -655,14 +685,42 @@ class McpServerUnitTests(unittest.TestCase):
             })
             + _frame_content_length({"jsonrpc": "2.0", "method": "notifications/initialized"})
             + _frame_content_length({"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+            + _frame_content_length({"jsonrpc": "2.0", "id": 10, "method": "resources/list"})
+            + _frame_content_length({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": {"uri": "tokens://summary/today"},
+            })
+            + _frame_content_length({"jsonrpc": "2.0", "id": 12, "method": "prompts/list"})
+            + _frame_content_length({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "prompts/get",
+                "params": {"name": "weekly-spend-review", "arguments": {"lang": "zh"}},
+            })
+            + _frame_content_length({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {"name": "tokens_compare_models", "arguments": {"to": "claude-sonnet-4.6", "period": "week"}},
+            })
         )
         cl_out = io.BytesIO()
         rc2 = mcp_server.serve_stdio(in_stream=io.BytesIO(cl_in), out_stream=cl_out, err_stream=io.StringIO())
         self.assertEqual(rc2, 0)
         cl_msgs = _parse_content_length_stream(cl_out.getvalue())
-        self.assertEqual(len(cl_msgs), 2)
+        self.assertEqual(len(cl_msgs), 7)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
-        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 4)
+        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 8)
+        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 6)
+        today_payload = json.loads(cl_msgs[3]["result"]["contents"][0]["text"])
+        self.assertEqual(today_payload["period"], "day")
+        self.assertEqual(len(cl_msgs[4]["result"]["prompts"]), 3)
+        self.assertIn("复盘", cl_msgs[5]["result"]["messages"][0]["content"]["text"])
+        self.assertFalse(cl_msgs[6]["result"]["isError"])
+        self.assertEqual(cl_msgs[6]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
+        self._assert_no_leaks(cl_msgs)
 
         # Truncated Content-Length body emits -32700 cleanly.
         trunc_out = io.BytesIO()
@@ -673,6 +731,833 @@ class McpServerUnitTests(unittest.TestCase):
         )
         trunc_msgs = _parse_content_length_stream(trunc_out.getvalue())
         self.assertEqual(trunc_msgs[0]["error"]["code"], -32700)
+
+    def test_budget_status_configured_unconfigured_validation_and_privacy(self):
+        from tokens_cli import budget_cli
+
+        # Unconfigured budget still returns honest spend, burn rate, and no local path.
+        before = _snapshot_dir(self.cache)
+        unconf = self._call({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {}},
+        })
+        self._assert_no_leaks(unconf)
+        self.assertFalse(unconf["result"]["isError"])
+        udata = unconf["result"]["structuredContent"]
+        self.assertFalse(udata["configured"])
+        self.assertNotIn("config_path", udata)
+        self.assertIsNone(udata["monthly_usd"])
+        self.assertIsNone(udata["daily_usd"])
+        self.assertGreater(udata["month_spent_usd"], 0)
+        self.assertGreater(udata["daily_burn_usd"], 0)
+        self.assertGreater(udata["projected_month_usd"], 0)
+        self.assertEqual(udata["unpriced_tokens"], 500 if self.now_dt.day > 1 else 0)
+
+        # Configure budget and query with source filter & explicit timezone.
+        budget_cli.update_budget(
+            monthly_usd=100.0,
+            daily_usd=10.0,
+            warn_percent=80,
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        snap_after_set = _snapshot_dir(self.cache)
+
+        conf = self._call({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {"name": "tokens_budget_status", "arguments": {"timezone": "UTC", "source": "claude"}},
+        })
+        self._assert_no_leaks(conf)
+        cdata = conf["result"]["structuredContent"]
+        self.assertTrue(cdata["configured"])
+        self.assertNotIn("config_path", cdata)
+        self.assertEqual(cdata["timezone"], "UTC")
+        self.assertEqual(cdata["source_filter"], "claude")
+        self.assertEqual(cdata["monthly_usd"], 100.0)
+        self.assertEqual(cdata["daily_usd"], 10.0)
+        self.assertEqual(cdata["warn_percent"], 80)
+        self.assertIsNotNone(cdata["month_percent"])
+        self.assertIsNotNone(cdata["daily_percent"])
+        self.assertEqual(snap_after_set, _snapshot_dir(self.cache))
+
+        # Validation errors -> isError: True
+        for bad_args in (
+            {"timezone": "Mars/Olympus"},
+            {"timezone": ""},
+            {"timezone": 123},
+            {"source": "nonexistent"},
+            {"extra": True},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {"name": "tokens_budget_status", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+
+        # Confirm unconfigured snapshot was untouched before set.
+        self.assertEqual(set(before.keys()) | {budget_cli.CACHE_NAME}, set(snap_after_set.keys()))
+
+    def test_audit_is_private_by_default_and_readonly(self):
+        before = _snapshot_dir(self.cache)
+        for period in ("day", "week", "month", "bad"):
+            res = self._call({
+                "jsonrpc": "2.0", "id": 66, "method": "tools/call",
+                "params": {"name": "tokens_cost_audit", "arguments": {"period": period}},
+            })
+            self._assert_no_leaks(res)
+            self.assertEqual(res["result"]["isError"], period == "bad", res)
+            if period != "bad":
+                data = res["result"]["structuredContent"]
+                self.assertEqual(data["period"], period)
+                self.assertIn("findings", data)
+                self.assertIn("unpriced_tokens", data["metrics"])
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_period_diff_windows_source_timezone_anonymize_and_privacy(self):
+        before = _snapshot_dir(self.cache)
+
+        for period in ("day", "week", "month"):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": {"period": period}},
+            })
+            self._assert_no_leaks(res)
+            self.assertFalse(res["result"]["isError"])
+            data = res["result"]["structuredContent"]
+            self.assertEqual(data["period"], period)
+            self.assertIn("metrics", data)
+            self.assertIn("sources", data)
+            self.assertIn("models", data)
+            self.assertIn("unpriced_tokens", data["metrics"])
+            self.assertIn("cache_hit_rate", data["metrics"])
+
+        # day window: today has claude (1800) + codex (1100) = 2900; yesterday has claude (500 unpriced).
+        day_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "day", "source": "claude", "timezone": "UTC"}},
+        })
+        self._assert_no_leaks(day_res)
+        day_data = day_res["result"]["structuredContent"]
+        self.assertEqual(day_data["metrics"]["total_tokens"]["current"], 1800)
+        self.assertEqual(day_data["metrics"]["total_tokens"]["previous"], 500)
+        self.assertEqual(day_data["metrics"]["unpriced_tokens"]["previous"], 500)
+        self.assertEqual(day_data["sources_filter"], ["claude"])
+        self.assertEqual(day_data["timezone"], "UTC")
+
+        # anonymize=True must pseudonymize both model and label in movers list.
+        anon_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 62,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "week", "anonymize": True}},
+        })
+        self._assert_no_leaks(anon_res)
+        anon_data = anon_res["result"]["structuredContent"]
+        self.assertTrue(anon_data["anonymized"])
+        self.assertGreater(len(anon_data["models"]), 0)
+        for row in anon_data["models"]:
+            self.assertTrue(row["model"].startswith("Model-"), row)
+            self.assertTrue(row["label"].startswith("Model-"), row)
+        dumped_anon = json.dumps(anon_data, ensure_ascii=False)
+        self.assertNotIn("claude-sonnet-4.6", dumped_anon)
+        self.assertNotIn("gpt-5.3-codex", dumped_anon)
+
+        # Validation errors -> isError: True
+        for bad_args in (
+            {"period": "all"},
+            {"period": "year"},
+            {"source": "bogus"},
+            {"timezone": "Mars/Olympus"},
+            {"anonymize": "yes"},
+            {"extra": 1},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+
+        # Fixed-offset config.TZ (e.g. UTC+08:00) must not crash diff_cli ZoneInfo lookup.
+        with mock.patch.object(config, "TZ", timezone(timedelta(hours=8))):
+            offset_res = self._call({
+                "jsonrpc": "2.0",
+                "id": 64,
+                "method": "tools/call",
+                "params": {"name": "tokens_period_diff", "arguments": {"period": "week"}},
+            })
+            self.assertFalse(offset_res["result"]["isError"], offset_res)
+            self.assertEqual(offset_res["result"]["structuredContent"]["period"], "week")
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_resources_list_read_errors_and_privacy(self):
+        from tokens_cli import budget_cli
+
+        budget_cli.update_budget(
+            monthly_usd=80.0,
+            daily_usd=8.0,
+            warn_percent=75,
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        before = _snapshot_dir(self.cache)
+
+        # Invalid params type on resources/list -> -32602
+        bad_list = self._call({"jsonrpc": "2.0", "id": 70, "method": "resources/list", "params": []})
+        self.assertEqual(bad_list["error"]["code"], -32602)
+
+        listed = self._call({"jsonrpc": "2.0", "id": 71, "method": "resources/list"})
+        resources = listed["result"]["resources"]
+        uris = [r["uri"] for r in resources]
+        self.assertEqual(
+            uris,
+            [
+                "tokens://summary/today",
+                "tokens://summary/week",
+                "tokens://summary/month",
+                "tokens://budget/status",
+                "tokens://models/top",
+                "tokens://pricing/health",
+            ],
+        )
+        for res_def in resources:
+            self.assertEqual(res_def["mimeType"], "application/json")
+
+        # Read all 6 resources and verify schema + zero leaks.
+        payloads = {}
+        for idx, uri in enumerate(uris, start=1):
+            resp = self._call({
+                "jsonrpc": "2.0",
+                "id": 71 + idx,
+                "method": "resources/read",
+                "params": {"uri": uri},
+            })
+            self._assert_no_leaks(resp)
+            self.assertNotIn("error", resp, resp)
+            contents = resp["result"]["contents"]
+            self.assertEqual(len(contents), 1)
+            self.assertEqual(contents[0]["uri"], uri)
+            self.assertEqual(contents[0]["mimeType"], "application/json")
+            payloads[uri] = json.loads(contents[0]["text"])
+
+        today = payloads["tokens://summary/today"]
+        self.assertEqual(today["period"], "day")
+        self.assertEqual(today["requests"], 2)  # claude today + codex today
+        self.assertIsNotNone(today["cache_hit_rate"])
+        self.assertGreater(today["cost_usd"], 0)
+
+        week = payloads["tokens://summary/week"]
+        self.assertEqual(week["period"], "week")
+        self.assertEqual(week["requests"], 3)
+        self.assertIsNotNone(week["cache_hit_rate"])
+
+        month = payloads["tokens://summary/month"]
+        self.assertEqual(month["period"], "month")
+        self.assertEqual(month["requests"], 3)
+        self.assertIsNotNone(month["cache_hit_rate"])
+        self.assertEqual(set(today.keys()), set(month.keys()))
+
+        budget = payloads["tokens://budget/status"]
+        self.assertTrue(budget["configured"])
+        self.assertEqual(budget["monthly_usd"], 80.0)
+        self.assertEqual(budget["daily_usd"], 8.0)
+        self.assertNotIn("config_path", budget)
+
+        models_top = payloads["tokens://models/top"]
+        self.assertEqual(models_top["period"], "month")
+        self.assertEqual(models_top["requests"], 3)
+        model_names = {m["model"] for m in models_top["models"]}
+        self.assertIn("claude-sonnet-4.6", model_names)
+        self.assertIn("gpt-5.3-codex", model_names)
+        for m in models_top["models"]:
+            self.assertIn("priced", m)
+            self.assertIn("cost_usd", m)
+
+        health = payloads["tokens://pricing/health"]
+        health_text = json.dumps(health, ensure_ascii=False)
+        self.assertEqual(health["catalog_schema"], pricing_catalog.CATALOG_SCHEMA)
+        self.assertTrue(health["cache_present"])
+        self.assertEqual(health["total_cached_models"], 1)
+        self.assertGreater(health["bundled_official_model_count"], 0)
+        self.assertEqual(health["user_overrides_count"], 0)
+        self.assertEqual(health["user_free_overrides_count"], 0)
+        self.assertEqual(health["unpriced_model_count"], 1)
+        self.assertEqual(health["unpriced_models"], ["synthetic-unpriced-alpha"])
+        self.assertEqual(health["unpriced_tokens"], 500)
+        self.assertNotIn("path", health)
+        self.assertNotIn("http://", health_text)
+        self.assertNotIn("https://", health_text)
+
+        # Unknown / malformed / non-string URIs -> -32602
+        for bad_params in (
+            "bad",
+            {},
+            {"uri": ""},
+            {"uri": "   "},
+            {"uri": 123},
+            {"uri": None},
+            {"uri": "tokens://unknown/resource"},
+            {"uri": f"file://{self.home}/secret"},
+        ):
+            err = self._call({
+                "jsonrpc": "2.0",
+                "id": 79,
+                "method": "resources/read",
+                "params": bad_params,
+            })
+            self.assertEqual(err["error"]["code"], -32602, bad_params)
+            self._assert_no_leaks(err)
+            self.assertNotIn("Traceback", err["error"]["message"])
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_prompts_list_get_bilingual_errors_and_privacy(self):
+        from tokens_cli import compare_cli, outcomes
+
+        before = _snapshot_dir(self.cache)
+        rates_table = outcomes._reference_rates()
+        target_model = next(m for m in compare_cli.DEFAULT_BASKET if m in rates_table)
+
+        bad_list = self._call({"jsonrpc": "2.0", "id": 80, "method": "prompts/list", "params": "bad"})
+        self.assertEqual(bad_list["error"]["code"], -32602)
+
+        listed = self._call({"jsonrpc": "2.0", "id": 81, "method": "prompts/list"})
+        prompts = listed["result"]["prompts"]
+        self.assertEqual(
+            [p["name"] for p in prompts],
+            ["weekly-spend-review", "model-switch-advisor", "budget-health-check"],
+        )
+
+        # weekly-spend-review (en default + zh + explicit period)
+        for args, expected_needle in (
+            ({}, "Aggregate Summary"),
+            ({"lang": "en", "period": "month"}, "Period-over-Period Diff"),
+            ({"lang": "zh", "period": "day"}, "聚合用量摘要"),
+        ):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 82,
+                "method": "prompts/get",
+                "params": {"name": "weekly-spend-review", "arguments": args},
+            })
+            self._assert_no_leaks(res)
+            self.assertNotIn("error", res, res)
+            msg = res["result"]["messages"][0]
+            self.assertEqual(msg["role"], "user")
+            self.assertEqual(msg["content"]["type"], "text")
+            self.assertIn(expected_needle, msg["content"]["text"])
+            self.assertNotIn("config_path", msg["content"]["text"])
+
+        # model-switch-advisor (without and with target_model, en + zh)
+        for args, expected_needle in (
+            ({}, "benchmark_candidates"),
+            ({"lang": "zh"}, "基准候选"),
+            ({"target_model": target_model, "period": "week", "lang": "en"}, target_model),
+            ({"target_model": target_model, "period": "month", "lang": "zh"}, "离线成本模拟"),
+        ):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 83,
+                "method": "prompts/get",
+                "params": {"name": "model-switch-advisor", "arguments": args},
+            })
+            self._assert_no_leaks(res)
+            self.assertNotIn("error", res, res)
+            text = res["result"]["messages"][0]["content"]["text"]
+            self.assertIn(expected_needle, text)
+            self.assertNotIn("http://", text)
+            self.assertNotIn("https://", text)
+
+        # budget-health-check (en + zh)
+        for args, expected_needle in (
+            ({}, "Budget Status"),
+            ({"lang": "zh"}, "预算状态"),
+        ):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 84,
+                "method": "prompts/get",
+                "params": {"name": "budget-health-check", "arguments": args},
+            })
+            self._assert_no_leaks(res)
+            self.assertNotIn("error", res, res)
+            text = res["result"]["messages"][0]["content"]["text"]
+            self.assertIn(expected_needle, text)
+            self.assertNotIn("config_path", text)
+
+        # Invalid prompt name or invalid arguments -> -32602
+        for bad_params in (
+            "bad",
+            {},
+            {"name": ""},
+            {"name": 123},
+            {"name": "weekly-spend-review", "arguments": []},
+            {"name": "does-not-exist", "arguments": {}},
+            {"name": "weekly-spend-review", "arguments": {"lang": "fr"}},
+            {"name": "weekly-spend-review", "arguments": {"period": "all"}},
+            {"name": "weekly-spend-review", "arguments": {"extra": 1}},
+            {"name": "model-switch-advisor", "arguments": {"target_model": ""}},
+            {"name": "model-switch-advisor", "arguments": {"target_model": "nonexistent-model-xyz"}},
+            {"name": "model-switch-advisor", "arguments": {"period": "year"}},
+            {"name": "budget-health-check", "arguments": {"lang": "jp"}},
+            {"name": "budget-health-check", "arguments": {"period": "week"}},
+        ):
+            err = self._call({
+                "jsonrpc": "2.0",
+                "id": 85,
+                "method": "prompts/get",
+                "params": bad_params,
+            })
+            self.assertEqual(err["error"]["code"], -32602, bad_params)
+            self._assert_no_leaks(err)
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_compare_models_tool_filters_unpriced_errors_and_privacy(self):
+        from tokens_cli import compare_cli, outcomes
+
+        before = _snapshot_dir(self.cache)
+        rates_table = outcomes._reference_rates()
+        target_model = next(m for m in compare_cli.DEFAULT_BASKET if m in rates_table)
+
+        # Valid target model across all week workload.
+        res = self._call({
+            "jsonrpc": "2.0",
+            "id": 90,
+            "method": "tools/call",
+            "params": {"name": "tokens_compare_models", "arguments": {"to": target_model, "period": "week"}},
+        })
+        self._assert_no_leaks(res)
+        self.assertFalse(res["result"]["isError"], res)
+        data = res["result"]["structuredContent"]
+        self.assertEqual(data["target_model"], target_model)
+        self.assertIsNone(data["from_model"])
+        self.assertEqual(data["workload"]["requests"], 3)
+        self.assertEqual(data["workload"]["actual_unpriced_tokens"], 500)
+        self.assertEqual(len(data["models"]), 1)
+        self.assertTrue(data["models"][0]["known"])
+        self.assertIsNotNone(data["models"][0]["simulated_cost_usd"])
+
+        # Filter by from_model (priced source model) + source + timezone.
+        filt = self._call({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {
+                    "to": target_model,
+                    "from_model": "claude-sonnet-4.6",
+                    "period": "all",
+                    "source": "claude",
+                    "timezone": "UTC",
+                },
+            },
+        })
+        self._assert_no_leaks(filt)
+        self.assertFalse(filt["result"]["isError"], filt)
+        fdata = filt["result"]["structuredContent"]
+        self.assertEqual(fdata["from_model"], "claude-sonnet-4.6")
+        self.assertEqual(fdata["timezone"], "UTC")
+        self.assertEqual(fdata["sources_filter"], ["claude"])
+        self.assertEqual(fdata["workload"]["requests"], 2)  # today + 45d ago
+        self.assertEqual(fdata["workload"]["actual_models"], ["claude-sonnet-4.6"])
+        self.assertEqual(fdata["workload"]["actual_unpriced_tokens"], 0)
+        self.assertIsNotNone(fdata["models"][0]["delta_usd"])
+
+        # Unpriced workload honesty: actual_cost_usd/delta_usd/delta_pct must be None.
+        unpriced = self._call({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {
+                    "to": target_model,
+                    "from_model": "synthetic-unpriced-alpha",
+                    "period": "week",
+                },
+            },
+        })
+        self._assert_no_leaks(unpriced)
+        self.assertFalse(unpriced["result"]["isError"], unpriced)
+        udata = unpriced["result"]["structuredContent"]
+        self.assertEqual(udata["workload"]["requests"], 1)
+        self.assertIsNone(udata["workload"]["actual_cost_usd"])
+        self.assertEqual(udata["workload"]["actual_unpriced_tokens"], 500)
+        self.assertIsNone(udata["models"][0]["delta_usd"])
+        self.assertIsNone(udata["models"][0]["delta_pct"])
+
+        # Unknown target model and validation errors -> isError: True
+        for bad_args in (
+            {},
+            {"to": ""},
+            {"to": "   "},
+            {"to": "unknown-fantasy-model-999"},
+            {"to": target_model, "from_model": ""},
+            {"to": target_model, "period": "year"},
+            {"to": target_model, "source": "bogus"},
+            {"to": target_model, "timezone": "Mars/Olympus"},
+            {"to": target_model, "extra": 1},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 93,
+                "method": "tools/call",
+                "params": {"name": "tokens_compare_models", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+            self._assert_no_leaks(bad)
+
+        # Fixed-offset config.TZ must not crash compare_cli ZoneInfo lookup.
+        with mock.patch.object(config, "TZ", timezone(timedelta(hours=8))):
+            offset_res = self._call({
+                "jsonrpc": "2.0",
+                "id": 94,
+                "method": "tools/call",
+                "params": {"name": "tokens_compare_models", "arguments": {"to": target_model, "period": "week"}},
+            })
+            self.assertFalse(offset_res["result"]["isError"], offset_res)
+
+        # Unknown target_model must not echo raw caller string in ToolArgumentError.
+        raw_probe = "SENTINEL_UNSAFE\r\n\x00_TARGET_" + ("X" * 100)
+        probe_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 95,
+            "method": "tools/call",
+            "params": {"name": "tokens_compare_models", "arguments": {"to": raw_probe, "period": "week"}},
+        })
+        self.assertTrue(probe_res["result"]["isError"])
+        err_text = probe_res["result"]["content"][0]["text"]
+        self.assertNotIn("SENTINEL_UNSAFE", err_text)
+        self.assertNotIn("\r", err_text)
+        self.assertNotIn("\n", err_text)
+        self.assertNotIn("\x00", err_text)
+
+        # workload.actual_models entries must be sanitized & truncated to 120 chars.
+        dirty_model = "bad\r\n\x00" + ("m" * 160)
+        fake_report = {
+            "models": [{"known": True}],
+            "workload": {"actual_models": [dirty_model]},
+        }
+        with mock.patch("tokens_cli.compare_cli.build_compare", return_value=fake_report):
+            sanitized = mcp_server._tool_compare_models(
+                {"to": target_model, "period": "week"},
+                now=datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc),
+            )
+        actual_models = sanitized["workload"]["actual_models"]
+        self.assertEqual(len(actual_models), 1)
+        self.assertLessEqual(len(actual_models[0]), 120)
+        self.assertNotIn("\r", actual_models[0])
+        self.assertNotIn("\n", actual_models[0])
+        self.assertNotIn("\x00", actual_models[0])
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
+    def test_pricing_overrides_reflected_in_status_health_summary_and_compare(self):
+        from tokens_cli import outcomes, pricing_overrides
+
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+
+        # Set one --free override for the previously unpriced model in claude fixture
+        # (yesterday: 400 input, 100 output -> 500 total tokens) and one custom rate override.
+        pricing_overrides.set_override(
+            "synthetic-unpriced-alpha",
+            free=True,
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        pricing_overrides.set_override(
+            "custom-synth-pro",
+            input_rate="10.0",
+            output_rate="20.0",
+            cache_read="1.0",
+            cache_write="2.0",
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        before = _snapshot_dir(self.cache)
+
+        status_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "tokens_pricing_status", "arguments": {}},
+        })
+        self._assert_no_leaks(status_res)
+        status_data = status_res["result"]["structuredContent"]
+        self.assertEqual(status_data["user_overrides_count"], 2)
+        self.assertEqual(status_data["user_free_overrides_count"], 1)
+        self.assertNotIn("path", status_data)
+
+        health_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "resources/read",
+            "params": {"uri": "tokens://pricing/health"},
+        })
+        self._assert_no_leaks(health_res)
+        health_data = json.loads(health_res["result"]["contents"][0]["text"])
+        self.assertEqual(health_data["user_overrides_count"], 2)
+        self.assertEqual(health_data["user_free_overrides_count"], 1)
+        self.assertEqual(health_data["unpriced_model_count"], 0)
+        self.assertEqual(health_data["unpriced_tokens"], 0)
+        self.assertNotIn("path", health_data)
+
+        # tokens_usage_summary reflects the --free override immediately (0 unpriced, $0 cost for alpha).
+        summary_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "week", "source": "claude"}},
+        })
+        self._assert_no_leaks(summary_res)
+        summary_data = summary_res["result"]["structuredContent"]
+        self.assertEqual(summary_data["pricing"]["unpriced_models"], 0)
+        self.assertEqual(summary_data["pricing"]["unpriced_tokens"], 0)
+        alpha_row = next(m for m in summary_data["top_models"] if m["model"] == "synthetic-unpriced-alpha")
+        self.assertTrue(alpha_row["priced"])
+        self.assertEqual(alpha_row["cost_usd"], 0.0)
+
+        # tokens_compare_models replays synthetic-unpriced-alpha against custom-synth-pro override.
+        # 400 input * $10/1M + 100 output * $20/1M = $0.004 + $0.002 = $0.006.
+        cmp_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {
+                    "to": "custom-synth-pro",
+                    "from_model": "synthetic-unpriced-alpha",
+                    "period": "week",
+                    "source": "claude",
+                },
+            },
+        })
+        self._assert_no_leaks(cmp_res)
+        self.assertFalse(cmp_res["result"]["isError"], cmp_res)
+        cmp_data = cmp_res["result"]["structuredContent"]
+        self.assertEqual(cmp_data["workload"]["actual_cost_usd"], 0.0)
+        self.assertEqual(cmp_data["workload"]["actual_unpriced_tokens"], 0)
+        self.assertAlmostEqual(cmp_data["models"][0]["simulated_cost_usd"], 0.006, places=6)
+        self.assertAlmostEqual(cmp_data["models"][0]["delta_usd"], 0.006, places=6)
+
+        # Also test custom rate override applied directly to actual usage record.
+        pricing_overrides.set_override(
+            "synthetic-unpriced-alpha",
+            input_rate="5.0",
+            output_rate="10.0",
+            cache_read="0.0",
+            cache_write="0.0",
+            cache_dir=str(self.cache),
+            now=self.now_dt,
+        )
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+        summary_custom = self._call({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "week", "source": "claude"}},
+        })
+        alpha_custom = next(
+            m for m in summary_custom["result"]["structuredContent"]["top_models"]
+            if m["model"] == "synthetic-unpriced-alpha"
+        )
+        # 400 * $5/1M + 100 * $10/1M = $0.002 + $0.001 = $0.003.
+        self.assertTrue(alpha_custom["priced"])
+        self.assertAlmostEqual(alpha_custom["cost_usd"], 0.003, places=6)
+
+        # Snapshot check confirms MCP never modified pricing overrides file or cache.
+        ov_before = before[pricing_overrides.CACHE_NAME]
+        self.assertNotEqual(
+            ov_before,
+            (self.cache / pricing_overrides.CACHE_NAME).read_bytes(),
+        )
+        # Clean cache signature so subsequent tests see fresh state.
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+
+    def test_qwen_source_filtering_across_mcp_tools_and_month_resource(self):
+        from tokens_cli import compare_cli, outcomes
+
+        qwen_sess = self.qwen_home / "tmp" / f"proj-{PATH_CANARY}" / "chats" / f"session-{PATH_CANARY}.json"
+        qwen_sess.parent.mkdir(parents=True, exist_ok=True)
+        today_ts = self.now_dt.replace(hour=12, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        mid_ts = (self.now_dt - timedelta(days=15)).replace(
+            hour=10, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+        old_ts = (self.now_dt - timedelta(days=45)).replace(
+            hour=8, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+        qwen_sess.write_text(
+            json.dumps({
+                "sessionId": f"qwen-sess-{CANARY}",
+                "cwd": f"/synthetic/{PATH_CANARY}/qwen-repo",
+                "messages": [
+                    {
+                        "id": "q-u1",
+                        "type": "user",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "content": f"secret qwen prompt {CANARY}",
+                    },
+                    {
+                        "id": "q-m1",
+                        "type": "gemini",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 1000,
+                            "output": 200,
+                            "cached": 400,
+                            "thoughts": 50,
+                            "tool": 0,
+                            "total": 1250,
+                        },
+                    },
+                    {
+                        "id": "q-m2",
+                        "type": "gemini",
+                        "timestamp": mid_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret mid qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 600,
+                            "output": 100,
+                            "cached": 200,
+                            "thoughts": 0,
+                            "tool": 0,
+                            "total": 700,
+                        },
+                    },
+                    {
+                        "id": "q-m3",
+                        "type": "gemini",
+                        "timestamp": old_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret old qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 5000,
+                            "output": 1000,
+                            "cached": 0,
+                            "thoughts": 0,
+                            "tool": 0,
+                            "total": 6000,
+                        },
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        before = _snapshot_dir(self.cache)
+
+        # tokens://summary/month includes today + yesterday (claude) + today (codex) + today & 15d ago (qwen) = 5;
+        # excludes both 45d-ago records!
+        month_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 110,
+            "method": "resources/read",
+            "params": {"uri": "tokens://summary/month"},
+        })
+        self._assert_no_leaks(month_res)
+        month_data = json.loads(month_res["result"]["contents"][0]["text"])
+        self.assertEqual(month_data["period"], "month")
+        self.assertEqual(month_data["requests"], 5)
+        self.assertEqual(month_data["tokens"]["total"], 1800 + 500 + 1100 + 1250 + 700)
+        self.assertEqual({row["source"] for row in month_data["by_source"]}, {"claude", "codex", "qwen"})
+        self.assertIsNotNone(month_data["cache_hit_rate"])
+
+        # 1. tokens_usage_summary filtered by qwen
+        sum_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 111,
+            "method": "tools/call",
+            "params": {"name": "tokens_usage_summary", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(sum_res)
+        self.assertFalse(sum_res["result"]["isError"], sum_res)
+        sum_data = sum_res["result"]["structuredContent"]
+        self.assertEqual(sum_data["source_filter"], "qwen")
+        self.assertEqual(sum_data["requests"], 2)
+        self.assertEqual(sum_data["tokens"]["total"], 1950)
+        self.assertEqual([row["source"] for row in sum_data["by_source"]], ["qwen"])
+
+        # 2. tokens_daily_usage filtered by qwen
+        daily_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": {"name": "tokens_daily_usage", "arguments": {"days": 7, "source": "qwen"}},
+        })
+        self._assert_no_leaks(daily_res)
+        self.assertFalse(daily_res["result"]["isError"], daily_res)
+        daily_data = daily_res["result"]["structuredContent"]
+        self.assertEqual(daily_data["source_filter"], "qwen")
+        self.assertEqual(daily_data["buckets"][-1]["requests"], 1)
+        self.assertEqual(daily_data["buckets"][-1]["total_tokens"], 1250)
+
+        # 3. tokens_period_diff filtered by qwen
+        diff_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 113,
+            "method": "tools/call",
+            "params": {"name": "tokens_period_diff", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(diff_res)
+        self.assertFalse(diff_res["result"]["isError"], diff_res)
+        diff_data = diff_res["result"]["structuredContent"]
+        self.assertEqual(diff_data["sources_filter"], ["qwen"])
+        self.assertEqual(diff_data["metrics"]["total_tokens"]["current"], 1950)
+        self.assertEqual(diff_data["metrics"]["total_tokens"]["previous"], 6000)
+
+        # 4. tokens_compare_models filtered by qwen
+        rates_table = outcomes._reference_rates()
+        target_model = next(m for m in compare_cli.DEFAULT_BASKET if m in rates_table)
+        cmp_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 114,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_compare_models",
+                "arguments": {"to": target_model, "period": "month", "source": "qwen"},
+            },
+        })
+        self._assert_no_leaks(cmp_res)
+        self.assertFalse(cmp_res["result"]["isError"], cmp_res)
+        cmp_data = cmp_res["result"]["structuredContent"]
+        self.assertEqual(cmp_data["sources_filter"], ["qwen"])
+        self.assertEqual(cmp_data["workload"]["requests"], 2)
+
+        # 5. tokens_cost_audit filtered by qwen
+        audit_res = self._call({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {"name": "tokens_cost_audit", "arguments": {"period": "month", "source": "qwen"}},
+        })
+        self._assert_no_leaks(audit_res)
+        self.assertFalse(audit_res["result"]["isError"], audit_res)
+        audit_data = audit_res["result"]["structuredContent"]
+        self.assertEqual(audit_data["period"], "month")
+        self.assertEqual(audit_data["metrics"]["total_tokens"]["current"], 1950)
+        self.assertEqual(audit_data["metrics"]["total_tokens"]["previous"], 6000)
+
+        self.assertEqual(before, _snapshot_dir(self.cache))
 
 
 class McpServerCliSubprocessTests(unittest.TestCase):
@@ -741,7 +1626,8 @@ class McpServerCliSubprocessTests(unittest.TestCase):
                     "rc = cli.main(['mcp', '--print-config']); "
                     "assert rc == 0; "
                     "assert 'tokens_cli.readers' not in sys.modules; "
-                    "assert 'tokens_cli.quota' not in sys.modules"
+                    "assert 'tokens_cli.quota' not in sys.modules; "
+                    "assert 'tokens_cli.compare_cli' not in sys.modules"
                 ),
             ],
             env=self.env,
@@ -753,6 +1639,50 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         )
         self.assertEqual(lazy_check.returncode, 0, lazy_check.stderr)
 
+    def test_cp1252_zh_help_and_print_config(self):
+        # Default Windows pipe (no PYTHONIOENCODING) switches to UTF-8 so ZH help works.
+        for argv, expect_exit, needle in (
+            (["tokens", "mcp", "--help", "--lang", "zh"], True, "零联网"),
+            (["tokens", "mcp", "--print-config", "--client", "cursor"], False, "mcpServers"),
+        ):
+            with self.subTest(argv=argv, override=""), io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+                with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                        io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                        mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(sys, "stdout", out_stream), \
+                        mock.patch.object(sys, "stderr", err_stream), \
+                        mock.patch.dict(os.environ, {"PYTHONIOENCODING": ""}):
+                    if expect_exit:
+                        with self.assertRaises(SystemExit) as exit_info:
+                            cli.main()
+                        self.assertEqual(0, exit_info.exception.code)
+                    else:
+                        self.assertEqual(0, cli.main())
+                    out_stream.flush()
+                    err_stream.flush()
+                    self.assertEqual("utf-8", out_stream.encoding)
+                    self.assertEqual("utf-8", err_stream.encoding)
+                    self.assertEqual(b"", err_raw.getvalue())
+                    self.assertIn(needle, out_raw.getvalue().decode("utf-8"))
+
+        # Explicit PYTHONIOENCODING must be honored (never overridden to UTF-8).
+        with io.BytesIO() as out_raw, io.BytesIO() as err_raw:
+            with io.TextIOWrapper(out_raw, encoding="cp1252") as out_stream, \
+                    io.TextIOWrapper(err_raw, encoding="cp1252") as err_stream, \
+                    mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(sys, "argv", ["tokens", "mcp", "--print-config", "--client", "cursor"]), \
+                    mock.patch.object(sys, "stdout", out_stream), \
+                    mock.patch.object(sys, "stderr", err_stream), \
+                    mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp1252"}):
+                self.assertEqual(0, cli.main())
+                out_stream.flush()
+                err_stream.flush()
+                self.assertEqual("cp1252", out_stream.encoding)
+                self.assertEqual("cp1252", err_stream.encoding)
+                self.assertEqual(b"", err_raw.getvalue())
+                self.assertIn("mcpServers", out_raw.getvalue().decode("cp1252"))
+
     def test_stdio_end_to_end_subprocess(self):
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -763,6 +1693,13 @@ class McpServerCliSubprocessTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "tokens_daily_usage", "arguments": {"days": 7}}},
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "tokens_quota_status", "arguments": {}}},
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "tokens_pricing_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "tokens_budget_status", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "tokens_period_diff", "arguments": {"period": "week"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tokens_compare_models", "arguments": {"to": "claude-sonnet-4.6", "period": "week"}}},
+            {"jsonrpc": "2.0", "id": 11, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": "tokens://pricing/health"}},
+            {"jsonrpc": "2.0", "id": 13, "method": "prompts/list"},
+            {"jsonrpc": "2.0", "id": 14, "method": "prompts/get", "params": {"name": "budget-health-check", "arguments": {"lang": "en"}}},
         ]
         stdin_text = "\n".join(json.dumps(r) for r in requests) + "\n"
         proc = subprocess.run(
@@ -781,11 +1718,25 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertNotIn(PATH_CANARY, proc.stdout)
 
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+        self.assertEqual(len(responses[2]["result"]["tools"]), 8)
         self.assertEqual(responses[3]["result"]["structuredContent"]["requests"], 3)
         self.assertEqual(len(responses[4]["result"]["structuredContent"]["buckets"]), 7)
         self.assertTrue(responses[5]["result"]["structuredContent"]["read_only_cache"])
         self.assertIn("bundled_official_model_count", responses[6]["result"]["structuredContent"])
+        self.assertNotIn("config_path", responses[7]["result"]["structuredContent"])
+        self.assertEqual(responses[8]["result"]["structuredContent"]["period"], "week")
+        self.assertFalse(responses[9]["result"]["isError"])
+        self.assertEqual(responses[9]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
+        self.assertEqual(len(responses[10]["result"]["resources"]), 6)
+        health = json.loads(responses[11]["result"]["contents"][0]["text"])
+        self.assertNotIn("path", health)
+        self.assertEqual(health["user_overrides_count"], 0)
+        self.assertEqual(health["user_free_overrides_count"], 0)
+        self.assertNotIn("http://", responses[11]["result"]["contents"][0]["text"])
+        self.assertNotIn("https://", responses[11]["result"]["contents"][0]["text"])
+        self.assertEqual(len(responses[12]["result"]["prompts"]), 3)
+        self.assertIn("Budget Status", responses[13]["result"]["messages"][0]["content"]["text"])
 
 
 if __name__ == "__main__":

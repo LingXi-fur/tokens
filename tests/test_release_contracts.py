@@ -22,7 +22,7 @@ def _sandbox_env(home):
     env = os.environ.copy()
     for key in (
         "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA",
-        "TOKENS_CLINE_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME",
+        "TOKENS_CLINE_DIR", "PI_CODING_AGENT_DIR", "TOKENS_QWEN_DIR", "QWEN_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME",
         "TOKENS_ANTIGRAVITY_DIR", "OPENCODE_DB",
     ):
         env.pop(key, None)

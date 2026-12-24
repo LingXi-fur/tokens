@@ -39,6 +39,7 @@ _PAYLOAD_KEYS = frozenset((
     "n_cwds", "n_sessions", "max_turns", "provenance", "achievement_stats",
     "achievement_daily", "reuse", "day", "week", "month", "cost",
     "request_models", "source_labels", "outcomes", "quota", "pricing_catalog",
+    "budget_targets",
 ))
 _REF = re.compile(r"(?:0|[1-9a-z][0-9a-z]*)\Z")
 _TOP_SESSION_CONTEXT = frozenset(("p", "pm", "s", "d0", "d1"))
@@ -731,9 +732,27 @@ def _outcomes_shape(outcomes):
                 _require(type(value) in (int, float) and value >= 0)
 
 
+def _budget_targets_shape(targets):
+    """Whitelist numeric-only budget targets; no paths or timestamps."""
+    if targets is None:
+        return
+    _require(type(targets) is dict
+             and set(targets) == {"monthly_usd", "daily_usd", "warn_percent"})
+    for key in ("monthly_usd", "daily_usd"):
+        val = targets[key]
+        _require(val is None or (type(val) in (int, float)
+                                 and math.isfinite(val)
+                                 and 0.0 < val <= 1_000_000_000.0))
+    _require(targets["monthly_usd"] is not None or targets["daily_usd"] is not None)
+    warn = targets["warn_percent"]
+    _require(type(warn) is int and 1 <= warn <= 100)
+
+
 def _validate_payload(payload, sources, since, until, tz):
-    _require(type(payload) is dict
-             and set(payload) in (_PAYLOAD_KEYS, _PAYLOAD_KEYS - {"source_labels"}))
+    _require(type(payload) is dict)
+    payload_keys = set(payload)
+    _require(payload_keys <= _PAYLOAD_KEYS
+             and (_PAYLOAD_KEYS - {"source_labels", "budget_targets"}) <= payload_keys)
     _require(payload["anonymized"] is False and payload["source"] == list(sources))
     _require(type(payload["source"]) is list)
     _require(set(payload["source"]) <= _ALLOWED_SOURCES)
@@ -786,6 +805,8 @@ def _validate_payload(payload, sources, since, until, tz):
     _outcomes_shape(payload["outcomes"])
     _tasks_shape(payload["outcomes"]["tasks"])
     _quota_shape(payload["quota"], sources, tz)
+    if "budget_targets" in payload:
+        _budget_targets_shape(payload["budget_targets"])
     if "pricing_catalog" in payload and payload["pricing_catalog"] is not None:
         cat = payload["pricing_catalog"]
         _require(type(cat) is dict and set(cat) == {"updated_at", "prices"})
@@ -1027,6 +1048,14 @@ class SnapshotStore:
         roots["CLINE_DIRS"] = [
             os.path.abspath(os.fspath(path))
             for path in source_registry.source_roots(source_registry.BY_NAME["cline"])
+        ]
+        roots["PI_SESSIONS_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["pi"])
+        ]
+        roots["QWEN_DIRS"] = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["qwen"])
         ]
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,
