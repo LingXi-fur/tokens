@@ -6217,6 +6217,7 @@ async function pricingFetchCatalog(options){
   pricingRefreshState.errorCode=null;
   pricingRefreshState.errorDetail=null;
   pricingSyncToggleUi();
+  if(costDraft)renderCostEditorList();
   if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
   if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
   let result={ok:false,error:'fetch_failed'};
@@ -6275,6 +6276,7 @@ async function pricingFetchCatalog(options){
     }
     pricingRefreshInFlight=false;
     pricingSyncToggleUi();
+    if(costDraft)renderCostEditorList();
     if(lazyState.cost&&(lazyState.cost.visible||lazyState.cost.rendered))renderCostLedger();
     if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
   }
@@ -7718,7 +7720,7 @@ function renderCostEditorList(){
     }).join('');
     let cliActions='';
     if(pricingCanSyncOverrides()&&!m.hidden){
-      const busy=pricingOverrideInFlight.size>0;
+      const busy=pricingOverrideInFlight.size>0||pricingRefreshInFlight;
       const nonUsd=costDraft.currency!=='USD';
       const saveDisabled=(busy||nonUsd)?' disabled':'';
       const saveTitle=nonUsd?(' title="'+esc(costT('CLI 覆写仅支持 USD／百万 Token','CLI overrides store USD / 1M rates only'))+'"'):'';

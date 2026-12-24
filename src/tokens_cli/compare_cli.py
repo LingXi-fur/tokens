@@ -33,6 +33,8 @@ PERIOD_DAYS = {
     "month": 30,
 }
 VALID_FORMATS = ("term", "md", "json")
+VALID_SORTS = ("cost", "delta", "name")
+MAX_TOP = 50
 
 # Curated benchmark basket spanning Anthropic, OpenAI, Google, and DeepSeek
 # (flagship + budget). Every name is checked against the active rate table at
@@ -55,7 +57,7 @@ PART_NAMES = ("input", "output", "cache_read", "cache_write", "reasoning")
 _MILLION = Decimal(1_000_000)
 
 _VALUE_FLAGS = frozenset({
-    "--period", "--models", "--source", "--format", "--lang", "--timezone",
+    "--period", "--models", "--source", "--format", "--sort", "--top", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -66,6 +68,13 @@ _TEXT = {
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "source_line": "Sources:  {sources}",
+        "sort_line": "Sort:     {sort}",
+        "top_line": "Limit:    top {top}",
+        "sort_cost": "cost",
+        "sort_delta": "delta",
+        "sort_name": "name",
+        "best_tag": " [best]",
+        "best_md_tag": " (best)",
         "workload_line": (
             "Workload: {inp} in / {out} out / {cr} cache_read / "
             "{cw} cache_write / {rs} reasoning ({reqs} req)"
@@ -106,6 +115,8 @@ _TEXT = {
         "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
         "help_source": "limit workload to a tool source (repeatable)",
         "help_format": "output format: term (default), md, or json",
+        "help_sort": "sort candidate models by: cost (default, cheapest first), delta (largest savings first), or name (alphabetical)",
+        "help_top": "limit output to the first N ranked candidate models (1-50)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -113,11 +124,14 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --period month --sort delta --top 5\n"
             "  tokens compare --period month --format md\n"
             "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
         ),
         "err_invalid_period": "invalid value for --period: {value}; choose from day, week, month, all",
         "err_invalid_format": "invalid value for --format: {value}; choose from term, md, json",
+        "err_invalid_sort": "invalid value for --sort: {value}; choose from cost, delta, name",
+        "err_invalid_top": "invalid value for --top: {value}; expected an integer from 1 to 50",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
@@ -133,6 +147,13 @@ _TEXT = {
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "source_line": "来源：{sources}",
+        "sort_line": "排序：{sort}",
+        "top_line": "数量：前 {top}",
+        "sort_cost": "成本",
+        "sort_delta": "差额",
+        "sort_name": "名称",
+        "best_tag": " [最优]",
+        "best_md_tag": "（最优）",
         "workload_line": (
             "负载：{inp} 输入 / {out} 输出 / {cr} 缓存读 / "
             "{cw} 缓存写 / {rs} 推理（{reqs} 次请求）"
@@ -170,6 +191,8 @@ _TEXT = {
         "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
         "help_source": "仅统计指定工具来源（可重复）",
         "help_format": "输出格式：term（默认）、md 或 json",
+        "help_sort": "候选模型排序方式：cost（默认，模拟花费最低优先）、delta（相对实际节省最多优先）或 name（按模型名字母顺序）",
+        "help_top": "仅显示排序后的前 N 个候选模型（1-50）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -177,11 +200,14 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --period month --sort delta --top 5\n"
             "  tokens compare --period month --format md\n"
             "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
         ),
         "err_invalid_period": "--period 的值 {value} 无效；可选值：day、week、month、all",
         "err_invalid_format": "--format 的值 {value} 无效；可选值：term、md、json",
+        "err_invalid_sort": "--sort 的值 {value} 无效；可选值：cost、delta、name",
+        "err_invalid_top": "--top 的值 {value} 无效；应为 1 到 50 之间的整数",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
@@ -323,6 +349,15 @@ def _parse_models_value(raw: str) -> List[str]:
         if name:
             items.append(name)
     return items
+
+
+def _parse_top_value(raw: str) -> Optional[int]:
+    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    if 1 <= value <= MAX_TOP:
+        return value
+    return None
 
 
 def _dedupe_keep_order(items: Sequence[str]) -> List[str]:
@@ -501,12 +536,19 @@ def build_compare(
     period: str = "week",
     models: Optional[Sequence[str]] = None,
     sources: Optional[Sequence[str]] = None,
+    sort: str = "cost",
+    top: Optional[int] = None,
     demo: bool = False,
     today: Optional[date] = None,
     tz_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the structured offline model cost simulation payload."""
     from . import outcomes, pricing_catalog, pricing_overrides, readers
+
+    if sort not in VALID_SORTS:
+        raise ValueError(f"invalid sort: {sort!r}")
+    if top is not None and (isinstance(top, bool) or not isinstance(top, int) or top < 1 or top > MAX_TOP):
+        raise ValueError(f"invalid top: {top!r}")
 
     tz_obj, tz_label = _resolve_tz(tz_name)
     since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
@@ -627,20 +669,40 @@ def build_compare(
         )
         for name in candidate_models
     ]
-    model_rows.sort(
+    # Always determine cheapest_complete over the full candidate set before sorting/slicing.
+    cheapest_rows = sorted(
+        model_rows,
         key=lambda row: (
             0 if row["known"] else 1,
             row["simulated_cost_usd"] if row["simulated_cost_usd"] is not None else float("inf"),
             0 if row["complete"] else 1,
             row["model"],
-        )
+        ),
     )
-
     cheapest_complete: Optional[str] = None
-    for row in model_rows:
+    for row in cheapest_rows:
         if row["known"] and row["complete"]:
             cheapest_complete = row["model"]
             break
+
+    if sort == "delta":
+        model_rows.sort(
+            key=lambda row: (
+                0 if row["known"] else 1,
+                0 if row["delta_usd"] is not None else 1,
+                row["delta_usd"] if row["delta_usd"] is not None else float("inf"),
+                row["simulated_cost_usd"] if row["simulated_cost_usd"] is not None else float("inf"),
+                0 if row["complete"] else 1,
+                row["model"],
+            )
+        )
+    elif sort == "name":
+        model_rows.sort(key=lambda row: (row["model"].lower(), row["model"]))
+    else:
+        model_rows = cheapest_rows
+
+    if top is not None:
+        model_rows = model_rows[:top]
 
     period_start = since if since is not None else (min_day or anchor.isoformat())
     period_end = until if until is not None else (max_day or anchor.isoformat())
@@ -673,6 +735,8 @@ def build_compare(
         },
         "models": model_rows,
         "cheapest_complete": cheapest_complete,
+        "sort": sort,
+        "top": top,
     }
 
 
@@ -769,6 +833,13 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
         lines.append(_t(lang, "window_line", since=report["period_start"], until=report["period_end"], days=report["days"]))
     if report.get("sources_filter"):
         lines.append(_t(lang, "source_line", sources=", ".join(report["sources_filter"])))
+    sort_mode = report.get("sort") or "cost"
+    if sort_mode != "cost":
+        sort_label = _t(lang, f"sort_{sort_mode}") if sort_mode in VALID_SORTS else str(sort_mode)
+        lines.append(_t(lang, "sort_line", sort=sort_label))
+    top_limit = report.get("top")
+    if isinstance(top_limit, int) and not isinstance(top_limit, bool):
+        lines.append(_t(lang, "top_line", top=top_limit))
     w = report["workload"]
     lines.append(_t(
         lang, "workload_line",
@@ -794,12 +865,14 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
         lines.extend(["", _t(lang, "empty")])
         return "\n".join(lines)
 
+    cheapest_complete = report.get("cheapest_complete")
     table_rows: List[Tuple[str, str, str, str]] = []
     for row in report["models"]:
+        is_best = bool(cheapest_complete and row["model"] == cheapest_complete and row["known"] and row["complete"])
         model_s = _clean_label(row["label"])
         sim_s = _fmt_usd(row["simulated_cost_usd"]) if row["known"] and row["simulated_cost_usd"] is not None else dash
         vs_s = _fmt_vs_actual(row, dash)
-        cov_s = _fmt_coverage(row, lang)
+        cov_s = _fmt_coverage(row, lang) + (_t(lang, "best_tag") if is_best else "")
         table_rows.append((model_s, sim_s, vs_s, cov_s))
 
     headers = (
@@ -851,15 +924,19 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         ),
         "|---|---:|---:|---:|---|",
     ])
+    cheapest_complete = report.get("cheapest_complete")
     for row in report["models"]:
-        model_s = f"`{_md_cell(row['label'])}`"
+        is_best = bool(cheapest_complete and row["model"] == cheapest_complete and row["known"] and row["complete"])
+        model_code = f"`{_md_cell(row['label'])}`"
+        model_s = f"**{model_code}**" if is_best else model_code
         if row["known"] and row["simulated_cost_usd"] is not None:
             sim_s = _fmt_usd(row["simulated_cost_usd"])
         else:
             sim_s = dash
         delta_s = _fmt_signed_usd(row["delta_usd"]) if row["known"] and row["delta_usd"] is not None else dash
         pct_s = _fmt_pct(row["delta_pct"]) if row["known"] and row["delta_pct"] is not None else dash
-        cov_s = _md_cell(_fmt_coverage(row, lang))
+        cov_raw = _fmt_coverage(row, lang) + (_t(lang, "best_md_tag") if is_best else "")
+        cov_s = _md_cell(cov_raw)
         lines.append(f"| {model_s} | {sim_s} | {delta_s} | {pct_s} | {cov_s} |")
 
     footnote_key = "footnote_demo" if report.get("demo") else "footnote"
@@ -878,6 +955,8 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--models", metavar="M1,M2,...", action="append", help=_t(lang, "help_models"))
     parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
     parser.add_argument("--format", choices=VALID_FORMATS, default="term", help=_t(lang, "help_format"))
+    parser.add_argument("--sort", choices=VALID_SORTS, default="cost", help=_t(lang, "help_sort"))
+    parser.add_argument("--top", metavar="N", help=_t(lang, "help_top"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -912,6 +991,8 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "models": None,
         "sources": [],
         "format": "term",
+        "sort": "cost",
+        "top": None,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -950,6 +1031,15 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if value not in VALID_FORMATS:
                 return None, _fail(lang, "err_invalid_format", value=repr(value))
             opts["format"] = value
+        elif flag == "--sort":
+            if value not in VALID_SORTS:
+                return None, _fail(lang, "err_invalid_sort", value=repr(value))
+            opts["sort"] = value
+        elif flag == "--top":
+            parsed_top = _parse_top_value(value)
+            if parsed_top is None:
+                return None, _fail(lang, "err_invalid_top", value=repr(value))
+            opts["top"] = parsed_top
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -1021,6 +1111,8 @@ def run_cli(
         period=opts["period"],
         models=opts["models"],
         sources=source_filter,
+        sort=opts["sort"],
+        top=opts["top"],
         demo=opts["demo"],
         today=anchor,
         tz_name=opts["timezone"],
