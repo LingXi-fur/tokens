@@ -1,0 +1,69 @@
+# Example GitHub Actions workflow for privacy-safe `tokens` profile visuals
+# and CI spend gates.
+#
+# Privacy boundary (important):
+#   - AI CLI logs (~/.claude, ~/.codex, ~/.gemini, ~/.local/share/opencode, ...)
+#     STAY LOCAL on your machine. Do NOT upload raw logs, secrets, or session
+#     transcripts to GitHub Actions or commit them to a repository.
+#   - Because GitHub-hosted runners cannot see your local logs, this workflow
+#     uses `--demo` to run a deterministic, zero-network dry-run preview and
+#     validates the budget gate summary format in CI.
+#   - To publish your real aggregate metrics on a GitHub Profile README, run
+#     these commands locally and commit ONLY the generated zero-network SVGs:
+#       tokens heatmap --weeks 20 --theme auto --output assets/tokens-heatmap.svg
+#       tokens badge --metric tokens --period month --style pill --theme dark --output assets/tokens-badge.svg
+#       git add assets/tokens-heatmap.svg assets/tokens-badge.svg
+#       git commit -m "chore: refresh local token SVGs"
+#
+# Copy this file to `.github/workflows/tokens-profile-metrics.yml` in your repo.
+
+name: Tokens profile visuals (demo dry-run)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 06:00 UTC dry-run check to verify SVG & summary generation.
+    - cron: "0 6 * * 1"
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  preview-and-budget-check:
+    name: Generate demo SVGs and check budget summary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tokens CLI
+        # Replace with a pinned release version (for example `tokens-cli==0.5.0`)
+        # once published, or install from a reviewed commit in your own repo.
+        run: python -m pip install --upgrade "tokens-cli>=0.5.0,<1.0.0"
+
+      - name: Generate privacy-safe demo SVGs (zero network, no local logs read)
+        run: |
+          mkdir -p dist/profile-assets
+          tokens heatmap --weeks 20 --theme auto --demo --output dist/profile-assets/tokens-heatmap.svg
+          tokens badge --metric tokens --period month --style pill --theme dark --demo --output dist/profile-assets/tokens-badge.svg
+          tokens badge --metric streak --period month --style flat --theme light --demo --output dist/profile-assets/tokens-streak.svg
+
+      - name: Run read-only budget gate preview and write GitHub Step Summary
+        run: |
+          tokens budget check --demo --monthly 150 --daily 20 --format github-summary >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload generated demo SVGs as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokens-demo-svgs
+          path: dist/profile-assets/*.svg
+          retention-days: 7
