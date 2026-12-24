@@ -2525,5 +2525,336 @@ class AlertDeliveryAndStatusTests(unittest.TestCase):
                 thread.join(5)
 
 
+class PricingOverridesEndpointTests(unittest.TestCase):
+    """Security and live snapshot sync tests for POST /api/pricing/overrides."""
+
+    def _make_records(self):
+        return [
+            {
+                "source": "opencode",
+                "model": "custom-sync-model",
+                "ts": "2026-12-22T10:00:00+00:00",
+                "date": "2026-12-22",
+                "input": 1_000_000,
+                "output": 500_000,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 1_500_000,
+                "cwd": "/tmp/demo-project",
+                "session": "sess-1",
+                "billing": {
+                    "v": 1,
+                    "present": {
+                        "input": True,
+                        "output": True,
+                        "cache_read": True,
+                        "cache_write": True,
+                        "thoughts": False,
+                    },
+                    "raw": {
+                        "input": 1_000_000,
+                        "output": 500_000,
+                        "cache_read": 0,
+                        "cache_write": 0,
+                        "thoughts": 0,
+                    },
+                    "parts": [1_000_000, 500_000, 0, 0, 0],
+                    "uncertain": False,
+                    "reasons": [],
+                },
+            }
+        ]
+
+    def _start_server(self, anonymize=False):
+        dashboard = live_dashboard.LiveDashboard(
+            ["opencode"],
+            anonymize=anonymize,
+            use_cache=False,
+        )
+        with mock.patch.object(dashboard, "_file_signature", return_value=(("f", 1, 1),)), \
+                mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=()), \
+                mock.patch.object(live_dashboard.readers, "read_all", return_value=self._make_records()):
+            dashboard.refresh(force=True)
+        dashboard.start = lambda _interval: None
+        dashboard.stop = lambda timeout=None: None
+        server = live_dashboard.LiveDashboardServer(0, dashboard, 300.0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, dashboard
+
+    @staticmethod
+    def _post(server, path="/api/pricing/overrides", body=None, headers=None):
+        host, port = server.server_address
+        req_headers = {"Host": f"{host}:{port}"}
+        if headers:
+            req_headers.update(headers)
+        if isinstance(body, (dict, list)):
+            raw = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            raw = body.encode("utf-8")
+        elif isinstance(body, bytes):
+            raw = body
+        else:
+            raw = None
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("POST", path, body=raw, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp, data
+        finally:
+            conn.close()
+
+    def test_set_free_remove_security_and_snapshot_sync(self):
+        import os
+        from tokens_cli import pricing_catalog, pricing_overrides
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / pricing_overrides.CACHE_NAME
+            env = {
+                pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path),
+                pricing_catalog.ENV_OFFLINE: "1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(pricing_catalog, "_https_get_json", side_effect=AssertionError("must be offline")):
+                server, thread, dashboard = self._start_server(anonymize=False)
+                try:
+                    host, port = server.server_address
+                    same_origin = f"http://{host}:{port}"
+                    auth = {"X-Tokens-Request": "1"}
+                    rev_before = dashboard.response()["revision"]
+
+                    # Security rejections
+                    r_no_csrf, b_no_csrf = self._post(
+                        server,
+                        body={"action": "set", "model": "custom-sync-model", "free": True},
+                    )
+                    self.assertEqual(403, r_no_csrf.status)
+                    self.assertEqual(b"", b_no_csrf)
+
+                    r_bad_csrf, b_bad_csrf = self._post(
+                        server,
+                        body={"action": "set", "model": "custom-sync-model", "free": True},
+                        headers={"X-Tokens-Request": "0"},
+                    )
+                    self.assertEqual(403, r_bad_csrf.status)
+                    self.assertEqual(b"", b_bad_csrf)
+
+                    for sfs in ("cross-site", "same-site"):
+                        r_sfs, b_sfs = self._post(
+                            server,
+                            body={"action": "set", "model": "custom-sync-model", "free": True},
+                            headers={**auth, "Sec-Fetch-Site": sfs},
+                        )
+                        self.assertEqual(403, r_sfs.status, sfs)
+                        self.assertEqual(b"", b_sfs)
+
+                    r_host, _ = self._post(
+                        server,
+                        body={"action": "set", "model": "custom-sync-model", "free": True},
+                        headers={**auth, "Host": "evil.example"},
+                    )
+                    self.assertEqual(403, r_host.status)
+
+                    r_orig, _ = self._post(
+                        server,
+                        body={"action": "set", "model": "custom-sync-model", "free": True},
+                        headers={**auth, "Origin": "http://evil.example"},
+                    )
+                    self.assertEqual(403, r_orig.status)
+
+                    # Oversized body -> 413
+                    big_body = json.dumps({"action": "set", "model": "m" * 5000, "free": True}).encode("utf-8")
+                    r_413, b_413 = self._post(server, body=big_body, headers=auth)
+                    self.assertEqual(413, r_413.status)
+                    self.assertEqual("body_too_large", json.loads(b_413)["error"])
+                    self.assertNotIn(str(tmp), b_413.decode("utf-8"))
+
+                    # Raw request without Content-Length -> 400
+                    sock = socket.create_connection((host, port), timeout=5)
+                    try:
+                        sock.sendall(
+                            (
+                                f"POST /api/pricing/overrides HTTP/1.1\r\n"
+                                f"Host: {host}:{port}\r\n"
+                                f"X-Tokens-Request: 1\r\n"
+                                f"Connection: close\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        raw_resp = b""
+                        while True:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            raw_resp += chunk
+                    finally:
+                        sock.close()
+                    self.assertTrue(raw_resp.startswith(b"HTTP/1.0 400 ") or raw_resp.startswith(b"HTTP/1.1 400 "))
+
+                    # Invalid JSON / constants / validation errors -> 400 without path or traceback
+                    bad_bodies = [
+                        "",
+                        "{bad",
+                        "[]",
+                        '{"action":"set","model":"x","input":1,"output":NaN}',
+                        {"action": "clear", "model": "custom-sync-model"},
+                        {"action": "set", "model": "custom-sync-model", "free": True, "extra": 1},
+                        {"action": "set", "model": "custom-sync-model", "free": "yes"},
+                        {"action": "set", "model": "", "free": True},
+                        {"action": "set", "model": "bad\nmodel", "free": True},
+                        {"action": "set", "model": "custom-sync-model", "input": "1"},
+                        {"action": "set", "model": "custom-sync-model", "free": True, "input": "1"},
+                        {"action": "set", "model": "custom-sync-model", "input": "-1", "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": "100001", "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": "1.1234567", "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": "\uff11", "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": "\u0661", "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": True, "output": "2"},
+                        {"action": "set", "model": "custom-sync-model", "input": "1", "output": "2", "cache_read": ""},
+                        {"action": "remove", "model": "custom-sync-model", "extra": True},
+                    ]
+                    for bad in bad_bodies:
+                        r_bad, b_bad = self._post(server, body=bad, headers={**auth, "Origin": same_origin})
+                        self.assertEqual(400, r_bad.status, f"expected 400 for {bad!r}, got {r_bad.status}: {b_bad!r}")
+                        text = b_bad.decode("utf-8")
+                        self.assertNotIn("Traceback", text)
+                        self.assertNotIn(str(tmp), text)
+                        self.assertNotIn(str(ov_path), text)
+                        self.assertFalse(json.loads(text)["ok"])
+                    self.assertFalse(ov_path.exists())
+
+                    # Valid set (custom) works even with TOKENS_OFFLINE=1
+                    r_set, b_set = self._post(
+                        server,
+                        body={
+                            "action": "set",
+                            "model": "custom-sync-model",
+                            "input": "2.5",
+                            "output": "10",
+                            "cache_read": None,
+                            "cache_write": None,
+                        },
+                        headers={**auth, "Sec-Fetch-Site": "same-origin", "Origin": same_origin},
+                    )
+                    self.assertEqual(200, r_set.status)
+                    set_text = b_set.decode("utf-8")
+                    self.assertNotIn(str(tmp), set_text)
+                    self.assertNotIn(str(ov_path), set_text)
+                    set_data = json.loads(set_text)
+                    self.assertTrue(set_data["ok"])
+                    self.assertEqual("set", set_data["action"])
+                    self.assertEqual("custom-sync-model", set_data["model"])
+                    self.assertEqual(1, set_data["overrides_count"])
+                    self.assertGreater(set_data["revision"], rev_before)
+                    self.assertEqual(
+                        ["2.5", "10", "", "", ""],
+                        set_data["catalog"]["prices"]["custom-sync-model"]["rates"],
+                    )
+                    self.assertEqual(
+                        "user_override",
+                        set_data["catalog"]["prices"]["custom-sync-model"]["catalog"],
+                    )
+                    if os.name == "posix":
+                        self.assertEqual(0o600, os.stat(ov_path).st_mode & 0o777)
+
+                    # Immediately reflected in GET /api/snapshot
+                    conn = http.client.HTTPConnection(host, port, timeout=5)
+                    try:
+                        conn.request("GET", "/api/snapshot", headers={"Host": f"{host}:{port}"})
+                        snap_resp = conn.getresponse()
+                        self.assertEqual(200, snap_resp.status)
+                        snap = json.loads(snap_resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+                    decoded = dashboard_wire.decode_payload(snap["wire"])
+                    self.assertEqual(
+                        ["2.5", "10", "", "", ""],
+                        decoded["pricing_catalog"]["prices"]["custom-sync-model"]["rates"],
+                    )
+
+                    # Valid set (free)
+                    r_free, b_free = self._post(
+                        server,
+                        body={"action": "set", "model": "custom-sync-model", "free": True},
+                        headers={**auth, "Sec-Fetch-Site": "same-origin", "Origin": same_origin},
+                    )
+                    self.assertEqual(200, r_free.status)
+                    free_data = json.loads(b_free)
+                    self.assertTrue(free_data["free"])
+                    self.assertEqual(
+                        ["0", "0", "0", "0", "0"],
+                        free_data["catalog"]["prices"]["custom-sync-model"]["rates"],
+                    )
+                    self.assertEqual(
+                        "User override (free)",
+                        free_data["catalog"]["prices"]["custom-sync-model"]["tier"],
+                    )
+
+                    # Valid remove
+                    r_rm, b_rm = self._post(
+                        server,
+                        body={"action": "remove", "model": "custom-sync-model"},
+                        headers={**auth, "Sec-Fetch-Site": "same-origin", "Origin": same_origin},
+                    )
+                    self.assertEqual(200, r_rm.status)
+                    rm_text = b_rm.decode("utf-8")
+                    self.assertNotIn(str(tmp), rm_text)
+                    rm_data = json.loads(rm_text)
+                    self.assertTrue(rm_data["ok"])
+                    self.assertTrue(rm_data["removed"])
+                    self.assertEqual(0, rm_data["overrides_count"])
+
+                    # Snapshot no longer contains custom-sync-model override
+                    snap2 = dashboard_wire.decode_payload(dashboard.response()["wire"])
+                    prices2 = (snap2.get("pricing_catalog") or {}).get("prices") or {}
+                    self.assertNotIn("custom-sync-model", prices2)
+
+                    # Second remove is idempotent
+                    r_rm2, b_rm2 = self._post(
+                        server,
+                        body={"action": "remove", "model": "custom-sync-model"},
+                        headers=auth,
+                    )
+                    self.assertEqual(200, r_rm2.status)
+                    self.assertFalse(json.loads(b_rm2)["removed"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(5)
+
+    def test_refused_in_anonymized_live_session(self):
+        import os
+        from tokens_cli import pricing_overrides
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / pricing_overrides.CACHE_NAME
+            with mock.patch.dict(os.environ, {pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path)}, clear=False):
+                server, thread, _dashboard = self._start_server(anonymize=True)
+                try:
+                    with mock.patch.object(pricing_overrides, "set_override", side_effect=AssertionError("must not write")), \
+                            mock.patch.object(pricing_overrides, "remove_override", side_effect=AssertionError("must not remove")), \
+                            mock.patch.object(pricing_overrides, "load_overrides", side_effect=AssertionError("must not read")):
+                        for body in (
+                            {"action": "set", "model": "custom-sync-model", "free": True},
+                            {"action": "remove", "model": "custom-sync-model"},
+                        ):
+                            resp, data = self._post(
+                                server,
+                                body=body,
+                                headers={"X-Tokens-Request": "1"},
+                            )
+                            self.assertEqual(403, resp.status)
+                            payload = json.loads(data)
+                            self.assertFalse(payload["ok"])
+                            self.assertEqual("anonymized_session", payload["error"])
+                            self.assertNotIn(str(tmp), data.decode("utf-8"))
+                    self.assertFalse(ov_path.exists())
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(5)
+
+
 if __name__ == "__main__":
     unittest.main()

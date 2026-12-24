@@ -17,12 +17,25 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import alerts, dashboard_payload, dashboard_wire, pricing_catalog, readers, report_dashboard, sources as source_registry
+from . import (
+    alerts,
+    dashboard_payload,
+    dashboard_wire,
+    pricing_catalog,
+    pricing_overrides,
+    readers,
+    report_dashboard,
+    sources as source_registry,
+)
 from . import tasks as tasks_module
 
 
 PRICING_REFRESH_COOLDOWN_SECONDS = 60.0
 _MAX_POST_BODY_BYTES = 4096
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid_json_constant:{token}")
 
 
 _SCAN_FAILED_ERROR = (
@@ -168,6 +181,7 @@ class LiveDashboard:
         self._lock = threading.Lock()
         self._work_lock = threading.Lock()
         self._pricing_lock = threading.Lock()
+        self._overrides_lock = threading.Lock()
         self._pricing_last_refresh_at = None
         self._stop_event = threading.Event()
         # Set by stop() and by a finished background atb export (#40): the
@@ -577,6 +591,46 @@ class LiveDashboard:
                 result["session_cost_source"] = None
         return result
 
+    def _republish_pricing_catalog(self, catalog=None):
+        """Rebuild ``pricing_catalog`` inside the published wire without rescanning."""
+        if catalog is None:
+            catalog = pricing_catalog.load_catalog()
+        matched_count = 0
+        revision = 0
+        filtered = None
+        for _attempt in range(3):
+            with self._lock:
+                has_live = self._wire is not None
+                wire = self._wire if has_live else self._placeholder_wire
+            payload = dashboard_wire.decode_payload(wire)
+            cost = payload.get("cost")
+            model_names = [
+                entry.get("model")
+                for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
+                if isinstance(entry, dict) and isinstance(entry.get("model"), str)
+            ]
+            filtered = pricing_catalog.filter_catalog_for_models(
+                catalog,
+                model_names,
+                include_overrides=not self.anonymize,
+            )
+            matched_count = len(filtered["prices"]) if filtered else 0
+            payload["pricing_catalog"] = filtered
+            new_wire = dashboard_wire.encode_payload(payload)
+            with self._lock:
+                current = self._wire if has_live else self._placeholder_wire
+                if current is wire:
+                    if has_live:
+                        self._wire = new_wire
+                        self._line_cache = None
+                    else:
+                        self._placeholder_wire = new_wire
+                    self._revision += 1
+                    revision = self._revision
+                    break
+                revision = self._revision
+        return filtered, matched_count, revision
+
     def refresh_pricing(self, force=False, fetcher=None):
         """Explicitly fetch the public pricing catalog and update snapshot in memory.
 
@@ -614,39 +668,7 @@ class LiveDashboard:
                 }
             self._pricing_last_refresh_at = time.monotonic()
             catalog = pricing_catalog.load_catalog()
-            matched_count = 0
-            revision = 0
-            for _attempt in range(2):
-                with self._lock:
-                    has_live = self._wire is not None
-                    wire = self._wire if has_live else self._placeholder_wire
-                payload = dashboard_wire.decode_payload(wire)
-                cost = payload.get("cost")
-                model_names = [
-                    entry.get("model")
-                    for entry in (cost.get("models") if isinstance(cost, dict) else ()) or ()
-                    if isinstance(entry, dict) and isinstance(entry.get("model"), str)
-                ]
-                filtered = pricing_catalog.filter_catalog_for_models(
-                    catalog,
-                    model_names,
-                    include_overrides=not self.anonymize,
-                )
-                matched_count = len(filtered["prices"]) if filtered else 0
-                payload["pricing_catalog"] = filtered
-                new_wire = dashboard_wire.encode_payload(payload)
-                with self._lock:
-                    current = self._wire if has_live else self._placeholder_wire
-                    if current is wire:
-                        if has_live:
-                            self._wire = new_wire
-                            self._line_cache = None
-                        else:
-                            self._placeholder_wire = new_wire
-                        self._revision += 1
-                        revision = self._revision
-                        break
-                    revision = self._revision
+            _filtered, matched_count, revision = self._republish_pricing_catalog(catalog=catalog)
             return {
                 "ok": True,
                 "updated_at": res["updated_at"],
@@ -657,6 +679,128 @@ class LiveDashboard:
             }
         finally:
             self._pricing_lock.release()
+
+    def apply_pricing_override(self, body):
+        """Mutate local ``pricing-overrides-v1.json`` and refresh snapshot in memory.
+
+        Strictly offline: never makes network requests and never exposes local
+        filesystem paths. Refused when ``self.anonymize`` is True.
+        """
+        if self.anonymize:
+            return 403, {
+                "ok": False,
+                "error": "anonymized_session",
+                "message": "Pricing overrides cannot be modified in an anonymized live session.",
+            }
+        if not isinstance(body, dict):
+            return 400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Request body must be a JSON object.",
+            }
+        action = body.get("action")
+        if action not in ("set", "remove"):
+            return 400, {
+                "ok": False,
+                "error": "invalid_action",
+                "message": "Action must be 'set' or 'remove'.",
+            }
+        try:
+            model = pricing_overrides.validate_model_id(body.get("model"))
+        except ValueError:
+            return 400, {
+                "ok": False,
+                "error": "invalid_model_id",
+                "message": "Invalid model ID: must be 1..160 non-whitespace characters without control characters.",
+            }
+
+        msg_map = {
+            "invalid_model_id": "Invalid model ID: must be 1..160 non-whitespace characters without control characters.",
+            "invalid_free_flag": "The 'free' field must be a boolean.",
+            "free_rate_conflict": "Free override cannot be combined with non-zero rates.",
+            "need_input_output": "Both 'input' and 'output' rates are required unless free is true.",
+            "invalid_rate": "Invalid rate: must be a finite ASCII decimal in [0, 100000] with at most 6 decimal places.",
+        }
+
+        with self._overrides_lock:
+            entry = None
+            removed = None
+            if action == "set":
+                allowed_keys = {"action", "model", "free", "input", "output", "cache_read", "cache_write"}
+                if not set(body.keys()).issubset(allowed_keys):
+                    return 400, {
+                        "ok": False,
+                        "error": "unknown_field",
+                        "message": "Unexpected field in override payload.",
+                    }
+                free = body.get("free", False)
+                if not isinstance(free, bool):
+                    return 400, {
+                        "ok": False,
+                        "error": "invalid_free_flag",
+                        "message": msg_map["invalid_free_flag"],
+                    }
+                try:
+                    entry, _path = pricing_overrides.set_override(
+                        model,
+                        input_rate=body.get("input"),
+                        output_rate=body.get("output"),
+                        cache_read=body.get("cache_read"),
+                        cache_write=body.get("cache_write"),
+                        free=free,
+                    )
+                except ValueError as exc:
+                    code = str(exc) if str(exc) in msg_map else "invalid_override"
+                    return 400, {
+                        "ok": False,
+                        "error": code,
+                        "message": msg_map.get(code, "Invalid pricing override."),
+                    }
+                except OSError:
+                    return 500, {
+                        "ok": False,
+                        "error": "write_failed",
+                        "message": "Could not save local pricing override.",
+                    }
+            else:
+                if not set(body.keys()).issubset({"action", "model"}):
+                    return 400, {
+                        "ok": False,
+                        "error": "unknown_field",
+                        "message": "Unexpected field in override payload.",
+                    }
+                try:
+                    removed, _path = pricing_overrides.remove_override(model)
+                except ValueError:
+                    return 400, {
+                        "ok": False,
+                        "error": "invalid_model_id",
+                        "message": msg_map["invalid_model_id"],
+                    }
+                except OSError:
+                    return 500, {
+                        "ok": False,
+                        "error": "write_failed",
+                        "message": "Could not update local pricing overrides.",
+                    }
+
+            store = pricing_overrides.load_overrides()
+            overrides_count = len(store.get("overrides") or {})
+            filtered, matched_count, revision = self._republish_pricing_catalog()
+            result = {
+                "ok": True,
+                "action": action,
+                "model": model,
+                "catalog": filtered,
+                "overrides_count": overrides_count,
+                "matched_count": matched_count,
+                "revision": revision,
+            }
+            if entry is not None:
+                result["free"] = entry["free"]
+            if removed is not None:
+                result["removed"] = removed
+            return 200, result
 
 
 class LiveDashboardServer(ThreadingHTTPServer):
@@ -846,11 +990,19 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             _LOGGER.debug("client disconnected during POST request: %s", type(exc).__name__)
             return
 
+    def _send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
+
     def _handle_post(self):
         if not self._allowed_request():
             self._send_empty(403)
             return
         parsed = urlsplit(self.path)
+        if parsed.path == "/api/pricing/overrides":
+            self._handle_post_pricing_overrides()
+            return
         if parsed.path != "/api/pricing/refresh":
             self._send_empty(405)
             return
@@ -889,9 +1041,92 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
                 "refresh_in_progress": 409,
                 "offline_disabled": 503,
             }.get(err_code, 502)
-        body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self._headers(status, "application/json; charset=utf-8", len(body))
-        self.wfile.write(body)
+        self._send_json(status, result)
+
+    def _handle_post_pricing_overrides(self):
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch in ("cross-site", "same-site"):
+            self._send_empty(403)
+            return
+        if (self.headers.get("X-Tokens-Request") or "").strip() != "1":
+            self._send_empty(403)
+            return
+        if self.server.dashboard.anonymize:
+            self.close_connection = True
+            self._send_json(403, {
+                "ok": False,
+                "error": "anonymized_session",
+                "message": "Pricing overrides cannot be modified in an anonymized live session.",
+            })
+            return
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self.close_connection = True
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Missing Content-Length header.",
+            })
+            return
+        try:
+            length = int(raw_len.strip())
+        except ValueError:
+            self.close_connection = True
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Invalid Content-Length header.",
+            })
+            return
+        if length < 0:
+            self.close_connection = True
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Invalid Content-Length header.",
+            })
+            return
+        if length > _MAX_POST_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(413, {
+                "ok": False,
+                "error": "body_too_large",
+                "message": "Request body exceeds 4096 bytes.",
+            })
+            return
+        if length == 0:
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Request body must be a JSON object.",
+            })
+            return
+        raw_body = self.rfile.read(length)
+        if len(raw_body) != length:
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Incomplete request body.",
+            })
+            return
+        try:
+            data = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Request body must be valid JSON.",
+            })
+            return
+        if not isinstance(data, dict):
+            self._send_json(400, {
+                "ok": False,
+                "error": "invalid_json",
+                "message": "Request body must be a JSON object.",
+            })
+            return
+        status, result = self.server.dashboard.apply_pricing_override(data)
+        self._send_json(status, result)
 
     def finish(self):
         try:

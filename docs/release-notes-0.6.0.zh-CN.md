@@ -1,8 +1,8 @@
 # tokens 0.6.0 发布说明（草案）
 
-> **草案说明：** 目标版本 `v0.6.0`。本文汇总基于 `v0.5.0` 的完整统一里程碑（`#144`–`#173`，共 30 项能力），在 `v0.6.0` 正式打标前仍可能修订。
+> **草案说明：** 目标版本 `v0.6.0`。本文汇总基于 `v0.5.0` 的完整统一里程碑（`#144`–`#175`，共 32 项能力），在 `v0.6.0` 正式打标前仍可能修订。
 
-`tokens` 0.6.0 带来 **8 个本地自动发现数据源**（新增 `pi` 与 `qwen`）、**全链路（CLI + 看板 BigInt）离线自定义与 `--free` 免费模型定价覆写**、**快速项目花费排行 `tokens projects`**、配备**只读预算水位线**与 **BigInt 模型费用回放**的 **Apple 液态玻璃 Bento 看板**、**适合 GitHub README 的自适应热力图与徽章**、**只读 MCP v3.1 服务**（8 工具 + 6 资源 + 3 双语提示模板）、**12 个可逆生态接入目标**以及 **CI 预算门禁**，全程保持本地零联网扫描。
+`tokens` 0.6.0 带来 **8 个本地自动发现数据源**（新增 `pi` 与 `qwen`）、**全链路（CLI + 看板 BigInt + 实时单价弹窗一键同步）离线自定义与 `--free` 免费模型定价覆写**、**快速项目花费排行 `tokens projects`**、配备**只读预算水位线**与 **BigInt 模型费用回放**的 **Apple 液态玻璃 Bento 看板**、**适合 GitHub README 的自适应热力图与徽章**、**只读 MCP v3.2 服务**（9 工具 + 7 资源 + 4 双语提示模板）、**12 个可逆生态接入目标**以及 **CI 预算门禁**，全程保持本地零联网扫描。
 
 > **继承自 `v0.5.0`：** 完整保留 `v0.5.0` 全部能力（Cline / Roo Code 来源、零依赖 `tokens mcp` stdio 服务、离线 `tokens budget`、`tokens diff`、Starship / tmux 接入、2× Retina PNG 分享卡、公开价目表 v2 及每周 PR-only 校验刷新工作流）。
 
@@ -11,9 +11,9 @@
 - **Apple 液态玻璃界面 Phase 1 + 2 + 3（`#150`、`#151`、`#166`）。** 底部浮动液态玻璃坞、`⌘K` / `Ctrl+K` 命令面板、KPI 滚动过渡与同步边缘光束、三材质 3D 倾斜 2× Retina PNG 分享卡（`液态玻璃` / `钛金属` / `极简墨`）、发光额度环、指针边缘高光、工具聚焦压暗，以及**只读每日预算水位线**与**坞内预算胶囊**（仅传数值白名单 `budget_targets`，在 `demo`、`anonymize` 与非 USD 货币下诚实隐藏）。
 - **精确 BigInt 模型费用回放（`#160`）。** 看板内嵌「换个模型，费用会变多少？」交互面板（`#bento-replay-panel`，`replay.js` / `TokensReplay`），使用纯 `BigInt` 定点运算（分母 `10^12`，零浮点、零联网、零存储、零 `innerHTML`），另附独立示例 `examples/week-lab.html`。
 - **第 7 与第 8 个本地数据源：`pi`（`pi-coding-agent`，`#163`）与 `qwen`（`QwenLM/qwen-code`，`#169`）。** 自动发现 `~/.pi/agent/sessions/**/*.jsonl`（`$PI_CODING_AGENT_DIR`）以及 `~/.qwen/tmp/**/chats/session-*.json` + `usage/token-usage-*.jsonl`（`$TOKENS_QWEN_DIR` / `$QWEN_HOME`），仅解析 token 与模型元数据，绝不读取提示词、助手正文、工具输出或 `cwd`。
-- **全链路离线自定义与 `--free` 免费模型定价覆写（`tokens pricing override`，`#168`、`#171`、`#173`）。** 通过 `set`/`list`/`remove`/`clear`（`0600` 原子写入 `pricing-overrides-v1.json`）为预览/内部/本地模型配置自定义每百万 token 美元单价或 `--free` 免费单价；看板纯 BigInt 优先级同步对齐（`页面手改 > 本地覆写 > 内置参考 > 公开目录`）并展示克制的 `本地覆写` 徽标，严格隔离 `demo`/`anonymize`，并在 `tokens doctor` 与 `tokens mcp` 只读呈现状态。
+- **全链路离线自定义与 `--free` 免费模型定价覆写（`tokens pricing override`，`#168`、`#171`、`#173`、`#174`）。** 通过 `set`/`list`/`remove`/`clear`（`0600` 原子写入 `pricing-overrides-v1.json`）为预览/内部/本地模型配置自定义每百万 token 美元单价或 `--free` 免费单价；看板纯 BigInt 优先级同步对齐（`页面手改 > 本地覆写 > 内置参考 > 公开目录`）并展示克制的 `本地覆写` 徽标；在非匿名实时 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`（仅限回环 `POST /api/pricing/overrides` 与 `X-Tokens-Request: 1`，`--anonymize` 下返回 `403`），严格隔离 `demo`/`anonymize`，并在 `tokens doctor` 与 `tokens mcp` 只读呈现状态。
 - **快速项目花费与 Token 排行榜（`tokens projects`，`#172`）。** 不运行 `git blame`，直接按项目目录名秒级汇总花费、占比、Token、缓存读、主工具与主模型（支持 `--period` / `--since` / `--until`、`--sort cost|tokens|calls`、`--limit 1..100`、`--format term|md|json`、`--anonymize`、`--demo`）。
-- **`tokens mcp` v3.1（`#147`、`#158`、`#162`、`#173`）。** 8 个只读工具、6 个 `tokens://*` Resources（新增 `tokens://summary/month` 并在 `tokens://pricing/health` 暴露本地覆写计数）、3 个双语 Prompts，全量支持含 `qwen` 与 `pi` 在内的 8 个本地数据源。
+- **`tokens mcp` v3.2（`#147`、`#158`、`#162`、`#173`、`#175`）。** 严格只读、零联网、不写缓存的 stdio MCP 服务，暴露 **9 个只读工具**（新增 `tokens_budget_status`、`tokens_period_diff`、`tokens_compare_models`、`tokens_cost_audit` 与默认匿名的 `tokens_project_breakdown`）、**7 个 `tokens://*` Resources**（含 `tokens://summary/month`、`tokens://projects/top` 以及 `tokens://pricing/health` 中的 `user_overrides_count`）、**4 个双语 Prompts**（新增 `project-spend-breakdown`），全量支持含 `qwen` 与 `pi` 在内的 8 个本地数据源。
 - **跨互审全量精修加固（`#167`）。** `examples/week-lab.html` 彻底清零 `innerHTML`、`watch`/`audit` 增加 Windows `cp1252` 安全兜底、严格 ASCII 数字与时区校验、`${HOME:-}` 安全脚本与高对比度水位线徽章背景。
 - **Cline 家族自动发现扩展至 15 个根目录（`#145`）。** 在 VS Code、Cline 与 Roo Code 基础上新增 **Kilo Code**（`kilocode.kilo-code`）与 4 个 VS Code 分支编辑器（**VS Code Insiders**、**Cursor**、**Windsurf**、**VSCodium**），严格保持仅读 `api_req_started` 元数据的隐私边界。
 - **自适应 GitHub README SVG 热力图（`tokens heatmap`，`#161`）。** 零联网贡献热力图（`4–52` 周，`auto`/`light`/`dark`/`glass` 主题，原子写入 SVG 或 schema-1 JSON），适配 GitHub 主页与仓库明暗模式。
@@ -23,9 +23,8 @@
 - **费用与缓存变化审计（`tokens audit`，`#158`）。** 复用 `tokens diff` 同等窗口拆解花费与缓存变化，底层由 `audit_core.py` 驱动并接入 MCP `tokens_cost_audit`（默认 `anonymize=True`）。
 - **离线模型成本模拟器（`tokens compare`，`#155`）。** 将真实本地 `input` / `output` / `cache_read` / `cache_write` / `reasoning` 负载回放到候选模型，缺费率项诚实标注 `部分估算`。
 - **CI / 定时任务 / pre-push 预算门禁（`tokens budget check`，`#164`）。** 只读退出码门禁（超限 `11`、预警 `10`、未配置 `2` 或 `--allow-unconfigured` 放行），支持临时 `--monthly`/`--daily`/`--warn` 与 `--format term|json|github-summary`。
-- **`tokens mcp` v3（8 工具 + 5 资源 + 3 双语提示模板，`#147`、`#158`、`#162`）。** 严格只读、零联网、不写缓存的 stdio MCP 服务，新增 `tokens_budget_status`、`tokens_period_diff`、`tokens_compare_models` 与 `tokens_cost_audit`，以及 5 个 `tokens://*` Resources 与 3 个中英双语 Prompts。
 - **12 个可逆一键接入目标（`tokens setup`，`#148`、`#159`、`#165`）。** 在 `claude-statusline`、`starship`、`tmux` 之外新增 `mcp-claude`、`mcp-cursor`、`mcp-codex`、`mcp-gemini`、`mcp-windsurf`、`swiftbar`、`raycast`、`sketchybar`、`waybar`，统一具备 `--dry-run`、`--uninstall`、`0600` 备份与冲突保护。
-- **`tokens doctor` 生态健康检查（`#152`）、零依赖 Shell 自动补全（`tokens completion`，`#154`）、多格式导出（`tokens export --format csv|json|jsonl|md`，`#156`）与离线 Homebrew Formula 生成校验器（`scripts/build_homebrew_formula.py`，`#146`）。**
+- **`tokens doctor` 生态健康检查（`#152`、`#173`）、零依赖 Shell 自动补全（`tokens completion`，`#154`）、多格式导出（`tokens export --format csv|json|jsonl|md`，`#156`）与离线 Homebrew Formula 生成校验器（`scripts/build_homebrew_formula.py`，`#146`）。**
 
 ## 新增功能详情
 
@@ -49,11 +48,21 @@
 - **看板内嵌面板（`#bento-replay-panel`）：** Bento 主看板内的可展开「换个模型，费用会变多少？」对照面板，直接用当前真实负载测算候选模型花费。
 - **独立示例页（`examples/week-lab.html`）：** 自包含中文周报与模型回放实验页，演示本地 BigInt 成本对比交互。
 
-### 第 7 个数据源：`pi`（`pi-coding-agent`，`#163`）
+### 第 7 与第 8 个数据源：`pi`（`#163`）与 `qwen`（`#169`）
 
-- **自动发现：** `--source auto` 自动扫描 `~/.pi/agent/sessions/**/*.jsonl`（或 `$PI_CODING_AGENT_DIR/sessions` 及 `$PI_CODING_AGENT_DIR`）。
-- **计费核算：** 解析助手消息中的 `input`、`output`、`cache_read`、`cache_write` 并生成 schema-1 计费证据。
-- **严格隐私：** 绝不读取、复制或保存提示词/助手正文、思考块、工具调用、工具输出及 `cwd`；无本地额度信号。
+- **`pi`（`pi-coding-agent`，`#163`）：** `--source auto` 自动扫描 `~/.pi/agent/sessions/**/*.jsonl`（或 `$PI_CODING_AGENT_DIR/sessions` 及 `$PI_CODING_AGENT_DIR`），解析助手消息中的 `input`、`output`、`cache_read`、`cache_write` 并生成 schema-1 计费证据。
+- **`qwen`（`QwenLM/qwen-code`，`#169`）：** 自动发现 `~/.qwen/tmp/**/chats/session-*.json` 与 `usage/token-usage-*.jsonl`（支持 `$TOKENS_QWEN_DIR` 或 `$QWEN_HOME` 覆盖），去重并保留 schema-1 计费证据。
+- **严格隐私：** 绝不读取、复制或保存提示词/助手正文、思考块、工具调用、工具输出及 `cwd`；`pi` 与 `qwen` 均无本地额度信号。
+
+### 本地定价覆写与实时单价弹窗一键同步（`#168`、`#171`、`#174`）
+
+- **CLI 管理（`tokens pricing override set|list|remove|clear`，`#168`）：** 纯离线管理每百万 token 美元自定义单价或 `--free`（`$0/$0`）免费模型单价，以 `0600` 权限原子写入 `pricing-overrides-v1.json`。
+- **看板纯 BigInt 优先级对齐（`#171`）：** 严格遵循 `页面手改 > 本地覆写 > 内置参考 > 公开目录`，展示克制的 `本地覆写` / `Override` 徽标，严格隔离 `demo` 与 `anonymize`。
+- **实时单价弹窗一键同步 CLI（`#174`）：** 在非匿名实时 `tokens serve` 中，`#cost-modal` 新增一键`设为免费`、`同步到 CLI` 与 `移除 CLI 覆写` 按钮，底层调用仅限回环的 `POST /api/pricing/overrides`（校验 `X-Tokens-Request: 1`、`Sec-Fetch-Site` 与回环 `Host`/`Origin`，`--anonymize` 下返回 `403`，超过 `4096` 字节返回 `413`，写入后立即内存刷新 `/api/snapshot` 无需重扫全盘日志）。
+
+### 快速项目花费排行榜（`tokens projects`，`#172`）
+
+- 不启动 `git` 子进程，按项目目录名秒级汇总花费、Token、调用次数、缓存读占比、主工具与主模型（支持 `--period {day,week,month,all}`、`--since`/`--until`、`--sort {cost,tokens,calls}`、`--limit 1..100`、`--format {term,md,json}`、`--anonymize`、`--demo`、`--source`、`--timezone`、`--lang`）。
 
 ### Cline 家族 15 根目录自动发现（`#145`）
 
@@ -96,9 +105,9 @@
 - 严格只读预算校验门禁，返回稳定退出码：`0` 正常、`10` 预警（`--fail-on warn`）、`11` 超限（默认 `--fail-on over`）、`2` 未配置（传 `--allow-unconfigured` 可退出 `0`）。
 - 支持临时 `--monthly USD`、`--daily USD`、`--warn PCT`（绝不写入配置文件）、`--format {term,json,github-summary}`、`--json`、`--demo`、`--source`、`--timezone` 与 `--lang {en,zh}`。
 
-### 本地 MCP 服务器 v3（`#147`、`#158`、`#162`）
+### 本地 MCP 服务器 v3.2（`#147`、`#158`、`#162`、`#173`、`#175`）
 
-- **8 个严格只读、零联网、不写缓存工具：**
+- **9 个严格只读、零联网、不写缓存工具：**
   1. `tokens_usage_summary`
   2. `tokens_daily_usage`
   3. `tokens_quota_status`
@@ -107,9 +116,10 @@
   6. `tokens_period_diff`（`period?`、`source?`、`timezone?`、`anonymize?`）
   7. `tokens_compare_models`（离线模型负载对比估算）
   8. `tokens_cost_audit`（周期费用与缓存审计；默认 `anonymize=True`）
-- **5 个 `tokens://*` Resources：** `tokens://summary/today`、`tokens://summary/week`、`tokens://budget/status`、`tokens://models/top`、`tokens://pricing/health`。
-- **3 个双语 Prompts：** `weekly-spend-review`、`model-switch-advisor`、`budget-health-check`。
-- 所有 `source` 描述已统一包含全部 7 个来源（含 `pi`）。
+  9. `tokens_project_breakdown`（纯离线快速项目花费排行，不启动 `git` 子进程；默认 `anonymize=True`）
+- **7 个 `tokens://*` Resources：** `tokens://summary/today`、`tokens://summary/week`、`tokens://summary/month`、`tokens://budget/status`、`tokens://models/top`、`tokens://pricing/health`（含 `user_overrides_count`）、`tokens://projects/top`（`anonymize=True`）。
+- **4 个双语 Prompts：** `weekly-spend-review`、`model-switch-advisor`、`budget-health-check`、`project-spend-breakdown`。
+- 所有 `source` 描述已统一包含全部 8 个来源（含 `pi` 与 `qwen`）。
 
 ### 12 个可逆生态接入目标（`tokens setup`，`#148`、`#159`、`#165`）
 
@@ -120,20 +130,20 @@
 ### 健康检查、自动补全、多格式导出与 Homebrew（`#146`、`#152`、`#154`、`#156`）
 
 - **`tokens doctor`（`#152`）：** 纯只读新增 `budget`、`mcp_integrations` 与 `cline_editors` 计数检查，零原始路径、兄弟服务名或密钥泄露。
-- **`tokens completion {bash,zsh,fish}`（`#154`）：** 零依赖输出补全脚本，覆盖全部 28 个顶层命令、嵌套子动作、参数及可选值（含 `pi` 与 `export --format`）。
+- **`tokens completion {bash,zsh,fish}`（`#154`）：** 零依赖输出补全脚本，覆盖全部 29 个顶层命令、嵌套子动作、参数及可选值（含 `pi`、`qwen`、`projects`、`pricing override` 与 `export --format`）。
 - **`tokens export --format {csv,json,jsonl,md}`（`#156`）：** 在 RFC 4180 CSV 与无 BOM JSONL 外新增结构化 JSON 信封与转义 GFM Markdown 表格（`sessions` 省略 `project_path`；兼容 `--csv`/`--jsonl`，混用退出码 `2`）。
 - **`scripts/build_homebrew_formula.py`（`#146`）：** 纯标准库离线生成与 `--check` 校验 `class AiCliTokens < Formula`（含 `Language::Python::Virtualenv` 与 Ruby 块配对校验）。
 
 ## 升级说明
 
-- **`#144`–`#166` 无破坏性 CLI 参数变更或缓存版本提升**；`v0.5.0` 的全部 MCP 工具名与 `export --csv`/`--jsonl` 保持向后兼容。
-- **升级后请重启 `tokens serve`**，以启用液态玻璃 Phase 1–3、`replay.js`、每日预算水位线及扩展后的自动发现（`pi` 与 15 个 Cline 家族根目录）。
-- **新增可选环境变量：** `PI_CODING_AGENT_DIR`、`TOKENS_CLINE_DIR`（覆盖全部 15 个根目录）、`TOKENS_CLAUDE_MCP_CONFIG`、`TOKENS_CURSOR_MCP_CONFIG`、`TOKENS_CODEX_CONFIG`、`TOKENS_GEMINI_SETTINGS`、`TOKENS_WINDSURF_MCP_CONFIG`、`TOKENS_SWIFTBAR_DIR`、`TOKENS_RAYCAST_DIR`、`TOKENS_SKETCHYBAR_DIR`、`TOKENS_WAYBAR_DIR`。
+- **`#144`–`#175` 无破坏性 CLI 参数变更或缓存版本提升**；`v0.5.0` 的全部 MCP 工具名与 `export --csv`/`--jsonl` 保持向后兼容。
+- **升级后请重启 `tokens serve`**，以启用液态玻璃 Phase 1–3、`replay.js`、每日预算水位线、回环 `POST /api/pricing/overrides` 单价弹窗同步及扩展后的自动发现（`pi`、`qwen` 与 15 个 Cline 家族根目录）。
+- **新增可选环境变量：** `PI_CODING_AGENT_DIR`、`TOKENS_QWEN_DIR`、`QWEN_HOME`、`TOKENS_CLINE_DIR`（覆盖全部 15 个根目录）、`TOKENS_CLAUDE_MCP_CONFIG`、`TOKENS_CURSOR_MCP_CONFIG`、`TOKENS_CODEX_CONFIG`、`TOKENS_GEMINI_SETTINGS`、`TOKENS_WINDSURF_MCP_CONFIG`、`TOKENS_SWIFTBAR_DIR`、`TOKENS_RAYCAST_DIR`、`TOKENS_SKETCHYBAR_DIR`、`TOKENS_WAYBAR_DIR`。
 - **版本号说明：** 预集成阶段 `pyproject.toml` 仍保留 `0.5.0`，待 `v0.6.0` 正式发版时统一更新。
 
 ## 已知限制
 
-- **`pi`、Kilo Code、Cline 与 Roo Code 额度及 `cwd`：** 均不在本地保存订阅额度快照；`tokens quota` 如实报告无本地信号，且 `pi` 绝不保存 `cwd`。
+- **`pi`、`qwen`、Kilo Code、Cline 与 Roo Code 额度及 `cwd`：** 均不在本地保存订阅额度快照；`tokens quota` 如实报告无本地信号，且 `pi` 与 `qwen` 绝不保存 `cwd`。
 - **每日预算水位线汇率：** 非 USD 货币视图诚实隐藏 USD 预算水位线与坞内预算胶囊，不自动猜测汇率。
 - **`tokens mcp` 按设计保持严格只读：** 不会刷新价目表、调用 `agy usage` 或写入记录缓存（`use_cache=False`）。
 - **参考价格为非约束性估算：** `tokens badge`、`tokens wrapped`、`tokens compare`、`tokens audit` 与 `tokens budget check` 继续将待定价模型明确标注为待定价，不会按 `$0.00` 猜测。
