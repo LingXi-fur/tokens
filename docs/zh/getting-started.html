@@ -27,6 +27,8 @@
         <option value="opencode">OpenCode</option>
         <option value="antigravity">Antigravity</option>
         <option value="cline">Cline / Roo Code</option>
+        <option value="pi">Pi</option>
+        <option value="qwen">Qwen Code</option>
       </select>
     </label>
   </div>
@@ -38,12 +40,12 @@
   <p data-action="doctor" hidden>检查路径、文件数和权限，不解析消息正文。没有日志也可以试用合成数据演示。</p>
 </section>
 <p>想长期使用，可以运行 <code>pipx install ai-cli-tokens</code> 从 <a href="https://pypi.org/project/ai-cli-tokens/">PyPI</a> 安装。</p>
-<h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查六类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、Cline / Roo Code）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
-<h2 id="release-wheel">从 GitHub Release 安装</h2><p>需要固定 v0.5.0 版本时，可以直接运行 GitHub 发布包。</p><pre><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0</code></pre><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0">v0.5.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。请把 wheel 和 <code>SHA256SUMS</code> 下载到同一目录，校验通过后再装进虚拟环境。</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
+<h2 id="requirements">运行要求</h2><ul><li>Python 3.9 或更高版本。</li><li>macOS、Linux 或 Windows。</li><li>至少安装并使用过一个受支持的 CLI，使本地存在日志（合成 Demo 不需要日志）。</li></ul><div class="callout"><strong>自动发现行为（默认 <code>--source auto</code>）</strong>不传 <code>--source</code> 时会按 <code>sources.py</code> 注册表检查八类来源（Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、Cline / Roo Code、Pi、Qwen Code）的路径与可读性，自动启用所有存在且可读的来源；也可显式传入 <code>--source</code> 限定范围。</div>
+<h2 id="release-wheel">从 GitHub Release 安装</h2><p>需要固定 v0.6.0 版本时，可以直接运行 GitHub 发布包。</p><pre><code>uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0-py3-none-any.whl tokens serve --open --port 0</code></pre><p><a href="https://github.com/LingXi-fur/tokens/releases">GitHub Releases</a> 上每个打了 tag 的版本（含 <a href="https://github.com/LingXi-fur/tokens/releases/tag/v0.6.0">v0.6.0</a>）都附带 wheel、sdist 和 <code>SHA256SUMS</code>。请把 wheel 和 <code>SHA256SUMS</code> 下载到同一目录，校验通过后再装进虚拟环境。</p><pre><code>shasum -a 256 -c SHA256SUMS --ignore-missing   # 在下载目录里执行
 python3 -m venv ~/.venvs/tokens
-~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.5.0-py3-none-any.whl
+~/.venvs/tokens/bin/python -m pip install ./ai_cli_tokens-0.6.0-py3-none-any.whl
 ~/.venvs/tokens/bin/tokens --version
-~/.venvs/tokens/bin/tokens demo --output /tmp/tokens-demo --open</code></pre><p>Windows 下使用 venv 里的 <code>Scripts\python.exe</code> 和 <code>Scripts\tokens.exe</code>（安装 wheel 会自动解析 Windows 专用的 <code>tzdata</code> 依赖）。0.5.0 的完整改动见 <a href="https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md">docs/release-notes-0.5.0.zh-CN.md</a>。</p>
+~/.venvs/tokens/bin/tokens demo --output /tmp/tokens-demo --open</code></pre><p>Windows 下使用 venv 里的 <code>Scripts\python.exe</code> 和 <code>Scripts\tokens.exe</code>（安装 wheel 会自动解析 Windows 专用的 <code>tzdata</code> 依赖）。0.6.0 的完整改动见 <a href="https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md">docs/release-notes-0.6.0.zh-CN.md</a>。</p>
 <h2 id="install">克隆并运行</h2><pre><code>git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
@@ -55,13 +57,16 @@ tokens doctor
 tokens demo --open
 tokens serve --open</code></pre><p>Windows PowerShell 使用 <code>.venv\Scripts\Activate.ps1</code> 激活。本地 editable 安装也会自动解析 Windows 专用的 <code>tzdata</code> 依赖。</p>
 <h2 id="first-run">首次运行</h2><pre><code>./run doctor
-./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode、Antigravity 或 Cline / Roo Code 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
+./run day</code></pre><p><code>doctor</code> 只检查日志位置、候选文件数、时区、输出和缓存目录，不解析消息正文；加 <code>--models</code> 可查看 Claude 模型归属与 OpenCode 数据库健康。<code>day</code> 默认聚合最近 14 天并将今天作为焦点，可用 <code>--lang zh</code> 或 <code>--lang en</code> 选择终端和单期 HTML 报告语言。</p><h3 id="demo">先体验合成 Demo</h3><p>还没安装？可先打开<a href="https://lingxi-fur.github.io/tokens/demo/?lang=zh">在线合成 Demo</a>。它在浏览器中运行真实 Dashboard，只使用生成记录，无需账号、本地日志或上传。</p><p>克隆后可在本机生成同样的私密体验：</p><pre><code>./run demo --open</code></pre><p>命令通过真实 Dashboard 管线，仅使用生成的示例数据写入 <code>out/dashboard-demo.html</code>，不会读取本机 Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、Cline / Roo Code、Pi 或 Qwen Code 日志。</p><p>如需只看某些特定来源，可显式传入 <code>--source</code> 参数：</p><pre><code>./run day --source claude
 ./run week --source gemini
 ./run month --source codex
 ./run day --source opencode
 ./run day --source antigravity
 ./run day --source cline
-./run all --source claude --source gemini --source codex --source opencode --source antigravity --source cline</code></pre>
+./run day --source pi
+./run day --source qwen
+./run all --source claude --source gemini --source codex --source opencode --source antigravity --source cline --source pi --source qwen</code></pre>
+
 <h2 id="reports">生成报告</h2><h3 id="static-html">单期静态 HTML</h3><pre><code>./run month --html</code></pre><p>文件默认写入当前目录下的 <code>out/report-month-&lt;焦点日期&gt;.html</code>；可用 <code>--output DIR</code> 改变位置。</p><h3 id="interactive-dashboard">本机实时 Dashboard</h3><pre><code>./run serve --open</code></pre><p>服务只绑定 <code>127.0.0.1</code>，默认每 5 分钟检查一次本地日志。页面可选择 1、5、15、30 分钟或暂停；日志未变化时不会重复解析或传输，有变化时当前页面会热更新。按 <code>Ctrl+C</code> 停止服务。</p><h3 id="offline-dashboard">离线 Dashboard 快照</h3><pre><code>./run dashboard --open</code></pre><p>也可写成 <code>./run --dashboard</code>。输出为 <code>out/dashboard.html</code>，数据、CSS、JavaScript 与 SVG 渲染逻辑均内嵌，离线可用。它是生成时快照，后来新增的日志不会自动进入该文件。</p>
 <h2 id="service">开机自启</h2><p>让 <code>tokens serve</code> 作为用户级后台服务常驻运行，实时看板与状态栏命令 <code>tokens line</code> 随时都能取到最新快照：</p><pre><code>tokens service print                           # 只预览将写入的配置与命令，不修改任何文件
 tokens service install                         # 生成配置并启用开机自启后台服务

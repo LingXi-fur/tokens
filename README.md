@@ -31,7 +31,9 @@ uvx --from ai-cli-tokens tokens serve --open --port 0
 
 First time trying tokens? [Tell us where you got stuck](https://github.com/LingXi-fur/tokens/issues/new/choose), even if installation failed. Describe the problem in your own words and leave out logs and private dashboards.
 
-**[Stable release v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 Draft Notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md)**: Liquid Glass Phases 1–3 with daily budget waterline, BigInt Model Replay, `pi` & `qwen` (8 sources), `tokens pricing override` (`--free`, dashboard `Override` badge & live Cost Modal CLI sync), `tokens projects`, `tokens heatmap`, `tokens wrapped`, `tokens badge`, `tokens watch`, `tokens audit`, `tokens compare`, `tokens budget check`, `tokens mcp` v3.2 (9 tools / 7 resources / 4 prompts), and 12 reversible `tokens setup` targets.
+**[Stable release v0.6.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.6.0)** · **[0.6.0 Release Notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md)**
+
+Which project costs the most? Try the leaderboard on synthetic data with `uvx --from ai-cli-tokens tokens projects --demo`.
 
 ## Quickstart
 
@@ -50,21 +52,21 @@ tokens serve --open
 ```
 
 <details>
-<summary>Install v0.5.0 directly from GitHub</summary>
+<summary>Install v0.6.0 directly from GitHub</summary>
 
-Choose either command. The [release](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0) includes `SHA256SUMS` for verification.
+Choose either command. The [release](https://github.com/LingXi-fur/tokens/releases/tag/v0.6.0) includes `SHA256SUMS` for verification.
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0-py3-none-any.whl tokens serve --open --port 0
 ```
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0-py3-none-any.whl
 ```
 
 </details>
 
-> [Release notes (0.5.0)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · [0.6.0 draft](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md) · Restart any existing `tokens serve` process after upgrading to load the new dashboard.
+> [Release notes (0.6.0)](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md) · Restart any existing `tokens serve` process after upgrading to load the new dashboard.
 
 ### 2. Clone and run from source
 
@@ -164,7 +166,7 @@ See [Data and privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html
 - [Dashboard guide](https://lingxi-fur.github.io/tokens/dashboard.html) (Liquid Glass UI, budget waterline, BigInt replay, quota rings, 2× PNG share card, Deep Analysis, Token Mountain)
 - [CLI reference](https://lingxi-fur.github.io/tokens/cli.html)
 - [Billing basics](https://lingxi-fur.github.io/tokens/billing-basics.html) · [Data & privacy](https://lingxi-fur.github.io/tokens/data-and-privacy.html) · [Architecture](https://lingxi-fur.github.io/tokens/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/faq.html)
-- [0.6.0 draft notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md) · [0.5.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.6.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.md) · [0.5.0 release notes](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.md) · [Changelog](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## Development
 

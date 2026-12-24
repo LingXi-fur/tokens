@@ -31,7 +31,9 @@ uvx --from ai-cli-tokens tokens serve --open --port 0
 
 试用时遇到困难？[反馈卡在哪一步](https://github.com/LingXi-fur/tokens/issues/new/choose)。即使还没装好也可以反馈。请用自己的话描述问题，勿附日志或私人看板。
 
-**[稳定发布 v0.5.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0)** · **[0.6.0 发布说明（草案）](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md)**：液态玻璃 Phase 1–3 与每日预算水位线、BigInt 模型费用回放、`pi` 与 `qwen`（8 大来源）、`tokens pricing override`（`--free`、看板 `本地覆写` 徽标与实时单价弹窗一键同步 CLI）、`tokens projects`、`tokens heatmap`、`tokens wrapped`、`tokens badge`、`tokens watch`、`tokens audit`、`tokens compare`、`tokens budget check`、`tokens mcp` v3.2（9 工具 / 7 资源 / 4 双语提示模板）与 12 个可逆 `tokens setup` 目标。
+**[稳定发布 v0.6.0](https://github.com/LingXi-fur/tokens/releases/tag/v0.6.0)** · **[0.6.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md)**
+
+想知道哪个项目花得最多？用合成数据试跑项目排行，`uvx --from ai-cli-tokens tokens projects --demo`。
 
 ## 快速开始
 
@@ -50,21 +52,21 @@ tokens serve --open
 ```
 
 <details>
-<summary>从 GitHub 直接安装 v0.5.0</summary>
+<summary>从 GitHub 直接安装 v0.6.0</summary>
 
-[发布页](https://github.com/LingXi-fur/tokens/releases/tag/v0.5.0) 提供 `SHA256SUMS` 供校验。以下命令任选一条。
+[发布页](https://github.com/LingXi-fur/tokens/releases/tag/v0.6.0) 提供 `SHA256SUMS` 供校验。以下命令任选一条。
 
 ```sh
-uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl tokens serve --open --port 0
+uvx --from https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0-py3-none-any.whl tokens serve --open --port 0
 ```
 
 ```sh
-pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0-py3-none-any.whl
+pipx install https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0-py3-none-any.whl
 ```
 
 </details>
 
-> [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · [0.6.0 草案](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md) · 升级后请重启运行中的 `tokens serve`，让看板加载新版。
+> [0.6.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md) · 升级后请重启运行中的 `tokens serve`，让看板加载新版。
 
 ### 2. 克隆源码直接运行
 
@@ -164,7 +166,7 @@ tokens badge --metric tokens --period month --output badge.svg
 - [Dashboard 指南](https://lingxi-fur.github.io/tokens/zh/dashboard.html)（液态玻璃 UI、预算水位线、BigInt 回放、额度环、2× PNG 分享卡、深度分析、Token 山境）
 - [CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)
 - [计费基础](https://lingxi-fur.github.io/tokens/zh/billing-basics.html) · [数据与隐私](https://lingxi-fur.github.io/tokens/zh/data-and-privacy.html) · [架构说明](https://lingxi-fur.github.io/tokens/zh/architecture.html) · [FAQ](https://lingxi-fur.github.io/tokens/zh/faq.html)
-- [0.6.0 发布说明（草案）](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md) · [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
+- [0.6.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.6.0.zh-CN.md) · [0.5.0 发布说明](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.5.0.zh-CN.md) · [0.4.2](https://github.com/LingXi-fur/tokens/blob/main/docs/release-notes-0.4.2.zh-CN.md) · [更新日志](https://github.com/LingXi-fur/tokens/blob/main/CHANGELOG.md)
 
 ## 开发与测试
 
