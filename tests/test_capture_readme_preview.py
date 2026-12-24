@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -23,13 +24,36 @@ WORKFLOW_TEMPLATE = ROOT / "examples" / "github-profile-metrics.yml"
 TRACKED_PREVIEW = ROOT / "docs" / "assets" / "readme-preview.png"
 
 
-def _make_fake_png(width: int, height: int, total_size: int = 12_000, chunk_type: bytes = b"IHDR") -> bytes:
+def _png_chunk(chunk_type: bytes, data: bytes, crc_override: int = None) -> bytes:
+    crc = (zlib.crc32(chunk_type + data) & 0xFFFFFFFF) if crc_override is None else crc_override
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _make_fake_png(
+    width: int,
+    height: int,
+    total_size: int = 12_000,
+    chunk_type: bytes = b"IHDR",
+    *,
+    corrupt_ihdr_crc: bool = False,
+    include_idat: bool = True,
+    include_iend: bool = True,
+    trailing_bytes: bytes = b"",
+) -> bytes:
     ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    ihdr_chunk = struct.pack(">I", len(ihdr_data)) + chunk_type + ihdr_data + b"\x00\x00\x00\x00"
-    header = b"\x89PNG\r\n\x1a\n" + ihdr_chunk
-    if total_size <= len(header):
-        return header[:total_size]
-    return header + (b"\x00" * (total_size - len(header)))
+    crc_override = ((zlib.crc32(chunk_type + ihdr_data) & 0xFFFFFFFF) ^ 0xFFFFFFFF) if corrupt_ihdr_crc else None
+    parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(chunk_type, ihdr_data, crc_override=crc_override)]
+    fixed_len = sum(len(p) for p in parts) + (12 if include_iend else 0) + len(trailing_bytes)
+    if include_idat:
+        idat_payload_len = max(0, total_size - fixed_len - 12)
+        parts.append(_png_chunk(b"IDAT", b"\x00" * idat_payload_len))
+    elif total_size > fixed_len:
+        parts.append(_png_chunk(b"tEXt", b"\x00" * max(0, total_size - fixed_len - 12)))
+    if include_iend:
+        parts.append(_png_chunk(b"IEND", b""))
+    if trailing_bytes:
+        parts.append(trailing_bytes)
+    return b"".join(parts)
 
 
 def _playwright_chromium_available() -> bool:
@@ -85,6 +109,9 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
             check=False,
         )
         self.assertEqual(0, result.returncode, result.stderr)
@@ -147,6 +174,83 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
             code, _, stderr = _run_main(["--check", str(too_tall)])
             self.assertNotEqual(0, code)
             self.assertIn("height", stderr)
+
+            bad_crc = base / "bad-crc.png"
+            bad_crc.write_bytes(_make_fake_png(1220, 1049, corrupt_ihdr_crc=True))
+            code, _, stderr = _run_main(["--check", str(bad_crc)])
+            self.assertNotEqual(0, code)
+            self.assertIn("CRC32", stderr)
+
+            no_idat = base / "no-idat.png"
+            no_idat.write_bytes(_make_fake_png(1220, 1049, include_idat=False))
+            code, _, stderr = _run_main(["--check", str(no_idat)])
+            self.assertNotEqual(0, code)
+            self.assertIn("IDAT", stderr)
+
+            no_iend = base / "no-iend.png"
+            no_iend.write_bytes(_make_fake_png(1220, 1049, include_iend=False))
+            code, _, stderr = _run_main(["--check", str(no_iend)])
+            self.assertNotEqual(0, code)
+            self.assertIn("IEND", stderr)
+
+            trailing = base / "trailing.png"
+            trailing.write_bytes(_make_fake_png(1220, 1049, trailing_bytes=b"junk"))
+            code, _, stderr = _run_main(["--check", str(trailing)])
+            self.assertNotEqual(0, code)
+            self.assertIn("trailing", stderr)
+
+            valid = base / "valid.png"
+            valid.write_bytes(_make_fake_png(1220, 1049))
+            code, stdout, stderr = _run_main(["--check", str(valid)])
+            self.assertEqual(0, code, stderr)
+            self.assertIn("1220x1049", stdout)
+
+    def test_offline_url_guard_allows_only_local_schemes(self):
+        for allowed in (
+            "file:///tmp/demo/index.html",
+            "FILE:///C:/temp/demo/index.html",
+            "data:image/png;base64,AAAA",
+            "blob:null/1234",
+            "about:blank",
+        ):
+            with self.subTest(allowed=allowed):
+                self.assertTrue(preview._is_offline_allowed_url(allowed))
+        for blocked in (
+            "http://example.com",
+            "https://example.com/font.woff2",
+            "HTTPS://api.github.com",
+            "ws://localhost:9222",
+            "wss://example.com/socket",
+            "//cdn.example.com/app.js",
+            "",
+        ):
+            with self.subTest(blocked=blocked):
+                self.assertFalse(preview._is_offline_allowed_url(blocked))
+
+    def test_invalid_capture_does_not_overwrite_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "existing.png"
+            original = _make_fake_png(1220, 1049)
+            target.write_bytes(original)
+
+            fake_page = mock.MagicMock()
+            fake_page.locator.return_value.count.return_value = 0
+            fake_page.screenshot.return_value = _make_fake_png(1220, 1049, corrupt_ihdr_crc=True)
+            fake_context = mock.MagicMock()
+            fake_context.new_page.return_value = fake_page
+            fake_browser = mock.MagicMock()
+            fake_browser.new_context.return_value = fake_context
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.launch.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+
+            with mock.patch.object(preview, "_load_sync_playwright", return_value=lambda: fake_cm):
+                with self.assertRaisesRegex(ValueError, "CRC32"):
+                    preview.capture_preview(target, peak=False)
+
+            self.assertEqual(original, target.read_bytes())
 
     def test_cli_rejects_bad_dimensions_and_scales(self):
         for bad_argv in (
@@ -220,6 +324,10 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^\s*eval\s+")
         self.assertNotIn("github.event.", text)
 
+        self.assertIn("ai-cli-tokens", text)
+        self.assertNotIn("tokens-cli", text)
+        self.assertIn("ai-cli-tokens>=0.6.0,<1.0.0", text)
+        self.assertIn("ai-cli-tokens==0.6.0", text)
         self.assertIn("tokens heatmap --weeks 20 --theme auto", text)
         self.assertIn("tokens badge", text)
         self.assertIn("tokens budget check", text)
@@ -252,6 +360,8 @@ class CaptureReadmePreviewPlaywrightTests(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=90,
             )
@@ -263,8 +373,10 @@ class CaptureReadmePreviewPlaywrightTests(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
-                timeout=15,
+                timeout=30,
             )
             self.assertEqual(0, check.returncode, check.stderr)
             self.assertIn("OK:", check.stdout)

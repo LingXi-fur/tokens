@@ -14,6 +14,7 @@ import os
 import struct
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -78,6 +79,95 @@ def validate_output_path(raw: str | Path) -> Path:
     return target
 
 
+def validate_png_bytes(data: bytes, label: str = "<bytes>") -> Tuple[int, int, int]:
+    """Validate raw PNG bytes using only the Python standard library.
+
+    Verifies PNG signature, ``IHDR`` dimensions and CRC32, chunk framing and
+    CRC32 checksums, presence of at least one ``IDAT`` chunk, and a clean
+    zero-length ``IEND`` terminator with no trailing garbage.
+
+    Returns ``(width, height, byte_size)`` on success; raises ``ValueError`` on failure.
+    """
+    size = len(data)
+    if size <= MIN_PNG_BYTES:
+        raise ValueError(
+            f"PNG file is too small ({size} bytes; expected > {MIN_PNG_BYTES}): {label}"
+        )
+    if size < MIN_PNG_HEADER_BYTES or data[:8] != PNG_SIGNATURE:
+        raise ValueError(f"invalid PNG signature: {label}")
+
+    offset = 8
+    width = 0
+    height = 0
+    seen_ihdr = False
+    seen_idat = False
+    seen_iend = False
+
+    while offset < size:
+        if offset + 12 > size:
+            raise ValueError(f"truncated PNG chunk header at offset {offset}: {label}")
+        chunk_len = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        data_start = offset + 8
+        data_end = data_start + chunk_len
+        crc_end = data_end + 4
+        if crc_end > size:
+            raise ValueError(
+                f"truncated PNG chunk {chunk_type!r} (expected {chunk_len} bytes): {label}"
+            )
+        chunk_payload = data[data_start:data_end]
+        stored_crc = struct.unpack(">I", data[data_end:crc_end])[0]
+        computed_crc = zlib.crc32(chunk_type + chunk_payload) & 0xFFFFFFFF
+
+        if not seen_ihdr:
+            if chunk_type != IHDR_CHUNK_TYPE or chunk_len != IHDR_CHUNK_LENGTH:
+                raise ValueError(
+                    f"invalid PNG IHDR chunk (type={chunk_type!r}, length={chunk_len}): {label}"
+                )
+            if computed_crc != stored_crc:
+                raise ValueError(
+                    f"invalid PNG IHDR CRC32 (got 0x{stored_crc:08x}, expected 0x{computed_crc:08x}): {label}"
+                )
+            width, height = struct.unpack(">II", chunk_payload[:8])
+            if not (MIN_PNG_WIDTH <= width <= MAX_PNG_WIDTH):
+                raise ValueError(
+                    f"PNG width {width} out of allowed bounds [{MIN_PNG_WIDTH}, {MAX_PNG_WIDTH}]: {label}"
+                )
+            if not (MIN_PNG_HEIGHT <= height <= MAX_PNG_HEIGHT):
+                raise ValueError(
+                    f"PNG height {height} out of allowed bounds [{MIN_PNG_HEIGHT}, {MAX_PNG_HEIGHT}]: {label}"
+                )
+            seen_ihdr = True
+        else:
+            if computed_crc != stored_crc:
+                raise ValueError(
+                    f"invalid PNG CRC32 in {chunk_type!r} chunk "
+                    f"(got 0x{stored_crc:08x}, expected 0x{computed_crc:08x}): {label}"
+                )
+            if chunk_type == b"IDAT":
+                seen_idat = True
+            elif chunk_type == b"IEND":
+                if chunk_len != 0:
+                    raise ValueError(f"invalid PNG IEND chunk length {chunk_len}: {label}")
+                seen_iend = True
+                offset = crc_end
+                break
+
+        offset = crc_end
+
+    if not seen_ihdr:
+        raise ValueError(f"missing PNG IHDR chunk: {label}")
+    if not seen_idat:
+        raise ValueError(f"missing PNG IDAT chunk: {label}")
+    if not seen_iend:
+        raise ValueError(f"missing PNG IEND chunk: {label}")
+    if offset != size:
+        raise ValueError(
+            f"unexpected trailing data after PNG IEND ({size - offset} bytes): {label}"
+        )
+    return width, height, size
+
+
 def validate_png(raw: str | Path) -> Tuple[int, int, int]:
     """Validate a PNG file using only the Python standard library.
 
@@ -92,32 +182,7 @@ def validate_png(raw: str | Path) -> Tuple[int, int, int]:
     if not path.is_file():
         raise ValueError(f"path is not a regular file: {path}")
 
-    data = path.read_bytes()
-    size = len(data)
-    if size <= MIN_PNG_BYTES:
-        raise ValueError(
-            f"PNG file is too small ({size} bytes; expected > {MIN_PNG_BYTES}): {path}"
-        )
-    if size < MIN_PNG_HEADER_BYTES or data[:8] != PNG_SIGNATURE:
-        raise ValueError(f"invalid PNG signature: {path}")
-
-    ihdr_len = struct.unpack(">I", data[8:12])[0]
-    chunk_type = data[12:16]
-    if chunk_type != IHDR_CHUNK_TYPE or ihdr_len != IHDR_CHUNK_LENGTH:
-        raise ValueError(
-            f"invalid PNG IHDR chunk (type={chunk_type!r}, length={ihdr_len}): {path}"
-        )
-
-    width, height = struct.unpack(">II", data[16:24])
-    if not (MIN_PNG_WIDTH <= width <= MAX_PNG_WIDTH):
-        raise ValueError(
-            f"PNG width {width} out of allowed bounds [{MIN_PNG_WIDTH}, {MAX_PNG_WIDTH}]: {path}"
-        )
-    if not (MIN_PNG_HEIGHT <= height <= MAX_PNG_HEIGHT):
-        raise ValueError(
-            f"PNG height {height} out of allowed bounds [{MIN_PNG_HEIGHT}, {MAX_PNG_HEIGHT}]: {path}"
-        )
-    return width, height, size
+    return validate_png_bytes(path.read_bytes(), label=str(path))
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> Path:
@@ -174,7 +239,7 @@ def _build_synthetic_demo_html(temp_dir: Path) -> Path:
 
 
 def _is_offline_allowed_url(url: str) -> bool:
-    return url.startswith(("file:", "data:", "blob:", "about:"))
+    return url.strip().lower().startswith(("file:", "data:", "blob:", "about:"))
 
 
 def _wait_for_render(page, settle_ms: int) -> None:
@@ -252,8 +317,8 @@ def capture_preview(
             finally:
                 browser.close()
 
+    img_width, img_height, size = validate_png_bytes(png_bytes, label=str(target))
     _atomic_write_bytes(target, png_bytes)
-    img_width, img_height, size = validate_png(target)
     return target, img_width, img_height, size
 
 
