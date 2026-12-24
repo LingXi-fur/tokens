@@ -430,6 +430,7 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens_period_diff",
                 "tokens_compare_models",
                 "tokens_cost_audit",
+                "tokens_project_breakdown",
             ],
         )
         for tool in tools:
@@ -712,11 +713,11 @@ class McpServerUnitTests(unittest.TestCase):
         cl_msgs = _parse_content_length_stream(cl_out.getvalue())
         self.assertEqual(len(cl_msgs), 7)
         self.assertEqual(cl_msgs[0]["id"], "utf8-测试")
-        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 8)
-        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 6)
+        self.assertEqual(len(cl_msgs[1]["result"]["tools"]), 9)
+        self.assertEqual(len(cl_msgs[2]["result"]["resources"]), 7)
         today_payload = json.loads(cl_msgs[3]["result"]["contents"][0]["text"])
         self.assertEqual(today_payload["period"], "day")
-        self.assertEqual(len(cl_msgs[4]["result"]["prompts"]), 3)
+        self.assertEqual(len(cl_msgs[4]["result"]["prompts"]), 4)
         self.assertIn("复盘", cl_msgs[5]["result"]["messages"][0]["content"]["text"])
         self.assertFalse(cl_msgs[6]["result"]["isError"])
         self.assertEqual(cl_msgs[6]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
@@ -930,12 +931,13 @@ class McpServerUnitTests(unittest.TestCase):
                 "tokens://budget/status",
                 "tokens://models/top",
                 "tokens://pricing/health",
+                "tokens://projects/top",
             ],
         )
         for res_def in resources:
             self.assertEqual(res_def["mimeType"], "application/json")
 
-        # Read all 6 resources and verify schema + zero leaks.
+        # Read all 7 resources and verify schema + zero leaks.
         payloads = {}
         for idx, uri in enumerate(uris, start=1):
             resp = self._call({
@@ -1000,6 +1002,30 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertNotIn("http://", health_text)
         self.assertNotIn("https://", health_text)
 
+        projects_top = payloads["tokens://projects/top"]
+        projects_top_text = json.dumps(projects_top, ensure_ascii=False)
+        self.assertEqual(projects_top["period"], "week")
+        self.assertEqual(projects_top["sort"], "cost")
+        self.assertEqual(projects_top["limit"], 10)
+        self.assertTrue(projects_top["anonymized"])
+        self.assertEqual(projects_top["sources_filter"], [])
+        self.assertGreater(len(projects_top["projects"]), 0)
+        for forbidden in (
+            "codex-repo",
+            '"repo"',
+            "claude-sonnet-4.6",
+            "gpt-5.3-codex",
+            "synthetic-unpriced-alpha",
+            '"claude"',
+            '"codex"',
+        ):
+            self.assertNotIn(forbidden, projects_top_text)
+        for row in projects_top["projects"]:
+            self.assertTrue(row["unassigned"] or row["project"].startswith("project-"), row)
+            self.assertTrue(row["top_tool"].startswith("tool-"), row)
+            self.assertTrue(row["top_model"].startswith("model-"), row)
+            self.assertIsInstance(row["sessions"], int)
+
         # Unknown / malformed / non-string URIs -> -32602
         for bad_params in (
             "bad",
@@ -1037,7 +1063,7 @@ class McpServerUnitTests(unittest.TestCase):
         prompts = listed["result"]["prompts"]
         self.assertEqual(
             [p["name"] for p in prompts],
-            ["weekly-spend-review", "model-switch-advisor", "budget-health-check"],
+            ["weekly-spend-review", "model-switch-advisor", "budget-health-check", "project-spend-breakdown"],
         )
 
         # weekly-spend-review (en default + zh + explicit period)
@@ -1097,7 +1123,31 @@ class McpServerUnitTests(unittest.TestCase):
             self.assertIn(expected_needle, text)
             self.assertNotIn("config_path", text)
 
-        # Invalid prompt name or invalid arguments -> -32602
+        # project-spend-breakdown (en default anonymized + zh + anonymize=false basename only)
+        for args, expected_needle, expect_anon in (
+            ({}, "Project Spend Breakdown", True),
+            ({"lang": "zh", "period": "month"}, "项目花费分布", True),
+            ({"lang": "en", "period": "week", "anonymize": "false"}, '"project": "repo"', False),
+            ({"lang": "zh", "period": "week", "anonymize": False}, '"project": "repo"', False),
+        ):
+            res = self._call({
+                "jsonrpc": "2.0",
+                "id": 84,
+                "method": "prompts/get",
+                "params": {"name": "project-spend-breakdown", "arguments": args},
+            })
+            self._assert_no_leaks(res)
+            self.assertNotIn("error", res, res)
+            text = res["result"]["messages"][0]["content"]["text"]
+            self.assertIn(expected_needle, text)
+            self.assertNotIn("/synthetic/", text)
+            if expect_anon:
+                self.assertNotIn('"project": "repo"', text)
+                self.assertNotIn("claude-sonnet-4.6", text)
+                self.assertNotIn("gpt-5.3-codex", text)
+
+        # Invalid prompt name or invalid arguments -> -32602 (never echo untrusted input)
+        sentinel = "SENTINEL_UNTRUSTED_9988"
         for bad_params in (
             "bad",
             {},
@@ -1105,6 +1155,7 @@ class McpServerUnitTests(unittest.TestCase):
             {"name": 123},
             {"name": "weekly-spend-review", "arguments": []},
             {"name": "does-not-exist", "arguments": {}},
+            {"name": f"bad-{sentinel}", "arguments": {}},
             {"name": "weekly-spend-review", "arguments": {"lang": "fr"}},
             {"name": "weekly-spend-review", "arguments": {"period": "all"}},
             {"name": "weekly-spend-review", "arguments": {"extra": 1}},
@@ -1113,6 +1164,11 @@ class McpServerUnitTests(unittest.TestCase):
             {"name": "model-switch-advisor", "arguments": {"period": "year"}},
             {"name": "budget-health-check", "arguments": {"lang": "jp"}},
             {"name": "budget-health-check", "arguments": {"period": "week"}},
+            {"name": "project-spend-breakdown", "arguments": {"period": "year"}},
+            {"name": "project-spend-breakdown", "arguments": {"lang": f"fr-{sentinel}"}},
+            {"name": "project-spend-breakdown", "arguments": {"anonymize": "yes"}},
+            {"name": "project-spend-breakdown", "arguments": {"anonymize": 1}},
+            {"name": "project-spend-breakdown", "arguments": {f"extra_{sentinel}": 1}},
         ):
             err = self._call({
                 "jsonrpc": "2.0",
@@ -1121,6 +1177,7 @@ class McpServerUnitTests(unittest.TestCase):
                 "params": bad_params,
             })
             self.assertEqual(err["error"]["code"], -32602, bad_params)
+            self.assertNotIn(sentinel, err["error"]["message"])
             self._assert_no_leaks(err)
 
         self.assertEqual(before, _snapshot_dir(self.cache))
@@ -1559,6 +1616,304 @@ class McpServerUnitTests(unittest.TestCase):
 
         self.assertEqual(before, _snapshot_dir(self.cache))
 
+    def test_project_breakdown_defaults_filters_timezone_sanitization_and_readonly(self):
+        # Add synthetic qwen fixture alongside claude and codex.
+        qwen_sess = self.qwen_home / "tmp" / f"proj-{PATH_CANARY}" / "chats" / f"session-{PATH_CANARY}.json"
+        qwen_sess.parent.mkdir(parents=True, exist_ok=True)
+        today_ts = self.now_dt.replace(hour=12, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        qwen_sess.write_text(
+            json.dumps({
+                "sessionId": f"qwen-sess-{CANARY}",
+                "cwd": f"/synthetic/{PATH_CANARY}/qwen-repo",
+                "messages": [
+                    {
+                        "id": "qp-u1",
+                        "type": "user",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "content": f"secret qwen prompt {CANARY}",
+                    },
+                    {
+                        "id": "qp-m1",
+                        "type": "gemini",
+                        "timestamp": today_ts.isoformat().replace("+00:00", "Z"),
+                        "model": "qwen3-coder-plus",
+                        "content": f"secret qwen reply {CANARY}",
+                        "tokens": {
+                            "input": 1000,
+                            "output": 200,
+                            "cached": 400,
+                            "thoughts": 50,
+                            "tool": 0,
+                            "total": 1250,
+                        },
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        before = _snapshot_dir(self.cache)
+        orig_tz_env = os.environ.get("TZ")
+
+        # 1. Default anonymize=True hides repo, tool, and model names.
+        from tokens_cli import readers
+        with mock.patch.object(readers, "read_all", wraps=readers.read_all) as read_spy:
+            res_default = self._call({
+                "jsonrpc": "2.0",
+                "id": 120,
+                "method": "tools/call",
+                "params": {"name": "tokens_project_breakdown", "arguments": {}},
+            })
+        self.assertEqual(read_spy.call_args.kwargs.get("use_cache"), False)
+        self._assert_no_leaks(res_default)
+        self.assertFalse(res_default["result"]["isError"], res_default)
+        ddata = res_default["result"]["structuredContent"]
+        self.assertEqual(ddata["period"], "week")
+        self.assertEqual(ddata["sort"], "cost")
+        self.assertEqual(ddata["limit"], 10)
+        self.assertTrue(ddata["anonymized"])
+        self.assertEqual(ddata["sources_filter"], [])
+        self.assertEqual(ddata["totals"]["projects_total"], 2)
+        dtext = json.dumps(ddata, ensure_ascii=False)
+        for hidden in (
+            "codex-repo",
+            "qwen-repo",
+            '"repo"',
+            "claude-sonnet-4.6",
+            "gpt-5.3-codex",
+            "qwen3-coder-plus",
+            '"claude"',
+            '"codex"',
+            '"qwen"',
+            "/synthetic/",
+        ):
+            self.assertNotIn(hidden, dtext)
+        for row in ddata["projects"]:
+            self.assertTrue(row["unassigned"] or row["project"].startswith("project-"), row)
+            self.assertTrue(row["top_tool"].startswith("tool-"), row)
+            self.assertTrue(row["top_model"].startswith("model-"), row)
+            self.assertIsInstance(row["sessions"], int)
+
+        # 2. anonymize=False shows basename ONLY (never full paths, never prompts/session IDs).
+        res_named = self._call({
+            "jsonrpc": "2.0",
+            "id": 121,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_project_breakdown",
+                "arguments": {"period": "week", "sort": "tokens", "limit": 1, "anonymize": False},
+            },
+        })
+        self._assert_no_leaks(res_named)
+        self.assertFalse(res_named["result"]["isError"], res_named)
+        ndata = res_named["result"]["structuredContent"]
+        self.assertFalse(ndata["anonymized"])
+        self.assertEqual(ndata["sort"], "tokens")
+        self.assertEqual(ndata["limit"], 1)
+        self.assertEqual(ndata["totals"]["projects_total"], 2)
+        self.assertEqual(ndata["totals"]["projects_shown"], 1)
+        self.assertNotIn("/synthetic/", json.dumps(ndata, ensure_ascii=False))
+        # codex (1100) + qwen (1250) = 2350 unassigned > claude repo (2300).
+        self.assertEqual(ndata["projects"][0]["project"], "(unassigned)")
+        self.assertEqual(ndata["projects"][0]["tokens"], 2350)
+
+        # 2b. Multiple named projects verify basename-only, sort, and limit truncation.
+        multi_records = [
+            {
+                "source": "claude",
+                "ts": "2026-12-23T12:00:00Z",
+                "date": "2026-12-23",
+                "model": "claude-sonnet-4.6",
+                "input": 200, "output": 100, "cache_read": 0, "cache_write": 0, "total": 300,
+                "cwd": f"/synthetic/{PATH_CANARY}/alpha-proj",
+                "session": f"s-a-{CANARY}",
+                "billing": {"v": 1, "uncertain": False, "parts": [200, 100, 0, 0, 0]},
+            },
+            {
+                "source": "codex",
+                "ts": "2026-12-23T13:00:00Z",
+                "date": "2026-12-23",
+                "model": "gpt-5.3-codex",
+                "input": 500, "output": 200, "cache_read": 0, "cache_write": 0, "total": 700,
+                "cwd": f"/synthetic/{PATH_CANARY}/beta-proj",
+                "session": f"s-b-{CANARY}",
+                "billing": {"v": 1, "uncertain": False, "parts": [500, 200, 0, 0, 0]},
+            },
+            {
+                "source": "qwen",
+                "ts": "2026-12-23T14:00:00Z",
+                "date": "2026-12-23",
+                "model": "qwen3-coder-plus",
+                "input": 100, "output": 50, "cache_read": 0, "cache_write": 0, "total": 150,
+                "cwd": f"/synthetic/{PATH_CANARY}/gamma-proj",
+                "session": f"s-g-{CANARY}",
+                "billing": {"v": 1, "uncertain": False, "parts": [100, 50, 0, 0, 0]},
+            },
+        ]
+        probe_multi_now = datetime(2026, 12, 24, 0, 30, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.readers.read_all", return_value=multi_records):
+            multi_named = mcp_server._tool_project_breakdown(
+                {"period": "week", "sort": "tokens", "limit": 2, "anonymize": False},
+                now=probe_multi_now,
+            )
+            multi_anon = mcp_server._tool_project_breakdown(
+                {"period": "week", "sort": "tokens", "limit": 2, "anonymize": True},
+                now=probe_multi_now,
+            )
+        self._assert_no_leaks(multi_named)
+        self._assert_no_leaks(multi_anon)
+        self.assertEqual(multi_named["totals"]["projects_total"], 3)
+        self.assertEqual(multi_named["totals"]["projects_shown"], 2)
+        self.assertEqual([r["project"] for r in multi_named["projects"]], ["beta-proj", "alpha-proj"])
+        self.assertEqual([r["project"] for r in multi_anon["projects"]], ["project-1", "project-2"])
+        self.assertNotIn("alpha-proj", json.dumps(multi_anon))
+        self.assertNotIn("beta-proj", json.dumps(multi_anon))
+        self.assertNotIn("gamma-proj", json.dumps(multi_anon))
+
+        # 3. sort="calls" and source="qwen" (both anonymized and non-anonymized).
+        res_qwen_anon = self._call({
+            "jsonrpc": "2.0",
+            "id": 122,
+            "method": "tools/call",
+            "params": {"name": "tokens_project_breakdown", "arguments": {"source": "qwen"}},
+        })
+        self._assert_no_leaks(res_qwen_anon)
+        qadata = res_qwen_anon["result"]["structuredContent"]
+        self.assertTrue(qadata["anonymized"])
+        self.assertEqual(qadata["sources_filter"], [])
+        self.assertEqual(qadata["totals"]["tokens"], 1250)
+        self.assertNotIn("qwen-repo", json.dumps(qadata, ensure_ascii=False))
+        self.assertNotIn("qwen3-coder-plus", json.dumps(qadata, ensure_ascii=False))
+
+        res_qwen_named = self._call({
+            "jsonrpc": "2.0",
+            "id": 123,
+            "method": "tools/call",
+            "params": {
+                "name": "tokens_project_breakdown",
+                "arguments": {"source": "qwen", "sort": "calls", "anonymize": False},
+            },
+        })
+        self._assert_no_leaks(res_qwen_named)
+        qndata = res_qwen_named["result"]["structuredContent"]
+        self.assertEqual(qndata["sources_filter"], ["qwen"])
+        self.assertEqual(qndata["sort"], "calls")
+        self.assertEqual(qndata["projects"][0]["project"], "(unassigned)")
+        self.assertTrue(qndata["projects"][0]["unassigned"])
+        self.assertEqual(qndata["projects"][0]["top_tool"], "qwen")
+        self.assertEqual(qndata["projects"][0]["top_model"], "qwen3-coder-plus")
+
+        # 4. Timezone boundary check (UTC vs Asia/Shanghai) without mutating os.environ["TZ"].
+        boundary_records = [
+            {
+                "source": "claude",
+                "ts": "2026-12-23T18:00:00Z",  # 2026-12-23 UTC, 2026-12-24 02:00 Asia/Shanghai
+                "date": "2026-12-23",
+                "model": "claude-sonnet-4.6",
+                "input": 100,
+                "output": 50,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 150,
+                "cwd": "/synthetic/tz-proj",
+                "session": f"tz-sess-{CANARY}",
+                "billing": {"v": 1, "uncertain": False, "parts": [100, 50, 0, 0, 0]},
+            }
+        ]
+        probe_now = datetime(2026, 12, 24, 0, 30, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.readers.read_all", return_value=boundary_records) as mock_read:
+            utc_out = mcp_server._tool_project_breakdown(
+                {"period": "day", "timezone": "UTC", "anonymize": False},
+                now=probe_now,
+            )
+            sh_out = mcp_server._tool_project_breakdown(
+                {"period": "day", "timezone": "Asia/Shanghai", "anonymize": False},
+                now=probe_now,
+            )
+        self.assertEqual(mock_read.call_args.kwargs.get("use_cache"), False)
+        self.assertEqual(utc_out["window"]["timezone"], "UTC")
+        self.assertEqual(utc_out["totals"]["calls"], 0)
+        self.assertEqual(sh_out["window"]["timezone"], "Asia/Shanghai")
+        self.assertEqual(sh_out["totals"]["calls"], 1)
+        self.assertEqual(sh_out["projects"][0]["project"], "tz-proj")
+        self.assertEqual(os.environ.get("TZ"), orig_tz_env)
+
+        # 5. Fixed-offset config.TZ works without crashing.
+        with mock.patch.object(config, "TZ", timezone(timedelta(hours=8))):
+            fixed_res = self._call({
+                "jsonrpc": "2.0",
+                "id": 124,
+                "method": "tools/call",
+                "params": {"name": "tokens_project_breakdown", "arguments": {"period": "week"}},
+            })
+            self.assertFalse(fixed_res["result"]["isError"], fixed_res)
+
+        # 6. Sanitization check strips full paths, CR/LF/NUL/bidi, and caps lengths.
+        dirty_report = {
+            "schema": 1,
+            "period": "week",
+            "sort": "cost",
+            "limit": 10,
+            "anonymized": False,
+            "demo": False,
+            "sources_filter": ["claude\r\n\x00"],
+            "window": {"since": "2026-12-18", "until": "2026-12-24", "timezone": "UTC\x00\u202e"},
+            "totals": {"projects_total": 2, "projects_shown": 2, "cost_usd": 0.1, "tokens": 100, "calls": 1},
+            "projects": [
+                {
+                    "rank": 1,
+                    "project": "/synthetic/alice/secret\r\n\x00\u202erepo",
+                    "unassigned": False,
+                    "top_tool": "clau\x00de\n" + ("t" * 40),
+                    "top_model": "mod\r\n\x00" + ("m" * 120),
+                },
+                {
+                    "rank": 2,
+                    "project": "C:\\Users\\alice\\win-repo",
+                    "unassigned": False,
+                    "top_tool": "codex",
+                    "top_model": "gpt-5.3-codex",
+                },
+            ],
+        }
+        with mock.patch("tokens_cli.projects_cli.build_projects", return_value=dirty_report):
+            san = mcp_server._tool_project_breakdown({"anonymize": False}, now=probe_now)
+        self.assertEqual(san["projects"][0]["project"], "secretrepo")
+        self.assertEqual(san["projects"][1]["project"], "win-repo")
+        self.assertLessEqual(len(san["projects"][0]["top_tool"]), 32)
+        self.assertLessEqual(len(san["projects"][0]["top_model"]), 96)
+        self.assertNotIn("\x00", json.dumps(san))
+        self.assertNotIn("\r", json.dumps(san))
+        self.assertNotIn("\n", json.dumps(san))
+        self.assertNotIn("\u202e", json.dumps(san))
+
+        # 7. Validation errors -> isError=True without echoing untrusted sentinel input.
+        sentinel = "SENTINEL_UNSAFE_PROJ_7766"
+        for bad_args in (
+            {"period": "year"},
+            {"sort": "sessions"},
+            {"limit": 0},
+            {"limit": 51},
+            {"limit": True},
+            {"limit": "5"},
+            {"source": f"bogus-{sentinel}"},
+            {"timezone": ""},
+            {"timezone": f"Mars/{sentinel}"},
+            {"anonymize": "true"},
+            {f"extra_{sentinel}": 1},
+        ):
+            bad = self._call({
+                "jsonrpc": "2.0",
+                "id": 125,
+                "method": "tools/call",
+                "params": {"name": "tokens_project_breakdown", "arguments": bad_args},
+            })
+            self.assertTrue(bad["result"]["isError"], bad_args)
+            self.assertNotIn(sentinel, bad["result"]["content"][0]["text"])
+            self._assert_no_leaks(bad)
+
+        # Strictly read-only: cache directory untouched.
+        self.assertEqual(before, _snapshot_dir(self.cache))
+
 
 class McpServerCliSubprocessTests(unittest.TestCase):
     def setUp(self):
@@ -1627,7 +1982,8 @@ class McpServerCliSubprocessTests(unittest.TestCase):
                     "assert rc == 0; "
                     "assert 'tokens_cli.readers' not in sys.modules; "
                     "assert 'tokens_cli.quota' not in sys.modules; "
-                    "assert 'tokens_cli.compare_cli' not in sys.modules"
+                    "assert 'tokens_cli.compare_cli' not in sys.modules; "
+                    "assert 'tokens_cli.projects_cli' not in sys.modules"
                 ),
             ],
             env=self.env,
@@ -1696,10 +2052,13 @@ class McpServerCliSubprocessTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "tokens_budget_status", "arguments": {}}},
             {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "tokens_period_diff", "arguments": {"period": "week"}}},
             {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tokens_compare_models", "arguments": {"to": "claude-sonnet-4.6", "period": "week"}}},
-            {"jsonrpc": "2.0", "id": 11, "method": "resources/list"},
-            {"jsonrpc": "2.0", "id": 12, "method": "resources/read", "params": {"uri": "tokens://pricing/health"}},
-            {"jsonrpc": "2.0", "id": 13, "method": "prompts/list"},
-            {"jsonrpc": "2.0", "id": 14, "method": "prompts/get", "params": {"name": "budget-health-check", "arguments": {"lang": "en"}}},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "tokens_project_breakdown", "arguments": {"period": "week"}}},
+            {"jsonrpc": "2.0", "id": 12, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": {"uri": "tokens://pricing/health"}},
+            {"jsonrpc": "2.0", "id": 14, "method": "resources/read", "params": {"uri": "tokens://projects/top"}},
+            {"jsonrpc": "2.0", "id": 15, "method": "prompts/list"},
+            {"jsonrpc": "2.0", "id": 16, "method": "prompts/get", "params": {"name": "budget-health-check", "arguments": {"lang": "en"}}},
+            {"jsonrpc": "2.0", "id": 17, "method": "prompts/get", "params": {"name": "project-spend-breakdown", "arguments": {"lang": "zh"}}},
         ]
         stdin_text = "\n".join(json.dumps(r) for r in requests) + "\n"
         proc = subprocess.run(
@@ -1718,8 +2077,8 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertNotIn(PATH_CANARY, proc.stdout)
 
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
-        self.assertEqual(len(responses[2]["result"]["tools"]), 8)
+        self.assertEqual([r["id"] for r in responses], list(range(1, 18)))
+        self.assertEqual(len(responses[2]["result"]["tools"]), 9)
         self.assertEqual(responses[3]["result"]["structuredContent"]["requests"], 3)
         self.assertEqual(len(responses[4]["result"]["structuredContent"]["buckets"]), 7)
         self.assertTrue(responses[5]["result"]["structuredContent"]["read_only_cache"])
@@ -1728,15 +2087,21 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertEqual(responses[8]["result"]["structuredContent"]["period"], "week")
         self.assertFalse(responses[9]["result"]["isError"])
         self.assertEqual(responses[9]["result"]["structuredContent"]["target_model"], "claude-sonnet-4.6")
-        self.assertEqual(len(responses[10]["result"]["resources"]), 6)
-        health = json.loads(responses[11]["result"]["contents"][0]["text"])
+        self.assertFalse(responses[10]["result"]["isError"])
+        self.assertTrue(responses[10]["result"]["structuredContent"]["anonymized"])
+        self.assertEqual(len(responses[11]["result"]["resources"]), 7)
+        health = json.loads(responses[12]["result"]["contents"][0]["text"])
         self.assertNotIn("path", health)
         self.assertEqual(health["user_overrides_count"], 0)
         self.assertEqual(health["user_free_overrides_count"], 0)
-        self.assertNotIn("http://", responses[11]["result"]["contents"][0]["text"])
-        self.assertNotIn("https://", responses[11]["result"]["contents"][0]["text"])
-        self.assertEqual(len(responses[12]["result"]["prompts"]), 3)
-        self.assertIn("Budget Status", responses[13]["result"]["messages"][0]["content"]["text"])
+        self.assertNotIn("http://", responses[12]["result"]["contents"][0]["text"])
+        self.assertNotIn("https://", responses[12]["result"]["contents"][0]["text"])
+        projects_top = json.loads(responses[13]["result"]["contents"][0]["text"])
+        self.assertTrue(projects_top["anonymized"])
+        self.assertNotIn("codex-repo", responses[13]["result"]["contents"][0]["text"])
+        self.assertEqual(len(responses[14]["result"]["prompts"]), 4)
+        self.assertIn("Budget Status", responses[15]["result"]["messages"][0]["content"]["text"])
+        self.assertIn("项目花费分布", responses[16]["result"]["messages"][0]["content"]["text"])
 
 
 if __name__ == "__main__":
