@@ -1921,10 +1921,17 @@ main.page{max-width:1120px;margin:0 auto;padding:24px 24px 36px;display:flex;fle
 #cost-pricing-sync{accent-color:var(--accent)}
 .cost-ed-pricing-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .cost-ed-suggest-btn{font-size:11px;padding:4px 9px;color:var(--accent);border-color:var(--accent)}
+.cost-ed-cli-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.cost-ed-cli-btn{font-size:11px;padding:4px 10px;min-height:28px;color:var(--ink);border-color:var(--border)}
+.cost-ed-cli-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.cost-ed-cli-btn:disabled{opacity:.5;cursor:default}
+.cost-ed-cli-btn[aria-pressed=true]{border-color:var(--status-warning,#A84A00);color:var(--status-warning,#A84A00)}
+.cost-ed-cli-remove-btn{color:var(--muted)}
+.cost-ed-cli-remove-btn:hover:not(:disabled){border-color:var(--status-error,#FF453A);color:var(--status-error,#FF453A)}
 .pricing-sync-switch-wrap{display:inline-flex;align-items:center;cursor:pointer;position:relative}
 .pricing-sync-switch-wrap input{position:absolute;opacity:0;width:1px;height:1px}
 .pricing-sync-switch-wrap input:focus-visible+.switch{outline:2px solid var(--accent);outline-offset:2px}
-@media(max-width:640px){.pricing-fetch-btn,.cost-ed-suggest-btn{min-height:40px;padding:8px 14px}}
+@media(max-width:640px){.pricing-fetch-btn,.cost-ed-suggest-btn,.cost-ed-cli-btn{min-height:40px;padding:8px 12px}}
 
 /* Keep the data and menus opaque. Only controls catch the light. */
 :root {

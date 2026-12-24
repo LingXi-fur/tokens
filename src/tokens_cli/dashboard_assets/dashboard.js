@@ -6053,7 +6053,20 @@ function pricingMissingButton(){
   return '<button type="button" class="ghostbtn" id="cost-pricing-missing" aria-pressed="'+costShowMissingOnly+'">'+esc(label)+'</button>';
 }
 const pricingRefreshState={kind:'idle',text:'',matchedCount:null,errorCode:null,errorDetail:null};
+const pricingOverrideInFlight=new Set();
 function pricingIsLive(){return !!(typeof LIVE!=='undefined'&&LIVE&&LIVE.enabled===true);}
+function pricingCanSyncOverrides(){return pricingIsLive()&&!DATA.anonymized&&!IS_DEMO;}
+function pricingOverrideErrorText(code){
+  switch(code){
+    case 'anonymized_session': return costT('匿名实时会话禁止修改本地 CLI 定价覆写。','Cannot modify local CLI pricing overrides in an anonymized session.');
+    case 'invalid_model_id': return costT('模型名称无效（须为 1–160 个字符，不含控制字符）。','Invalid model ID (1–160 chars, no control characters).');
+    case 'invalid_rate': return costT('单价无效：须为 [0, 100000] 内的 ASCII 数字，最多 6 位小数。','Invalid rate: must be a finite ASCII decimal in [0, 100000] with up to 6 decimals.');
+    case 'need_input_output': return costT('请同时填写输入和输出单价，或点击「设为免费」。','Provide both input and output rates, or click Mark $0 (Free).');
+    case 'free_rate_conflict': return costT('免费覆写不能与非零单价同时提交。','Free override cannot be combined with non-zero rates.');
+    case 'body_too_large': return costT('请求体过大，未保存。','Request body too large; not saved.');
+    default: return costT('未能更新本地 CLI 定价覆写，请稍后重试。','Could not update local CLI pricing override. Try again.');
+  }
+}
 function pricingSyncEnabled(){
   if(pricingSessionSync!==null)return pricingSessionSync;
   try{return localStorage.getItem(PRICING_SYNC_KEY)==='1';}catch(e){return false;}
@@ -7697,13 +7710,146 @@ function renderCostEditorList(){
     const referenceHint=reference?'<div class="cost-ed-hint cost-ed-reference">'+esc(refKindLabel+' · '+costReferenceLabel(reference))+(isCatalogRef?' '+pricingCatalogBadgeHtml(reference):'')+'<br>'+esc(COST_PARTS.map((p,c)=>costPartLabel(p)+': '+(reference.rates[c]||costT('未公布','unpublished'))).join(' · '))+'<span class="cost-ed-reference-status">'+esc(effective.reference?costT('当前采用参考价','Reference active'):costT('当前不采用参考价（手填条目优先，或参考关闭／非USD）','Reference not active (custom entry takes priority, or disabled / non-USD)'))+'</span></div>':'';
     const disabled=m.hidden?' disabled':'';
     const hint=m.hidden?'<div class="cost-ed-hint">'+costT('匿名快照隐藏了原始模型名，不能定价；只能显示为待定价。','The anonymized snapshot hides the original model name; it can only stay pending, never priced.')+'</div>':'';
+    const isFreeOverride=isOverrideRef&&reference.tier==='User override (free)';
     const inputs=COST_PARTS.map((p,c)=>{
       const value=entry.rates[c]||'',invalid=!costParseRate(value).ok;
-      return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+costT('待定价','pending')+'"'+disabled+'></label>';
+      const placeholder=(isOverrideRef&&costDraftReferenceActive()&&reference.rates[c]!=='')?reference.rates[c]:costT('待定价','pending');
+      return '<label class="cost-rate-cell"><span>'+costPartLabel(p)+'</span><input class="cost-rate'+(invalid?' invalid':'')+'" type="text" inputmode="decimal" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-part="'+c+'" aria-invalid="'+invalid+'" value="'+esc(value)+'" placeholder="'+esc(placeholder)+'"'+disabled+'></label>';
     }).join('');
-    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div>'+(!reference&&!hasCustom?costUnmatchedHint(m):'')+'<div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+hint+referenceHint+restoreConfirm+'</div>';
+    let cliActions='';
+    if(pricingCanSyncOverrides()&&!m.hidden){
+      const busy=pricingOverrideInFlight.has(key);
+      const nonUsd=costDraft.currency!=='USD';
+      const saveDisabled=(busy||nonUsd)?' disabled':'';
+      const saveTitle=nonUsd?(' title="'+esc(costT('CLI 覆写仅支持 USD／百万 Token','CLI overrides store USD / 1M rates only'))+'"'):'';
+      const freeDisabled=(busy||isFreeOverride)?' disabled':'';
+      const freePressed=isFreeOverride?' aria-pressed="true"':' aria-pressed="false"';
+      cliActions='<div class="cost-ed-cli-actions">'
+        +'<button type="button" class="ghostbtn cost-ed-cli-btn" data-cost-cli-save="'+esc(key)+'"'+saveDisabled+saveTitle+'>'+esc(costT('同步到 CLI','Save to CLI'))+'</button>'
+        +'<button type="button" class="ghostbtn cost-ed-cli-btn" data-cost-cli-free="'+esc(key)+'"'+freeDisabled+freePressed+'>'+esc(costT('设为免费','Mark $0 (Free)'))+'</button>'
+        +(isOverrideRef?'<button type="button" class="ghostbtn cost-ed-cli-btn cost-ed-cli-remove-btn" data-cost-cli-remove="'+esc(key)+'"'+(busy?' disabled':'')+'>'+esc(costT('移除 CLI 覆写','Remove CLI override'))+'</button>':'')
+        +'</div>';
+    }
+    return '<div class="cost-ed-row"><div class="cost-ed-name"><i class="cost-dot" style="background:'+(m.hidden?'var(--faint)':esc(modelColor(m.identity)))+'"></i><span class="cost-ed-model">'+esc(m.model)+'</span><span class="cost-ed-source">'+costT('日志来源','source')+' '+esc(m.source)+'</span>'+suggestBtn+restoreBtn+'</div>'+(!reference&&!hasCustom?costUnmatchedHint(m):'')+'<div class="cost-ed-inputs">'+inputs+'<label class="cost-rate-cell cost-note-cell"><span>'+costT('渠道备注','Channel note')+'</span><input class="cost-note" type="text" maxlength="120" autocomplete="off" data-cost-key="'+esc(key)+'" data-cost-note="1" value="'+esc(entry.note||'')+'" placeholder="'+costT('可选','optional')+'"></label></div>'+cliActions+hint+referenceHint+restoreConfirm+'</div>';
   }).join(''):'<div class="cost-empty-inline">'+(costEditorQuery.trim()?costT('没有匹配的模型；可清除搜索查看全部。','No matching models; clear search to show all.'):costT('没有可配置的模型。','No configurable models.'))+'</div>';
   renderCostPagerInto(document.getElementById('cost-editor-pager'),costState.editorPage,pageCount,step=>{costState.editorPage=Math.max(0,Math.min(costState.editorPage+step,pageCount-1));renderCostEditorList();},models.length);
+}
+function costReRenderAfterPricingChange(){
+  costPriceRevision++;invalidateDerived();
+  pricingSyncToggleUi();
+  if(costDraft)renderCostEditorList();
+  withRenderRangeScope(()=>{
+    if(lazyState.cost){
+      if(lazyState.cost.visible||lazyState.cost.rendered)renderLazy('cost',true);
+      else lazyState.cost=Object.assign({},lazyState.cost,{dirty:true});
+    }
+    const dailyDetails=document.getElementById('daily-table-details');
+    if(dailyDetails&&dailyDetails.open)renderDailyTableContent();
+    else{
+      const dailyBody=document.getElementById('daily-tbody');
+      if(dailyBody&&dailyBody.childNodes&&dailyBody.childNodes.length)dailyBody.innerHTML='';
+      dailyTableRenderKey=null;
+    }
+    renderBriefTipsNow();
+    renderHud();
+    if(typeof window.__bentoOnRender==='function')window.__bentoOnRender();
+  });
+}
+async function costSubmitCliOverride(key,mode){
+  if(!costDraft||!pricingCanSyncOverrides()||pricingOverrideInFlight.has(key))return;
+  const status=document.getElementById('cost-editor-status');
+  const m=costRowModelByKey(key);
+  if(!m||m.hidden)return;
+  if(costPendingRestoreKey===key)costPendingRestoreKey=null;
+  let reqBody=null;
+  let thoughtsNote=false;
+  if(mode==='free'){
+    reqBody={action:'set',model:m.model,free:true};
+    const rowInputs=document.querySelectorAll(costSelectorForKey('input.cost-rate',key));
+    rowInputs.forEach(inp=>{if(!inp.disabled)inp.value='0';});
+  }else if(mode==='save'){
+    if(costDraft.currency!=='USD'){
+      if(status)status.textContent=costT('本地 CLI 覆写仅支持 USD／百万 Token；请先切换到 USD。','Local CLI overrides store USD / 1M rates only; switch currency to USD first.');
+      return;
+    }
+    const entry=costDraft.prices[key];
+    const rates=entry&&Array.isArray(entry.rates)?entry.rates.map(v=>String(v||'').trim()):['','','','',''];
+    if(!rates[0]||!rates[1]){
+      if(status)status.textContent=costT('请先填写输入和输出单价（USD／百万 Token），或点击「设为免费」。','Enter both Input and Output rates (USD / 1M) before saving to CLI, or click Mark $0 (Free).');
+      const targetPart=!rates[0]?'0':'1';
+      document.querySelector(costSelectorForKey('input.cost-rate[data-cost-part="'+targetPart+'"]',key))?.focus();
+      return;
+    }
+    for(let c=0;c<4;c++){
+      if(!costParseRate(rates[c]).ok){
+        if(status)status.textContent=pricingOverrideErrorText('invalid_rate');
+        document.querySelector(costSelectorForKey('input.cost-rate[data-cost-part="'+c+'"]',key))?.focus();
+        return;
+      }
+    }
+    thoughtsNote=rates[4]!=='';
+    reqBody={
+      action:'set',
+      model:m.model,
+      input:rates[0],
+      output:rates[1],
+      cache_read:rates[2]===''?null:rates[2],
+      cache_write:rates[3]===''?null:rates[3],
+    };
+  }else if(mode==='remove'){
+    reqBody={action:'remove',model:m.model};
+  }else{
+    return;
+  }
+  pricingOverrideInFlight.add(key);
+  if(costDraft)renderCostEditorList();
+  try{
+    const resp=await fetch('/api/pricing/overrides',{
+      method:'POST',
+      headers:{'X-Tokens-Request':'1','Content-Type':'application/json'},
+      body:JSON.stringify(reqBody),
+    });
+    let payload=null;
+    try{payload=await resp.json();}catch(e){payload=null;}
+    if(!resp.ok||!payload||payload.ok!==true){
+      const msg=pricingOverrideErrorText(payload&&payload.error);
+      if(status)status.textContent=msg;
+      toast(msg);
+      return;
+    }
+    DATA.pricing_catalog=payload.catalog||null;
+    if(mode==='free'||mode==='save'){
+      if(costDraft&&costDraft.currency==='USD'&&costDraft.reference===true){
+        delete costDraft.prices[key];
+      }
+      if(costPrices&&costPrices.currency==='USD'&&costPrices.reference===true&&Object.prototype.hasOwnProperty.call(costPrices.prices,key)){
+        delete costPrices.prices[key];
+        costPersistConfig();
+      }
+    }
+    costReRenderAfterPricingChange();
+    let okMsg='';
+    if(mode==='free'){
+      okMsg=costT('已将 '+m.model+' 设为免费（$0/1M）并同步到本地 CLI。','Marked '+m.model+' as free ($0/1M) and saved to local CLI.');
+    }else if(mode==='save'){
+      okMsg=costT('已将 '+m.model+' 的 USD/1M 单价同步到本地 CLI。','Saved '+m.model+' rates (USD/1M) to local CLI.');
+      if(thoughtsNote)okMsg+=costT('（思考单价未写入 CLI 覆写）',' (thoughts rate not stored in CLI overrides)');
+    }else{
+      okMsg=costT('已移除 '+m.model+' 的本地 CLI 定价覆写。','Removed local CLI pricing override for '+m.model+'.');
+    }
+    if(costDraft&&costPrices&&(costPrices.currency!=='USD'||costPrices.reference!==true)){
+      okMsg+=costT('（当前非 USD 或未启用参考价，暂不采用覆写）',' (override inactive while non-USD or references are off)');
+    }
+    if(status)status.textContent=okMsg;
+    toast(okMsg);
+  }catch(e){
+    const msg=pricingOverrideErrorText('network_error');
+    if(status)status.textContent=msg;
+    toast(msg);
+  }finally{
+    pricingOverrideInFlight.delete(key);
+    if(costDraft)renderCostEditorList();
+  }
 }
 function openCostEditor(){
   costShowMissingOnly=false;
@@ -7902,6 +8048,12 @@ function costSaveDraft(){
   pricingSyncToggleUi();
   if(list)list.addEventListener('click',e=>{
     if(!costDraft)return;
+    const cliSaveBtn=e.target.closest('button[data-cost-cli-save]');
+    if(cliSaveBtn&&!cliSaveBtn.disabled){costSubmitCliOverride(cliSaveBtn.dataset.costCliSave,'save');return;}
+    const cliFreeBtn=e.target.closest('button[data-cost-cli-free]');
+    if(cliFreeBtn&&!cliFreeBtn.disabled){costSubmitCliOverride(cliFreeBtn.dataset.costCliFree,'free');return;}
+    const cliRemoveBtn=e.target.closest('button[data-cost-cli-remove]');
+    if(cliRemoveBtn&&!cliRemoveBtn.disabled){costSubmitCliOverride(cliRemoveBtn.dataset.costCliRemove,'remove');return;}
     const suggestBtn=e.target.closest('button[data-cost-suggest]');
     if(suggestBtn){
       const key=suggestBtn.dataset.costSuggest;
