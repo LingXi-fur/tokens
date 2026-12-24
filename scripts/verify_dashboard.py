@@ -29,6 +29,7 @@ LOGIC_TESTS = (
     "tests.test_completion_cli",
     "tests.test_compare_cli",
     "tests.test_audit_cli", "tests.test_watch_cli",
+    "tests.test_pulse_edges", "tests.test_pulse_core", "tests.test_pulse_cli", "tests.test_pulse_render", "tests.test_pulse_runtime",
     "tests.test_diff_cli",
     "tests.test_wrapped_cli",
     "tests.test_cli", "tests.test_config_doctor", "tests.test_doctor_opencode",

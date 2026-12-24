@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- `tokens pulse` 提供分时热力图、同时刻用量对照和隐藏具体用量的分享卡 / Explore usage by weekday and hour, compare today with the previous week at the same time, and export a relative SVG.
+- 新增只读配置检查、SVG 皮肤和预算来源分析 / Inspect integrations with `setup status` and `setup list`, style cards, and see budget contributors and projected cap dates.
+
+### Changed
+- 扩展模型比价排序、命令面板和定价刷新锁 / Added ranking options to `compare`, expanded dashboard shortcuts, and coordinated pricing refreshes.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

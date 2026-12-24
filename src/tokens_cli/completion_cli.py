@@ -41,6 +41,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("wrapped", "Build a privacy-safe recap in term, md, svg, or json"),
     ("completion", "Generate bash, zsh, or fish shell tab completions"),
     ("audit", "Identify changes in estimated costs and cache use"),
+    ("pulse", "Compare today’s usage with recent days at the same time"),
     ("watch", "Watch usage snapshots from the local server"),
     ("compare", "Simulate exact workload cost across candidate models"),
     ("heatmap", "Generate an adaptive privacy-safe SVG contribution heatmap"),
@@ -112,7 +113,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--source": ("Log source or pricing source", True, "source"),
     "--since": ("Inclusive start date", True, None),
     "--until": ("Inclusive end date", True, None),
-    "--days": ("Number of days in day mode", True, None),
+    "--days": ("Number of days", True, "days"),
     "--weeks": ("Number of weeks in week mode", True, None),
     "--months": ("Number of months in month mode", True, None),
     "--html": ("Write a static HTML report", False, None),
@@ -189,6 +190,7 @@ COMMAND_FLAG_CHOICES: dict[str, dict[str, tuple[str, ...]]] = {
     "diff": {"period": ("day", "week", "month")},
     "badge": {"period": ("day", "week", "month", "all")},
     "wrapped": {"period": ("week", "month", "year", "all"), "format": ("term", "md", "svg", "json")},
+    "pulse": {"format": ("term", "html", "svg", "json"), "days": ("14", "28", "84")},
     "audit": {"period": ("day", "week", "month")},
     "compare": {
         "period": ("day", "week", "month", "all"),
@@ -271,6 +273,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     ),
     "completion": ("--lang", "--help"),
     "audit": ("--period", "--lang", "--json", "--source", "--timezone", "--anonymize", "--demo", "--help"),
+    "pulse": ("--days", "--format", "--lang", "--source", "--timezone", "--output", "--demo", "--help"),
     "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--help"),
     "compare": (
         "--period", "--models", "--source", "--format", "--sort", "--top", "--demo",
@@ -389,6 +392,8 @@ def generate_bash() -> str:
     theme_list = " ".join(DEFAULT_CHOICES["theme"])
     skin_list = " ".join(DEFAULT_CHOICES["skin"])
     format_list = " ".join(DEFAULT_CHOICES["format"])
+    pulse_formats = " ".join(COMMAND_FLAG_CHOICES["pulse"]["format"])
+    pulse_days = " ".join(COMMAND_FLAG_CHOICES["pulse"]["days"])
     budget_format_list = " ".join(COMMAND_FLAG_CHOICES["budget"]["format"])
     fail_on_list = " ".join(DEFAULT_CHOICES["fail_on"])
     sort_list = " ".join(DEFAULT_CHOICES["sort"])
@@ -471,8 +476,15 @@ _tokens_completions() {{
             esac
             return
             ;;
+        --days)
+            if [ "$cmd" = "pulse" ]; then
+                COMPREPLY=( $(compgen -W "{pulse_days}" -- "$cur") )
+            fi
+            return
+            ;;
         --format)
             case "$cmd" in
+                pulse) COMPREPLY=( $(compgen -W "{pulse_formats}" -- "$cur") ) ;;
                 wrapped) COMPREPLY=( $(compgen -W "{format_list}" -- "$cur") ) ;;
                 budget) COMPREPLY=( $(compgen -W "{budget_format_list}" -- "$cur") ) ;;
                 projects|compare) COMPREPLY=( $(compgen -W "{projects_format_list}" -- "$cur") ) ;;
