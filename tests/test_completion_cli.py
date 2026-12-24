@@ -21,6 +21,8 @@ SRC = ROOT / "src"
 
 EXPECTED_SUBCOMMANDS = {
     "setup": (
+        "status",
+        "list",
         "claude-statusline",
         "starship",
         "tmux",

@@ -2855,5 +2855,474 @@ class SetupDesktopBarTests(unittest.TestCase):
                 self.assertEqual(parts, [f"a{sep}b", "c", "d", "e"])
 
 
+class SetupStatusTests(unittest.TestCase):
+    EXPECTED_TARGETS = (
+        ("claude-statusline", "statusbar"),
+        ("starship", "statusbar"),
+        ("tmux", "statusbar"),
+        ("swiftbar", "statusbar"),
+        ("raycast", "statusbar"),
+        ("sketchybar", "statusbar"),
+        ("waybar", "statusbar"),
+        ("mcp-claude", "mcp"),
+        ("mcp-cursor", "mcp"),
+        ("mcp-codex", "mcp"),
+        ("mcp-gemini", "mcp"),
+        ("mcp-windsurf", "mcp"),
+    )
+    ENV_KEYS = (
+        "CLAUDE_CONFIG_DIR",
+        "STARSHIP_CONFIG",
+        "TOKENS_TMUX_CONF",
+        "TOKENS_CLAUDE_MCP_CONFIG",
+        "TOKENS_CURSOR_MCP_CONFIG",
+        "TOKENS_CODEX_CONFIG",
+        "CODEX_HOME",
+        "TOKENS_GEMINI_SETTINGS",
+        "TOKENS_WINDSURF_MCP_CONFIG",
+        "TOKENS_SWIFTBAR_DIR",
+        "TOKENS_RAYCAST_DIR",
+        "TOKENS_SKETCHYBAR_DIR",
+        "TOKENS_WAYBAR_DIR",
+        "XDG_CONFIG_HOME",
+        "TOKENS_LANG",
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-status-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+
+        env_patch: dict[str, str] = {"HOME": str(self.fake_home)}
+        if os.name == "nt":
+            env_patch["USERPROFILE"] = str(self.fake_home)
+        env_patcher = mock.patch.dict(os.environ, env_patch, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in self.ENV_KEYS:
+            os.environ.pop(key, None)
+
+        # Route doctor/config Claude path into fake_home if already imported.
+        projects_dir = self.fake_home / ".claude" / "projects"
+        cfg_patcher = mock.patch.object(config, "CLAUDE_PROJECTS", str(projects_dir))
+        cfg_patcher.start()
+        self.addCleanup(cfg_patcher.stop)
+
+        which_patcher = mock.patch.object(setup_cli.shutil, "which", return_value=None)
+        which_patcher.start()
+        self.addCleanup(which_patcher.stop)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _state_map(self, payload: dict) -> dict[str, dict]:
+        return {item["target"]: item for item in payload["targets"]}
+
+    def test_status_empty_home_reports_all_12_not_detected_and_schema(self) -> None:
+        rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc, stderr)
+        self.assertEqual("", stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(set(payload.keys()), {"schema", "command", "summary", "targets"})
+        self.assertEqual(1, payload["schema"])
+        self.assertEqual("setup status", payload["command"])
+        self.assertEqual(
+            {
+                "total": 12,
+                "configured": 0,
+                "available": 0,
+                "conflict": 0,
+                "not_detected": 12,
+            },
+            payload["summary"],
+        )
+        self.assertEqual(
+            [(t["target"], t["category"]) for t in payload["targets"]],
+            list(self.EXPECTED_TARGETS),
+        )
+        for item in payload["targets"]:
+            self.assertEqual(
+                set(item.keys()),
+                {"target", "category", "state", "recommended_command"},
+            )
+            self.assertEqual("not_detected", item["state"])
+            self.assertIsNone(item["recommended_command"])
+        self.assertEqual([], list(self.fake_home.iterdir()))
+
+    def test_status_all_12_targets_configured_available_and_conflict(self) -> None:
+        # 1. Host dirs / empty config files make targets available.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        (self.fake_home / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
+        (self.fake_home / ".config").mkdir(parents=True)
+        (self.fake_home / ".config" / "starship.toml").write_text("add_newline = false\n", encoding="utf-8")
+        (self.fake_home / ".config" / "tmux").mkdir(parents=True)
+        (self.fake_home / ".config" / "tmux" / "tmux.conf").write_text("set -g mouse on\n", encoding="utf-8")
+        (self.fake_home / "Library" / "Application Support" / "xbar" / "plugins").mkdir(parents=True)
+        (self.fake_home / ".config" / "tokens" / "raycast").mkdir(parents=True)
+        (self.fake_home / ".config" / "sketchybar").mkdir(parents=True)
+        (self.fake_home / ".config" / "waybar").mkdir(parents=True)
+        (self.fake_home / ".cursor").mkdir(parents=True)
+        (self.fake_home / ".codex").mkdir(parents=True)
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".codeium" / "windsurf").mkdir(parents=True)
+
+        rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(12, payload["summary"]["available"])
+        for item in payload["targets"]:
+            self.assertEqual("available", item["state"], item["target"])
+            self.assertEqual(
+                f"tokens setup {item['target']} --dry-run",
+                item["recommended_command"],
+            )
+
+        # 2. Configure all 12 targets using the real setup helpers.
+        for fn in (
+            setup_cli.plan_claude_statusline,
+            setup_cli.plan_starship,
+            setup_cli.plan_tmux,
+            setup_cli.plan_swiftbar,
+            setup_cli.plan_raycast,
+            setup_cli.plan_sketchybar,
+            setup_cli.plan_waybar,
+            setup_cli.plan_mcp_claude,
+            setup_cli.plan_mcp_cursor,
+            setup_cli.plan_mcp_codex,
+            setup_cli.plan_mcp_gemini,
+            setup_cli.plan_mcp_windsurf,
+        ):
+            code, res = fn()
+            self.assertEqual(0, code, res)
+
+        rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(12, payload["summary"]["configured"])
+        for item in payload["targets"]:
+            self.assertEqual("configured", item["state"], item["target"])
+            self.assertEqual(
+                f"tokens setup {item['target']} --uninstall",
+                item["recommended_command"],
+            )
+
+        # 3. Conflict states across all 12 targets.
+        (self.fake_home / ".claude" / "settings.json").write_text(
+            json.dumps({"statusLine": {"type": "command", "command": "other-tool"}}),
+            encoding="utf-8",
+        )
+        (self.fake_home / ".config" / "starship.toml").write_text(
+            '[custom.tokens]\ncommand = "other"\n',
+            encoding="utf-8",
+        )
+        (self.fake_home / ".config" / "tmux" / "tmux.conf").write_text(
+            'set -g status-right "#(tokens line)"\n',
+            encoding="utf-8",
+        )
+        (self.fake_home / "Library" / "Application Support" / "xbar" / "plugins" / "tokens.5m.sh").write_text(
+            "#!/bin/sh\necho custom\n",
+            encoding="utf-8",
+        )
+        (self.fake_home / ".config" / "tokens" / "raycast" / "tokens-summary.sh").write_text(
+            "#!/bin/sh\necho custom\n",
+            encoding="utf-8",
+        )
+        (self.fake_home / ".config" / "sketchybar" / "plugins").mkdir(parents=True, exist_ok=True)
+        (self.fake_home / ".config" / "sketchybar" / "plugins" / "tokens.sh").write_text(
+            "#!/bin/sh\necho custom\n",
+            encoding="utf-8",
+        )
+        (self.fake_home / ".config" / "waybar" / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.fake_home / ".config" / "waybar" / "scripts" / "tokens-waybar.sh").write_text(
+            "#!/bin/sh\necho custom\n",
+            encoding="utf-8",
+        )
+        for mcp_path in (
+            self.fake_home / ".claude.json",
+            self.fake_home / ".cursor" / "mcp.json",
+            self.fake_home / ".gemini" / "settings.json",
+            self.fake_home / ".codeium" / "windsurf" / "mcp_config.json",
+        ):
+            mcp_path.parent.mkdir(parents=True, exist_ok=True)
+            mcp_path.write_text(
+                json.dumps({"mcpServers": {"tokens": {"command": "other", "args": ["serve"]}}}),
+                encoding="utf-8",
+            )
+        (self.fake_home / ".codex" / "config.toml").write_text(
+            '[mcp_servers.tokens]\ncommand = "other"\nargs = ["mcp"]\n',
+            encoding="utf-8",
+        )
+
+        # Wait: ensure managed mcp_entry with extra env keys counts as conflict too.
+        (self.fake_home / ".cursor" / "mcp.json").write_text(
+            json.dumps({
+                "mcpServers": {
+                    "tokens": {"command": "tokens", "args": ["mcp"], "env": {"TOKEN": "secret"}}
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(12, payload["summary"]["conflict"])
+        for item in payload["targets"]:
+            self.assertEqual("conflict", item["state"], item["target"])
+            self.assertEqual(
+                f"tokens setup {item['target']} --force --dry-run",
+                item["recommended_command"],
+            )
+
+    def test_status_corrupt_configs_and_markers_report_conflict(self) -> None:
+        (self.fake_home / ".claude").mkdir(parents=True)
+        (self.fake_home / ".claude" / "settings.json").write_text("{bad json", encoding="utf-8")
+        (self.fake_home / ".cursor").mkdir(parents=True)
+        (self.fake_home / ".cursor" / "mcp.json").write_text(
+            json.dumps({"mcpServers": ["not-a-dict"]}),
+            encoding="utf-8",
+        )
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("[]", encoding="utf-8")
+        (self.fake_home / ".config").mkdir(parents=True)
+        (self.fake_home / ".config" / "starship.toml").write_text(
+            setup_cli.STARSHIP_MARKER_START + "\n",
+            encoding="utf-8",
+        )
+        (self.fake_home / ".codex").mkdir(parents=True)
+        (self.fake_home / ".codex" / "config.toml").write_text(
+            setup_cli.CODEX_MCP_MARKER_END + "\n",
+            encoding="utf-8",
+        )
+
+        rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc, stderr)
+        states = self._state_map(json.loads(stdout))
+        for target in ("claude-statusline", "mcp-cursor", "mcp-gemini", "starship", "mcp-codex"):
+            self.assertEqual("conflict", states[target]["state"], target)
+
+    def test_status_honors_env_overrides_and_ignores_generic_xdg(self) -> None:
+        # Generic XDG_CONFIG_HOME alone must NOT mark sketchybar/waybar available.
+        xdg = Path(self._tmp.name) / "xdg"
+        xdg.mkdir()
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
+            states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
+            self.assertEqual("not_detected", states["sketchybar"]["state"])
+            self.assertEqual("not_detected", states["waybar"]["state"])
+
+        override_root = Path(self._tmp.name) / "overrides"
+        override_root.mkdir()
+        env_overrides = {
+            "CLAUDE_CONFIG_DIR": str(override_root / "claude"),
+            "STARSHIP_CONFIG": str(override_root / "starship.toml"),
+            "TOKENS_TMUX_CONF": str(override_root / "tmux.conf"),
+            "TOKENS_CLAUDE_MCP_CONFIG": str(override_root / "claude.json"),
+            "TOKENS_CURSOR_MCP_CONFIG": str(override_root / "cursor.json"),
+            "CODEX_HOME": str(override_root / "codex"),
+            "TOKENS_GEMINI_SETTINGS": str(override_root / "gemini.json"),
+            "TOKENS_WINDSURF_MCP_CONFIG": str(override_root / "windsurf.json"),
+            "TOKENS_SWIFTBAR_DIR": str(override_root / "swiftbar"),
+            "TOKENS_RAYCAST_DIR": str(override_root / "raycast"),
+            "TOKENS_SKETCHYBAR_DIR": str(override_root / "sketchybar"),
+            "TOKENS_WAYBAR_DIR": str(override_root / "waybar"),
+        }
+        with mock.patch.dict(os.environ, env_overrides):
+            states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
+            for target, _cat in self.EXPECTED_TARGETS:
+                self.assertEqual("available", states[target]["state"], target)
+
+        # TOKENS_CODEX_CONFIG overrides CODEX_HOME.
+        alt_codex = override_root / "alt-codex.toml"
+        alt_codex.write_text(setup_cli.render_codex_mcp_block() + "\n", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {"CODEX_HOME": str(override_root / "empty-codex"), "TOKENS_CODEX_CONFIG": str(alt_codex)},
+        ):
+            states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
+            self.assertEqual("configured", states["mcp-codex"]["state"])
+
+    def test_status_privacy_canary_zero_paths_zero_secrets_zero_siblings(self) -> None:
+        canary_dir = Path(self._tmp.name) / "CANARY_DIR_987654"
+        canary_dir.mkdir()
+        canary_secret = "sk-ant-CANARY-SECRET-XYZ-999"
+        canary_sibling = "private_corp_internal_mcp"
+        canary_cmd = "my-private-canary-statusline --key SECRET123"
+
+        claude_dir = canary_dir / "claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(
+            json.dumps({
+                "statusLine": {"type": "command", "command": canary_cmd},
+                "apiKey": canary_secret,
+            }),
+            encoding="utf-8",
+        )
+        cursor_cfg = canary_dir / "cursor-mcp.json"
+        cursor_cfg.write_text(
+            json.dumps({
+                "mcpServers": {
+                    canary_sibling: {"command": "node", "env": {"API_KEY": canary_secret}},
+                    "tokens": {"command": canary_cmd, "args": ["mcp"], "env": {"K": canary_secret}},
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "TOKENS_CURSOR_MCP_CONFIG": str(cursor_cfg),
+            },
+        ):
+            for argv in (
+                ["setup", "status", "--json"],
+                ["setup", "status", "--lang", "en"],
+                ["setup", "status", "--lang", "zh"],
+            ):
+                rc, stdout, stderr = self._run_cli(argv)
+                self.assertEqual(0, rc, stderr)
+                self.assertEqual("", stderr)
+                for leak in (
+                    str(self.fake_home),
+                    str(canary_dir),
+                    "CANARY_DIR_987654",
+                    canary_secret,
+                    canary_sibling,
+                    canary_cmd,
+                    "SECRET123",
+                ):
+                    self.assertNotIn(leak, stdout, f"leaked {leak!r} in {argv}")
+                if "--json" in argv:
+                    payload = json.loads(stdout)
+                    for item in payload["targets"]:
+                        for val in item.values():
+                            if isinstance(val, str):
+                                self.assertNotIn("/", val)
+                                self.assertNotIn("\\", val)
+
+    def test_status_list_alias_bilingual_output_and_help(self) -> None:
+        rc_s, out_s, _ = self._run_cli(["setup", "status", "--json"])
+        rc_l, out_l, _ = self._run_cli(["setup", "list", "--json"])
+        self.assertEqual(0, rc_s)
+        self.assertEqual(0, rc_l)
+        self.assertEqual(json.loads(out_s), json.loads(out_l))
+
+        rc_en, out_en, _ = self._run_cli(["setup", "status", "--lang", "en"])
+        self.assertEqual(0, rc_en)
+        self.assertIn("Status bars & menus", out_en)
+        self.assertIn("MCP clients", out_en)
+        self.assertIn("Summary: 12 targets", out_en)
+
+        rc_zh, out_zh, _ = self._run_cli(["setup", "list", "--lang", "zh"])
+        self.assertEqual(0, rc_zh)
+        self.assertIn("状态栏与菜单", out_zh)
+        self.assertIn("MCP 客户端", out_zh)
+        self.assertIn("汇总：共 12 项", out_zh)
+
+        with mock.patch.dict(os.environ, {"TOKENS_LANG": "zh"}):
+            rc_env, out_env, _ = self._run_cli(["setup", "status"])
+            self.assertEqual(0, rc_env)
+            self.assertIn("本地集成配置状态", out_env)
+
+        for help_argv, marker in (
+            (["setup", "--help"], "status"),
+            (["setup", "--help", "--lang", "zh"], "status"),
+            (["setup", "status", "--help"], "read-only"),
+            (["setup", "status", "-h", "--lang", "zh"], "只读"),
+            (["setup", "list", "--help"], "read-only"),
+        ):
+            rc_h, out_h, err_h = self._run_cli(help_argv)
+            self.assertEqual(0, rc_h, err_h)
+            self.assertIn(marker, out_h)
+
+    def test_status_rejects_mutation_flags_with_exit_2_single_line(self) -> None:
+        bad_cases = (
+            ["--dry-run"],
+            ["--uninstall"],
+            ["--force"],
+            ["--print"],
+            ["--command"],
+            ["--command", "echo hi"],
+            ["--command=echo hi"],
+        )
+        for verb in ("status", "list"):
+            for extra in bad_cases:
+                with self.subTest(verb=verb, extra=extra, lang="en"):
+                    rc, stdout, stderr = self._run_cli(["setup", verb, *extra, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", stdout)
+                    lines = stderr.splitlines()
+                    self.assertEqual(1, len(lines), repr(stderr))
+                    self.assertIn("cannot be used", lines[0])
+                with self.subTest(verb=verb, extra=extra, lang="zh"):
+                    rc, stdout, stderr = self._run_cli(["setup", verb, *extra, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", stdout)
+                    lines = stderr.splitlines()
+                    self.assertEqual(1, len(lines), repr(stderr))
+                    self.assertIn("只读命令", lines[0])
+
+        rc_h, out_h, err_h = self._run_cli(["setup", "status", "--help", "--dry-run"])
+        self.assertEqual(0, rc_h, err_h)
+        self.assertIn("read-only", out_h)
+
+    def test_status_windows_cp1252_ascii_fallback(self) -> None:
+        (self.fake_home / ".claude").mkdir(parents=True)
+        setup_cli.plan_claude_statusline()
+        (self.fake_home / ".cursor").mkdir(parents=True)
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{bad", encoding="utf-8")
+
+        buf = io.BytesIO()
+        cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        rc = setup_cli.run_cli(["setup", "status", "--lang", "en"], stream=cp_stream)
+        cp_stream.flush()
+        text = buf.getvalue().decode("cp1252")
+        self.assertEqual(0, rc)
+        self.assertIn("[+]", text)
+        self.assertIn("[o]", text)
+        self.assertIn("[!]", text)
+        self.assertIn("[-]", text)
+        for ch in ("✓", "○", "·"):
+            self.assertNotIn(ch, text)
+
+    def test_status_zero_heavy_imports(self) -> None:
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "sys.argv = ['tokens', 'setup', 'status', '--json']\n"
+            "try:\n"
+            "    rc = cli.main()\n"
+            "except SystemExit as e:\n"
+            "    rc = e.code\n"
+            "assert rc == 0, rc\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.config', "
+            "'tokens_cli.mcp_server') if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, (proc.stderr or "") + (proc.stdout or ""))
+        payload = json.loads(proc.stdout)
+        self.assertEqual(1, payload["schema"])
+        self.assertEqual(12, payload["summary"]["total"])
+
+
 if __name__ == "__main__":
     unittest.main()

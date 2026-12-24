@@ -50,6 +50,8 @@ COMMANDS: tuple[tuple[str, str], ...] = (
 # Nested sub-actions for commands with a second positional verb.
 SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "setup": (
+        ("status", "Show read-only status of all 12 setup integrations"),
+        ("list", "Alias for status"),
         ("claude-statusline", "Wire Claude Code statusLine to tokens line"),
         ("starship", "Configure managed tokens block in starship.toml"),
         ("tmux", "Configure managed tokens block in tmux.conf"),
