@@ -317,6 +317,61 @@ class WrappedFormatsAndCliTests(unittest.TestCase):
                     for forbidden in ("<script", "<image", "<foreignObject", "filter=", "linearGradient"):
                         self.assertNotIn(forbidden, svg)
 
+    def test_svg_skins_matrix_purity_distinctness_and_compat(self) -> None:
+        canary = "WRAPPED_SKIN_CANARY_77b42"
+        recs = [
+            _make_record(
+                ts="2026-12-23T21:00:00Z", day="2026-12-23",
+                source="claude", model="claude-sonnet-5.5",
+                inp=12000, out=3000, cache_read=40000,
+                extra={"cwd": f"/secret/{canary}", "project": canary, "session_id": canary},
+            ),
+            _make_record(
+                ts="2026-12-22T14:00:00Z", day="2026-12-22",
+                source="codex", model="gpt-5.3-codex",
+                inp=8000, out=2000, cache_read=15000,
+            ),
+        ]
+        for theme in ("dark", "light"):
+            rc_def, svg_def, err_def = _run_cli([
+                "wrapped", "--format", "svg", "--theme", theme, "--period", "week",
+            ], records=recs)
+            self.assertEqual(0, rc_def, err_def)
+
+            rendered: dict[str, str] = {}
+            for skin in wrapped_cli.VALID_SKINS:
+                rc, svg, err = _run_cli([
+                    "wrapped", "--format", "svg", "--theme", theme, "--skin", skin, "--period", "week",
+                ], records=recs)
+                self.assertEqual(0, rc, err)
+                root = ET.fromstring(svg)
+                self.assertEqual(f"{SVG_NS}svg", root.tag)
+                self.assertEqual("1200", root.attrib["width"])
+                self.assertEqual("630", root.attrib["height"])
+                urls = re.findall(r"https?://[^\s\"'<>]+", svg)
+                self.assertEqual(["http://www.w3.org/2000/svg"], urls)
+                for forbidden in (
+                    "<script", "<image", "<foreignObject", "filter=",
+                    "linearGradient", "radialGradient", "feGaussianBlur", "@import", canary,
+                ):
+                    self.assertNotIn(forbidden, svg)
+                if theme == "light":
+                    self.assertIsNone(
+                        re.search(r'fill\s*=\s*"#(?:fff|ffffff|white)"', svg, re.IGNORECASE)
+                    )
+                rendered[skin] = svg
+
+            self.assertEqual(svg_def, rendered["classic"])
+            self.assertEqual(4, len(set(rendered.values())))
+            self.assertIn('rx="32"', rendered["glass"])
+            self.assertIn('stroke-width="0.75"', rendered["glass"])
+            self.assertIn("M0 6.5H1200", rendered["titanium"])
+            self.assertIn('stroke-width="1.25"', rendered["titanium"])
+            self.assertNotIn('rx="32"', rendered["ink"])
+            self.assertNotIn("M0 6.5H1200", rendered["ink"])
+            self.assertNotIn('stroke-linecap="round"', rendered["ink"])
+            self.assertIn('rx="12"', rendered["ink"])
+
     def test_svg_escapes_xml_special_chars_and_md_escapes_cells(self) -> None:
         recs = [
             _make_record(
@@ -395,10 +450,12 @@ class WrappedFormatsAndCliTests(unittest.TestCase):
         self.assertIn("tokens wrapped", out_en)
         self.assertIn("--period", out_en)
         self.assertIn("--format", out_en)
+        self.assertIn("--skin", out_en)
         self.assertIn("Examples:", out_en)
 
         rc_zh, out_zh, err_zh = _run_cli(["wrapped", "--help", "--lang", "zh"])
         self.assertEqual(0, rc_zh, err_zh)
+        self.assertIn("--skin", out_zh)
         self.assertIn("示例", out_zh)
         self.assertNotIn("Examples:", out_zh)
 
@@ -406,6 +463,7 @@ class WrappedFormatsAndCliTests(unittest.TestCase):
             (["wrapped", "--period", "decade"], "error: ", "参数错误："),
             (["wrapped", "--format", "pdf"], "error: ", "参数错误："),
             (["wrapped", "--theme", "neon"], "error: ", "参数错误："),
+            (["wrapped", "--skin", "chrome"], "error: ", "参数错误："),
             (["wrapped", "--source", "unknown_cli"], "error: ", "参数错误："),
             (["wrapped", "--timezone", "Mars/Olympus"], "error: ", "参数错误："),
             (["wrapped", "--period"], "error: ", "参数错误："),
@@ -461,6 +519,7 @@ class WrappedFormatsAndCliTests(unittest.TestCase):
         self.assertEqual(".wrapped_cli", cli._LAZY_MODULES["wrapped_cli"])
         self.assertTrue(cli._is_wrapped_argv(["wrapped", "--demo"]))
         self.assertTrue(cli._is_wrapped_argv(["--format", "svg", "wrapped"]))
+        self.assertTrue(cli._is_wrapped_argv(["--skin", "glass", "wrapped"]))
         self.assertTrue(cli._is_wrapped_argv(["--period", "month", "wrapped"]))
 
         rc, out, err = _run_cli(["wrapped", "--demo", "--source", "claude", "--format", "json"])

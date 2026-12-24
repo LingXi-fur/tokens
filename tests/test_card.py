@@ -326,12 +326,14 @@ class CardTests(unittest.TestCase):
                 rc = cli.main(["card", "--help", "--lang", lang])
             self.assertEqual(rc, 0)
             text = buf.getvalue()
-            for flag in ("--since", "--until", "--source", "--output", "--theme", "--lang", "--demo", "--timezone"):
+            for flag in ("--since", "--until", "--source", "--output", "--theme", "--skin", "--lang", "--demo", "--timezone"):
                 self.assertIn(flag, text)
 
         for bad_argv in (
             ["card", "--theme", "neon"],
+            ["card", "--skin", "chrome"],
             ["day", "--theme", "dark"],
+            ["day", "--skin", "glass"],
             ["day", "--demo"],
         ):
             err = io.StringIO()
@@ -339,6 +341,7 @@ class CardTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     cli.main(bad_argv)
             self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(1, len(err.getvalue().strip().splitlines()))
 
     def test_demo_badge_shown_only_for_demo_cards_in_en_and_zh(self):
         fixed_now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
@@ -450,6 +453,87 @@ class CardTests(unittest.TestCase):
         self.assertEqual(sum(tool_pcts), 100)
         self.assertEqual(len(model_pcts), 4)
         self.assertLess(sum(model_pcts), 100)
+
+    def test_skins_matrix_purity_distinctness_and_compat(self):
+        canary = "CARD_SKIN_CANARY_55c91"
+        records = [
+            _record("2026-12-20", source="claude", model="claude-opus-5.5",
+                    session=canary, cwd=f"/secret/{canary}",
+                    extra={"project": canary, "title": canary}),
+            _record("2026-12-21", source="codex", model="gpt-5.3-codex", cache_read=200_000),
+        ]
+        for theme in ("dark", "light"):
+            default_svg = card.build_card(
+                records, since="2026-12-01", until="2026-12-22", theme=theme
+            )
+            classic_svg = card.build_card(
+                records, since="2026-12-01", until="2026-12-22", theme=theme, skin="classic"
+            )
+            self.assertEqual(default_svg, classic_svg)
+
+            rendered = {}
+            for skin in card.VALID_SKINS:
+                svg = card.build_card(
+                    records, since="2026-12-01", until="2026-12-22", theme=theme, skin=skin
+                )
+                root = ET.fromstring(svg)
+                self.assertEqual(root.attrib.get("width"), "1200")
+                self.assertEqual(root.attrib.get("height"), "630")
+                without_ns = _strip_svg_xmlns(svg)
+                for forbidden in (
+                    "http://", "https://", "@import", "linearGradient",
+                    "radialGradient", "feGaussianBlur", canary,
+                ):
+                    self.assertNotIn(forbidden, without_ns)
+                for forbidden_ci in ("<script", "<image", "<foreignobject", "<filter", "monospace"):
+                    self.assertNotIn(forbidden_ci, svg.lower())
+                if theme == "light":
+                    self.assertIsNone(
+                        re.search(r'fill\s*=\s*"#(?:fff|ffffff|white)"', svg, re.IGNORECASE)
+                    )
+                rendered[skin] = svg
+
+            # Every skin produces a visually distinct card.
+            self.assertEqual(len(set(rendered.values())), 4)
+            # Signature pure-vector surface details per skin.
+            self.assertIn('rx="32"', rendered["glass"])
+            self.assertIn('stroke-width="0.75"', rendered["glass"])
+            self.assertIn('stroke-linecap="round"', rendered["glass"])
+            self.assertIn("M0 6.5H1200", rendered["titanium"])
+            self.assertIn('stroke-width="1.25"', rendered["titanium"])
+            self.assertNotIn('rx="32"', rendered["ink"])
+            self.assertNotIn("M0 6.5H1200", rendered["ink"])
+            self.assertNotIn('stroke-linecap="round"', rendered["ink"])
+            self.assertIn('rx="14"', rendered["ink"])
+
+    def test_cli_skin_flag_and_localized_errors(self):
+        fixed_now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        with mock.patch("tokens_cli.card.datetime") as card_dt:
+            card_dt.now.return_value = fixed_now
+            out_classic = io.StringIO()
+            out_glass = io.StringIO()
+            with redirect_stdout(out_classic):
+                rc1 = cli.main(["card", "--demo", "--output", "-", "--timezone", "UTC", "--skin", "classic"])
+            with redirect_stdout(out_glass):
+                rc2 = cli.main(["card", "--demo", "--output", "-", "--timezone", "UTC", "--skin", "glass"])
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertNotEqual(out_classic.getvalue(), out_glass.getvalue())
+        ET.fromstring(out_glass.getvalue())
+
+        for argv, expected in (
+            (["card", "--skin", "chrome", "--lang", "en"], "error: invalid value for --skin"),
+            (["card", "--skin", "chrome", "--lang", "zh"], "参数错误：--skin 的值"),
+            (["day", "--skin", "glass", "--lang", "en"], "error: --skin requires card or wrapped mode"),
+            (["day", "--skin", "glass", "--lang", "zh"], "参数错误：--skin 只能用于 card 或 wrapped 模式"),
+        ):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
+            lines = err.getvalue().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn(expected, lines[0])
 
 
 if __name__ == "__main__":

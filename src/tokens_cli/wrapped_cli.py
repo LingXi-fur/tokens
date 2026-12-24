@@ -35,6 +35,7 @@ WRAPPED_SCHEMA = 1
 VALID_PERIODS = ("week", "month", "year", "all")
 VALID_FORMATS = ("term", "md", "svg", "json")
 VALID_THEMES = ("dark", "light")
+VALID_SKINS = ("classic", "glass", "titanium", "ink")
 TOP_MODELS_LIMIT = 5
 SVG_MAX_SOURCES = 5
 SVG_WIDTH = 1200
@@ -44,7 +45,7 @@ DEMO_SEED = 0x2026149
 _MILLION = Decimal(1_000_000)
 
 _VALUE_FLAGS = frozenset({
-    "--period", "--format", "--theme", "--source", "--output", "--lang", "--timezone",
+    "--period", "--format", "--theme", "--skin", "--source", "--output", "--lang", "--timezone",
 })
 
 _FONT_STACK = (
@@ -138,6 +139,302 @@ _THEMES = {
     },
 }
 
+# Skin palettes layered on top of _THEMES[theme] for non-classic SVG skins.
+# Pure crisp vector geometry only: zero gradients, zero blur filters, zero URLs.
+_SKINS: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "glass": {
+        "dark": {
+            "canvas": "#06080D",
+            "tray": ("#101520", "0.52", "#FFFFFF", "0.075", "0.18"),
+            "card": "#141923",
+            "card_fill_opacity": "0.86",
+            "card_rx": 22,
+            "tile": "#222836",
+            "tile_fill_opacity": "0.72",
+            "tile_border_opacity": "0.10",
+            "border_color": "#FFFFFF",
+            "border_opacity": "0.14",
+            "border_width": "1",
+            "inner_bevel_color": "#FFFFFF",
+            "inner_bevel_opacity": "0.065",
+            "rim_color": "#F5F8FF",
+            "rim_opacity": "0.34",
+            "rim_sub_opacity": "0.11",
+            "pill": "#1E2430",
+            "pill_fill_opacity": "0.82",
+            "pill_border_opacity": "0.14",
+            "pill_rim_opacity": "0.26",
+            "track": "#FFFFFF",
+            "track_fill_opacity": "0.09",
+            "hairline": "#FFFFFF",
+            "hairline_opacity": "0.10",
+            "text_primary": "#F5F6FA",
+            "text_secondary": "#A1A7B5",
+            "text_tertiary": "#737A88",
+            "text_on_accent": "#F5F7FC",
+            "accent": "#2997FF",
+            "accent_bg_opacity": "0.15",
+            "accent_border_opacity": "0.32",
+            "demo": "#FFB340",
+            "demo_bg_opacity": "0.16",
+            "demo_border_opacity": "0.38",
+            "savings": "#32D74B",
+            "savings_bg_opacity": "0.14",
+            "savings_border_opacity": "0.30",
+            "spark_bar_opacity": "0.44",
+            "spark_peak_opacity": "0.96",
+            "spark_zero": "#282E3B",
+            "series": ("#2997FF", "#32D74B", "#FFB340", "#64D2FF", "#98A0AD"),
+            "grain": None,
+            "mark_rim_opacity": "0.40",
+        },
+        "light": {
+            "canvas": "#E2E7EF",
+            "tray": ("#EFF3F8", "0.62", "#1D2433", "0.07", "0.85"),
+            "card": "#F8FAFD",
+            "card_fill_opacity": "0.86",
+            "card_rx": 22,
+            "tile": "#EDF1F7",
+            "tile_fill_opacity": "0.82",
+            "tile_border_opacity": "0.08",
+            "border_color": "#1D2433",
+            "border_opacity": "0.10",
+            "border_width": "1",
+            "inner_bevel_color": "#FCFDFE",
+            "inner_bevel_opacity": "0.86",
+            "rim_color": "#FCFDFE",
+            "rim_opacity": "0.96",
+            "rim_sub_opacity": "0.42",
+            "pill": "#F1F4F9",
+            "pill_fill_opacity": "0.84",
+            "pill_border_opacity": "0.10",
+            "pill_rim_opacity": "0.84",
+            "track": "#1D2433",
+            "track_fill_opacity": "0.08",
+            "hairline": "#1D2433",
+            "hairline_opacity": "0.10",
+            "text_primary": "#16191F",
+            "text_secondary": "#565F70",
+            "text_tertiary": "#717B8C",
+            "text_on_accent": "#F7F9FC",
+            "accent": "#0066CC",
+            "accent_bg_opacity": "0.11",
+            "accent_border_opacity": "0.26",
+            "demo": "#B25000",
+            "demo_bg_opacity": "0.12",
+            "demo_border_opacity": "0.30",
+            "savings": "#1A7F37",
+            "savings_bg_opacity": "0.10",
+            "savings_border_opacity": "0.26",
+            "spark_bar_opacity": "0.40",
+            "spark_peak_opacity": "0.94",
+            "spark_zero": "#CED5DF",
+            "series": ("#0066CC", "#1A7F37", "#B25000", "#0A7EA4", "#6E7787"),
+            "grain": None,
+            "mark_rim_opacity": "0.44",
+        },
+    },
+    "titanium": {
+        "dark": {
+            "canvas": "#151619",
+            "tray": None,
+            "card": "#1F2024",
+            "card_fill_opacity": "0.96",
+            "card_rx": 22,
+            "tile": "#292A30",
+            "tile_fill_opacity": "0.92",
+            "tile_border_opacity": "0.11",
+            "border_color": "#D8D3C8",
+            "border_opacity": "0.19",
+            "border_width": "1.25",
+            "inner_bevel_color": "#EDE9E0",
+            "inner_bevel_opacity": "0.06",
+            "rim_color": "#F2EEE6",
+            "rim_opacity": "0.30",
+            "rim_sub_opacity": "0.09",
+            "pill": "#2A2B30",
+            "pill_fill_opacity": "0.95",
+            "pill_border_opacity": "0.16",
+            "pill_rim_opacity": "0.22",
+            "track": "#323339",
+            "track_fill_opacity": "1",
+            "hairline": "#E8E4DA",
+            "hairline_opacity": "0.10",
+            "text_primary": "#F2EFE9",
+            "text_secondary": "#A6A29A",
+            "text_tertiary": "#78746C",
+            "text_on_accent": "#17181B",
+            "accent": "#D6CEC0",
+            "accent_bg_opacity": "0.14",
+            "accent_border_opacity": "0.30",
+            "demo": "#D99B52",
+            "demo_bg_opacity": "0.15",
+            "demo_border_opacity": "0.36",
+            "savings": "#63C784",
+            "savings_bg_opacity": "0.13",
+            "savings_border_opacity": "0.28",
+            "spark_bar_opacity": "0.38",
+            "spark_peak_opacity": "0.95",
+            "spark_zero": "#323339",
+            "series": ("#D6CEC0", "#63C784", "#D99B52", "#9DA4B0", "#76726B"),
+            "grain": ("#EDEAE3", "0.026", 8),
+            "mark_rim_opacity": "0.34",
+        },
+        "light": {
+            "canvas": "#DEDCD7",
+            "tray": None,
+            "card": "#F1F0EC",
+            "card_fill_opacity": "0.96",
+            "card_rx": 22,
+            "tile": "#E6E4DF",
+            "tile_fill_opacity": "0.96",
+            "tile_border_opacity": "0.10",
+            "border_color": "#23211E",
+            "border_opacity": "0.15",
+            "border_width": "1.25",
+            "inner_bevel_color": "#FCFAF6",
+            "inner_bevel_opacity": "0.52",
+            "rim_color": "#FCFAF6",
+            "rim_opacity": "0.92",
+            "rim_sub_opacity": "0.30",
+            "pill": "#E5E3DD",
+            "pill_fill_opacity": "0.95",
+            "pill_border_opacity": "0.14",
+            "pill_rim_opacity": "0.68",
+            "track": "#D4D1CA",
+            "track_fill_opacity": "1",
+            "hairline": "#23211E",
+            "hairline_opacity": "0.11",
+            "text_primary": "#1E1D1A",
+            "text_secondary": "#5C5953",
+            "text_tertiary": "#77736B",
+            "text_on_accent": "#F5F3EF",
+            "accent": "#4A4741",
+            "accent_bg_opacity": "0.10",
+            "accent_border_opacity": "0.24",
+            "demo": "#9A5A12",
+            "demo_bg_opacity": "0.12",
+            "demo_border_opacity": "0.30",
+            "savings": "#246B3E",
+            "savings_bg_opacity": "0.10",
+            "savings_border_opacity": "0.24",
+            "spark_bar_opacity": "0.34",
+            "spark_peak_opacity": "0.92",
+            "spark_zero": "#CECBC3",
+            "series": ("#4A4741", "#246B3E", "#9A5A12", "#4B6073", "#85817A"),
+            "grain": ("#1C1B18", "0.028", 8),
+            "mark_rim_opacity": "0.32",
+        },
+    },
+    "ink": {
+        "dark": {
+            "canvas": "#0A0A0B",
+            "tray": None,
+            "card": "#111113",
+            "card_fill_opacity": "1",
+            "card_rx": 12,
+            "tile": "#18181B",
+            "tile_fill_opacity": "1",
+            "tile_border_opacity": "0.14",
+            "border_color": "#F4F3EF",
+            "border_opacity": "0.22",
+            "border_width": "1.25",
+            "inner_bevel_color": None,
+            "inner_bevel_opacity": "0",
+            "rim_color": None,
+            "rim_opacity": "0",
+            "rim_sub_opacity": "0",
+            "pill": "#161618",
+            "pill_fill_opacity": "1",
+            "pill_border_opacity": "0.20",
+            "pill_rim_opacity": "0",
+            "track": "#242428",
+            "track_fill_opacity": "1",
+            "hairline": "#F4F3EF",
+            "hairline_opacity": "0.16",
+            "text_primary": "#F4F3EF",
+            "text_secondary": "#A0A0A4",
+            "text_tertiary": "#717176",
+            "text_on_accent": "#0E0E10",
+            "accent": "#F4F3EF",
+            "accent_bg_opacity": "0.12",
+            "accent_border_opacity": "0.28",
+            "demo": "#FF9F0A",
+            "demo_bg_opacity": "0.14",
+            "demo_border_opacity": "0.36",
+            "savings": "#30D158",
+            "savings_bg_opacity": "0.12",
+            "savings_border_opacity": "0.28",
+            "spark_bar_opacity": "0.34",
+            "spark_peak_opacity": "0.96",
+            "spark_zero": "#242428",
+            "series": ("#F4F3EF", "#A5A5AA", "#7B7B80", "#57575D", "#3C3C42"),
+            "grain": None,
+            "mark_rim_opacity": "0",
+        },
+        "light": {
+            "canvas": "#F3F2EE",
+            "tray": None,
+            "card": "#FAF9F6",
+            "card_fill_opacity": "1",
+            "card_rx": 12,
+            "tile": "#EFECE6",
+            "tile_fill_opacity": "1",
+            "tile_border_opacity": "0.12",
+            "border_color": "#18181A",
+            "border_opacity": "0.20",
+            "border_width": "1.25",
+            "inner_bevel_color": None,
+            "inner_bevel_opacity": "0",
+            "rim_color": None,
+            "rim_opacity": "0",
+            "rim_sub_opacity": "0",
+            "pill": "#ECEAE4",
+            "pill_fill_opacity": "1",
+            "pill_border_opacity": "0.18",
+            "pill_rim_opacity": "0",
+            "track": "#DDDAD2",
+            "track_fill_opacity": "1",
+            "hairline": "#18181A",
+            "hairline_opacity": "0.14",
+            "text_primary": "#141416",
+            "text_secondary": "#545458",
+            "text_tertiary": "#747478",
+            "text_on_accent": "#FAF9F6",
+            "accent": "#141416",
+            "accent_bg_opacity": "0.08",
+            "accent_border_opacity": "0.24",
+            "demo": "#B25000",
+            "demo_bg_opacity": "0.10",
+            "demo_border_opacity": "0.28",
+            "savings": "#1D7E36",
+            "savings_bg_opacity": "0.09",
+            "savings_border_opacity": "0.24",
+            "spark_bar_opacity": "0.28",
+            "spark_peak_opacity": "0.94",
+            "spark_zero": "#D8D5CD",
+            "series": ("#141416", "#545458", "#7A7A80", "#A2A2A8", "#C4C4C8"),
+            "grain": None,
+            "mark_rim_opacity": "0",
+        },
+    },
+}
+
+
+def _resolve_svg_palette(theme: str, skin: str) -> Tuple[Dict[str, Any], str]:
+    theme_key = "light" if theme == "light" else "dark"
+    skin_key = skin if skin in VALID_SKINS else "classic"
+    if skin_key == "classic":
+        return _THEMES[theme_key], "classic"
+    palette = dict(_THEMES[theme_key])
+    palette.update(_SKINS[skin_key][theme_key])
+    return palette, skin_key
+
+
+def _brushed_grain_path(width: int, height: int, step: int) -> str:
+    return " ".join(f"M0 {y}.5H{width}" for y in range(6, height, step))
+
+
 _PERIOD_TITLES = {
     "en": {
         "week": "Week in Review",
@@ -217,6 +514,7 @@ _TEXT = {
         "err_invalid_period": "invalid value for --period: {value}; choose from week, month, year, all",
         "err_invalid_format": "invalid value for --format: {value}; choose from term, md, svg, json",
         "err_invalid_theme": "invalid value for --theme: {value}; choose from dark, light",
+        "err_invalid_skin": "invalid value for --skin: {value}; choose from classic, glass, titanium, ink",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
         "err_invalid_tz": "invalid value for --timezone: {value}; expected an IANA zone name such as Europe/Berlin",
@@ -227,6 +525,7 @@ _TEXT = {
         "help_period": "review window: week, month, year (default), or all",
         "help_format": "output format: term (default), md, svg, or json",
         "help_theme": "SVG theme: dark (default) or light",
+        "help_skin": "SVG surface finish: classic (default), glass, titanium, or ink",
         "help_source": "limit to a tool source (repeatable)",
         "help_demo": "use deterministic synthetic data without reading local AI CLI logs",
         "help_anonymize": "pseudonymize model names in top_models for public sharing",
@@ -237,7 +536,7 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens wrapped\n"
-            "  tokens wrapped --demo --format svg --theme light --output wrapped.svg\n"
+            "  tokens wrapped --demo --format svg --theme light --skin glass --output wrapped.svg\n"
             "  tokens wrapped --period month --format md --anonymize\n"
             "  tokens wrapped --period year --format json --lang zh"
         ),
@@ -305,6 +604,7 @@ _TEXT = {
         "err_invalid_period": "--period 的值 {value} 无效；可选值：week、month、year、all",
         "err_invalid_format": "--format 的值 {value} 无效；可选值：term、md、svg、json",
         "err_invalid_theme": "--theme 的值 {value} 无效；可选值：dark、light",
+        "err_invalid_skin": "--skin 的值 {value} 无效；可选值：classic、glass、titanium、ink",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
         "err_invalid_tz": "--timezone 的值 {value} 无效；应为 IANA 时区名称，例如 Europe/Berlin",
@@ -315,6 +615,7 @@ _TEXT = {
         "help_period": "回顾周期：week、month、year（默认）或 all",
         "help_format": "输出格式：term（默认）、md、svg 或 json",
         "help_theme": "SVG 主题：dark（默认）或 light",
+        "help_skin": "SVG 材质皮肤：classic（默认）、glass、titanium 或 ink",
         "help_source": "仅统计指定工具来源（可重复）",
         "help_demo": "使用确定性合成演示数据，不读取本机 AI CLI 日志",
         "help_anonymize": "对 top_models 中的模型名进行假名化，便于公开分享",
@@ -325,7 +626,7 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens wrapped\n"
-            "  tokens wrapped --demo --format svg --theme light --output wrapped.svg\n"
+            "  tokens wrapped --demo --format svg --theme light --skin glass --output wrapped.svg\n"
             "  tokens wrapped --period month --format md --anonymize\n"
             "  tokens wrapped --period year --format json --lang zh"
         ),
@@ -1177,10 +1478,17 @@ def _collapse_svg_sources(sources: Sequence[Dict[str, Any]], other_label: str) -
     return head
 
 
-def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en") -> str:
+def format_svg(
+    report: Dict[str, Any],
+    *,
+    theme: str = "dark",
+    lang: str = "en",
+    skin: str = "classic",
+) -> str:
     """Render a crisp 1200x630 Apple-style Bento SVG card (stdlib only, zero external URLs)."""
     lang = "zh" if lang == "zh" else "en"
-    palette = _THEMES["light" if theme == "light" else "dark"]
+    palette, skin_key = _resolve_svg_palette(theme, skin)
+    is_styled = skin_key != "classic"
     is_demo = bool(report.get("demo"))
     is_empty = report["requests"] == 0
     has_pricing = report["total_tokens"] > report["unpriced_tokens"]
@@ -1198,8 +1506,33 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
         f'<rect width="{SVG_WIDTH}" height="{SVG_HEIGHT}" fill="{palette["canvas"]}"/>',
     ]
 
+    if is_styled:
+        if palette.get("grain"):
+            grain_color, grain_op, grain_step = palette["grain"]
+            parts.append(
+                f'<path d="{_brushed_grain_path(SVG_WIDTH, SVG_HEIGHT, grain_step)}" '
+                f'fill="none" stroke="{grain_color}" stroke-opacity="{grain_op}" stroke-width="1"/>'
+            )
+        if palette.get("tray"):
+            t_fill, t_fill_op, t_stroke, t_stroke_op, t_rim_op = palette["tray"]
+            parts.append(
+                f'<rect x="20" y="16" width="{SVG_WIDTH - 40}" height="{SVG_HEIGHT - 32}" rx="32" '
+                f'fill="{t_fill}" fill-opacity="{t_fill_op}" '
+                f'stroke="{t_stroke}" stroke-opacity="{t_stroke_op}" stroke-width="1"/>'
+            )
+            parts.append(
+                f'<line x1="52" y1="16.8" x2="{SVG_WIDTH - 52}" y2="16.8" '
+                f'stroke="{palette["rim_color"]}" stroke-opacity="{t_rim_op}" '
+                f'stroke-width="1" stroke-linecap="round"/>'
+            )
+
     # Header bar
     parts.append(f'<rect x="48" y="34" width="40" height="40" rx="11" fill="{palette["accent"]}"/>')
+    if is_styled and palette.get("mark_rim_opacity") != "0":
+        parts.append(
+            f'<line x1="59" y1="34.8" x2="77" y2="34.8" stroke="#FCFDFE" '
+            f'stroke-opacity="{palette["mark_rim_opacity"]}" stroke-width="1" stroke-linecap="round"/>'
+        )
     parts.append(
         f'<text x="68" y="60" text-anchor="middle" class="t" font-size="18" '
         f'font-weight="700" fill="{palette["text_on_accent"]}">Tk</text>'
@@ -1237,22 +1570,58 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
         anon_w = max(92, min(140, int(_visual_px(anon_text, 11.5) + 26)))
         anon_x = right_edge - anon_w
         if anon_x > 340:
-            parts.append(
-                f'<rect x="{anon_x}" y="38" width="{anon_w}" height="32" rx="16" '
-                f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
-                f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
-            )
+            if is_styled:
+                pill_fill_attr = (
+                    f'fill="{palette["pill"]}" fill-opacity="{palette["pill_fill_opacity"]}"'
+                    if palette["pill_fill_opacity"] != "1"
+                    else f'fill="{palette["pill"]}"'
+                )
+                parts.append(
+                    f'<rect x="{anon_x}" y="38" width="{anon_w}" height="32" rx="16" '
+                    f'{pill_fill_attr} stroke="{palette["border_color"]}" '
+                    f'stroke-opacity="{palette["pill_border_opacity"]}" stroke-width="1"/>'
+                )
+                if palette.get("rim_color") and palette.get("pill_rim_opacity") != "0":
+                    parts.append(
+                        f'<line x1="{anon_x + 16}" y1="38.8" x2="{anon_x + anon_w - 16}" y2="38.8" '
+                        f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["pill_rim_opacity"]}" '
+                        f'stroke-width="0.9" stroke-linecap="round"/>'
+                    )
+            else:
+                parts.append(
+                    f'<rect x="{anon_x}" y="38" width="{anon_w}" height="32" rx="16" '
+                    f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
+                    f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+                )
             parts.append(
                 f'<text x="{anon_x + anon_w / 2:.1f}" y="58.5" text-anchor="middle" '
                 f'class="t" font-size="11.5" font-weight="600" '
                 f'fill="{palette["text_secondary"]}">{_esc(anon_text)}</text>'
             )
 
-    parts.append(
-        f'<rect x="{pill_x}" y="38" width="{pill_w}" height="32" rx="16" '
-        f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
-        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
-    )
+    if is_styled:
+        pill_fill_attr = (
+            f'fill="{palette["pill"]}" fill-opacity="{palette["pill_fill_opacity"]}"'
+            if palette["pill_fill_opacity"] != "1"
+            else f'fill="{palette["pill"]}"'
+        )
+        parts.append(
+            f'<rect x="{pill_x}" y="38" width="{pill_w}" height="32" rx="16" '
+            f'{pill_fill_attr} stroke="{palette["border_color"]}" '
+            f'stroke-opacity="{palette["pill_border_opacity"]}" stroke-width="1"/>'
+        )
+        if palette.get("rim_color") and palette.get("pill_rim_opacity") != "0":
+            parts.append(
+                f'<line x1="{pill_x + 16}" y1="38.8" x2="{pill_x + pill_w - 16}" y2="38.8" '
+                f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["pill_rim_opacity"]}" '
+                f'stroke-width="0.9" stroke-linecap="round"/>'
+            )
+    else:
+        parts.append(
+            f'<rect x="{pill_x}" y="38" width="{pill_w}" height="32" rx="16" '
+            f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
+            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        )
     parts.append(
         f'<text x="{pill_x + pill_w / 2:.1f}" y="58.5" text-anchor="middle" '
         f'class="t num" font-size="12.5" font-weight="500" '
@@ -1261,11 +1630,45 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
 
     # Bento Card Shells (4 crisp rounded cards)
     def _card(x: int, y: int, w: int, h: int) -> None:
-        parts.append(
-            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="22" '
-            f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
-            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        if not is_styled:
+            parts.append(
+                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="22" '
+                f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
+                f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+            )
+            return
+        card_rx = palette["card_rx"]
+        card_fill_attr = (
+            f'fill="{palette["card"]}" fill-opacity="{palette["card_fill_opacity"]}"'
+            if palette["card_fill_opacity"] != "1"
+            else f'fill="{palette["card"]}"'
         )
+        parts.append(
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{card_rx}" '
+            f'{card_fill_attr} stroke="{palette["border_color"]}" '
+            f'stroke-opacity="{palette["border_opacity"]}" '
+            f'stroke-width="{palette["border_width"]}"/>'
+        )
+        if palette.get("inner_bevel_color"):
+            parts.append(
+                f'<rect x="{x + 1}" y="{y + 1}" width="{w - 2}" height="{h - 2}" '
+                f'rx="{card_rx - 1}" fill="none" stroke="{palette["inner_bevel_color"]}" '
+                f'stroke-opacity="{palette["inner_bevel_opacity"]}" stroke-width="1"/>'
+            )
+        if palette.get("rim_color"):
+            parts.append(
+                f'<line x1="{x + card_rx}" y1="{y + 0.8:.1f}" '
+                f'x2="{x + w - card_rx}" y2="{y + 0.8:.1f}" '
+                f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["rim_opacity"]}" '
+                f'stroke-width="1" stroke-linecap="round"/>'
+            )
+            if palette.get("rim_sub_opacity") and palette["rim_sub_opacity"] != "0":
+                parts.append(
+                    f'<line x1="{x + card_rx + 12}" y1="{y + 1.9:.1f}" '
+                    f'x2="{x + w - card_rx - 12}" y2="{y + 1.9:.1f}" '
+                    f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["rim_sub_opacity"]}" '
+                    f'stroke-width="0.75" stroke-linecap="round"/>'
+                )
 
     _card(48, 102, 552, 248)   # Hero
     _card(620, 102, 532, 248)  # Rhythm & sparkline
@@ -1366,7 +1769,20 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
     )
     for idx, (s_label, s_val) in enumerate(stats):
         tx = 648 + idx * 163
-        parts.append(f'<rect x="{tx}" y="152" width="150" height="62" rx="12" fill="{palette["tile"]}"/>')
+        if is_styled:
+            tile_fill_attr = (
+                f'fill="{palette["tile"]}" fill-opacity="{palette["tile_fill_opacity"]}"'
+                if palette.get("tile_fill_opacity", "1") != "1"
+                else f'fill="{palette["tile"]}"'
+            )
+            tile_rx = 8 if skin_key == "ink" else 12
+            parts.append(
+                f'<rect x="{tx}" y="152" width="150" height="62" rx="{tile_rx}" '
+                f'{tile_fill_attr} stroke="{palette["border_color"]}" '
+                f'stroke-opacity="{palette["tile_border_opacity"]}" stroke-width="1"/>'
+            )
+        else:
+            parts.append(f'<rect x="{tx}" y="152" width="150" height="62" rx="12" fill="{palette["tile"]}"/>')
         parts.append(
             f'<text x="{tx + 14}" y="174" class="t" font-size="11.5" font-weight="500" '
             f'fill="{palette["text_secondary"]}">{_esc(s_label)}</text>'
@@ -1436,9 +1852,14 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
     )
     shown_sources = _collapse_svg_sources(report["top_sources"], _t(lang, "other"))
     seg_x, seg_y, seg_w, seg_h = 76, 412, 496, 14
+    track_fill_attr = (
+        f'fill="{palette["track"]}" fill-opacity="{palette["track_fill_opacity"]}"'
+        if is_styled and palette.get("track_fill_opacity", "1") != "1"
+        else f'fill="{palette["track"]}"'
+    )
     if not shown_sources or is_empty:
         parts.append(
-            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" rx="7" fill="{palette["track"]}"/>'
+            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" rx="7" {track_fill_attr}/>'
         )
         parts.append(
             f'<text x="324" y="492" text-anchor="middle" class="t" font-size="14" '
@@ -1450,7 +1871,7 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
             f'width="{seg_w}" height="{seg_h}" rx="7"/></clipPath></defs>'
         )
         parts.append(
-            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" rx="7" fill="{palette["track"]}"/>'
+            f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" rx="7" {track_fill_attr}/>'
         )
         parts.append('<g clip-path="url(#wrapped-seg-clip)">')
         seg_gap = 2.0
@@ -1517,7 +1938,7 @@ def format_svg(report: Dict[str, Any], *, theme: str = "dark", lang: str = "en")
                 f'<text x="1124" y="{ry}" text-anchor="end" class="t num" font-size="12" '
                 f'font-weight="500" fill="{palette["text_secondary"]}">{_esc(right_lbl)}</text>'
             )
-            parts.append(f'<rect x="648" y="{ry + 6}" width="476" height="4.5" rx="2.25" fill="{palette["track"]}"/>')
+            parts.append(f'<rect x="648" y="{ry + 6}" width="476" height="4.5" rx="2.25" {track_fill_attr}/>')
             bar_w = max(5.0, 476.0 * (row["token_share_pct"] / max_pct))
             parts.append(f'<rect x="648" y="{ry + 6}" width="{bar_w:.1f}" height="4.5" rx="2.25" fill="{color}"/>')
 
@@ -1596,6 +2017,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--period", choices=VALID_PERIODS, default="year", help=_t(lang, "help_period"))
     parser.add_argument("--format", choices=VALID_FORMATS, default="term", help=_t(lang, "help_format"))
     parser.add_argument("--theme", choices=VALID_THEMES, default="dark", help=_t(lang, "help_theme"))
+    parser.add_argument("--skin", choices=VALID_SKINS, default="classic", help=_t(lang, "help_skin"))
     parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--anonymize", action="store_true", help=_t(lang, "help_anonymize"))
@@ -1645,6 +2067,7 @@ def _parse_argv(
         "period": "year",
         "format": "term",
         "theme": "dark",
+        "skin": "classic",
         "sources": [],
         "demo": False,
         "anonymize": False,
@@ -1691,6 +2114,10 @@ def _parse_argv(
             if value not in VALID_THEMES:
                 return None, _fail(lang, "err_invalid_theme", value=repr(value))
             opts["theme"] = value
+        elif flag == "--skin":
+            if value not in VALID_SKINS:
+                return None, _fail(lang, "err_invalid_skin", value=repr(value))
+            opts["skin"] = value
         elif flag == "--source":
             if value != "auto" and value not in valid_sources:
                 choices = ", ".join(sorted(valid_sources) + ["auto"])
@@ -1775,7 +2202,7 @@ def run_cli(
     elif fmt == "md":
         rendered = format_markdown(report, lang=opts["lang"]) + "\n"
     elif fmt == "svg":
-        rendered = format_svg(report, theme=opts["theme"], lang=opts["lang"])
+        rendered = format_svg(report, theme=opts["theme"], lang=opts["lang"], skin=opts["skin"])
     else:
         unicode_ok = True if writing_file else _stream_supports_unicode(sys.stdout)
         rendered = format_terminal(report, lang=opts["lang"], unicode_ok=unicode_ok) + "\n"

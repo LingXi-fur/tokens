@@ -50,6 +50,8 @@ COMMANDS: tuple[tuple[str, str], ...] = (
 # Nested sub-actions for commands with a second positional verb.
 SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "setup": (
+        ("status", "Show read-only status of all 12 setup integrations"),
+        ("list", "Alias for status"),
         ("claude-statusline", "Wire Claude Code statusLine to tokens line"),
         ("starship", "Configure managed tokens block in starship.toml"),
         ("tmux", "Configure managed tokens block in tmux.conf"),
@@ -126,6 +128,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--jsonl": ("Write JSON Lines", False, None),
     "--no-bom": ("Omit UTF-8 BOM in CSV output", False, None),
     "--theme": ("Visual theme (dark or light)", True, "theme"),
+    "--skin": ("SVG surface skin (classic, glass, titanium, or ink)", True, "skin"),
     "--demo": ("Use synthetic demo data without reading logs", False, None),
     "--format": ("Output format or line template", True, "format"),
     "--stdin-session": ("Read Claude Code statusLine JSON from stdin", False, None),
@@ -167,6 +170,7 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "source": SOURCES,
     "kind": ("daily", "cost", "sessions"),
     "theme": ("dark", "light"),
+    "skin": ("classic", "glass", "titanium", "ink"),
     "format": ("term", "md", "svg", "json"),
     "period": ("day", "week", "month", "year", "all"),
     "metric": ("tokens", "cost", "cache", "streak"),
@@ -250,14 +254,14 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--since", "--until", "--source", "--anonymize", "--output",
         "--kind", "--format", "--csv", "--jsonl", "--no-bom", "--timezone", "--lang", "--no-cache", "--help",
     ),
-    "card": ("--since", "--until", "--source", "--output", "--theme", "--lang", "--demo", "--timezone", "--no-cache", "--help"),
+    "card": ("--since", "--until", "--source", "--output", "--theme", "--skin", "--lang", "--demo", "--timezone", "--no-cache", "--help"),
     "diff": ("--period", "--source", "--markdown", "--json", "--anonymize", "--lang", "--timezone", "--no-cache", "--help"),
     "badge": (
         "--metric", "--period", "--style", "--theme", "--label", "--source",
         "--demo", "--output", "--json", "--lang", "--timezone", "--no-cache", "--help",
     ),
     "wrapped": (
-        "--period", "--format", "--theme", "--source", "--demo",
+        "--period", "--format", "--theme", "--skin", "--source", "--demo",
         "--anonymize", "--output", "--lang", "--timezone", "--no-cache", "--help",
     ),
     "completion": ("--lang", "--help"),
@@ -378,6 +382,7 @@ def generate_bash() -> str:
     lang_list = " ".join(DEFAULT_CHOICES["lang"])
     kind_list = " ".join(DEFAULT_CHOICES["kind"])
     theme_list = " ".join(DEFAULT_CHOICES["theme"])
+    skin_list = " ".join(DEFAULT_CHOICES["skin"])
     format_list = " ".join(DEFAULT_CHOICES["format"])
     budget_format_list = " ".join(COMMAND_FLAG_CHOICES["budget"]["format"])
     fail_on_list = " ".join(DEFAULT_CHOICES["fail_on"])
@@ -482,6 +487,10 @@ _tokens_completions() {{
             else
                 COMPREPLY=( $(compgen -W "{theme_list}" -- "$cur") )
             fi
+            return
+            ;;
+        --skin)
+            COMPREPLY=( $(compgen -W "{skin_list}" -- "$cur") )
             return
             ;;
         --kind)

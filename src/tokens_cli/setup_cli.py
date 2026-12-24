@@ -13,9 +13,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 
 from . import lang as lang_module
 
@@ -36,6 +38,17 @@ TARGET_SWIFTBAR = "swiftbar"
 TARGET_RAYCAST = "raycast"
 TARGET_SKETCHYBAR = "sketchybar"
 TARGET_WAYBAR = "waybar"
+TARGET_STATUS = "status"
+TARGET_LIST = "list"
+
+STATUS_SCHEMA_VERSION = 1
+STATUS_STATE_CONFIGURED = "configured"
+STATUS_STATE_AVAILABLE = "available"
+STATUS_STATE_CONFLICT = "conflict"
+STATUS_STATE_NOT_DETECTED = "not_detected"
+STATUS_CATEGORY_STATUSBAR = "statusbar"
+STATUS_CATEGORY_MCP = "mcp"
+_STATUS_FORBIDDEN_FLAGS = ("--dry-run", "--uninstall", "--force", "--print", "--command")
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
@@ -237,6 +250,26 @@ _SETUP_TEXT = {
             "Refusing to overwrite existing unmanaged script at {path}. "
             "Pass --force to back up the file and replace it."
         ),
+        "status_title": "Setup integration status",
+        "status_subtitle": "read-only · no files modified · no paths or secrets shown",
+        "status_subtitle_ascii": "read-only - no files modified - no paths or secrets shown",
+        "status_cat_statusbar": "Status bars & menus",
+        "status_cat_mcp": "MCP clients",
+        "status_state_configured": "configured",
+        "status_state_available": "available",
+        "status_state_conflict": "conflict",
+        "status_state_not_detected": "not detected",
+        "status_summary": (
+            "Summary: {total} targets · {configured} configured · "
+            "{available} available · {conflict} conflict · {not_detected} not detected"
+        ),
+        "status_summary_ascii": (
+            "Summary: {total} targets - {configured} configured - "
+            "{available} available - {conflict} conflict - {not_detected} not detected"
+        ),
+        "status_forbidden_flag": (
+            "error: {flag} cannot be used with `tokens setup status` (read-only)"
+        ),
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -385,6 +418,26 @@ _SETUP_TEXT = {
             "已拒绝覆盖 {path} 中现有的未托管脚本。"
             "如确认替换（会先自动备份原文件），请加 --force。"
         ),
+        "status_title": "本地集成配置状态",
+        "status_subtitle": "只读检测 · 不修改任何文件 · 不输出路径或密钥",
+        "status_subtitle_ascii": "只读检测 - 不修改任何文件 - 不输出路径或密钥",
+        "status_cat_statusbar": "状态栏与菜单",
+        "status_cat_mcp": "MCP 客户端",
+        "status_state_configured": "已配置",
+        "status_state_available": "可配置",
+        "status_state_conflict": "冲突",
+        "status_state_not_detected": "未检测到",
+        "status_summary": (
+            "汇总：共 {total} 项 · {configured} 已配置 · "
+            "{available} 可配置 · {conflict} 冲突 · {not_detected} 未检测到"
+        ),
+        "status_summary_ascii": (
+            "汇总：共 {total} 项 - {configured} 已配置 - "
+            "{available} 可配置 - {conflict} 冲突 - {not_detected} 未检测到"
+        ),
+        "status_forbidden_flag": (
+            "参数错误：`tokens setup status` 为只读命令，不能与 {flag} 同时使用"
+        ),
     },
 }
 
@@ -392,6 +445,13 @@ _SETUP_HELP = {
     "en": {
         "description": "Configure local integrations safely and reversibly.",
         "target_help": "integration to configure",
+        "status_help": "show read-only detection status for all 12 integrations",
+        "status_desc": (
+            "Strictly read-only inspector for all 12 setup targets (alias: list). "
+            "Makes zero network calls and zero file writes, never prints file paths, "
+            "secrets, or unrelated config entries, and classifies each target as "
+            "configured, available, conflict, or not_detected."
+        ),
         "claude_help": "configure Claude Code statusLine to run `tokens line --stdin-session`",
         "claude_desc": (
             "Safely add or remove the tokens-managed `statusLine` entry in "
@@ -497,6 +557,8 @@ _SETUP_HELP = {
         "json": "print machine-readable JSON",
         "ex_setup": (
             "Examples:\n"
+            "  tokens setup status\n"
+            "  tokens setup status --json\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
@@ -509,6 +571,13 @@ _SETUP_HELP = {
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
             "  tokens setup waybar --dry-run"
+        ),
+        "ex_status": (
+            "Examples:\n"
+            "  tokens setup status\n"
+            "  tokens setup list\n"
+            "  tokens setup status --json\n"
+            "  tokens setup status --lang zh"
         ),
         "ex_claude": (
             "Examples:\n"
@@ -597,6 +666,12 @@ _SETUP_HELP = {
     "zh": {
         "description": "安全、可逆地配置本地集成。",
         "target_help": "要配置的集成目标",
+        "status_help": "只读检测全部 12 项集成的配置状态",
+        "status_desc": (
+            "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
+            "不输出文件路径、密钥或无关配置项，并将全部 12 个目标归类为 "
+            "configured、available、conflict 或 not_detected。"
+        ),
         "claude_help": "配置 Claude Code statusLine 以运行 `tokens line --stdin-session`",
         "claude_desc": (
             "安全地向 ~/.claude/settings.json 添加或移除由 tokens 管理的 `statusLine` 配置"
@@ -686,6 +761,8 @@ _SETUP_HELP = {
         "json": "输出机器可读 JSON",
         "ex_setup": (
             "示例：\n"
+            "  tokens setup status\n"
+            "  tokens setup status --json\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
@@ -698,6 +775,13 @@ _SETUP_HELP = {
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
             "  tokens setup waybar --dry-run"
+        ),
+        "ex_status": (
+            "示例：\n"
+            "  tokens setup status\n"
+            "  tokens setup list\n"
+            "  tokens setup status --json\n"
+            "  tokens setup status --lang zh"
         ),
         "ex_claude": (
             "示例：\n"
@@ -3597,6 +3681,497 @@ def plan_waybar(
     return exit_code, payload
 
 
+def _status_claude_settings_path():
+    """Resolve Claude settings.json without eagerly importing doctor/config."""
+    doctor_mod = sys.modules.get("tokens_cli.doctor")
+    if doctor_mod is not None:
+        return doctor_mod.claude_settings_path()
+    config_mod = sys.modules.get("tokens_cli.config")
+    if config_mod is not None:
+        return os.path.join(
+            os.path.dirname(config_mod.CLAUDE_PROJECTS),
+            "settings.json",
+        )
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if cfg_dir:
+        return os.path.join(os.path.expanduser(cfg_dir), "settings.json")
+    return os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+
+
+def _env_has_value(name):
+    return bool(os.environ.get(name, "").strip())
+
+
+def _recommended_command(target, state):
+    if state == STATUS_STATE_CONFIGURED:
+        return f"tokens setup {target} --uninstall"
+    if state == STATUS_STATE_CONFLICT:
+        return f"tokens setup {target} --force --dry-run"
+    if state == STATUS_STATE_AVAILABLE:
+        return f"tokens setup {target} --dry-run"
+    return None
+
+
+def _host_detected(*, has_override, host_dirs=(), binary=None, which=None):
+    if has_override:
+        return True
+    for directory in host_dirs:
+        if directory and os.path.isdir(directory):
+            return True
+    which_fn = shutil.which if which is None else which
+    if binary and which_fn(binary):
+        return True
+    return False
+
+
+def _inspect_claude_statusline_state(which=None):
+    path = _status_claude_settings_path()
+    exists, data, _mode, err_state, _err_detail = _read_json_file(path)
+    if err_state is not None:
+        return STATUS_STATE_CONFLICT
+    if exists:
+        if "statusLine" not in data:
+            return STATUS_STATE_AVAILABLE
+        if is_tokens_managed_statusline(data.get("statusLine")):
+            return STATUS_STATE_CONFIGURED
+        return STATUS_STATE_CONFLICT
+    has_override = _env_has_value("CLAUDE_CONFIG_DIR")
+    if _host_detected(
+        has_override=has_override,
+        host_dirs=(os.path.dirname(path),),
+        binary="claude",
+        which=which,
+    ):
+        return STATUS_STATE_AVAILABLE
+    return STATUS_STATE_NOT_DETECTED
+
+
+def _inspect_json_mcp_state(path, *, has_override, host_dirs, binary, which=None):
+    exists, data, _mode, err_state, _err_detail = _read_json_file(path)
+    if err_state is not None:
+        return STATUS_STATE_CONFLICT
+    if exists:
+        if "mcpServers" in data:
+            servers = data.get("mcpServers")
+            if not isinstance(servers, dict):
+                return STATUS_STATE_CONFLICT
+            if MCP_SERVER_NAME in servers:
+                if is_tokens_managed_mcp_entry(servers.get(MCP_SERVER_NAME)):
+                    return STATUS_STATE_CONFIGURED
+                return STATUS_STATE_CONFLICT
+        return STATUS_STATE_AVAILABLE
+    if _host_detected(
+        has_override=has_override,
+        host_dirs=host_dirs,
+        binary=binary,
+        which=which,
+    ):
+        return STATUS_STATE_AVAILABLE
+    return STATUS_STATE_NOT_DETECTED
+
+
+def _inspect_toml_block_state(
+    path,
+    start_marker,
+    end_marker,
+    ext_scanner,
+    *,
+    has_override,
+    host_dirs,
+    binary,
+    which=None,
+):
+    exists, raw, _mode, err_state, _err_detail = _read_text_file(path)
+    if err_state is not None:
+        return STATUS_STATE_CONFLICT
+    if exists:
+        lines = _split_ascii_lines(raw, keepends=True)
+        marker_state, _marker_info = _find_managed_block(lines, start_marker, end_marker)
+        if marker_state == "corrupt":
+            return STATUS_STATE_CONFLICT
+        if marker_state == "found":
+            return STATUS_STATE_CONFIGURED
+        ext_kind, _ext_info = ext_scanner(lines)
+        if ext_kind != "none":
+            return STATUS_STATE_CONFLICT
+        return STATUS_STATE_AVAILABLE
+    if _host_detected(
+        has_override=has_override,
+        host_dirs=host_dirs,
+        binary=binary,
+        which=which,
+    ):
+        return STATUS_STATE_AVAILABLE
+    return STATUS_STATE_NOT_DETECTED
+
+
+def _inspect_tmux_state(which=None):
+    path = tmux_config_path()
+    exists, raw, _mode, err_state, _err_detail = _read_text_file(path)
+    if err_state is not None:
+        return STATUS_STATE_CONFLICT
+    if exists:
+        lines = _split_ascii_lines(raw, keepends=True)
+        marker_state, _marker_info = _find_managed_block(
+            lines, TMUX_MARKER_START, TMUX_MARKER_END
+        )
+        if marker_state == "corrupt":
+            return STATUS_STATE_CONFLICT
+        if marker_state == "found":
+            return STATUS_STATE_CONFIGURED
+        if _scan_external_tmux_tokens(lines) is not None:
+            return STATUS_STATE_CONFLICT
+        return STATUS_STATE_AVAILABLE
+    home = os.path.expanduser("~")
+    if _host_detected(
+        has_override=_env_has_value("TOKENS_TMUX_CONF"),
+        host_dirs=(os.path.join(home, ".config", "tmux"),),
+        binary="tmux",
+        which=which,
+    ):
+        return STATUS_STATE_AVAILABLE
+    return STATUS_STATE_NOT_DETECTED
+
+
+def _inspect_script_state(
+    path,
+    marker,
+    *,
+    has_override,
+    host_dirs,
+    binary=None,
+    which=None,
+):
+    exists, raw, _mode, err_state, _err_detail = _read_text_file(path)
+    if err_state is not None:
+        return STATUS_STATE_CONFLICT
+    if exists:
+        if is_tokens_managed_script(raw, marker):
+            return STATUS_STATE_CONFIGURED
+        return STATUS_STATE_CONFLICT
+    if _host_detected(
+        has_override=has_override,
+        host_dirs=host_dirs,
+        binary=binary,
+        which=which,
+    ):
+        return STATUS_STATE_AVAILABLE
+    return STATUS_STATE_NOT_DETECTED
+
+
+def inspect_setup_status(*, which=None):
+    """Inspect all 12 setup targets strictly read-only without exposing paths or secrets.
+
+    Returns a JSON-safe summary dictionary conforming to ``schema: 1``.
+    """
+    home = os.path.expanduser("~")
+    xdg = _xdg_config_home()
+    swift_dir = swiftbar_plugins_dir()
+    ray_dir = raycast_scripts_dir()
+    sketchy_dir = sketchybar_plugins_dir()
+    way_dir = waybar_scripts_dir()
+
+    specs = (
+        (
+            TARGET_CLAUDE_STATUSLINE,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_claude_statusline_state(which=which),
+        ),
+        (
+            TARGET_STARSHIP,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_toml_block_state(
+                starship_config_path(),
+                STARSHIP_MARKER_START,
+                STARSHIP_MARKER_END,
+                _scan_external_starship_tokens,
+                has_override=_env_has_value("STARSHIP_CONFIG"),
+                host_dirs=(),
+                binary="starship",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_TMUX,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_tmux_state(which=which),
+        ),
+        (
+            TARGET_SWIFTBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_script_state(
+                swiftbar_script_path(),
+                SWIFTBAR_MARKER,
+                has_override=_env_has_value("TOKENS_SWIFTBAR_DIR"),
+                host_dirs=(
+                    swift_dir,
+                    os.path.join(home, "Library", "Application Support", "SwiftBar"),
+                    os.path.join(home, "Library", "Application Support", "xbar"),
+                ),
+                binary=None,
+                which=which,
+            ),
+        ),
+        (
+            TARGET_RAYCAST,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_script_state(
+                raycast_script_path(),
+                RAYCAST_MARKER,
+                has_override=_env_has_value("TOKENS_RAYCAST_DIR"),
+                host_dirs=(ray_dir,),
+                binary="raycast",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_SKETCHYBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_script_state(
+                sketchybar_script_path(),
+                SKETCHYBAR_MARKER,
+                has_override=_env_has_value("TOKENS_SKETCHYBAR_DIR"),
+                host_dirs=(sketchy_dir, os.path.join(xdg, "sketchybar")),
+                binary="sketchybar",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_WAYBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _inspect_script_state(
+                waybar_script_path(),
+                WAYBAR_MARKER,
+                has_override=_env_has_value("TOKENS_WAYBAR_DIR"),
+                host_dirs=(way_dir, os.path.join(xdg, "waybar")),
+                binary="waybar",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_CLAUDE,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                claude_mcp_config_path(),
+                has_override=_env_has_value("TOKENS_CLAUDE_MCP_CONFIG")
+                or _env_has_value("CLAUDE_CONFIG_DIR"),
+                host_dirs=(os.path.join(home, ".claude"),),
+                binary="claude",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_CURSOR,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                cursor_mcp_config_path(),
+                has_override=_env_has_value("TOKENS_CURSOR_MCP_CONFIG"),
+                host_dirs=(os.path.join(home, ".cursor"),),
+                binary="cursor",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_CODEX,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_toml_block_state(
+                codex_mcp_config_path(),
+                CODEX_MCP_MARKER_START,
+                CODEX_MCP_MARKER_END,
+                _scan_external_codex_mcp_tokens,
+                has_override=_env_has_value("TOKENS_CODEX_CONFIG")
+                or _env_has_value("CODEX_HOME"),
+                host_dirs=(os.path.dirname(codex_mcp_config_path()),),
+                binary="codex",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_GEMINI,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                gemini_settings_path(),
+                has_override=_env_has_value("TOKENS_GEMINI_SETTINGS"),
+                host_dirs=(os.path.join(home, ".gemini"),),
+                binary="gemini",
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_WINDSURF,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                windsurf_mcp_config_path(),
+                has_override=_env_has_value("TOKENS_WINDSURF_MCP_CONFIG"),
+                host_dirs=(
+                    os.path.join(home, ".codeium", "windsurf"),
+                    os.path.join(home, ".codeium"),
+                ),
+                binary="windsurf",
+                which=which,
+            ),
+        ),
+    )
+
+    counts = {
+        STATUS_STATE_CONFIGURED: 0,
+        STATUS_STATE_AVAILABLE: 0,
+        STATUS_STATE_CONFLICT: 0,
+        STATUS_STATE_NOT_DETECTED: 0,
+    }
+    targets = []
+    for target_name, category, inspector in specs:
+        state = inspector()
+        counts[state] += 1
+        targets.append({
+            "target": target_name,
+            "category": category,
+            "state": state,
+            "recommended_command": _recommended_command(target_name, state),
+        })
+
+    return {
+        "schema": STATUS_SCHEMA_VERSION,
+        "command": "setup status",
+        "summary": {
+            "total": len(targets),
+            "configured": counts[STATUS_STATE_CONFIGURED],
+            "available": counts[STATUS_STATE_AVAILABLE],
+            "conflict": counts[STATUS_STATE_CONFLICT],
+            "not_detected": counts[STATUS_STATE_NOT_DETECTED],
+        },
+        "targets": targets,
+    }
+
+
+def _stream_supports_unicode(stream):
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        "✓○!·".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def _status_icon(state, *, unicode_ok=True):
+    if unicode_ok:
+        return {
+            STATUS_STATE_CONFIGURED: "✓",
+            STATUS_STATE_AVAILABLE: "○",
+            STATUS_STATE_CONFLICT: "!",
+            STATUS_STATE_NOT_DETECTED: "·",
+        }[state]
+    return {
+        STATUS_STATE_CONFIGURED: "[+]",
+        STATUS_STATE_AVAILABLE: "[o]",
+        STATUS_STATE_CONFLICT: "[!]",
+        STATUS_STATE_NOT_DETECTED: "[-]",
+    }[state]
+
+
+def _display_width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad_right(text, width):
+    pad = max(0, width - _display_width(text))
+    return text + (" " * pad)
+
+
+def format_setup_status(report, *, lang="en", unicode_ok=True):
+    """Render a privacy-safe bilingual terminal summary for ``tokens setup status``."""
+    summary = report["summary"]
+    subtitle_key = "status_subtitle" if unicode_ok else "status_subtitle_ascii"
+    summary_key = "status_summary" if unicode_ok else "status_summary_ascii"
+    lines = [
+        f"{_text(lang, 'status_title')} ({_text(lang, subtitle_key)})",
+        "",
+    ]
+
+    groups = (
+        (STATUS_CATEGORY_STATUSBAR, "status_cat_statusbar"),
+        (STATUS_CATEGORY_MCP, "status_cat_mcp"),
+    )
+    name_width = max((len(item["target"]) for item in report["targets"]), default=12)
+    label_map = {
+        STATUS_STATE_CONFIGURED: _text(lang, "status_state_configured"),
+        STATUS_STATE_AVAILABLE: _text(lang, "status_state_available"),
+        STATUS_STATE_CONFLICT: _text(lang, "status_state_conflict"),
+        STATUS_STATE_NOT_DETECTED: _text(lang, "status_state_not_detected"),
+    }
+    state_width = max(_display_width(lbl) for lbl in label_map.values())
+
+    for category, heading_key in groups:
+        rows = [item for item in report["targets"] if item["category"] == category]
+        lines.append(_text(lang, heading_key))
+        for item in rows:
+            state = item["state"]
+            icon = _status_icon(state, unicode_ok=unicode_ok)
+            label = label_map[state]
+            rec = item.get("recommended_command")
+            if rec:
+                lines.append(
+                    f"  {icon} {item['target']:<{name_width}}  {_pad_right(label, state_width)}  {rec}"
+                )
+            else:
+                lines.append(f"  {icon} {item['target']:<{name_width}}  {label}")
+        lines.append("")
+
+    lines.append(_text(lang, summary_key, **summary))
+    return "\n".join(lines) + "\n"
+
+
+def _emit_status(report, *, lang="en", as_json=False, stream=None):
+    out = sys.stdout if stream is None else stream
+    unicode_ok = _stream_supports_unicode(out)
+    if as_json:
+        out.write(json.dumps(report, ensure_ascii=not unicode_ok, indent=2) + "\n")
+        return 0
+    out.write(format_setup_status(report, lang=lang, unicode_ok=unicode_ok))
+    return 0
+
+
+def _find_status_forbidden_flag(setup_argv):
+    """Return the first mutation flag passed to ``tokens setup status|list``, or None."""
+    target_idx = None
+    i = 0
+    n = len(setup_argv)
+    while i < n:
+        tok = setup_argv[i]
+        if tok == "--":
+            return None
+        if tok in ("-h", "--help"):
+            return None
+        if tok == "--lang" and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            target_idx = i
+            break
+        i += 1
+
+    if target_idx is None or setup_argv[target_idx] not in (TARGET_STATUS, TARGET_LIST):
+        return None
+
+    j = target_idx + 1
+    while j < n:
+        tok = setup_argv[j]
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            return None
+        if tok in _STATUS_FORBIDDEN_FLAGS:
+            return tok
+        for flag in _STATUS_FORBIDDEN_FLAGS:
+            if tok.startswith(flag + "="):
+                return flag
+        j += 1
+    return None
+
+
 def _format_command_error(lang, err_key):
     if err_key.startswith("unsafe_tmux_command:"):
         detail = err_key.split(":", 1)[1]
@@ -3689,6 +4264,20 @@ def build_parser(lang="en"):
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, default=None, help=text("lang"))
     parser.add_argument("-h", "--help", action="help", help=text("help"))
     subparsers = parser.add_subparsers(dest="target", required=True, help=text("target_help"))
+
+    p_status = subparsers.add_parser(
+        TARGET_STATUS,
+        aliases=(TARGET_LIST,),
+        help=text("status_help"),
+        description=text("status_desc"),
+        epilog=text("ex_status"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_status.add_argument("--json", action="store_true", help=text("json"))
+    p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                          help=text("lang"))
+    p_status.add_argument("-h", "--help", action="help", help=text("help"))
 
     p_claude = subparsers.add_parser(
         TARGET_CLAUDE_STATUSLINE,
@@ -3882,13 +4471,23 @@ def run_cli(argv, *, stream=None, err_stream=None):
     from .cli import cli_error_language, cli_lang_hint
 
     raw = list(argv)
-    parser = build_parser(cli_error_language(cli_lang_hint(raw)))
+    error_lang = cli_error_language(cli_lang_hint(raw))
     setup_argv = _strip_setup_command(raw)
+    forbidden = _find_status_forbidden_flag(setup_argv)
+    if forbidden is not None:
+        err = sys.stderr if err_stream is None else err_stream
+        err.write(_text(error_lang, "status_forbidden_flag", flag=forbidden) + "\n")
+        return 2
+    parser = build_parser(error_lang)
     args = parser.parse_args(setup_argv)
     try:
         resolved_lang = lang_module.resolve_lang(getattr(args, "lang", None))
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.target in (TARGET_STATUS, TARGET_LIST):
+        report = inspect_setup_status()
+        return _emit_status(report, lang=resolved_lang, as_json=args.json, stream=stream)
 
     try:
         if args.target == TARGET_TMUX:
