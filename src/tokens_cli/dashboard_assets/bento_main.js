@@ -3648,18 +3648,126 @@
     if (msg) cmdkStatusTimer = setTimeout(() => { el.textContent = ''; }, 1800);
   }
 
+  function copyCmdkSnippet(text, okMsg, fallbackMsg) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(() => {
+        setCmdkStatus(okMsg);
+      }).catch(() => {
+        setCmdkStatus(fallbackMsg);
+      });
+    } else {
+      setCmdkStatus(fallbackMsg);
+    }
+  }
+
   function copyMcpConfigText() {
     const snippet = JSON.stringify({ mcpServers: { tokens: { command: 'tokens', args: ['mcp'] } } }, null, 2);
     const en = isEn();
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(snippet).then(() => {
-        setCmdkStatus(en ? 'Copied MCP config' : '已复制 MCP 配置');
-      }).catch(() => {
-        setCmdkStatus(en ? 'Run: tokens mcp --print-config' : '请运行：tokens mcp --print-config');
-      });
-    } else {
-      setCmdkStatus(en ? 'Run: tokens mcp --print-config' : '请运行：tokens mcp --print-config');
+    copyCmdkSnippet(
+      snippet,
+      en ? 'Copied MCP config' : '已复制 MCP 配置',
+      en ? 'Run: tokens mcp --print-config' : '请运行：tokens mcp --print-config'
+    );
+  }
+
+  function getSupportedCurrencies() {
+    const select = document.getElementById('cost-currency');
+    const out = [];
+    if (select && select.options && select.options.length) {
+      for (const opt of select.options) {
+        const code = String(opt.value || '').trim().toUpperCase();
+        if ((code === 'USD' || code === 'CNY') && !out.includes(code)) out.push(code);
+      }
     }
+    return out.length ? out : ['USD', 'CNY'];
+  }
+
+  function hasCustomCostRates(cfg) {
+    if (!cfg || !cfg.prices || typeof cfg.prices !== 'object') return false;
+    return Object.values(cfg.prices).some(entry =>
+      entry && Array.isArray(entry.rates) && entry.rates.some(r => String(r || '').trim() !== '')
+    );
+  }
+
+  function switchCmdkCurrency(nextCur) {
+    if (nextCur !== 'USD' && nextCur !== 'CNY') return;
+    const en = isEn();
+    const curCfg = (typeof costPrices !== 'undefined' && costPrices)
+      ? costPrices
+      : (typeof CostCore !== 'undefined' ? CostCore.defaultConfig() : { v: 1, currency: 'USD', reference: true, prices: {} });
+    if (curCfg.currency === nextCur) {
+      closeCmdK();
+      return;
+    }
+    if (hasCustomCostRates(curCfg)) {
+      // Restore focus to the visible opener before opening #cost-modal so closing it never traps focus in hidden #tk-cmdk-input.
+      closeCmdK();
+      if (typeof openCostEditor === 'function') openCostEditor();
+      else document.getElementById('pop-price-btn')?.click();
+      const select = document.getElementById('cost-currency');
+      if (select) {
+        select.value = nextCur;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return;
+    }
+    // Preserve reference flag for lossless USD round-trip; CostCore.compute ignores
+    // reference when currency !== 'USD', so CNY never applies USD rates or auto-converts.
+    costPrices = Object.assign({}, curCfg, { currency: nextCur });
+    if (typeof costPersistConfig === 'function') costPersistConfig();
+    if (typeof costPriceRevision !== 'undefined') costPriceRevision++;
+    if (typeof invalidateDerived === 'function') invalidateDerived();
+    const syncAll = () => {
+      if (typeof lazyState !== 'undefined' && lazyState.cost) {
+        if (lazyState.cost.visible || lazyState.cost.rendered) {
+          if (typeof renderLazy === 'function') renderLazy('cost', true);
+        } else {
+          lazyState.cost = Object.assign({}, lazyState.cost, { dirty: true });
+        }
+      }
+      const dailyDetails = document.getElementById('daily-table-details');
+      if (dailyDetails && dailyDetails.open && typeof renderDailyTableContent === 'function') {
+        renderDailyTableContent();
+      } else {
+        const dailyBody = document.getElementById('daily-tbody');
+        if (dailyBody && dailyBody.childNodes && dailyBody.childNodes.length) dailyBody.innerHTML = '';
+        if (typeof dailyTableRenderKey !== 'undefined') dailyTableRenderKey = null;
+      }
+      if (typeof renderBriefTipsNow === 'function') renderBriefTipsNow();
+      if (typeof renderHud === 'function') renderHud();
+      renderBentoAll(true);
+    };
+    if (typeof withRenderRangeScope === 'function') withRenderRangeScope(syncAll);
+    else syncAll();
+    closeCmdK();
+    if (typeof toast === 'function') {
+      const sym = nextCur === 'USD' ? '$' : '¥';
+      toast(en ? `Currency switched to ${nextCur} (${sym})` : `已切换币种：${nextCur} (${sym})`);
+    }
+  }
+
+  function jumpToModelReplay() {
+    closeCmdK(true);
+    if (isDeepAnalysisOpen() && typeof setDeepAnalysisOpen === 'function') {
+      setDeepAnalysisOpen(false, false);
+    }
+    const panel = document.getElementById('bento-replay-panel');
+    if (!panel) return;
+    const wasOpen = panel.open;
+    if (!wasOpen) panel.open = true;
+    renderReplay();
+    const reduced = isReducedMotion();
+    if (typeof panel.scrollIntoView === 'function') {
+      panel.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+    }
+    // Re-query after the async `toggle` event (which triggers renderReplay and replaces #replay-model).
+    setTimeout(() => {
+      if (!document.contains(panel) || !panel.open) return;
+      const focusTarget = panel.querySelector('#replay-model:not([disabled])') || panel.querySelector('summary');
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        try { focusTarget.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }, reduced ? 20 : 120);
   }
 
   function buildCmdkCatalog() {
@@ -3728,6 +3836,30 @@
         closeCmdK();
       },
     });
+    if (DATA.cost && DATA.cost.schema === 1) {
+      const activeCur = (typeof costPrices !== 'undefined' && costPrices && costPrices.currency) || 'USD';
+      const curMeta = {
+        USD: {
+          label: en ? 'Currency: USD ($)' : '币种：USD 美元 ($)',
+          keywords: 'currency usd dollar $ switch 币种 货币 切换 美元',
+        },
+        CNY: {
+          label: en ? 'Currency: CNY (¥)' : '币种：CNY 人民币 (¥)',
+          keywords: 'currency cny rmb yuan ¥ switch 币种 货币 切换 人民币',
+        },
+      };
+      getSupportedCurrencies().forEach(code => {
+        const meta = curMeta[code];
+        if (!meta) return;
+        items.push({
+          group: gView,
+          label: meta.label,
+          hint: activeCur === code ? (en ? 'Active' : '当前') : code,
+          keywords: meta.keywords,
+          run: () => { switchCmdkCurrency(code); },
+        });
+      });
+    }
 
     items.push({
       group: gAct,
@@ -3736,6 +3868,21 @@
       keywords: 'share png card export 分享 卡片 导出',
       run: () => { closeCmdK(true); openBentoShareModal(); },
     });
+    const replayPanel = document.getElementById('bento-replay-panel');
+    if (
+      replayPanel &&
+      !replayPanel.hidden &&
+      typeof globalThis.TokensReplay !== 'undefined' &&
+      (isDeepAnalysisOpen() || replayPanel.offsetParent !== null)
+    ) {
+      items.push({
+        group: gAct,
+        label: en ? 'What would another model cost?' : '换个模型，费用会变多少？',
+        hint: en ? 'Replay' : '试算回放',
+        keywords: 'replay model rate bigint compare cost what if 换个模型 费用 试算 回放',
+        run: () => { jumpToModelReplay(); },
+      });
+    }
     items.push({
       group: gAct,
       label: en ? 'Set Model Prices' : '设置模型单价',
@@ -3765,6 +3912,51 @@
       hint: 'JSON',
       keywords: 'mcp copy json config cursor claude 复制 配置',
       run: () => { copyMcpConfigText(); },
+    });
+    const cliSnippets = [
+      {
+        cmd: 'tokens heatmap --weeks 20 --theme auto --output heatmap.svg',
+        label: en ? 'Copy README heatmap CLI' : '复制 README 热力图命令',
+        hint: 'SVG',
+        keywords: 'copy cli heatmap readme svg auto weeks github 热力图 命令 复制',
+        ok: en ? 'Copied heatmap CLI' : '已复制热力图命令',
+      },
+      {
+        cmd: 'tokens heatmap --weeks 20 --theme glass --output heatmap-glass.svg',
+        label: en ? 'Copy Liquid Glass heatmap CLI' : '复制液态玻璃热力图命令',
+        hint: 'Glass',
+        keywords: 'copy cli liquid glass heatmap svg 液态玻璃 热力图 命令 复制',
+        ok: en ? 'Copied Liquid Glass heatmap CLI' : '已复制液态玻璃热力图命令',
+      },
+      {
+        cmd: 'tokens card --theme dark --output card.svg',
+        label: en ? 'Copy SVG summary card CLI' : '复制 SVG 摘要卡片命令',
+        hint: 'Card',
+        keywords: 'copy cli card svg summary share dark 卡片 摘要 命令 复制',
+        ok: en ? 'Copied SVG card CLI' : '已复制 SVG 卡片命令',
+      },
+      {
+        cmd: 'tokens service status',
+        label: en ? 'Copy service status check CLI' : '复制服务状态检查命令',
+        hint: 'CLI',
+        keywords: 'copy cli service status check health setup integration 服务 状态 集成 检查 命令 复制',
+        ok: en ? 'Copied service status CLI' : '已复制服务状态命令',
+      },
+    ];
+    cliSnippets.forEach(s => {
+      items.push({
+        group: gAct,
+        label: s.label,
+        hint: s.hint,
+        keywords: s.keywords,
+        run: () => {
+          copyCmdkSnippet(
+            s.cmd,
+            s.ok,
+            en ? `Run: ${s.cmd}` : `请运行：${s.cmd}`
+          );
+        },
+      });
     });
     if (typeof TerrainCore !== 'undefined') {
       items.push({
