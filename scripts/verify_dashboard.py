@@ -66,6 +66,7 @@ LOGIC_TESTS = (
     "tests.test_pricing_ui.PricingCorePureTests",
     "tests.test_setup",
     "tests.test_mcp_server",
+    "tests.test_mcp_project_privacy",
     "tests.test_pricing_sync_script",
     "tests.test_homebrew_formula_script",
 )

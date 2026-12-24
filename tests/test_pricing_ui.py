@@ -1239,7 +1239,60 @@ class PricingUiBrowserTests(unittest.TestCase):
                             free_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-free-model").first
                             free_btn = free_row.locator("button[data-cost-cli-free]")
                             self.assertEqual(free_btn.inner_text().strip(), lbl_free)
-                            free_btn.click()
+                            custom_row = page.locator("#cost-editor-list .cost-ed-row", has_text="live-custom-model").first
+                            custom_free_btn = custom_row.locator("button[data-cost-cli-free]")
+                            # Pause the in-flight pricing override POST to assert concurrent button disabling
+                            page.evaluate(
+                                """() => {
+                                    const origFetch = window.fetch.bind(window);
+                                    let release = null;
+                                    const gate = {
+                                        paused: false,
+                                        release() {
+                                            if (release) {
+                                                const fn = release;
+                                                release = null;
+                                                fn();
+                                            }
+                                        },
+                                        restore() {
+                                            window.fetch = origFetch;
+                                            delete window.__pricingOverrideGate;
+                                        },
+                                    };
+                                    window.__pricingOverrideGate = gate;
+                                    window.fetch = function(input, init) {
+                                        const url = typeof input === "string"
+                                            ? input
+                                            : (input && input.url) || String(input);
+                                        const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+                                        if (method === "POST" && url.includes("/api/pricing/overrides") && !gate.paused) {
+                                            gate.paused = true;
+                                            return new Promise((resolve) => {
+                                                release = resolve;
+                                            }).then(() => origFetch(input, init));
+                                        }
+                                        return origFetch(input, init);
+                                    };
+                                }"""
+                            )
+                            try:
+                                free_btn.click()
+                                page.wait_for_function(
+                                    "() => !!(window.__pricingOverrideGate && window.__pricingOverrideGate.paused)"
+                                )
+                                self.assertTrue(free_btn.is_disabled())
+                                self.assertTrue(custom_free_btn.is_disabled())
+                            finally:
+                                page.evaluate(
+                                    """() => {
+                                        const gate = window.__pricingOverrideGate;
+                                        if (gate) {
+                                            gate.restore();
+                                            gate.release();
+                                        }
+                                    }"""
+                                )
 
                             page.wait_for_function(
                                 "() => !!(DATA.pricing_catalog && DATA.pricing_catalog.prices && DATA.pricing_catalog.prices['live-free-model'])"

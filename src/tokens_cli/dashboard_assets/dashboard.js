@@ -6161,7 +6161,7 @@ function pricingSyncToggleUi(){
   const modalStatus=document.getElementById('cost-pricing-status');
   if(modalActions){
     if(pricingIsLive()){
-      modalActions.innerHTML='<button type="button" class="pricing-fetch-btn" id="cost-pricing-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>';
+      modalActions.innerHTML='<button type="button" class="pricing-fetch-btn" id="cost-pricing-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight||pricingOverrideInFlight.size?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>';
     }else{
       modalActions.innerHTML='<span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span>';
     }
@@ -6202,7 +6202,7 @@ function pricingMarkApplied(payload){
 async function pricingFetchCatalog(options){
   const opts=options||{};
   if(!pricingIsLive())return {ok:false,error:'offline_snapshot'};
-  if(pricingRefreshInFlight)return {ok:false,error:'in_flight'};
+  if(pricingRefreshInFlight||pricingOverrideInFlight.size)return {ok:false,error:'in_flight'};
   pricingRefreshInFlight=true;
   if(!pricingPendingSnapshot)pricingCoverageBefore=pricingMissingModels();
   pricingSlow=false;
@@ -6281,7 +6281,7 @@ async function pricingFetchCatalog(options){
   return result;
 }
 function pricingMaybeAutoSync(pendingCount){
-  if(!pricingIsLive()||!pricingSyncEnabled()||!(pendingCount>0)||pricingRefreshInFlight)return false;
+  if(!pricingIsLive()||!pricingSyncEnabled()||!(pendingCount>0)||pricingRefreshInFlight||pricingOverrideInFlight.size)return false;
   if(Date.now()<pricingNextSyncAt||document.hidden)return false;
   pricingFetchCatalog({auto:true});
   return true;
@@ -7565,7 +7565,7 @@ function renderCostLedger(){
   const pendingListHtml=pendingOpen?'<div class="cost-pending-list" id="cost-pending-list" role="region" aria-label="'+esc(costT('待定价模型列表','Models pending pricing'))+'"><div class="cost-pending-head">'+esc(costT('待定价模型明细（按 Token 量降序）','Models pending pricing (sorted by tokens)'))+'</div><ul>'+pendingItems.map(({entry,tokens})=>'<li><span class="cost-pending-model">'+esc(entry.model.model)+'</span> · <span class="cost-pending-source">'+esc(costSourceLabel(entry.model.source))+'</span> · <b class="cost-pending-tokens">'+costGroup(tokens)+' tokens</b></li>').join('')+'</ul></div>':'';
   const notice=costStorageNoticeText();
   const cacheSavingsHtml=costCacheSavingsHtml(view);
-  const pricingPromptHtml=view.pendingCount>0?(pricingIsLive()?'<div class="cost-pricing-prompt"><button type="button" class="pricing-fetch-btn" id="cost-ledger-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>'+(pricingFormatStateText()?'<span class="cost-ed-pricing-status" data-kind="'+esc(pricingRefreshState.kind)+'">'+esc(pricingFormatStateText())+'</span>':'')+'</div>':'<div class="cost-pricing-prompt"><span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span></div>'):'';
+  const pricingPromptHtml=view.pendingCount>0?(pricingIsLive()?'<div class="cost-pricing-prompt"><button type="button" class="pricing-fetch-btn" id="cost-ledger-fetch-btn" data-pricing-refresh="1"'+(pricingRefreshInFlight||pricingOverrideInFlight.size?' disabled':'')+'>'+esc(pricingFetchBtnLabel())+'</button>'+(pricingFormatStateText()?'<span class="cost-ed-pricing-status" data-kind="'+esc(pricingRefreshState.kind)+'">'+esc(pricingFormatStateText())+'</span>':'')+'</div>':'<div class="cost-pricing-prompt"><span class="pricing-offline-hint">'+esc(pricingOfflineHintText())+'</span></div>'):'';
   const heroHtml='<div class="cost-hero"><div class="cost-amount"><span class="cost-cur">'+view.currency+'</span><span class="cost-value">'+heroAmount+'</span></div><div class="cost-hero-label">'+esc(heroLabel)+'</div>'+cacheSavingsHtml+'<div class="cost-chips">'+chipsHtml+'</div>'+pricingPromptHtml+pendingListHtml+(notice?'<div class="cost-notice" role="status">'+esc(notice)+'</div>':'')+(view.totalIncomplete?'<div class="cost-notice" role="status">'+esc(costT('部分日志的 Token 总量不可用（total_incomplete）：不显示完整 Token 总量与覆盖比例，费用估算可能不完整；调用覆盖仍有效。','Token totals are unavailable for some logs (total_incomplete): full token totals and coverage ratios are hidden and the estimate may be understated; call coverage remains valid.'))+'</div>':'')+'</div>';
   const bars=slice.map(e=>{
     const color=e.hidden?'var(--faint)':modelColor(e.model.identity);
@@ -7718,7 +7718,7 @@ function renderCostEditorList(){
     }).join('');
     let cliActions='';
     if(pricingCanSyncOverrides()&&!m.hidden){
-      const busy=pricingOverrideInFlight.has(key);
+      const busy=pricingOverrideInFlight.size>0;
       const nonUsd=costDraft.currency!=='USD';
       const saveDisabled=(busy||nonUsd)?' disabled':'';
       const saveTitle=nonUsd?(' title="'+esc(costT('CLI 覆写仅支持 USD／百万 Token','CLI overrides store USD / 1M rates only'))+'"'):'';
@@ -7756,7 +7756,12 @@ function costReRenderAfterPricingChange(){
   });
 }
 async function costSubmitCliOverride(key,mode){
-  if(!costDraft||!pricingCanSyncOverrides()||pricingOverrideInFlight.has(key))return;
+  if(!costDraft||!pricingCanSyncOverrides())return;
+  if(pricingOverrideInFlight.size>0||pricingRefreshInFlight){
+    toast(costT('正在同步改价，请稍后重试','Pricing update in progress, please try again later'));
+    return;
+  }
+
   const status=document.getElementById('cost-editor-status');
   const m=costRowModelByKey(key);
   if(!m||m.hidden)return;
@@ -7802,6 +7807,7 @@ async function costSubmitCliOverride(key,mode){
     return;
   }
   pricingOverrideInFlight.add(key);
+  pricingSyncToggleUi();
   if(costDraft)renderCostEditorList();
   try{
     const resp=await fetch('/api/pricing/overrides',{
@@ -7848,6 +7854,7 @@ async function costSubmitCliOverride(key,mode){
     toast(msg);
   }finally{
     pricingOverrideInFlight.delete(key);
+    pricingSyncToggleUi();
     if(costDraft)renderCostEditorList();
   }
 }

@@ -3,15 +3,15 @@
 
 Usage:
   python3 scripts/build_homebrew_formula.py \
-      --version 0.5.0 \
-      --url https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0.tar.gz \
+      --version 0.6.0 \
+      --url https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0.tar.gz \
       --sha256 <64-hex> \
       --output Formula/ai-cli-tokens.rb
 
   python3 scripts/build_homebrew_formula.py \
-      --version 0.5.0 \
-      --url https://github.com/LingXi-fur/tokens/releases/download/v0.5.0/ai_cli_tokens-0.5.0.tar.gz \
-      --sdist dist/ai_cli_tokens-0.5.0.tar.gz
+      --version 0.6.0 \
+      --url https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/ai_cli_tokens-0.6.0.tar.gz \
+      --sdist dist/ai_cli_tokens-0.6.0.tar.gz
 
   python3 scripts/build_homebrew_formula.py --check Formula/ai-cli-tokens.rb
 

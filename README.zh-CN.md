@@ -109,7 +109,7 @@ tokens badge --metric tokens --period month --output badge.svg
 - **预算、CI 门禁、项目排行、审计与模型模拟** — 离线设预算上限（`tokens budget set`）、CI / 定时任务门禁（`tokens budget check`，退出码 `10`/`11`）、快速仓库花费排行（`tokens projects`）、定位花费变化（`tokens audit`、`tokens diff`）、终端实时监视 `/api/line`（`tokens watch`），并离线回放真实负载对比候选模型（`tokens compare`）。
 - **12 个可逆生态接入目标（`tokens setup`）** — 安全接入 `claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude`、`mcp-cursor`、`mcp-codex`、`mcp-gemini`、`mcp-windsurf`，统一支持 `--dry-run`、`--uninstall`、`0600` 备份与冲突保护。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与模型/工具性价比对比；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算任务成本。
-- **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。
+- **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。 [定价排查指南](docs/zh/pricing-troubleshooting.md)
 
 ## 命令一览
 
