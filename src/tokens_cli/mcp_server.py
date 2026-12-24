@@ -38,16 +38,23 @@ INTERNAL_ERROR = -32603
 
 VALID_PERIODS = ("day", "week", "month", "all")
 VALID_DIFF_PERIODS = ("day", "week", "month")
+VALID_PROJECT_SORTS = ("cost", "tokens", "calls")
 VALID_PROMPT_LANGS = ("en", "zh")
 VALID_CLIENTS = ("claude", "cursor", "generic")
 MAX_TOP_MODELS = 15
 MAX_UNPRICED_MODELS = 50
+DEFAULT_PROJECT_LIMIT = 10
+MIN_PROJECT_LIMIT = 1
+MAX_PROJECT_LIMIT = 50
 DEFAULT_DAYS = 7
 MIN_DAYS = 1
 MAX_DAYS = 90
 MAX_CONTENT_LENGTH = 16 * 1024 * 1024
 
 _CONTENT_LENGTH_RE = re.compile(rb"^content-length\s*:\s*(\d+)\s*$", re.IGNORECASE)
+_CONTROL_BIDI_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 _VALUE_FLAGS_BEFORE_MCP = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
@@ -61,7 +68,8 @@ _HELP_TEXT = {
             "over stdio (JSON-RPC 2.0) exposing aggregated token usage, daily "
             "trends, cached quota status, local pricing catalog metadata, "
             "spend budget status, period-over-period diffs, model cost "
-            "comparisons, read-only tokens://* resources, and bilingual prompts."
+            "comparisons, project spend breakdowns, read-only tokens://* "
+            "resources, and bilingual prompts."
         ),
         "print_config": "print a ready-to-paste MCP client JSON snippet and exit (no file writes)",
         "client": "target client format for --print-config: claude, cursor, or generic (default: generic)",
@@ -78,7 +86,7 @@ _HELP_TEXT = {
         "description": (
             "启动零依赖、严格只读、零联网的本地 MCP 服务器（stdio JSON-RPC 2.0），"
             "仅暴露聚合 token 用量、每日趋势、本地缓存额度、本地价目表元数据、预算状态、"
-            "周期对比、模型成本模拟、只读 tokens://* 资源与双语提示词。"
+            "周期对比、模型成本模拟、项目花费分布、只读 tokens://* 资源与双语提示词。"
         ),
         "print_config": "打印可直接粘贴的 MCP 客户端 JSON 配置片段并退出（不写任何文件）",
         "client": "--print-config 的目标客户端：claude、cursor 或 generic（默认：generic）",
@@ -356,6 +364,58 @@ def _tool_definitions():
             },
         },
     })
+    tools.append({
+        "name": "tokens_project_breakdown",
+        "description": (
+            "Return strictly read-only, offline spend and token breakdown grouped by "
+            "project (zero git subprocesses, zero file writes, never returns full paths, "
+            "prompts, or session IDs). Project, tool, and model names are anonymized by default."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "period": {
+                    "type": "string",
+                    "enum": list(VALID_PERIODS),
+                    "default": "week",
+                    "description": (
+                        "Window in the local timezone: day (today), week (last 7 days), "
+                        "month (last 30 days), or all (all available history)."
+                    ),
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": list(VALID_PROJECT_SORTS),
+                    "default": "cost",
+                    "description": "Ranking metric: cost, tokens, or calls.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": MIN_PROJECT_LIMIT,
+                    "maximum": MAX_PROJECT_LIMIT,
+                    "default": DEFAULT_PROJECT_LIMIT,
+                    "description": "Maximum number of projects to return (1..50).",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity, cline, pi, qwen).",
+                },
+                "timezone": {
+                    "type": "string",
+                    "description": "Optional IANA timezone name (e.g. UTC, Asia/Shanghai).",
+                },
+                "anonymize": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "Pseudonymize project, tool, and model names (default true). "
+                        "When false, only directory basenames are returned (never full paths)."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+    })
     return tools
 
 
@@ -370,9 +430,12 @@ def _round_cost(value):
 
 
 def _check_unexpected_keys(args, allowed):
-    extra = sorted(set(args.keys()) - set(allowed))
+    extra = set(args.keys()) - set(allowed)
     if extra:
-        raise ToolArgumentError(f"unexpected argument(s): {', '.join(extra)}")
+        allowed_list = ", ".join(allowed)
+        if allowed_list:
+            raise ToolArgumentError(f"unexpected argument(s); allowed: {allowed_list}")
+        raise ToolArgumentError("unexpected argument(s); this operation takes no arguments")
 
 
 def _validate_source(value, source_registry):
@@ -383,7 +446,7 @@ def _validate_source(value, source_registry):
     name = value.strip()
     if name not in source_registry.NAMES:
         choices = ", ".join(sorted(source_registry.NAMES))
-        raise ToolArgumentError(f"unknown source {name!r}; choose from {choices}")
+        raise ToolArgumentError(f"unknown source; choose from {choices}")
     return name
 
 
@@ -397,7 +460,7 @@ def _validate_timezone(value, config_mod):
         tz_obj = ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError, KeyError):
         raise ToolArgumentError(
-            f"unknown timezone {name!r}; expected an IANA zone name such as Europe/Berlin"
+            "unknown timezone; expected an IANA zone name such as Europe/Berlin"
         ) from None
     return tz_obj, getattr(tz_obj, "key", name)
 
@@ -1010,6 +1073,53 @@ def _clean_text_snippet(value, limit=80):
     return text[:limit]
 
 
+def _sanitize_label_text(value, limit=96):
+    if not isinstance(value, str):
+        return ""
+    cleaned = _CONTROL_BIDI_RE.sub("", value).strip()
+    return cleaned[:limit]
+
+
+def _sanitize_project_report(report, anonymize):
+    clean_sources = [] if anonymize else [
+        _sanitize_label_text(src, 32)
+        for src in (report.get("sources_filter") or ())
+        if isinstance(src, str) and _sanitize_label_text(src, 32)
+    ]
+    raw_win = report.get("window")
+    win = dict(raw_win) if isinstance(raw_win, dict) else {}
+    win["timezone"] = _sanitize_label_text(win.get("timezone"), 64) or "local"
+
+    clean_projects = []
+    for raw_row in report.get("projects") or ():
+        if not isinstance(raw_row, dict):
+            continue
+        row = dict(raw_row)
+        unassigned = bool(row.get("unassigned"))
+        if unassigned:
+            row["project"] = "(unassigned)"
+        else:
+            raw_proj = row.get("project")
+            proj_str = raw_proj if isinstance(raw_proj, str) else ""
+            base = proj_str.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            cleaned_base = _sanitize_label_text(base, 64)
+            if not cleaned_base or cleaned_base in (".", "..") or cleaned_base == "(unassigned)":
+                row["project"] = "(unassigned)"
+                row["unassigned"] = True
+            else:
+                row["project"] = cleaned_base
+        row["top_tool"] = _sanitize_label_text(row.get("top_tool"), 32) or "unknown"
+        row["top_model"] = _sanitize_label_text(row.get("top_model"), 96) or "unknown"
+        clean_projects.append(row)
+
+    out = dict(report)
+    out["anonymized"] = bool(anonymize)
+    out["sources_filter"] = clean_sources
+    out["window"] = win
+    out["projects"] = clean_projects
+    return out
+
+
 def _validate_nonempty_str(value, field):
     if not isinstance(value, str) or not value.strip():
         raise ToolArgumentError(f"{field} must be a non-empty string")
@@ -1023,6 +1133,20 @@ def _validate_prompt_lang(value):
         choices = ", ".join(VALID_PROMPT_LANGS)
         raise ToolArgumentError(f"lang must be one of {choices}")
     return value
+
+
+def _validate_prompt_bool(value, field, default=True):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm == "true":
+            return True
+        if norm == "false":
+            return False
+    raise ToolArgumentError(f"{field} must be a boolean (true or false)")
 
 
 def _tool_compare_models(arguments, *, now=None):
@@ -1080,6 +1204,51 @@ def _tool_compare_models(arguments, *, now=None):
     return report
 
 
+def _tool_project_breakdown(arguments, *, now=None):
+    from . import config, projects_cli, readers, sources as source_registry
+
+    _check_unexpected_keys(arguments, ("period", "sort", "limit", "source", "timezone", "anonymize"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        choices = ", ".join(VALID_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    sort_by = arguments.get("sort", "cost")
+    if not isinstance(sort_by, str) or sort_by not in VALID_PROJECT_SORTS:
+        choices = ", ".join(VALID_PROJECT_SORTS)
+        raise ToolArgumentError(f"sort must be one of {choices}")
+    limit = arguments.get("limit", DEFAULT_PROJECT_LIMIT)
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not (MIN_PROJECT_LIMIT <= limit <= MAX_PROJECT_LIMIT)
+    ):
+        raise ToolArgumentError(
+            f"limit must be an integer between {MIN_PROJECT_LIMIT} and {MAX_PROJECT_LIMIT}"
+        )
+    source_filter = _validate_source(arguments.get("source"), source_registry)
+    tz_arg = arguments.get("timezone")
+    tz_obj, tz_label = _validate_timezone(tz_arg, config)
+    anonymize = arguments.get("anonymize", True)
+    if not isinstance(anonymize, bool):
+        raise ToolArgumentError("anonymize must be a boolean")
+
+    today = (now or datetime.now(tz_obj)).astimezone(tz_obj).date()
+    selected = _resolve_sources(source_filter, source_registry)
+    records = _read_records_readonly(selected, readers)
+    report = projects_cli.build_projects(
+        records,
+        period=period,
+        sources=[source_filter] if source_filter is not None else None,
+        sort_by=sort_by,
+        limit=limit,
+        today=today,
+        tz_name=tz_label if tz_arg is not None else None,
+        anonymize=anonymize,
+        demo=False,
+    )
+    return _sanitize_project_report(report, anonymize)
+
+
 _TOOLS = {
     "tokens_usage_summary": _tool_usage_summary,
     "tokens_daily_usage": _tool_daily_usage,
@@ -1089,6 +1258,7 @@ _TOOLS = {
     "tokens_period_diff": _tool_period_diff,
     "tokens_compare_models": _tool_compare_models,
     "tokens_cost_audit": _tool_cost_audit,
+    "tokens_project_breakdown": _tool_project_breakdown,
 }
 
 
@@ -1149,6 +1319,15 @@ def _resource_definitions():
             "description": (
                 "Local pricing catalog schema version, cache counts, bundled official "
                 "count, user override counts, and unpriced model summary (no local paths or URLs)."
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "tokens://projects/top",
+            "name": "Top projects (7 days, anonymized)",
+            "description": (
+                "Anonymized top 10 projects over the last 7 days with aggregate spend shares, "
+                "token totals, call counts, and cache efficiency (no repo names, paths, prompts, or session IDs)."
             ),
             "mimeType": "application/json",
         },
@@ -1235,6 +1414,18 @@ def _resource_pricing_health(*, now=None):
     }
 
 
+def _resource_projects_top(*, now=None):
+    return _tool_project_breakdown(
+        {
+            "period": "week",
+            "sort": "cost",
+            "limit": DEFAULT_PROJECT_LIMIT,
+            "anonymize": True,
+        },
+        now=now,
+    )
+
+
 _RESOURCES = {
     "tokens://summary/today": lambda *, now=None: _resource_summary("day", now=now),
     "tokens://summary/week": lambda *, now=None: _resource_summary("week", now=now),
@@ -1242,6 +1433,7 @@ _RESOURCES = {
     "tokens://budget/status": _resource_budget_status,
     "tokens://models/top": _resource_models_top,
     "tokens://pricing/health": _resource_pricing_health,
+    "tokens://projects/top": _resource_projects_top,
 }
 
 
@@ -1304,6 +1496,30 @@ def _prompt_definitions():
                 {
                     "name": "lang",
                     "description": "Prompt language: en (default) or zh.",
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "project-spend-breakdown",
+            "description": (
+                "Analyze where AI coding spend went by project using only sanitized "
+                "project breakdown aggregates (English or Chinese, anonymized by default)."
+            ),
+            "arguments": [
+                {
+                    "name": "period",
+                    "description": "Window to analyze: day, week (default), month, or all.",
+                    "required": False,
+                },
+                {
+                    "name": "lang",
+                    "description": "Prompt language: en (default) or zh.",
+                    "required": False,
+                },
+                {
+                    "name": "anonymize",
+                    "description": "Pseudonymize project, tool, and model names: true (default) or false.",
                     "required": False,
                 },
             ],
@@ -1462,10 +1678,62 @@ def _prompt_budget_health_check(arguments, *, now=None):
     }
 
 
+def _prompt_project_spend_breakdown(arguments, *, now=None):
+    _check_unexpected_keys(arguments, ("period", "lang", "anonymize"))
+    lang = _validate_prompt_lang(arguments.get("lang"))
+    period = arguments.get("period", "week")
+    if not isinstance(period, str) or period not in VALID_PERIODS:
+        choices = ", ".join(VALID_PERIODS)
+        raise ToolArgumentError(f"period must be one of {choices}")
+    anonymize = _validate_prompt_bool(arguments.get("anonymize"), "anonymize", default=True)
+
+    breakdown = _tool_project_breakdown(
+        {
+            "period": period,
+            "sort": "cost",
+            "limit": DEFAULT_PROJECT_LIMIT,
+            "anonymize": anonymize,
+        },
+        now=now,
+    )
+    breakdown_json = json.dumps(breakdown, ensure_ascii=False, indent=2)
+
+    if lang == "zh":
+        description = "基于脱敏项目聚合花费数据的编码支出分布分析"
+        text = (
+            f"请仅基于以下本地脱敏项目花费聚合 JSON，分析我在 {period} 周期内的 AI 编程支出分布。\n"
+            "要求：\n"
+            "1. 总结花费最高的项目及其花费占比、Token 占比、调用次数与缓存命中率。\n"
+            "2. 明确指出未估价 Token 或未归属（(unassigned)）用量，切勿将未估价部分视为 $0。\n"
+            "3. 说明主导高花费项目的工具/模型组合（若 anonymized 为 true，请保留假名代号）。\n"
+            "4. 给出 2-3 条具体、可执行的降本或缓存优化建议，且不要请求读取原始日志或本地路径。\n\n"
+            f"### 项目花费分布\n```json\n{breakdown_json}\n```"
+        )
+    else:
+        description = "Project spend analysis grounded in sanitized local project breakdown aggregates"
+        text = (
+            f"Analyze where my AI coding spend went for the '{period}' window using only "
+            "the sanitized local project breakdown JSON below.\n"
+            "Please cover:\n"
+            "1. Top spending projects, their cost/token shares, call counts, and cache hit rates.\n"
+            "2. Flag any unpriced tokens or (unassigned) usage (never treat unpriced tokens as $0).\n"
+            "3. Tool/model mix driving the largest projects (keep aliases as-is when anonymized is true).\n"
+            "4. Two to three actionable cost or caching optimizations without reading raw logs or local paths.\n\n"
+            f"### Project Spend Breakdown\n```json\n{breakdown_json}\n```"
+        )
+    return {
+        "description": description,
+        "messages": [
+            {"role": "user", "content": {"type": "text", "text": text}},
+        ],
+    }
+
+
 _PROMPTS = {
     "weekly-spend-review": _prompt_weekly_spend_review,
     "model-switch-advisor": _prompt_model_switch_advisor,
     "budget-health-check": _prompt_budget_health_check,
+    "project-spend-breakdown": _prompt_project_spend_breakdown,
 }
 
 
