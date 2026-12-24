@@ -95,6 +95,274 @@ THEMES = {
     },
 }
 
+VALID_SKINS = ("classic", "glass", "titanium", "ink")
+
+# Skin palettes layered on top of THEMES[theme] for non-classic skins.
+# Pure crisp vector geometry only: zero gradients, zero blur filters, zero URLs.
+_SKINS = {
+    "glass": {
+        "dark": {
+            "canvas": "#06080D",
+            "tray": ("#101520", "0.52", "#FFFFFF", "0.075", "0.18"),
+            "card": "#141923",
+            "card_fill_opacity": "0.86",
+            "card_rx": 24,
+            "border_color": "#FFFFFF",
+            "border_opacity": "0.14",
+            "border_width": "1",
+            "inner_bevel_color": "#FFFFFF",
+            "inner_bevel_opacity": "0.065",
+            "rim_color": "#F5F8FF",
+            "rim_opacity": "0.34",
+            "rim_sub_opacity": "0.11",
+            "pill": "#1E2430",
+            "pill_fill_opacity": "0.82",
+            "pill_border_opacity": "0.14",
+            "pill_rim_opacity": "0.26",
+            "track": "#FFFFFF",
+            "track_fill_opacity": "0.09",
+            "hairline": "#FFFFFF",
+            "hairline_opacity": "0.10",
+            "text_primary": "#F5F6FA",
+            "text_secondary": "#A1A7B5",
+            "text_tertiary": "#737A88",
+            "text_on_accent": "#F5F7FC",
+            "accent": "#2997FF",
+            "demo": "#FFB340",
+            "demo_bg_opacity": "0.16",
+            "demo_border_opacity": "0.38",
+            "savings": "#32D74B",
+            "savings_bg_opacity": "0.14",
+            "savings_border_opacity": "0.30",
+            "spark_bar_opacity": "0.44",
+            "spark_peak_opacity": "0.96",
+            "spark_zero": "#282E3B",
+            "series": ("#2997FF", "#64D2FF", "#9AA2B2", "#666E7C", "#464D5A"),
+            "grain": None,
+            "mark_rim_opacity": "0.40",
+        },
+        "light": {
+            "canvas": "#E2E7EF",
+            "tray": ("#EFF3F8", "0.62", "#1D2433", "0.07", "0.85"),
+            "card": "#F8FAFD",
+            "card_fill_opacity": "0.86",
+            "card_rx": 24,
+            "border_color": "#1D2433",
+            "border_opacity": "0.10",
+            "border_width": "1",
+            "inner_bevel_color": "#FCFDFE",
+            "inner_bevel_opacity": "0.86",
+            "rim_color": "#FCFDFE",
+            "rim_opacity": "0.96",
+            "rim_sub_opacity": "0.42",
+            "pill": "#F1F4F9",
+            "pill_fill_opacity": "0.84",
+            "pill_border_opacity": "0.10",
+            "pill_rim_opacity": "0.84",
+            "track": "#1D2433",
+            "track_fill_opacity": "0.08",
+            "hairline": "#1D2433",
+            "hairline_opacity": "0.10",
+            "text_primary": "#16191F",
+            "text_secondary": "#565F70",
+            "text_tertiary": "#717B8C",
+            "text_on_accent": "#F7F9FC",
+            "accent": "#0066CC",
+            "demo": "#B25000",
+            "demo_bg_opacity": "0.12",
+            "demo_border_opacity": "0.30",
+            "savings": "#1A7F37",
+            "savings_bg_opacity": "0.10",
+            "savings_border_opacity": "0.26",
+            "spark_bar_opacity": "0.40",
+            "spark_peak_opacity": "0.94",
+            "spark_zero": "#CED5DF",
+            "series": ("#0066CC", "#4F9CE4", "#727C8C", "#9BA4B3", "#C0C7D2"),
+            "grain": None,
+            "mark_rim_opacity": "0.44",
+        },
+    },
+    "titanium": {
+        "dark": {
+            "canvas": "#151619",
+            "tray": None,
+            "card": "#1F2024",
+            "card_fill_opacity": "0.96",
+            "card_rx": 24,
+            "border_color": "#D8D3C8",
+            "border_opacity": "0.19",
+            "border_width": "1.25",
+            "inner_bevel_color": "#EDE9E0",
+            "inner_bevel_opacity": "0.06",
+            "rim_color": "#F2EEE6",
+            "rim_opacity": "0.30",
+            "rim_sub_opacity": "0.09",
+            "pill": "#2A2B30",
+            "pill_fill_opacity": "0.95",
+            "pill_border_opacity": "0.16",
+            "pill_rim_opacity": "0.22",
+            "track": "#323339",
+            "track_fill_opacity": "1",
+            "hairline": "#E8E4DA",
+            "hairline_opacity": "0.10",
+            "text_primary": "#F2EFE9",
+            "text_secondary": "#A6A29A",
+            "text_tertiary": "#78746C",
+            "text_on_accent": "#17181B",
+            "accent": "#D6CEC0",
+            "demo": "#D99B52",
+            "demo_bg_opacity": "0.15",
+            "demo_border_opacity": "0.36",
+            "savings": "#63C784",
+            "savings_bg_opacity": "0.13",
+            "savings_border_opacity": "0.28",
+            "spark_bar_opacity": "0.38",
+            "spark_peak_opacity": "0.95",
+            "spark_zero": "#323339",
+            "series": ("#E2DDD2", "#B8B3A8", "#8F8A80", "#69655E", "#4A4742"),
+            "grain": ("#EDEAE3", "0.026", 8),
+            "mark_rim_opacity": "0.34",
+        },
+        "light": {
+            "canvas": "#DEDCD7",
+            "tray": None,
+            "card": "#F1F0EC",
+            "card_fill_opacity": "0.96",
+            "card_rx": 24,
+            "border_color": "#23211E",
+            "border_opacity": "0.15",
+            "border_width": "1.25",
+            "inner_bevel_color": "#FCFAF6",
+            "inner_bevel_opacity": "0.52",
+            "rim_color": "#FCFAF6",
+            "rim_opacity": "0.92",
+            "rim_sub_opacity": "0.30",
+            "pill": "#E5E3DD",
+            "pill_fill_opacity": "0.95",
+            "pill_border_opacity": "0.14",
+            "pill_rim_opacity": "0.68",
+            "track": "#D4D1CA",
+            "track_fill_opacity": "1",
+            "hairline": "#23211E",
+            "hairline_opacity": "0.11",
+            "text_primary": "#1E1D1A",
+            "text_secondary": "#5C5953",
+            "text_tertiary": "#77736B",
+            "text_on_accent": "#F5F3EF",
+            "accent": "#4A4741",
+            "demo": "#9A5A12",
+            "demo_bg_opacity": "0.12",
+            "demo_border_opacity": "0.30",
+            "savings": "#246B3E",
+            "savings_bg_opacity": "0.10",
+            "savings_border_opacity": "0.24",
+            "spark_bar_opacity": "0.34",
+            "spark_peak_opacity": "0.92",
+            "spark_zero": "#CECBC3",
+            "series": ("#3B3934", "#615E58", "#85817A", "#A8A49C", "#C5C1B9"),
+            "grain": ("#1C1B18", "0.028", 8),
+            "mark_rim_opacity": "0.32",
+        },
+    },
+    "ink": {
+        "dark": {
+            "canvas": "#0A0A0B",
+            "tray": None,
+            "card": "#111113",
+            "card_fill_opacity": "1",
+            "card_rx": 14,
+            "border_color": "#F4F3EF",
+            "border_opacity": "0.22",
+            "border_width": "1.25",
+            "inner_bevel_color": None,
+            "inner_bevel_opacity": "0",
+            "rim_color": None,
+            "rim_opacity": "0",
+            "rim_sub_opacity": "0",
+            "pill": "#161618",
+            "pill_fill_opacity": "1",
+            "pill_border_opacity": "0.20",
+            "pill_rim_opacity": "0",
+            "track": "#242428",
+            "track_fill_opacity": "1",
+            "hairline": "#F4F3EF",
+            "hairline_opacity": "0.16",
+            "text_primary": "#F4F3EF",
+            "text_secondary": "#A0A0A4",
+            "text_tertiary": "#717176",
+            "text_on_accent": "#0E0E10",
+            "accent": "#F4F3EF",
+            "demo": "#FF9F0A",
+            "demo_bg_opacity": "0.14",
+            "demo_border_opacity": "0.36",
+            "savings": "#30D158",
+            "savings_bg_opacity": "0.12",
+            "savings_border_opacity": "0.28",
+            "spark_bar_opacity": "0.34",
+            "spark_peak_opacity": "0.96",
+            "spark_zero": "#242428",
+            "series": ("#F4F3EF", "#A5A5AA", "#7B7B80", "#57575D", "#3C3C42"),
+            "grain": None,
+            "mark_rim_opacity": "0",
+        },
+        "light": {
+            "canvas": "#F3F2EE",
+            "tray": None,
+            "card": "#FAF9F6",
+            "card_fill_opacity": "1",
+            "card_rx": 14,
+            "border_color": "#18181A",
+            "border_opacity": "0.20",
+            "border_width": "1.25",
+            "inner_bevel_color": None,
+            "inner_bevel_opacity": "0",
+            "rim_color": None,
+            "rim_opacity": "0",
+            "rim_sub_opacity": "0",
+            "pill": "#ECEAE4",
+            "pill_fill_opacity": "1",
+            "pill_border_opacity": "0.18",
+            "pill_rim_opacity": "0",
+            "track": "#DDDAD2",
+            "track_fill_opacity": "1",
+            "hairline": "#18181A",
+            "hairline_opacity": "0.14",
+            "text_primary": "#141416",
+            "text_secondary": "#545458",
+            "text_tertiary": "#747478",
+            "text_on_accent": "#FAF9F6",
+            "accent": "#141416",
+            "demo": "#B25000",
+            "demo_bg_opacity": "0.10",
+            "demo_border_opacity": "0.28",
+            "savings": "#1D7E36",
+            "savings_bg_opacity": "0.09",
+            "savings_border_opacity": "0.24",
+            "spark_bar_opacity": "0.28",
+            "spark_peak_opacity": "0.94",
+            "spark_zero": "#D8D5CD",
+            "series": ("#141416", "#545458", "#7A7A80", "#A2A2A8", "#C4C4C8"),
+            "grain": None,
+            "mark_rim_opacity": "0",
+        },
+    },
+}
+
+
+def _resolve_palette(theme, skin):
+    theme_key = "light" if theme == "light" else "dark"
+    skin_key = skin if skin in VALID_SKINS else "classic"
+    if skin_key == "classic":
+        return THEMES[theme_key], "classic", theme_key
+    palette = dict(THEMES[theme_key])
+    palette.update(_SKINS[skin_key][theme_key])
+    return palette, skin_key, theme_key
+
+
+def _brushed_grain_path(width, height, step):
+    return " ".join(f"M0 {y}.5H{width}" for y in range(6, height, step))
+
+
 TEXT = {
     "en": {
         "aria_label": "tokens usage summary card",
@@ -408,9 +676,10 @@ def _collapse_tools(tools, other_label):
     return shown
 
 
-def render_svg(summary, *, theme="dark", lang="en", demo=False):
+def render_svg(summary, *, theme="dark", lang="en", demo=False, skin="classic"):
     """Render a crisp 1200x630 Apple-style SVG share card."""
-    palette = THEMES["light" if theme == "light" else "dark"]
+    palette, skin_key, _theme_key = _resolve_palette(theme, skin)
+    is_styled = skin_key != "classic"
     copy = TEXT["zh" if lang == "zh" else "en"]
     has_pricing = summary["has_pricing"]
     is_empty = summary["total_calls"] == 0
@@ -427,10 +696,35 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
         f'<rect width="{WIDTH}" height="{HEIGHT}" fill="{palette["canvas"]}"/>',
     ]
 
+    if is_styled:
+        if palette.get("grain"):
+            grain_color, grain_op, grain_step = palette["grain"]
+            parts.append(
+                f'<path d="{_brushed_grain_path(WIDTH, HEIGHT, grain_step)}" '
+                f'fill="none" stroke="{grain_color}" stroke-opacity="{grain_op}" stroke-width="1"/>'
+            )
+        if palette.get("tray"):
+            t_fill, t_fill_op, t_stroke, t_stroke_op, t_rim_op = palette["tray"]
+            parts.append(
+                f'<rect x="20" y="16" width="{WIDTH - 40}" height="{HEIGHT - 32}" rx="32" '
+                f'fill="{t_fill}" fill-opacity="{t_fill_op}" '
+                f'stroke="{t_stroke}" stroke-opacity="{t_stroke_op}" stroke-width="1"/>'
+            )
+            parts.append(
+                f'<line x1="52" y1="16.8" x2="{WIDTH - 52}" y2="16.8" '
+                f'stroke="{palette["rim_color"]}" stroke-opacity="{t_rim_op}" '
+                f'stroke-width="1" stroke-linecap="round"/>'
+            )
+
     # Top row: Brand mark + subtitle (left), optional demo pill + period pill (right)
     parts.append(
         f'<rect x="48" y="36" width="40" height="40" rx="11" fill="{palette["accent"]}"/>'
     )
+    if is_styled and palette.get("mark_rim_opacity") != "0":
+        parts.append(
+            f'<line x1="59" y1="36.8" x2="77" y2="36.8" stroke="#FCFDFE" '
+            f'stroke-opacity="{palette["mark_rim_opacity"]}" stroke-width="1" stroke-linecap="round"/>'
+        )
     parts.append(
         f'<text x="68" y="62" text-anchor="middle" class="t" font-size="18" '
         f'font-weight="700" fill="{palette["text_on_accent"]}">Tk</text>'
@@ -465,11 +759,29 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
             f'<text x="{demo_x + 30}" y="61" class="t" font-size="13" font-weight="600" '
             f'fill="{palette["demo"]}">{_esc(demo_text)}</text>'
         )
-    parts.append(
-        f'<rect x="{pill_x}" y="39" width="{pill_w}" height="34" rx="17" '
-        f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
-        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
-    )
+    if is_styled:
+        pill_fill_attr = (
+            f'fill="{palette["pill"]}" fill-opacity="{palette["pill_fill_opacity"]}"'
+            if palette["pill_fill_opacity"] != "1"
+            else f'fill="{palette["pill"]}"'
+        )
+        parts.append(
+            f'<rect x="{pill_x}" y="39" width="{pill_w}" height="34" rx="17" '
+            f'{pill_fill_attr} stroke="{palette["border_color"]}" '
+            f'stroke-opacity="{palette["pill_border_opacity"]}" stroke-width="1"/>'
+        )
+        if palette.get("rim_color") and palette.get("pill_rim_opacity") != "0":
+            parts.append(
+                f'<line x1="{pill_x + 17}" y1="39.8" x2="{pill_x + pill_w - 17}" y2="39.8" '
+                f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["pill_rim_opacity"]}" '
+                f'stroke-width="0.9" stroke-linecap="round"/>'
+            )
+    else:
+        parts.append(
+            f'<rect x="{pill_x}" y="39" width="{pill_w}" height="34" rx="17" '
+            f'fill="{palette["pill"]}" stroke="{palette["hairline"]}" '
+            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        )
     parts.append(
         f'<text x="{pill_x + pill_w / 2:.1f}" y="61" text-anchor="middle" '
         f'class="t num" font-size="13" font-weight="500" '
@@ -479,16 +791,55 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
     # Bento cards
     left_x, left_y, left_w, card_h = 48, 108, 560, 432
     right_x, right_y, right_w = 628, 108, 524
-    parts.append(
-        f'<rect x="{left_x}" y="{left_y}" width="{left_w}" height="{card_h}" rx="24" '
-        f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
-        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
-    )
-    parts.append(
-        f'<rect x="{right_x}" y="{right_y}" width="{right_w}" height="{card_h}" rx="24" '
-        f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
-        f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
-    )
+    if is_styled:
+        card_rx = palette["card_rx"]
+        card_fill_attr = (
+            f'fill="{palette["card"]}" fill-opacity="{palette["card_fill_opacity"]}"'
+            if palette["card_fill_opacity"] != "1"
+            else f'fill="{palette["card"]}"'
+        )
+
+        def _append_styled_card(cx, cy, cw, ch):
+            parts.append(
+                f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="{card_rx}" '
+                f'{card_fill_attr} stroke="{palette["border_color"]}" '
+                f'stroke-opacity="{palette["border_opacity"]}" '
+                f'stroke-width="{palette["border_width"]}"/>'
+            )
+            if palette.get("inner_bevel_color"):
+                parts.append(
+                    f'<rect x="{cx + 1}" y="{cy + 1}" width="{cw - 2}" height="{ch - 2}" '
+                    f'rx="{card_rx - 1}" fill="none" stroke="{palette["inner_bevel_color"]}" '
+                    f'stroke-opacity="{palette["inner_bevel_opacity"]}" stroke-width="1"/>'
+                )
+            if palette.get("rim_color"):
+                parts.append(
+                    f'<line x1="{cx + card_rx}" y1="{cy + 0.8:.1f}" '
+                    f'x2="{cx + cw - card_rx}" y2="{cy + 0.8:.1f}" '
+                    f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["rim_opacity"]}" '
+                    f'stroke-width="1" stroke-linecap="round"/>'
+                )
+                if palette.get("rim_sub_opacity") and palette["rim_sub_opacity"] != "0":
+                    parts.append(
+                        f'<line x1="{cx + card_rx + 12}" y1="{cy + 1.9:.1f}" '
+                        f'x2="{cx + cw - card_rx - 12}" y2="{cy + 1.9:.1f}" '
+                        f'stroke="{palette["rim_color"]}" stroke-opacity="{palette["rim_sub_opacity"]}" '
+                        f'stroke-width="0.75" stroke-linecap="round"/>'
+                    )
+
+        _append_styled_card(left_x, left_y, left_w, card_h)
+        _append_styled_card(right_x, right_y, right_w, card_h)
+    else:
+        parts.append(
+            f'<rect x="{left_x}" y="{left_y}" width="{left_w}" height="{card_h}" rx="24" '
+            f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
+            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<rect x="{right_x}" y="{right_y}" width="{right_w}" height="{card_h}" rx="24" '
+            f'fill="{palette["card"]}" stroke="{palette["hairline"]}" '
+            f'stroke-opacity="{palette["hairline_opacity"]}" stroke-width="1"/>'
+        )
 
     # ---- Left Hero Card ----
     hero_label = copy["hero_spend"] if has_pricing else copy["hero_tokens"]
@@ -641,10 +992,15 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
 
     tools = _collapse_tools(summary["tools"], copy["other"])
     seg_x, seg_y, seg_w, seg_h = 660, 174, 460, 14
+    track_fill_attr = (
+        f'fill="{palette["track"]}" fill-opacity="{palette["track_fill_opacity"]}"'
+        if is_styled and palette.get("track_fill_opacity", "1") != "1"
+        else f'fill="{palette["track"]}"'
+    )
     if not tools or is_empty:
         parts.append(
             f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" '
-            f'rx="7" fill="{palette["track"]}"/>'
+            f'rx="7" {track_fill_attr}/>'
         )
     else:
         parts.append(
@@ -653,7 +1009,7 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
         )
         parts.append(
             f'<rect x="{seg_x}" y="{seg_y}" width="{seg_w}" height="{seg_h}" '
-            f'rx="7" fill="{palette["track"]}"/>'
+            f'rx="7" {track_fill_attr}/>'
         )
         parts.append('<g clip-path="url(#seg-clip)">')
         seg_gap = 2.0
@@ -738,7 +1094,7 @@ def render_svg(summary, *, theme="dark", lang="en", demo=False):
             )
             parts.append(
                 f'<rect x="660" y="{ry + 10}" width="460" height="6" rx="3" '
-                f'fill="{palette["track"]}"/>'
+                f'{track_fill_attr}/>'
             )
             bar_fill_w = max(6.0, 460.0 * (row["share"] / max_share))
             color = series[min(idx, len(series) - 1)]
@@ -773,17 +1129,19 @@ def build_card(
     lang="en",
     today=None,
     demo=False,
+    skin="classic",
 ):
     """Build and render the anonymized SVG card from ``records``."""
     start, end = _resolve_range(since=since, until=until, today=today)
     summary = build_summary(records, start, end)
-    return render_svg(summary, theme=theme, lang=lang, demo=demo)
+    return render_svg(summary, theme=theme, lang=lang, demo=demo, skin=skin)
 
 
 def run(args, sources, lang):
     """CLI entry point for ``tokens card``."""
     copy = TEXT["zh" if lang == "zh" else "en"]
     theme = getattr(args, "theme", None) or "dark"
+    skin = getattr(args, "skin", None) or "classic"
     use_demo = bool(getattr(args, "demo", False))
     today = datetime.now(config.TZ).date()
 
@@ -821,6 +1179,7 @@ def run(args, sources, lang):
         lang=lang,
         today=today,
         demo=use_demo,
+        skin=skin,
     )
 
     if args.output == "-":

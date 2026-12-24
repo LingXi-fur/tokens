@@ -69,6 +69,7 @@ LOGIC_TESTS = (
     "tests.test_mcp_project_privacy",
     "tests.test_pricing_sync_script",
     "tests.test_homebrew_formula_script",
+    "tests.test_capture_readme_preview",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
