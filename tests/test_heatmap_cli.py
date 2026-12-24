@@ -282,20 +282,37 @@ class HeatmapDataAndHonestyTests(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(
             set(data.keys()),
-            {"schema", "weeks", "window", "totals", "days", "top_tools", "top_models", "demo"},
+            {"schema", "metric", "weeks", "window", "totals", "days", "top_tools", "top_models", "demo"},
         )
         self.assertEqual(data["schema"], 1)
+        self.assertEqual(data["metric"], "tokens")
         self.assertEqual(set(data["window"].keys()), {"start", "end", "timezone"})
         self.assertEqual(
             set(data["totals"].keys()),
             {
-                "tokens", "requests", "cost_usd", "cost_priced", "unpriced_tokens",
-                "active_days", "current_streak", "longest_streak", "peak_day", "peak_tokens",
+                "tokens", "requests", "total_calls", "cost_usd", "total_cost_usd",
+                "cost_priced", "unpriced_tokens",
+                "active_days", "current_streak", "current_streak_days",
+                "longest_streak", "longest_streak_days",
+                "peak_day", "peak_tokens", "peak_calls", "peak_cost_usd",
+                "peak_metric_day", "peak_cost_partial",
             },
         )
+        self.assertEqual(data["totals"]["total_calls"], data["totals"]["requests"])
+        self.assertEqual(data["totals"]["total_cost_usd"], data["totals"]["cost_usd"])
+        self.assertEqual(data["totals"]["current_streak_days"], data["totals"]["current_streak"])
+        self.assertEqual(data["totals"]["longest_streak_days"], data["totals"]["longest_streak"])
         for day in data["days"]:
-            self.assertEqual(set(day.keys()), {"date", "tokens", "requests", "level"})
+            self.assertEqual(
+                set(day.keys()),
+                {"date", "tokens", "requests", "calls", "cost_usd", "cost_priced", "unpriced_tokens", "level"},
+            )
+            self.assertEqual(day["calls"], day["requests"])
             self.assertIn(day["level"], (0, 1, 2, 3, 4))
+        for tool in data["top_tools"]:
+            self.assertTrue({"source", "label", "tokens", "requests", "calls", "cost_usd", "cost_priced", "unpriced_tokens", "share_pct"} <= set(tool.keys()))
+        for mdl in data["top_models"]:
+            self.assertTrue({"model", "tokens", "requests", "calls", "cost_usd", "cost_priced", "unpriced_tokens", "share_pct"} <= set(mdl.keys()))
 
     def test_unpriced_and_partial_cost_honesty(self) -> None:
         anchor = date(2026, 12, 23)
@@ -567,6 +584,247 @@ class HeatmapPrivacyAndIoTests(unittest.TestCase):
         _assert_safe_svg(self, svg)
         self.assertNotIn('font-weight="650"', svg)
         self.assertIn('font-weight="600"', svg)
+
+
+class HeatmapMetricsTests(unittest.TestCase):
+    def test_all_metrics_themes_and_langs_render_safe_svg(self) -> None:
+        anchor = date(2026, 12, 23)
+        for metric in ("tokens", "cost", "calls"):
+            for theme in ("auto", "light", "dark", "glass"):
+                for lang in ("en", "zh"):
+                    with self.subTest(metric=metric, theme=theme, lang=lang):
+                        rc, out, err = _run_cli(
+                            [
+                                "heatmap", "--demo",
+                                "--metric", metric,
+                                "--theme", theme,
+                                "--lang", lang,
+                                "--timezone", "UTC",
+                            ],
+                            today=anchor,
+                        )
+                        self.assertEqual(rc, 0, err)
+                        self.assertEqual(err, "")
+                        _assert_safe_svg(self, out)
+                        self.assertIn("font-variant-numeric:tabular-nums", out)
+                        if theme == "auto":
+                            self.assertIn("@media (prefers-color-scheme: dark)", out)
+                        if theme == "glass":
+                            self.assertIn("glass-bg", out)
+                            self.assertIn("glass-border", out)
+                            self.assertIn('y1="1" x2="', out)
+                        if lang == "en":
+                            self.assertIn("Active ", out)
+                            self.assertIn("Streak ", out)
+                            self.assertIn("Best ", out)
+                        else:
+                            self.assertIn("活跃 ", out)
+                            self.assertIn("连续 ", out)
+                            self.assertIn("最长 ", out)
+                        if metric == "cost":
+                            self.assertIn("Cost" if lang == "en" else "花费", out)
+                        elif metric == "calls":
+                            self.assertIn("Calls" if lang == "en" else "调用", out)
+
+    def test_demo_metrics_produce_distinct_rich_levels(self) -> None:
+        anchor = date(2026, 12, 23)
+        payloads = {}
+        for metric in ("tokens", "cost", "calls"):
+            rc, out, err = _run_cli(
+                ["heatmap", "--demo", "--metric", metric, "--json", "--timezone", "UTC"],
+                today=anchor,
+            )
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data["metric"], metric)
+            self.assertEqual({d["level"] for d in data["days"]}, {0, 1, 2, 3, 4})
+            payloads[metric] = data
+
+        # Totals remain consistent across metric views.
+        self.assertEqual(payloads["tokens"]["totals"]["tokens"], payloads["cost"]["totals"]["tokens"])
+        self.assertEqual(payloads["tokens"]["totals"]["total_calls"], payloads["calls"]["totals"]["total_calls"])
+        self.assertEqual(payloads["tokens"]["totals"]["total_cost_usd"], payloads["cost"]["totals"]["total_cost_usd"])
+        # Demo cost & calls views should highlight different intensity patterns.
+        cost_levels = [d["level"] for d in payloads["cost"]["days"]]
+        calls_levels = [d["level"] for d in payloads["calls"]["days"]]
+        self.assertNotEqual(cost_levels, calls_levels)
+
+    def test_metric_cost_unpriced_only_and_partial_honesty(self) -> None:
+        anchor = date(2026, 12, 23)
+        priced_model, _rates = _pick_priced_model()
+
+        unpriced_only = [
+            _make_record(day_str="2026-12-22", model="mystery-unpriced-99", input_tok=5000, output_tok=2000),
+            _make_record(day_str="2026-12-23", model="mystery-unpriced-88", input_tok=3000, output_tok=1000),
+        ]
+        rc_j, out_j, _ = _run_cli(
+            ["heatmap", "--metric", "cost", "--json", "--timezone", "UTC"],
+            records_loader=lambda **_k: unpriced_only,
+            today=anchor,
+        )
+        self.assertEqual(rc_j, 0)
+        data = json.loads(out_j)
+        self.assertFalse(data["totals"]["cost_priced"])
+        self.assertIsNone(data["totals"]["cost_usd"])
+        self.assertIsNone(data["totals"]["total_cost_usd"])
+        self.assertEqual(data["totals"]["unpriced_tokens"], 11_000)
+        self.assertTrue(all(d["level"] == 0 for d in data["days"]))
+
+        for lang, marker, overlay in (
+            ("en", "unpriced", "Unpriced · no reference rate"),
+            ("zh", "待定价", "待定价 · 暂无参考价"),
+        ):
+            rc_s, svg, err = _run_cli(
+                ["heatmap", "--metric", "cost", "--lang", lang, "--timezone", "UTC"],
+                records_loader=lambda **_k: unpriced_only,
+                today=anchor,
+            )
+            self.assertEqual(rc_s, 0, err)
+            _assert_safe_svg(self, svg)
+            self.assertIn(marker, svg)
+            self.assertIn(overlay, svg)
+            self.assertNotIn("$0.00", svg)
+
+        # Partial pricing: priced day gets level > 0, unpriced-only day stays level 0.
+        mixed = [
+            _make_record(day_str="2026-12-21", model=priced_model, input_tok=100_000, output_tok=20_000),
+            _make_record(day_str="2026-12-22", model="mystery-unpriced-99", input_tok=10_000, output_tok=5_000),
+        ]
+        rc_mj, out_mj, _ = _run_cli(
+            ["heatmap", "--metric", "cost", "--json", "--timezone", "UTC"],
+            records_loader=lambda **_k: mixed,
+            today=anchor,
+        )
+        self.assertEqual(rc_mj, 0)
+        mixed_data = json.loads(out_mj)
+        by_date = {d["date"]: d for d in mixed_data["days"]}
+        self.assertGreater(by_date["2026-12-21"]["level"], 0)
+        self.assertEqual(by_date["2026-12-22"]["level"], 0)
+        self.assertFalse(by_date["2026-12-22"]["cost_priced"])
+        self.assertIsNone(by_date["2026-12-22"]["cost_usd"])
+
+        rc_ms, svg_m, _ = _run_cli(
+            ["heatmap", "--metric", "cost", "--lang", "en", "--timezone", "UTC"],
+            records_loader=lambda **_k: mixed,
+            today=anchor,
+        )
+        self.assertEqual(rc_ms, 0)
+        _assert_safe_svg(self, svg_m)
+        self.assertIn("~$", svg_m)
+        self.assertIn("15.0K unpriced tokens", svg_m)
+
+    def test_streak_ending_yesterday_and_broken_streak(self) -> None:
+        # Active yesterday + 2 days before -> current streak is 3 days even with today empty.
+        ending_yesterday = [
+            _make_record(day_str="2026-12-10", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-11", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-12", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-13", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-20", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-21", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-22", input_tok=1000, output_tok=0),
+        ]
+        d_yest = heatmap_cli.build_heatmap(ending_yesterday, weeks=4, today=date(2026, 12, 23), tz_name="UTC")
+        self.assertEqual(d_yest["totals"]["active_days"], 7)
+        self.assertEqual(d_yest["totals"]["current_streak_days"], 3)
+        self.assertEqual(d_yest["totals"]["longest_streak_days"], 4)
+
+        # Same records evaluated one day later (2-day gap) -> current streak resets to 0.
+        d_broken = heatmap_cli.build_heatmap(ending_yesterday, weeks=4, today=date(2026, 12, 24), tz_name="UTC")
+        self.assertEqual(d_broken["totals"]["active_days"], 7)
+        self.assertEqual(d_broken["totals"]["current_streak_days"], 0)
+        self.assertEqual(d_broken["totals"]["longest_streak_days"], 4)
+
+    def test_invalid_metric_exit_2_and_help(self) -> None:
+        for bad in ("usd", "requests", "", "COST"):
+            with self.subTest(metric=bad):
+                rc, out, err = _run_cli(["heatmap", "--demo", "--metric", bad, "--lang", "en"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(len(err.strip().splitlines()), 1)
+                self.assertIn("--metric", err)
+
+        rc_zh, out_zh, err_zh = _run_cli(["heatmap", "--demo", "--metric", "bogus", "--lang", "zh"])
+        self.assertEqual(rc_zh, 2)
+        self.assertEqual(out_zh, "")
+        self.assertEqual(len(err_zh.strip().splitlines()), 1)
+        self.assertIn("参数错误", err_zh)
+
+        rc_h_en, help_en, _ = _run_cli(["heatmap", "--help", "--lang", "en"])
+        self.assertEqual(rc_h_en, 0)
+        self.assertIn("--metric", help_en)
+
+        rc_h_zh, help_zh, _ = _run_cli(["heatmap", "--help", "--lang", "zh"])
+        self.assertEqual(rc_h_zh, 0)
+        self.assertIn("--metric", help_zh)
+
+    def test_privacy_canaries_across_cost_and_calls_metrics(self) -> None:
+        canaries = [
+            "/Users/secret/private-proj",
+            "SECRET_REPO_XYZ",
+            "sess-secret-999",
+            "PROMPT_SECRET_TOKEN",
+        ]
+        recs = [
+            _make_record(
+                day_str="2026-12-22",
+                model='claude-<image>&"\'model',
+                input_tok=4000,
+                output_tok=1000,
+                extra={
+                    "project": canaries[0],
+                    "repo": canaries[1],
+                    "session_id": canaries[2],
+                    "prompt": canaries[3],
+                },
+            )
+        ]
+        for metric in ("cost", "calls"):
+            for as_json in (False, True):
+                argv = ["heatmap", "--metric", metric, "--timezone", "UTC"]
+                if as_json:
+                    argv.append("--json")
+                rc, out, err = _run_cli(
+                    argv,
+                    records_loader=lambda **_k: recs,
+                    today=date(2026, 12, 23),
+                )
+                self.assertEqual(rc, 0, err)
+                for canary in canaries:
+                    self.assertNotIn(canary, out)
+                if not as_json:
+                    _assert_safe_svg(self, out)
+
+    def test_windows_cp1252_stdio_safety(self) -> None:
+        class _Cp1252Buffer(io.TextIOWrapper):
+            def __init__(self) -> None:
+                super().__init__(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")
+
+            def text(self) -> str:
+                self.flush()
+                return self.buffer.getvalue().decode(self.encoding)
+
+        env_patch = {k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"}
+        with mock.patch.dict(os.environ, env_patch, clear=True):
+            out_buf = _Cp1252Buffer()
+            err_buf = _Cp1252Buffer()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = heatmap_cli.run_cli(
+                    ["heatmap", "--demo", "--metric", "cost", "--lang", "zh", "--timezone", "UTC"],
+                    today=date(2026, 12, 23),
+                )
+            self.assertEqual(rc, 0, err_buf.text())
+            _assert_safe_svg(self, out_buf.text())
+            self.assertIn("活跃", out_buf.text())
+
+            out_err_buf = _Cp1252Buffer()
+            err_err_buf = _Cp1252Buffer()
+            with contextlib.redirect_stdout(out_err_buf), contextlib.redirect_stderr(err_err_buf):
+                rc2 = heatmap_cli.run_cli(
+                    ["heatmap", "--demo", "--metric", "invalid", "--lang", "zh"],
+                )
+            self.assertEqual(rc2, 2)
+            self.assertIn("参数错误", err_err_buf.text())
 
 
 if __name__ == "__main__":
