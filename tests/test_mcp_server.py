@@ -754,6 +754,17 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertGreater(udata["month_spent_usd"], 0)
         self.assertGreater(udata["daily_burn_usd"], 0)
         self.assertGreater(udata["projected_month_usd"], 0)
+        self.assertIn("projected_cap_day", udata)
+        self.assertIn("days_until_cap", udata)
+        self.assertIsNone(udata["projected_cap_day"])
+        self.assertIsNone(udata["days_until_cap"])
+        self.assertIsInstance(udata["by_source"], list)
+        self.assertGreater(len(udata["by_source"]), 0)
+        for row in udata["by_source"]:
+            self.assertEqual(
+                {"source", "spent_usd", "share_pct", "priced_tokens", "unpriced_tokens"},
+                set(row.keys()),
+            )
         self.assertEqual(udata["unpriced_tokens"], 500 if self.now_dt.day > 1 else 0)
 
         # Configure budget and query with source filter & explicit timezone.
@@ -783,6 +794,9 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertEqual(cdata["warn_percent"], 80)
         self.assertIsNotNone(cdata["month_percent"])
         self.assertIsNotNone(cdata["daily_percent"])
+        self.assertIn("projected_cap_day", cdata)
+        self.assertIn("days_until_cap", cdata)
+        self.assertEqual([row["source"] for row in cdata["by_source"]], ["claude"])
         self.assertEqual(snap_after_set, _snapshot_dir(self.cache))
 
         # Validation errors -> isError: True
@@ -975,6 +989,10 @@ class McpServerUnitTests(unittest.TestCase):
         self.assertTrue(budget["configured"])
         self.assertEqual(budget["monthly_usd"], 80.0)
         self.assertEqual(budget["daily_usd"], 8.0)
+        self.assertIn("projected_cap_day", budget)
+        self.assertIn("days_until_cap", budget)
+        self.assertIsInstance(budget["by_source"], list)
+        self.assertGreater(len(budget["by_source"]), 0)
         self.assertNotIn("config_path", budget)
 
         models_top = payloads["tokens://models/top"]
