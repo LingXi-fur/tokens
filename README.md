@@ -102,6 +102,20 @@ tokens badge --metric tokens --period month --output badge.svg
 
 See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#quickstart) for tool-specific setup, Windows PowerShell instructions, and login services (`tokens service install`).
 
+## Is today unusually busy for this time of day?
+
+**Pulse · 0.7.0 source preview**　Open the generated `pulse.html` and switch between tokens and calls. Do the peaks line up? Remove `--demo` to see your own patterns.
+
+```sh
+./run pulse --demo --format html --output pulse.html
+./run pulse --days 28 --source codex
+./run pulse --format svg --output pulse.svg
+```
+
+![Synthetic token activity peaks on weekday afternoons and weekend evenings](https://raw.githubusercontent.com/LingXi-fur/tokens/2a0a2e9a3ea763b586b964bc44b8b26b01a491ef/docs/assets/pulse.svg)
+
+This card uses synthetic data. SVG shows active days and relative patterns while hiding dates and usage totals. Keep HTML and JSON private as they include precise usage and times.
+
 ## Why `tokens`?
 
 - **Eight AI coding tools in one local view** — Auto-discovers Claude Code, Gemini CLI, Codex, OpenCode, Antigravity, **Cline / Roo / Kilo Code** (15 roots across VS Code, Insiders, Cursor, Windsurf, VSCodium), **Pi**, and **Qwen Code** (`--source auto`), honoring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `OPENCODE_DB`, `TOKENS_ANTIGRAVITY_DIR`, `TOKENS_CLINE_DIR`, `PI_CODING_AGENT_DIR`, and `TOKENS_QWEN_DIR` / `QWEN_HOME`. All readable logs stay on your machine.
@@ -119,6 +133,7 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 |---|---|
 | `tokens day \| week \| month \| all` | Terminal reports with a 14-period sparkline (supports `--since 7d`, `--until`, `--source`, `--lang`). |
 | `tokens serve --open` / `dashboard` | Live loopback-only Liquid Glass dashboard (`127.0.0.1`, default `300` s) or offline HTML snapshot (`--anonymize`). |
+| `tokens pulse` | Compare today with the past week at the same hour and explore a 7×24 heatmap (0.7.0 source preview). |
 | `tokens demo --open` / `watch` | Synthetic dashboard preview, or live terminal watcher polling loopback `/api/line` (`--once`, `--demo`). |
 | `tokens heatmap` / `badge` / `wrapped` | Adaptive GitHub README SVG heatmap (`4–52` weeks), Shields.io-style SVG badges, and privacy-safe `term`/`md`/`svg`/`json` recaps. |
 | `tokens card` / `compare` / `projects` | 1200×630 SVG card, offline model cost simulator, and fast project-basename spend & token leaderboard (`--format term\|md\|json`). |

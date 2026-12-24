@@ -102,6 +102,20 @@ tokens badge --metric tokens --period month --output badge.svg
 
 各工具详细引导、Windows PowerShell 步骤与开机自启（`tokens service install`）见[快速开始文档](https://lingxi-fur.github.io/tokens/zh/getting-started.html#quickstart)。
 
+## 今天到现在，AI 用量比平时高吗？
+
+**Pulse · 0.7.0 源码预览**　试用合成数据，打开本地生成的 `pulse.html`，切换 Token 和调用次数，看看高峰是否重合。去掉 `--demo` 即可查看自己的数据。
+
+```sh
+./run pulse --lang zh --demo --format html --output pulse.html
+./run pulse --days 28 --source codex
+./run pulse --format svg --output pulse.svg
+```
+
+![合成演示中，工作日的 Token 用量集中在下午，周末集中在晚上](https://raw.githubusercontent.com/LingXi-fur/tokens/2a0a2e9a3ea763b586b964bc44b8b26b01a491ef/docs/assets/pulse.svg)
+
+下图由合成数据生成。分享 SVG 会透露活跃天数和时段规律，具体用量与日期已隐藏。HTML 和 JSON 保留精确用量和时间，请留在本机。
+
 ## 为什么选 `tokens`？
 
 - **八个 AI 编程工具一站本地查看** — 自动发现 Claude Code、Gemini CLI、Codex、OpenCode、Antigravity、**Cline / Roo / Kilo Code**（覆盖 VS Code、Insiders、Cursor、Windsurf、VSCodium 共 15 个根目录）、**Pi** 与 **Qwen Code**（`--source auto`），尊重 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`、`TOKENS_ANTIGRAVITY_DIR`、`TOKENS_CLINE_DIR`、`PI_CODING_AGENT_DIR` 与 `TOKENS_QWEN_DIR` / `QWEN_HOME`。所有可读日志均留在本机。
@@ -119,6 +133,7 @@ tokens badge --metric tokens --period month --output badge.svg
 |---|---|
 | `tokens day \| week \| month \| all` | 终端统计报告，附 14 周期迷你走势图（支持 `--since 7d`、`--until`、`--source`、`--lang`）。 |
 | `tokens serve --open` / `dashboard` | 本机回环液态玻璃实时看板（`127.0.0.1`，默认 `300` 秒）或离线 HTML 快照（`--anonymize`）。 |
+| `tokens pulse` | 按星期和小时查看用量，与过去一周同一时刻对比（0.7.0 源码预览）。 |
 | `tokens demo --open` / `watch` | 合成数据演示看板，或终端实时监视本机 `/api/line`（`--once`、`--demo`）。 |
 | `tokens heatmap` / `badge` / `wrapped` | 自适应 GitHub README SVG 热力图（`4–52` 周）、Shields.io 风格徽章与隐私安全 `term`/`md`/`svg`/`json` 回顾。 |
 | `tokens card` / `compare` / `projects` | 1200×630 SVG 摘要卡、离线模型成本模拟，以及快速按项目目录名统计花费与 Token 排行榜（`--format term\|md\|json`）。 |
