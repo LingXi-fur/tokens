@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
+### Added
+- 新增 `pi` 与 `qwen` 本地数据源自动发现，仅解析 token 与模型元数据 / Auto-discover local `pi` and `qwen` sources (token and model metadata only).
+- 新增 `tokens pricing override`，支持离线自定义及 `--free` 模型费率覆写 / Offline custom and `--free` model pricing overrides via `tokens pricing override`.
+- 新增 `tokens projects`、`tokens compare`、`tokens audit` 与 `tokens budget check` 命令 / Added local project leaderboard, model cost replay, cost audit, and CI budget gate commands.
+- 新增 `tokens heatmap`、`tokens badge`、`tokens wrapped`、`tokens watch` 与 `tokens completion` / Added SVG heatmap, badges, coding recap, terminal watcher, and shell completion.
+
+### Changed
+- 仪表盘更新为 Liquid Glass Bento 界面，新增只读预算水位线与 `BigInt` 模型费率回放 / Updated dashboard to Liquid Glass Bento UI with read-only budget waterlines and `BigInt` rate replay.
+- `tokens mcp` 升级至只读 v3.2（9 工具、7 资源、4 双语提示词），Cline 系自动发现扩展至 15 路径，`tokens setup` 增至 12 项可逆集成 / Updated `tokens mcp` to read-only v3.2 (9 tools, 7 resources, 4 prompts), expanded Cline-family discovery to 15 roots, and expanded to 12 reversible `tokens setup` integrations.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

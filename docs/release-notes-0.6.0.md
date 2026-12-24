@@ -1,6 +1,4 @@
-# tokens 0.6.0 Release Notes (Draft)
-
-> **Draft notice:** Target release `v0.6.0`. This document summarizes the full unified milestone (`#144`–`#175`, 32 capabilities) built on top of `v0.5.0`, and may be revised before the final `v0.6.0` tag.
+# tokens 0.6.0 Release Notes
 
 `tokens` 0.6.0 brings **8 local auto-discovered sources** (adding `pi` and `qwen`), **offline custom & `--free` model pricing overrides across CLI, Dashboard & Live Cost Modal**, a **fast `tokens projects` repo leaderboard**, an **Apple Liquid Glass Bento dashboard** with **read-only budget waterlines** and **BigInt Model Rate Replay**, **privacy-safe GitHub README heatmaps & badges**, a **read-only MCP v3.2 server** (9 tools, 7 resources, 4 bilingual prompts), **12 reversible integrations**, and **CI-ready budget gates**—while keeping every log scan strictly local and zero-network.
 
@@ -139,7 +137,6 @@
 - **No breaking CLI flags or cache-version bumps** across `#144`–`#175`; existing `v0.5.0` MCP tool names and `export --csv`/`--jsonl` remain backward-compatible.
 - **Restart `tokens serve`** after upgrading to load Liquid Glass Phases 1–3, `replay.js`, `budget_targets` waterline support, loopback `POST /api/pricing/overrides` Cost Modal CLI sync, and expanded source discovery (`pi`, `qwen` + 15 Cline-family roots).
 - **New optional environment variables:** `PI_CODING_AGENT_DIR`, `TOKENS_QWEN_DIR`, `QWEN_HOME`, `TOKENS_CLINE_DIR` (all 15 roots), `TOKENS_CLAUDE_MCP_CONFIG`, `TOKENS_CURSOR_MCP_CONFIG`, `TOKENS_CODEX_CONFIG`, `TOKENS_GEMINI_SETTINGS`, `TOKENS_WINDSURF_MCP_CONFIG`, `TOKENS_SWIFTBAR_DIR`, `TOKENS_RAYCAST_DIR`, `TOKENS_SKETCHYBAR_DIR`, `TOKENS_WAYBAR_DIR`.
-- **Version metadata:** `pyproject.toml` remains at `0.5.0` on the pre-release integration branch until the final `v0.6.0` release cut.
 
 ## Known Limitations
 
