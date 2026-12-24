@@ -318,6 +318,156 @@ class BentoShareCardTests(unittest.TestCase):
             self.assertTrue(info["isDemo"])
             self.assertGreater(info["pngLen"], 5000)
             self.assertLessEqual(info["scrollW"], 390)
+
+            # Switch to 1:1 square on mobile viewport — stays crisp with zero overflow
+            page.click('[data-share-aspect="square"]')
+            sq_info = page.evaluate(
+                """() => {
+                    const data = window.__bentoShareCardData();
+                    const c = document.getElementById('bento-share-canvas');
+                    const p = document.getElementById('bento-share-preview');
+                    const r = p.getBoundingClientRect();
+                    return {
+                        isDemo: data.isDemo,
+                        w: c.width,
+                        h: c.height,
+                        aspect: p.getAttribute('data-aspect'),
+                        pressed: document.querySelector('[data-share-aspect="square"]').getAttribute('aria-pressed'),
+                        pngLen: c.toDataURL('image/png').length,
+                        scrollW: document.documentElement.scrollWidth,
+                        left: r.left,
+                        right: r.right,
+                        rectW: r.width,
+                        rectH: r.height,
+                    };
+                }"""
+            )
+            self.assertTrue(sq_info["isDemo"])
+            self.assertEqual((sq_info["w"], sq_info["h"]), (2160, 2160))
+            self.assertEqual(sq_info["aspect"], "square")
+            self.assertEqual(sq_info["pressed"], "true")
+            self.assertGreater(sq_info["pngLen"], 5000)
+            self.assertLessEqual(sq_info["scrollW"], 390)
+            self.assertGreaterEqual(sq_info["left"], 0)
+            self.assertLessEqual(sq_info["right"], 390)
+            self.assertAlmostEqual(sq_info["rectW"], sq_info["rectH"], delta=2.0)
+            self.assertEqual(errors, [])
+        finally:
+            context.close()
+
+    def test_aspect_toggle_default_wide_and_square_all_skins_themes_and_bilingual(self):
+        context, page, errors = self._open_page(self.html_path, viewport=(1280, 860))
+        try:
+            page.click("#bento-share-btn")
+            page.wait_for_selector("#bento-share-modal.open", state="visible")
+
+            # Default aspect MUST stay 16:9 wide (2400x1260)
+            default_info = page.evaluate(
+                """() => {
+                    const c = document.getElementById('bento-share-canvas');
+                    const p = document.getElementById('bento-share-preview');
+                    return {
+                        w: c.width,
+                        h: c.height,
+                        aspect: p.getAttribute('data-aspect'),
+                        widePressed: document.querySelector('[data-share-aspect="wide"]').getAttribute('aria-pressed'),
+                        squarePressed: document.querySelector('[data-share-aspect="square"]').getAttribute('aria-pressed'),
+                    };
+                }"""
+            )
+            self.assertEqual((default_info["w"], default_info["h"]), (2400, 1260))
+            self.assertEqual(default_info["aspect"], "wide")
+            self.assertEqual(default_info["widePressed"], "true")
+            self.assertEqual(default_info["squarePressed"], "false")
+
+            # Switch to 1:1 square and test all 3 skins x 2 themes
+            page.click('[data-share-aspect="square"]')
+            rendered_urls = {}
+            for theme in ("dark", "light"):
+                page.click(f'[data-share-theme="{theme}"]')
+                for skin in ("glass", "titanium", "ink"):
+                    page.click(f'[data-share-skin="{skin}"]')
+                    snap = page.evaluate(
+                        """() => {
+                            const c = document.getElementById('bento-share-canvas');
+                            const ctx = c.getContext('2d');
+                            const p = document.getElementById('bento-share-preview');
+                            const data = window.__bentoShareCardData();
+                            return {
+                                w: c.width,
+                                h: c.height,
+                                aspect: p.getAttribute('data-aspect'),
+                                skin: p.getAttribute('data-skin'),
+                                px: Array.from(ctx.getImageData(4, 4, 1, 1).data),
+                                url: c.toDataURL('image/png'),
+                                dataJson: JSON.stringify(data),
+                                widePressed: document.querySelector('[data-share-aspect="wide"]').getAttribute('aria-pressed'),
+                                squarePressed: document.querySelector('[data-share-aspect="square"]').getAttribute('aria-pressed'),
+                            };
+                        }"""
+                    )
+                    self.assertEqual((snap["w"], snap["h"]), (2160, 2160))
+                    self.assertEqual(snap["aspect"], "square")
+                    self.assertEqual(snap["skin"], skin)
+                    self.assertEqual(snap["widePressed"], "false")
+                    self.assertEqual(snap["squarePressed"], "true")
+                    self.assertTrue(snap["url"].startswith("data:image/png;base64,"))
+                    if skin == "glass":
+                        expected_corner = [0, 0, 0] if theme == "dark" else [232, 232, 237]
+                        self.assertEqual(snap["px"][:3], expected_corner)
+                    for canary in (CANARY_PROJECT, CANARY_CWD, CANARY_SESSION_ID, CANARY_SESSION_TITLE):
+                        self.assertNotIn(canary, snap["dataJson"])
+                    rendered_urls[(theme, skin)] = snap["url"]
+
+            # All 6 (theme x skin) combinations produce distinct PNGs
+            self.assertEqual(len(set(rendered_urls.values())), 6)
+
+            # Square download filename distinguishes square cards
+            with page.expect_download() as dl_info:
+                page.click("#bento-share-download")
+            self.assertEqual(dl_info.value.suggested_filename, "tokens-card-7d-square.png")
+
+            # Verify ZH aspect ARIA labels exist
+            zh_aspect_aria = page.locator("#bento-share-aspect-seg").get_attribute("aria-label")
+            self.assertTrue(_has_cjk(zh_aspect_aria))
+
+            # Switch back to wide (16:9) and verify restoration
+            page.click('[data-share-aspect="wide"]')
+            wide_back = page.evaluate(
+                """() => {
+                    const c = document.getElementById('bento-share-canvas');
+                    const p = document.getElementById('bento-share-preview');
+                    return { w: c.width, h: c.height, aspect: p.getAttribute('data-aspect') };
+                }"""
+            )
+            self.assertEqual((wide_back["w"], wide_back["h"]), (2400, 1260))
+            self.assertEqual(wide_back["aspect"], "wide")
+            with page.expect_download() as dl_wide:
+                page.click("#bento-share-download")
+            self.assertEqual(dl_wide.value.suggested_filename, "tokens-card-7d.png")
+
+            # Switch language to EN and confirm zero CJK on aspect control
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#bento-share-modal.open", state="hidden")
+            page.click("#mods-btn")
+            page.click("#lang-btn")
+            page.click("#bento-share-btn")
+            page.wait_for_selector("#bento-share-modal.open", state="visible")
+            en_aspect = page.evaluate(
+                """() => {
+                    const seg = document.getElementById('bento-share-aspect-seg');
+                    return {
+                        text: seg.textContent || '',
+                        aria: seg.getAttribute('aria-label') || '',
+                        btnArias: [...seg.querySelectorAll('button')].map(b => b.getAttribute('aria-label') || ''),
+                        btnTitles: [...seg.querySelectorAll('button')].map(b => b.getAttribute('title') || ''),
+                    };
+                }"""
+            )
+            self.assertFalse(_has_cjk(en_aspect["text"]))
+            self.assertFalse(_has_cjk(en_aspect["aria"]))
+            for val in en_aspect["btnArias"] + en_aspect["btnTitles"]:
+                self.assertFalse(_has_cjk(val))
             self.assertEqual(errors, [])
         finally:
             context.close()

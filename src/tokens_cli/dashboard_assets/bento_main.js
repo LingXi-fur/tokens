@@ -2040,6 +2040,22 @@
       shareBtn.setAttribute('aria-label', shareAria);
       shareBtn.setAttribute('title', shareAria);
     }
+    const shareAspectSeg = document.getElementById('bento-share-aspect-seg');
+    if (shareAspectSeg) {
+      shareAspectSeg.setAttribute('aria-label', en ? 'Card aspect ratio' : '卡片比例');
+      const wBtn = shareAspectSeg.querySelector('[data-share-aspect="wide"]');
+      const sBtn = shareAspectSeg.querySelector('[data-share-aspect="square"]');
+      if (wBtn) {
+        const wLbl = en ? 'Wide 16:9 (2400×1260)' : '宽屏 16:9（2400×1260）';
+        wBtn.setAttribute('aria-label', wLbl);
+        wBtn.setAttribute('title', en ? 'Wide 16:9' : '宽屏 16:9');
+      }
+      if (sBtn) {
+        const sLbl = en ? 'Square 1:1 (2160×2160)' : '方图 1:1（2160×2160）';
+        sBtn.setAttribute('aria-label', sLbl);
+        sBtn.setAttribute('title', en ? 'Square 1:1' : '方图 1:1');
+      }
+    }
     const shareThemeSeg = document.getElementById('bento-share-theme-seg');
     if (shareThemeSeg) {
       shareThemeSeg.setAttribute('aria-label', en ? 'Card theme' : '卡片外观');
@@ -2454,6 +2470,7 @@
   // ---- #134 Shareable Anonymized PNG Card (100% client-side Canvas 2D, zero network) ----
   const SHARE_CARD_W = 1200;
   const SHARE_CARD_H = 630;
+  const SHARE_CARD_SQ = 1080;
   const SHARE_CARD_SCALE = 2;
   const SHARE_MAX_SPARK_DAYS = 30;
   const SHARE_MAX_TOOLS = 4;
@@ -2504,6 +2521,7 @@
 
   let shareCardTheme = 'dark';
   let shareCardSkin = 'glass';
+  let shareCardAspect = 'wide';
   let shareLastFocus = null;
 
   function shareCleanLabel(value, maxWidth) {
@@ -2717,6 +2735,9 @@
     if (!ctx) return false;
     const theme = (opts && opts.theme === 'light') ? 'light' : 'dark';
     const skin = (opts && (opts.skin === 'titanium' || opts.skin === 'ink')) ? opts.skin : 'glass';
+    const aspect = (opts && opts.aspect === 'square') ? 'square' : 'wide';
+    const cardW = aspect === 'square' ? SHARE_CARD_SQ : SHARE_CARD_W;
+    const cardH = aspect === 'square' ? SHARE_CARD_SQ : SHARE_CARD_H;
     const en = opts && opts.lang ? opts.lang === 'en' : isEn();
     const basePalette = SHARE_THEMES[theme];
     const p = Object.assign({}, basePalette);
@@ -2787,14 +2808,14 @@
       footerRef: '按官方参考价估算',
     };
 
-    if (canvas.width !== SHARE_CARD_W * SHARE_CARD_SCALE) canvas.width = SHARE_CARD_W * SHARE_CARD_SCALE;
-    if (canvas.height !== SHARE_CARD_H * SHARE_CARD_SCALE) canvas.height = SHARE_CARD_H * SHARE_CARD_SCALE;
+    if (canvas.width !== cardW * SHARE_CARD_SCALE) canvas.width = cardW * SHARE_CARD_SCALE;
+    if (canvas.height !== cardH * SHARE_CARD_SCALE) canvas.height = cardH * SHARE_CARD_SCALE;
     ctx.setTransform(SHARE_CARD_SCALE, 0, 0, SHARE_CARD_SCALE, 0, 0);
     ctx.textBaseline = 'alphabetic';
 
     // Backdrop canvas per selected skin (keeps outer corner pixels pure #000/#E8E8ED on glass skin)
     if (skin === 'titanium') {
-      const bgGrad = ctx.createLinearGradient(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      const bgGrad = ctx.createLinearGradient(0, 0, cardW, cardH);
       if (theme === 'dark') {
         bgGrad.addColorStop(0, '#1B1C20');
         bgGrad.addColorStop(0.5, '#111216');
@@ -2805,26 +2826,29 @@
         bgGrad.addColorStop(1, '#D6D6DD');
       }
       ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      ctx.fillRect(0, 0, cardW, cardH);
       ctx.save();
       ctx.strokeStyle = theme === 'dark' ? 'rgba(255,255,255,0.024)' : 'rgba(0,0,0,0.022)';
       ctx.lineWidth = 1;
-      for (let by = 6; by < SHARE_CARD_H; by += 8) {
+      for (let by = 6; by < cardH; by += 8) {
         ctx.beginPath();
         ctx.moveTo(0, by + 0.5);
-        ctx.lineTo(SHARE_CARD_W, by + 0.5);
+        ctx.lineTo(cardW, by + 0.5);
         ctx.stroke();
       }
       ctx.restore();
     } else if (skin === 'ink') {
       ctx.fillStyle = theme === 'dark' ? '#09090B' : '#F4F4F2';
-      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      ctx.fillRect(0, 0, cardW, cardH);
     } else {
       ctx.fillStyle = p.canvas;
-      ctx.fillRect(0, 0, SHARE_CARD_W, SHARE_CARD_H);
+      ctx.fillRect(0, 0, cardW, cardH);
       // Restrained interior ambient glow kept well clear of outer corner pixels
       ctx.save();
-      const aura = ctx.createRadialGradient(340, 290, 24, 340, 290, 440);
+      const auraX = aspect === 'square' ? cardW * 0.5 : 340;
+      const auraY = aspect === 'square' ? 300 : 290;
+      const auraR = aspect === 'square' ? 480 : 440;
+      const aura = ctx.createRadialGradient(auraX, auraY, 24, auraX, auraY, auraR);
       if (theme === 'dark') {
         aura.addColorStop(0, 'rgba(10,132,255,0.22)');
         aura.addColorStop(0.55, 'rgba(10,132,255,0.06)');
@@ -2835,48 +2859,19 @@
         aura.addColorStop(1, 'rgba(232,232,237,0)');
       }
       ctx.fillStyle = aura;
-      ctx.fillRect(24, 24, SHARE_CARD_W - 48, SHARE_CARD_H - 48);
+      ctx.fillRect(24, 24, cardW - 48, cardH - 48);
       ctx.restore();
     }
 
-    // Top row: brand mark + subtitle
-    fillStrokeRoundRect(ctx, 48, 36, 40, 40, 11, p.accent, null, 0);
-    setCanvasFont(ctx, 18, 700);
-    ctx.fillStyle = p.textOnAccent;
-    ctx.textAlign = 'center';
-    ctx.fillText('Tk', 68, 62);
-
-    ctx.textAlign = 'left';
-    setCanvasFont(ctx, 22, 700);
-    ctx.fillStyle = p.textPrimary;
-    ctx.fillText('tokens', 102, 55);
-    setCanvasFont(ctx, 13, 400);
-    ctx.fillStyle = p.textSecondary;
-    ctx.fillText(copy.subtitle, 102, 74);
-
-    // Top-right period pill
-    const rangeTag = shareRangeLabel(summary.range, summary.days, en);
-    const dateSpan = summary.since && summary.until
-      ? (summary.since === summary.until ? summary.since : `${summary.since} → ${summary.until}`)
-      : '—';
-    const filterSuffix = summary.filteredTool ? `  ·  ${summary.filteredTool}` : '';
-    const periodText = `${rangeTag}  ·  ${dateSpan}${filterSuffix}`;
-    setCanvasFont(ctx, 13, 500);
-    const periodPillW = Math.max(180, Math.min(520, Math.ceil(ctx.measureText(periodText).width) + 34));
-    const periodPillX = 1152 - periodPillW;
-    fillStrokeRoundRect(ctx, periodPillX, 39, periodPillW, 34, 17, p.pill, p.hairline, 1);
-    ctx.fillStyle = p.textPrimary;
-    ctx.textAlign = 'center';
-    ctx.fillText(truncateCanvasText(ctx, periodText, periodPillW - 24), periodPillX + periodPillW / 2, 61);
-
-    // Two Bento cards with skin-specific surface & specular top rim
-    const drawShareBentoCard = (cx, cy, cw, ch) => {
+    // Skin-specific Bento card surface & specular top rim helper
+    const drawShareBentoCard = (cx, cy, cw, ch, cr) => {
+      const rad = cr || 24;
       if (skin === 'glass') {
         const cardFill = theme === 'dark' ? 'rgba(28,28,32,0.88)' : 'rgba(248,248,252,0.88)';
         const borderCol = theme === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(60,60,67,0.12)';
-        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, cardFill, borderCol, 1);
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, rad, cardFill, borderCol, 1);
         ctx.save();
-        canvasRoundRectPath(ctx, cx + 1, cy + 1, cw - 2, ch - 2, 23);
+        canvasRoundRectPath(ctx, cx + 1, cy + 1, cw - 2, ch - 2, rad - 1);
         ctx.clip();
         const topRim = ctx.createLinearGradient(cx, cy, cx, cy + 28);
         topRim.addColorStop(0, theme === 'dark' ? 'rgba(255,255,255,0.13)' : 'rgba(255,255,255,0.75)');
@@ -2895,20 +2890,364 @@
           tg.addColorStop(0.5, '#ECECF0');
           tg.addColorStop(1, '#F2F2F5');
         }
-        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, tg, p.hairline, 1.25);
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, rad, tg, p.hairline, 1.25);
         ctx.save();
         ctx.strokeStyle = theme === 'dark' ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.85)';
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(cx + 24, cy + 1.5);
-        ctx.lineTo(cx + cw - 24, cy + 1.5);
+        ctx.moveTo(cx + rad, cy + 1.5);
+        ctx.lineTo(cx + cw - rad, cy + 1.5);
         ctx.stroke();
         ctx.restore();
       } else {
         const inkCard = theme === 'dark' ? '#111114' : '#FFFFFF';
-        fillStrokeRoundRect(ctx, cx, cy, cw, ch, 24, inkCard, p.hairline, 1.25);
+        fillStrokeRoundRect(ctx, cx, cy, cw, ch, rad, inkCard, p.hairline, 1.25);
       }
     };
+
+    const rangeTag = shareRangeLabel(summary.range, summary.days, en);
+    const dateSpan = summary.since && summary.until
+      ? (summary.since === summary.until ? summary.since : `${summary.since} → ${summary.until}`)
+      : '—';
+    const filterSuffix = summary.filteredTool ? `  ·  ${summary.filteredTool}` : '';
+    const periodText = `${rangeTag}  ·  ${dateSpan}${filterSuffix}`;
+    const callsLabel = (summary.totalCalls === 1 ? copy.callsOne : copy.callsMany)(fmtInt(summary.totalCalls));
+    const metaBits = [];
+    if (hasPricing) {
+      metaBits.push(`${shareFmtTokens(summary.totalTokens)} ${copy.tokensUnit}`);
+      metaBits.push(callsLabel);
+      if (summary.unpricedShare >= 0.05) metaBits.push(copy.unpricedSuffix(Math.round(summary.unpricedShare * 100)));
+    } else {
+      metaBits.push(callsLabel);
+      if (!isEmpty) metaBits.push(copy.noRefPrice);
+    }
+    const metricHint = hasPricing ? copy.bySpend : copy.byTokens;
+    const daily = Array.isArray(summary.daily) ? summary.daily : [];
+    const peakVal = daily.reduce((m, d) => Math.max(m, Number(d.tokens) || 0), 0);
+    const sparkMeta = [copy.lastNDays(Math.max(1, daily.length))];
+    if (peakVal > 0) sparkMeta.push(copy.peak(shareFmtTokens(peakVal)));
+    const tools = Array.isArray(summary.tools) ? summary.tools : [];
+    const models = (summary.models || []).slice(0, SHARE_MAX_MODELS);
+    const footerLeft = hasPricing && summary.currency === 'USD'
+      ? `${copy.footerLeft}  ·  ${copy.footerRef}`
+      : copy.footerLeft;
+
+    if (aspect === 'square') {
+      // ===== 1:1 Square Layout (1080×1080 logical / 2160×2160 px @2x) =====
+      // Header
+      fillStrokeRoundRect(ctx, 52, 46, 44, 44, 12, p.accent, null, 0);
+      setCanvasFont(ctx, 20, 700);
+      ctx.fillStyle = p.textOnAccent;
+      ctx.textAlign = 'center';
+      ctx.fillText('Tk', 74, 75);
+
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 25, 700);
+      ctx.fillStyle = p.textPrimary;
+      ctx.fillText('tokens', 112, 67);
+      setCanvasFont(ctx, 14, 400);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(truncateCanvasText(ctx, copy.subtitle, 340), 112, 88);
+
+      // Top-right period pill (+ optional compact DEMO badge)
+      let demoPillOffset = 0;
+      setCanvasFont(ctx, 14, 500);
+      const maxPeriodW = summary.isDemo ? 390 : 480;
+      const periodPillW = Math.max(170, Math.min(maxPeriodW, Math.ceil(ctx.measureText(periodText).width) + 34));
+      const periodPillX = 1028 - periodPillW;
+      fillStrokeRoundRect(ctx, periodPillX, 50, periodPillW, 36, 18, p.pill, p.hairline, 1);
+      ctx.fillStyle = p.textPrimary;
+      ctx.textAlign = 'center';
+      ctx.fillText(truncateCanvasText(ctx, periodText, periodPillW - 24), periodPillX + periodPillW / 2, 73);
+      if (summary.isDemo) {
+        const demoTag = en ? 'DEMO' : '演示';
+        setCanvasFont(ctx, 12, 700);
+        const demoW = Math.max(54, Math.ceil(ctx.measureText(demoTag).width) + 22);
+        demoPillOffset = demoW + 10;
+        const demoX = periodPillX - demoPillOffset;
+        if (demoX >= 420) {
+          fillStrokeRoundRect(ctx, demoX, 50, demoW, 36, 18, p.savingsBg, p.savingsBorder, 1);
+          ctx.fillStyle = p.savings;
+          ctx.textAlign = 'center';
+          ctx.fillText(demoTag, demoX + demoW / 2, 72);
+        }
+      }
+
+      // Top full-width Hero card
+      drawShareBentoCard(52, 118, 976, 410, 28);
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 17, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(hasPricing ? copy.heroSpend : copy.heroTokens, 92, 168);
+
+      if (hasPricing) {
+        const moneyStr = summary.totalCostText;
+        const heroSize = moneyStr.length <= 8 ? 84 : (moneyStr.length <= 10 ? 72 : 60);
+        const curSize = Math.round(heroSize * 0.60);
+        const curDy = Math.round(heroSize * 0.16);
+        setCanvasFont(ctx, curSize, 700);
+        ctx.fillStyle = p.textSecondary;
+        ctx.fillText(curSym, 92, 258 - curDy);
+        const symW = ctx.measureText(curSym).width + 4;
+        setCanvasFont(ctx, heroSize, 700);
+        ctx.fillStyle = p.textPrimary;
+        ctx.fillText(moneyStr, 92 + symW, 258);
+      } else {
+        const tokStr = shareFmtTokens(summary.totalTokens);
+        setCanvasFont(ctx, 84, 700);
+        ctx.fillStyle = p.textPrimary;
+        ctx.fillText(tokStr, 92, 258);
+        const tokW = ctx.measureText(tokStr).width;
+        setCanvasFont(ctx, 26, 500);
+        ctx.fillStyle = p.textSecondary;
+        ctx.fillText(copy.tokensUnit, 92 + tokW + 12, 258);
+      }
+
+      setCanvasFont(ctx, 17, 400);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(truncateCanvasText(ctx, metaBits.join('  ·  '), 896), 92, 296);
+
+      // Cache savings / read share pill
+      if (summary.cacheSavings >= 0.005) {
+        const pillText = copy.cacheSaved(curSym + shareFmtMoney(summary.cacheSavings));
+        setCanvasFont(ctx, 14, 600);
+        const cpW = Math.max(190, Math.min(896, Math.ceil(ctx.measureText(pillText).width) + 46));
+        fillStrokeRoundRect(ctx, 92, 318, cpW, 36, 18, p.savingsBg, p.savingsBorder, 1);
+        ctx.beginPath();
+        ctx.arc(112, 336, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = p.savings;
+        ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = p.savings;
+        ctx.fillText(pillText, 126, 341);
+      } else if (summary.cacheRead > 0 && summary.totalTokens > 0) {
+        const pillText = copy.cacheReadShare((summary.cacheReadShare * 100).toFixed(1));
+        setCanvasFont(ctx, 14, 500);
+        const cpW = Math.max(150, Math.min(420, Math.ceil(ctx.measureText(pillText).width) + 34));
+        fillStrokeRoundRect(ctx, 92, 318, cpW, 36, 18, p.pill, p.hairline, 1);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = p.textSecondary;
+        ctx.fillText(pillText, 92 + cpW / 2, 341);
+      }
+
+      // Sparkline divider + bars
+      ctx.strokeStyle = p.hairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(92, 370.5);
+      ctx.lineTo(988, 370.5);
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 15, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(copy.dailyActivity, 92, 398);
+      ctx.textAlign = 'right';
+      setCanvasFont(ctx, 13, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.fillText(sparkMeta.join('  ·  '), 988, 398);
+
+      const sqChartX = 92;
+      const sqChartY = 414;
+      const sqChartW = 896;
+      const sqChartH = 80;
+      const sqBaseY = sqChartY + sqChartH;
+      const sqCount = Math.max(1, daily.length);
+      const sqGap = sqCount >= 18 ? 6 : 12;
+      const sqBarW = Math.min(sqCount <= 3 ? 96 : sqChartW, Math.max(6, (sqChartW - sqGap * (sqCount - 1)) / sqCount));
+      const sqTotalW = sqBarW * sqCount + sqGap * (sqCount - 1);
+      const sqStartX = sqChartX + (sqChartW - sqTotalW) / 2;
+      if (daily.length) {
+        daily.forEach((d, idx) => {
+          const bx = sqStartX + idx * (sqBarW + sqGap);
+          const val = Number(d.tokens) || 0;
+          if (peakVal <= 0 || val <= 0) {
+            fillStrokeRoundRect(ctx, bx, sqBaseY - 3, sqBarW, 3, 1.5, p.sparkZero, null, 0);
+            return;
+          }
+          const bh = Math.max(6, (val / peakVal) * sqChartH);
+          const by = sqBaseY - bh;
+          const fill = val === peakVal ? p.sparkPeak : p.sparkBar;
+          fillStrokeRoundRect(ctx, bx, by, sqBarW, bh, Math.min(5, sqBarW / 2), fill, null, 0);
+        });
+        setCanvasFont(ctx, 13, 400);
+        ctx.fillStyle = p.textTertiary;
+        ctx.textAlign = 'left';
+        ctx.fillText(daily[0].date, 92, 514);
+        if (daily.length > 1) {
+          ctx.textAlign = 'right';
+          ctx.fillText(daily[daily.length - 1].date, 988, 514);
+        }
+      }
+
+      // Bottom two Bento cards: Tool Breakdown + Top Models
+      drawShareBentoCard(52, 552, 476, 430, 28);
+      drawShareBentoCard(552, 552, 476, 430, 28);
+
+      // Left card: Tool Breakdown
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 17, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(copy.tools, 88, 600);
+      ctx.textAlign = 'right';
+      setCanvasFont(ctx, 13, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.fillText(metricHint, 492, 600);
+
+      const sqSegX = 88;
+      const sqSegY = 622;
+      const sqSegW = 404;
+      const sqSegH = 18;
+      fillStrokeRoundRect(ctx, sqSegX, sqSegY, sqSegW, sqSegH, 9, p.track, null, 0);
+
+      if (tools.length && !isEmpty) {
+        const barTools = tools.filter(row => row.share > 0);
+        if (barTools.length) {
+          ctx.save();
+          canvasRoundRectPath(ctx, sqSegX, sqSegY, sqSegW, sqSegH, 9);
+          ctx.clip();
+          const segGap = 2.5;
+          const usableW = sqSegW - segGap * Math.max(0, barTools.length - 1);
+          let cursorX = sqSegX;
+          barTools.forEach((row, idx) => {
+            const sw = idx === barTools.length - 1
+              ? (sqSegX + sqSegW) - cursorX
+              : Math.max(5, usableW * row.share);
+            const colorIdx = tools.indexOf(row);
+            ctx.fillStyle = p.series[Math.min(colorIdx >= 0 ? colorIdx : idx, p.series.length - 1)];
+            ctx.fillRect(cursorX, sqSegY, sw, sqSegH);
+            cursorX += sw + segGap;
+          });
+          ctx.restore();
+        }
+
+        const shownTools = tools.slice(0, 5);
+        shownTools.forEach((row, idx) => {
+          const ly = 682 + idx * 58;
+          const color = p.series[Math.min(idx, p.series.length - 1)];
+          ctx.beginPath();
+          ctx.arc(93, ly - 5, 5, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+
+          const pctStr = shareFmtPct(row.share);
+          ctx.textAlign = 'right';
+          setCanvasFont(ctx, 16, 600);
+          ctx.fillStyle = p.textPrimary;
+          ctx.fillText(pctStr, 492, ly);
+          const pctW = ctx.measureText(pctStr).width;
+
+          ctx.textAlign = 'left';
+          setCanvasFont(ctx, 16, 500);
+          ctx.fillStyle = p.textPrimary;
+          ctx.fillText(truncateCanvasText(ctx, row.label, Math.max(120, 368 - pctW)), 110, ly);
+
+          setCanvasFont(ctx, 13, 400);
+          ctx.fillStyle = p.textSecondary;
+          const toolSub = hasPricing
+            ? `${curSym}${shareFmtMoney(row.value)}  ·  ${shareFmtTokens(row.tokens)} ${copy.tokensUnit}`
+            : `${shareFmtTokens(row.tokens)} ${copy.tokensUnit}`;
+          ctx.fillText(truncateCanvasText(ctx, toolSub, 382), 110, ly + 20);
+
+          if (idx < shownTools.length - 1) {
+            ctx.strokeStyle = p.hairline;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(110, ly + 32.5);
+            ctx.lineTo(492, ly + 32.5);
+            ctx.stroke();
+          }
+        });
+      } else {
+        ctx.textAlign = 'center';
+        setCanvasFont(ctx, 15, 400);
+        ctx.fillStyle = p.textTertiary;
+        ctx.fillText(copy.empty, 290, 790);
+      }
+
+      // Right card: Top Models
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 17, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(copy.models, 588, 600);
+      ctx.textAlign = 'right';
+      setCanvasFont(ctx, 13, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.fillText(metricHint, 992, 600);
+
+      if (!models.length || isEmpty) {
+        ctx.textAlign = 'center';
+        setCanvasFont(ctx, 15, 400);
+        ctx.fillStyle = p.textTertiary;
+        ctx.fillText(copy.empty, 790, 790);
+      } else {
+        const maxShare = Math.max(...models.map(r => r.share), 0.0001);
+        models.forEach((row, idx) => {
+          const ry = 668 + idx * 74;
+          const valText = hasPricing ? (curSym + shareFmtMoney(row.value)) : shareFmtTokens(row.tokens);
+          const rightLabel = `${valText}  ·  ${shareFmtPct(row.share)}`;
+
+          ctx.textAlign = 'right';
+          setCanvasFont(ctx, 14, 500);
+          const rightW = ctx.measureText(rightLabel).width;
+          ctx.fillStyle = p.textSecondary;
+          ctx.fillText(rightLabel, 992, ry);
+
+          ctx.textAlign = 'left';
+          setCanvasFont(ctx, 16, 600);
+          ctx.fillStyle = p.textPrimary;
+          ctx.fillText(truncateCanvasText(ctx, row.key, Math.max(110, 388 - rightW)), 588, ry);
+
+          fillStrokeRoundRect(ctx, 588, ry + 14, 404, 8, 4, p.track, null, 0);
+          if (row.share > 0) {
+            const barFillW = Math.max(8, 404 * (row.share / maxShare));
+            fillStrokeRoundRect(ctx, 588, ry + 14, barFillW, 8, 4, p.series[Math.min(idx, p.series.length - 1)], null, 0);
+          }
+
+          setCanvasFont(ctx, 12, 400);
+          ctx.fillStyle = p.textTertiary;
+          ctx.fillText(`${shareFmtTokens(row.tokens)} ${copy.tokensUnit}`, 588, ry + 38);
+        });
+      }
+
+      // Footer bar
+      ctx.textAlign = 'left';
+      setCanvasFont(ctx, 14, 400);
+      ctx.fillStyle = p.textTertiary;
+      ctx.fillText(truncateCanvasText(ctx, footerLeft, 640), 52, 1028);
+      ctx.textAlign = 'right';
+      setCanvasFont(ctx, 14, 500);
+      ctx.fillStyle = p.textSecondary;
+      ctx.fillText(SHARE_FOOTER_REPO, 1028, 1028);
+      return true;
+    }
+
+    // ===== 16:9 Wide Layout (1200×630 logical / 2400×1260 px @2x) =====
+    // Top row: brand mark + subtitle
+    fillStrokeRoundRect(ctx, 48, 36, 40, 40, 11, p.accent, null, 0);
+    setCanvasFont(ctx, 18, 700);
+    ctx.fillStyle = p.textOnAccent;
+    ctx.textAlign = 'center';
+    ctx.fillText('Tk', 68, 62);
+
+    ctx.textAlign = 'left';
+    setCanvasFont(ctx, 22, 700);
+    ctx.fillStyle = p.textPrimary;
+    ctx.fillText('tokens', 102, 55);
+    setCanvasFont(ctx, 13, 400);
+    ctx.fillStyle = p.textSecondary;
+    ctx.fillText(copy.subtitle, 102, 74);
+
+    // Top-right period pill
+    setCanvasFont(ctx, 13, 500);
+    const periodPillW = Math.max(180, Math.min(520, Math.ceil(ctx.measureText(periodText).width) + 34));
+    const periodPillX = 1152 - periodPillW;
+    fillStrokeRoundRect(ctx, periodPillX, 39, periodPillW, 34, 17, p.pill, p.hairline, 1);
+    ctx.fillStyle = p.textPrimary;
+    ctx.textAlign = 'center';
+    ctx.fillText(truncateCanvasText(ctx, periodText, periodPillW - 24), periodPillX + periodPillW / 2, 61);
+
+    // Two Bento cards
     drawShareBentoCard(48, 108, 560, 432);
     drawShareBentoCard(628, 108, 524, 432);
 
@@ -2941,16 +3280,6 @@
       ctx.fillText(copy.tokensUnit, 84 + tokW + 10, 232);
     }
 
-    const callsLabel = (summary.totalCalls === 1 ? copy.callsOne : copy.callsMany)(fmtInt(summary.totalCalls));
-    const metaBits = [];
-    if (hasPricing) {
-      metaBits.push(`${shareFmtTokens(summary.totalTokens)} ${copy.tokensUnit}`);
-      metaBits.push(callsLabel);
-      if (summary.unpricedShare >= 0.05) metaBits.push(copy.unpricedSuffix(Math.round(summary.unpricedShare * 100)));
-    } else {
-      metaBits.push(callsLabel);
-      if (!isEmpty) metaBits.push(copy.noRefPrice);
-    }
     setCanvasFont(ctx, 15, 400);
     ctx.fillStyle = p.textSecondary;
     ctx.fillText(truncateCanvasText(ctx, metaBits.join('  ·  '), 488), 84, 268);
@@ -2986,15 +3315,11 @@
     ctx.lineTo(572, 350.5);
     ctx.stroke();
 
-    const daily = Array.isArray(summary.daily) ? summary.daily : [];
-    const peakVal = daily.reduce((m, d) => Math.max(m, Number(d.tokens) || 0), 0);
     ctx.textAlign = 'left';
     setCanvasFont(ctx, 13, 500);
     ctx.fillStyle = p.textSecondary;
     ctx.fillText(copy.dailyActivity, 84, 378);
 
-    const sparkMeta = [copy.lastNDays(Math.max(1, daily.length))];
-    if (peakVal > 0) sparkMeta.push(copy.peak(shareFmtTokens(peakVal)));
     ctx.textAlign = 'right';
     setCanvasFont(ctx, 12, 400);
     ctx.fillStyle = p.textTertiary;
@@ -3035,7 +3360,6 @@
     }
 
     // ---- Right Breakdown Card ----
-    const metricHint = hasPricing ? copy.bySpend : copy.byTokens;
     ctx.textAlign = 'left';
     setCanvasFont(ctx, 15, 500);
     ctx.fillStyle = p.textSecondary;
@@ -3045,7 +3369,6 @@
     ctx.fillStyle = p.textTertiary;
     ctx.fillText(metricHint, 1120, 156);
 
-    const tools = Array.isArray(summary.tools) ? summary.tools : [];
     const segX = 660;
     const segY = 174;
     const segW = 460;
@@ -3112,7 +3435,6 @@
     ctx.fillStyle = p.textTertiary;
     ctx.fillText(metricHint, 1120, 314);
 
-    const models = (summary.models || []).slice(0, SHARE_MAX_MODELS);
     if (!models.length || isEmpty) {
       ctx.textAlign = 'center';
       setCanvasFont(ctx, 15, 400);
@@ -3145,9 +3467,6 @@
     }
 
     // Footer bar
-    const footerLeft = hasPricing && summary.currency === 'USD'
-      ? `${copy.footerLeft}  ·  ${copy.footerRef}`
-      : copy.footerLeft;
     ctx.textAlign = 'left';
     setCanvasFont(ctx, 13, 400);
     ctx.fillStyle = p.textTertiary;
@@ -3182,13 +3501,27 @@
     if (preview) preview.setAttribute('data-skin', shareCardSkin);
   }
 
+  function syncShareAspectButtons() {
+    document.querySelectorAll('#bento-share-aspect-seg button[data-share-aspect]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.shareAspect === shareCardAspect));
+    });
+    const preview = document.getElementById('bento-share-preview');
+    if (preview) preview.setAttribute('data-aspect', shareCardAspect);
+  }
+
   function renderBentoShareModalPreview() {
     const canvas = document.getElementById('bento-share-canvas');
     if (!canvas) return null;
+    syncShareAspectButtons();
     syncShareThemeButtons();
     syncShareSkinButtons();
     const summary = buildBentoShareCardData();
-    renderBentoShareCardCanvas(canvas, summary, { theme: shareCardTheme, skin: shareCardSkin, lang: isEn() ? 'en' : 'zh' });
+    renderBentoShareCardCanvas(canvas, summary, {
+      theme: shareCardTheme,
+      skin: shareCardSkin,
+      aspect: shareCardAspect,
+      lang: isEn() ? 'en' : 'zh',
+    });
     return summary;
   }
 
@@ -3234,7 +3567,8 @@
     const canvas = document.getElementById('bento-share-canvas');
     if (!canvas) return;
     renderBentoShareModalPreview();
-    const filename = `tokens-card-${bentoState.range || '7d'}.png`;
+    const aspectSuffix = shareCardAspect === 'square' ? '-square' : '';
+    const filename = `tokens-card-${bentoState.range || '7d'}${aspectSuffix}.png`;
     const en = isEn();
     const trigger = href => {
       const a = document.createElement('a');
@@ -3300,6 +3634,14 @@
   document.getElementById('bento-share-close')?.addEventListener('click', closeBentoShareModal);
   document.getElementById('bento-share-download')?.addEventListener('click', downloadBentoSharePng);
   document.getElementById('bento-share-copy')?.addEventListener('click', copyBentoSharePng);
+  document.querySelectorAll('#bento-share-aspect-seg button[data-share-aspect]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      shareCardAspect = btn.dataset.shareAspect === 'square' ? 'square' : 'wide';
+      setShareStatus('', '');
+      resetShareTilt();
+      renderBentoShareModalPreview();
+    });
+  });
   document.querySelectorAll('#bento-share-theme-seg button[data-share-theme]').forEach(btn => {
     btn.addEventListener('click', () => {
       shareCardTheme = btn.dataset.shareTheme === 'light' ? 'light' : 'dark';
@@ -4292,6 +4634,11 @@
     closeCmdK() { closeCmdK(); },
     setShareSkin(skin) {
       shareCardSkin = (skin === 'titanium' || skin === 'ink') ? skin : 'glass';
+      renderBentoShareModalPreview();
+    },
+    setShareAspect(aspect) {
+      shareCardAspect = aspect === 'square' ? 'square' : 'wide';
+      resetShareTilt();
       renderBentoShareModalPreview();
     },
     render(instant) { renderBentoAll(!!instant); },

@@ -855,6 +855,10 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
     <p id="bento-share-sub" class="bento-share-sub">纯本地生成 PNG，不含项目路径、会话标题或备注</p>
    </div>
    <div class="bento-share-head-controls">
+    <div class="metric-seg bento-share-aspect-seg" id="bento-share-aspect-seg" role="group" aria-label="卡片比例">
+     <button type="button" data-share-aspect="wide" aria-pressed="true" aria-label="宽屏 16:9（2400×1260）" title="宽屏 16:9">16:9</button>
+     <button type="button" data-share-aspect="square" aria-pressed="false" aria-label="方图 1:1（2160×2160）" title="方图 1:1">1:1</button>
+    </div>
     <div class="metric-seg bento-share-skin-seg" id="bento-share-skin-seg" role="group" aria-label="卡片材质">
      <button type="button" data-share-skin="glass" aria-pressed="true">液态玻璃</button>
      <button type="button" data-share-skin="titanium" aria-pressed="false">钛金属</button>
@@ -872,7 +876,7 @@ try{var __l=__LIVE__;var __p=!!(__l&&__l.enabled)&&Object.prototype.hasOwnProper
    </div>
   </div>
   <div class="bento-share-preview-stage" id="bento-share-tilt-stage">
-   <div class="bento-share-preview" id="bento-share-preview" data-skin="glass">
+   <div class="bento-share-preview" id="bento-share-preview" data-skin="glass" data-aspect="wide">
     <canvas id="bento-share-canvas" width="2400" height="1260" role="img" aria-label="匿名用量分享卡片预览"></canvas>
     <div class="bento-share-sheen" aria-hidden="true"></div>
    </div>
