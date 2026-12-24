@@ -8,7 +8,7 @@ requests.
 from __future__ import annotations
 
 import calendar
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import math
@@ -48,6 +48,14 @@ _DEMO_MONTH_PRICED_TOKENS = 14_200_000
 _DEMO_TODAY_PRICED_TOKENS = 980_000
 _DEMO_MONTH_UNPRICED_TOKENS = 125_000
 _DEMO_TODAY_UNPRICED_TOKENS = 25_000
+_DEMO_BY_SOURCE = (
+    {"source": "claude", "spent_usd": 52.30, "priced_tokens": 8_600_000, "unpriced_tokens": 0},
+    {"source": "codex", "spent_usd": 21.40, "priced_tokens": 3_700_000, "unpriced_tokens": 0},
+    {"source": "gemini", "spent_usd": 7.80, "priced_tokens": 1_400_000, "unpriced_tokens": 100_000},
+    {"source": "opencode", "spent_usd": 3.00, "priced_tokens": 500_000, "unpriced_tokens": 25_000},
+)
+_TOP_SOURCES_DISPLAY_LIMIT = 4
+_MD_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#+\-!|~<>])")
 
 _BUDGET_TEXT = {
     "en": {
@@ -59,6 +67,9 @@ _BUDGET_TEXT = {
         "today_spent": "  Today:    {spent}",
         "month_spent": "  Monthly:  {spent}",
         "pace_line": "  Pace:     {burn}/day · Projected month-end: {projected}",
+        "cap_hit_reached": "{sep} Monthly cap reached",
+        "cap_hit_date": "{sep} Est. cap hit: {day} ({days}d)",
+        "sources_line": "  Sources:  {items}",
         "warn_badge": "⚠ At or above {warn_pct}% warning threshold",
         "unpriced_note": "  Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
         "estimate_note": "  Estimated with official reference prices, not actual billing.",
@@ -93,6 +104,9 @@ _BUDGET_TEXT = {
         "gh_monthly_row": "| Monthly ({month}) | {spent} | {limit} | {pct} | {status} |",
         "gh_daily_row": "| Daily ({day}) | {spent} | {limit} | {pct} | {status} |",
         "gh_pace": "- Pace: {burn}/day · Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
+        "gh_cap_hit_reached": " · Monthly cap reached",
+        "gh_cap_hit_date": " · Est. cap hit: {day} ({days}d)",
+        "gh_sources": "- Top sources: {items}",
         "gh_policy": "- Fail policy: `--fail-on {fail_on}` (exit {exit_code})",
         "gh_triggers": "- Triggers: {codes}",
         "gh_warn_pct": "- Warning threshold: {warn_pct}%",
@@ -109,6 +123,9 @@ _BUDGET_TEXT = {
         "today_spent": "  今日：{spent}",
         "month_spent": "  本月：{spent}",
         "pace_line": "  日均：{burn}/天 · 预计月末：{projected}",
+        "cap_hit_reached": "{sep} 已达本月上限",
+        "cap_hit_date": "{sep} 预计触顶：{day}（{days} 天后）",
+        "sources_line": "  来源构成：{items}",
         "warn_badge": "⚠ 已达到或超过 {warn_pct}% 提醒阈值",
         "unpriced_note": "  说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
         "estimate_note": "  金额按官方参考价估算，不是实际扣费。",
@@ -143,6 +160,9 @@ _BUDGET_TEXT = {
         "gh_monthly_row": "| 本月（{month}） | {spent} | {limit} | {pct} | {status} |",
         "gh_daily_row": "| 今日（{day}） | {spent} | {limit} | {pct} | {status} |",
         "gh_pace": "- 日均：{burn}/天 · 预计月末：{projected}（已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
+        "gh_cap_hit_reached": " · 已达本月上限",
+        "gh_cap_hit_date": " · 预计触顶：{day}（{days} 天后）",
+        "gh_sources": "- 主要来源：{items}",
         "gh_policy": "- 失败策略：`--fail-on {fail_on}`（退出码 {exit_code}）",
         "gh_triggers": "- 触发项：{codes}",
         "gh_warn_pct": "- 提醒阈值：{warn_pct}%",
@@ -437,8 +457,78 @@ def _format_usd(amount, *, trim_whole=False):
     return f"${amount:,.2f}"
 
 
+def _source_label(source_name):
+    from . import sources as source_registry
+
+    entry = source_registry.BY_NAME.get(source_name)
+    return entry.label if entry is not None else source_name
+
+
+def _escape_md(text):
+    cleaned = re.sub(r"[\x00-\x1f\x7f\r\n]+", " ", str(text)).strip()
+    return _MD_ESCAPE_RE.sub(r"\\\1", cleaned)
+
+
+def _stream_separator(stream=None):
+    target = sys.stdout if stream is None else stream
+    encoding = getattr(target, "encoding", None) or "utf-8"
+    try:
+        "·".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return "|"
+    return "·"
+
+
+def _project_cap_hit(today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd):
+    """Return ``(projected_cap_day, days_until_cap)`` for the current calendar month."""
+    if monthly_usd is None:
+        return None, None
+    if month_spent_usd >= monthly_usd:
+        return today.isoformat(), 0
+    if daily_burn_usd <= 0.0:
+        return None, None
+    remaining = Decimal(str(monthly_usd)) - Decimal(str(month_spent_usd))
+    burn = Decimal(str(daily_burn_usd))
+    if remaining <= 0 or burn <= 0:
+        return today.isoformat(), 0
+    days_needed = int(math.ceil(remaining / burn))
+    if today.day + days_needed <= days_in_month:
+        return (today + timedelta(days=days_needed)).isoformat(), days_needed
+    return None, None
+
+
+def _format_cap_hit_suffix(projected_cap_day, days_until_cap, *, lang="en", sep="·", markdown=False):
+    if not projected_cap_day or days_until_cap is None:
+        return ""
+    if days_until_cap == 0:
+        if markdown:
+            return _text(lang, "gh_cap_hit_reached")
+        return " " + _text(lang, "cap_hit_reached", sep=sep)
+    if markdown:
+        return _text(lang, "gh_cap_hit_date", day=projected_cap_day, days=days_until_cap)
+    return " " + _text(lang, "cap_hit_date", sep=sep, day=projected_cap_day, days=days_until_cap)
+
+
+def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT):
+    rows = [
+        row for row in (by_source or ())
+        if isinstance(row, dict) and float(row.get("spent_usd") or 0.0) > 0.0
+    ][:limit]
+    if not rows:
+        return ""
+    parts = []
+    for row in rows:
+        label = _source_label(str(row.get("source") or "unknown"))
+        if markdown:
+            label = _escape_md(label)
+        spent = _format_usd(float(row.get("spent_usd") or 0.0))
+        share = float(row.get("share_pct") or 0.0)
+        parts.append(f"{label} {spent} ({share:.1f}%)")
+    return f" {sep} ".join(parts)
+
+
 def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=None):
-    """Compute current month & today estimated spend, burn rate, and projection."""
+    """Compute current month & today estimated spend, burn rate, attribution, and projection."""
     from . import outcomes
 
     rates_table = outcomes._reference_rates()
@@ -455,6 +545,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     month_unpriced_tokens = 0
     today_priced_tokens = 0
     today_unpriced_tokens = 0
+    source_buckets = {}
 
     for record in records or ():
         if not isinstance(record, dict):
@@ -465,6 +556,15 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         if day < month_start or day > today_str:
             continue
         is_today = (day == today_str)
+        raw_source = record.get("source")
+        source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
+        if not source_name:
+            source_name = "unknown"
+        bucket = source_buckets.get(source_name)
+        if bucket is None:
+            bucket = {"cost": Decimal(0), "priced_tokens": 0, "unpriced_tokens": 0}
+            source_buckets[source_name] = bucket
+
         raw_total = record.get("total")
         row_tokens = (
             raw_total
@@ -474,6 +574,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         parts, rates = outcomes._model_rates(record, rates_table)
         if parts is None:
             month_unpriced_tokens += row_tokens
+            bucket["unpriced_tokens"] += row_tokens
             if is_today:
                 today_unpriced_tokens += row_tokens
             continue
@@ -484,6 +585,8 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         row_usd = row_cost / Decimal(1_000_000)
         month_cost += row_usd
         month_priced_tokens += row_tokens
+        bucket["cost"] += row_usd
+        bucket["priced_tokens"] += row_tokens
         if is_today:
             today_cost += row_usd
             today_priced_tokens += row_tokens
@@ -493,12 +596,37 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     daily_burn_usd = round(month_spent_usd / days_elapsed, 6)
     projected_month_usd = round(month_spent_usd / days_elapsed * days_in_month, 6)
 
+    by_source = []
+    for src, bucket in source_buckets.items():
+        src_cost = bucket["cost"]
+        src_spent = round(float(src_cost), 6)
+        src_priced = bucket["priced_tokens"]
+        src_unpriced = bucket["unpriced_tokens"]
+        if src_spent <= 0.0 and src_unpriced <= 0:
+            continue
+        if month_spent_usd > 0.0 and src_spent > 0.0 and month_cost > 0:
+            share_pct = round(float(src_cost / month_cost * Decimal(100)), 1)
+        else:
+            share_pct = 0.0
+        by_source.append({
+            "source": src,
+            "spent_usd": src_spent,
+            "share_pct": share_pct,
+            "priced_tokens": src_priced,
+            "unpriced_tokens": src_unpriced,
+        })
+    by_source.sort(key=lambda row: (-row["spent_usd"], -row["unpriced_tokens"], row["source"]))
+
     cfg = budget_cfg if budget_cfg is not None else None
     configured = cfg is not None
     monthly_usd = cfg["monthly_usd"] if configured else None
     daily_usd = cfg["daily_usd"] if configured else None
     warn_percent = cfg["warn_percent"] if configured else DEFAULT_WARN_PERCENT
     updated_at = cfg["updated_at"] if configured else None
+
+    projected_cap_day, days_until_cap = _project_cap_hit(
+        today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd
+    )
 
     month_percent = (
         round(month_spent_usd / monthly_usd * 100.0, 1)
@@ -533,6 +661,9 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         "warn": warn,
         "daily_burn_usd": daily_burn_usd,
         "projected_month_usd": projected_month_usd,
+        "projected_cap_day": projected_cap_day,
+        "days_until_cap": days_until_cap,
+        "by_source": by_source,
         "unpriced_tokens": month_unpriced_tokens,
         "today_unpriced_tokens": today_unpriced_tokens,
         "priced_tokens": month_priced_tokens,
@@ -541,7 +672,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     }
 
 
-def format_status(report, lang="en"):
+def format_status(report, lang="en", stream=None):
     """Format a budget status dict for terminal output."""
     if not report.get("configured"):
         return "\n".join([
@@ -549,6 +680,7 @@ def format_status(report, lang="en"):
             _text(lang, "configure_hint"),
         ])
 
+    sep = _stream_separator(stream)
     lines = [
         _text(
             lang,
@@ -585,12 +717,24 @@ def format_status(report, lang="en"):
     else:
         lines.append(_text(lang, "today_spent", spent=_format_usd(report["today_spent_usd"])))
 
-    lines.append(_text(
+    pace_line = _text(
         lang,
         "pace_line",
         burn=_format_usd(report["daily_burn_usd"]),
         projected=_format_usd(report["projected_month_usd"]),
-    ))
+    )
+    if sep != "·":
+        pace_line = pace_line.replace("·", sep)
+    pace_line += _format_cap_hit_suffix(
+        report.get("projected_cap_day"),
+        report.get("days_until_cap"),
+        lang=lang,
+        sep=sep,
+    )
+    lines.append(pace_line)
+    sources_items = _format_sources_items(report.get("by_source"), sep=sep)
+    if sources_items:
+        lines.append(_text(lang, "sources_line", items=sources_items))
     if report["warn"]:
         lines.append("  " + _text(lang, "warn_badge", warn_pct=report["warn_percent"]))
     if report["unpriced_tokens"] > 0:
@@ -660,6 +804,25 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None):
     monthly_usd = budget_cfg["monthly_usd"] if configured else None
     daily_usd = budget_cfg["daily_usd"] if configured else None
     warn_percent = budget_cfg["warn_percent"] if configured else _DEMO_WARN_PERCENT
+    projected_cap_day, days_until_cap = _project_cap_hit(
+        today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd
+    )
+    demo_total = Decimal(str(month_spent_usd))
+    by_source = [
+        {
+            "source": row["source"],
+            "spent_usd": round(float(row["spent_usd"]), 6),
+            "share_pct": (
+                round(float(Decimal(str(row["spent_usd"])) / demo_total * Decimal(100)), 1)
+                if demo_total > 0 and row["spent_usd"] > 0
+                else 0.0
+            ),
+            "priced_tokens": row["priced_tokens"],
+            "unpriced_tokens": row["unpriced_tokens"],
+        }
+        for row in _DEMO_BY_SOURCE
+    ]
+    by_source.sort(key=lambda row: (-row["spent_usd"], -row["unpriced_tokens"], row["source"]))
     month_percent = (
         round(month_spent_usd / monthly_usd * 100.0, 1)
         if monthly_usd is not None else None
@@ -692,6 +855,9 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None):
         "warn": warn,
         "daily_burn_usd": daily_burn_usd,
         "projected_month_usd": projected_month_usd,
+        "projected_cap_day": projected_cap_day,
+        "days_until_cap": days_until_cap,
+        "by_source": by_source,
         "unpriced_tokens": _DEMO_MONTH_UNPRICED_TOKENS,
         "today_unpriced_tokens": _DEMO_TODAY_UNPRICED_TOKENS,
         "priced_tokens": _DEMO_MONTH_PRICED_TOKENS,
@@ -787,6 +953,9 @@ def compute_check(
             "daily_burn_usd": status_report.get("daily_burn_usd", 0.0),
         },
         "projected_month_usd": status_report.get("projected_month_usd", 0.0),
+        "projected_cap_day": status_report.get("projected_cap_day"),
+        "days_until_cap": status_report.get("days_until_cap"),
+        "by_source": list(status_report.get("by_source") or ()),
         "unpriced_tokens": status_report.get("unpriced_tokens", 0),
         "today_unpriced_tokens": status_report.get("today_unpriced_tokens", 0),
         "priced_tokens": status_report.get("priced_tokens", 0),
@@ -806,7 +975,7 @@ def _scope_badge(reasons, limit, over_code, warn_code):
     return "OK"
 
 
-def format_check_term(result, lang="en"):
+def format_check_term(result, lang="en", stream=None):
     """Format a ``budget check`` verdict for terminal output (never leaks paths)."""
     status = result["status"]
     verdict = _text(lang, f"check_verdict_{status}")
@@ -818,6 +987,7 @@ def format_check_term(result, lang="en"):
             _text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
         ])
 
+    sep = _stream_separator(stream)
     limits = result["limits"]
     spend = result["spend"]
     lines = [
@@ -858,12 +1028,24 @@ def format_check_term(result, lang="en"):
     else:
         lines.append(_text(lang, "today_spent", spent=_format_usd(spend["today_usd"])))
 
-    lines.append(_text(
+    pace_line = _text(
         lang,
         "pace_line",
         burn=_format_usd(spend["daily_burn_usd"]),
         projected=_format_usd(result["projected_month_usd"]),
-    ))
+    )
+    if sep != "·":
+        pace_line = pace_line.replace("·", sep)
+    pace_line += _format_cap_hit_suffix(
+        result.get("projected_cap_day"),
+        result.get("days_until_cap"),
+        lang=lang,
+        sep=sep,
+    )
+    lines.append(pace_line)
+    sources_items = _format_sources_items(result.get("by_source"), sep=sep)
+    if sources_items:
+        lines.append(_text(lang, "sources_line", items=sources_items))
     lines.append(_text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]))
     if result["reasons"]:
         sep = "；" if lang == "zh" else "; "
@@ -934,9 +1116,17 @@ def format_check_github_summary(result, lang="en"):
             days_elapsed=result["days_elapsed"],
             days_in_month=result["days_in_month"],
             days_left=result["days_left"],
+        ) + _format_cap_hit_suffix(
+            result.get("projected_cap_day"),
+            result.get("days_until_cap"),
+            lang=lang,
+            markdown=True,
         ),
-        _text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
     ]
+    sources_items = _format_sources_items(result.get("by_source"), markdown=True)
+    if sources_items:
+        lines.append(_text(lang, "gh_sources", items=sources_items))
+    lines.append(_text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]))
     if reasons:
         codes = ", ".join(f"`{code}`" for code in reasons)
         lines.append(_text(lang, "gh_triggers", codes=codes))
@@ -1221,7 +1411,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
         if args.json:
             out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         else:
-            out.write(format_status(report, lang=resolved_lang) + "\n")
+            out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
         return 0
 
     if action == "check":
@@ -1275,6 +1465,9 @@ def run_cli(argv, *, stream=None, err_stream=None):
                     "warn": False,
                     "daily_burn_usd": 0.0,
                     "projected_month_usd": 0.0,
+                    "projected_cap_day": None,
+                    "days_until_cap": None,
+                    "by_source": [],
                     "unpriced_tokens": 0,
                     "today_unpriced_tokens": 0,
                     "priced_tokens": 0,
@@ -1309,7 +1502,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
         elif output_format == "github-summary":
             out.write(format_check_github_summary(result, lang=resolved_lang) + "\n")
         else:
-            out.write(format_check_term(result, lang=resolved_lang) + "\n")
+            out.write(format_check_term(result, lang=resolved_lang, stream=out) + "\n")
         return result["exit_code"]
 
     parser.error(f"unknown action: {action}")

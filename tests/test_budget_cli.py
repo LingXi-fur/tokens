@@ -287,6 +287,270 @@ class BudgetMathTests(_TempCacheMixin, unittest.TestCase):
         self.assertTrue(all(ch in "[]#-" for ch in bar))
         self.assertEqual("[####------]", bar)
 
+    def test_by_source_sorting_shares_and_unpriced_only(self):
+        fake_model = "synthetic-attr-model"
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2026-12-10T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                fake_model: {
+                    "vendor": "synthetic",
+                    "rates": ["10", "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2026-12-10",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+
+        today = date(2026, 12, 10)
+        records = [
+            # Prior month record must be excluded from by_source.
+            _make_record("2026-11-30", fake_model, 5_000_000, source="gemini"),
+            # Current month multi-source records:
+            # claude: $20.00 (50.0%)
+            _make_record("2026-12-05", fake_model, 2_000_000, source="claude"),
+            # codex: $10.00 (25.0%)
+            _make_record("2026-12-06", fake_model, 1_000_000, source="codex"),
+            # opencode: $10.00 (25.0%) + unpriced tokens -> must sort before codex on tie-break!
+            _make_record("2026-12-07", fake_model, 1_000_000, source="opencode"),
+            _make_record("2026-12-07", "unpriced-a", 100_000, source="opencode"),
+            # unpriced-only sources sorted by (-unpriced_tokens, source)
+            _make_record("2026-12-08", "unpriced-b", 300_000, source="pi"),
+            _make_record("2026-12-08", "unpriced-c", 300_000, source="cline"),
+            # zero-token zero-cost source must be omitted.
+            _make_record("2026-12-09", fake_model, 0, source="qwen"),
+        ]
+        report = budget_cli.compute_status(records, today=today, tz_name="UTC")
+        self.assertEqual(
+            [row["source"] for row in report["by_source"]],
+            ["claude", "opencode", "codex", "cline", "pi"],
+        )
+        by_map = {row["source"]: row for row in report["by_source"]}
+        self.assertEqual(by_map["claude"], {
+            "source": "claude",
+            "spent_usd": 20.0,
+            "share_pct": 50.0,
+            "priced_tokens": 2_000_000,
+            "unpriced_tokens": 0,
+        })
+        self.assertEqual(by_map["opencode"], {
+            "source": "opencode",
+            "spent_usd": 10.0,
+            "share_pct": 25.0,
+            "priced_tokens": 1_000_000,
+            "unpriced_tokens": 100_000,
+        })
+        self.assertEqual(by_map["codex"]["spent_usd"], 10.0)
+        self.assertEqual(by_map["codex"]["share_pct"], 25.0)
+        self.assertEqual(by_map["cline"]["spent_usd"], 0.0)
+        self.assertEqual(by_map["cline"]["share_pct"], 0.0)
+        self.assertEqual(by_map["cline"]["unpriced_tokens"], 300_000)
+        self.assertEqual(by_map["pi"]["spent_usd"], 0.0)
+        self.assertEqual(by_map["pi"]["share_pct"], 0.0)
+        self.assertEqual(by_map["pi"]["unpriced_tokens"], 300_000)
+
+        # Unpriced-only month (month_spent_usd == 0) must keep share_pct == 0.0.
+        only_unpriced = [
+            _make_record("2026-12-10", "unknown-x", 400_000, source="gemini"),
+            _make_record("2026-12-10", "unknown-y", 200_000, source="claude"),
+        ]
+        u_report = budget_cli.compute_status(only_unpriced, today=today, tz_name="UTC")
+        self.assertEqual(0.0, u_report["month_spent_usd"])
+        self.assertEqual([r["source"] for r in u_report["by_source"]], ["gemini", "claude"])
+        self.assertTrue(all(r["share_pct"] == 0.0 for r in u_report["by_source"]))
+
+    def test_projected_cap_day_boundaries_and_leap_year(self):
+        # Already at limit -> today, 0
+        self.assertEqual(
+            ("2026-12-10", 0),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, 100.0, 100.0, 10.0),
+        )
+        # Already over limit -> today, 0
+        self.assertEqual(
+            ("2026-12-10", 0),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, 100.0, 125.0, 12.5),
+        )
+        # Exact hit on last day of month (29 + 2 == 31)
+        self.assertEqual(
+            ("2026-12-31", 2),
+            budget_cli._project_cap_hit(date(2026, 12, 29), 31, 100.0, 96.0, 2.0),
+        )
+        # One day past last day of month (29 + 3 == 32 > 31) -> None
+        self.assertEqual(
+            (None, None),
+            budget_cli._project_cap_hit(date(2026, 12, 29), 31, 100.0, 94.0, 2.0),
+        )
+        # On track well under monthly cap -> None
+        self.assertEqual(
+            (None, None),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, 500.0, 50.0, 5.0),
+        )
+        # Zero burn -> None
+        self.assertEqual(
+            (None, None),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, 100.0, 0.0, 0.0),
+        )
+        # Unconfigured monthly limit -> None
+        self.assertEqual(
+            (None, None),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, None, 50.0, 5.0),
+        )
+        # Leap year Feb 29 exact hit (2024 is a leap year: 29 days in Feb)
+        self.assertEqual(
+            ("2024-02-29", 2),
+            budget_cli._project_cap_hit(date(2024, 2, 27), 29, 60.0, 56.0, 2.0),
+        )
+        # Leap year Feb 29 overflow -> None
+        self.assertEqual(
+            (None, None),
+            budget_cli._project_cap_hit(date(2024, 2, 27), 29, 60.0, 54.0, 2.0),
+        )
+        # Exact Decimal check avoids float (1.0 - 0.7) / 0.3 == 1.0000000000000002
+        self.assertEqual(
+            ("2026-12-11", 1),
+            budget_cli._project_cap_hit(date(2026, 12, 10), 31, 1.0, 0.7, 0.3),
+        )
+
+        # End-to-end through compute_status on leap day window
+        leap_model = "synthetic-leap-model"
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2024-02-27T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                leap_model: {
+                    "vendor": "synthetic",
+                    "rates": ["1", "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2024-02-27",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+        cfg = {
+            "schema": 1,
+            "monthly_usd": 58.0,
+            "daily_usd": None,
+            "warn_percent": 80,
+            "updated_at": "2024-02-27T00:00:00Z",
+        }
+        # $54 over 27 days -> $2.00/day -> $4 remaining -> 2 days -> 2024-02-29
+        rep = budget_cli.compute_status(
+            [_make_record("2024-02-10", leap_model, 54_000_000, source="claude")],
+            today=date(2024, 2, 27),
+            tz_name="UTC",
+            budget_cfg=cfg,
+        )
+        self.assertEqual(29, rep["days_in_month"])
+        self.assertEqual("2024-02-29", rep["projected_cap_day"])
+        self.assertEqual(2, rep["days_until_cap"])
+
+    def test_status_and_check_formatting_cap_hit_sources_and_escaping(self):
+        base = {
+            "schema": 1,
+            "configured": True,
+            "timezone": "UTC",
+            "month": "2026-12",
+            "today": "2026-12-24",
+            "days_elapsed": 24,
+            "days_in_month": 31,
+            "days_left": 7,
+            "monthly_usd": 100.0,
+            "month_spent_usd": 84.50,
+            "month_percent": 84.5,
+            "daily_usd": 10.0,
+            "today_spent_usd": 6.40,
+            "daily_percent": 64.0,
+            "warn_percent": 80,
+            "warn": True,
+            "daily_burn_usd": 3.520833,
+            "projected_month_usd": 109.145833,
+            "projected_cap_day": "2026-12-29",
+            "days_until_cap": 5,
+            "by_source": [
+                {"source": "claude", "spent_usd": 52.30, "share_pct": 61.9, "priced_tokens": 100, "unpriced_tokens": 0},
+                {"source": "codex", "spent_usd": 21.40, "share_pct": 25.3, "priced_tokens": 50, "unpriced_tokens": 0},
+                {"source": "gemini", "spent_usd": 7.80, "share_pct": 9.2, "priced_tokens": 30, "unpriced_tokens": 0},
+                {"source": "opencode", "spent_usd": 2.00, "share_pct": 2.4, "priced_tokens": 20, "unpriced_tokens": 0},
+                {"source": "qwen", "spent_usd": 1.00, "share_pct": 1.2, "priced_tokens": 10, "unpriced_tokens": 0},
+                {"source": "pi", "spent_usd": 0.0, "share_pct": 0.0, "priced_tokens": 0, "unpriced_tokens": 500},
+            ],
+            "unpriced_tokens": 500,
+            "today_unpriced_tokens": 0,
+            "priced_tokens": 210,
+            "today_priced_tokens": 10,
+            "updated_at": None,
+        }
+        status_en = budget_cli.format_status(base, lang="en")
+        self.assertIn("Est. cap hit: 2026-12-29 (5d)", status_en)
+        self.assertIn("Sources:  Claude Code $52.30 (61.9%) · Codex $21.40 (25.3%)", status_en)
+        self.assertNotIn("Qwen Code", status_en)  # top 4 only
+        self.assertNotIn("Pi $0.00", status_en)   # spend > 0 only
+
+        status_zh = budget_cli.format_status(base, lang="zh")
+        self.assertIn("预计触顶：2026-12-29（5 天后）", status_zh)
+        self.assertIn("来源构成：Claude Code $52.30 (61.9%)", status_zh)
+
+        # ASCII stream falls back to '|' instead of '·'
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        status_ascii = budget_cli.format_status(base, lang="en", stream=_AsciiStream())
+        self.assertIn("| Est. cap hit: 2026-12-29 (5d)", status_ascii)
+        self.assertIn("Claude Code $52.30 (61.9%) | Codex $21.40 (25.3%)", status_ascii)
+
+        # cp1252 encoding safety for English Sources + cap-hit lines
+        for line_text in status_en.splitlines():
+            if "Sources:" in line_text or "Pace:" in line_text:
+                line_text.encode("cp1252")
+
+        # Already reached cap -> Monthly cap reached / 已达本月上限
+        reached = dict(base, projected_cap_day="2026-12-24", days_until_cap=0, month_spent_usd=100.0, month_percent=100.0)
+        self.assertIn("Monthly cap reached", budget_cli.format_status(reached, lang="en"))
+        self.assertIn("已达本月上限", budget_cli.format_status(reached, lang="zh"))
+
+        # On track -> no cap-hit suffix
+        on_track = dict(base, projected_cap_day=None, days_until_cap=None)
+        self.assertNotIn("Est. cap hit", budget_cli.format_status(on_track, lang="en"))
+        self.assertNotIn("Monthly cap reached", budget_cli.format_status(on_track, lang="en"))
+        self.assertNotIn("预计触顶", budget_cli.format_status(on_track, lang="zh"))
+        self.assertNotIn("已达本月上限", budget_cli.format_status(on_track, lang="zh"))
+
+        # Check term + GitHub summary (including markdown escaping of hostile source label)
+        check_res = budget_cli.compute_check(base)
+        term_en = budget_cli.format_check_term(check_res, lang="en")
+        self.assertIn("Est. cap hit: 2026-12-29 (5d)", term_en)
+        self.assertIn("Sources:  Claude Code $52.30 (61.9%)", term_en)
+        term_zh = budget_cli.format_check_term(check_res, lang="zh")
+        self.assertIn("预计触顶：2026-12-29（5 天后）", term_zh)
+        self.assertIn("来源构成：", term_zh)
+
+        hostile = dict(
+            base,
+            by_source=[
+                {"source": "bad*tool_[x]|y<z>", "spent_usd": 50.0, "share_pct": 100.0, "priced_tokens": 10, "unpriced_tokens": 0},
+            ],
+        )
+        gh_res = budget_cli.compute_check(hostile)
+        gh_en = budget_cli.format_check_github_summary(gh_res, lang="en")
+        self.assertIn("· Est. cap hit: 2026-12-29 (5d)", gh_en)
+        self.assertIn(r"- Top sources: bad\*tool\_\[x\]\|y\<z\> $50.00 (100.0%)", gh_en)
+        gh_zh = budget_cli.format_check_github_summary(budget_cli.compute_check(reached), lang="zh")
+        self.assertIn("· 已达本月上限", gh_zh)
+        self.assertIn("- 主要来源：Claude Code $52.30 (61.9%)", gh_zh)
+
+        # Unpriced-only -> no Sources bullet / line
+        no_priced = dict(base, by_source=[
+            {"source": "pi", "spent_usd": 0.0, "share_pct": 0.0, "priced_tokens": 0, "unpriced_tokens": 500},
+        ])
+        no_priced_check = budget_cli.compute_check(no_priced)
+        self.assertNotIn("Sources:", budget_cli.format_check_term(no_priced_check, lang="en"))
+        self.assertNotIn("Top sources:", budget_cli.format_check_github_summary(no_priced_check, lang="en"))
+
 
 class LineBudgetIntegrationTests(_TempCacheMixin, unittest.TestCase):
     def test_format_budget_variants(self):
@@ -759,9 +1023,24 @@ class BudgetCheckTests(_TempCacheMixin, unittest.TestCase):
             self.assertEqual(["monthly_warn"], data["reasons"])
             self.assertTrue(data["demo"])
             self.assertEqual({}, data["ephemeral_overrides"])
-            for key in ("limits", "spend", "projected_month_usd", "unpriced_tokens"):
+            for key in ("limits", "spend", "projected_month_usd", "projected_cap_day",
+                        "days_until_cap", "by_source", "unpriced_tokens"):
                 self.assertIn(key, data)
             self.assertEqual(125_000, data["unpriced_tokens"])
+            self.assertAlmostEqual(
+                budget_cli._DEMO_MONTH_SPENT_USD,
+                sum(row["spent_usd"] for row in data["by_source"]),
+                places=6,
+            )
+            self.assertEqual(
+                budget_cli._DEMO_MONTH_PRICED_TOKENS,
+                sum(row["priced_tokens"] for row in data["by_source"]),
+            )
+            self.assertEqual(
+                budget_cli._DEMO_MONTH_UNPRICED_TOKENS,
+                sum(row["unpriced_tokens"] for row in data["by_source"]),
+            )
+            self.assertEqual("claude", data["by_source"][0]["source"])
             self.assertNotIn("config_path", data)
 
             # Demo with ephemeral override triggers exit 11.
@@ -793,12 +1072,14 @@ class BudgetCheckTests(_TempCacheMixin, unittest.TestCase):
             self.assertIn("| Monthly (", gh_en)
             self.assertIn("84.5%", gh_en)
             self.assertIn("125,000", gh_en)
+            self.assertIn("- Top sources: Claude Code $52.30 (61.9%)", gh_en)
 
             code, gh_zh, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary", "--lang", "zh"])
             self.assertEqual(0, code, err)
             self.assertTrue(gh_zh.startswith("### tokens budget check — WARN [示例]"))
             self.assertIn("| 本月（", gh_zh)
             self.assertIn("125,000", gh_zh)
+            self.assertIn("- 主要来源：Claude Code $52.30 (61.9%)", gh_zh)
 
     def test_privacy_canary_no_paths_sessions_or_prompts(self):
         model, rate = self._pick_priced_model()

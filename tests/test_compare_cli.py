@@ -484,12 +484,24 @@ class CompareSimulationTests(unittest.TestCase):
         cases = [
             (["compare", "--period", "century"], "invalid value for --period", "--period"),
             (["compare", "--format", "xml"], "invalid value for --format", "--format"),
+            (["compare", "--sort", "speed"], "invalid value for --sort", "--sort"),
+            (["compare", "--top", "0"], "invalid value for --top", "--top"),
+            (["compare", "--top", "-1"], "invalid value for --top", "--top"),
+            (["compare", "--top", "51"], "invalid value for --top", "--top"),
+            (["compare", "--top", "2.5"], "invalid value for --top", "--top"),
+            (["compare", "--top", "+3"], "invalid value for --top", "--top"),
+            (["compare", "--top", "abc"], "invalid value for --top", "--top"),
+            (["compare", "--top", "٢"], "invalid value for --top", "--top"),
+            (["compare", "--top", "５"], "invalid value for --top", "--top"),
+            (["compare", "--top", "²"], "invalid value for --top", "--top"),
             (["compare", "--models", ""], "invalid value for --models", "--models"),
             (["compare", "--models", " , , "], "invalid value for --models", "--models"),
             (["compare", "--source", "bogus"], "invalid value for --source", "--source"),
             (["compare", "--lang", "fr"], "invalid value for --lang", "--lang"),
             (["compare", "--timezone", "Mars/Olympus"], "invalid value for --timezone", "--timezone"),
             (["compare", "--models"], "missing value for --models", "缺少参数值"),
+            (["compare", "--sort"], "missing value for --sort", "缺少参数值"),
+            (["compare", "--top"], "missing value for --top", "缺少参数值"),
             (["compare", "--bogus"], "unrecognized argument", "无法识别的参数"),
         ]
         for argv, en_sub, zh_sub in cases:
@@ -527,7 +539,10 @@ class CompareSimulationTests(unittest.TestCase):
                 rc = cli.main(["compare", "--help", "--lang", lang])
             self.assertEqual(rc, 0)
             self.assertEqual(err.getvalue(), "")
-            self.assertIn(marker, out.getvalue())
+            help_text = out.getvalue()
+            self.assertIn(marker, help_text)
+            self.assertIn("--sort", help_text)
+            self.assertIn("--top", help_text)
 
         self.assertTrue(cli._is_compare_argv(["compare", "--demo"]))
         self.assertTrue(cli._is_compare_argv(["--lang", "zh", "compare", "--models", "gpt-6-luna"]))
@@ -564,6 +579,103 @@ class CompareSimulationTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("模型成本模拟", proc.stdout)
             self.assertIn("部分估算", proc.stdout)
+
+    def test_sort_top_and_best_value_highlighting(self):
+        rec = _make_record(
+            ts="2026-12-23T09:00:00Z",
+            model="glm-5.4",
+            inp=100_000,
+            out=20_000,
+            cache_read=50_000,
+            cache_write=10_000,
+            reasoning=5_000,
+        )
+        models = ["unknown-z", "glm-5.4", "claude-sonnet-5.5", "glm-5.3-flash"]
+
+        # Default cost order == explicit --sort cost
+        r_default = compare_cli.build_compare([rec], period="week", models=models, today=self.today, tz_name="UTC")
+        r_cost = compare_cli.build_compare([rec], period="week", models=models, sort="cost", today=self.today, tz_name="UTC")
+        self.assertEqual([m["model"] for m in r_default["models"]], [m["model"] for m in r_cost["models"]])
+        self.assertEqual(r_default["sort"], "cost")
+        self.assertIsNone(r_default["top"])
+        self.assertEqual(r_default["cheapest_complete"], "glm-5.3-flash")
+
+        # --sort delta: largest savings (most negative delta_usd) first, unknown last
+        r_delta = compare_cli.build_compare([rec], period="week", models=models, sort="delta", today=self.today, tz_name="UTC")
+        self.assertEqual(r_delta["models"][-1]["model"], "unknown-z")
+        deltas = [m["delta_usd"] for m in r_delta["models"][:-1]]
+        self.assertEqual(deltas, sorted(deltas))
+        self.assertEqual(r_delta["cheapest_complete"], "glm-5.3-flash")
+
+        # --sort name: alphabetical by model id, cheapest_complete preserved over full set
+        r_name = compare_cli.build_compare([rec], period="week", models=models, sort="name", today=self.today, tz_name="UTC")
+        self.assertEqual(
+            [m["model"] for m in r_name["models"]],
+            ["claude-sonnet-5.5", "glm-5.3-flash", "glm-5.4", "unknown-z"],
+        )
+        self.assertEqual(r_name["cheapest_complete"], "glm-5.3-flash")
+
+        # --top 2 slices after sorting while preserving cheapest_complete over full set
+        r_name_top2 = compare_cli.build_compare([rec], period="week", models=models, sort="name", top=2, today=self.today, tz_name="UTC")
+        self.assertEqual([m["model"] for m in r_name_top2["models"]], ["claude-sonnet-5.5", "glm-5.3-flash"])
+        self.assertEqual(r_name_top2["top"], 2)
+        self.assertEqual(r_name_top2["cheapest_complete"], "glm-5.3-flash")
+
+        r_name_top1 = compare_cli.build_compare([rec], period="week", models=models, sort="name", top=1, today=self.today, tz_name="UTC")
+        self.assertEqual([m["model"] for m in r_name_top1["models"]], ["claude-sonnet-5.5"])
+        self.assertEqual(r_name_top1["cheapest_complete"], "glm-5.3-flash")
+        # Partial row must NOT be highlighted even though it is the only row returned
+        self.assertNotIn("[best]", compare_cli.format_terminal(r_name_top1, lang="en"))
+        self.assertNotIn(" (best)", compare_cli.format_markdown(r_name_top1, lang="en"))
+
+        # Unpriced workload: --sort delta falls back cleanly to simulated_cost_usd ascending
+        unpriced = _make_record(ts="2026-12-23T09:00:00Z", model="private-model", inp=100_000, out=20_000)
+        r_unpriced = compare_cli.build_compare(
+            [unpriced], period="week", models=["unknown-z", "glm-5.4", "glm-5.3-flash"],
+            sort="delta", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual([m["model"] for m in r_unpriced["models"]], ["glm-5.3-flash", "glm-5.4", "unknown-z"])
+
+        # Highlighting in EN and ZH terminal + markdown (EN cp1252-safe!)
+        term_en = compare_cli.format_terminal(r_delta, lang="en")
+        term_en.encode("cp1252")
+        self.assertIn("Sort:     delta", term_en)
+        self.assertIn("full [best]", term_en)
+        term_zh = compare_cli.format_terminal(r_delta, lang="zh")
+        self.assertIn("排序：差额", term_zh)
+        self.assertIn("完整 [最优]", term_zh)
+
+        md_en = compare_cli.format_markdown(r_name_top2, lang="en")
+        md_en.encode("cp1252")
+        self.assertIn("Limit: top 2", md_en)
+        self.assertIn("**`glm-5.3-flash`**", md_en)
+        self.assertIn("full (best)", md_en)
+        md_zh = compare_cli.format_markdown(r_name_top2, lang="zh")
+        self.assertIn("数量：前 2", md_zh)
+        self.assertIn("**`glm-5.3-flash`**", md_zh)
+        self.assertIn("完整（最优）", md_zh)
+
+        # CLI --demo with --sort/--top passes JSON contract check
+        contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        rc, out, err = _run_cli(["compare", "--demo", "--sort", "delta", "--top", "3", "--format", "json"], today=self.today)
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(len(payload["models"]), 3)
+        self.assertEqual(payload["sort"], "delta")
+        self.assertEqual(payload["top"], 3)
+        self.assertEqual([], test_json_contracts.validate(payload, contract))
+
+        # Direct API validation guards
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([rec], sort="invalid", today=self.today, tz_name="UTC")
+        for bad_top in (0, -1, 51, True, False):
+            with self.subTest(bad_top=bad_top), self.assertRaises(ValueError):
+                compare_cli.build_compare([rec], top=bad_top, today=self.today, tz_name="UTC")
+
+        # --top boundary values 1 and 50 succeed
+        for good_top in ("1", "50"):
+            rc, _out, err = _run_cli(["compare", "--demo", "--top", good_top, "--format", "json"], today=self.today)
+            self.assertEqual(rc, 0, err)
 
 
 if __name__ == "__main__":

@@ -879,6 +879,194 @@ class LiquidGlassUiTests(unittest.TestCase):
             finally:
                 ctx_m.close()
 
+    def test_cmdk_replay_currency_and_cli_snippets(self):
+        cases = (
+            (
+                self.html_en,
+                "What would another model cost?",
+                "Currency: CNY",
+                "Currency: USD",
+                "Active",
+                "Currency switched to CNY (¥)",
+                "Currency switched to USD ($)",
+                (
+                    ("README heatmap CLI", "tokens heatmap --weeks 20 --theme auto --output heatmap.svg", "Copied heatmap CLI"),
+                    ("Liquid Glass heatmap CLI", "tokens heatmap --weeks 20 --theme glass --output heatmap-glass.svg", "Copied Liquid Glass heatmap CLI"),
+                    ("Liquid Glass card CLI", "tokens card --skin glass --output card.svg", "Copied Liquid Glass card CLI"),
+                    ("setup status check CLI", "tokens setup status", "Copied setup status CLI"),
+                ),
+                "Run: tokens setup status",
+            ),
+            (
+                self.html_zh,
+                "换个模型",
+                "币种：CNY",
+                "币种：USD",
+                "当前",
+                "已切换币种：CNY (¥)",
+                "已切换币种：USD ($)",
+                (
+                    ("README 热力图命令", "tokens heatmap --weeks 20 --theme auto --output heatmap.svg", "已复制热力图命令"),
+                    ("液态玻璃热力图命令", "tokens heatmap --weeks 20 --theme glass --output heatmap-glass.svg", "已复制液态玻璃热力图命令"),
+                    ("液态玻璃卡片命令", "tokens card --skin glass --output card.svg", "已复制液态玻璃卡片命令"),
+                    ("本机集成状态检查命令", "tokens setup status", "已复制集成状态命令"),
+                ),
+                "请运行：tokens setup status",
+            ),
+        )
+        for (
+            lang_path,
+            replay_query,
+            cny_query,
+            usd_query,
+            active_hint,
+            cny_toast,
+            usd_toast,
+            snippets,
+            fallback_msg,
+        ) in cases:
+            with self.subTest(path=lang_path.name):
+                ctx, page, page_errors, console_errors = self._open(
+                    lang_path, viewport=(1440, 900), reduced_motion="reduce"
+                )
+                try:
+                    # 1. Jump to Model Replay from Bento overview when initially closed
+                    self.assertFalse(page.evaluate("() => document.getElementById('bento-replay-panel').open"))
+                    page.keyboard.press("Control+k")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", replay_query)
+                    self.assertEqual(page.locator("#tk-cmdk-list .tk-cmdk-item").count(), 1)
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('bento-replay-panel').open")
+                    page.wait_for_selector("#replay-model")
+                    page.wait_for_function("() => document.activeElement?.id === 'replay-model'")
+
+                    # 2. Jump to Model Replay from Deep Analysis
+                    page.evaluate("() => { document.getElementById('bento-replay-panel').open = false; }")
+                    page.click("#open-deep-analysis-btn")
+                    page.wait_for_function("() => !document.getElementById('deep-analysis-view').hidden")
+                    page.click("#bento-cmdk-btn")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", replay_query)
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.getElementById('deep-analysis-view').hidden")
+                    page.wait_for_function("() => document.getElementById('bento-replay-panel').open")
+                    page.wait_for_function("() => document.activeElement?.id === 'replay-model'")
+
+                    # 3. Quick Currency Switch lists only supported USD/CNY (no EUR/GBP/JPY)
+                    # Open via header button because focus is currently inside <select id="replay-model">
+                    page.click("#bento-cmdk-btn")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", "currency")
+                    cur_texts = page.locator("#tk-cmdk-list .tk-cmdk-item").all_inner_texts()
+                    joined = " | ".join(cur_texts)
+                    self.assertIn("USD", joined)
+                    self.assertIn("CNY", joined)
+                    for unsupported in ("EUR", "GBP", "JPY"):
+                        self.assertNotIn(unsupported, joined)
+
+                    # Attach budget target to verify honest waterline hide/restore on CNY <-> USD
+                    page.keyboard.press("Escape")
+                    page.evaluate(
+                        """() => {
+                            DATA.budget_targets = { monthly_usd: 500, daily_usd: 5, warn_percent: 80 };
+                            window.__BENTO__.render(true);
+                        }"""
+                    )
+                    self.assertFalse(page.evaluate("() => document.getElementById('bento-budget-waterline').hidden"))
+
+                    # Switch USD -> CNY via ⌘K
+                    page.keyboard.press("Control+k")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", cny_query)
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => costPrices.currency === 'CNY'")
+                    self.assertIn(cny_toast, page.locator("#toast").inner_text())
+                    self.assertTrue(page.evaluate("() => document.getElementById('bento-budget-waterline').hidden"))
+                    self.assertEqual(page.evaluate("() => costPrices.currency"), "CNY")
+                    self.assertTrue(page.evaluate("() => CostCore.moneyText(1000000n, costPrices.currency).startsWith('¥')"))
+
+                    # Confirm CNY is marked active in ⌘K, then switch back to USD
+                    page.keyboard.press("Control+k")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", cny_query)
+                    self.assertIn(active_hint, page.locator("#tk-cmdk-list .tk-cmdk-item").first.inner_text())
+                    page.fill("#tk-cmdk-input", usd_query)
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => costPrices.currency === 'USD'")
+                    self.assertIn(usd_toast, page.locator("#toast").inner_text())
+                    self.assertFalse(page.evaluate("() => document.getElementById('bento-budget-waterline').hidden"))
+                    self.assertIn("$", page.locator("#bento-hero-value").inner_text())
+
+                    # Safety guard: custom manual rates route through cost editor confirm instead of wiping
+                    page.evaluate(
+                        """() => {
+                            const key = Object.keys(DATA.cost.models || {}).length
+                                ? (DATA.cost.models[0].source + '|' + DATA.cost.models[0].model)
+                                : 'claude|claude-opus-4.5';
+                            costPrices = {
+                                v: CostCore.VERSION,
+                                currency: 'USD',
+                                reference: false,
+                                prices: { [key]: { rates: ['10', '20', '', '', ''], note: '' } },
+                            };
+                        }"""
+                    )
+                    page.keyboard.press("Control+k")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    page.fill("#tk-cmdk-input", cny_query)
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector("#cost-modal.open")
+                    self.assertFalse(page.evaluate("() => document.getElementById('cost-currency-confirm').hidden"))
+                    self.assertEqual(page.evaluate("() => costPrices.currency"), "USD")
+                    page.click("#cost-cancel")
+                    page.wait_for_function("() => !document.getElementById('cost-modal').classList.contains('open')")
+
+                    # 4. Copy CLI snippets with mocked clipboard + fallback status on rejection
+                    page.evaluate(
+                        """() => {
+                            window.__copiedTexts = [];
+                            window.__clipboardShouldFail = false;
+                            Object.defineProperty(navigator, 'clipboard', {
+                                configurable: true,
+                                value: {
+                                    writeText(text) {
+                                        if (window.__clipboardShouldFail) return Promise.reject(new Error('denied'));
+                                        window.__copiedTexts.push(text);
+                                        return Promise.resolve();
+                                    },
+                                },
+                            });
+                        }"""
+                    )
+                    page.keyboard.press("Control+k")
+                    page.wait_for_selector("#tk-cmdk-modal.open")
+                    for query, expected_cmd, expected_status in snippets:
+                        page.fill("#tk-cmdk-input", query)
+                        self.assertGreaterEqual(page.locator("#tk-cmdk-list .tk-cmdk-item").count(), 1)
+                        page.keyboard.press("Enter")
+                        page.wait_for_function(
+                            "(msg) => document.getElementById('tk-cmdk-status')?.textContent === msg",
+                            arg=expected_status,
+                        )
+                        self.assertEqual(page.evaluate("() => window.__copiedTexts.at(-1)"), expected_cmd)
+
+                    # Rejection triggers bilingual fallback status
+                    page.evaluate("() => { window.__clipboardShouldFail = true; }")
+                    page.fill("#tk-cmdk-input", snippets[-1][0])
+                    page.keyboard.press("Enter")
+                    page.wait_for_function(
+                        "(msg) => document.getElementById('tk-cmdk-status')?.textContent === msg",
+                        arg=fallback_msg,
+                    )
+
+                    page.keyboard.press("Escape")
+                    self.assertFalse(page.evaluate("() => document.documentElement.scrollWidth > window.innerWidth"))
+                    self.assertEqual(page_errors, [])
+                    self.assertEqual(console_errors, [])
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
