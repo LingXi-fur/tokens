@@ -72,18 +72,19 @@ def _make_record(
     output_tok: int = 500,
     cache_read: int = 0,
     cache_write: int = 0,
+    thoughts: int = 0,
     total: int | None = None,
     extra: dict | None = None,
 ) -> dict:
     if total is None:
-        total = input_tok + output_tok + cache_read + cache_write
+        total = input_tok + output_tok + cache_read + cache_write + thoughts
     components = list(readers.BILLING_COMPONENTS)
     values = {
         "input": input_tok,
         "output": output_tok,
         "cache_read": cache_read,
         "cache_write": cache_write,
-        "thoughts": 0,
+        "thoughts": thoughts,
     }
     parts = [values.get(c, 0) for c in components]
     rec: dict = {
@@ -825,6 +826,114 @@ class HeatmapMetricsTests(unittest.TestCase):
                 )
             self.assertEqual(rc2, 2)
             self.assertIn("参数错误", err_err_buf.text())
+
+    def test_calls_levels_diverge_from_tokens_levels(self) -> None:
+        # Day A: 1 huge token call; Day B: 10 tiny token calls.
+        recs = [
+            _make_record(day_str="2026-12-21", input_tok=500_000, output_tok=0),
+            *[
+                _make_record(day_str="2026-12-22", input_tok=1_000, output_tok=0)
+                for _ in range(10)
+            ],
+        ]
+        anchor = date(2026, 12, 23)
+        tok_data = heatmap_cli.build_heatmap(recs, weeks=4, metric="tokens", today=anchor, tz_name="UTC")
+        call_data = heatmap_cli.build_heatmap(recs, weeks=4, metric="calls", today=anchor, tz_name="UTC")
+        tok_by_day = {d["date"]: d["level"] for d in tok_data["days"]}
+        call_by_day = {d["date"]: d["level"] for d in call_data["days"]}
+        self.assertGreater(tok_by_day["2026-12-21"], tok_by_day["2026-12-22"])
+        self.assertGreater(call_by_day["2026-12-22"], call_by_day["2026-12-21"])
+        self.assertNotEqual(
+            [d["level"] for d in tok_data["days"]],
+            [d["level"] for d in call_data["days"]],
+        )
+
+    def test_single_day_gap_breaks_streak(self) -> None:
+        # Only 2026-12-22 is missing -> longest streak must be 2, not 3.
+        recs = [
+            _make_record(day_str="2026-12-20", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-21", input_tok=1000, output_tok=0),
+            _make_record(day_str="2026-12-23", input_tok=1000, output_tok=0),
+        ]
+        data = heatmap_cli.build_heatmap(recs, weeks=4, today=date(2026, 12, 23), tz_name="UTC")
+        self.assertEqual(data["totals"]["active_days"], 3)
+        self.assertEqual(data["totals"]["current_streak_days"], 1)
+        self.assertEqual(data["totals"]["longest_streak_days"], 2)
+
+    def test_cost_includes_cache_and_thoughts_decimal_exactness(self) -> None:
+        from decimal import Decimal
+
+        rates = outcomes._reference_rates()
+        recs = [
+            _make_record(
+                day_str="2026-12-21",
+                source="claude",
+                model="claude-sonnet-4.6",
+                input_tok=100_000,
+                output_tok=20_000,
+                cache_read=200_000,
+                cache_write=50_000,
+            ),
+            _make_record(
+                day_str="2026-12-22",
+                source="gemini",
+                model="gemini-2.5-pro",
+                input_tok=80_000,
+                output_tok=10_000,
+                cache_read=160_000,
+                thoughts=40_000,
+            ),
+        ]
+        million = Decimal(1_000_000)
+        expected = Decimal(0)
+        for rec in recs:
+            parts, model_rates = outcomes._model_rates(rec, rates)
+            assert parts is not None and model_rates
+            expected += sum(
+                (Decimal(int(p or 0)) * r for p, r in zip(parts, model_rates) if r is not None and p),
+                Decimal(0),
+            ) / million
+
+        # Sanity: cache_read, cache_write, and thoughts must contribute non-zero cost.
+        io_only = sum(
+            (Decimal(int(rec["input"])) * rates[rec["model"]][0] + Decimal(int(rec["output"])) * rates[rec["model"]][1]) / million
+            for rec in recs
+        )
+        self.assertGreater(expected, io_only)
+
+        data = heatmap_cli.build_heatmap(recs, weeks=4, metric="cost", today=date(2026, 12, 23), tz_name="UTC")
+        self.assertTrue(data["totals"]["cost_priced"])
+        self.assertEqual(data["totals"]["unpriced_tokens"], 0)
+        self.assertEqual(data["totals"]["total_cost_usd"], round(float(expected), 6))
+
+    def test_same_day_mixed_peak_and_breakdown_honesty(self) -> None:
+        anchor = date(2026, 12, 23)
+        priced_model, _rates = _pick_priced_model()
+        recs = [
+            # Smaller priced-only day so 2026-12-22 is unambiguously the cost peak.
+            _make_record(day_str="2026-12-21", source="claude", model=priced_model, input_tok=10_000, output_tok=2_000),
+            # Peak day mixes priced + unpriced under the same tool ("claude").
+            _make_record(day_str="2026-12-22", source="claude", model=priced_model, input_tok=200_000, output_tok=40_000),
+            _make_record(day_str="2026-12-22", source="claude", model="mystery-unpriced-99", input_tok=10_000, output_tok=5_000),
+        ]
+        data = heatmap_cli.build_heatmap(recs, weeks=4, metric="cost", today=anchor, tz_name="UTC")
+        self.assertTrue(data["totals"]["peak_cost_partial"])
+        self.assertEqual(data["totals"]["peak_metric_day"], "2026-12-22")
+
+        for lang, unpriced_label in (("en", "unpriced"), ("zh", "待定价")):
+            svg = heatmap_cli.render_svg(data, theme="light", lang=lang)
+            root = _assert_safe_svg(self, svg)
+            texts = [el.text or "" for el in root.findall(f".//{SVG_NS}text")]
+            # Peak note carries ~ prefix.
+            peak_prefix = "Peak: 2026-12-22 · ~$" if lang == "en" else "峰值：2026-12-22 · ~$"
+            self.assertTrue(any(t.startswith(peak_prefix) for t in texts), texts)
+
+            # Row-level breakdown check: Claude Code is partially priced -> ~100.0%.
+            claude_idx = texts.index("Claude Code")
+            self.assertEqual(texts[claude_idx + 1], "~100.0%")
+            # Unpriced model row shows unpriced/待定价 instead of 0.0%.
+            mystery_idx = texts.index("mystery-unpriced-99")
+            self.assertEqual(texts[mystery_idx + 1], unpriced_label)
 
 
 if __name__ == "__main__":

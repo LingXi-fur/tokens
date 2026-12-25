@@ -1705,7 +1705,7 @@ def render_svg(
         row_y = bottom_y + 39
         name_x = x + 14
         bar_w = max(60.0, sub_w * 0.24)
-        bar_x = x + sub_w - 14 - 44 - bar_w
+        bar_x = x + sub_w - 14 - 48 - bar_w
         pct_x = x + sub_w - 14
 
         def _item_metric_val(item: Dict[str, Any]) -> float:
@@ -1729,6 +1729,9 @@ def render_svg(
             if metric == "cost" and int(item.get("requests") or 0) > 0 and not bool(item.get("cost_priced", True)):
                 pct_label = _t(norm_lang, "unpriced")
                 pct_font = FONT_STACK
+            elif metric == "cost" and int(item.get("unpriced_tokens") or 0) > 0:
+                pct_label = f"~{share:.1f}%"
+                pct_font = MONO_STACK
             else:
                 pct_label = f"{share:.1f}%"
                 pct_font = MONO_STACK
