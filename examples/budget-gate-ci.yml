@@ -1,0 +1,118 @@
+# Example GitHub Actions workflow for a read-only `tokens budget check` CI spend gate.
+#
+# Privacy boundary (important):
+#   - AI CLI logs (~/.claude, ~/.codex, ~/.gemini, ~/.local/share/opencode, ...)
+#     STAY LOCAL on your machine. Do NOT upload raw logs, secrets, or session
+#     transcripts to GitHub Actions or commit them to a repository.
+#   - Because GitHub-hosted runners cannot see your local logs, this template
+#     runs with `--demo` as a deterministic, zero-network dry-run so you can
+#     safely verify the Step Summary output and exit-code handling in CI.
+#   - For real local enforcement before pushing or on a self-hosted machine
+#     that already stores your logs, drop `--demo` and run:
+#       tokens budget check --monthly 150 --daily 20 --warn 80 --fail-on over
+#       tokens budget check --source claude --monthly 80 --fail-on warn
+#
+# Exit code contract:
+#   - exit 0:  PASS (under warning threshold)
+#   - exit 10: WARN (reached `--warn` percentage when `--fail-on warn` is set)
+#   - exit 11: OVER (exceeded monthly or daily limit)
+#
+# Copy this file to `.github/workflows/tokens-budget-gate.yml` in your repo.
+
+name: Tokens budget gate (demo dry-run)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily 07:00 UTC dry-run check to validate budget gate formatting.
+    - cron: "0 7 * * *"
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  budget-gate:
+    name: Evaluate monthly and per-source spend limits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tokens CLI
+        # `budget check --format github-summary` requires ai-cli-tokens 0.6.0+.
+        # Replace with a pinned release version (for example `ai-cli-tokens==0.6.0`)
+        # once published, or install from a reviewed commit/tag in your own repo.
+        run: python -m pip install --upgrade "ai-cli-tokens>=0.6.0,<1.0.0"
+
+      - name: Run global monthly/daily budget gate and handle exit codes 10/11
+        run: |
+          set +e
+          tokens budget check \
+            --demo \
+            --monthly 150 \
+            --daily 20 \
+            --warn 80 \
+            --fail-on over \
+            --format github-summary >> "$GITHUB_STEP_SUMMARY"
+          status=$?
+          set -e
+
+          case "$status" in
+            0)
+              echo "Budget check passed (exit 0)."
+              ;;
+            10)
+              echo "::warning::Budget warning threshold reached (exit 10)."
+              ;;
+            11)
+              echo "::error::Budget limit exceeded (exit 11)."
+              exit 11
+              ;;
+            *)
+              echo "::error::Unexpected budget check exit status: $status"
+              exit "$status"
+              ;;
+          esac
+
+      - name: Run per-source cap check (repeat --source for individual tools)
+        run: |
+          # Note: `--demo` uses a fixed synthetic snapshot ($84.50 monthly) regardless of
+          # `--source`, so `--monthly 100 --warn 80` exercises the exit 10 WARN branch.
+          # When running against real local logs (without `--demo`), `--source` scopes the
+          # spend check strictly to that tool (e.g., claude, codex, gemini, opencode, ...).
+          set +e
+          tokens budget check \
+            --demo \
+            --source claude \
+            --monthly 100 \
+            --warn 80 \
+            --fail-on warn \
+            --format github-summary >> "$GITHUB_STEP_SUMMARY"
+          status=$?
+          set -e
+
+          case "$status" in
+            0)
+              echo "Claude Code source budget check passed (exit 0)."
+              ;;
+            10)
+              echo "::warning::Claude Code source budget warning reached (exit 10)."
+              ;;
+            11)
+              echo "::error::Claude Code source budget exceeded (exit 11)."
+              exit 11
+              ;;
+            *)
+              echo "::error::Unexpected per-source check exit status: $status"
+              exit "$status"
+              ;;
+          esac

@@ -4,6 +4,7 @@ from __future__ import annotations
 from tests import _hermetic  # noqa: F401
 
 import contextlib
+import csv
 from datetime import date, datetime
 from decimal import Decimal
 import io
@@ -676,6 +677,421 @@ class CompareSimulationTests(unittest.TestCase):
         for good_top in ("1", "50"):
             rc, _out, err = _run_cli(["compare", "--demo", "--top", good_top, "--format", "json"], today=self.today)
             self.assertEqual(rc, 0, err)
+
+
+class CompareToolsAndFormatsTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def test_by_tool_decimal_math_pricing_honesty_and_cache_hit_rate(self):
+        # glm-5.4: [1.40, 4.40, 0.26, 0, 4.40]
+        # glm-5.3-flash: [0.15, 0.50, 0.03, 0, 0.50]
+        recs = [
+            # Claude Code: 2 fully priced calls (glm-5.4 dominant by tokens)
+            _make_record(
+                ts="2026-12-23T09:00:00Z", source="claude", model="glm-5.4",
+                inp=500_000, out=100_000, cache_read=400_000, cache_write=100_000, reasoning=50_000,
+            ),
+            _make_record(
+                ts="2026-12-23T10:00:00Z", source="claude", model="glm-5.3-flash",
+                inp=100_000, out=20_000, cache_read=100_000, cache_write=0, reasoning=0,
+            ),
+            # Codex: 1 priced call + 1 unpriced call -> partial!
+            _make_record(
+                ts="2026-12-23T11:00:00Z", source="codex", model="glm-5.3-flash",
+                inp=1_000_000, out=200_000, cache_read=800_000, cache_write=0, reasoning=0,
+            ),
+            _make_record(
+                ts="2026-12-23T12:00:00Z", source="codex", model="private-unpriced-model",
+                inp=4_000_000, out=1_000_000, cache_read=0, cache_write=0, reasoning=0,
+            ),
+            # Qwen Code: 1 unpriced call -> unpriced (cost_usd is None, never $0.00)
+            _make_record(
+                ts="2026-12-23T13:00:00Z", source="qwen", model="private-qwen-ft",
+                inp=200_000, out=50_000,
+            ),
+            # Pi: output-only unpriced call -> cache_hit_rate denominator is 0 -> None
+            _make_record(
+                ts="2026-12-23T14:00:00Z", source="pi", model="private-pi-local",
+                inp=0, out=100, cache_read=0, cache_write=0, reasoning=0,
+            ),
+        ]
+        report = compare_cli.build_compare(
+            recs, by="tool", period="day", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(report["by"], "tool")
+        self.assertEqual(report["schema"], compare_cli.COMPARE_SCHEMA)
+        by_src = {r["source"]: r for r in report["tools"]}
+
+        # Claude Code exact Decimal checks
+        expected_claude_cost = (
+            Decimal(500_000) * Decimal("1.40")
+            + Decimal(100_000) * Decimal("4.40")
+            + Decimal(400_000) * Decimal("0.26")
+            + Decimal(100_000) * Decimal("0")
+            + Decimal(50_000) * Decimal("4.40")
+            + Decimal(100_000) * Decimal("0.15")
+            + Decimal(20_000) * Decimal("0.50")
+            + Decimal(100_000) * Decimal("0.03")
+        ) / Decimal(1_000_000)
+        cl = by_src["claude"]
+        self.assertEqual(cl["label"], "Claude Code")
+        self.assertEqual(cl["calls"], 2)
+        self.assertEqual(cl["priced_calls"], 2)
+        self.assertEqual(cl["unpriced_calls"], 0)
+        self.assertEqual(cl["pricing_status"], "full")
+        self.assertEqual(cl["total_tokens"], 1_370_000)
+        self.assertEqual(cl["unpriced_tokens"], 0)
+        self.assertEqual(cl["top_model"], "glm-5.4")
+        self.assertAlmostEqual(cl["cost_usd"], float(expected_claude_cost), places=6)
+        self.assertAlmostEqual(
+            cl["cost_per_1m_tokens"],
+            float(expected_claude_cost * Decimal(1_000_000) / Decimal(1_370_000)),
+            places=6,
+        )
+        self.assertAlmostEqual(cl["cost_per_call"], float(expected_claude_cost / Decimal(2)), places=6)
+        self.assertAlmostEqual(cl["tokens_per_call"], 685_000.0, places=1)
+        # cache_hit_rate = (400k + 100k) / ((500k+100k) + (400k+100k) + 100k) = 500k / 1200k
+        self.assertAlmostEqual(cl["cache_hit_rate"], round(500_000 / 1_200_000, 6), places=6)
+
+        # Codex partial pricing: $/1M and $/Call MUST NOT be diluted by unpriced tokens/calls!
+        expected_codex_cost = (
+            Decimal(1_000_000) * Decimal("0.15")
+            + Decimal(200_000) * Decimal("0.50")
+            + Decimal(800_000) * Decimal("0.03")
+        ) / Decimal(1_000_000)
+        cx = by_src["codex"]
+        self.assertEqual(cx["label"], "Codex")
+        self.assertEqual(cx["calls"], 2)
+        self.assertEqual(cx["priced_calls"], 1)
+        self.assertEqual(cx["unpriced_calls"], 1)
+        self.assertEqual(cx["pricing_status"], "partial")
+        self.assertEqual(cx["priced_tokens"], 2_000_000)
+        self.assertEqual(cx["unpriced_tokens"], 5_000_000)
+        self.assertEqual(cx["total_tokens"], 7_000_000)
+        self.assertEqual(cx["top_model"], "private-unpriced-model")
+        self.assertAlmostEqual(cx["cost_usd"], float(expected_codex_cost), places=6)
+        self.assertAlmostEqual(
+            cx["cost_per_1m_tokens"],
+            float(expected_codex_cost * Decimal(1_000_000) / Decimal(2_000_000)),
+            places=6,
+        )
+        self.assertAlmostEqual(cx["cost_per_call"], float(expected_codex_cost), places=6)
+
+        # Qwen Code unpriced: never fabricated as $0.00
+        qw = by_src["qwen"]
+        self.assertEqual(qw["label"], "Qwen Code")
+        self.assertEqual(qw["pricing_status"], "unpriced")
+        self.assertIsNone(qw["cost_usd"])
+        self.assertIsNone(qw["cost_per_1m_tokens"])
+        self.assertIsNone(qw["cost_per_call"])
+        self.assertEqual(qw["unpriced_calls"], 1)
+        self.assertEqual(qw["unpriced_tokens"], 250_000)
+
+        # Pi zero-denominator cache_hit_rate -> None
+        pi = by_src["pi"]
+        self.assertEqual(pi["label"], "Pi")
+        self.assertIsNone(pi["cache_hit_rate"])
+
+        # Codex has lower $/1M on priced tokens than Claude Code -> best_value_tool
+        self.assertEqual(report["best_value_tool"], "codex")
+
+    def test_by_tool_zero_records_and_best_value_threshold(self):
+        empty = compare_cli.build_compare([], by="tool", period="week", today=self.today, tz_name="UTC")
+        self.assertEqual(empty["by"], "tool")
+        self.assertEqual(empty["tools"], [])
+        self.assertIsNone(empty["best_value_tool"])
+        self.assertEqual(empty["workload"]["actual_cost_usd"], 0.0)
+        self.assertIn("No usage records", compare_cli.format_terminal(empty, lang="en"))
+        self.assertIn("没有用量记录", compare_cli.format_terminal(empty, lang="zh"))
+        self.assertIn("No usage records", compare_cli.format_markdown(empty, lang="en"))
+        self.assertIn("没有用量记录", compare_cli.format_markdown(empty, lang="zh"))
+        rows = list(csv.reader(io.StringIO(compare_cli.format_csv(empty), newline="")))
+        self.assertEqual(len(rows), 1)
+
+        # Only 1 priced tool (+ 1 unpriced tool) -> best_value_tool MUST be None
+        one_priced = [
+            _make_record(ts="2026-12-23T09:00:00Z", source="claude", model="glm-5.3-flash", inp=100_000, out=20_000),
+            _make_record(ts="2026-12-23T10:00:00Z", source="qwen", model="unknown-ft", inp=100_000, out=20_000),
+        ]
+        r_one = compare_cli.build_compare(one_priced, by="tool", period="day", today=self.today, tz_name="UTC")
+        self.assertIsNone(r_one["best_value_tool"])
+        self.assertNotIn("[best value]", compare_cli.format_terminal(r_one, lang="en"))
+        self.assertNotIn("（性价比最优）", compare_cli.format_markdown(r_one, lang="zh"))
+
+        # Canonical labels cover every registered source
+        all_src_recs = [
+            _make_record(ts="2026-12-23T09:00:00Z", source=name, model="glm-5.3-flash", inp=1000)
+            for name in sources.NAMES
+        ]
+        r_all = compare_cli.build_compare(all_src_recs, by="tool", period="day", today=self.today, tz_name="UTC")
+        for row in r_all["tools"]:
+            self.assertEqual(row["label"], sources.BY_NAME[row["source"]].label)
+
+    def test_by_tool_sorts_top_source_filter_and_invalid_combos(self):
+        recs = [
+            # Expensive but small tokens, 1 call
+            _make_record(ts="2026-12-23T09:00:00Z", source="claude", model="glm-5.4", inp=1_000_000, out=200_000),
+            # Cheap, huge tokens, 2 calls
+            _make_record(ts="2026-12-23T10:00:00Z", source="opencode", model="glm-5.3-flash", inp=2_000_000, out=100_000),
+            _make_record(ts="2026-12-23T11:00:00Z", source="opencode", model="glm-5.3-flash", inp=1_000_000, out=50_000),
+            # Medium spend, 3 calls
+            _make_record(ts="2026-12-23T12:00:00Z", source="gemini", model="glm-5.3-flash", inp=100_000, out=100_000),
+            _make_record(ts="2026-12-23T12:01:00Z", source="gemini", model="glm-5.3-flash", inp=100_000, out=100_000),
+            _make_record(ts="2026-12-23T12:02:00Z", source="gemini", model="glm-5.3-flash", inp=100_000, out=100_000),
+            # Unpriced tool
+            _make_record(ts="2026-12-23T13:00:00Z", source="cline", model="private-cline", inp=500_000, out=50_000),
+        ]
+        # Default cost: highest spend first, unpriced last
+        r_cost = compare_cli.build_compare(recs, by="tool", sort="cost", today=self.today, tz_name="UTC")
+        self.assertEqual(r_cost["tools"][0]["source"], "claude")
+        self.assertEqual(r_cost["tools"][-1]["source"], "cline")
+        self.assertEqual(r_cost["best_value_tool"], "opencode")
+
+        r_tokens = compare_cli.build_compare(recs, by="tool", sort="tokens", today=self.today, tz_name="UTC")
+        self.assertEqual([t["source"] for t in r_tokens["tools"]], ["opencode", "claude", "gemini", "cline"])
+
+        r_calls = compare_cli.build_compare(recs, by="tool", sort="calls", today=self.today, tz_name="UTC")
+        self.assertEqual([t["source"] for t in r_calls["tools"]], ["gemini", "opencode", "claude", "cline"])
+
+        r_rate = compare_cli.build_compare(recs, by="tool", sort="rate", today=self.today, tz_name="UTC")
+        self.assertEqual(r_rate["tools"][0]["source"], "opencode")
+        self.assertEqual(r_rate["tools"][-1]["source"], "cline")
+
+        r_name = compare_cli.build_compare(recs, by="tool", sort="name", today=self.today, tz_name="UTC")
+        self.assertEqual(
+            [t["label"] for t in r_name["tools"]],
+            ["Claude Code", "Cline", "Gemini CLI", "OpenCode"],
+        )
+
+        # --top 1 keeps best_value_tool over full set and does NOT tag non-winning row
+        r_top1 = compare_cli.build_compare(recs, by="tool", sort="cost", top=1, today=self.today, tz_name="UTC")
+        self.assertEqual([t["source"] for t in r_top1["tools"]], ["claude"])
+        self.assertEqual(r_top1["best_value_tool"], "opencode")
+        self.assertNotIn("[best value]", compare_cli.format_terminal(r_top1, lang="en"))
+        self.assertNotIn(" (best value)", compare_cli.format_markdown(r_top1, lang="en"))
+
+        # --source filter
+        r_src = compare_cli.build_compare(
+            recs, by="tool", sources=["claude", "gemini"], today=self.today, tz_name="UTC",
+        )
+        self.assertEqual({t["source"] for t in r_src["tools"]}, {"claude", "gemini"})
+
+        # Invalid combinations exit 2 single-line EN & ZH (independent of flag order)
+        invalid_cases = [
+            (["compare", "--by", "bogus"], "invalid value for --by", "--by"),
+            (["compare", "--by", "tool", "--sort", "delta"], "--by tool", "--by tool"),
+            (["compare", "--sort", "delta", "--by", "tool"], "--by tool", "--by tool"),
+            (["compare", "--by", "model", "--sort", "tokens"], "--by model", "--by model"),
+            (["compare", "--by", "model", "--sort", "calls"], "--by model", "--by model"),
+            (["compare", "--by", "model", "--sort", "rate"], "--by model", "--by model"),
+        ]
+        for argv, en_sub, zh_sub in invalid_cases:
+            for lang, sub in (("en", en_sub), ("zh", zh_sub)):
+                with self.subTest(argv=argv, lang=lang):
+                    rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(len(err.strip().splitlines()), 1)
+                    self.assertIn(sub, err)
+
+        # Direct API guards
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare(recs, by="bogus", today=self.today, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare(recs, by="tool", sort="delta", today=self.today, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare(recs, by="model", sort="rate", today=self.today, tz_name="UTC")
+
+    def test_formats_table_markdown_csv_json_and_json_flag_conflicts(self):
+        # table == term, markdown == md
+        rc1, out_table, err1 = _run_cli(["compare", "--demo", "--format", "table", "--lang", "en"], today=self.today)
+        rc2, out_term, err2 = _run_cli(["compare", "--demo", "--format", "term", "--lang", "en"], today=self.today)
+        self.assertEqual((rc1, rc2, err1, err2), (0, 0, "", ""))
+        self.assertEqual(out_table, out_term)
+
+        rc3, out_markdown, err3 = _run_cli(["compare", "--demo", "--format", "markdown", "--lang", "zh"], today=self.today)
+        rc4, out_md, err4 = _run_cli(["compare", "--demo", "--format", "md", "--lang", "zh"], today=self.today)
+        self.assertEqual((rc3, rc4, err3, err4), (0, 0, "", ""))
+        self.assertEqual(out_markdown, out_md)
+
+        # --json == --format json, and --json --format json succeeds
+        rc5, out_j1, err5 = _run_cli(["compare", "--demo", "--by", "tool", "--json"], today=self.today)
+        rc6, out_j2, err6 = _run_cli(["compare", "--demo", "--by", "tool", "--format", "json"], today=self.today)
+        rc7, out_j3, err7 = _run_cli(["compare", "--demo", "--by", "tool", "--json", "--format", "json"], today=self.today)
+        self.assertEqual((rc5, rc6, rc7, err5, err6, err7), (0, 0, 0, "", "", ""))
+        p1, p2, p3 = json.loads(out_j1), json.loads(out_j2), json.loads(out_j3)
+        self.assertEqual(p1, p2)
+        self.assertEqual(p2, p3)
+        self.assertEqual(p1["by"], "tool")
+        self.assertNotIn("NaN", out_j1)
+        self.assertNotIn("Infinity", out_j1)
+
+        # --json with non-json --format conflicts (either flag order) -> exit 2 EN & ZH
+        for fmt in ("csv", "table", "term", "md", "markdown"):
+            for argv in (
+                ["compare", "--demo", "--json", "--format", fmt],
+                ["compare", "--demo", "--format", fmt, "--json"],
+            ):
+                for lang, marker in (("en", "--json cannot be combined"), ("zh", "--json 不能与")):
+                    with self.subTest(argv=argv, lang=lang):
+                        rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                        self.assertEqual(rc, 2)
+                        self.assertEqual(out, "")
+                        self.assertEqual(len(err.strip().splitlines()), 1)
+                        self.assertIn(marker, err)
+
+    def test_markdown_by_tool_escaping_bilingual_and_unpriced(self):
+        weird_model = "evil\\|model`name\ninjected"
+        recs = [
+            _make_record(ts="2026-12-23T09:00:00Z", source="claude", model="glm-5.4", inp=200_000, out=50_000),
+            _make_record(ts="2026-12-23T10:00:00Z", source="opencode", model="glm-5.3-flash", inp=200_000, out=50_000),
+            _make_record(ts="2026-12-23T11:00:00Z", source="qwen", model=weird_model, inp=100_000, out=10_000),
+        ]
+        report = compare_cli.build_compare(recs, by="tool", period="week", today=self.today, tz_name="UTC")
+        md_en = compare_cli.format_markdown(report, lang="en")
+        self.assertIn("\\\\\\|", md_en)
+        self.assertIn("\\`", md_en)
+        self.assertNotIn("name\ninjected", md_en)
+        self.assertIn("unpriced", md_en)
+        self.assertIn("**OpenCode**", md_en)
+        self.assertIn("full (best value)", md_en)
+
+        md_zh = compare_cli.format_markdown(report, lang="zh")
+        self.assertIn("工具横向对比", md_zh)
+        self.assertIn("待定价", md_zh)
+        self.assertIn("完整（性价比最优）", md_zh)
+
+    def test_csv_rfc4180_and_formula_injection_protection(self):
+        # 1. --by model CSV with negative delta numeric values & formula-like model names
+        formula_models = [
+            "glm-5.3-flash",
+            "=SUM(A1:A2)",
+            "+cmd|' /C calc'!A0",
+            "-1+1",
+            "@SUM(1+1)",
+            "\t=1+1",
+            "\r=1+1",
+            "  =1+1",
+            "\x00=1+1",
+            "\tplain",
+            "\rplain",
+            'comma, "quote"\nnewline',
+        ]
+        rec = _make_record(ts="2026-12-23T09:00:00Z", model="glm-5.4", inp=1_000_000, out=200_000)
+        model_report = compare_cli.build_compare(
+            [rec], by="model", models=formula_models, period="day", today=self.today, tz_name="UTC",
+        )
+        csv_model = compare_cli.format_csv(model_report)
+        self.assertFalse(csv_model.startswith("\ufeff"))
+        self.assertIn("\r\n", csv_model)
+        parsed_model = list(csv.reader(io.StringIO(csv_model, newline="")))
+        self.assertEqual(
+            parsed_model[0],
+            [
+                "model", "vendor", "known", "rate_source", "complete",
+                "missing_parts", "simulated_cost_usd", "delta_usd",
+                "delta_pct", "cheapest_complete",
+            ],
+        )
+        rows_by_key = {row[0]: row for row in parsed_model[1:]}
+        for payload in ("=SUM(A1:A2)", "+cmd|' /C calc'!A0", "-1+1", "@SUM(1+1)", "\t=1+1", "\r=1+1", "  =1+1", "\tplain", "\rplain"):
+            with self.subTest(payload=payload):
+                self.assertIn("'" + payload, rows_by_key)
+        self.assertIn("'=1+1", rows_by_key)  # NUL stripped before formula check
+        self.assertIn('comma, "quote"\nnewline', rows_by_key)
+
+        # Negative numeric delta stays unprefixed numeric!
+        flash_row = rows_by_key["glm-5.3-flash"]
+        self.assertTrue(flash_row[7].startswith("-"), flash_row[7])
+        self.assertFalse(flash_row[7].startswith("'"))
+        self.assertTrue(flash_row[8].startswith("-"), flash_row[8])
+        # Unknown model has empty numeric columns (never "$0.00" or "0")
+        unk_row = rows_by_key["'=SUM(A1:A2)"]
+        self.assertEqual(unk_row[6], "")
+        self.assertEqual(unk_row[7], "")
+        self.assertEqual(unk_row[8], "")
+
+        # 2. --by tool CSV with formula-like top_model & source label
+        tool_recs = [
+            _make_record(ts="2026-12-23T09:00:00Z", source="=evil", model="@bad_model", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", source="claude", model="glm-5.3-flash", inp=100_000),
+        ]
+        tool_report = compare_cli.build_compare(tool_recs, by="tool", period="day", today=self.today, tz_name="UTC")
+        csv_tool = compare_cli.format_csv(tool_report)
+        self.assertFalse(csv_tool.startswith("\ufeff"))
+        self.assertIn("\r\n", csv_tool)
+        parsed_tool = list(csv.reader(io.StringIO(csv_tool, newline="")))
+        self.assertEqual(
+            parsed_tool[0],
+            [
+                "source", "label", "calls", "priced_calls", "unpriced_calls",
+                "input_tokens", "output_tokens", "cache_read_tokens",
+                "cache_write_tokens", "reasoning_tokens", "total_tokens",
+                "priced_tokens", "unpriced_tokens", "cache_hit_rate",
+                "pricing_status", "cost_usd", "cost_per_1m_tokens",
+                "cost_per_call", "tokens_per_call", "top_model", "best_value",
+            ],
+        )
+        t_by_src = {r[0]: r for r in parsed_tool[1:]}
+        self.assertIn("'=evil", t_by_src)
+        evil_row = t_by_src["'=evil"]
+        self.assertEqual(evil_row[1], "'=evil")
+        self.assertEqual(evil_row[14], "unpriced")
+        self.assertEqual(evil_row[15], "")
+        self.assertEqual(evil_row[16], "")
+        self.assertEqual(evil_row[17], "")
+        self.assertEqual(evil_row[19], "'@bad_model")
+
+        # Via CLI stdout
+        rc, out, err = _run_cli(["compare", "--demo", "--by", "tool", "--format", "csv"], today=self.today)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertFalse(out.startswith("\ufeff"))
+        self.assertTrue(out.endswith("\r\n"))
+        self.assertFalse(out.endswith("\r\n\n"))
+
+    def test_by_tool_and_csv_cp1252_privacy_and_help(self):
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z",
+            source="claude",
+            model="claude-sonnet-5.5",
+            inp=50_000,
+            out=10_000,
+            cwd="/synthetic/bob/secret-repo",
+            session="secret-session-xyz",
+            prompt="SUPER_SECRET_PROMPT_123",
+        )
+        for fmt in ("table", "term", "markdown", "md", "json", "csv"):
+            for lang in ("en", "zh"):
+                with self.subTest(fmt=fmt, lang=lang):
+                    rc, out, err = _run_cli(
+                        ["compare", "--by", "tool", "--format", fmt, "--lang", lang],
+                        records_loader=lambda **_kw: [rec],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 0, err)
+                    if lang == "en":
+                        out.encode("cp1252")
+                    for canary in ("secret-repo", "/synthetic/bob", "secret-session-xyz", "SUPER_SECRET_PROMPT_123"):
+                        self.assertNotIn(canary, out)
+
+        with mock.patch.object(socket, "create_connection", side_effect=AssertionError("network forbidden")), \
+             mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("network forbidden")):
+            rc, out, err = _run_cli(["compare", "--demo", "--by", "tool", "--format", "table"], today=self.today)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Tool comparison", out)
+
+        # Help advertises new flags in EN and ZH
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["compare", "--help", "--lang", lang])
+            self.assertEqual(rc, 0, err)
+            for token in ("--by", "--json", "table", "markdown", "csv", "rate", "calls", "tokens"):
+                self.assertIn(token, out)
 
 
 if __name__ == "__main__":

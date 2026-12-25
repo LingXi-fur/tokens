@@ -676,6 +676,105 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         self.assertEqual("qwen3-coder-plus", records[0]["model"])
         self.assertEqual(600, records[0]["total"])
 
+    def test_hardening_empty_non_utf8_huge_ints_and_permissions(self):
+        # Empty session JSON raises CorruptSourceFile; empty usage JSONL returns ([], 0).
+        empty_json = self.tmp_dir / "hash" / "chats" / "session-empty.json"
+        empty_json.parent.mkdir(parents=True, exist_ok=True)
+        empty_json.write_bytes(b"")
+        with self.assertRaises(readers.CorruptSourceFile):
+            qwen_usage.parse_state(str(empty_json))
+
+        empty_jsonl = self.usage_dir / "token-usage-empty.jsonl"
+        empty_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        empty_jsonl.write_bytes(b"")
+        self.assertEqual(([], 0), qwen_usage.parse_state(str(empty_jsonl)))
+
+        # Huge integer (>4300 digits) in session JSON raises CorruptSourceFile cleanly
+        # on Python builds with int_max_str_digits (3.9.14+), and is handled safely on
+        # older Python 3.9 builds.
+        huge_json = self.tmp_dir / "hash" / "chats" / "session-huge.json"
+        huge_json.write_text(
+            '{"messages":[{"type":"gemini","timestamp":"2026-12-20T12:00:00Z","tokens":{"input":'
+            + ("9" * 4500)
+            + ',"output":1,"cached":0,"thoughts":0,"tool":0,"total":1}}]}',
+            encoding="utf-8",
+        )
+        if hasattr(sys, "get_int_max_str_digits"):
+            with self.assertRaises(readers.CorruptSourceFile):
+                qwen_usage.parse_state(str(huge_json))
+        else:
+            qwen_usage.parse_state(str(huge_json))
+            with mock.patch("tokens_cli.qwen_usage.json.loads", side_effect=ValueError("int_max_str_digits")):
+                with self.assertRaises(readers.CorruptSourceFile):
+                    qwen_usage.parse_state(str(huge_json))
+
+        # Truncated UTF-8 bytes inside session JSON message body do not drop valid records.
+        utf8_json = self.tmp_dir / "hash" / "chats" / "session-utf8.json"
+        utf8_json.write_bytes(
+            b'{"sessionId":"s-utf8","messages":['
+            b'{"id":"u1","type":"user","content":"\xff\xfe"},'
+            b'{"id":"m1","type":"gemini","timestamp":"2026-12-20T12:00:00Z","model":"qwen3-coder-plus",'
+            b'"tokens":{"input":40,"output":10,"cached":0,"thoughts":0,"tool":0,"total":50}},'
+            b'{"id":"ts-huge","type":"gemini","timestamp":' + (b"9" * 400) + b','
+            b'"tokens":{"input":10,"output":5,"cached":0,"thoughts":0,"tool":0,"total":15}}'
+            b']}'
+        )
+        sess_recs, sess_partial = qwen_usage.parse_state(str(utf8_json))
+        self.assertEqual(1, len(sess_recs))
+        self.assertEqual(50, sess_recs[0]["total"])
+        self.assertEqual(1, sess_partial)
+
+        # Truncated UTF-8, huge int, bool, negative, NaN/Infinity, huge timestamp in JSONL.
+        hard_jsonl = self.usage_dir / "token-usage-hard.jsonl"
+        hard_jsonl.write_bytes(
+            b'{"timestamp":"2026-12-20T12:00:00Z","usage":{"input_tokens":10,"output_tokens":5},"note":"\xff\xfe"}\n'
+            b'{"timestamp":"2026-12-20T12:00:00Z","note":"\xff\n'
+            b'{"timestamp":"2026-12-20T12:00:01Z","usage":{"input_tokens":9007199254740993,"output_tokens":1}}\n'
+            b'{"timestamp":"2026-12-20T12:00:02Z","usage":{"input_tokens":' + (b"9" * 4500) + b',"output_tokens":1}}\n'
+            b'{"timestamp":' + (b"9" * 400) + b',"usage":{"input_tokens":10,"output_tokens":2}}\n'
+            b'{"timestamp":"2026-12-20T12:00:03Z","usage":{"input_tokens":true,"output_tokens":2}}\n'
+            b'{"timestamp":"2026-12-20T12:00:04Z","usage":{"input_tokens":-10,"output_tokens":2}}\n'
+            b'{"timestamp":"2026-12-20T12:00:05Z","usage":{"input_tokens":NaN,"output_tokens":2}}\n'
+            b'{"timestamp":"2026-12-20T12:00:06Z","usage":{"input_tokens":Infinity,"output_tokens":2}}\n'
+            b'{"timestamp":"2026-12-20T12:00:07Z","model":"qwen-max","usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}\n'
+        )
+        jl_recs, jl_partial = qwen_usage.parse_state(str(hard_jsonl))
+        self.assertEqual(2, len(jl_recs))
+        self.assertEqual(15, jl_recs[0]["total"])
+        self.assertEqual(25, jl_recs[1]["total"])
+        self.assertEqual(8, jl_partial)
+
+        # Permission error on a directory during discover does not abort scanning sibling dirs.
+        denied_dir = self.tmp_dir / "denied-dir"
+        denied_dir.mkdir(parents=True, exist_ok=True)
+        real_scandir = os.scandir
+
+        def flaky_scandir(path="."):
+            if os.fspath(path) == str(denied_dir):
+                raise PermissionError("access denied")
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=flaky_scandir):
+            found = qwen_usage.discover()
+        self.assertIn(str(utf8_json), found)
+        self.assertIn(str(hard_jsonl), found)
+
+        # PermissionError reading one file in read_all skips that file without crashing scan.
+        real_open = open
+
+        def flaky_open(path, *args, **kwargs):
+            if os.fspath(path) == str(utf8_json):
+                raise PermissionError("cannot read")
+            return real_open(path, *args, **kwargs)
+
+        report = {}
+        with mock.patch("builtins.open", side_effect=flaky_open):
+            all_recs = readers.read_all(sources=["qwen"], use_cache=False, collection_report=report)
+        self.assertEqual(2, len(all_recs))
+        self.assertEqual(1, report.get("skipped", {}).get("qwen", {}).get("read_failed"))
+        expected_parse_errors = 2 if hasattr(sys, "get_int_max_str_digits") else 1
+        self.assertEqual(expected_parse_errors, report.get("skipped", {}).get("qwen", {}).get("parse_error"))
+
 
 if __name__ == "__main__":
     unittest.main()

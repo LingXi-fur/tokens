@@ -49,7 +49,7 @@ def resolve_roots(env=None, home: str | None = None, platform: str | None = None
     """Effective ``pi`` session discovery roots (honors ``PI_CODING_AGENT_DIR``)."""
     env_map = os.environ if env is None else env
     override = env_map.get("PI_CODING_AGENT_DIR")
-    if override and override.strip():
+    if isinstance(override, str) and override.strip():
         agent_dir = config.resolve_pi_agent_dir(env=env_map, home=home, platform=platform)
         sessions_dir = config.resolve_pi_sessions_dir(env=env_map, home=home, platform=platform)
         return _dedup_roots((sessions_dir, agent_dir))
@@ -82,7 +82,7 @@ def _dedup_roots(roots) -> tuple[str, ...]:
 
 def _get_roots() -> tuple[str, ...]:
     override = os.environ.get("PI_CODING_AGENT_DIR")
-    if override and override.strip():
+    if isinstance(override, str) and override.strip():
         return resolve_roots()
     return _dedup_roots((config.PI_SESSIONS_DIR,))
 
@@ -91,7 +91,10 @@ def _get_root() -> str:
     roots = _get_roots()
     first_existing = None
     for candidate in roots:
-        if not os.path.isdir(candidate):
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except (OSError, ValueError):
             continue
         if os.access(candidate, os.R_OK):
             return candidate
@@ -127,13 +130,14 @@ def discover() -> list[str]:
     found: list[str] = []
     seen_files: set[str] = set()
     scanned_dirs: set[str] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
 
     for root in _get_roots():
         try:
             if os.path.islink(root) or not os.path.isdir(root):
                 continue
             root_real = os.path.realpath(root)
-        except OSError:
+        except (OSError, ValueError):
             continue
 
         stack = [root]
@@ -142,11 +146,22 @@ def discover() -> list[str]:
             dir_key = _canon_key(current, fallback_abs=True)
             if dir_key in scanned_dirs:
                 continue
+            try:
+                dir_st = os.stat(current, follow_symlinks=False)
+            except (OSError, ValueError):
+                continue
+            if not stat.S_ISDIR(dir_st.st_mode):
+                continue
+            dir_ino = (dir_st.st_dev, dir_st.st_ino) if dir_st.st_ino else None
+            if dir_ino is not None and dir_ino in seen_dir_inodes:
+                continue
             scanned_dirs.add(dir_key)
+            if dir_ino is not None:
+                seen_dir_inodes.add(dir_ino)
             try:
                 with os.scandir(current) as it:
                     entries = list(it)
-            except OSError:
+            except (OSError, ValueError):
                 continue
             for entry in entries:
                 try:
@@ -161,7 +176,7 @@ def discover() -> list[str]:
                     if not _within_root(root_real, entry.path):
                         continue
                     st = os.stat(entry.path, follow_symlinks=False)
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
@@ -173,6 +188,10 @@ def discover() -> list[str]:
 
     found.sort()
     return found
+
+
+def _reject_json_constant(value: str):
+    raise ValueError(f"non-finite JSON constant: {value}")
 
 
 def _normalize_iso_fraction(text: str) -> str:
@@ -191,7 +210,9 @@ def _parse_timestamp(value) -> datetime | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value <= 0:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if value <= 0:
             return None
         try:
             return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).astimezone(config.TZ)
@@ -299,7 +320,7 @@ def parse_state(path: str) -> tuple[list[dict], int]:
             if not line:
                 continue
             try:
-                entry = json.loads(line)
+                entry = json.loads(line, parse_constant=_reject_json_constant)
             except (ValueError, RecursionError):
                 partial += 1
                 continue
