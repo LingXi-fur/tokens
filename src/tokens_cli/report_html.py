@@ -1,10 +1,13 @@
-"""生成独立 HTML 报告：日=日历热力图，周/月=内联 SVG 柱状图 + 饼图 + 明细表。
+"""生成独立 HTML 报告：日=日历热力图样式，周/月=内联 SVG 柱状图 + 饼图 + 明细表。
 
 无 CDN/JS 依赖，双击即开。亮/暗双色自动跟随系统（prefers-color-scheme）。
 """
-import os
+from __future__ import annotations
+
 import html
 import math
+import os
+import re
 from datetime import datetime
 
 from . import config, report_term, sources
@@ -54,60 +57,171 @@ TEXT = {
     },
 }
 
-# 系列配色（亮/暗通用）。热力图色阶由 CSS 变量按主题切换。
-SERIES = ["#5b8def", "#f0a84b", "#56c596", "#ef6f6d",
-          "#9b8cf2", "#4ec9d6", "#e08a6a", "#7ec1e8"]
+# 系列配色（克制高对比，亮/暗通用）。热力图色阶由 CSS 变量按主题切换。
+SERIES = [
+    "#2f6fed",
+    "#2b9f82",
+    "#d4851f",
+    "#7564df",
+    "#d15360",
+    "#1f8fa8",
+    "#a867c4",
+    "#5d789b",
+]
 
 # 页脚只列出本次实际启用的来源；新增来源时补一行即可。
 SOURCE_PATHS = {source.name: source.docs_path for source in sources.SOURCES}
 
+_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-def _footer_paths(sources):
-    selected = set(sources or ())
+
+def _footer_paths(selected_sources):
+    selected = set(selected_sources or ())
     paths = [path for source, path in SOURCE_PATHS.items() if source in selected]
     return " / ".join(paths or SOURCE_PATHS.values())
 
 
 def _esc(s):
-    return html.escape(str(s))
+    return html.escape(str(s), quote=True)
+
+
+def _safe_filename_part(value, fallback):
+    raw = str(value or "")
+    cleaned = _SAFE_NAME_RE.sub("-", raw).replace("..", "-").strip("-.")
+    return cleaned[:80] or fallback
+
+
+def _safe_value(value):
+    """Return a non-negative finite int or float; map invalid/NaN/Inf/negative to 0."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num) or num < 0:
+        return 0
+    return num
+
+
+def _safe_int(value):
+    v = _safe_value(value)
+    if isinstance(v, int):
+        return v
+    return int(v)
+
+
+def _safe_pos_dim(value, fallback):
+    v = _safe_value(value)
+    if v <= 0:
+        return float(fallback)
+    try:
+        out = float(v)
+    except OverflowError:
+        return float(fallback)
+    return out if math.isfinite(out) and out > 0 else float(fallback)
+
+
+def _safe_ratio(num, den):
+    n = _safe_value(num)
+    d = _safe_value(den)
+    if d <= 0:
+        return 0.0
+    try:
+        ratio = n / d
+    except (ZeroDivisionError, OverflowError, TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(ratio):
+        return 0.0
+    return max(0.0, min(1.0, ratio))
 
 
 def _fmt(n):
-    return f"{n:,}"
+    return f"{_safe_int(n):,}"
 
 
 def _human(n, units=TEXT["zh"]["units"]):
+    val = _safe_value(n)
     for unit, div in units:
-        if n >= div:
-            return f"{n / div:.1f}{unit}"
-    return str(n)
+        if val >= div:
+            try:
+                scaled = val / div
+            except (OverflowError, ZeroDivisionError):
+                scaled = float("inf")
+            if not math.isfinite(scaled):
+                digits = max(0, len(str(int(val // div))) - 1)
+                return f"1e{digits}{unit}"
+            if scaled >= 1_000_000:
+                return f"{scaled:.1e}{unit}"
+            return f"{scaled:.1f}{unit}"
+    if isinstance(val, int) or val == int(val):
+        return str(int(val))
+    return f"{val:.1f}"
 
 
 def _pct(frac):
-    return f"{frac * 100:.1f}%"
+    f = _safe_value(frac)
+    if f > 1.0:
+        f = 1.0
+    return f"{f * 100:.1f}%"
 
 
 def _fmt_label(period, mode, rows):
     """与 dashboard fmtLabel 一致：月期去 '-01'；日/周单年压成 MM-DD。"""
-    p = str(period).split("-")
+    s = "" if period is None else str(period)
+    p = s.split("-")
     if mode == "month":
         return p[0] + "-" + (p[1] if len(p) > 1 else "")
     if mode in ("day", "week"):
-        years = {(pp or "")[:4] for pp, _ in rows}
+        years = {(str(pp) if pp is not None else "")[:4] for pp, _ in (rows or ())}
         if len(years) > 1:
-            return period
+            return s
         return (p[1] if len(p) > 1 else "") + "-" + (p[2] if len(p) > 2 else "")
-    return period
+    return s
+
+
+def _normalize_summary(summary):
+    if not isinstance(summary, dict):
+        return {"total": 0, "by_model": [], "by_source": [], "calls": 0}
+    clean_models = []
+    for item in summary.get("by_model") or ():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            clean_models.append((str(item[0]), _safe_value(item[1])))
+    clean_sources = []
+    for item in summary.get("by_source") or ():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            clean_sources.append((str(item[0]), _safe_value(item[1])))
+    return {
+        "total": _safe_value(summary.get("total", 0)),
+        "by_model": clean_models,
+        "by_source": clean_sources,
+        "calls": _safe_int(summary.get("calls", 0)),
+    }
+
+
+def _normalize_rows(rows):
+    normalized = []
+    for item in rows or ():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            normalized.append((str(item[0]), _normalize_summary(item[1])))
+    return normalized
 
 
 # ---------- 柱状图（周/月）----------
 
 def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"], no_data="无数据"):
-    """rows: [(period, value)]。标签按 mode 美化；过密则倾斜 + 抽稀。描边/填色走 CSS 类，自动随主题。"""
-    bars = [(l, v) for l, v in rows]
+    """rows: [(period, value)]。标签按 mode 美化；过密则倾斜。描边/填色走 CSS 类，自动随主题。"""
+    bars = [(str(l), _safe_value(v)) for l, v in (rows or ())]
     if not bars:
-        return f'<p class="hint">{no_data}</p>'
-    vmax = max(v for _, v in bars) or 1
+        return f'<p class="hint">{_esc(no_data)}</p>'
+
+    w = int(max(240.0, _safe_pos_dim(width, 820)))
+    h_svg = int(max(160.0, _safe_pos_dim(height, 300)))
+    vmax = max((v for _, v in bars), default=0) or 1
+
     # 整图锁定单一单位，避免 y 轴混用单位造成歧义（zh：万/亿；en：K/M/B）
     ulabel, udiv = "", 1
     for unit, div in units:
@@ -115,45 +229,85 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
             ulabel, udiv = unit, div
             break
 
-    def _vf(n):
+    def _vf(val):
+        safe_v = _safe_value(val)
         if not ulabel:
-            return str(round(n))
-        v = n / udiv
-        return (f"{v:.1f}" if v < 10 else str(round(v))) + ulabel
+            return str(int(round(safe_v))) if isinstance(safe_v, float) else str(safe_v)
+        try:
+            scaled = safe_v / udiv
+        except (OverflowError, ZeroDivisionError):
+            scaled = float("inf")
+        if not math.isfinite(scaled):
+            digits = max(0, len(str(int(safe_v // udiv))) - 1)
+            return f"1e{digits}{ulabel}"
+        if scaled >= 1_000_000:
+            return f"{scaled:.1e}{ulabel}"
+        return (f"{scaled:.1f}" if scaled < 10 else str(round(scaled))) + ulabel
 
     n = len(bars)
-    pad_l, pad_t, pad_r = 58, 16, 20
-    plot_w = width - pad_l - pad_r
+    pad_l, pad_t, pad_r = 62, 18, 20
+    plot_w = max(1.0, w - pad_l - pad_r)
     step = plot_w / n
     # 每根柱都标日期：少→横排，中→斜(-45)，密→竖(-90)，永不抽稀
     ang = 0 if n <= 10 else (-45 if step >= 26 else -90)
-    pad_b = 40 if ang == 0 else (56 if ang == -45 else 48)
-    plot_h = height - pad_b - pad_t
-    bw = min(46, step * 0.62)
+    pad_b = 42 if ang == 0 else (58 if ang == -45 else 52)
+    plot_h = max(1.0, h_svg - pad_b - pad_t)
+    bw = max(2.0, min(44.0, step * 0.62))
 
-    parts = [f'<svg viewBox="0 0 {width} {height}" class="chart" role="img" preserveAspectRatio="xMidYMid meet">']
+    parts = [
+        f'<svg viewBox="0 0 {w} {h_svg}" class="chart" role="img" '
+        'aria-label="Bar chart" '
+        'preserveAspectRatio="xMidYMid meet">'
+        '<defs><linearGradient id="bar-fill-grad" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" class="bar-stop-top"/>'
+        '<stop offset="100%" class="bar-stop-bot"/>'
+        '</linearGradient></defs>'
+    ]
     for i in range(5):
         frac = i / 4
         y = pad_t + plot_h * (1 - frac)
-        val = int(vmax * frac)
-        parts.append(f'<line class="grid-line" x1="{pad_l}" y1="{y:.1f}" x2="{width-pad_r}" y2="{y:.1f}" />')
+        val = (vmax * i) // 4 if isinstance(vmax, int) else vmax * frac
+        parts.append(
+            f'<line class="grid-line" x1="{pad_l}" y1="{y:.1f}" '
+            f'x2="{w - pad_r}" y2="{y:.1f}" />'
+        )
         if i > 0:
-            parts.append(f'<text x="{pad_l-9}" y="{y+3.5:.1f}" text-anchor="end" class="tick">{_vf(val)}</text>')
-    parts.append(f'<line class="axis" x1="{pad_l}" y1="{pad_t+plot_h:.1f}" x2="{width-pad_r}" y2="{pad_t+plot_h:.1f}" />')
+            parts.append(
+                f'<text x="{pad_l - 10}" y="{y + 3.5:.1f}" text-anchor="end" '
+                f'class="tick">{_esc(_vf(val))}</text>'
+            )
+    parts.append(
+        f'<line class="axis" x1="{pad_l}" y1="{pad_t + plot_h:.1f}" '
+        f'x2="{w - pad_r}" y2="{pad_t + plot_h:.1f}" />'
+    )
+
+    label_rows = [(l, v) for l, v in bars]
     for i, (label, v) in enumerate(bars):
         x = pad_l + step * i + (step - bw) / 2
-        h = (v / vmax) * plot_h if vmax else 0
-        y = pad_t + plot_h - h
-        parts.append(f'<rect class="bar" x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{h:.1f}" rx="2"><title>{_esc(label)}: {_fmt(v)}</title></rect>')
-        lab = _fmt_label(label, mode, rows)
+        bh = _safe_ratio(v, vmax) * plot_h
+        y = pad_t + plot_h - bh
+        parts.append(
+            f'<rect class="bar" x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" '
+            f'height="{bh:.1f}" rx="4"><title>{_esc(label)}: {_fmt(v)}</title></rect>'
+        )
+        lab = _fmt_label(label, mode, label_rows)
         lx = pad_l + step * i + step / 2
         if ang == 0:
-            ly = height - pad_b + 18; anchor = "middle"; tr = ""
+            ly = h_svg - pad_b + 19
+            anchor = "middle"
+            tr = ""
         elif ang == -45:
-            ly = height - pad_b + 30; anchor = "end"; tr = f'transform="rotate(-45 {lx:.1f} {ly})"'
+            ly = h_svg - pad_b + 31
+            anchor = "end"
+            tr = f' transform="rotate(-45 {lx:.1f} {ly:.1f})"'
         else:
-            ly = height - 8; anchor = "start"; tr = f'transform="rotate(-90 {lx:.1f} {ly})"'
-        parts.append(f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" class="xlabel" {tr}>{_esc(lab)}</text>')
+            ly = h_svg - 8
+            anchor = "start"
+            tr = f' transform="rotate(-90 {lx:.1f} {ly:.1f})"'
+        parts.append(
+            f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" '
+            f'class="xlabel"{tr}>{_esc(lab)}</text>'
+        )
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -162,27 +316,64 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
 
 def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
     """slices: [(label, value)]。分片描边 / 中心孔走 CSS 类，随主题。"""
-    total = sum(v for _, v in slices) or 1
-    cx, cy, r = size / 2, size / 2, size / 2 - 8
+    s = _safe_pos_dim(size, 240)
+    s = max(120.0, s)
+    cx, cy, r = s / 2, s / 2, s / 2 - 10
+    hole_r = r * 0.58
+
+    clean = [(str(label), _safe_value(v)) for label, v in (slices or ())]
+    total = sum(v for _, v in clean)
+    if total <= 0:
+        return (
+            f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" aria-label="0 TOKENS">'
+            f'<circle class="pie-empty" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" />'
+            f'<circle class="pie-hole" cx="{cx:.1f}" cy="{cy:.1f}" r="{hole_r:.1f}" />'
+            f'<text x="{cx:.1f}" y="{cy - 2:.1f}" text-anchor="middle" class="pie-center">0</text>'
+            f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" class="pie-sub">TOKENS</text>'
+            '</svg>'
+        )
+
     angle = -math.pi / 2
-    parts = [f'<svg viewBox="0 0 {size} {size}" class="pie" role="img">']
-    for i, (label, v) in enumerate(slices):
-        frac = v / total
+    parts = [
+        f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" '
+        f'aria-label="{_esc(_human(total, units))} TOKENS">'
+    ]
+    for i, (label, v) in enumerate(clean):
+        frac = _safe_ratio(v, total)
+        if frac <= 0:
+            continue
         a0 = angle
         a1 = angle + frac * 2 * math.pi
         color = SERIES[i % len(SERIES)]
         if frac >= 0.999:
-            parts.append(f'<circle class="slice" cx="{cx}" cy="{cy}" r="{r}" fill="{color}"><title>{_esc(label)} {_pct(frac)}</title></circle>')
+            parts.append(
+                f'<circle class="slice" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" '
+                f'fill="{color}"><title>{_esc(label)} {_pct(frac)}</title></circle>'
+            )
         else:
             large = 1 if frac > 0.5 else 0
             x0, y0 = cx + r * math.cos(a0), cy + r * math.sin(a0)
             x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
-            d = f"M {cx} {cy} L {x0:.2f} {y0:.2f} A {r} {r} 0 {large} 1 {x1:.2f} {y1:.2f} Z"
-            parts.append(f'<path class="slice" d="{d}" fill="{color}"><title>{_esc(label)} {_pct(frac)}</title></path>')
+            if not all(math.isfinite(coord) for coord in (x0, y0, x1, y1)):
+                continue
+            d = (
+                f"M {cx:.2f} {cy:.2f} L {x0:.2f} {y0:.2f} "
+                f"A {r:.2f} {r:.2f} 0 {large} 1 {x1:.2f} {y1:.2f} Z"
+            )
+            parts.append(
+                f'<path class="slice" d="{d}" fill="{color}">'
+                f'<title>{_esc(label)} {_pct(frac)}</title></path>'
+            )
         angle = a1
-    parts.append(f'<circle class="pie-hole" cx="{cx}" cy="{cy}" r="{r*0.56:.1f}" />')
-    parts.append(f'<text x="{cx}" y="{cy-2}" text-anchor="middle" class="pie-center">{_human(total, units)}</text>')
-    parts.append(f'<text x="{cx}" y="{cy+15}" text-anchor="middle" class="pie-sub">TOKENS</text>')
+    parts.append(f'<circle class="pie-hole" cx="{cx:.1f}" cy="{cy:.1f}" r="{hole_r:.1f}" />')
+    parts.append(
+        f'<text x="{cx:.1f}" y="{cy - 2:.1f}" text-anchor="middle" '
+        f'class="pie-center">{_esc(_human(total, units))}</text>'
+    )
+    parts.append(
+        f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" '
+        f'class="pie-sub">TOKENS</text>'
+    )
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -191,180 +382,404 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
 
 _STYLE = """
 :root{
-  --bg:#f5f7fa; --panel:#ffffff; --panel-2:#eef1f6;
-  --ink:#1c2128; --dim:#5a6573; --faint:#8b95a4;
-  --line:#e2e7ee; --line-2:#cfd6e0;
-  --accent:#2f6fd6; --accent-2:#5b8def;
-  --shadow:0 1px 2px rgba(20,30,50,.05),0 10px 30px rgba(20,30,50,.07);
-  --l0:#ebedf2; --l1:#cfe0ff; --l2:#8db4ff; --l3:#5b8def; --l4:#2f6fd6;
-  --hm-num:#9aa3b2; color-scheme:light;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Hiragino Sans GB","Helvetica Neue",system-ui,sans-serif;
+  --bg:#edf1f7;
+  --bg-glow-a:rgba(47,111,237,.10);
+  --bg-glow-b:rgba(43,159,130,.08);
+  --bg-glow-c:rgba(117,100,223,.06);
+  --glass:rgba(255,255,255,.72);
+  --glass-strong:rgba(255,255,255,.84);
+  --glass-tile:rgba(255,255,255,.58);
+  --glass-border:rgba(255,255,255,.78);
+  --edge-line:rgba(29,29,31,.08);
+  --edge-strong:rgba(29,29,31,.14);
+  --panel-solid:#fafbfd;
+  --ink:#1d1d1f;
+  --dim:#515661;
+  --faint:#636975;
+  --accent:#005fc4;
+  --accent-2:#3b7cf0;
+  --bar-top:#4c89f5;
+  --bar-bot:#1f5fd1;
+  --hover-bg:rgba(29,29,31,.035);
+  --track:rgba(29,29,31,.08);
+  --shadow-card:inset 0 1px 0 rgba(255,255,255,.92),0 1px 2px rgba(15,23,42,.04),0 12px 32px rgba(15,23,42,.06);
+  --shadow-kpi:inset 0 1px 0 rgba(255,255,255,.95),0 1px 2px rgba(15,23,42,.03),0 6px 20px rgba(15,23,42,.05);
+  --l0:rgba(29,29,31,.065);
+  --l1:#d5e4ff; --l1-ink:#14366b;
+  --l2:#3a7ae0; --l2-ink:#ffffff;
+  --l3:#1d5bc6; --l3-ink:#ffffff;
+  --l4:#0e419c; --l4-ink:#ffffff;
+  --hm-num:#555c68;
+  --radius-card:22px;
+  --radius-kpi:18px;
+  color-scheme:light;
 }
 @media (prefers-color-scheme: dark){
   :root{
-    --bg:#0b0e14; --panel:#131822; --panel-2:#1b212d;
-    --ink:#e6edf3; --dim:#8b949e; --faint:#6e7681;
-    --line:#21262d; --line-2:#30363d;
-    --accent:#5b8def; --accent-2:#7aa2f7;
-    --shadow:0 1px 0 rgba(255,255,255,.04) inset,0 12px 34px rgba(0,0,0,.5);
-    --l0:#1d242e; --l1:#243b5e; --l2:#2f5b9f; --l3:#5b8def; --l4:#9abcff;
-    --hm-num:#5b6573; color-scheme:dark;
+    --bg:#090b10;
+    --bg-glow-a:rgba(66,133,244,.16);
+    --bg-glow-b:rgba(43,159,130,.10);
+    --bg-glow-c:rgba(117,100,223,.10);
+    --glass:rgba(26,29,38,.66);
+    --glass-strong:rgba(32,36,46,.76);
+    --glass-tile:rgba(255,255,255,.045);
+    --glass-border:rgba(255,255,255,.10);
+    --edge-line:rgba(255,255,255,.08);
+    --edge-strong:rgba(255,255,255,.16);
+    --panel-solid:#171a22;
+    --ink:#f5f5f7;
+    --dim:#a6abb6;
+    --faint:#8c929f;
+    --accent:#6ea8ff;
+    --accent-2:#5b96f5;
+    --bar-top:#7db3ff;
+    --bar-bot:#3b74d6;
+    --hover-bg:rgba(255,255,255,.05);
+    --track:rgba(255,255,255,.10);
+    --shadow-card:inset 0 1px 0 rgba(255,255,255,.10),0 1px 2px rgba(0,0,0,.32),0 16px 40px rgba(0,0,0,.42);
+    --shadow-kpi:inset 0 1px 0 rgba(255,255,255,.11),0 1px 2px rgba(0,0,0,.28),0 8px 24px rgba(0,0,0,.36);
+    --l0:rgba(255,255,255,.065);
+    --l1:#1e3557; --l1-ink:#c9e0ff;
+    --l2:#2a5596; --l2-ink:#f2f7ff;
+    --l3:#356ec9; --l3-ink:#ffffff;
+    --l4:#69a3ff; --l4-ink:#071326;
+    --hm-num:#939aa8;
+    color-scheme:dark;
   }
 }
-*{box-sizing:border-box}
-body{margin:0;background:radial-gradient(1100px 560px at 82% -12%,rgba(91,141,239,.14),transparent 62%),var(--bg);
-  color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
-  padding:30px 24px 56px;-webkit-font-smoothing:antialiased}
-.wrap{max-width:1080px;margin:0 auto}
-h1{font-size:23px;margin:0;font-weight:700;letter-spacing:.1px}
-.sub{color:var(--dim);font-size:12.5px;margin-top:4px;margin-bottom:22px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media(max-width:760px){.grid{grid-template-columns:1fr}}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:16px;box-shadow:var(--shadow)}
-.card h2{font-size:11.5px;color:var(--dim);margin:0 0 14px;font-weight:600;letter-spacing:.7px;text-transform:uppercase}
-.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
-.kpi{background:var(--panel-2);border:1px solid var(--line);border-radius:12px;padding:15px 16px;position:relative;overflow:hidden}
-.kpi::after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(var(--accent-2),transparent)}
-.kpi .v{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1;letter-spacing:-.3px}
-.kpi .l{color:var(--dim);font-size:11.5px;margin-top:6px}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;
+  min-height:100vh;
+  background:
+    radial-gradient(900px 520px at 14% -8%,var(--bg-glow-a),transparent 62%),
+    radial-gradient(760px 460px at 88% 2%,var(--bg-glow-b),transparent 58%),
+    radial-gradient(820px 520px at 56% 108%,var(--bg-glow-c),transparent 64%),
+    var(--bg);
+  background-attachment:fixed;
+  color:var(--ink);
+  font:14px/1.55 var(--font);
+  padding:32px 20px 60px;
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+}
+.wrap{max-width:1060px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.hero{padding:6px 4px 4px}
+h1{
+  font-size:clamp(22px,3.2vw,28px);
+  line-height:1.2;
+  margin:0;
+  font-weight:700;
+  letter-spacing:-.02em;
+  overflow-wrap:anywhere;
+}
+.sub{
+  color:var(--dim);
+  font-size:12.5px;
+  margin-top:8px;
+  line-height:1.5;
+  overflow-wrap:anywhere;
+}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.kpi{
+  background:var(--glass-strong);
+  border:1px solid var(--edge-line);
+  border-radius:var(--radius-kpi);
+  padding:18px 20px;
+  box-shadow:var(--shadow-kpi);
+  min-width:0;
+  position:relative;
+  overflow:hidden;
+}
+@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
+  .kpi,.card{
+    -webkit-backdrop-filter:blur(22px) saturate(165%);
+    backdrop-filter:blur(22px) saturate(165%);
+    border-color:var(--glass-border);
+  }
+}
+.kpi .l{
+  color:var(--dim);
+  font-size:12px;
+  font-weight:500;
+  letter-spacing:.01em;
+  display:flex;
+  align-items:center;
+  gap:7px;
+  overflow-wrap:anywhere;
+}
+.kpi .l::before{
+  content:"";
+  width:6px;
+  height:6px;
+  border-radius:999px;
+  background:var(--accent-2);
+  flex:0 0 auto;
+  opacity:.85;
+}
+.kpi .v{
+  font-size:clamp(24px,3.2vw,30px);
+  font-weight:700;
+  font-variant-numeric:tabular-nums;
+  line-height:1.12;
+  letter-spacing:-.025em;
+  margin-top:10px;
+  overflow-wrap:anywhere;
+}
+.card{
+  background:var(--glass);
+  border:1px solid var(--edge-line);
+  border-radius:var(--radius-card);
+  padding:20px 22px;
+  box-shadow:var(--shadow-card);
+  min-width:0;
+}
+.card h2{
+  font-size:12px;
+  color:var(--dim);
+  margin:0 0 14px;
+  font-weight:600;
+  letter-spacing:.04em;
+  text-transform:uppercase;
+}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .chart,.pie{width:100%;height:auto;display:block}
-.pie{max-width:230px;margin:0 auto}
-.grid-line{stroke:var(--line)}.axis{stroke:var(--line-2)}
-.bar{fill:var(--accent-2)}
-.tick{fill:var(--faint);font-size:10px}
-.xlabel{fill:var(--dim);font-size:10.5px}
-.slice{stroke:var(--panel);stroke-width:2}
-.pie-hole{fill:var(--panel)}
-.pie-center{fill:var(--ink);font-size:19px;font-weight:700;font-variant-numeric:tabular-nums}
-.pie-sub{fill:var(--dim);font-size:10px;letter-spacing:.5px}
+.pie{max-width:224px;margin:4px auto 0}
+.grid-line{stroke:var(--edge-line);stroke-width:1}
+.axis{stroke:var(--edge-strong);stroke-width:1}
+.bar-stop-top{stop-color:var(--bar-top)}
+.bar-stop-bot{stop-color:var(--bar-bot)}
+.bar{fill:url(#bar-fill-grad)}
+.tick{fill:var(--faint);font-size:10.5px;font-variant-numeric:tabular-nums}
+.xlabel{fill:var(--dim);font-size:10.5px;font-variant-numeric:tabular-nums}
+.slice{stroke:var(--panel-solid);stroke-width:2;stroke-linejoin:round}
+.pie-empty{fill:none;stroke:var(--track);stroke-width:26}
+.pie-hole{fill:var(--panel-solid)}
+.pie-center{fill:var(--ink);font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.pie-sub{fill:var(--dim);font-size:10px;font-weight:600;letter-spacing:.08em}
+.legend{list-style:none;padding:0;margin:16px 0 0;display:grid;grid-template-columns:1fr;gap:10px}
+.legend li{min-width:0}
+.leg-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink);min-width:0}
+.leg-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.leg-row em{
+  color:var(--dim);
+  font-style:normal;
+  margin-left:auto;
+  padding-left:10px;
+  white-space:nowrap;
+  font-size:12px;
+  font-variant-numeric:tabular-nums;
+}
+.dot{display:inline-block;width:9px;height:9px;border-radius:3px;flex:0 0 auto}
+.share-track{
+  height:4px;
+  border-radius:999px;
+  background:var(--track);
+  overflow:hidden;
+  margin-top:5px;
+}
+.share-fill{display:block;height:100%;border-radius:999px}
 .hm-wrap{display:flex;flex-direction:column;gap:20px}
-.hm-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px}
-.hm-month{font-size:13.5px;font-weight:700}.hm-sub{font-size:11.5px;color:var(--faint);font-variant-numeric:tabular-nums}
-.hm-grid{display:grid;grid-template-columns:repeat(7,30px);gap:4px}
-.hm-wd{font-size:10px;color:var(--faint);text-align:center;padding-bottom:3px}
-.hm-cell{width:30px;height:27px;border-radius:6px;display:grid;place-items:center;font-size:10px;color:var(--hm-num);background:var(--l0)}
-.hm-cell.l1{background:var(--l1);color:rgba(255,255,255,.7)}
-.hm-cell.l2{background:var(--l2);color:#fff}
-.hm-cell.l3{background:var(--l3);color:#fff}
-.hm-cell.l4{background:var(--l4);color:#fff;box-shadow:0 0 0 1.5px var(--accent-2) inset}
-.hm-legend{display:flex;align-items:center;gap:6px;margin-top:14px;font-size:11px;color:var(--dim)}
+.hm-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
+.hm-month{font-size:13.5px;font-weight:700}
+.hm-sub{font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+.hm-grid{display:grid;grid-template-columns:repeat(7,minmax(28px,34px));gap:4px;max-width:100%;overflow-x:auto}
+.hm-wd{font-size:10.5px;color:var(--dim);text-align:center;padding-bottom:3px}
+.hm-cell{
+  height:28px;
+  border-radius:7px;
+  display:grid;
+  place-items:center;
+  font-size:10.5px;
+  font-variant-numeric:tabular-nums;
+  color:var(--hm-num);
+  background:var(--l0);
+}
+.hm-cell.l1{background:var(--l1);color:var(--l1-ink)}
+.hm-cell.l2{background:var(--l2);color:var(--l2-ink)}
+.hm-cell.l3{background:var(--l3);color:var(--l3-ink)}
+.hm-cell.l4{background:var(--l4);color:var(--l4-ink);box-shadow:inset 0 0 0 1px rgba(255,255,255,.22)}
+.hm-legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:14px;font-size:11.5px;color:var(--dim)}
 .hm-legend .sw{width:14px;height:14px;border-radius:4px}
-.legend{list-style:none;padding:0;margin:14px 0 0;display:grid;grid-template-columns:1fr 1fr;gap:6px 14px}
-.legend li{font-size:12.5px;color:var(--ink);display:flex;align-items:center}
-.legend em{color:var(--faint);font-style:normal;margin-left:auto;padding-left:8px;font-variant-numeric:tabular-nums}
-.dot{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:7px;vertical-align:middle}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line)}
-th{color:var(--dim);font-weight:600;font-size:11.5px;letter-spacing:.3px}
-tbody tr{transition:background .12s}tbody tr:hover{background:var(--panel-2)}
+.table-scroll{
+  width:100%;
+  overflow-x:auto;
+  -webkit-overflow-scrolling:touch;
+  margin:0 -4px;
+  padding:0 4px;
+}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:460px}
+th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--edge-line);white-space:nowrap}
+th{color:var(--dim);font-weight:600;font-size:11.5px;letter-spacing:.02em}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--hover-bg)}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-tr.now td{color:var(--accent);font-weight:600}
-.hint{color:var(--dim);font-size:12.5px;text-align:center;padding:28px}
-footer{color:var(--faint);font-size:11.5px;text-align:center;margin-top:20px}
+tr.now td{color:var(--accent);font-weight:600;background:var(--hover-bg)}
+.hint{color:var(--dim);font-size:12.5px;text-align:center;padding:24px 12px;margin:0}
+footer{color:var(--faint);font-size:11.5px;text-align:center;padding:6px 4px 0;overflow-wrap:anywhere}
 footer b{color:var(--dim);font-weight:600}
 a{color:var(--accent)}
+@media (max-width:760px){
+  .grid{grid-template-columns:1fr}
+}
+@media (max-width:640px){
+  body{padding:20px 14px 44px}
+  .wrap{gap:12px}
+  .kpis{grid-template-columns:1fr;gap:10px}
+  .kpi{padding:14px 16px}
+  .kpi .v{margin-top:6px}
+  .card{padding:16px 16px;border-radius:18px}
+  th,td{padding:8px 10px}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none!important;animation:none!important}
+}
+@media print{
+  body{background:#fff;padding:0}
+  .card,.kpi{box-shadow:none;background:#fff;border-color:#d0d7de;break-inside:avoid}
+}
 """
+
+
+def _legend_html(slices, total_value, label_fn, no_data):
+    if not slices:
+        return f'<p class="hint">{_esc(no_data)}</p>'
+    items = []
+    for i, (label, value) in enumerate(slices):
+        col = SERIES[i % len(SERIES)]
+        val = _safe_value(value)
+        frac = _safe_ratio(val, total_value)
+        items.append(
+            f'<li>'
+            f'<div class="leg-row">'
+            f'<span class="dot" style="background:{col}"></span>'
+            f'<span class="leg-name">{_esc(label_fn(label))}</span>'
+            f'<em>{_fmt(val)} · {_pct(frac)}</em>'
+            f'</div>'
+            f'<div class="share-track" aria-hidden="true">'
+            f'<span class="share-fill" style="width:{frac * 100:.1f}%;background:{col}"></span>'
+            f'</div>'
+            f'</li>'
+        )
+    return f'<ul class="legend">{"".join(items)}</ul>'
 
 
 def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", discovery=None):
     """rows: [(period, summarize)]; all_sources: 本次扫描命中的 source 列表。"""
     t = TEXT.get(lang, TEXT["zh"])
+    clean_rows = _normalize_rows(rows)
+    focus_key = str(focus_date)
     focus = None
-    for p, s in rows:
-        if p == focus_date:
+    for p, s in clean_rows:
+        if p == focus_key:
             focus = s
             break
     if focus is None:
-        focus = rows[-1][1] if rows else {"total": 0, "by_model": [], "by_source": [], "calls": 0}
+        focus = clean_rows[-1][1] if clean_rows else {
+            "total": 0, "by_model": [], "by_source": [], "calls": 0,
+        }
 
-    bar_rows = [(p, s2["total"]) for p, s2 in rows]
+    bar_rows = [(p, s2["total"]) for p, s2 in clean_rows]
     model_slices = focus["by_model"][:8]
     src_slices = focus["by_source"]
+    model_total = sum(v for _, v in model_slices)
+    src_total = sum(v for _, v in src_slices)
 
-    cols = report_term._top_model_columns(rows)
+    cols = report_term._top_model_columns(clean_rows)
     col_name = {m: config.pretty_model(m) for m in cols}
-    model_th = "".join(f"<th class=num>{_esc(col_name[m])}</th>" for m in cols)
+    model_th = "".join(f'<th class="num">{_esc(col_name[m])}</th>' for m in cols)
 
-    table_rows = []
-    for p, s2 in rows:
-        mmap = dict(s2["by_model"])
-        mark = " ◀" if p == focus_date else ""
-        cells = "".join(f"<td class=num>{_fmt(mmap.get(m, 0))}</td>" for m in cols)
-        table_rows.append(
-            f"<tr{' class=now' if p==focus_date else ''}>"
-            f"<td>{_esc(_fmt_label(p, mode, rows))}{mark}</td>"
-            f"<td class=num>{_fmt(s2['total'])}</td>"
-            f"{cells}"
-            f"<td class=num>{s2['calls']}</td></tr>"
-        )
+    if clean_rows:
+        table_rows = []
+        for p, s2 in clean_rows:
+            mmap = dict(s2["by_model"])
+            mark = " ◀" if p == focus_key else ""
+            cells = "".join(f'<td class="num">{_fmt(mmap.get(m, 0))}</td>' for m in cols)
+            tr_cls = ' class="now"' if p == focus_key else ""
+            table_rows.append(
+                f"<tr{tr_cls}>"
+                f"<td>{_esc(_fmt_label(p, mode, clean_rows))}{mark}</td>"
+                f'<td class="num">{_fmt(s2["total"])}</td>'
+                f"{cells}"
+                f'<td class="num">{_fmt(s2["calls"])}</td></tr>'
+            )
+        tbody_html = "".join(table_rows)
+    else:
+        colspan = 3 + len(cols)
+        tbody_html = f'<tr><td colspan="{colspan}" class="hint">{_esc(t["no_data"])}</td></tr>'
 
-    legend_models = "".join(
-        f'<li><span class=dot style="background:{col}"></span>{_esc(config.pretty_model(m))} <em>{_fmt(v)}</em></li>'
-        for (m, v), col in zip(model_slices, SERIES)
-    )
-    legend_sources = "".join(
-        f'<li><span class=dot style="background:{col}"></span>{_esc(src)} <em>{_fmt(v)}</em></li>'
-        for (src, v), col in zip(src_slices, SERIES)
-    )
+    legend_models = _legend_html(model_slices, model_total, config.pretty_model, t["no_data"])
+    legend_sources = _legend_html(src_slices, src_total, lambda s: s, t["no_data"])
 
-    trend_title = t["trend"].format(pt=t["period_title"].get(mode, ""))
+    pt = t["period_title"].get(mode, "")
+    trend_title = t["trend"].format(pt=pt)
     trend_body = _svg_bar_chart(bar_rows, mode, units=t["units"], no_data=t["no_data"])
 
-    focus_disp = _fmt_label(focus_date, mode, rows)
-    title = t["title"].format(pt=t["period_title"].get(mode, ""), focus=focus_label, date=focus_disp)
+    focus_disp = _fmt_label(focus_key, mode, clean_rows)
+    title = t["title"].format(pt=pt, focus=str(focus_label), date=focus_disp)
+    title = re.sub(r"\s*·\s*·\s*", " · ", title)
     now_str = datetime.now(config.TZ).strftime("%Y-%m-%d %H:%M")
-    sub = t["sub"].format(ts=now_str, srcs=", ".join(all_sources) or t["no_data"])
+    safe_sources = [str(s) for s in (all_sources or ())]
+    sub = t["sub"].format(ts=now_str, srcs=", ".join(safe_sources) or t["no_data"])
     if discovery:
-        sub += " · " + discovery
-    footer = t["footer"].format(paths=_footer_paths(all_sources))
-    period_col = (t["period_title"].get(mode, "") + t["period_col"]
-                  if t is TEXT["zh"] else t["period_col"])
+        sub += " · " + str(discovery)
+    footer = t["footer"].format(paths=_esc(_footer_paths(safe_sources)))
+    period_col = (pt + t["period_col"] if t is TEXT["zh"] else t["period_col"])
 
     html_doc = f"""<!doctype html>
-<html lang={t['html_lang']}><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<html lang={_esc(t['html_lang'])}><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{_CSP}">
+<meta name="color-scheme" content="light dark">
 <title>{_esc(title)}</title>
 <style>{_STYLE}</style></head><body>
-<div class=wrap>
+<main class="wrap">
+<header class="hero">
 <h1>{_esc(title)}</h1>
-<div class=sub>{_esc(sub)}</div>
+<div class="sub">{_esc(sub)}</div>
+</header>
 
-<div class=card>
- <div class=kpis>
-   <div class=kpi><div class=v>{_fmt(focus['total'])}</div><div class=l>{_esc(t['kpi_total'].format(focus=focus_label))}</div></div>
-   <div class=kpi><div class=v>{_fmt(focus['calls'])}</div><div class=l>{t['kpi_calls']}</div></div>
-   <div class=kpi><div class=v>{len(focus['by_model'])}</div><div class=l>{t['kpi_models']}</div></div>
- </div>
-</div>
+<section class="kpis">
+ <div class="kpi"><div class="l">{_esc(t['kpi_total'].format(focus=str(focus_label)))}</div><div class="v">{_fmt(focus['total'])}</div></div>
+ <div class="kpi"><div class="l">{_esc(t['kpi_calls'])}</div><div class="v">{_fmt(focus['calls'])}</div></div>
+ <div class="kpi"><div class="l">{_esc(t['kpi_models'])}</div><div class="v">{_fmt(len(focus['by_model']))}</div></div>
+</section>
 
-<div class=card>
+<section class="card">
  <h2>{_esc(trend_title)}</h2>
  {trend_body}
-</div>
+</section>
 
-<div class=grid>
- <div class=card>
-  <h2>{t['model_mix']}</h2>
+<section class="grid">
+ <div class="card">
+  <h2>{_esc(t['model_mix'])}</h2>
   {_svg_pie(model_slices, units=t['units'])}
-  <ul class=legend>{legend_models}</ul>
+  {legend_models}
  </div>
- <div class=card>
-  <h2>{t['source_mix']}</h2>
+ <div class="card">
+  <h2>{_esc(t['source_mix'])}</h2>
   {_svg_pie(src_slices, units=t['units'])}
-  <ul class=legend>{legend_sources}</ul>
+  {legend_sources}
  </div>
-</div>
+</section>
 
-<div class=card>
- <h2>{t['details']}</h2>
- <table><thead><tr><th>{_esc(period_col)}</th><th class=num>{t['total']}</th>{model_th}<th class=num>{t['calls']}</th></tr></thead>
- <tbody>{''.join(table_rows)}</tbody></table>
-</div>
+<section class="card">
+ <h2>{_esc(t['details'])}</h2>
+ <div class="table-scroll">
+ <table><thead><tr><th>{_esc(period_col)}</th><th class="num">{_esc(t['total'])}</th>{model_th}<th class="num">{_esc(t['calls'])}</th></tr></thead>
+ <tbody>{tbody_html}</tbody></table>
+ </div>
+</section>
 
 <footer>{footer}</footer>
-</div>
+</main>
 </body></html>"""
 
     os.makedirs(config.OUT_DIR, exist_ok=True)
-    fname = f"report-{mode}-{focus_date}.html"
+    safe_mode = _safe_filename_part(mode, "report")
+    safe_focus = _safe_filename_part(focus_date, "latest")
+    fname = f"report-{safe_mode}-{safe_focus}.html"
     path = os.path.join(config.OUT_DIR, fname)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(html_doc)

@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import tokens_cli
-from tokens_cli import dashboard_wire, demo, report_dashboard
+from tokens_cli import config, dashboard_wire, demo, report_dashboard, report_html
 
 try:
     from playwright.sync_api import sync_playwright
@@ -882,6 +882,162 @@ class DashboardI18nParityTests(unittest.TestCase):
         )
         self.assertEqual([], page_errors, f"Unexpected page errors: {page_errors}")
         self.assertEqual([], console_errors, f"Unexpected console errors: {console_errors}")
+
+
+class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
+    """Security, resilience, i18n, and Liquid Glass CSS checks for static HTML reports."""
+
+    def _render(self, mode, rows, focus_date, focus_label, all_sources, lang="en", discovery=None):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(config, "OUT_DIR", tmp):
+            out = Path(
+                report_html.write_report(
+                    mode, rows, focus_date, focus_label, all_sources,
+                    lang=lang, discovery=discovery,
+                )
+            )
+            self.assertEqual(Path(tmp).resolve(), out.resolve().parent)
+            return out.name, out.read_text(encoding="utf-8")
+
+    def test_csp_offline_and_no_script_or_external_urls(self):
+        rows = [
+            ("2026-07-01", {
+                "total": 125_000, "calls": 42,
+                "by_model": [("claude-sonnet-4-5", 90_000), ("gpt-5-codex", 35_000)],
+                "by_source": [("claude", 90_000), ("codex", 35_000)],
+            }),
+            ("2026-07-02", {
+                "total": 240_000, "calls": 61,
+                "by_model": [("claude-sonnet-4-5", 160_000), ("gpt-5-codex", 80_000)],
+                "by_source": [("claude", 160_000), ("codex", 80_000)],
+            }),
+        ]
+        _, doc = self._render("day", rows, "2026-07-02", "Today", ["claude", "codex"], lang="en")
+        self.assertIn(
+            '<meta http-equiv="Content-Security-Policy" '
+            'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">',
+            doc,
+        )
+        self.assertNotIn("<script", doc.lower())
+        self.assertNotRegex(doc.lower(), r"https?://")
+        self.assertNotRegex(doc.lower(), r"\bon[a-z]+\s*=")
+        self.assertNotRegex(doc.lower(), r"@import\b")
+        # Internal SVG fragment reference is allowed and offline.
+        self.assertIn("url(#bar-fill-grad)", doc)
+
+    def test_liquid_glass_theme_and_responsive_styles(self):
+        rows = [("2026-07-01", {
+            "total": 50_000, "calls": 5,
+            "by_model": [("m-a", 50_000)],
+            "by_source": [("claude", 50_000)],
+        })]
+        _, doc = self._render("week", rows, "2026-07-01", "This week", ["claude"], lang="en")
+        for token in (
+            "@media (prefers-color-scheme: dark)",
+            "color-scheme:light",
+            "color-scheme:dark",
+            "inset 0 1px 0",
+            "backdrop-filter:blur(",
+            "font-variant-numeric:tabular-nums",
+            "-apple-system,BlinkMacSystemFont",
+            "@media (max-width:760px)",
+            "@media (max-width:640px)",
+            ".table-scroll",
+            "overflow-x:auto",
+            ".hm-cell.l1",
+            ".hm-cell.l4",
+            ".share-track",
+        ):
+            self.assertIn(token, doc)
+
+    def test_xss_payloads_are_escaped_and_filename_sanitized(self):
+        xss_script = "<script>alert(1)</script>"
+        xss_attr = '" onmouseover="alert(2)'
+        xss_single = "' onfocus='alert(3)"
+        rows = [(
+            f"2026-07-01{xss_script}",
+            {
+                "total": 100,
+                "calls": 1,
+                "by_model": [(f"{xss_script}{xss_attr}", 60), (xss_single, 40)],
+                "by_source": [(f"src{xss_attr}", 100)],
+            },
+        )]
+        fname, doc = self._render(
+            "day/../../evil",
+            rows,
+            f"../../2026-07-01{xss_script}",
+            f"Today{xss_attr}",
+            [f"src{xss_attr}"],
+            lang="en",
+            discovery=f"Found {xss_script}{xss_single}",
+        )
+        self.assertNotIn("/", fname)
+        self.assertNotIn("..", fname)
+        self.assertNotIn("<script>", doc.lower())
+        self.assertNotIn('onmouseover="alert(2)"', doc)
+        self.assertNotIn("onfocus='alert(3)'", doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+        self.assertIn("&quot; onmouseover=&quot;alert(2)", doc)
+        self.assertIn("&#x27; onfocus=&#x27;alert(3)", doc)
+
+    def test_empty_zero_and_extreme_values_render_safely(self):
+        # 1. Empty rows in both languages
+        for lang, expected_empty in (("zh", "无数据"), ("en", "No data")):
+            with self.subTest(case="empty", lang=lang):
+                _, doc = self._render("day", [], "2026-07-01", "Today", [], lang=lang)
+                self.assertIn(f"<html lang={lang}>", doc)
+                self.assertIn(expected_empty, doc)
+                self.assertNotIn("NaN", doc)
+                self.assertNotIn("Infinity", doc)
+
+        # 2. All-zero data
+        zero_rows = [("2026-07-01", {
+            "total": 0, "calls": 0,
+            "by_model": [("zero-model", 0)],
+            "by_source": [("claude", 0)],
+        })]
+        _, zero_doc = self._render("week", zero_rows, "2026-07-01", "This week", ["claude"], lang="en")
+        self.assertIn('class="pie-empty"', zero_doc)
+        self.assertIn('>0</text>', zero_doc)
+        self.assertNotIn("NaN", zero_doc)
+        self.assertNotIn("Infinity", zero_doc)
+
+        # 3. Adversarial numeric values: NaN, Inf, -Inf, negative, huge ints, non-numeric
+        huge = 10 ** 400
+        weird_rows = [
+            ("2026-07-01", {
+                "total": float("nan"), "calls": -5,
+                "by_model": [("nan-m", float("nan")), ("inf-m", float("inf")), ("neg-m", -99)],
+                "by_source": [("bad-s", "oops"), ("none-s", None), ("bool-s", True)],
+            }),
+            ("2026-07-02", {
+                "total": huge, "calls": huge,
+                "by_model": [("huge-a", huge), ("huge-b", huge)],
+                "by_source": [("claude", huge)],
+            }),
+            ("2026-07-03", {
+                "total": float("-inf"), "calls": float("inf"),
+                "by_model": [],
+                "by_source": [],
+            }),
+        ]
+        _, weird_doc = self._render("month", weird_rows, "2026-07-02", "This month", ["claude"], lang="en")
+        for svg in re.findall(r"<svg\b[^>]*>.*?</svg>", weird_doc, flags=re.S):
+            self.assertNotRegex(svg, r"(?i)\b(nan|inf|infinity)\b")
+            self.assertRegex(svg, r'viewBox="\d+ \d+ \d+ \d+"')
+
+        # 4. Direct SVG helper guards against invalid dimensions
+        bar_svg = report_html._svg_bar_chart(
+            [("2026-07-01", float("nan")), ("2026-07-02", float("inf"))],
+            "day", width=float("nan"), height=-10,
+        )
+        self.assertNotRegex(bar_svg, r"(?i)\b(nan|inf|infinity)\b")
+        pie_svg = report_html._svg_pie(
+            [("a", float("nan")), ("b", -3), ("c", float("inf"))],
+            size=float("inf"),
+        )
+        self.assertNotRegex(pie_svg, r"(?i)\b(nan|inf|infinity)\b")
 
 
 if __name__ == "__main__":
