@@ -1095,6 +1095,142 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
                         self.assertAlmostEqual(svg_h - 10.0, ly, places=1)
                         self.assertGreaterEqual(ly - axis_y, len(text) * 6.5)
 
+    def test_cache_read_kpi_honest_and_bounded(self):
+        # Valid cache_read in both EN and ZH renders the 4th KPI card with % and count.
+        valid_rows = [("2026-12-18", {
+            "total": 2_000_000,
+            "calls": 18,
+            "cache_read": 1_368_000,
+            "by_model": [("claude-sonnet-4-5", 2_000_000)],
+            "by_source": [("claude", 2_000_000)],
+        })]
+        for lang, label, sub in (
+            ("en", "Cache read", "1,368,000 tokens"),
+            ("zh", "缓存读取", "1,368,000 token"),
+        ):
+            with self.subTest(case="valid", lang=lang):
+                _, doc = self._render("day", valid_rows, "2026-12-18", "Focus", ["claude"], lang=lang)
+                self.assertIn('class="kpis kpis-4"', doc)
+                self.assertIn('class="kpi kpi-cache"', doc)
+                self.assertIn(label, doc)
+                self.assertIn("68.4%", doc)
+                self.assertIn(sub, doc)
+
+        # Boundary: cache_read == total is valid (100.0%).
+        eq_rows = [("2026-12-18", {
+            "total": 1000, "calls": 2, "cache_read": 1000,
+            "by_model": [("m", 1000)], "by_source": [("claude", 1000)],
+        })]
+        _, eq_doc = self._render("day", eq_rows, "2026-12-18", "Focus", ["claude"], lang="en")
+        self.assertIn('class="kpi kpi-cache"', eq_doc)
+        self.assertIn("100.0%", eq_doc)
+
+        # Huge int boundary: accurate ratio without OverflowError/NaN/Infinity.
+        huge = 10 ** 400
+        huge_rows = [("2026-12-18", {
+            "total": huge, "calls": 1, "cache_read": huge,
+            "by_model": [("m", huge)], "by_source": [("claude", huge)],
+        })]
+        _, huge_doc = self._render("day", huge_rows, "2026-12-18", "Focus", ["claude"], lang="en")
+        self.assertIn('class="kpi kpi-cache"', huge_doc)
+        self.assertIn("100.0%", huge_doc)
+        self.assertNotIn("NaN", huge_doc)
+        self.assertNotIn("Infinity", huge_doc)
+
+        # Invalid/out-of-range/missing/zero cases must hide the card (no fake 0%).
+        invalid_summaries = [
+            ("missing", {"total": 1000, "calls": 1, "by_model": [], "by_source": []}),
+            ("zero", {"total": 1000, "calls": 1, "cache_read": 0, "by_model": [], "by_source": []}),
+            ("over", {"total": 1000, "calls": 1, "cache_read": 1001, "by_model": [], "by_source": []}),
+            ("negative", {"total": 1000, "calls": 1, "cache_read": -50, "by_model": [], "by_source": []}),
+            ("bool_true", {"total": 1000, "calls": 1, "cache_read": True, "by_model": [], "by_source": []}),
+            ("bool_false", {"total": 1000, "calls": 1, "cache_read": False, "by_model": [], "by_source": []}),
+            ("bool_total", {"total": True, "calls": 1, "cache_read": 1, "by_model": [], "by_source": []}),
+            ("nan", {"total": 1000, "calls": 1, "cache_read": float("nan"), "by_model": [], "by_source": []}),
+            ("inf", {"total": 1000, "calls": 1, "cache_read": float("inf"), "by_model": [], "by_source": []}),
+            ("ninf", {"total": 1000, "calls": 1, "cache_read": float("-inf"), "by_model": [], "by_source": []}),
+            ("str", {"total": 1000, "calls": 1, "cache_read": "500", "by_model": [], "by_source": []}),
+            ("nan_total", {"total": float("nan"), "calls": 1, "cache_read": 500, "by_model": [], "by_source": []}),
+            ("neg_total", {"total": -100, "calls": 1, "cache_read": 50, "by_model": [], "by_source": []}),
+        ]
+        for name, summary in invalid_summaries:
+            with self.subTest(case=name):
+                _, doc = self._render(
+                    "day", [("2026-12-18", summary)], "2026-12-18", "Focus", ["claude"], lang="en"
+                )
+                self.assertNotIn('class="kpi kpi-cache"', doc)
+                self.assertNotIn('class="kpis kpis-4"', doc)
+                self.assertIn('class="kpis"', doc)
+                self.assertNotIn("Cache read", doc)
+                self.assertNotIn("NaN", doc)
+                self.assertNotIn("Infinity", doc)
+
+    def test_peak_period_callout_and_xss_escaping(self):
+        rows = [
+            ("2026-12-16", {"total": 1_200_000, "calls": 5, "by_model": [], "by_source": []}),
+            ("2026-12-17", {"total": 0, "calls": 0, "by_model": [], "by_source": []}),
+            ("2026-12-18", {"total": 4_200_000, "calls": 12, "by_model": [], "by_source": []}),
+        ]
+        _, en_doc = self._render("day", rows, "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertIn('class="peak-pill"', en_doc)
+        self.assertIn("Peak: 2026-12-18 · 4.2M", en_doc)
+        self.assertIn('title="2026-12-18: 4,200,000"', en_doc)
+
+        _, zh_doc = self._render("day", rows, "2026-12-18", "今日", ["claude"], lang="zh")
+        self.assertIn('class="peak-pill"', zh_doc)
+        self.assertIn("峰值：2026-12-18 · 420.0万", zh_doc)
+
+        # Hidden for empty, single non-zero period, or one non-zero plus zeros.
+        for label, sparse_rows in (
+            ("empty", []),
+            ("single", [("2026-12-18", {"total": 500, "calls": 1, "by_model": [], "by_source": []})]),
+            ("one_nonzero", [
+                ("2026-12-17", {"total": 0, "calls": 0, "by_model": [], "by_source": []}),
+                ("2026-12-18", {"total": 500, "calls": 1, "by_model": [], "by_source": []}),
+                ("2026-12-19", {"total": 0, "calls": 0, "by_model": [], "by_source": []}),
+            ]),
+        ):
+            with self.subTest(case=label):
+                _, doc = self._render("day", sparse_rows, "2026-12-18", "Today", ["claude"], lang="en")
+                self.assertNotIn('<span class="peak-pill"', doc)
+
+        # XSS payload in peak period name is escaped in both body text and title attribute.
+        evil_period = '2026-12-18<script>alert(9)</script>" onmouseover="alert(8)'
+        xss_rows = [
+            ("2026-12-17", {"total": 100, "calls": 1, "by_model": [], "by_source": []}),
+            (evil_period, {"total": 5_000, "calls": 2, "by_model": [], "by_source": []}),
+        ]
+        _, xss_doc = self._render("day", xss_rows, "2026-12-17", "Today", ["claude"], lang="en")
+        self.assertIn('<span class="peak-pill"', xss_doc)
+        self.assertNotIn("<script>alert(9)</script>", xss_doc)
+        self.assertNotIn('onmouseover="alert(8)"', xss_doc)
+        self.assertIn("&lt;script&gt;alert(9)&lt;/script&gt;&quot; onmouseover=&quot;alert(8)", xss_doc)
+
+    def test_print_pdf_styles_and_theme_reset(self):
+        rows = [
+            ("2026-12-17", {"total": 50_000, "calls": 5, "cache_read": 25_000, "by_model": [], "by_source": []}),
+            ("2026-12-18", {"total": 80_000, "calls": 8, "cache_read": 40_000, "by_model": [], "by_source": []}),
+        ]
+        _, doc = self._render("day", rows, "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertIn("@page{margin:14mm}", doc)
+        print_block = doc.split("@media print{", 1)[1].split("</style>", 1)[0]
+        for token in (
+            "color-scheme:light",
+            "--bg:#fff",
+            "--ink:#111827",
+            "background:#fff",
+            "backdrop-filter:none",
+            "box-shadow:none",
+            "break-inside:avoid",
+            "page-break-inside:avoid",
+            "display:table-header-group",
+            ".table-scroll{overflow:visible",
+            "min-width:0",
+            "print-color-adjust:exact",
+            ".kpis.kpis-4",
+        ):
+            self.assertIn(token, print_block)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,9 @@ TEXT = {
         "kpi_total": "{focus} 总 token",
         "kpi_calls": "调用次数",
         "kpi_models": "模型数",
+        "kpi_cache": "缓存读取",
+        "kpi_cache_sub": "{v} token",
+        "peak": "峰值：{period} · {value}",
         "trend": "{pt}总 token 趋势",
         "model_mix": "本期模型分布",
         "source_mix": "本期来源分布",
@@ -46,6 +49,9 @@ TEXT = {
         "kpi_total": "{focus} total tokens",
         "kpi_calls": "Calls",
         "kpi_models": "Models",
+        "kpi_cache": "Cache read",
+        "kpi_cache_sub": "{v} tokens",
+        "peak": "Peak: {period} · {value}",
         "trend": "{pt} total token trend",
         "model_mix": "Model mix this period",
         "source_mix": "Source mix this period",
@@ -125,6 +131,17 @@ def _safe_pos_dim(value, fallback):
     return out if math.isfinite(out) and out > 0 else float(fallback)
 
 
+def _strict_nonneg_num(value):
+    """Return a non-negative finite int or float; reject bool, None, str, NaN, Inf, negative."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
 def _safe_ratio(num, den):
     n = _safe_value(num)
     d = _safe_value(den)
@@ -132,11 +149,38 @@ def _safe_ratio(num, den):
         return 0.0
     try:
         ratio = n / d
-    except (ZeroDivisionError, OverflowError, TypeError, ValueError):
+    except OverflowError:
+        if isinstance(n, int) and isinstance(d, int) and d > 0:
+            ratio = (n * 1_000_000 // d) / 1_000_000.0
+        else:
+            return 0.0
+    except (ZeroDivisionError, TypeError, ValueError):
         return 0.0
     if not math.isfinite(ratio):
         return 0.0
     return max(0.0, min(1.0, ratio))
+
+
+def _extract_cache_read_share(summary):
+    """Return (cache_read, ratio) when summary carries valid 0 < cache_read <= total."""
+    if not isinstance(summary, dict):
+        return None
+    cache_read = _strict_nonneg_num(summary.get("cache_read"))
+    total = _strict_nonneg_num(summary.get("total"))
+    if cache_read is None or total is None:
+        return None
+    if cache_read <= 0 or total <= 0 or cache_read > total:
+        return None
+    ratio = _safe_ratio(cache_read, total)
+    return cache_read, ratio
+
+
+def _peak_period(bar_rows):
+    """Return (period, value) for the highest period when >= 2 non-zero periods exist."""
+    nonzero = [(period, val) for period, val in (bar_rows or ()) if val > 0]
+    if len(nonzero) < 2:
+        return None
+    return max(nonzero, key=lambda item: item[1])
 
 
 def _fmt(n):
@@ -185,7 +229,7 @@ def _fmt_label(period, mode, rows):
 
 def _normalize_summary(summary):
     if not isinstance(summary, dict):
-        return {"total": 0, "by_model": [], "by_source": [], "calls": 0}
+        return {"total": 0, "by_model": [], "by_source": [], "calls": 0, "cache_read_share": None}
     clean_models = []
     for item in summary.get("by_model") or ():
         if isinstance(item, (tuple, list)) and len(item) == 2:
@@ -199,6 +243,7 @@ def _normalize_summary(summary):
         "by_model": clean_models,
         "by_source": clean_sources,
         "calls": _safe_int(summary.get("calls", 0)),
+        "cache_read_share": _extract_cache_read_share(summary),
     }
 
 
@@ -411,6 +456,9 @@ _STYLE = """
   --faint:#636975;
   --accent:#005fc4;
   --accent-2:#3b7cf0;
+  --cache-dot:#2b9f82;
+  --peak-bg:rgba(0,95,196,.08);
+  --peak-border:rgba(0,95,196,.18);
   --bar-top:#4c89f5;
   --bar-bot:#1f5fd1;
   --hover-bg:rgba(29,29,31,.035);
@@ -445,6 +493,9 @@ _STYLE = """
     --faint:#8c929f;
     --accent:#6ea8ff;
     --accent-2:#5b96f5;
+    --cache-dot:#4cc9a6;
+    --peak-bg:rgba(110,168,255,.12);
+    --peak-border:rgba(110,168,255,.26);
     --bar-top:#7db3ff;
     --bar-bot:#3b74d6;
     --hover-bg:rgba(255,255,255,.05);
@@ -495,6 +546,7 @@ h1{
   overflow-wrap:anywhere;
 }
 .kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.kpis.kpis-4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .kpi{
   background:var(--glass-strong);
   border:1px solid var(--edge-line);
@@ -531,6 +583,7 @@ h1{
   flex:0 0 auto;
   opacity:.85;
 }
+.kpi.kpi-cache .l::before{background:var(--cache-dot)}
 .kpi .v{
   font-size:clamp(24px,3.2vw,30px);
   font-weight:700;
@@ -538,6 +591,14 @@ h1{
   line-height:1.12;
   letter-spacing:-.025em;
   margin-top:10px;
+  overflow-wrap:anywhere;
+}
+.kpi .m{
+  color:var(--faint);
+  font-size:11.5px;
+  font-variant-numeric:tabular-nums;
+  margin-top:5px;
+  line-height:1.3;
   overflow-wrap:anywhere;
 }
 .card{
@@ -555,6 +616,39 @@ h1{
   font-weight:600;
   letter-spacing:.04em;
   text-transform:uppercase;
+}
+.card-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+  margin:0 0 14px;
+}
+.card-head h2{margin:0}
+.peak-pill{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:4px 10px;
+  border-radius:999px;
+  font-size:11.5px;
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  color:var(--accent);
+  background:var(--peak-bg);
+  border:1px solid var(--peak-border);
+  max-width:100%;
+  overflow-wrap:anywhere;
+  line-height:1.3;
+}
+.peak-pill::before{
+  content:"";
+  width:5px;
+  height:5px;
+  border-radius:999px;
+  background:var(--accent);
+  flex:0 0 auto;
 }
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
 .chart,.pie{width:100%;height:auto;display:block}
@@ -635,11 +729,12 @@ footer b{color:var(--dim);font-weight:600}
 a{color:var(--accent)}
 @media (max-width:760px){
   .grid{grid-template-columns:1fr}
+  .kpis.kpis-4{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:640px){
   body{padding:20px 14px 44px}
   .wrap{gap:12px}
-  .kpis{grid-template-columns:1fr;gap:10px}
+  .kpis,.kpis.kpis-4{grid-template-columns:1fr;gap:10px}
   .kpi{padding:14px 16px}
   .kpi .v{margin-top:6px}
   .card{padding:16px 16px;border-radius:18px}
@@ -648,9 +743,67 @@ a{color:var(--accent)}
 @media (prefers-reduced-motion:reduce){
   *{transition:none!important;animation:none!important}
 }
+@page{margin:14mm}
 @media print{
-  body{background:#fff;padding:0}
-  .card,.kpi{box-shadow:none;background:#fff;border-color:#d0d7de;break-inside:avoid}
+  :root{
+    --bg:#fff;
+    --panel-solid:#fff;
+    --ink:#111827;
+    --dim:#374151;
+    --faint:#4b5563;
+    --accent:#0b4ea2;
+    --accent-2:#1d5bc6;
+    --cache-dot:#1f7a63;
+    --peak-bg:#f0f5fc;
+    --peak-border:#b7cceb;
+    --bar-top:#2f6fed;
+    --bar-bot:#1b4ea8;
+    --edge-line:#d0d7de;
+    --edge-strong:#9ca3af;
+    --hover-bg:#f3f4f6;
+    --track:#e5e7eb;
+    --l0:#f3f4f6;
+    --l1:#d5e4ff; --l1-ink:#14366b;
+    --l2:#3a7ae0; --l2-ink:#fff;
+    --l3:#1d5bc6; --l3-ink:#fff;
+    --l4:#0e419c; --l4-ink:#fff;
+    --hm-num:#374151;
+    color-scheme:light;
+  }
+  body{
+    background:#fff;
+    background-image:none;
+    color:#111827;
+    padding:0;
+    min-height:0;
+    -webkit-print-color-adjust:exact;
+    print-color-adjust:exact;
+  }
+  .wrap{max-width:none;gap:12px}
+  .hero{padding:0 0 2px}
+  .kpis{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .kpis.kpis-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .card,.kpi{
+    box-shadow:none;
+    -webkit-backdrop-filter:none;
+    backdrop-filter:none;
+    background:#fff;
+    border-color:#d0d7de;
+    border-radius:10px;
+    padding:14px 16px;
+    break-inside:avoid;
+    page-break-inside:avoid;
+  }
+  .peak-pill{break-inside:avoid;page-break-inside:avoid}
+  .table-scroll{overflow:visible;margin:0;padding:0}
+  table{min-width:0;width:100%;font-size:11.5px}
+  thead{display:table-header-group}
+  tr{break-inside:avoid;page-break-inside:avoid}
+  th,td{white-space:normal;padding:6px 8px;border-bottom-color:#d0d7de}
+  tr.now td{background:#f0f5fc}
+  .pie{max-width:190px}
+  footer{color:#4b5563;padding-top:4px}
 }
 """
 
@@ -691,9 +844,36 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     if focus is None:
         focus = clean_rows[-1][1] if clean_rows else {
             "total": 0, "by_model": [], "by_source": [], "calls": 0,
+            "cache_read_share": None,
         }
 
     bar_rows = [(p, s2["total"]) for p, s2 in clean_rows]
+    peak = _peak_period(bar_rows)
+    if peak is not None:
+        peak_period, peak_val = peak
+        peak_text = t["peak"].format(
+            period=peak_period,
+            value=_human(peak_val, t["units"]),
+        )
+        peak_title = f"{peak_period}: {_fmt(peak_val)}"
+        peak_html = f'<span class="peak-pill" title="{_esc(peak_title)}">{_esc(peak_text)}</span>'
+    else:
+        peak_html = ""
+
+    cache_share = focus.get("cache_read_share")
+    if cache_share is not None:
+        cache_read, cache_ratio = cache_share
+        cache_kpi_html = (
+            f'\n <div class="kpi kpi-cache">'
+            f'<div class="l">{_esc(t["kpi_cache"])}</div>'
+            f'<div class="v">{_pct(cache_ratio)}</div>'
+            f'<div class="m">{_esc(t["kpi_cache_sub"].format(v=_fmt(cache_read)))}</div>'
+            f'</div>'
+        )
+        kpis_cls = " kpis-4"
+    else:
+        cache_kpi_html = ""
+        kpis_cls = ""
     model_slices = focus["by_model"][:8]
     src_slices = focus["by_source"]
     model_total = sum(v for _, v in model_slices)
@@ -752,14 +932,17 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 <div class="sub">{_esc(sub)}</div>
 </header>
 
-<section class="kpis">
+<section class="kpis{kpis_cls}">
  <div class="kpi"><div class="l">{_esc(t['kpi_total'].format(focus=str(focus_label)))}</div><div class="v">{_fmt(focus['total'])}</div></div>
  <div class="kpi"><div class="l">{_esc(t['kpi_calls'])}</div><div class="v">{_fmt(focus['calls'])}</div></div>
- <div class="kpi"><div class="l">{_esc(t['kpi_models'])}</div><div class="v">{_fmt(len(focus['by_model']))}</div></div>
+ <div class="kpi"><div class="l">{_esc(t['kpi_models'])}</div><div class="v">{_fmt(len(focus['by_model']))}</div></div>{cache_kpi_html}
 </section>
 
 <section class="card">
- <h2>{_esc(trend_title)}</h2>
+ <div class="card-head">
+  <h2>{_esc(trend_title)}</h2>
+  {peak_html}
+ </div>
  {trend_body}
 </section>
 
