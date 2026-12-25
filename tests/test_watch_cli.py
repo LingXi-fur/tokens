@@ -810,6 +810,91 @@ class WatchCliTests(unittest.TestCase):
         self.assertIsNone(err_data["burn_rate_usd_per_hour"])
         self.assertFalse(err_data["alert_triggered"])
 
+    def test_budget_formatting_handles_extreme_overflow_and_inf_percent(self) -> None:
+        extreme = _make_snapshot(
+            cost_usd=1e308,
+            month_cost_usd=1e308,
+            budget={"monthly_usd": 0.01, "daily_usd": 0.01},
+        )
+        payload = watch_cli.build_payload(extreme)
+        self.assertEqual(payload["budget"]["status"], "over")
+        self.assertIsNone(payload["budget"]["month_percent"])
+        self.assertIsNone(payload["budget"]["daily_percent"])
+
+        for lang in ("en", "zh"):
+            for compact in (False, True):
+                frame = watch_cli.render_frame(
+                    extreme,
+                    None,
+                    width=56 if compact else 80,
+                    lang=lang,
+                    compact=compact,
+                )
+                self._assert_no_control_chars(frame)
+                self.assertIsNone(_NAN_INF_RE.search(frame))
+
+        line = watch_cli._format_budget_line(
+            payload["budget"], watch_cli._strings_for("en")
+        )
+        self.assertTrue(line.endswith("[OVER]"))
+        self.assertIsNone(_NAN_INF_RE.search(line))
+
+        bad_pct = {
+            "monthly_usd": 100.0,
+            "month_spent_usd": 50.0,
+            "month_percent": float("inf"),
+            "daily_usd": 10.0,
+            "today_spent_usd": 5.0,
+            "daily_percent": float("nan"),
+            "status": "warn",
+        }
+        safe_line = watch_cli._format_budget_line(
+            bad_pct, watch_cli._strings_for("en")
+        )
+        self.assertIn("[WARN]", safe_line)
+        self.assertIsNone(_NAN_INF_RE.search(safe_line))
+
+    def test_compact_dual_budget_preserves_status_badge_without_truncation(self) -> None:
+        cfg = {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80.0}
+        status_cases = [
+            (2.0, 42.5, "[OK]"),
+            (4.5, 85.0, "[WARN]"),
+            (6.0, 105.0, "[OVER]"),
+        ]
+        for width in (56, 50, 40):
+            for today_cost, month_cost, badge in status_cases:
+                snap = _make_snapshot(
+                    cost_usd=today_cost,
+                    month_cost_usd=month_cost,
+                    budget=None,
+                )
+                for lang in ("en", "zh"):
+                    with self.subTest(width=width, badge=badge, lang=lang):
+                        frame = watch_cli.render_frame(
+                            snap,
+                            None,
+                            width=width,
+                            lang=lang,
+                            budget_cfg=cfg,
+                            compact=True,
+                        )
+                        self.assertIn(badge, frame, f"Badge missing:\n{frame}")
+                        label = "Budget" if lang == "en" else "预算"
+                        budget_lines = frame.splitlines()
+                        idx = next(
+                            i for i, l in enumerate(budget_lines) if l.startswith(label)
+                        )
+                        self.assertNotIn("...", budget_lines[idx])
+                        self.assertNotIn("...", budget_lines[idx + 1])
+                        self.assertIn(badge, budget_lines[idx])
+                        for line in budget_lines:
+                            self.assertLessEqual(
+                                watch_cli._display_width(line), width
+                            )
+                        if lang == "en":
+                            frame.encode("ascii")
+                            frame.encode("cp1252")
+
 
 if __name__ == "__main__":
     unittest.main()

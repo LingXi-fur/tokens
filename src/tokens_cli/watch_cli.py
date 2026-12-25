@@ -670,55 +670,121 @@ def _format_progress_bar(percent, bar_width: int = BUDGET_BAR_WIDTH) -> str:
     return "[" + ("#" * filled) + ("-" * (safe_width - filled)) + "]"
 
 
-def _format_budget_line(budget_data, strings, *, compact: bool = False, show_bar: bool = True) -> str:
-    """Format budget progress bar, limits, utilization, and status badge."""
-    if not isinstance(budget_data, dict):
-        return ""
-    monthly_limit = _positive_number(budget_data.get("monthly_usd"))
-    daily_limit = _positive_number(budget_data.get("daily_usd"))
-    if monthly_limit is None and daily_limit is None:
-        return ""
+def _safe_percent(raw_pct, spent, limit):
+    """Return a finite non-negative percentage float, or None on overflow/invalid."""
+    pct = _non_negative_number(raw_pct)
+    if pct is not None:
+        return pct
+    if spent is None or limit is None:
+        return None
+    try:
+        computed = spent / limit * 100.0
+    except (OverflowError, ZeroDivisionError):
+        return None
+    return _non_negative_number(computed)
 
-    bar_width = COMPACT_BAR_WIDTH if compact else BUDGET_BAR_WIDTH
+
+def _format_budget_entry(
+    spent,
+    limit,
+    pct,
+    *,
+    bar_width: int,
+    show_bar: bool,
+    compact: bool,
+    prefix: str = "",
+) -> str:
+    """Format a single monthly or daily budget scope fragment."""
     limit_fmt = _format_budget_limit if compact else _format_cost
     slash = "/" if compact else " / "
-    parts = []
+    pieces = []
+    if prefix:
+        pieces.append(prefix)
+    if show_bar and pct is not None:
+        pieces.append(_format_progress_bar(pct, bar_width))
+    pieces.append(f"{_format_cost(spent)}{slash}{limit_fmt(limit)}")
+    if pct is not None:
+        pieces.append(f"({round(pct)}%)")
+    return " ".join(pieces)
 
-    if monthly_limit is not None:
-        spent = _non_negative_number(budget_data.get("month_spent_usd"))
-        pct = _non_negative_number(budget_data.get("month_percent"))
-        if pct is None and spent is not None:
-            pct = spent / monthly_limit * 100.0
-        entry_pieces = []
-        if daily_limit is not None:
-            entry_pieces.append(strings["month"])
-        if show_bar and pct is not None:
-            entry_pieces.append(_format_progress_bar(pct, bar_width))
-        entry_pieces.append(f"{_format_cost(spent)}{slash}{limit_fmt(monthly_limit)}")
-        if pct is not None:
-            entry_pieces.append(f"({round(pct)}%)")
-        parts.append(" ".join(entry_pieces))
 
-    if daily_limit is not None:
-        spent = _non_negative_number(budget_data.get("today_spent_usd"))
-        pct = _non_negative_number(budget_data.get("daily_percent"))
-        if pct is None and spent is not None:
-            pct = spent / daily_limit * 100.0
-        entry_pieces = []
-        if monthly_limit is not None:
-            entry_pieces.append(strings["day"])
-        if show_bar and pct is not None and monthly_limit is None:
-            entry_pieces.append(_format_progress_bar(pct, bar_width))
-        entry_pieces.append(f"{_format_cost(spent)}{slash}{limit_fmt(daily_limit)}")
-        if pct is not None:
-            entry_pieces.append(f"({round(pct)}%)")
-        parts.append(" ".join(entry_pieces))
-
+def _budget_status_badge(budget_data, strings) -> str:
+    """Return the normalized [OK]/[WARN]/[OVER] status badge string."""
     status_key = budget_data.get("status")
     if status_key not in ("ok", "warn", "over"):
         status_key = "warn" if budget_data.get("warn") else "ok"
-    badge = strings[f"status_{status_key}"]
-    return f"{' | '.join(parts)} {badge}"
+    return strings[f"status_{status_key}"]
+
+
+def _format_budget_rows(budget_data, strings, *, compact: bool = False, show_bar: bool = True):
+    """Return ``[(label, value), ...]`` rows for budget display.
+
+    In ``compact`` mode with both monthly and daily limits configured, splits
+    into two aligned rows so the ``[OK]/[WARN]/[OVER]`` status badge is never
+    truncated on narrow (<=56-col) split panes.
+    """
+    if not isinstance(budget_data, dict):
+        return []
+    monthly_limit = _positive_number(budget_data.get("monthly_usd"))
+    daily_limit = _positive_number(budget_data.get("daily_usd"))
+    if monthly_limit is None and daily_limit is None:
+        return []
+
+    bar_width = COMPACT_BAR_WIDTH if compact else BUDGET_BAR_WIDTH
+    badge = _budget_status_badge(budget_data, strings)
+    both = monthly_limit is not None and daily_limit is not None
+
+    month_entry = ""
+    if monthly_limit is not None:
+        m_spent = _non_negative_number(budget_data.get("month_spent_usd"))
+        m_pct = _safe_percent(budget_data.get("month_percent"), m_spent, monthly_limit)
+        month_entry = _format_budget_entry(
+            m_spent,
+            monthly_limit,
+            m_pct,
+            bar_width=bar_width,
+            show_bar=show_bar,
+            compact=compact,
+            prefix=strings["month"] if both else "",
+        )
+
+    day_entry = ""
+    if daily_limit is not None:
+        d_spent = _non_negative_number(budget_data.get("today_spent_usd"))
+        d_pct = _safe_percent(budget_data.get("daily_percent"), d_spent, daily_limit)
+        day_entry = _format_budget_entry(
+            d_spent,
+            daily_limit,
+            d_pct,
+            bar_width=bar_width,
+            show_bar=show_bar and (not both or compact),
+            compact=compact,
+            prefix=strings["day"] if both else "",
+        )
+
+    if compact and both:
+        return [
+            (strings["budget"], f"{month_entry} {badge}"),
+            ("", day_entry),
+        ]
+
+    parts = [p for p in (month_entry, day_entry) if p]
+    return [(strings["budget"], f"{' | '.join(parts)} {badge}")]
+
+
+def _format_budget_line(budget_data, strings, *, compact: bool = False, show_bar: bool = True) -> str:
+    """Format budget progress bar, limits, utilization, and status badge."""
+    rows = _format_budget_rows(
+        budget_data,
+        strings,
+        compact=compact,
+        show_bar=show_bar,
+    )
+    if not rows:
+        return ""
+    if len(rows) == 1:
+        return rows[0][1]
+    return f"{rows[0][1]} | {rows[1][1]}"
 
 
 def _format_burn_line(burn_rate, est_eod, strings, *, compact: bool = False) -> str:
@@ -885,15 +951,18 @@ def render_frame(
         ]
         resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
         if resolved_budget is not None:
-            show_bar = cols >= (38 if is_compact else 46)
-            budget_text = _format_budget_line(
+            has_both = (
+                resolved_budget.get("monthly_usd") is not None
+                and resolved_budget.get("daily_usd") is not None
+            )
+            min_bar_cols = 46 if (is_compact and has_both) else (38 if is_compact else 46)
+            budget_rows = _format_budget_rows(
                 resolved_budget,
                 strings,
                 compact=is_compact,
-                show_bar=show_bar,
+                show_bar=cols >= min_bar_cols,
             )
-            if budget_text:
-                rows.append((strings["budget"], budget_text))
+            rows.extend(budget_rows)
 
         burn_rate, est_eod = _compute_burn_rate(current)
         burn_text = _format_burn_line(burn_rate, est_eod, strings, compact=is_compact)
@@ -902,7 +971,10 @@ def render_frame(
 
     label_width = max(_display_width(label) for label, _ in rows)
     for label, value in rows:
-        row_text = f"{_pad_right(label, label_width)}: {value}"
+        if label:
+            row_text = f"{_pad_right(label, label_width)}: {value}"
+        else:
+            row_text = f"{' ' * (label_width + 2)}{value}"
         lines.append(_truncate_line(row_text, cols))
 
     lines.append(heavy_rule)
