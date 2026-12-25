@@ -246,11 +246,11 @@ def _tool_definitions():
         {
             "name": "tokens_budget_status",
             "description": (
-                "Return strictly read-only monthly and daily estimated USD spend vs "
-                "configured local budget limits, burn rate, month-end projection, "
-                "projected cap-hit date, per-source spend attribution, and "
-                "unpriced token counts. Zero network, no file writes, never returns "
-                "local config or cache file paths."
+                "Return strictly read-only monthly, daily, and per-tool monthly "
+                "estimated USD spend vs configured local budget limits, burn rate, "
+                "month-end projection, projected cap-hit date, per-source spend "
+                "attribution, and unpriced token counts. Zero network, no file "
+                "writes, never returns local config or cache file paths."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1001,6 +1001,7 @@ def _tool_budget_status(arguments, *, now=None):
         today=today,
         tz_name=tz_label,
         budget_cfg=cfg,
+        sources_filter=[source_filter] if source_filter is not None else None,
     )
     # Strip local filesystem path to uphold MCP privacy-first guarantees.
     report.pop("config_path", None)
@@ -1300,9 +1301,9 @@ def _resource_definitions():
             "uri": "tokens://budget/status",
             "name": "Budget status",
             "description": (
-                "Current monthly and daily spend targets, estimated spend, burn rate, "
-                "projected cap-hit date, per-source spend attribution, and warning "
-                "state without any local config file paths."
+                "Current monthly, daily, and per-tool monthly spend targets, "
+                "estimated spend, burn rate, projected cap-hit date, per-source "
+                "spend attribution, and warning state without any local config file paths."
             ),
             "mimeType": "application/json",
         },

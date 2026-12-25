@@ -1192,5 +1192,384 @@ class BudgetCheckTests(_TempCacheMixin, unittest.TestCase):
             self.assertFalse(cache_dir.exists())
 
 
+class BudgetPerToolTests(_TempCacheMixin, unittest.TestCase):
+    def _pick_priced_model(self):
+        table = outcomes._reference_rates()
+        for model, rates in sorted(table.items()):
+            if rates[0] is not None and rates[0] > 0:
+                return model, rates[0]
+        self.fail("no built-in priced model found")
+
+    def _run_with_records(self, argv, records, *, sources=None, auto=True, fixed_now=None):
+        now_dt = fixed_now or datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        resolved = list(sources) if sources is not None else ["claude", "codex", "gemini"]
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_dt.astimezone(tz) if tz is not None else now_dt.replace(tzinfo=None)
+
+        def _fake_resolve(requested=None):
+            req = list(requested or ["auto"])
+            is_auto = "auto" in req
+            if is_auto:
+                return resolved, [], [], True
+            return req, [], [], False
+
+        with (
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch("tokens_cli.sources.resolve", side_effect=_fake_resolve),
+            mock.patch("tokens_cli.readers.read_all", return_value=records),
+        ):
+            return _run_cli(argv)
+
+    def test_set_partial_updates_clear_tool_and_permissions(self):
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+
+        # --tool alone counts as a valid limit (no global monthly/daily required).
+        code, out, err = _run_cli(["budget", "set", "--tool", "claude=60", "--json"])
+        self.assertEqual(0, code, err)
+        self.assertEqual("", err)
+        saved = json.loads(out)
+        self.assertIsNone(saved["monthly_usd"])
+        self.assertIsNone(saved["daily_usd"])
+        self.assertEqual({"claude": 60.0}, saved["tool_monthly_usd"])
+        self.assertEqual(80, saved["warn_percent"])
+        if os.name == "posix":
+            self.assertEqual(0o600, stat.S_IMODE(cfg_path.stat().st_mode))
+        self.assertEqual([], [p.name for p in Path(self.cache_dir).iterdir() if p.name.startswith(".budget-")])
+
+        # Adding another tool and global limit preserves existing claude cap.
+        code, out, err = _run_cli([
+            "budget", "set", "--monthly", "100", "--tool", "codex=40", "--tool", "gemini=20.5", "--json",
+        ])
+        self.assertEqual(0, code, err)
+        updated = json.loads(out)
+        self.assertEqual(100.0, updated["monthly_usd"])
+        self.assertEqual({"claude": 60.0, "codex": 40.0, "gemini": 20.5}, updated["tool_monthly_usd"])
+
+        # Updating warn-pct preserves global and all per-tool caps.
+        code, out, err = _run_cli(["budget", "set", "--warn-pct", "85", "--json"])
+        self.assertEqual(0, code, err)
+        updated2 = json.loads(out)
+        self.assertEqual(100.0, updated2["monthly_usd"])
+        self.assertEqual(85, updated2["warn_percent"])
+        self.assertEqual({"claude": 60.0, "codex": 40.0, "gemini": 20.5}, updated2["tool_monthly_usd"])
+
+        # Terminal output EN & ZH mentions per-tool limits cleanly.
+        code, out_en, err = _run_cli(["budget", "set", "--tool", "claude=55"])
+        self.assertEqual(0, code, err)
+        self.assertIn("Tool limit (Claude Code): $55/mo", out_en)
+        code, out_zh, err = _run_cli(["budget", "set", "--tool", "claude=55", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("工具上限（Claude Code）：$55/月", out_zh)
+
+        # --clear-tool removes only the named tool, keeping globals and other tools.
+        code, out, err = _run_cli(["budget", "set", "--clear-tool", "codex", "--json"])
+        self.assertEqual(0, code, err)
+        after_clear = json.loads(out)
+        self.assertEqual(100.0, after_clear["monthly_usd"])
+        self.assertEqual({"claude": 55.0, "gemini": 20.5}, after_clear["tool_monthly_usd"])
+
+        # Clearing remaining tools omits empty tool_monthly_usd key on disk.
+        code, out, err = _run_cli([
+            "budget", "set", "--clear-tool", "claude", "--clear-tool", "gemini", "--json",
+        ])
+        self.assertEqual(0, code, err)
+        on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertNotIn("tool_monthly_usd", on_disk)
+        self.assertEqual(100.0, on_disk["monthly_usd"])
+
+        # Clearing the sole remaining tool cap when no global limit exists exits 2 and preserves file.
+        budget_cli.clear_budget(cache_dir=self.cache_dir)
+        budget_cli.update_budget(tool_monthly_usd={"claude": 30.0}, cache_dir=self.cache_dir)
+        before_bytes = cfg_path.read_bytes()
+        code, _out, err = _run_cli(["budget", "set", "--clear-tool", "claude"])
+        self.assertEqual(2, code)
+        self.assertEqual(before_bytes, cfg_path.read_bytes())
+        self.assertEqual(1, len([ln for ln in err.splitlines() if ln.strip()]))
+
+    def test_invalid_tool_specs_and_conflicts_exit_2_en_zh(self):
+        bad_cases = [
+            ["budget", "set", "--tool", "claude"],
+            ["budget", "set", "--tool", "claude="],
+            ["budget", "set", "--tool", "=60"],
+            ["budget", "set", "--tool", "unknown_tool=60"],
+            ["budget", "set", "--tool", "Claude=60"],
+            ["budget", "set", "--tool", "claude=６０"],
+            ["budget", "set", "--tool", "claude=0"],
+            ["budget", "set", "--tool", "claude=-10"],
+            ["budget", "set", "--tool", "claude=nan"],
+            ["budget", "set", "--tool", "claude=inf"],
+            ["budget", "set", "--tool", "claude=1000000001"],
+            ["budget", "set", "--tool", "claude=abc"],
+            ["budget", "set", "--tool", "claude= 60"],
+            ["budget", "set", "--clear-tool", "nonexistent"],
+            ["budget", "set", "--tool", "claude=60", "--clear-tool", "claude"],
+            ["budget", "check", "--tool", "claude"],
+            ["budget", "check", "--tool", "bad=10"],
+            ["budget", "check", "--tool", "claude=６０"],
+            ["budget", "check", "--tool", "claude=inf"],
+            ["budget", "check", "--tool", "claude=0"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv):
+                code, out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected 2 for {argv}, got {code}")
+                self.assertEqual("", out)
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+
+        for zh_argv in (
+            ["budget", "set", "--tool", "claude=６０", "--lang", "zh"],
+            ["budget", "set", "--tool", "claude=60", "--clear-tool", "claude", "--lang", "zh"],
+            ["budget", "set", "--tool", "bad=10", "--lang", "zh"],
+            ["budget", "set", "--tool", "claude", "--lang", "zh"],
+        ):
+            with self.subTest(argv=zh_argv):
+                code, out, err = _run_cli(zh_argv)
+                self.assertEqual(2, code)
+                self.assertEqual("", out)
+                self.assertIn("参数错误：", err)
+                self.assertEqual(1, len([ln for ln in err.splitlines() if ln.strip()]))
+
+    def test_corrupt_tool_monthly_usd_rejected(self):
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+        for bad_tools in (
+            ["claude"],
+            {"unknown": 10.0},
+            {"claude": 0},
+            {"claude": -5},
+            {"claude": True},
+            {"claude": "60"},
+            {"claude": 1_000_000_001},
+        ):
+            with self.subTest(bad_tools=bad_tools):
+                cfg_path.write_text(
+                    json.dumps({
+                        "schema": 1,
+                        "monthly_usd": 100.0,
+                        "daily_usd": None,
+                        "warn_percent": 80,
+                        "tool_monthly_usd": bad_tools,
+                        "updated_at": "2026-12-10T00:00:00Z",
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertIsNone(budget_cli.load_budget(cache_dir=self.cache_dir))
+
+        # Empty dict is accepted as backward-compatible.
+        cfg_path.write_text(
+            json.dumps({
+                "schema": 1,
+                "monthly_usd": 100.0,
+                "daily_usd": None,
+                "warn_percent": 80,
+                "tool_monthly_usd": {},
+                "updated_at": "2026-12-10T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        loaded = budget_cli.load_budget(cache_dir=self.cache_dir)
+        self.assertIsNotNone(loaded)
+        self.assertNotIn("tool_monthly_usd", loaded)
+
+    def test_status_check_warn_over_sorting_ephemeral_and_source_filter(self):
+        model, rate = self._pick_priced_model()
+        unit = float(rate)
+        # claude: 2 * unit, codex: 1 * unit, gemini: unpriced 250k tokens
+        records = [
+            _make_record("2026-12-05", model, 2_000_000, source="claude"),
+            _make_record("2026-12-06", model, 1_000_000, source="codex"),
+            _make_record("2026-12-07", "unpriced-gemini-xyz", 250_000, source="gemini"),
+        ]
+        # Configure: claude over (limit = 2*unit -> 100%), codex warn (limit = unit/0.85 -> 85%),
+        # gemini ok (limit = 10 -> 0%, unpriced=250k).
+        codex_limit = round(unit / 0.85, 6)
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+        budget_cli.update_budget(
+            monthly_usd=round(unit * 100.0, 6),
+            tool_monthly_usd={
+                "claude": round(unit * 2.0, 6),
+                "codex": codex_limit,
+                "gemini": 10.0,
+            },
+            cache_dir=self.cache_dir,
+        )
+        saved_bytes = cfg_path.read_bytes()
+
+        # status --json: tool_budgets sorted by (-percent, source), global warn=True.
+        code, out, err = self._run_with_records(["budget", "status", "--json"], records)
+        self.assertEqual(0, code, err)
+        st = json.loads(out)
+        self.assertTrue(st["warn"])
+        self.assertEqual(["claude", "codex", "gemini"], [r["source"] for r in st["tool_budgets"]])
+        by_tool = {r["source"]: r for r in st["tool_budgets"]}
+        self.assertEqual(
+            {"source", "limit_usd", "spent_usd", "percent", "warn", "over", "unpriced_tokens"},
+            set(by_tool["claude"].keys()),
+        )
+        self.assertTrue(by_tool["claude"]["over"])
+        self.assertTrue(by_tool["claude"]["warn"])
+        self.assertFalse(by_tool["codex"]["over"])
+        self.assertTrue(by_tool["codex"]["warn"])
+        self.assertFalse(by_tool["gemini"]["over"])
+        self.assertFalse(by_tool["gemini"]["warn"])
+        self.assertEqual(250_000, by_tool["gemini"]["unpriced_tokens"])
+
+        # status EN/ZH formatting & Windows cp1252 safety for EN output.
+        code, st_en, err = self._run_with_records(["budget", "status", "--lang", "en"], records)
+        self.assertEqual(0, code, err)
+        self.assertIn("Tools:", st_en)
+        self.assertIn("Claude Code", st_en)
+        self.assertIn("[OVER]", st_en)
+        self.assertIn("[WARN]", st_en)
+        for ln in st_en.splitlines():
+            if "Tools:" in ln or "Claude Code" in ln or "Codex" in ln or "Gemini CLI" in ln:
+                ln.encode("cp1252")
+
+        code, st_zh, err = self._run_with_records(["budget", "status", "--lang", "zh"], records)
+        self.assertEqual(0, code, err)
+        self.assertIn("工具上限：", st_zh)
+
+        # check -> OVER (exit 11) with tool_over:claude + tool_warn:codex.
+        code, out, err = self._run_with_records(["budget", "check", "--json"], records)
+        self.assertEqual(11, code, err)
+        chk = json.loads(out)
+        self.assertEqual("over", chk["status"])
+        self.assertEqual(["tool_over:claude", "tool_warn:codex"], chk["reasons"])
+        self.assertEqual(chk["tool_monthly_usd"], chk["limits"]["tool_monthly_usd"])
+
+        # check --source codex -> WARN only (exit 10 with --fail-on warn, exit 0 with over).
+        code, out, err = self._run_with_records(
+            ["budget", "check", "--source", "codex", "--fail-on", "warn", "--json"], records
+        )
+        self.assertEqual(10, code, err)
+        chk_codex = json.loads(out)
+        self.assertEqual("warn", chk_codex["status"])
+        self.assertEqual(["codex"], [r["source"] for r in chk_codex["tool_budgets"]])
+        self.assertEqual(["tool_warn:codex"], chk_codex["reasons"])
+
+        code, out, err = self._run_with_records(
+            ["budget", "check", "--source", "codex", "--fail-on", "over", "--json"], records
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("warn", json.loads(out)["status"])
+
+        # check --source gemini -> OK (exit 0).
+        code, out, err = self._run_with_records(
+            ["budget", "check", "--source", "gemini", "--fail-on", "warn", "--json"], records
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual("ok", json.loads(out)["status"])
+
+        # Ephemeral --tool override never modifies saved config on disk.
+        code, out, err = self._run_with_records(
+            ["budget", "check", "--tool", f"claude={unit * 10.0}", "--source", "claude", "--json"],
+            records,
+        )
+        self.assertEqual(0, code, err)
+        self.assertEqual(saved_bytes, cfg_path.read_bytes())
+        ephem = json.loads(out)
+        self.assertEqual("ok", ephem["status"])
+        self.assertEqual({"tool_monthly_usd": {"claude": unit * 10.0}}, ephem["ephemeral_overrides"])
+
+        # Ephemeral --tool alone works with no config file on disk and never creates one.
+        budget_cli.clear_budget(cache_dir=self.cache_dir)
+        self.assertFalse(cfg_path.exists())
+        code, out, err = self._run_with_records(
+            ["budget", "check", "--tool", f"claude={unit}", "--json"], records
+        )
+        self.assertEqual(11, code, err)
+        self.assertFalse(cfg_path.exists())
+        self.assertEqual(["tool_over:claude"], json.loads(out)["reasons"])
+
+    def test_term_cp1252_github_summary_escaping_and_demo_tool_override(self):
+        # Demo claude spend is $52.30; --tool claude=40 -> OVER (exit 11).
+        code, gh_en, err = _run_cli([
+            "budget", "check", "--demo", "--tool", "claude=40", "--format", "github-summary",
+        ])
+        self.assertEqual(11, code, err)
+        self.assertIn("| Tool: Claude Code (", gh_en)
+        self.assertIn("| $52.30 | $40 | 130.8% | OVER |", gh_en)
+        self.assertIn("`tool_over:claude`", gh_en)
+
+        code, gh_zh, err = _run_cli([
+            "budget", "check", "--demo", "--tool", "claude=60", "--fail-on", "warn",
+            "--format", "github-summary", "--lang", "zh",
+        ])
+        self.assertEqual(10, code, err)
+        self.assertIn("| 工具：Claude Code（", gh_zh)
+        self.assertIn("`tool_warn:claude`", gh_zh)
+
+        # Demo --source filter restricts tool_budgets.
+        code, out, err = _run_cli([
+            "budget", "check", "--demo", "--tool", "claude=40", "--source", "codex", "--json",
+        ])
+        self.assertEqual(0, code, err)
+        demo_filtered = json.loads(out)
+        self.assertEqual([], demo_filtered["tool_budgets"])
+        self.assertEqual("warn", demo_filtered["status"])  # global demo monthly is 84.5%
+
+        # Term output EN is cp1252 safe for tool lines and reasons.
+        code, term_en, err = _run_cli(["budget", "check", "--demo", "--tool", "claude=40"])
+        self.assertEqual(11, code, err)
+        self.assertIn("Tools:", term_en)
+        self.assertIn("Claude Code monthly spend reached or exceeded limit", term_en)
+        for ln in term_en.splitlines():
+            if "Tools:" in ln or "Claude Code" in ln or "Reasons:" in ln:
+                ln.encode("cp1252")
+
+        # Markdown escaping for hostile tool source label in format_check_github_summary.
+        fake_result = {
+            "schema": 1,
+            "action": "check",
+            "status": "over",
+            "exit_code": 11,
+            "fail_on": "over",
+            "reasons": ["tool_over:bad*tool_[x]|y<z>"],
+            "timezone": "UTC",
+            "month": "2026-12",
+            "today": "2026-12-10",
+            "days_elapsed": 10,
+            "days_in_month": 31,
+            "days_left": 21,
+            "limits": {"monthly_usd": None, "daily_usd": None, "warn_percent": 80, "tool_monthly_usd": {}},
+            "tool_monthly_usd": {},
+            "tool_budgets": [{
+                "source": "bad*tool_[x]|y<z>",
+                "limit_usd": 10.0,
+                "spent_usd": 12.0,
+                "percent": 120.0,
+                "warn": True,
+                "over": True,
+                "unpriced_tokens": 0,
+            }],
+            "spend": {"month_usd": 12.0, "today_usd": 1.0, "month_percent": None, "daily_percent": None, "daily_burn_usd": 1.2},
+            "projected_month_usd": 37.2,
+            "projected_cap_day": None,
+            "days_until_cap": None,
+            "by_source": [],
+            "unpriced_tokens": 0,
+            "today_unpriced_tokens": 0,
+            "priced_tokens": 100,
+            "today_priced_tokens": 10,
+            "demo": False,
+            "ephemeral_overrides": {},
+        }
+        escaped_gh = budget_cli.format_check_github_summary(fake_result, lang="en")
+        self.assertIn(r"| Tool: bad\*tool\_\[x\]\|y\<z\> (2026-12) | $12.00 | $10 | 120.0% | OVER |", escaped_gh)
+
+        # Help output covers --tool and --clear-tool in both EN and ZH.
+        for lang in ("en", "zh"):
+            code, help_set, _ = _run_cli(["budget", "set", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("--tool", help_set)
+            self.assertIn("--clear-tool", help_set)
+            code, help_chk, _ = _run_cli(["budget", "check", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("--tool", help_chk)
+
+
 if __name__ == "__main__":
     unittest.main()
