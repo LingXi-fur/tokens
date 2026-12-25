@@ -22,8 +22,9 @@ Defaults and lifecycle:
     ``tokens serve`` never repeats a notification.
   * Delivery: macOS displays a local notification via
     ``osascript -e 'display notification ...'`` with safe AppleScript string
-    escaping; other platforms log a warning.  Recent alerts are also returned
-    for ``/api/status``.
+    escaping; Linux displays a local notification via ``notify-send`` (safe
+    argument list, no shell) when available; other platforms or failures log a
+    warning.  Recent alerts are also returned for ``/api/status``.
   * Privacy: 100% local, zero network calls.  Only aggregate token/cost fields
     are read; notifications and ``/api/status`` entries never contain file
     paths, working directories, raw session IDs, or prompt content, and the
@@ -35,9 +36,14 @@ import collections
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
+import re
+import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -62,8 +68,23 @@ NOTIFY_AGAIN = timedelta(hours=24)
 STATE_VERSION = 1
 STATE_FILENAME = "alerts-v1.json"
 MAX_RECENT = 20
+NOTIFICATION_TIMEOUT = 10
 
 _MILLION = Decimal(1_000_000)
+_MAX_THRESHOLD_LEN = 64
+_MIN_THRESHOLD_USD = Decimal("0.000001")
+_MAX_THRESHOLD_USD = Decimal("1000000")
+_MAX_SAFE_COST = Decimal("1000000000000")
+_MAX_STATE_BYTES = 1024 * 1024
+_MAX_TEXT_LEN = 512
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ALL_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SESSION_KEY_RE = re.compile(r"^[0-9a-f]{24}$")
+_PATH_LEAK_RE = re.compile(
+    r"(?:/Users/|/home/|[A-Za-z]:\\+Users\\+|[A-Za-z]:/+Users/+)[^\s\"'<>]*",
+    re.IGNORECASE,
+)
 
 
 def enabled():
@@ -71,35 +92,95 @@ def enabled():
     return os.environ.get(ALERTS_ENV, "").strip() == "1"
 
 
-def _parse_positive_decimal(raw):
-    """Parse a positive finite Decimal from str/int/float/Decimal, else None."""
+def _to_finite_nonneg_decimal(raw):
+    """Convert numeric input to a finite non-negative Decimal, else None."""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, Decimal):
         value = raw
-    elif isinstance(raw, (int, float)):
+    elif isinstance(raw, int):
+        try:
+            value = Decimal(raw)
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+    elif isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
         try:
             value = Decimal(str(raw))
-        except InvalidOperation:
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    if not value.is_finite() or value < 0:
+        return None
+    return value
+
+
+def _safe_float(value, default=0.0):
+    """Convert a numeric value to a finite float, falling back to ``default``."""
+    if isinstance(value, bool):
+        return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(result):
+        return default
+    return result
+
+
+def _parse_positive_decimal(raw):
+    """Parse a strictly positive, bounded, finite USD Decimal, else None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Decimal):
+        value = raw
+    elif isinstance(raw, int):
+        if raw <= 0 or raw > _MAX_THRESHOLD_USD:
+            return None
+        value = Decimal(raw)
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or raw <= 0:
+            return None
+        try:
+            value = Decimal(str(raw))
+        except (InvalidOperation, ValueError, OverflowError):
             return None
     elif isinstance(raw, str):
+        if _ALL_CONTROL_CHARS_RE.search(raw):
+            return None
         text = raw.strip()
-        if not text:
+        if not text or len(text) > _MAX_THRESHOLD_LEN or "_" in text:
             return None
         try:
             value = Decimal(text)
-        except InvalidOperation:
+        except (InvalidOperation, ValueError, OverflowError):
             return None
     else:
         return None
     if not value.is_finite() or value <= 0:
+        return None
+    if value < _MIN_THRESHOLD_USD or value > _MAX_THRESHOLD_USD:
+        return None
+    try:
+        as_float = float(value)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(as_float) or as_float <= 0:
         return None
     return value
 
 
 def absolute_threshold():
     """Optional absolute per-session hourly USD threshold (Decimal), or None."""
-    return _parse_positive_decimal(os.environ.get(ABSOLUTE_ENV, ""))
+    raw = os.environ.get(ABSOLUTE_ENV, "")
+    if raw is None or not str(raw).strip():
+        return None
+    parsed = _parse_positive_decimal(raw)
+    if parsed is None:
+        LOGGER.warning("ignoring invalid %s value", ABSOLUTE_ENV)
+    return parsed
 
 
 def _rate_table():
@@ -107,14 +188,47 @@ def _rate_table():
 
 
 def _record_cost(record, rates):
-    parts, prices = outcomes._model_rates(record, rates)
-    if parts is None:
+    try:
+        parts, prices = outcomes._model_rates(record, rates)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return Decimal(0)
+    if parts is None or prices is None:
         return Decimal(0)
     total = Decimal(0)
     for part, price in zip(parts, prices):
-        if price is not None and part:
-            total += Decimal(part) * price
-    return total / _MILLION
+        if price is None or not part:
+            continue
+        part_dec = _to_finite_nonneg_decimal(part)
+        price_dec = _to_finite_nonneg_decimal(price)
+        if part_dec is None or price_dec is None:
+            return Decimal(0)
+        if part_dec == 0 or price_dec == 0:
+            continue
+        try:
+            term = part_dec * price_dec
+        except (InvalidOperation, OverflowError):
+            return Decimal(0)
+        if not term.is_finite() or term < 0 or term > _MAX_SAFE_COST * _MILLION:
+            return Decimal(0)
+        total += term
+        if not total.is_finite() or total < 0 or total > _MAX_SAFE_COST * _MILLION:
+            return Decimal(0)
+    result = total / _MILLION
+    if not result.is_finite() or result < 0 or result > _MAX_SAFE_COST:
+        return Decimal(0)
+    if not math.isfinite(_safe_float(result, default=float("nan"))):
+        return Decimal(0)
+    return result
+
+
+def _scrub_privacy(text, raw_session=None):
+    """Strip control chars, user home paths, and any echoed raw session ID."""
+    cleaned = _CONTROL_CHARS_RE.sub("", str(text))
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = _PATH_LEAK_RE.sub("[redacted]", cleaned)
+    if isinstance(raw_session, str) and raw_session:
+        cleaned = cleaned.replace(raw_session, "[redacted]")
+    return cleaned.strip()[:_MAX_TEXT_LEN]
 
 
 def _source_label(source):
@@ -122,17 +236,26 @@ def _source_label(source):
     if isinstance(source, str) and source in source_registry.BY_NAME:
         return source_registry.BY_NAME[source].label
     if (isinstance(source, str) and source
+            and len(source) <= 64
             and "/" not in source and "\\" not in source and ":" not in source
-            and not any(ch in source for ch in ("\r", "\n", "\t", "\x00"))):
+            and not _ALL_CONTROL_CHARS_RE.search(source)):
         return source
     return "Unknown"
 
 
 def _p99(values):
     """Nearest-rank 99th percentile using exact integer arithmetic."""
-    if not values:
+    clean = []
+    for item in values or ():
+        value = _to_finite_nonneg_decimal(item)
+        if value is None or value > _MAX_SAFE_COST:
+            continue
+        if not math.isfinite(_safe_float(value, default=float("nan"))):
+            continue
+        clean.append(value)
+    if not clean:
         return Decimal(0)
-    ordered = sorted(values)
+    ordered = sorted(clean)
     n = len(ordered)
     index = max(0, min(n - 1, (99 * n + 99) // 100 - 1))
     return ordered[index]
@@ -140,16 +263,29 @@ def _p99(values):
 
 def _peak_hourly_spend(rows, window_seconds):
     """Maximum spend inside any sliding ``< window_seconds`` window."""
-    rows.sort(key=lambda item: item[0])
+    clean = []
+    for item in rows:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        stamp, cost = item
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+            continue
+        if not math.isfinite(stamp):
+            continue
+        cost_dec = _to_finite_nonneg_decimal(cost)
+        if cost_dec is None or cost_dec <= 0 or cost_dec > _MAX_SAFE_COST:
+            continue
+        clean.append((stamp, cost_dec))
+    clean.sort(key=lambda item: item[0])
     best = Decimal(0)
     left = 0
     running = Decimal(0)
-    for stamp, cost in rows:
+    for stamp, cost in clean:
         running += cost
-        while stamp - rows[left][0] >= window_seconds:
-            running -= rows[left][1]
+        while stamp - clean[left][0] >= window_seconds:
+            running -= clean[left][1]
             left += 1
-        if running > best:
+        if running.is_finite() and running > best and running <= _MAX_SAFE_COST:
             best = running
     return best
 
@@ -166,6 +302,8 @@ def evaluate(records, now, rates=None, absolute=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     now_stamp = now.timestamp()
+    if not math.isfinite(now_stamp):
+        return []
     window_seconds = WINDOW.total_seconds()
     current_start = now_stamp - window_seconds
     baseline_start = now_stamp - BASELINE_DAYS * 86400
@@ -182,29 +320,35 @@ def evaluate(records, now, rates=None, absolute=None):
         if not session:
             continue
         stamp = outcomes._epoch(record.get("ts"), reasons)
-        if stamp is None or stamp <= baseline_start or stamp > now_stamp:
+        if stamp is None or not math.isfinite(stamp):
+            continue
+        if stamp <= baseline_start or stamp > now_stamp:
             continue
         cost = _record_cost(record, rates)
-        if cost <= 0:
+        if not cost.is_finite() or cost <= 0 or cost > _MAX_SAFE_COST:
             continue
         source = record.get("source") or "unknown"
         key = (str(source), str(session))
         if stamp > current_start:
-            current[key] += cost
+            updated = current[key] + cost
+            if updated.is_finite() and updated <= _MAX_SAFE_COST:
+                current[key] = updated
         else:
             baseline_rows[key].append((stamp, cost))
 
     baseline_peaks = []
     for rows in baseline_rows.values():
         peak = _peak_hourly_spend(rows, window_seconds)
-        if peak > 0:
+        if peak.is_finite() and 0 < peak <= _MAX_SAFE_COST:
             baseline_peaks.append(peak)
     p99 = _p99(baseline_peaks)
+    if not p99.is_finite() or p99 < 0:
+        p99 = Decimal(0)
 
     anomalies = []
     p99_limit = p99 * P99_MULTIPLIER
     for key, cost in current.items():
-        if cost <= 0:
+        if not cost.is_finite() or cost <= 0 or cost > _MAX_SAFE_COST:
             continue
         if abs_threshold is not None and cost > abs_threshold:
             anomalies.append((key, cost, p99, "absolute"))
@@ -217,24 +361,36 @@ def evaluate(records, now, rates=None, absolute=None):
 def message(source, cost, baseline=None, reason="p99", threshold=None):
     """Format one-line notification text with no paths or prompt content."""
     label = _source_label(source)
+    cost_val = _to_finite_nonneg_decimal(cost) or Decimal(0)
+    base_val = _to_finite_nonneg_decimal(baseline)
+    thr_val = _to_finite_nonneg_decimal(threshold)
     if reason == "absolute":
-        if threshold is not None:
-            return f"{label} 会话 1 小时花了 ${cost:,.2f}（超过阈值 ${threshold:,.2f}）"
-        return f"{label} 会话 1 小时花了 ${cost:,.2f}"
-    if baseline is not None and baseline > 0:
-        return f"{label} 会话 1 小时花了 ${cost:,.2f}（平时最多 ${baseline:,.2f}）"
-    return f"{label} 会话 1 小时花了 ${cost:,.2f}"
+        if thr_val is not None and thr_val > 0:
+            text = f"{label} 会话 1 小时花了 ${cost_val:,.2f}（超过阈值 ${thr_val:,.2f}）"
+        else:
+            text = f"{label} 会话 1 小时花了 ${cost_val:,.2f}"
+    elif base_val is not None and base_val > 0:
+        text = f"{label} 会话 1 小时花了 ${cost_val:,.2f}（平时最多 ${base_val:,.2f}）"
+    else:
+        text = f"{label} 会话 1 小时花了 ${cost_val:,.2f}"
+    return _scrub_privacy(text)
 
 
 def escape_applescript_string(text):
     """Escape a string for safe inclusion inside AppleScript double quotes."""
-    cleaned = str(text).replace("\x00", "")
+    cleaned = _CONTROL_CHARS_RE.sub("", str(text))
     return (cleaned
             .replace("\\", "\\\\")
             .replace('"', '\\"')
             .replace("\r", "\\r")
             .replace("\n", "\\n")
             .replace("\t", "\\t"))
+
+
+def _sanitize_notification_text(text):
+    """Strip control characters and normalize whitespace for notifications."""
+    cleaned = _CONTROL_CHARS_RE.sub("", str(text))
+    return cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
 
 
 def build_osascript(text, title="tokens"):
@@ -252,23 +408,50 @@ def notify_macos(text, runner=None):
             ["osascript", "-e", script],
             check=False,
             capture_output=True,
-            timeout=10,
+            timeout=NOTIFICATION_TIMEOUT,
         )
         ok = getattr(completed, "returncode", 0) == 0
         if not ok:
             LOGGER.warning("osascript notification failed (rc=%s)",
                            getattr(completed, "returncode", None))
         return ok
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         LOGGER.warning("osascript notification failed to launch")
         return False
 
 
+def notify_linux(text, title="tokens", runner=None):
+    """Display one Linux notification via ``notify-send`` without a shell."""
+    if not shutil.which("notify-send"):
+        LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
+        return False
+    run = runner or subprocess.run
+    safe_title = _sanitize_notification_text(title) or "tokens"
+    safe_body = _sanitize_notification_text(text)
+    try:
+        completed = run(
+            ["notify-send", "--", safe_title, safe_body],
+            check=False,
+            capture_output=True,
+            timeout=NOTIFICATION_TIMEOUT,
+        )
+        ok = getattr(completed, "returncode", 0) == 0
+        if not ok:
+            LOGGER.warning("notify-send notification failed (rc=%s)",
+                           getattr(completed, "returncode", None))
+        return ok
+    except (OSError, ValueError, subprocess.SubprocessError):
+        LOGGER.warning("notify-send notification failed to launch")
+        return False
+
+
 def default_notifier(text):
-    """Notify via macOS Notification Center on Darwin, or log on other OSes."""
+    """Notify via macOS Notification Center or Linux notify-send, else log."""
     if platform.system() == "Darwin":
         return notify_macos(text)
-    LOGGER.warning("spend alert: %s", text)
+    if sys.platform.startswith("linux") and shutil.which("notify-send"):
+        return notify_linux(text)
+    LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
     return False
 
 
@@ -286,55 +469,245 @@ def _empty_state():
     return {"v": STATE_VERSION, "notified": {}, "recent": []}
 
 
-def load_state(path=None):
-    path = Path(path) if path is not None else _state_path()
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return _empty_state()
-    if (not isinstance(data, dict) or data.get("v") != STATE_VERSION
+def _sanitize_recent_entry(item, require_at_ts=True):
+    """Normalize a recent-alert entry and enforce strict privacy allowlisting."""
+    if not isinstance(item, dict):
+        return None
+    at_ts = item.get("at_ts")
+    if require_at_ts:
+        if isinstance(at_ts, bool) or not isinstance(at_ts, (int, float)):
+            return None
+        if not math.isfinite(at_ts):
+            return None
+    source_raw = item.get("source")
+    source = source_raw if isinstance(source_raw, str) and source_raw in source_registry.BY_NAME else "unknown"
+    label = _source_label(item.get("label") if item.get("label") is not None else source)
+    cost = round(_safe_float(item.get("cost"), default=0.0), 2)
+    baseline = round(_safe_float(item.get("baseline"), default=0.0), 2)
+    if cost < 0:
+        cost = 0.0
+    if baseline < 0:
+        baseline = 0.0
+    reason_raw = item.get("reason")
+    reason = reason_raw if reason_raw in ("p99", "absolute") else "p99"
+    msg = _scrub_privacy(item.get("message", ""))
+    at_raw = item.get("at")
+    at_val = _scrub_privacy(at_raw) if isinstance(at_raw, str) else None
+    entry = {
+        "source": source,
+        "label": label,
+        "cost": cost,
+        "baseline": baseline,
+        "reason": reason,
+        "message": msg,
+        "at": at_val,
+    }
+    if require_at_ts:
+        entry["at_ts"] = float(at_ts)
+    return entry
+
+
+def _sanitize_state(data):
+    """Validate and sanitize persisted alert state against corruption/leaks."""
+    if (not isinstance(data, dict)
+            or isinstance(data.get("v"), bool)
+            or data.get("v") != STATE_VERSION
             or not isinstance(data.get("notified"), dict)
             or not isinstance(data.get("recent"), list)):
         return _empty_state()
-    return data
+    notified = {}
+    for key, last in data["notified"].items():
+        if not isinstance(key, str) or not _SESSION_KEY_RE.match(key):
+            continue
+        if isinstance(last, bool) or not isinstance(last, (int, float)):
+            continue
+        if not math.isfinite(last):
+            continue
+        notified[key] = float(last)
+    recent = []
+    for item in data["recent"]:
+        cleaned = _sanitize_recent_entry(item, require_at_ts=True)
+        if cleaned is not None:
+            recent.append(cleaned)
+    recent.sort(key=lambda item: item["at_ts"], reverse=True)
+    del recent[MAX_RECENT:]
+    return {"v": STATE_VERSION, "notified": notified, "recent": recent}
+
+
+def _is_system_symlink_dir(candidate, info):
+    """Allow OS-standard root-owned top-level directory symlinks (macOS /var)."""
+    if sys.platform != "darwin":
+        return False
+    return info.st_uid == 0 and str(candidate) in ("/var", "/tmp", "/etc")
+
+
+def _has_unsafe_symlink_ancestor(path):
+    """Return True if any non-system ancestor directory of ``path`` is a symlink."""
+    base = path.parent
+    if not base.is_absolute():
+        base = Path(os.getcwd()) / base
+    parts = base.parts
+    if not parts:
+        return True
+    cur = Path(parts[0])
+    # Walk from root downward so even ``link_dir/../real`` is caught before collapse.
+    for part in parts[1:]:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if part == "..":
+            continue
+        try:
+            info = os.lstat(str(cur))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) and not _is_system_symlink_dir(cur, info):
+            return True
+    return False
+
+
+def load_state(path=None):
+    path = Path(path) if path is not None else _state_path()
+    if _has_unsafe_symlink_ancestor(path):
+        LOGGER.warning("refusing to load alert state through symlinked directory")
+        return _empty_state()
+    try:
+        if path.is_symlink():
+            LOGGER.warning("refusing to load symlinked alert state")
+            return _empty_state()
+    except OSError:
+        return _empty_state()
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return _empty_state()
+    except OSError:
+        LOGGER.warning("failed to open alert state; resetting to empty")
+        return _empty_state()
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            LOGGER.warning("refusing to load non-regular alert state")
+            return _empty_state()
+        if info.st_size > _MAX_STATE_BYTES:
+            LOGGER.warning("alert state exceeds size limit; resetting to empty")
+            return _empty_state()
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = None
+            data = json.load(handle)
+    except (OSError, ValueError):
+        LOGGER.warning("corrupt or unreadable alert state; resetting to empty")
+        return _empty_state()
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if (not isinstance(data, dict)
+            or isinstance(data.get("v"), bool)
+            or data.get("v") != STATE_VERSION
+            or not isinstance(data.get("notified"), dict)
+            or not isinstance(data.get("recent"), list)):
+        LOGGER.warning("invalid alert state schema; resetting to empty")
+        return _empty_state()
+    return _sanitize_state(data)
 
 
 def save_state(state, path=None):
     path = Path(path) if path is not None else _state_path()
+    if _has_unsafe_symlink_ancestor(path):
+        LOGGER.warning("refusing to write alert state through symlinked directory")
+        return False
+    try:
+        try:
+            target_info = os.lstat(str(path))
+        except FileNotFoundError:
+            target_info = None
+        if target_info is not None:
+            if stat.S_ISLNK(target_info.st_mode):
+                LOGGER.warning("refusing to write symlinked alert state")
+                return False
+            if not stat.S_ISREG(target_info.st_mode):
+                LOGGER.warning("refusing to overwrite non-regular alert state")
+                return False
+    except OSError:
+        LOGGER.warning("failed to inspect alert state target")
+        return False
+    sanitized = _sanitize_state(state)
+    tmp = None
+    fd = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".alerts-", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, ensure_ascii=False, separators=(",", ":"))
+        if hasattr(os, "fchmod"):
             try:
-                os.chmod(tmp, 0o600)
+                os.fchmod(fd, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            json.dump(
+                sanitized,
+                handle,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        if _has_unsafe_symlink_ancestor(path):
+            LOGGER.warning("refusing to replace alert state through symlinked directory")
+            return False
+        try:
+            final_info = os.lstat(str(path))
+        except FileNotFoundError:
+            final_info = None
+        if final_info is not None and (
+                stat.S_ISLNK(final_info.st_mode) or not stat.S_ISREG(final_info.st_mode)):
+            LOGGER.warning("refusing to replace symlinked alert state")
+            return False
+        os.replace(tmp, path)
+        tmp = None
+        return True
+    except (OSError, TypeError, ValueError):
+        LOGGER.warning("failed to persist alert state")
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _public_recent(entries):
     """Strip internal timestamp fields before exposing entries on /api/status."""
     public = []
     for item in entries:
-        if not isinstance(item, dict):
-            continue
-        public.append({
-            "source": item.get("source", "unknown"),
-            "label": item.get("label", "Unknown"),
-            "cost": item.get("cost"),
-            "baseline": item.get("baseline"),
-            "reason": item.get("reason"),
-            "message": item.get("message", ""),
-            "at": item.get("at"),
-        })
+        cleaned = _sanitize_recent_entry(item, require_at_ts=False)
+        if cleaned is not None:
+            public.append(cleaned)
     return public
 
 
@@ -349,22 +722,29 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
         return []
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    now_stamp = now.timestamp()
+    if not math.isfinite(now_stamp):
+        return []
     notifier = notifier or default_notifier
     state = load_state(state_path)
     notified = state.setdefault("notified", {})
     recent = state.setdefault("recent", [])
-    now_stamp = now.timestamp()
     cooldown = NOTIFY_AGAIN.total_seconds()
     cutoff = now_stamp - cooldown
 
     recent[:] = [
         item for item in recent
         if isinstance(item, dict)
+        and not isinstance(item.get("at_ts"), bool)
         and isinstance(item.get("at_ts"), (int, float))
+        and math.isfinite(item["at_ts"])
         and item["at_ts"] > cutoff
     ]
     for key, last in list(notified.items()):
-        if not isinstance(last, (int, float)) or last <= cutoff:
+        if (isinstance(last, bool)
+                or not isinstance(last, (int, float))
+                or not math.isfinite(last)
+                or last <= cutoff):
             notified.pop(key, None)
 
     abs_usd = absolute_threshold()
@@ -372,21 +752,29 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
             records, now, rates=rates, absolute=abs_usd):
         key = _session_key(source, session)
         last = notified.get(key)
-        if isinstance(last, (int, float)) and now_stamp - last < cooldown:
+        if (not isinstance(last, bool)
+                and isinstance(last, (int, float))
+                and math.isfinite(last)
+                and now_stamp - last < cooldown):
             continue
-        text = message(source, cost, baseline, reason, threshold=abs_usd)
+        text = _scrub_privacy(
+            message(source, cost, baseline, reason, threshold=abs_usd),
+            raw_session=session,
+        )
         notifier(text)
-        notified[key] = now_stamp
-        recent.append({
+        notified[key] = float(now_stamp)
+        entry = _sanitize_recent_entry({
             "source": source if source in source_registry.BY_NAME else "unknown",
             "label": _source_label(source),
-            "cost": round(float(cost), 2),
-            "baseline": round(float(baseline), 2),
+            "cost": round(_safe_float(cost, default=0.0), 2),
+            "baseline": round(_safe_float(baseline, default=0.0), 2),
             "reason": reason,
             "message": text,
             "at": now.isoformat(timespec="seconds"),
             "at_ts": now_stamp,
-        })
+        }, require_at_ts=True)
+        if entry is not None:
+            recent.append(entry)
 
     recent.sort(key=lambda item: item.get("at_ts", 0), reverse=True)
     del recent[MAX_RECENT:]
@@ -397,9 +785,10 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
 def doctor_status():
     """JSON-serializable alert configuration summary for ``tokens doctor``."""
     abs_usd = absolute_threshold()
+    abs_float = _safe_float(abs_usd, default=None) if abs_usd is not None else None
     return {
         "enabled": enabled(),
-        "absolute_usd": float(abs_usd) if abs_usd is not None else None,
+        "absolute_usd": abs_float,
         "p99_multiplier": P99_MULTIPLIER,
         "minimum_usd": float(MINIMUM_USD),
         "baseline_days": BASELINE_DAYS,
