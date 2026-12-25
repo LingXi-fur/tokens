@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import json
 import math
 import os
 import re
@@ -24,13 +26,23 @@ from .line import fetch_line
 DEFAULT_PORT = 8765
 DEFAULT_INTERVAL = 3.0
 DEFAULT_WIDTH = 80
+COMPACT_WIDTH = 56
 MIN_WIDTH = 20
 MAX_RATE_WINDOW_SECONDS = 86400.0
+MIN_BURN_ELAPSED_HOURS = 0.25
+DEFAULT_WARN_PERCENT = 80.0
+MAX_ALERT_USD = Decimal("1000000000")
+BUDGET_BAR_WIDTH = 10
+COMPACT_BAR_WIDTH = 8
 DASH = "-"
 
 _ALT_SCREEN_ENTER = "\x1b[?1049h\x1b[?25l"
 _ALT_SCREEN_EXIT = "\x1b[?25h\x1b[?1049l"
 _SCREEN_HOME_CLEAR = "\x1b[H\x1b[2J"
+
+# Strict ASCII positive decimal (rejects signs, fullwidth digits, underscores,
+# scientific notation, whitespace, NaN/Inf, currency symbols, trailing/bare dots).
+_ASCII_DECIMAL_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\Z")
 
 # Strip ANSI CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC sequences, and 8-bit CSI.
 _ANSI_ESCAPE_RE = re.compile(
@@ -59,9 +71,16 @@ _STRINGS = {
         "unpriced_share": "Unpriced share",
         "top_tool": "Top tool",
         "budget": "Budget",
+        "burn": "Burn",
+        "est_eod": "Est EOD",
         "month": "Month",
         "day": "Day",
         "warn": "[WARN]",
+        "status_ok": "[OK]",
+        "status_warn": "[WARN]",
+        "status_over": "[OVER]",
+        "alert_banner": "ALERT: spend {spent} reached limit {limit}",
+        "err_alert_usd": "error: --alert-usd must be a positive finite USD amount",
         "status": "Status",
         "hint": "Hint",
         "unavailable": "Data unavailable",
@@ -79,14 +98,64 @@ _STRINGS = {
         "unpriced_share": "待定价份额",
         "top_tool": "首要工具",
         "budget": "预算",
+        "burn": "燃烧率",
+        "est_eod": "预计当日",
         "month": "月度",
         "day": "当日",
         "warn": "[预警]",
+        "status_ok": "[OK]",
+        "status_warn": "[WARN]",
+        "status_over": "[OVER]",
+        "alert_banner": "告警：花费 {spent} 已达到上限 {limit}",
+        "err_alert_usd": "错误：--alert-usd 必须是有限正数美元金额",
         "status": "状态",
         "hint": "提示",
         "unavailable": "数据不可用",
         "serve_hint": "请先启动 tokens serve 以提供 /api/line 快照。",
         "quit_hint": "按 q 或 Ctrl+C 退出",
+    },
+}
+
+_COMPACT_OVERRIDES = {
+    "en": {
+        "demo_banner": "[DEMO]",
+        "reported_at": "At",
+        "today_tokens": "Tokens",
+        "token_rate": "Tok/m",
+        "est_cost": "Cost",
+        "cost_rate": "$/h",
+        "unpriced_share": "Unpr.",
+        "top_tool": "Tool",
+        "budget": "Budget",
+        "burn": "Burn",
+        "est_eod": "EOD",
+        "month": "M",
+        "day": "D",
+        "alert_banner": "ALERT {spent}>={limit}",
+        "status": "Stat",
+        "hint": "Hint",
+        "serve_hint": "Run 'tokens serve' first.",
+        "quit_hint": "q/Ctrl+C quit",
+    },
+    "zh": {
+        "demo_banner": "[演示]",
+        "reported_at": "时间",
+        "today_tokens": "用量",
+        "token_rate": "速率",
+        "est_cost": "费用",
+        "cost_rate": "时费",
+        "unpriced_share": "待价",
+        "top_tool": "工具",
+        "budget": "预算",
+        "burn": "燃烧",
+        "est_eod": "预估",
+        "month": "月",
+        "day": "日",
+        "alert_banner": "告警 {spent}>={limit}",
+        "status": "状态",
+        "hint": "提示",
+        "serve_hint": "请先启动 tokens serve。",
+        "quit_hint": "q/Ctrl+C 退出",
     },
 }
 
@@ -174,6 +243,267 @@ def _non_negative_number(value):
     if val is None or val < 0.0:
         return None
     return val
+
+
+def _positive_number(value):
+    """Return float if value is a finite strictly positive number, else None."""
+    val = _finite_number(value)
+    if val is None or val <= 0.0:
+        return None
+    return val
+
+
+def _safe_round(value, ndigits: int):
+    """Round a finite float or return None if value is missing/non-finite."""
+    val = _finite_number(value)
+    if val is None:
+        return None
+    return round(val, ndigits)
+
+
+def _decimal_to_float(value):
+    """Convert a finite Decimal to float, or return None."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _strings_for(lang: str, *, compact: bool = False) -> dict:
+    """Return localized display strings, optionally tightened for compact mode."""
+    lang_key = lang if lang in _STRINGS else "en"
+    strings = dict(_STRINGS[lang_key])
+    if compact:
+        strings.update(_COMPACT_OVERRIDES[lang_key])
+    return strings
+
+
+def parse_alert_usd(value) -> Decimal:
+    """Validate a strict positive finite ASCII decimal USD alert threshold.
+
+    Raises ValueError on any invalid, zero, negative, non-ASCII, or non-finite input.
+    """
+    if not isinstance(value, str) or not _ASCII_DECIMAL_RE.match(value):
+        raise ValueError("invalid_alert_usd")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("invalid_alert_usd") from exc
+    if not amount.is_finite() or amount <= 0 or amount > MAX_ALERT_USD:
+        raise ValueError("invalid_alert_usd")
+    return amount
+
+
+def _valid_warn_percent(value):
+    """Return float warn threshold in [1, 100], else None."""
+    val = _finite_number(value)
+    if val is None or not (1.0 <= val <= 100.0):
+        return None
+    return val
+
+
+def _load_readonly_budget_config():
+    """Read-only load of local budget config via ``budget_cli.load_budget()``.
+
+    Returns a sanitized dict containing only numeric limits/threshold (never
+    paths or timestamps), or ``None`` if missing, corrupt, or unreadable.
+    """
+    try:
+        from . import budget_cli
+
+        raw = budget_cli.load_budget()
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    monthly_usd = _positive_number(raw.get("monthly_usd"))
+    daily_usd = _positive_number(raw.get("daily_usd"))
+    if monthly_usd is None and daily_usd is None:
+        return None
+    warn_percent = _valid_warn_percent(raw.get("warn_percent"))
+    if warn_percent is None:
+        warn_percent = DEFAULT_WARN_PERCENT
+    return {
+        "monthly_usd": monthly_usd,
+        "daily_usd": daily_usd,
+        "warn_percent": warn_percent,
+    }
+
+
+def _resolve_budget(snapshot, budget_cfg=None, *, no_budget: bool = False):
+    """Merge snapshot spend with budget limits into a clean, path-free dict."""
+    if no_budget or not _has_snapshot(snapshot):
+        return None
+    snap_budget = snapshot.get("budget")
+    if not isinstance(snap_budget, dict):
+        snap_budget = {}
+    cfg = budget_cfg if isinstance(budget_cfg, dict) else {}
+
+    monthly_usd = _positive_number(snap_budget.get("monthly_usd"))
+    if monthly_usd is None:
+        monthly_usd = _positive_number(cfg.get("monthly_usd"))
+    daily_usd = _positive_number(snap_budget.get("daily_usd"))
+    if daily_usd is None:
+        daily_usd = _positive_number(cfg.get("daily_usd"))
+    if monthly_usd is None and daily_usd is None:
+        return None
+
+    warn_percent = _valid_warn_percent(snap_budget.get("warn_percent"))
+    if warn_percent is None:
+        warn_percent = _valid_warn_percent(cfg.get("warn_percent"))
+    if warn_percent is None:
+        warn_percent = DEFAULT_WARN_PERCENT
+
+    month_spent_usd = _non_negative_number(snap_budget.get("month_spent_usd"))
+    if month_spent_usd is None:
+        month_spent_usd = _non_negative_number(snapshot.get("month_cost_usd"))
+    today_spent_usd = _non_negative_number(snap_budget.get("today_spent_usd"))
+    if today_spent_usd is None:
+        today_spent_usd = _non_negative_number(snapshot.get("cost_usd"))
+
+    month_percent = None
+    if monthly_usd is not None and month_spent_usd is not None:
+        month_percent = _safe_round(month_spent_usd / monthly_usd * 100.0, 1)
+    elif monthly_usd is not None:
+        month_percent = _safe_round(_non_negative_number(snap_budget.get("month_percent")), 1)
+
+    daily_percent = None
+    if daily_usd is not None and today_spent_usd is not None:
+        daily_percent = _safe_round(today_spent_usd / daily_usd * 100.0, 1)
+    elif daily_usd is not None:
+        daily_percent = _safe_round(_non_negative_number(snap_budget.get("daily_percent")), 1)
+
+    monthly_over = (
+        monthly_usd is not None
+        and month_spent_usd is not None
+        and Decimal(str(month_spent_usd)) >= Decimal(str(monthly_usd))
+    )
+    daily_over = (
+        daily_usd is not None
+        and today_spent_usd is not None
+        and Decimal(str(today_spent_usd)) >= Decimal(str(daily_usd))
+    )
+    monthly_warn = (
+        not monthly_over
+        and month_percent is not None
+        and month_percent >= warn_percent
+    )
+    daily_warn = (
+        not daily_over
+        and daily_percent is not None
+        and daily_percent >= warn_percent
+    )
+    snap_warn = bool(snap_budget.get("warn"))
+
+    if monthly_over or daily_over:
+        status = "over"
+    elif monthly_warn or daily_warn or snap_warn:
+        status = "warn"
+    else:
+        status = "ok"
+
+    return {
+        "monthly_usd": monthly_usd,
+        "month_spent_usd": month_spent_usd,
+        "month_percent": month_percent,
+        "daily_usd": daily_usd,
+        "today_spent_usd": today_spent_usd,
+        "daily_percent": daily_percent,
+        "warn_percent": warn_percent,
+        "warn": status in ("warn", "over"),
+        "status": status,
+    }
+
+
+def _to_local_dt(dt: datetime, tz_name):
+    """Convert an aware datetime into ``tz_name`` when available."""
+    if dt.tzinfo is None or not isinstance(tz_name, str) or not tz_name.strip():
+        return dt
+    clean_tz = tz_name.strip()
+    if clean_tz.upper() == "UTC":
+        return dt.astimezone(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return dt.astimezone(ZoneInfo(clean_tz))
+    except Exception:
+        return dt
+
+
+def _compute_burn_rate(snapshot):
+    """Compute today's (usd_per_hour, est_eod_usd) using elapsed day hours.
+
+    Clamps elapsed time to at least ``MIN_BURN_ELAPSED_HOURS`` (0.25h) to avoid
+    division by zero or extreme spikes right after midnight.
+    """
+    if not _has_snapshot(snapshot):
+        return None, None
+    cost_usd = _non_negative_number(snapshot.get("cost_usd"))
+    if cost_usd is None:
+        return None, None
+    parsed = _parse_timestamp(snapshot.get("generated_at"))
+    if parsed is None:
+        return None, None
+    if parsed[0] == "epoch":
+        try:
+            dt = datetime.fromtimestamp(parsed[1], tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None, None
+    else:
+        dt = parsed[1]
+
+    local_dt = _to_local_dt(dt, snapshot.get("timezone"))
+    snap_day = snapshot.get("day")
+    if isinstance(snap_day, str) and snap_day.strip():
+        if local_dt.strftime("%Y-%m-%d") != snap_day.strip():
+            return None, None
+
+    elapsed_seconds = (
+        local_dt.hour * 3600.0
+        + local_dt.minute * 60.0
+        + local_dt.second
+        + local_dt.microsecond / 1_000_000.0
+    )
+    elapsed_hours = elapsed_seconds / 3600.0
+    effective_hours = max(MIN_BURN_ELAPSED_HOURS, min(24.0, elapsed_hours))
+    burn_rate = cost_usd / effective_hours
+    est_eod = burn_rate * 24.0
+    if not (math.isfinite(burn_rate) and math.isfinite(est_eod)):
+        return None, None
+    return round(burn_rate, 6), round(est_eod, 6)
+
+
+def _evaluate_alert(snapshot, alert_usd) -> dict:
+    """Evaluate whether snapshot spend meets or exceeds ``alert_usd``."""
+    limit = alert_usd if isinstance(alert_usd, Decimal) and alert_usd.is_finite() and alert_usd > 0 else None
+    limit_float = _decimal_to_float(limit)
+    if limit is None or not _has_snapshot(snapshot):
+        return {"triggered": False, "spent_usd": None, "limit_usd": limit_float}
+    spent = _non_negative_number(snapshot.get("cost_usd"))
+    if spent is None:
+        return {"triggered": False, "spent_usd": None, "limit_usd": limit_float}
+    triggered = Decimal(str(spent)) >= limit
+    return {"triggered": triggered, "spent_usd": spent, "limit_usd": limit_float}
+
+
+class _BellTracker:
+    """Edge-triggered terminal bell state (fires once per False -> True crossing)."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        self._active = False
+
+    def update(self, triggered: bool, *, ok: bool = True) -> bool:
+        """Return True only when alert transitions from inactive to active."""
+        if not ok:
+            return False
+        is_active = bool(triggered)
+        should_ring = self.enabled and is_active and not self._active
+        self._active = is_active
+        return should_ring
 
 
 def _has_snapshot(snapshot) -> bool:
@@ -327,45 +657,78 @@ def _format_budget_limit(amount: float) -> str:
     return f"${amount:,.2f}"
 
 
-def _format_budget_line(budget_data, strings) -> str:
-    """Format budget details when configured, or return empty string."""
+def _format_progress_bar(percent, bar_width: int = BUDGET_BAR_WIDTH) -> str:
+    """Render a deterministic ASCII progress bar clamped to [0, 100]."""
+    safe_width = max(1, int(bar_width))
+    val = _non_negative_number(percent)
+    if val is None or val <= 0.0:
+        filled = 0
+    else:
+        clamped = min(100.0, val)
+        filled = int(round(clamped / 100.0 * safe_width))
+    filled = max(0, min(safe_width, filled))
+    return "[" + ("#" * filled) + ("-" * (safe_width - filled)) + "]"
+
+
+def _format_budget_line(budget_data, strings, *, compact: bool = False, show_bar: bool = True) -> str:
+    """Format budget progress bar, limits, utilization, and status badge."""
     if not isinstance(budget_data, dict):
         return ""
+    monthly_limit = _positive_number(budget_data.get("monthly_usd"))
+    daily_limit = _positive_number(budget_data.get("daily_usd"))
+    if monthly_limit is None and daily_limit is None:
+        return ""
+
+    bar_width = COMPACT_BAR_WIDTH if compact else BUDGET_BAR_WIDTH
+    limit_fmt = _format_budget_limit if compact else _format_cost
+    slash = "/" if compact else " / "
     parts = []
-    monthly_limit = _finite_number(budget_data.get("monthly_usd"))
-    if monthly_limit is not None and monthly_limit > 0.0:
-        spent = _finite_number(budget_data.get("month_spent_usd"))
-        pct = _finite_number(budget_data.get("month_percent"))
+
+    if monthly_limit is not None:
+        spent = _non_negative_number(budget_data.get("month_spent_usd"))
+        pct = _non_negative_number(budget_data.get("month_percent"))
         if pct is None and spent is not None:
             pct = spent / monthly_limit * 100.0
-        entry = (
-            f"{strings['month']} "
-            f"{_format_cost(spent)}/{_format_budget_limit(monthly_limit)}"
-        )
+        entry_pieces = []
+        if daily_limit is not None:
+            entry_pieces.append(strings["month"])
+        if show_bar and pct is not None:
+            entry_pieces.append(_format_progress_bar(pct, bar_width))
+        entry_pieces.append(f"{_format_cost(spent)}{slash}{limit_fmt(monthly_limit)}")
         if pct is not None:
-            entry = f"{entry} ({round(pct)}%)"
-        parts.append(entry)
+            entry_pieces.append(f"({round(pct)}%)")
+        parts.append(" ".join(entry_pieces))
 
-    daily_limit = _finite_number(budget_data.get("daily_usd"))
-    if daily_limit is not None and daily_limit > 0.0:
-        spent = _finite_number(budget_data.get("today_spent_usd"))
-        pct = _finite_number(budget_data.get("daily_percent"))
+    if daily_limit is not None:
+        spent = _non_negative_number(budget_data.get("today_spent_usd"))
+        pct = _non_negative_number(budget_data.get("daily_percent"))
         if pct is None and spent is not None:
             pct = spent / daily_limit * 100.0
-        entry = (
-            f"{strings['day']} "
-            f"{_format_cost(spent)}/{_format_budget_limit(daily_limit)}"
-        )
+        entry_pieces = []
+        if monthly_limit is not None:
+            entry_pieces.append(strings["day"])
+        if show_bar and pct is not None and monthly_limit is None:
+            entry_pieces.append(_format_progress_bar(pct, bar_width))
+        entry_pieces.append(f"{_format_cost(spent)}{slash}{limit_fmt(daily_limit)}")
         if pct is not None:
-            entry = f"{entry} ({round(pct)}%)"
-        parts.append(entry)
+            entry_pieces.append(f"({round(pct)}%)")
+        parts.append(" ".join(entry_pieces))
 
-    if not parts:
+    status_key = budget_data.get("status")
+    if status_key not in ("ok", "warn", "over"):
+        status_key = "warn" if budget_data.get("warn") else "ok"
+    badge = strings[f"status_{status_key}"]
+    return f"{' | '.join(parts)} {badge}"
+
+
+def _format_burn_line(burn_rate, est_eod, strings, *, compact: bool = False) -> str:
+    """Format today's hourly burn rate and projected end-of-day spend."""
+    rate_val = _non_negative_number(burn_rate)
+    eod_val = _non_negative_number(est_eod)
+    if rate_val is None or eod_val is None:
         return ""
-    text = " | ".join(parts)
-    if budget_data.get("warn"):
-        text = f"{text} {strings['warn']}"
-    return text
+    sep = " | " if compact else " \u00b7 "
+    return f"{_format_cost_rate(rate_val)}{sep}{strings['est_eod']} {_format_cost(eod_val)}"
 
 
 def _format_reported_at(snapshot) -> str:
@@ -393,20 +756,83 @@ def _format_top_tool(snapshot) -> str:
     return label
 
 
-def render_frame(current, previous=None, *, width=DEFAULT_WIDTH, lang="en") -> str:
+def build_payload(
+    current,
+    previous=None,
+    *,
+    budget_cfg=None,
+    no_budget: bool = False,
+    alert_usd=None,
+) -> dict:
+    """Build a JSON-serializable, path-free snapshot payload with derived metrics."""
+    has_snap = _has_snapshot(current)
+    is_demo = isinstance(current, dict) and bool(current.get("demo"))
+    if has_snap:
+        tokens_per_min, usd_per_hour = _compute_rates(current, previous)
+        burn_rate, est_eod = _compute_burn_rate(current)
+        resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
+        raw_tokens = current.get("tokens")
+        if not isinstance(raw_tokens, bool) and isinstance(raw_tokens, int) and raw_tokens >= 0:
+            tokens_val = raw_tokens
+        else:
+            tokens_val = _non_negative_number(raw_tokens)
+    else:
+        tokens_per_min, usd_per_hour = None, None
+        burn_rate, est_eod = None, None
+        resolved_budget = None
+        tokens_val = None
+
+    alert_state = _evaluate_alert(current, alert_usd)
+    payload = {
+        "has_snapshot": has_snap,
+        "demo": is_demo,
+        "day": (_sanitize_text(current.get("day")) or None) if has_snap else None,
+        "timezone": (_sanitize_text(current.get("timezone")) or None) if has_snap else None,
+        "generated_at": (_sanitize_text(current.get("generated_at")) or None) if has_snap else None,
+        "tokens": tokens_val,
+        "cost_usd": _non_negative_number(current.get("cost_usd")) if has_snap else None,
+        "token_rate_per_min": _safe_round(tokens_per_min, 4),
+        "cost_rate_usd_per_hour": _safe_round(usd_per_hour, 6),
+        "unpriced_share": _non_negative_number(current.get("unpriced_share")) if has_snap else None,
+        "top_source": (_sanitize_text(current.get("top_source")) or None) if has_snap else None,
+        "top_source_label": (_sanitize_text(current.get("top_source_label")) or None) if has_snap else None,
+        "top_share": _non_negative_number(current.get("top_share")) if has_snap else None,
+        "budget": resolved_budget,
+        "burn_rate_usd_per_hour": burn_rate,
+        "est_eod_usd": est_eod,
+        "alert_usd": alert_state["limit_usd"],
+        "alert_triggered": bool(alert_state["triggered"]),
+    }
+    if not has_snap:
+        err = _sanitize_text(current.get("error")) if isinstance(current, dict) else ""
+        payload["error"] = err or None
+    return payload
+
+
+def render_frame(
+    current,
+    previous=None,
+    *,
+    width=DEFAULT_WIDTH,
+    lang="en",
+    budget_cfg=None,
+    no_budget=False,
+    alert_usd=None,
+    compact=False,
+) -> str:
     """Pure function that renders a single ASCII-bordered watch frame.
 
-    Returns a printable string free of ANSI escape sequences.
+    Returns a printable string free of ANSI escape sequences and bell bytes.
     """
-    lang_key = lang if lang in _STRINGS else "en"
-    strings = _STRINGS[lang_key]
+    is_compact = bool(compact)
+    strings = _strings_for(lang, compact=is_compact)
     if isinstance(width, bool):
-        cols = DEFAULT_WIDTH
+        cols = COMPACT_WIDTH if is_compact else DEFAULT_WIDTH
     else:
         try:
             cols = max(MIN_WIDTH, int(width))
         except (TypeError, ValueError):
-            cols = DEFAULT_WIDTH
+            cols = COMPACT_WIDTH if is_compact else DEFAULT_WIDTH
 
     heavy_rule = "=" * cols
     light_rule = "-" * cols
@@ -438,6 +864,15 @@ def render_frame(current, previous=None, *, width=DEFAULT_WIDTH, lang="en") -> s
             (strings["hint"], strings["serve_hint"]),
         ]
     else:
+        alert_state = _evaluate_alert(current, alert_usd)
+        if alert_state["triggered"]:
+            banner = strings["alert_banner"].format(
+                spent=_format_cost(alert_state["spent_usd"]),
+                limit=_format_cost(alert_state["limit_usd"]),
+            )
+            lines.append(_truncate_line(banner, cols))
+            lines.append(light_rule)
+
         tokens_per_min, usd_per_hour = _compute_rates(current, previous)
         rows = [
             (strings["reported_at"], _format_reported_at(current)),
@@ -448,9 +883,22 @@ def render_frame(current, previous=None, *, width=DEFAULT_WIDTH, lang="en") -> s
             (strings["unpriced_share"], _format_share(current.get("unpriced_share"))),
             (strings["top_tool"], _format_top_tool(current)),
         ]
-        budget_text = _format_budget_line(current.get("budget"), strings)
-        if budget_text:
-            rows.append((strings["budget"], budget_text))
+        resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
+        if resolved_budget is not None:
+            show_bar = cols >= (38 if is_compact else 46)
+            budget_text = _format_budget_line(
+                resolved_budget,
+                strings,
+                compact=is_compact,
+                show_bar=show_bar,
+            )
+            if budget_text:
+                rows.append((strings["budget"], budget_text))
+
+        burn_rate, est_eod = _compute_burn_rate(current)
+        burn_text = _format_burn_line(burn_rate, est_eod, strings, compact=is_compact)
+        if burn_text:
+            rows.append((strings["burn"], burn_text))
 
     label_width = max(_display_width(label) for label, _ in rows)
     for label, value in rows:
@@ -605,12 +1053,23 @@ def _wait_or_quit_posix(seconds: float, stdin_fd) -> bool:
                 return True
 
 
-def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
+def _run_live_tty(
+    port: int,
+    interval: float,
+    lang: str,
+    demo: bool,
+    *,
+    no_budget: bool = False,
+    alert_usd=None,
+    bell: bool = False,
+    compact: bool = False,
+) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
     stdout = sys.stdout
     stdin = sys.stdin
-    strings = _STRINGS[lang if lang in _STRINGS else "en"]
+    strings = _strings_for(lang, compact=compact)
+    bell_tracker = _BellTracker(bell)
 
     stdin_fd = None
     old_termios = None
@@ -647,11 +1106,28 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
             )
             step += 1
 
-            cols = _terminal_width()
-            frame = render_frame(current, previous if ok else None, width=cols, lang=lang)
+            budget_cfg = None
+            if not demo and not no_budget:
+                budget_cfg = _load_readonly_budget_config()
+
+            alert_state = _evaluate_alert(current, alert_usd)
+            bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
+
+            raw_cols = _terminal_width()
+            cols = min(raw_cols, COMPACT_WIDTH) if compact else raw_cols
+            frame = render_frame(
+                current,
+                previous if ok else None,
+                width=cols,
+                lang=lang,
+                budget_cfg=budget_cfg,
+                no_budget=no_budget,
+                alert_usd=alert_usd,
+                compact=compact,
+            )
             previous = current if ok else None
             footer = _truncate_line(strings["quit_hint"], cols)
-            _safe_write(stdout, _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
+            _safe_write(stdout, bell_prefix + _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
             stdout.flush()
 
             if os.name == "nt":
@@ -679,6 +1155,29 @@ def _run_live_tty(port: int, interval: float, lang: str, demo: bool) -> int:
             signal.signal(sig, handler)
 
 
+def _detect_lang_hint(argv) -> str:
+    """Pre-scan argv for ``--lang`` so early validation errors stay localized."""
+    hint = "en"
+    i = 0
+    total = len(argv)
+    while i < total:
+        token = argv[i]
+        if token == "--":
+            break
+        if token == "--lang" and i + 1 < total:
+            cand = argv[i + 1]
+            if cand in _STRINGS:
+                hint = cand
+            i += 2
+            continue
+        if token.startswith("--lang="):
+            cand = token.split("=", 1)[1]
+            if cand in _STRINGS:
+                hint = cand
+        i += 1
+    return hint
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser for ``tokens watch``."""
     parser = argparse.ArgumentParser(
@@ -703,9 +1202,36 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Render a single frame without entering alternate screen and exit.",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output a single machine-readable JSON snapshot and exit.",
+    )
+    parser.add_argument(
         "--demo",
         action="store_true",
         help="Run completely offline using synthetic demo snapshots.",
+    )
+    parser.add_argument(
+        "--no-budget",
+        action="store_true",
+        help="Hide budget progress bar and skip reading local budget config.",
+    )
+    parser.add_argument(
+        "--alert-usd",
+        type=str,
+        default=None,
+        metavar="AMOUNT",
+        help="Highlight alert banner when estimated daily spend >= AMOUNT USD.",
+    )
+    parser.add_argument(
+        "--bell",
+        action="store_true",
+        help="Emit a single terminal bell when --alert-usd threshold is first crossed.",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Use narrow-screen layout suited for tmux split panes (<60 cols).",
     )
     parser.add_argument(
         "--lang",
@@ -722,6 +1248,7 @@ def run_cli(raw_argv=None) -> int:
     if "watch" in argv:
         argv.remove("watch")
 
+    lang_hint = _detect_lang_hint(argv)
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -736,17 +1263,57 @@ def run_cli(raw_argv=None) -> int:
         sys.stderr.write("error: --interval must be between 1 and 3600 seconds\n")
         return 2
 
+    alert_usd = None
+    if args.alert_usd is not None:
+        try:
+            alert_usd = parse_alert_usd(args.alert_usd)
+        except ValueError:
+            err_lang = args.lang if args.lang in _STRINGS else lang_hint
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_alert_usd"] + "\n")
+            return 2
+
     interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
-    if args.once or not interactive:
+    if args.json or args.once or not interactive:
         current, ok = _poll_snapshot(
             args.port,
             demo=args.demo,
             step=0,
             interval=args.interval,
         )
-        width = _terminal_width() if interactive else DEFAULT_WIDTH
-        frame = render_frame(current, None, width=width, lang=args.lang)
-        _safe_write(sys.stdout, frame + "\n")
+        budget_cfg = None
+        if not args.demo and not args.no_budget:
+            budget_cfg = _load_readonly_budget_config()
+
+        if args.json:
+            payload = build_payload(
+                current,
+                None,
+                budget_cfg=budget_cfg,
+                no_budget=args.no_budget,
+                alert_usd=alert_usd,
+            )
+            _safe_write(
+                sys.stdout,
+                json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
+            )
+            sys.stdout.flush()
+            return 0 if ok else 1
+
+        raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
+        width = min(raw_width, COMPACT_WIDTH) if args.compact else raw_width
+        frame = render_frame(
+            current,
+            None,
+            width=width,
+            lang=args.lang,
+            budget_cfg=budget_cfg,
+            no_budget=args.no_budget,
+            alert_usd=alert_usd,
+            compact=args.compact,
+        )
+        alert_state = _evaluate_alert(current, alert_usd)
+        bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
+        _safe_write(sys.stdout, bell_prefix + frame + "\n")
         sys.stdout.flush()
         return 0 if ok else 1
 
@@ -755,6 +1322,10 @@ def run_cli(raw_argv=None) -> int:
         interval=args.interval,
         lang=args.lang,
         demo=args.demo,
+        no_budget=args.no_budget,
+        alert_usd=alert_usd,
+        bell=args.bell,
+        compact=args.compact,
     )
 
 
