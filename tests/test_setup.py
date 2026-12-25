@@ -3445,6 +3445,324 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(1, payload["schema"])
         self.assertEqual(16, payload["summary"]["total"])
 
+    def test_status_fix_hints_json_and_text_bilingual(self) -> None:
+        # 1. Empty home: all not_detected -> empty next_commands and ready message.
+        rc, out, err = self._run_cli(["setup", "status", "--fix-hints", "--json"])
+        self.assertEqual(0, rc, err)
+        self.assertEqual("", err)
+        payload = json.loads(out)
+        self.assertIn("next_commands", payload)
+        self.assertEqual([], payload["next_commands"])
+        for item in payload["targets"]:
+            self.assertIn("suggested_command", item)
+            self.assertIsNone(item["suggested_command"])
+        self.assertEqual([], list(self.fake_home.iterdir()))
+
+        rc_l, out_l, _ = self._run_cli(["setup", "list", "--fix-hints", "--json"])
+        self.assertEqual(0, rc_l)
+        self.assertEqual(payload, json.loads(out_l))
+
+        rc_en, out_en, _ = self._run_cli(["setup", "status", "--fix-hints", "--lang", "en"])
+        self.assertEqual(0, rc_en)
+        self.assertIn("All detected integrations are configured.", out_en)
+        self.assertNotIn("Next steps:", out_en)
+
+        rc_zh, out_zh, _ = self._run_cli(["setup", "list", "--fix-hints", "--lang", "zh"])
+        self.assertEqual(0, rc_zh)
+        self.assertIn("所有已检测集成均已就绪。", out_zh)
+        self.assertNotIn("下一步建议：", out_zh)
+
+        # 2. Mixed states: configured, available, conflict, not_detected.
+        # Note: creating ~/.claude also makes mcp-claude detected as available.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        setup_cli.plan_claude_statusline()
+        (self.fake_home / ".cursor").mkdir(parents=True)
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{bad json", encoding="utf-8")
+
+        # Default (without --fix-hints) preserves original schema untouched.
+        rc_def, out_def, _ = self._run_cli(["setup", "status", "--json"])
+        self.assertEqual(0, rc_def)
+        p_def = json.loads(out_def)
+        self.assertNotIn("next_commands", p_def)
+        for item in p_def["targets"]:
+            self.assertNotIn("suggested_command", item)
+
+        rc, out, err = self._run_cli(["setup", "status", "--fix-hints", "--json"])
+        self.assertEqual(0, rc, err)
+        payload = json.loads(out)
+        states = self._state_map(payload)
+        self.assertEqual("configured", states["claude-statusline"]["state"])
+        self.assertIsNone(states["claude-statusline"]["suggested_command"])
+        self.assertEqual("available", states["mcp-claude"]["state"])
+        self.assertEqual("tokens setup mcp-claude", states["mcp-claude"]["suggested_command"])
+        self.assertEqual("available", states["mcp-cursor"]["state"])
+        self.assertEqual("tokens setup mcp-cursor", states["mcp-cursor"]["suggested_command"])
+        self.assertEqual("conflict", states["mcp-gemini"]["state"])
+        self.assertEqual(
+            "tokens setup mcp-gemini --dry-run",
+            states["mcp-gemini"]["suggested_command"],
+        )
+        self.assertEqual("not_detected", states["mcp-roo"]["state"])
+        self.assertIsNone(states["mcp-roo"]["suggested_command"])
+        self.assertEqual(
+            [
+                "tokens setup mcp-claude",
+                "tokens setup mcp-cursor",
+                "tokens setup mcp-gemini --dry-run",
+            ],
+            payload["next_commands"],
+        )
+
+        # EN text Next steps block
+        rc_en, out_en, _ = self._run_cli(["setup", "status", "--fix-hints", "--lang", "en"])
+        self.assertEqual(0, rc_en)
+        self.assertIn("Next steps:", out_en)
+        next_block_en = out_en.split("Next steps:", 1)[1]
+        self.assertIn("tokens setup mcp-claude", next_block_en)
+        self.assertIn("tokens setup mcp-cursor", next_block_en)
+        self.assertIn("tokens setup mcp-cursor --dry-run", next_block_en)
+        self.assertIn("tokens setup mcp-gemini --dry-run", next_block_en)
+        self.assertIn("--force", next_block_en)
+        self.assertNotIn("claude-statusline", next_block_en)
+
+        # ZH text Next steps block
+        rc_zh, out_zh, _ = self._run_cli(["setup", "list", "--fix-hints", "--lang", "zh"])
+        self.assertEqual(0, rc_zh)
+        self.assertIn("下一步建议：", out_zh)
+        next_block_zh = out_zh.split("下一步建议：", 1)[1]
+        self.assertIn("tokens setup mcp-claude", next_block_zh)
+        self.assertIn("tokens setup mcp-cursor", next_block_zh)
+        self.assertIn("演练：tokens setup mcp-cursor --dry-run", next_block_zh)
+        self.assertIn("tokens setup mcp-gemini --dry-run", next_block_zh)
+        self.assertIn("--force", next_block_zh)
+        self.assertNotIn("claude-statusline", next_block_zh)
+
+        # --category linkage
+        rc_mcp, out_mcp, _ = self._run_cli(
+            ["setup", "status", "--category", "mcp", "--fix-hints", "--json"]
+        )
+        self.assertEqual(0, rc_mcp)
+        self.assertEqual(
+            [
+                "tokens setup mcp-claude",
+                "tokens setup mcp-cursor",
+                "tokens setup mcp-gemini --dry-run",
+            ],
+            json.loads(out_mcp)["next_commands"],
+        )
+        rc_bar, out_bar, _ = self._run_cli(
+            ["setup", "status", "--category", "statusbar", "--fix-hints", "--json"]
+        )
+        self.assertEqual(0, rc_bar)
+        self.assertEqual([], json.loads(out_bar)["next_commands"])
+        rc_bar_txt, out_bar_txt, _ = self._run_cli(
+            ["setup", "status", "--category", "statusbar", "--fix-hints", "--lang", "en"]
+        )
+        self.assertEqual(0, rc_bar_txt)
+        self.assertIn("All detected integrations are configured.", out_bar_txt)
+
+    def test_status_strict_exit_codes_and_category_filter(self) -> None:
+        # Empty home (only not_detected) passes --strict with exit 0.
+        rc, out, err = self._run_cli(["setup", "status", "--strict"])
+        self.assertEqual(0, rc, err)
+        self.assertNotIn("Strict check failed", out)
+
+        rc_l, out_l, _ = self._run_cli(["setup", "list", "--strict", "--json"])
+        self.assertEqual(0, rc_l)
+        self.assertEqual(0, json.loads(out_l)["summary"]["conflict"])
+
+        # Available + configured without conflict still passes --strict with exit 0.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        setup_cli.plan_claude_statusline()
+        (self.fake_home / ".config" / "tmux").mkdir(parents=True)
+        (self.fake_home / ".cursor").mkdir(parents=True)
+        rc, out, err = self._run_cli(["setup", "status", "--strict", "--fix-hints", "--lang", "en"])
+        self.assertEqual(0, rc, err)
+        self.assertIn("Next steps:", out)
+        self.assertNotIn("Strict check failed", out)
+
+        rc_j, out_j, _ = self._run_cli(["setup", "status", "--strict", "--json"])
+        self.assertEqual(0, rc_j)
+        self.assertEqual(0, json.loads(out_j)["summary"]["conflict"])
+
+        # Introduce a single conflict in MCP category.
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{bad", encoding="utf-8")
+
+        rc_en, out_en, err_en = self._run_cli(
+            ["setup", "status", "--strict", "--fix-hints", "--lang", "en"]
+        )
+        self.assertEqual(1, rc_en)
+        self.assertEqual("", err_en)
+        self.assertIn("Next steps:", out_en)
+        self.assertIn("Strict check failed: 1 conflict(s) detected.", out_en)
+
+        rc_zh, out_zh, err_zh = self._run_cli(["setup", "list", "--strict", "--lang", "zh"])
+        self.assertEqual(1, rc_zh)
+        self.assertEqual("", err_zh)
+        self.assertIn("严格检查未通过：检测到 1 项冲突。", out_zh)
+
+        rc_json, out_json, err_json = self._run_cli(["setup", "status", "--strict", "--json"])
+        self.assertEqual(1, rc_json)
+        self.assertEqual("", err_json)
+        self.assertEqual(1, json.loads(out_json)["summary"]["conflict"])
+
+        # Category filtering scopes --strict properly.
+        rc_mcp, out_mcp, _ = self._run_cli(
+            ["setup", "status", "--strict", "--category", "mcp", "--json"]
+        )
+        self.assertEqual(1, rc_mcp)
+        self.assertEqual(1, json.loads(out_mcp)["summary"]["conflict"])
+
+        rc_bar, out_bar, _ = self._run_cli(
+            ["setup", "status", "--strict", "--category", "statusbar", "--json"]
+        )
+        self.assertEqual(0, rc_bar)
+        self.assertEqual(0, json.loads(out_bar)["summary"]["conflict"])
+
+        # Mutation flags remain rejected with exit 2 alongside --fix-hints/--strict.
+        for extra in (["--dry-run"], ["--uninstall"], ["--force"], ["--print"], ["--command", "x"]):
+            rc_mut, out_mut, err_mut = self._run_cli(
+                ["setup", "status", "--fix-hints", "--strict", *extra]
+            )
+            self.assertEqual(2, rc_mut)
+            self.assertEqual("", out_mut)
+            self.assertEqual(1, len(err_mut.splitlines()))
+            self.assertIn("cannot be used", err_mut)
+
+    def test_status_only_flags_rejected_on_other_targets_exit_2_single_line(self) -> None:
+        targets = (
+            "claude-statusline",
+            "starship",
+            "tmux",
+            "mcp-claude",
+            "mcp-cursor",
+            "mcp-codex",
+            "waybar",
+        )
+        for target in targets:
+            for flag in ("--fix-hints", "--strict", "--strict=1"):
+                with self.subTest(target=target, flag=flag, lang="en"):
+                    rc, out, err = self._run_cli(["setup", target, flag, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("only supported", lines[0])
+                with self.subTest(target=target, flag=flag, lang="zh"):
+                    rc, out, err = self._run_cli(["setup", target, flag, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("仅支持", lines[0])
+
+        # --help still takes precedence.
+        rc_h, out_h, err_h = self._run_cli(["setup", "claude-statusline", "--help", "--strict"])
+        self.assertEqual(0, rc_h, err_h)
+        self.assertIn("statusLine", out_h)
+
+        # --command=<value> containing a status-only flag string is not misclassified.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        rc_cmd, _, err_cmd = self._run_cli(
+            ["setup", "claude-statusline", "--dry-run", "--command=echo --fix-hints"]
+        )
+        self.assertNotIn("only supported", err_cmd)
+        self.assertEqual(0, rc_cmd, err_cmd)
+
+    def test_status_fix_hints_strict_readonly_privacy_and_cp1252(self) -> None:
+        canary_dir = Path(self._tmp.name) / "CANARY_HINTS_DIR"
+        canary_dir.mkdir()
+        canary_secret = "sk-ant-HINTS-CANARY-777"
+        canary_sibling = "internal_hints_mcp"
+        canary_cmd = "private-hints-cmd --tok HINTSECRET"
+
+        claude_dir = canary_dir / "claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(
+            json.dumps({
+                "statusLine": {"type": "command", "command": canary_cmd},
+                "apiKey": canary_secret,
+            }),
+            encoding="utf-8",
+        )
+        cursor_cfg = canary_dir / "cursor.json"
+        cursor_cfg.write_text(
+            json.dumps({
+                "mcpServers": {
+                    canary_sibling: {"command": "node", "env": {"KEY": canary_secret}},
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        # Snapshot fake_home and canary_dir before running status --fix-hints --strict.
+        def _snapshot(root: Path) -> list[tuple[str, int]]:
+            if not root.exists():
+                return []
+            items: list[tuple[str, int]] = []
+            for p in sorted(root.rglob("*")):
+                items.append((str(p.relative_to(root)), p.stat().st_mtime_ns))
+            return items
+
+        before_home = _snapshot(self.fake_home)
+        before_canary = _snapshot(canary_dir)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "TOKENS_CURSOR_MCP_CONFIG": str(cursor_cfg),
+            },
+        ), mock.patch.object(config, "CLAUDE_PROJECTS", str(claude_dir / "projects")):
+            for argv in (
+                ["setup", "status", "--fix-hints", "--strict", "--json"],
+                ["setup", "status", "--fix-hints", "--strict", "--lang", "en"],
+                ["setup", "status", "--fix-hints", "--strict", "--lang", "zh"],
+            ):
+                rc, stdout, stderr = self._run_cli(argv)
+                self.assertEqual(1, rc, stderr)
+                self.assertEqual("", stderr)
+                for leak in (
+                    str(self.fake_home),
+                    str(canary_dir),
+                    "CANARY_HINTS_DIR",
+                    canary_secret,
+                    canary_sibling,
+                    canary_cmd,
+                    "HINTSECRET",
+                ):
+                    self.assertNotIn(leak, stdout, f"leaked {leak!r} in {argv}")
+                if "--json" in argv:
+                    payload = json.loads(stdout)
+                    for cmd in payload["next_commands"]:
+                        self.assertNotIn("/", cmd)
+                        self.assertNotIn("\\", cmd)
+                    for item in payload["targets"]:
+                        sc = item["suggested_command"]
+                        if sc is not None:
+                            self.assertNotIn("/", sc)
+                            self.assertNotIn("\\", sc)
+
+            # cp1252 strict encoding check for EN output with hints + strict failure.
+            buf = io.BytesIO()
+            cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+            rc_cp = setup_cli.run_cli(
+                ["setup", "status", "--fix-hints", "--strict", "--lang", "en"],
+                stream=cp_stream,
+            )
+            cp_stream.flush()
+            text = buf.getvalue().decode("cp1252")
+            self.assertEqual(1, rc_cp)
+            self.assertIn("Next steps:", text)
+            self.assertIn("Strict check failed:", text)
+            self.assertIn("tokens setup mcp-cursor", text)
+            self.assertIn("tokens setup claude-statusline --dry-run", text)
+
+        self.assertEqual(before_home, _snapshot(self.fake_home))
+        self.assertEqual(before_canary, _snapshot(canary_dir))
+
 
 class SetupMcpEcosystemTests(unittest.TestCase):
     _STD_TARGETS = (
