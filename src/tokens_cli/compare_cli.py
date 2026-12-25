@@ -15,9 +15,12 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+import csv
 from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal
+import io
 import json
+import re
 import sys
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -32,9 +35,27 @@ PERIOD_DAYS = {
     "week": 7,
     "month": 30,
 }
-VALID_FORMATS = ("term", "md", "json")
-VALID_SORTS = ("cost", "delta", "name")
+VALID_BYS = ("model", "tool")
+VALID_FORMATS = ("table", "term", "json", "markdown", "md", "csv")
+VALID_MODEL_SORTS = ("cost", "delta", "name")
+VALID_TOOL_SORTS = ("cost", "tokens", "calls", "rate", "name")
+VALID_SORTS = ("cost", "delta", "tokens", "calls", "rate", "name")
 MAX_TOP = 50
+
+_FORMAT_ALIASES = {
+    "term": "table",
+    "table": "table",
+    "md": "markdown",
+    "markdown": "markdown",
+    "json": "json",
+    "csv": "csv",
+}
+
+# Spreadsheet formula injection guard (mirrors export_cli.csv_cell plus
+# raw leading tab/CR protection).
+_CSV_FORMULA_RE = re.compile(
+    r"^[ \t\r\n\x00-\x1f\x7f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]*[=+\-@]"
+)
 
 # Curated benchmark basket spanning Anthropic, OpenAI, Google, and DeepSeek
 # (flagship + budget). Every name is checked against the active rate table at
@@ -57,7 +78,7 @@ PART_NAMES = ("input", "output", "cache_read", "cache_write", "reasoning")
 _MILLION = Decimal(1_000_000)
 
 _VALUE_FLAGS = frozenset({
-    "--period", "--models", "--source", "--format", "--sort", "--top", "--lang", "--timezone",
+    "--by", "--period", "--models", "--source", "--format", "--sort", "--top", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -65,16 +86,24 @@ _TEXT = {
         "prefix": "error: ",
         "title": "Model cost simulation ({period})",
         "title_demo": "Model cost simulation ({period}, demo)",
+        "title_tool": "Tool comparison ({period})",
+        "title_tool_demo": "Tool comparison ({period}, demo)",
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "source_line": "Sources:  {sources}",
         "sort_line": "Sort:     {sort}",
         "top_line": "Limit:    top {top}",
+        "best_value_line": "Best:     {tool} (lowest $/1M priced tokens)",
         "sort_cost": "cost",
         "sort_delta": "delta",
+        "sort_tokens": "tokens",
+        "sort_calls": "calls",
+        "sort_rate": "rate ($/1M)",
         "sort_name": "name",
         "best_tag": " [best]",
         "best_md_tag": " (best)",
+        "best_value_tag": " [best value]",
+        "best_value_md_tag": " (best value)",
         "workload_line": (
             "Workload: {inp} in / {out} out / {cr} cache_read / "
             "{cw} cache_write / {rs} reasoning ({reqs} req)"
@@ -88,9 +117,22 @@ _TEXT = {
         "col_delta": "Delta",
         "col_change": "Change",
         "col_coverage": "Coverage",
+        "col_tool": "Tool",
+        "col_calls": "Calls",
+        "col_tokens": "Tokens",
+        "col_cache_hit": "Cache Hit",
+        "col_cost": "Cost",
+        "col_per_1m": "$/1M",
+        "col_per_call": "$/Call",
+        "col_top_model": "Top Model",
+        "col_status": "Status",
         "cov_full": "full",
         "cov_partial": "partial ({parts})",
         "cov_unknown": "unknown",
+        "tool_status_full": "full",
+        "tool_status_partial": "partial ({priced}/{calls})",
+        "tool_status_unpriced": "unpriced",
+        "tool_cost_unpriced": "unpriced",
         "part_input": "input",
         "part_output": "output",
         "part_cache_read": "cache_read",
@@ -107,16 +149,29 @@ _TEXT = {
             "Synthetic demo workload only; no local AI CLI logs were read. "
             "Partial rows omit missing rate buckets instead of assuming $0."
         ),
+        "footnote_tool": (
+            "Estimated with official USD/1M reference rates (plus local catalog cache). "
+            "Effective $/1M and $/Call are calculated strictly over priced records; unpriced records are never treated as $0."
+        ),
+        "footnote_tool_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Effective $/1M and $/Call are calculated strictly over priced records."
+        ),
         "help_desc": (
-            "Replay your exact token & cache workload across candidate models "
+            "Compare candidate model costs on your workload, or compare tools side by side, "
             "using offline official reference rates."
         ),
+        "help_by": "comparison mode: model (default, what-if cost simulation) or tool (side-by-side by source tool)",
         "help_period": "workload window: day (1d), week (7d, default), month (30d), or all",
         "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
         "help_source": "limit workload to a tool source (repeatable)",
-        "help_format": "output format: term (default), md, or json",
-        "help_sort": "sort candidate models by: cost (default, cheapest first), delta (largest savings first), or name (alphabetical)",
-        "help_top": "limit output to the first N ranked candidate models (1-50)",
+        "help_format": "output format: table (default, alias: term), json, markdown (alias: md), or csv",
+        "help_json": "shortcut for --format json (conflicts with any other --format)",
+        "help_sort": (
+            "sort order; --by model: cost (default, cheapest first), delta, name; "
+            "--by tool: cost (default, highest spend first), tokens, calls, rate (lowest $/1M first), name"
+        ),
+        "help_top": "limit output to the first N ranked rows (1-50)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -124,13 +179,18 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --by tool --demo --sort rate\n"
+            "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
-            "  tokens compare --period month --format md\n"
-            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
+            "  tokens compare --period month --format markdown\n"
+            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --json"
         ),
+        "err_invalid_by": "invalid value for --by: {value}; choose from model, tool",
         "err_invalid_period": "invalid value for --period: {value}; choose from day, week, month, all",
-        "err_invalid_format": "invalid value for --format: {value}; choose from term, md, json",
-        "err_invalid_sort": "invalid value for --sort: {value}; choose from cost, delta, name",
+        "err_invalid_format": "invalid value for --format: {value}; choose from table, json, markdown, csv (aliases: term, md)",
+        "err_invalid_sort": "invalid value for --sort: {value}; choose from cost, delta, tokens, calls, rate, name",
+        "err_sort_for_by": "invalid value for --sort with --by {by}: {value}; choose from {choices}",
+        "err_json_format_conflict": "--json cannot be combined with --format {value}; use --format json or omit --format",
         "err_invalid_top": "invalid value for --top: {value}; expected an integer from 1 to 50",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
@@ -144,16 +204,24 @@ _TEXT = {
         "prefix": "参数错误：",
         "title": "模型成本模拟（{period}）",
         "title_demo": "模型成本模拟（{period}，演示数据）",
+        "title_tool": "工具横向对比（{period}）",
+        "title_tool_demo": "工具横向对比（{period}，演示数据）",
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "source_line": "来源：{sources}",
         "sort_line": "排序：{sort}",
         "top_line": "数量：前 {top}",
+        "best_value_line": "性价比最优：{tool}（已定价 token 的 $/百万 最低）",
         "sort_cost": "成本",
         "sort_delta": "差额",
+        "sort_tokens": "Token",
+        "sort_calls": "请求数",
+        "sort_rate": "单价（$/百万）",
         "sort_name": "名称",
         "best_tag": " [最优]",
         "best_md_tag": "（最优）",
+        "best_value_tag": " [性价比最优]",
+        "best_value_md_tag": "（性价比最优）",
         "workload_line": (
             "负载：{inp} 输入 / {out} 输出 / {cr} 缓存读 / "
             "{cw} 缓存写 / {rs} 推理（{reqs} 次请求）"
@@ -167,9 +235,22 @@ _TEXT = {
         "col_delta": "差额",
         "col_change": "幅度",
         "col_coverage": "覆盖度",
+        "col_tool": "工具",
+        "col_calls": "请求数",
+        "col_tokens": "Token",
+        "col_cache_hit": "缓存命中率",
+        "col_cost": "费用",
+        "col_per_1m": "$/百万",
+        "col_per_call": "单次费用",
+        "col_top_model": "主要模型",
+        "col_status": "状态",
         "cov_full": "完整",
         "cov_partial": "部分估算（{parts}）",
         "cov_unknown": "未收录",
+        "tool_status_full": "完整",
+        "tool_status_partial": "部分定价（{priced}/{calls}）",
+        "tool_status_unpriced": "待定价",
+        "tool_cost_unpriced": "待定价",
         "part_input": "输入",
         "part_output": "输出",
         "part_cache_read": "缓存读",
@@ -186,13 +267,26 @@ _TEXT = {
             "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
             "标记为“部分估算”的模型缺少对应费率项，不会按 $0 伪造。"
         ),
-        "help_desc": "使用本地官方参考价，把你的真实 token 与缓存负载离线回放到不同模型进行成本模拟。",
+        "footnote_tool": (
+            "基于官方 USD/百万 token 参考价（及本地缓存价目表）估算。"
+            "有效 $/百万 与单次费用仅按已定价记录计算，未定价记录绝不按 $0 伪造。"
+        ),
+        "footnote_tool_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "有效 $/百万 与单次费用仅按已定价记录计算。"
+        ),
+        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本或横向对比各来源工具的用量与费用。",
+        "help_by": "对比维度：model（默认，模型成本模拟）或 tool（按来源工具横向对比）",
         "help_period": "统计周期：day（1天）、week（7天，默认）、month（30天）或 all（全部）",
         "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
         "help_source": "仅统计指定工具来源（可重复）",
-        "help_format": "输出格式：term（默认）、md 或 json",
-        "help_sort": "候选模型排序方式：cost（默认，模拟花费最低优先）、delta（相对实际节省最多优先）或 name（按模型名字母顺序）",
-        "help_top": "仅显示排序后的前 N 个候选模型（1-50）",
+        "help_format": "输出格式：table（默认，别名 term）、json、markdown（别名 md）或 csv",
+        "help_json": "--format json 的快捷参数（不可与非 json 的 --format 同时使用）",
+        "help_sort": (
+            "排序方式；--by model：cost（默认，模拟花费最低优先）、delta、name；"
+            "--by tool：cost（默认，花费最高优先）、tokens、calls、rate（$/百万 最低优先）、name"
+        ),
+        "help_top": "仅显示排序后的前 N 行（1-50）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -200,13 +294,18 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --by tool --demo --sort rate\n"
+            "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
-            "  tokens compare --period month --format md\n"
-            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --format json"
+            "  tokens compare --period month --format markdown\n"
+            "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --json"
         ),
+        "err_invalid_by": "--by 的值 {value} 无效；可选值：model、tool",
         "err_invalid_period": "--period 的值 {value} 无效；可选值：day、week、month、all",
-        "err_invalid_format": "--format 的值 {value} 无效；可选值：term、md、json",
-        "err_invalid_sort": "--sort 的值 {value} 无效；可选值：cost、delta、name",
+        "err_invalid_format": "--format 的值 {value} 无效；可选值：table、json、markdown、csv（别名：term、md）",
+        "err_invalid_sort": "--sort 的值 {value} 无效；可选值：cost、delta、tokens、calls、rate、name",
+        "err_sort_for_by": "--by {by} 下 --sort 的值 {value} 无效；可选值：{choices}",
+        "err_json_format_conflict": "--json 不能与 --format {value} 同时使用；请使用 --format json 或省略 --format",
         "err_invalid_top": "--top 的值 {value} 无效；应为 1 到 50 之间的整数",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
@@ -530,49 +629,44 @@ def _demo_records(today: date, tz_obj: tzinfo) -> List[Dict[str, Any]]:
     ]
 
 
-def build_compare(
+def _source_label(source: str) -> str:
+    from . import sources as source_registry
+
+    entry = source_registry.BY_NAME.get(source)
+    return entry.label if entry is not None else (source or "unknown")
+
+
+def _extract_replay_parts(record: Dict[str, Any], readers_mod: Any) -> Tuple[List[int], int]:
+    b_parts, uncertain = readers_mod.billing_view(record)
+    if not uncertain:
+        replay_parts = list(b_parts)
+    else:
+        replay_parts = [
+            _safe_int(record.get("input")),
+            _safe_int(record.get("output")),
+            _safe_int(record.get("cache_read")),
+            _safe_int(record.get("cache_write")),
+            _reasoning_tokens(record),
+        ]
+    rec_total = _safe_int(record.get("total"))
+    if rec_total == 0 and any(replay_parts):
+        rec_total = sum(replay_parts)
+    return replay_parts, rec_total
+
+
+def _filter_window_records(
     records: Sequence[Dict[str, Any]],
     *,
-    period: str = "week",
-    models: Optional[Sequence[str]] = None,
-    sources: Optional[Sequence[str]] = None,
-    sort: str = "cost",
-    top: Optional[int] = None,
-    demo: bool = False,
-    today: Optional[date] = None,
-    tz_name: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Build the structured offline model cost simulation payload."""
-    from . import outcomes, pricing_catalog, pricing_overrides, readers
-
-    if sort not in VALID_SORTS:
-        raise ValueError(f"invalid sort: {sort!r}")
-    if top is not None and (isinstance(top, bool) or not isinstance(top, int) or top < 1 or top > MAX_TOP):
-        raise ValueError(f"invalid top: {top!r}")
-
-    tz_obj, tz_label = _resolve_tz(tz_name)
-    since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
-    allowed_sources = set(sources) if sources else None
-
+    allowed_sources: Optional[set],
+    since: Optional[str],
+    until: Optional[str],
+    tz_obj: tzinfo,
+) -> Tuple[List[Tuple[Dict[str, Any], str, str]], Optional[str], Optional[str]]:
     min_guard = (date.fromisoformat(since) - timedelta(days=1)).isoformat() if since else None
     max_guard = (date.fromisoformat(until) + timedelta(days=1)).isoformat() if until else None
-
-    rates_table = outcomes._reference_rates()
-    builtin_rates = outcomes._builtin_reference_rates()
-    builtin_entries = pricing_catalog.builtin_reference_entries()
-    catalog = pricing_catalog.load_catalog()
-    override_rates = pricing_overrides.to_decimal_rates()
-
-    parts_acc = [0, 0, 0, 0, 0]
-    total_tokens = 0
-    requests = 0
-    actual_cost_dec = Decimal(0)
-    actual_priced_requests = 0
-    actual_priced_tokens = 0
-    actual_unpriced_tokens = 0
-    actual_models_seen = set()
     min_day: Optional[str] = None
     max_day: Optional[str] = None
+    matched: List[Tuple[Dict[str, Any], str, str]] = []
 
     for record in records:
         if not isinstance(record, dict):
@@ -602,30 +696,329 @@ def build_compare(
             min_day = rec_day
         if max_day is None or rec_day > max_day:
             max_day = rec_day
+        matched.append((record, source, rec_day))
 
+    return matched, min_day, max_day
+
+
+def _cache_hit_rate(inp: int, cache_read: int, cache_write: int) -> Optional[float]:
+    denom = inp + cache_read + cache_write
+    if denom <= 0:
+        return None
+    return round(float(Decimal(cache_read) / Decimal(denom)), 6)
+
+
+def _compute_period_bounds(
+    since: Optional[str],
+    until: Optional[str],
+    days: Optional[int],
+    min_day: Optional[str],
+    max_day: Optional[str],
+    anchor: date,
+) -> Tuple[str, str, int]:
+    period_start = since if since is not None else (min_day or anchor.isoformat())
+    period_end = until if until is not None else (max_day or anchor.isoformat())
+    if days is None and min_day and max_day:
+        computed_days = (date.fromisoformat(max_day) - date.fromisoformat(min_day)).days + 1
+    else:
+        computed_days = days if days is not None else 0
+    return period_start, period_end, computed_days
+
+
+def _build_tool_rows(
+    matched: Sequence[Tuple[Dict[str, Any], str, str]],
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    outcomes_mod: Any,
+    readers_mod: Any,
+) -> Tuple[List[Dict[str, Any]], List[int], int, int, Decimal, int, int, int, set]:
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    actual_cost_dec = Decimal(0)
+    actual_priced_requests = 0
+    actual_priced_tokens = 0
+    actual_unpriced_tokens = 0
+    actual_models_seen = set()
+
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for record, source, _rec_day in matched:
         requests += 1
         rec_model = str(record.get("model") or "unknown")
         actual_models_seen.add(rec_model)
 
-        # Replay exact billing vector when conserved; otherwise fall back to
-        # non-negative integer token fields so minimal synthetic records still simulate.
-        b_parts, uncertain = readers.billing_view(record)
-        if not uncertain:
-            replay_parts = b_parts
-        else:
-            replay_parts = [
-                _safe_int(record.get("input")),
-                _safe_int(record.get("output")),
-                _safe_int(record.get("cache_read")),
-                _safe_int(record.get("cache_write")),
-                _reasoning_tokens(record),
-            ]
+        replay_parts, rec_total = _extract_replay_parts(record, readers_mod)
         for idx in range(5):
             parts_acc[idx] += replay_parts[idx]
+        total_tokens += rec_total
 
-        rec_total = _safe_int(record.get("total"))
-        if rec_total == 0 and any(replay_parts):
-            rec_total = sum(replay_parts)
+        bucket = buckets.get(source)
+        if bucket is None:
+            bucket = {
+                "source": source,
+                "calls": 0,
+                "priced_calls": 0,
+                "unpriced_calls": 0,
+                "parts": [0, 0, 0, 0, 0],
+                "total_tokens": 0,
+                "priced_tokens": 0,
+                "unpriced_tokens": 0,
+                "cost_dec": Decimal(0),
+                "model_tokens": {},
+                "model_calls": {},
+            }
+            buckets[source] = bucket
+
+        bucket["calls"] += 1
+        for idx in range(5):
+            bucket["parts"][idx] += replay_parts[idx]
+        bucket["total_tokens"] += rec_total
+        bucket["model_tokens"][rec_model] = bucket["model_tokens"].get(rec_model, 0) + rec_total
+        bucket["model_calls"][rec_model] = bucket["model_calls"].get(rec_model, 0) + 1
+
+        priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
+        if priced_parts is not None and resolved_rates is not None:
+            actual_priced_requests += 1
+            actual_priced_tokens += rec_total
+            rec_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            actual_cost_dec += rec_cost
+            bucket["priced_calls"] += 1
+            bucket["priced_tokens"] += rec_total
+            bucket["cost_dec"] += rec_cost
+        else:
+            actual_unpriced_tokens += rec_total
+            bucket["unpriced_calls"] += 1
+            bucket["unpriced_tokens"] += rec_total
+
+    tool_rows: List[Dict[str, Any]] = []
+    for source, b in buckets.items():
+        inp, out, cr, cw, rs = b["parts"]
+        calls = b["calls"]
+        priced_calls = b["priced_calls"]
+        unpriced_calls = b["unpriced_calls"]
+        priced_tokens = b["priced_tokens"]
+        unpriced_tokens = b["unpriced_tokens"]
+        b_total = b["total_tokens"]
+        cost_dec: Decimal = b["cost_dec"]
+
+        if calls == 0:
+            pricing_status = "empty"
+        elif priced_calls == 0:
+            pricing_status = "unpriced"
+        elif unpriced_calls == 0:
+            pricing_status = "full"
+        else:
+            pricing_status = "partial"
+
+        if priced_calls > 0:
+            cost_usd: Optional[float] = round(float(cost_dec), 6)
+            cost_per_call: Optional[float] = round(float(cost_dec / Decimal(priced_calls)), 6)
+            cost_per_1m: Optional[float] = (
+                round(float(cost_dec * _MILLION / Decimal(priced_tokens)), 6)
+                if priced_tokens > 0
+                else None
+            )
+        else:
+            cost_usd = None
+            cost_per_call = None
+            cost_per_1m = None
+
+        tokens_per_call: Optional[float] = (
+            round(float(Decimal(b_total) / Decimal(calls)), 1) if calls > 0 else None
+        )
+
+        top_model: Optional[str] = None
+        if b["model_tokens"]:
+            top_model = min(
+                b["model_tokens"].keys(),
+                key=lambda m: (-b["model_tokens"][m], -b["model_calls"][m], m),
+            )
+
+        tool_rows.append({
+            "source": source,
+            "label": _source_label(source),
+            "calls": calls,
+            "priced_calls": priced_calls,
+            "unpriced_calls": unpriced_calls,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "reasoning_tokens": rs,
+            "total_tokens": b_total,
+            "priced_tokens": priced_tokens,
+            "unpriced_tokens": unpriced_tokens,
+            "cache_hit_rate": _cache_hit_rate(inp, cr, cw),
+            "pricing_status": pricing_status,
+            "cost_usd": cost_usd,
+            "cost_per_1m_tokens": cost_per_1m,
+            "cost_per_call": cost_per_call,
+            "tokens_per_call": tokens_per_call,
+            "top_model": top_model,
+        })
+
+    return (
+        tool_rows,
+        parts_acc,
+        total_tokens,
+        requests,
+        actual_cost_dec,
+        actual_priced_requests,
+        actual_priced_tokens,
+        actual_unpriced_tokens,
+        actual_models_seen,
+    )
+
+
+def build_compare(
+    records: Sequence[Dict[str, Any]],
+    *,
+    by: str = "model",
+    period: str = "week",
+    models: Optional[Sequence[str]] = None,
+    sources: Optional[Sequence[str]] = None,
+    sort: str = "cost",
+    top: Optional[int] = None,
+    demo: bool = False,
+    today: Optional[date] = None,
+    tz_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the structured offline model simulation or tool comparison payload."""
+    from . import outcomes, pricing_catalog, pricing_overrides, readers
+
+    if by not in VALID_BYS:
+        raise ValueError(f"invalid by: {by!r}")
+    valid_sorts = VALID_MODEL_SORTS if by == "model" else VALID_TOOL_SORTS
+    if sort not in valid_sorts:
+        raise ValueError(f"invalid sort: {sort!r}")
+    if top is not None and (isinstance(top, bool) or not isinstance(top, int) or top < 1 or top > MAX_TOP):
+        raise ValueError(f"invalid top: {top!r}")
+
+    tz_obj, tz_label = _resolve_tz(tz_name)
+    since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
+    allowed_sources = set(sources) if sources else None
+
+    rates_table = outcomes._reference_rates()
+    matched, min_day, max_day = _filter_window_records(
+        records, allowed_sources=allowed_sources, since=since, until=until, tz_obj=tz_obj,
+    )
+    period_start, period_end, computed_days = _compute_period_bounds(
+        since, until, days, min_day, max_day, anchor,
+    )
+
+    if by == "tool":
+        (
+            tool_rows,
+            parts_acc,
+            total_tokens,
+            requests,
+            actual_cost_dec,
+            actual_priced_requests,
+            actual_priced_tokens,
+            actual_unpriced_tokens,
+            actual_models_seen,
+        ) = _build_tool_rows(matched, rates_table, outcomes, readers)
+
+        if actual_priced_requests > 0:
+            actual_cost_json: Optional[float] = round(float(actual_cost_dec), 6)
+        elif requests == 0:
+            actual_cost_json = 0.0
+        else:
+            actual_cost_json = None
+
+        # Only annotate best_value_tool when at least 2 tools have priced unit cost.
+        priced_tools = [r for r in tool_rows if r["cost_per_1m_tokens"] is not None]
+        best_value_tool: Optional[str] = None
+        if len(priced_tools) >= 2:
+            best_row = min(
+                priced_tools,
+                key=lambda r: (
+                    r["cost_per_1m_tokens"],
+                    0 if r["pricing_status"] == "full" else 1,
+                    r["source"],
+                ),
+            )
+            best_value_tool = best_row["source"]
+
+        if sort == "tokens":
+            tool_rows.sort(key=lambda r: (-r["total_tokens"], -r["calls"], r["source"]))
+        elif sort == "calls":
+            tool_rows.sort(key=lambda r: (-r["calls"], -r["total_tokens"], r["source"]))
+        elif sort == "rate":
+            tool_rows.sort(key=lambda r: (
+                0 if r["cost_per_1m_tokens"] is not None else 1,
+                r["cost_per_1m_tokens"] if r["cost_per_1m_tokens"] is not None else float("inf"),
+                0 if r["pricing_status"] == "full" else 1,
+                r["source"],
+            ))
+        elif sort == "name":
+            tool_rows.sort(key=lambda r: (r["label"].lower(), r["source"]))
+        else:
+            # Default for --by tool: highest spend first, unpriced last.
+            tool_rows.sort(key=lambda r: (
+                0 if r["cost_usd"] is not None else 1,
+                -(r["cost_usd"] if r["cost_usd"] is not None else 0.0),
+                -r["total_tokens"],
+                r["source"],
+            ))
+
+        if top is not None:
+            tool_rows = tool_rows[:top]
+
+        return {
+            "schema": COMPARE_SCHEMA,
+            "by": "tool",
+            "period": period,
+            "period_start": period_start,
+            "period_end": period_end,
+            "days": computed_days,
+            "timezone": tz_label,
+            "demo": bool(demo),
+            "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+            "workload": {
+                "input_tokens": parts_acc[0],
+                "output_tokens": parts_acc[1],
+                "cache_read_tokens": parts_acc[2],
+                "cache_write_tokens": parts_acc[3],
+                "reasoning_tokens": parts_acc[4],
+                "total_tokens": total_tokens,
+                "requests": requests,
+                "actual_cost_usd": actual_cost_json,
+                "actual_priced_tokens": actual_priced_tokens,
+                "actual_unpriced_tokens": actual_unpriced_tokens,
+                "actual_models": sorted(actual_models_seen),
+            },
+            "tools": tool_rows,
+            "best_value_tool": best_value_tool,
+            "sort": sort,
+            "top": top,
+        }
+
+    builtin_rates = outcomes._builtin_reference_rates()
+    builtin_entries = pricing_catalog.builtin_reference_entries()
+    catalog = pricing_catalog.load_catalog()
+    override_rates = pricing_overrides.to_decimal_rates()
+
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    actual_cost_dec = Decimal(0)
+    actual_priced_requests = 0
+    actual_priced_tokens = 0
+    actual_unpriced_tokens = 0
+    actual_models_seen = set()
+
+    for record, _source, _rec_day in matched:
+        requests += 1
+        rec_model = str(record.get("model") or "unknown")
+        actual_models_seen.add(rec_model)
+
+        replay_parts, rec_total = _extract_replay_parts(record, readers)
+        for idx in range(5):
+            parts_acc[idx] += replay_parts[idx]
         total_tokens += rec_total
 
         priced_parts, resolved_rates = outcomes._model_rates(record, rates_table)
@@ -643,7 +1036,7 @@ def build_compare(
 
     if actual_priced_requests > 0:
         actual_cost_opt: Optional[Decimal] = actual_cost_dec
-        actual_cost_json: Optional[float] = round(float(actual_cost_dec), 6)
+        actual_cost_json = round(float(actual_cost_dec), 6)
     elif requests == 0:
         actual_cost_opt = Decimal(0)
         actual_cost_json = 0.0
@@ -704,15 +1097,9 @@ def build_compare(
     if top is not None:
         model_rows = model_rows[:top]
 
-    period_start = since if since is not None else (min_day or anchor.isoformat())
-    period_end = until if until is not None else (max_day or anchor.isoformat())
-    if days is None and min_day and max_day:
-        computed_days = (date.fromisoformat(max_day) - date.fromisoformat(min_day)).days + 1
-    else:
-        computed_days = days if days is not None else 0
-
     return {
         "schema": COMPARE_SCHEMA,
+        "by": "model",
         "period": period,
         "period_start": period_start,
         "period_end": period_end,
@@ -823,9 +1210,53 @@ def _fmt_vs_actual(row: Dict[str, Any], dash: str) -> str:
     return base
 
 
+def _fmt_hit_rate(rate: Optional[float], dash: str) -> str:
+    if rate is None:
+        return dash
+    return f"{rate * 100:.1f}%"
+
+
+def _fmt_unit_usd(value: Optional[float], dash: str) -> str:
+    if value is None:
+        return dash
+    if value < 0.01 and value > 0:
+        return f"${value:,.4f}"
+    return f"${value:,.2f}"
+
+
+def _fmt_tool_status(row: Dict[str, Any], lang: str) -> str:
+    status = row["pricing_status"]
+    if status == "full":
+        return _t(lang, "tool_status_full")
+    if status == "partial":
+        return _t(lang, "tool_status_partial", priced=_fmt_int(row["priced_calls"]), calls=_fmt_int(row["calls"]))
+    return _t(lang, "tool_status_unpriced")
+
+
+def _csv_text_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "")
+    if text and (text[0] in ("\t", "\r") or _CSV_FORMULA_RE.match(text)):
+        return "'" + text
+    return text
+
+
+def _csv_num_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
+    is_tool = report.get("by") == "tool"
     period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
-    title_key = "title_demo" if report.get("demo") else "title"
+    if is_tool:
+        title_key = "title_tool_demo" if report.get("demo") else "title_tool"
+    else:
+        title_key = "title_demo" if report.get("demo") else "title"
     lines = [_t(lang, title_key, period=period_label)]
     if report["period"] == "all":
         lines.append(_t(lang, "window_line_all", since=report["period_start"], until=report["period_end"]))
@@ -840,6 +1271,10 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     top_limit = report.get("top")
     if isinstance(top_limit, int) and not isinstance(top_limit, bool):
         lines.append(_t(lang, "top_line", top=top_limit))
+    if is_tool and report.get("best_value_tool"):
+        best_src = report["best_value_tool"]
+        best_label = _clean_label(_source_label(best_src))
+        lines.append(_t(lang, "best_value_line", tool=best_label))
     w = report["workload"]
     lines.append(_t(
         lang, "workload_line",
@@ -856,13 +1291,62 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
 
 
 def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
-    """Render an aligned bilingual terminal cost comparison table."""
+    """Render an aligned bilingual terminal model or tool comparison table."""
     lang = "zh" if lang == "zh" else "en"
     dash = _t(lang, "dash")
     lines = _header_lines(report, lang)
     w = report["workload"]
     if w["requests"] == 0:
         lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    if report.get("by") == "tool":
+        best_src = report.get("best_value_tool")
+        tool_table: List[Tuple[str, str, str, str, str, str, str, str, str]] = []
+        for row in report["tools"]:
+            is_best = bool(best_src and row["source"] == best_src)
+            label_s = _clean_label(row["label"])
+            calls_s = _fmt_int(row["calls"])
+            toks_s = _fmt_int(row["total_tokens"])
+            hit_s = _fmt_hit_rate(row["cache_hit_rate"], dash)
+            cost_s = _fmt_usd(row["cost_usd"]) if row["cost_usd"] is not None else _t(lang, "tool_cost_unpriced")
+            per_1m_s = _fmt_unit_usd(row["cost_per_1m_tokens"], dash)
+            per_call_s = _fmt_unit_usd(row["cost_per_call"], dash)
+            top_m_s = _clean_label(row["top_model"]) if row.get("top_model") else dash
+            status_s = _fmt_tool_status(row, lang) + (_t(lang, "best_value_tag") if is_best else "")
+            tool_table.append((label_s, calls_s, toks_s, hit_s, cost_s, per_1m_s, per_call_s, top_m_s, status_s))
+
+        headers = (
+            _t(lang, "col_tool"),
+            _t(lang, "col_calls"),
+            _t(lang, "col_tokens"),
+            _t(lang, "col_cache_hit"),
+            _t(lang, "col_cost"),
+            _t(lang, "col_per_1m"),
+            _t(lang, "col_per_call"),
+            _t(lang, "col_top_model"),
+            _t(lang, "col_status"),
+        )
+        widths = [
+            max([_display_width(headers[i])] + [_display_width(r[i]) for r in tool_table])
+            for i in range(9)
+        ]
+        lines.append("")
+        lines.append(
+            f"  {_pad(headers[0], widths[0])}  {_rpad(headers[1], widths[1])}  "
+            f"{_rpad(headers[2], widths[2])}  {_rpad(headers[3], widths[3])}  "
+            f"{_rpad(headers[4], widths[4])}  {_rpad(headers[5], widths[5])}  "
+            f"{_rpad(headers[6], widths[6])}  {_pad(headers[7], widths[7])}  {headers[8]}"
+        )
+        for r in tool_table:
+            lines.append(
+                f"  {_pad(r[0], widths[0])}  {_rpad(r[1], widths[1])}  "
+                f"{_rpad(r[2], widths[2])}  {_rpad(r[3], widths[3])}  "
+                f"{_rpad(r[4], widths[4])}  {_rpad(r[5], widths[5])}  "
+                f"{_rpad(r[6], widths[6])}  {_pad(r[7], widths[7])}  {r[8]}"
+            )
+        footnote_key = "footnote_tool_demo" if report.get("demo") else "footnote_tool"
+        lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
 
     cheapest_complete = report.get("cheapest_complete")
@@ -910,11 +1394,44 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
     lines = [f"## {header[0]}", ""]
     for meta in header[1:]:
         cleaned_meta = ": ".join(part.strip() for part in meta.split(":", 1)) if ":" in meta else meta
-        lines.append(f"- {cleaned_meta}")
+        lines.append(f"- {_md_cell(cleaned_meta)}")
     lines.append("")
 
     if report["workload"]["requests"] == 0:
         lines.append(_t(lang, "empty"))
+        return "\n".join(lines)
+
+    if report.get("by") == "tool":
+        lines.extend([
+            (
+                f"| {_t(lang, 'col_tool')} | {_t(lang, 'col_calls')} | "
+                f"{_t(lang, 'col_tokens')} | {_t(lang, 'col_cache_hit')} | "
+                f"{_t(lang, 'col_cost')} | {_t(lang, 'col_per_1m')} | "
+                f"{_t(lang, 'col_per_call')} | {_t(lang, 'col_top_model')} | "
+                f"{_t(lang, 'col_status')} |"
+            ),
+            "|---|---:|---:|---:|---:|---:|---:|---|---|",
+        ])
+        best_src = report.get("best_value_tool")
+        for row in report["tools"]:
+            is_best = bool(best_src and row["source"] == best_src)
+            raw_label = _md_cell(row["label"])
+            label_s = f"**{raw_label}**" if is_best else raw_label
+            calls_s = _fmt_int(row["calls"])
+            toks_s = _fmt_int(row["total_tokens"])
+            hit_s = _fmt_hit_rate(row["cache_hit_rate"], dash)
+            cost_s = _fmt_usd(row["cost_usd"]) if row["cost_usd"] is not None else _md_cell(_t(lang, "tool_cost_unpriced"))
+            per_1m_s = _fmt_unit_usd(row["cost_per_1m_tokens"], dash)
+            per_call_s = _fmt_unit_usd(row["cost_per_call"], dash)
+            top_m_s = f"`{_md_cell(row['top_model'])}`" if row.get("top_model") else dash
+            status_raw = _fmt_tool_status(row, lang) + (_t(lang, "best_value_md_tag") if is_best else "")
+            status_s = _md_cell(status_raw)
+            lines.append(
+                f"| {label_s} | {calls_s} | {toks_s} | {hit_s} | {cost_s} | "
+                f"{per_1m_s} | {per_call_s} | {top_m_s} | {status_s} |"
+            )
+        footnote_key = "footnote_tool_demo" if report.get("demo") else "footnote_tool"
+        lines.extend(["", f"> {_t(lang, footnote_key)}"])
         return "\n".join(lines)
 
     lines.extend([
@@ -944,6 +1461,67 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
     return "\n".join(lines)
 
 
+def format_csv(report: Dict[str, Any]) -> str:
+    """Render RFC 4180 CSV with formula-injection protection on text cells."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
+    if report.get("by") == "tool":
+        writer.writerow([
+            "source", "label", "calls", "priced_calls", "unpriced_calls",
+            "input_tokens", "output_tokens", "cache_read_tokens",
+            "cache_write_tokens", "reasoning_tokens", "total_tokens",
+            "priced_tokens", "unpriced_tokens", "cache_hit_rate",
+            "pricing_status", "cost_usd", "cost_per_1m_tokens",
+            "cost_per_call", "tokens_per_call", "top_model", "best_value",
+        ])
+        best_src = report.get("best_value_tool")
+        for row in report["tools"]:
+            writer.writerow([
+                _csv_text_cell(row["source"]),
+                _csv_text_cell(row["label"]),
+                _csv_num_cell(row["calls"]),
+                _csv_num_cell(row["priced_calls"]),
+                _csv_num_cell(row["unpriced_calls"]),
+                _csv_num_cell(row["input_tokens"]),
+                _csv_num_cell(row["output_tokens"]),
+                _csv_num_cell(row["cache_read_tokens"]),
+                _csv_num_cell(row["cache_write_tokens"]),
+                _csv_num_cell(row["reasoning_tokens"]),
+                _csv_num_cell(row["total_tokens"]),
+                _csv_num_cell(row["priced_tokens"]),
+                _csv_num_cell(row["unpriced_tokens"]),
+                _csv_num_cell(row["cache_hit_rate"]),
+                _csv_text_cell(row["pricing_status"]),
+                _csv_num_cell(row["cost_usd"]),
+                _csv_num_cell(row["cost_per_1m_tokens"]),
+                _csv_num_cell(row["cost_per_call"]),
+                _csv_num_cell(row["tokens_per_call"]),
+                _csv_text_cell(row["top_model"]),
+                _csv_num_cell(bool(best_src and row["source"] == best_src)),
+            ])
+    else:
+        writer.writerow([
+            "model", "vendor", "known", "rate_source", "complete",
+            "missing_parts", "simulated_cost_usd", "delta_usd",
+            "delta_pct", "cheapest_complete",
+        ])
+        cheapest = report.get("cheapest_complete")
+        for row in report["models"]:
+            writer.writerow([
+                _csv_text_cell(row["model"]),
+                _csv_text_cell(row["vendor"]),
+                _csv_num_cell(row["known"]),
+                _csv_text_cell(row["rate_source"]),
+                _csv_num_cell(row["complete"]),
+                _csv_text_cell(";".join(row["missing_parts"])),
+                _csv_num_cell(row["simulated_cost_usd"]),
+                _csv_num_cell(row["delta_usd"]),
+                _csv_num_cell(row["delta_pct"]),
+                _csv_num_cell(bool(cheapest and row["model"] == cheapest and row["known"] and row["complete"])),
+            ])
+    return buf.getvalue()
+
+
 def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tokens compare",
@@ -951,10 +1529,12 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=_t(lang, "help_examples"),
     )
+    parser.add_argument("--by", choices=VALID_BYS, default="model", help=_t(lang, "help_by"))
     parser.add_argument("--period", choices=VALID_PERIODS, default="week", help=_t(lang, "help_period"))
     parser.add_argument("--models", metavar="M1,M2,...", action="append", help=_t(lang, "help_models"))
     parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
-    parser.add_argument("--format", choices=VALID_FORMATS, default="term", help=_t(lang, "help_format"))
+    parser.add_argument("--format", choices=VALID_FORMATS, default="table", help=_t(lang, "help_format"))
+    parser.add_argument("--json", action="store_true", help=_t(lang, "help_json"))
     parser.add_argument("--sort", choices=VALID_SORTS, default="cost", help=_t(lang, "help_sort"))
     parser.add_argument("--top", metavar="N", help=_t(lang, "help_top"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
@@ -987,10 +1567,11 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         i += 1
 
     opts: Dict[str, Any] = {
+        "by": "model",
         "period": "week",
         "models": None,
         "sources": [],
-        "format": "term",
+        "format": "table",
         "sort": "cost",
         "top": None,
         "demo": False,
@@ -1000,6 +1581,8 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     }
     collected_models: List[str] = []
     saw_models = False
+    saw_json = False
+    format_raw: Optional[str] = None
 
     i = 0
     while i < len(tokens):
@@ -1010,6 +1593,10 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             continue
         if tok == "--no-cache":
             opts["no_cache"] = True
+            i += 1
+            continue
+        if tok == "--json":
+            saw_json = True
             i += 1
             continue
         if tok in _VALUE_FLAGS:
@@ -1023,14 +1610,18 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         else:
             return None, _fail(lang, "err_unrecognized", args=tok)
 
-        if flag == "--period":
+        if flag == "--by":
+            if value not in VALID_BYS:
+                return None, _fail(lang, "err_invalid_by", value=repr(value))
+            opts["by"] = value
+        elif flag == "--period":
             if value not in VALID_PERIODS:
                 return None, _fail(lang, "err_invalid_period", value=repr(value))
             opts["period"] = value
         elif flag == "--format":
             if value not in VALID_FORMATS:
                 return None, _fail(lang, "err_invalid_format", value=repr(value))
-            opts["format"] = value
+            format_raw = value
         elif flag == "--sort":
             if value not in VALID_SORTS:
                 return None, _fail(lang, "err_invalid_sort", value=repr(value))
@@ -1059,6 +1650,24 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             lang = value
         elif flag == "--timezone":
             opts["timezone"] = value
+
+    if saw_json:
+        if format_raw is not None and _FORMAT_ALIASES[format_raw] != "json":
+            return None, _fail(lang, "err_json_format_conflict", value=repr(format_raw))
+        opts["format"] = "json"
+    else:
+        opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
+
+    valid_sorts = VALID_MODEL_SORTS if opts["by"] == "model" else VALID_TOOL_SORTS
+    if opts["sort"] not in valid_sorts:
+        sep = "、" if lang == "zh" else ", "
+        return None, _fail(
+            lang,
+            "err_sort_for_by",
+            by=opts["by"],
+            value=repr(opts["sort"]),
+            choices=sep.join(valid_sorts),
+        )
 
     if saw_models:
         opts["models"] = _dedupe_keep_order(collected_models)
@@ -1108,6 +1717,7 @@ def run_cli(
 
     report = build_compare(
         records,
+        by=opts["by"],
         period=opts["period"],
         models=opts["models"],
         sources=source_filter,
@@ -1118,10 +1728,13 @@ def run_cli(
         tz_name=opts["timezone"],
     )
 
-    if opts["format"] == "json":
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    elif opts["format"] == "md":
+    fmt = opts["format"]
+    if fmt == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    elif fmt == "markdown":
         print(format_markdown(report, lang=opts["lang"]))
+    elif fmt == "csv":
+        sys.stdout.write(format_csv(report))
     else:
         print(format_terminal(report, lang=opts["lang"]))
     return 0
