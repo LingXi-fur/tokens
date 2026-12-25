@@ -11,7 +11,7 @@ from unittest import mock
 
 from tests import _hermetic  # noqa: F401
 from tests.test_diff_cli import _make_record, _sample_records
-from tokens_cli import audit_cli, config
+from tokens_cli import audit_cli, audit_core, config, diff_cli
 
 
 ANCHOR_TODAY = date(2026, 12, 23)
@@ -591,6 +591,430 @@ class AuditAccuracyAndPrivacyTests(unittest.TestCase):
         self.assertEqual(rc_err, 2)
         self.assertIn("tokens compare", raw_out.getvalue().decode("cp1252"))
         self.assertTrue(raw_err.getvalue().decode("cp1252").strip())
+
+
+def _base_diff(**overrides) -> dict:
+    payload = {
+        "schema": 1,
+        "anonymized": False,
+        "metrics": {
+            "requests": {"current": 40, "previous": 40},
+            "total_tokens": {"current": 2_000_000, "previous": 2_000_000},
+            "cost_usd": {"current": 10.0, "previous": 10.0},
+            "unpriced_tokens": {"current": 0, "previous": 0},
+            "cache_hit_rate": {"current": 0.72, "previous": 0.70},
+        },
+        "sources": [],
+        "models": [],
+        "projects": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+class AuditEfficiencyTests(unittest.TestCase):
+    """Comprehensive tests for audit_core.analyze_efficiency."""
+
+    def _assert_contract(self, result: dict) -> None:
+        raw = json.dumps(result, allow_nan=False)
+        self.assertIsInstance(raw, str)
+        self.assertEqual(1, result.get("schema"))
+        self.assertIn("score", result)
+        self.assertIn("grade", result)
+        self.assertIn("anonymized", result)
+        self.assertIsInstance(result.get("deductions"), list)
+        self.assertIsInstance(result.get("recommendations"), list)
+        self.assertIsInstance(result.get("summary"), dict)
+        sev_rank = {"high": 0, "medium": 1, "low": 2}
+        prev_key = None
+        ded_map = {}
+        for ded in result["deductions"]:
+            self.assertIsInstance(ded["code"], str)
+            self.assertIsInstance(ded["points"], int)
+            self.assertGreater(ded["points"], 0)
+            detail = ded["detail"]
+            self.assertEqual(detail, detail.strip())
+            self.assertNotRegex(detail, r"[\x00-\x1f\x7f-\x9f]")
+            detail.encode("cp1252", errors="strict")
+            ded_map[ded["code"]] = ded["points"]
+        for rec in result["recommendations"]:
+            self.assertIn(rec["severity"], sev_rank)
+            for lang_key in ("en", "zh"):
+                text = rec[lang_key]
+                self.assertIsInstance(text, str)
+                self.assertTrue(text.strip())
+                self.assertNotRegex(text, r"[\x00-\x1f\x7f-\x9f]")
+            rec["en"].encode("cp1252", errors="strict")
+            self.assertIsInstance(rec["evidence"], dict)
+            json.dumps(rec["evidence"], allow_nan=False)
+            key = (sev_rank[rec["severity"]], -ded_map[rec["code"]], rec["code"])
+            if prev_key is not None:
+                self.assertLessEqual(prev_key, key)
+            prev_key = key
+
+    def test_perfect_score_aplus(self) -> None:
+        res = audit_core.analyze_efficiency(_base_diff())
+        self._assert_contract(res)
+        self.assertEqual(100, res["score"])
+        self.assertEqual("A+", res["grade"])
+        self.assertEqual([], res["deductions"])
+        self.assertEqual([], res["recommendations"])
+        self.assertTrue(res["summary"]["has_data"])
+        self.assertEqual(0, res["summary"]["deduction_total"])
+
+    def test_empty_and_malformed_inputs(self) -> None:
+        for bad in (
+            None,
+            [],
+            "not-a-dict",
+            123,
+            {},
+            {"metrics": "invalid"},
+            {
+                "metrics": {
+                    "requests": {"current": 0, "previous": 12},
+                    "total_tokens": {"current": 0, "previous": 500_000},
+                    "cost_usd": {"current": 0.0, "previous": 5.0},
+                    "unpriced_tokens": {"current": 0, "previous": 0},
+                    "cache_hit_rate": {"current": None, "previous": 0.6},
+                }
+            },
+            {
+                "metrics": {
+                    "requests": {"current": True, "previous": False},
+                    "total_tokens": {"current": float("nan"), "previous": float("inf")},
+                    "cost_usd": {"current": -10.0, "previous": float("-inf")},
+                    "unpriced_tokens": {"current": True, "previous": -1},
+                    "cache_read_rate": {"current": 1.5, "previous": -0.2},
+                    "cache_hit_rate": {"current": float("nan"), "previous": True},
+                }
+            },
+            {
+                "metrics": {
+                    "requests": {"current": 10**400, "previous": 10**400},
+                    "total_tokens": {"current": 10**400, "previous": 1},
+                    "cost_usd": {"current": 10**400, "previous": 1},
+                    "unpriced_tokens": {"current": 10**400, "previous": 0},
+                }
+            },
+        ):
+            res = audit_core.analyze_efficiency(bad)  # type: ignore[arg-type]
+            self._assert_contract(res)
+            self.assertIsNone(res["score"])
+            self.assertIsNone(res["grade"])
+            self.assertFalse(res["summary"]["has_data"])
+            self.assertEqual([], res["deductions"])
+            self.assertEqual([], res["recommendations"])
+
+    def test_extreme_finite_floats_stay_strict_json(self) -> None:
+        extreme = {
+            "metrics": {
+                "requests": {"current": 5, "previous": 5},
+                "total_tokens": {"current": 1e-300, "previous": 1e300},
+                "cost_usd": {"current": 1e300, "previous": 1e-300},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.8, "previous": 0.8},
+            },
+            "models": [
+                {
+                    "model": "claude-sonnet-5",
+                    "delta_cost_usd": 1e300,
+                    "current_unpriced_tokens": 0,
+                    "previous_unpriced_tokens": 0,
+                }
+            ],
+        }
+        res = audit_core.analyze_efficiency(extreme)
+        self._assert_contract(res)
+        self.assertIsNotNone(res["score"])
+        self.assertGreaterEqual(res["score"], 0)
+        self.assertLessEqual(res["score"], 100)
+
+    def test_cache_efficiency_rules_and_fallback_derivation(self) -> None:
+        # Healthy boundary: 0.40 with 0.09 drop -> no deduction.
+        healthy = _base_diff()
+        healthy["metrics"]["cache_hit_rate"] = {"current": 0.40, "previous": 0.49}
+        res_ok = audit_core.analyze_efficiency(healthy)
+        self._assert_contract(res_ok)
+        self.assertEqual(100, res_ok["score"])
+
+        # Exact 10pp drop while staying >= 0.40 -> 6pt deduction (grade A).
+        drop_only = _base_diff()
+        drop_only["metrics"]["cache_hit_rate"] = {"current": 0.50, "previous": 0.60}
+        res_drop = audit_core.analyze_efficiency(drop_only)
+        self._assert_contract(res_drop)
+        self.assertEqual(94, res_drop["score"])
+        self.assertEqual("A", res_drop["grade"])
+        self.assertEqual(["cache_efficiency"], [d["code"] for d in res_drop["deductions"]])
+        self.assertAlmostEqual(10.0, res_drop["recommendations"][0]["evidence"]["drop_pp"], places=4)
+
+        # Low rate without previous rate -> deduction.
+        low_only = _base_diff()
+        low_only["metrics"]["cache_hit_rate"] = {"current": 0.35, "previous": None}
+        res_low = audit_core.analyze_efficiency(low_only)
+        self._assert_contract(res_low)
+        self.assertEqual(90, res_low["score"])
+        self.assertEqual("medium", res_low["recommendations"][0]["severity"])
+
+        # Combined severe low + big drop -> capped at 25pt, severity high.
+        severe = _base_diff()
+        severe["metrics"]["cache_read_rate"] = {"current": 0.12, "previous": 0.62}
+        severe["metrics"]["cache_hit_rate"] = {"current": 0.90, "previous": 0.90}
+        res_severe = audit_core.analyze_efficiency(severe)
+        self._assert_contract(res_severe)
+        self.assertEqual(75, res_severe["score"])
+        self.assertEqual("B", res_severe["grade"])
+        self.assertEqual("high", res_severe["recommendations"][0]["severity"])
+        self.assertEqual(25, res_severe["deductions"][0]["points"])
+
+        # Derived cache rate from raw token counters when rate keys are absent.
+        derived = {
+            "metrics": {
+                "requests": {"current": 20, "previous": 20},
+                "total_tokens": {"current": 1_000_000, "previous": 1_000_000},
+                "input_tokens": {"current": 800_000, "previous": 300_000},
+                "cache_read_tokens": {"current": 200_000, "previous": 700_000},
+                "cache_write_tokens": {"current": 0, "previous": 0},
+                "cost_usd": {"current": 10.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+            }
+        }
+        res_derived = audit_core.analyze_efficiency(derived)
+        self._assert_contract(res_derived)
+        self.assertEqual(["cache_efficiency"], [d["code"] for d in res_derived["deductions"]])
+        self.assertAlmostEqual(0.2, res_derived["recommendations"][0]["evidence"]["current_rate"], places=4)
+        self.assertAlmostEqual(0.7, res_derived["recommendations"][0]["evidence"]["previous_rate"], places=4)
+
+    def test_spend_driver_attribution_and_guards(self) -> None:
+        # Total spend +40% (10 -> 14), model accounts for +3.0 / +4.0 = 75%.
+        # Keep unit cost flat by scaling tokens +40% too.
+        spike = _base_diff(
+            metrics={
+                "requests": {"current": 50, "previous": 40},
+                "total_tokens": {"current": 2_800_000, "previous": 2_000_000},
+                "cost_usd": {"current": 14.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.70, "previous": 0.70},
+            },
+            models=[
+                {
+                    "model": "claude-opus-4",
+                    "label": "Claude Opus 4",
+                    "delta_cost_usd": 3.0,
+                    "current_unpriced_tokens": 0,
+                    "previous_unpriced_tokens": 0,
+                },
+                {
+                    "model": "claude-sonnet-5",
+                    "delta_cost_usd": 1.0,
+                    "current_unpriced_tokens": 0,
+                    "previous_unpriced_tokens": 0,
+                },
+            ],
+        )
+        res = audit_core.analyze_efficiency(spike)
+        self._assert_contract(res)
+        self.assertEqual(["spend_driver"], [d["code"] for d in res["deductions"]])
+        ev = res["recommendations"][0]["evidence"]
+        self.assertEqual("model", ev["scope"])
+        self.assertEqual("Claude Opus 4", ev["driver"])
+        self.assertAlmostEqual(75.0, ev["share_pct"], places=2)
+
+        # Deterministic ordering when input rows are reversed.
+        spike_rev = dict(spike, models=list(reversed(spike["models"])))
+        self.assertEqual(res, audit_core.analyze_efficiency(spike_rev))
+
+        # Project driver path sanitization even when anonymize=False.
+        proj_spike = _base_diff(
+            metrics=spike["metrics"],
+            projects=[
+                {
+                    "project": "/Users/alice/private-repo",
+                    "delta_cost_usd": 3.5,
+                    "current_unpriced_tokens": 0,
+                    "previous_unpriced_tokens": 0,
+                }
+            ],
+        )
+        res_proj = audit_core.analyze_efficiency(proj_spike, anonymize=False)
+        self._assert_contract(res_proj)
+        dumped_proj = json.dumps(res_proj, allow_nan=False)
+        self.assertNotIn("/Users/alice/private-repo", dumped_proj)
+        self.assertEqual("Project", res_proj["recommendations"][0]["evidence"]["driver"])
+
+        # Spend increase < 25% -> no spend_driver.
+        small = _base_diff(
+            metrics={
+                "requests": {"current": 40, "previous": 40},
+                "total_tokens": {"current": 2_400_000, "previous": 2_000_000},
+                "cost_usd": {"current": 12.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.70, "previous": 0.70},
+            },
+            models=[{"model": "claude-opus-4", "delta_cost_usd": 2.0}],
+        )
+        self.assertEqual([], audit_core.analyze_efficiency(small)["deductions"])
+
+        # Share < 50% or row has unpriced/bool/NaN -> no spend_driver.
+        dispersed = _base_diff(
+            metrics=spike["metrics"],
+            models=[
+                {"model": "m1", "delta_cost_usd": 1.8},
+                {"model": "m2", "delta_cost_usd": 3.5, "current_unpriced_tokens": 10},
+                {"model": "m3", "delta_cost_usd": 3.5, "previous_unpriced_tokens": True},
+                {"model": "m4", "delta_cost_usd": float("nan")},
+                {"model": "m5", "delta_cost_usd": True},
+            ],
+        )
+        self.assertEqual([], audit_core.analyze_efficiency(dispersed)["deductions"])
+
+    def test_unpriced_blindspot_thresholds(self) -> None:
+        # 9.9% unpriced -> no deduction.
+        below = _base_diff()
+        below["metrics"]["unpriced_tokens"] = {"current": 198_000, "previous": 0}
+        self.assertEqual([], audit_core.analyze_efficiency(below)["deductions"])
+
+        # Exact 10.0% -> 10pt medium, suggests update & override.
+        exact = _base_diff()
+        exact["metrics"]["unpriced_tokens"] = {"current": 200_000, "previous": 0}
+        res = audit_core.analyze_efficiency(exact)
+        self._assert_contract(res)
+        self.assertEqual(90, res["score"])
+        self.assertEqual("A", res["grade"])
+        rec = res["recommendations"][0]
+        self.assertEqual("unpriced_blindspot", rec["code"])
+        self.assertEqual("medium", rec["severity"])
+        self.assertIn("tokens pricing update", rec["en"])
+        self.assertIn("tokens pricing override", rec["en"])
+        self.assertIn("tokens pricing update", rec["zh"])
+        self.assertIn("tokens pricing override", rec["zh"])
+
+        # 55% unpriced -> 25pt high.
+        heavy = _base_diff()
+        heavy["metrics"]["unpriced_tokens"] = {"current": 1_100_000, "previous": 0}
+        res_heavy = audit_core.analyze_efficiency(heavy)
+        self._assert_contract(res_heavy)
+        self.assertEqual(75, res_heavy["score"])
+        self.assertEqual("high", res_heavy["recommendations"][0]["severity"])
+
+    def test_unit_cost_creep_and_combined_grade_d(self) -> None:
+        # Proportional spend + token growth -> flat $/1M -> no unit_cost_creep.
+        flat = _base_diff(
+            metrics={
+                "requests": {"current": 80, "previous": 40},
+                "total_tokens": {"current": 4_000_000, "previous": 2_000_000},
+                "cost_usd": {"current": 20.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.70, "previous": 0.70},
+            }
+        )
+        self.assertEqual([], audit_core.analyze_efficiency(flat)["deductions"])
+
+        # Exact +25% $/1M ($5.00 -> $6.25 per 1M).
+        creep = _base_diff(
+            metrics={
+                "requests": {"current": 40, "previous": 40},
+                "total_tokens": {"current": 2_000_000, "previous": 2_000_000},
+                "cost_usd": {"current": 12.5, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.70, "previous": 0.70},
+            }
+        )
+        res_creep = audit_core.analyze_efficiency(creep)
+        self._assert_contract(res_creep)
+        self.assertEqual(["unit_cost_creep"], [d["code"] for d in res_creep["deductions"]])
+        ev = res_creep["recommendations"][0]["evidence"]
+        self.assertAlmostEqual(5.0, ev["previous_usd_per_1m"], places=4)
+        self.assertAlmostEqual(6.25, ev["current_usd_per_1m"], places=4)
+        self.assertAlmostEqual(25.0, ev["change_pct"], places=2)
+
+        # All 4 severe deductions combine to score < 55 (grade D) and sort deterministically.
+        worst = _base_diff(
+            metrics={
+                "requests": {"current": 60, "previous": 40},
+                "total_tokens": {"current": 2_000_000, "previous": 2_000_000},
+                "cost_usd": {"current": 22.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 1_200_000, "previous": 0},
+                "cache_hit_rate": {"current": 0.10, "previous": 0.65},
+            },
+            models=[
+                {
+                    "model": "expensive-model-pro",
+                    "delta_cost_usd": 11.0,
+                    "current_unpriced_tokens": 0,
+                    "previous_unpriced_tokens": 0,
+                }
+            ],
+        )
+        res_worst = audit_core.analyze_efficiency(worst)
+        self._assert_contract(res_worst)
+        self.assertEqual("D", res_worst["grade"])
+        self.assertEqual(12, res_worst["score"])
+        self.assertEqual(
+            ["cache_efficiency", "unpriced_blindspot", "unit_cost_creep", "spend_driver"],
+            [r["code"] for r in res_worst["recommendations"]],
+        )
+        self.assertEqual(4, res_worst["summary"]["finding_count"])
+
+    def test_grade_boundaries(self) -> None:
+        self.assertEqual("A+", audit_core._grade_for(100))
+        self.assertEqual("A+", audit_core._grade_for(95))
+        self.assertEqual("A", audit_core._grade_for(94))
+        self.assertEqual("A", audit_core._grade_for(85))
+        self.assertEqual("B", audit_core._grade_for(84))
+        self.assertEqual("B", audit_core._grade_for(70))
+        self.assertEqual("C", audit_core._grade_for(69))
+        self.assertEqual("C", audit_core._grade_for(55))
+        self.assertEqual("D", audit_core._grade_for(54))
+        self.assertEqual("D", audit_core._grade_for(0))
+
+    def test_anonymize_privacy_canary_and_control_chars(self) -> None:
+        secret_model = "CANARY-PRIVATE-MODEL-999"
+        secret_source = "CANARY-INTERNAL-TOOL-888"
+        secret_project = "CANARY-SECRET-PROJECT-777"
+        secret_label = "CANARY-LABEL-666"
+        poisoned = {
+            "anonymized": False,
+            "metrics": {
+                "requests": {"current": 40, "previous": 40},
+                "total_tokens": {"current": 2_000_000, "previous": 2_000_000},
+                "cost_usd": {"current": 20.0, "previous": 10.0},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": 0.20, "previous": 0.70},
+            },
+            "models": [{"model": secret_model, "label": secret_label, "delta_cost_usd": 9.0}],
+            "sources": [{"source": secret_source, "delta_cost_usd": 9.0}],
+            "projects": [{"project": secret_project, "delta_cost_usd": 9.0}],
+        }
+        for res in (
+            audit_core.analyze_efficiency(poisoned, anonymize=True),
+            audit_core.analyze_efficiency(dict(poisoned, anonymized=True), anonymize=False),
+        ):
+            self._assert_contract(res)
+            self.assertTrue(res["anonymized"])
+            dumped = json.dumps(res, allow_nan=False)
+            for canary in (secret_model, secret_source, secret_project, secret_label):
+                self.assertNotIn(canary, dumped)
+
+        # Control characters in names must never pass into output.
+        ctrl_diff = _base_diff(
+            metrics=poisoned["metrics"],
+            models=[{"model": "\x1b[31mFAKE\x07\r\n", "label": "bad\x1b]0;title\x07", "delta_cost_usd": 9.0}],
+        )
+        res_ctrl = audit_core.analyze_efficiency(ctrl_diff, anonymize=False)
+        self._assert_contract(res_ctrl)
+        self.assertEqual("Model", next(r for r in res_ctrl["recommendations"] if r["code"] == "spend_driver")["evidence"]["driver"])
+
+    def test_integration_with_build_diff_and_findings_for_regression(self) -> None:
+        records = _sample_records()
+        diff = diff_cli.build_diff(records, period="week", today=ANCHOR_TODAY, anonymize=False)
+        findings_before = audit_core.findings_for(diff, anonymize=False)
+        eff = audit_core.analyze_efficiency(diff, anonymize=False)
+        findings_after = audit_core.findings_for(diff, anonymize=False)
+        self._assert_contract(eff)
+        self.assertEqual(findings_before, findings_after)
+        self.assertIsNotNone(eff["score"])
+        self.assertIn(eff["grade"], ("A+", "A", "B", "C", "D"))
 
 
 if __name__ == "__main__":
