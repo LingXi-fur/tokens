@@ -44,7 +44,7 @@ import re
 import sys
 import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 FORMULA_CLASS = "AiCliTokens"
 DEFAULT_DESC = "Private, local-first token analytics for AI coding CLIs"
@@ -54,21 +54,38 @@ DEFAULT_PYTHON = "python@3.13"
 TAP_NAME = "LingXi-fur/tap"
 FORMULA_NAME = "ai-cli-tokens"
 
+def _compile_directive_re(name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf'^\s*{name}(?:\s+(?:"([^"]*)"|\'([^\']*)\')|\(\s*(?:"([^"]*)"|\'([^\']*)\')\s*\))\s*$'
+    )
+
+
+def _match_directive(pattern: re.Pattern[str], code: str) -> Optional[str]:
+    match = pattern.match(code)
+    if not match:
+        return None
+    for group in match.groups():
+        if group is not None:
+            return group
+    return None
+
+
 _SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CLASS_RE = re.compile(r"^\s*class\s+AiCliTokens\s*<\s*Formula\s*$")
-_DESC_LINE_RE = re.compile(r'^\s*desc\s+"([^"]*)"\s*$')
-_URL_LINE_RE = re.compile(r'^\s*url\s+"([^"]*)"\s*$')
-_HOMEPAGE_LINE_RE = re.compile(r'^\s*homepage\s+"([^"]*)"\s*$')
-_SHA_LINE_RE = re.compile(r'^\s*sha256\s+"([^"]*)"\s*$')
-_LICENSE_LINE_RE = re.compile(r'^\s*license\s+"([^"]*)"\s*$')
-_PYTHON_DEP_RE = re.compile(r'^\s*depends_on\s+"(python@3(?:\.\d+)?)"\s*$')
+_DESC_LINE_RE = _compile_directive_re("desc")
+_URL_LINE_RE = _compile_directive_re("url")
+_HOMEPAGE_LINE_RE = _compile_directive_re("homepage")
+_SHA_LINE_RE = _compile_directive_re("sha256")
+_LICENSE_LINE_RE = _compile_directive_re("license")
+_DEPENDS_ON_LINE_RE = _compile_directive_re("depends_on")
+_PYTHON_DEP_VALUE_RE = re.compile(r"^python@3(?:\.\d+)?$")
 _TEST_DO_RE = re.compile(r"^\s*test\s+do\b")
 _OPENER_RE = re.compile(r"^\s*(?:class|module|def|if|unless|case|while|until|for|begin)\b")
 _INLINE_DO_RE = re.compile(r"\bdo(?:\s*\|[^|]*\|)?\s*$")
 _END_RE = re.compile(r"^\s*end\b")
-_LOCAL_USER_PATH_RE = re.compile(r"/Users/|[A-Za-z]:\\Users\\")
-_VERIFY_LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/|[A-Za-z]:\\Users\\")
+_LOCAL_USER_PATH_RE = re.compile(r"/Users/|(?i:[A-Za-z]:\\Users\\)")
+_VERIFY_LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/|(?i:[A-Za-z]:\\Users\\)")
 _PYPROJECT_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
 _ALLOWED_SDIST_HOSTS = frozenset({"github.com", "files.pythonhosted.org", "pypi.org"})
 _GITHUB_REPO_PREFIX = "/lingxi-fur/tokens/"
@@ -85,8 +102,9 @@ _SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "hardcoded-credential",
         re.compile(
-            r"(?i)\b(?:api_?key|access_?token|auth_?token|client_?secret|password|secret_?key)"
-            r"\s*[:=]\s*[\"'][^\"']{8,}[\"']"
+            r"(?i)\b(?:api_?key|access_?token|auth_?token|client_?secret|password"
+            r"|aws_?secret_?access_?key|secret_?access_?key|secret_?key)"
+            r"\s*(?:=>|[:=])\s*[\"'][^\"']{8,}[\"']"
         ),
     ),
 )
@@ -123,18 +141,33 @@ def validate_version(version: str) -> str:
     return version
 
 
+def _contains_secret(text: str) -> bool:
+    return any(pattern.search(text) for _, pattern in _SECRET_PATTERNS)
+
+
+def _safe_error_value(value: str, *, is_url: bool = False) -> str:
+    if _contains_secret(value) or _has_control_or_newline(value):
+        return "<redacted>"
+    if is_url:
+        parsed = urlsplit(value)
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return "<redacted>"
+    return repr(value)
+
+
 def validate_url(url: str) -> str:
     if not isinstance(url, str) or not url or _has_control_or_newline(url):
         raise ValueError("invalid --url: must be a single-line HTTPS URL")
+    safe_url = _safe_error_value(url, is_url=True)
     if any(ch.isspace() for ch in url) or '"' in url or "\\" in url:
-        raise ValueError(f"invalid --url: {url!r}; unexpected whitespace or quote characters")
+        raise ValueError(f"invalid --url: {safe_url}; unexpected whitespace or quote characters")
     parsed = urlsplit(url)
     if parsed.scheme != "https":
-        raise ValueError(f"invalid --url: {url!r}; scheme must be https")
-    if not parsed.netloc or parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"invalid --url: {url!r}; must have a valid host without credentials")
+        raise ValueError(f"invalid --url: {safe_url}; scheme must be https")
+    if not parsed.netloc or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"invalid --url: {safe_url}; must have a valid host without credentials")
     if parsed.query or parsed.fragment or "?" in url or "#" in url:
-        raise ValueError(f"invalid --url: {url!r}; query strings and fragments are not allowed")
+        raise ValueError(f"invalid --url: {safe_url}; query strings and fragments are not allowed")
     return url
 
 
@@ -143,7 +176,7 @@ def validate_sha256(digest: str) -> str:
         raise ValueError("invalid --sha256: expected 64 hexadecimal characters")
     normalized = digest.strip().lower()
     if not _SHA256_RE.fullmatch(normalized):
-        raise ValueError(f"invalid --sha256: {digest!r}; expected 64 hexadecimal characters")
+        raise ValueError(f"invalid --sha256: {_safe_error_value(digest)}; expected 64 hexadecimal characters")
     return normalized
 
 
@@ -211,12 +244,14 @@ def render_formula(
         f"  end\n"
         f"\n"
         f"  test do\n"
+        f'    require "json"\n'
         f'    assert_match version.to_s, shell_output("#{{bin}}/tokens --version")\n'
         f'    assert_match "usage:", shell_output("#{{bin}}/tokens --help")\n'
         f'    isolated_home = testpath/"home"\n'
         f"    isolated_home.mkpath\n"
         f'    ENV["HOME"] = isolated_home.to_s\n'
         f'    ENV["USERPROFILE"] = isolated_home.to_s\n'
+        f'    ENV["XDG_CONFIG_HOME"] = (isolated_home/".config").to_s\n'
         f'    status = JSON.parse(shell_output("#{{bin}}/tokens setup status --json"))\n'
         f'    assert_equal "setup status", status["command"]\n'
         f'    assert_kind_of Integer, status.dig("summary", "total")\n'
@@ -226,20 +261,24 @@ def render_formula(
 
 
 def _strip_comment(line: str) -> str:
-    """Strip a Ruby line comment outside double-quoted strings."""
-    in_double = False
+    """Strip a Ruby line comment outside single- or double-quoted strings."""
+    quote: Optional[str] = None
     escaped = False
     for idx, ch in enumerate(line):
         if escaped:
             escaped = False
             continue
-        if ch == "\\" and in_double:
+        if ch == "\\" and quote is not None:
             escaped = True
             continue
-        if ch == '"':
-            in_double = not in_double
+        if quote is not None:
+            if ch == quote:
+                quote = None
             continue
-        if ch == "#" and not in_double:
+        if ch in ('"', "'"):
+            quote = ch
+            continue
+        if ch == "#":
             return line[:idx]
     return line
 
@@ -266,15 +305,15 @@ def check_formula(text: str) -> List[str]:
             continue
         if _CLASS_RE.match(code):
             has_class = True
-        url_match = _URL_LINE_RE.match(code)
-        if url_match:
-            urls.append(url_match.group(1))
-        hp_match = _HOMEPAGE_LINE_RE.match(code)
-        if hp_match:
-            homepages.append(hp_match.group(1))
-        sha_match = _SHA_LINE_RE.match(code)
-        if sha_match:
-            shas.append(sha_match.group(1))
+        url_val = _match_directive(_URL_LINE_RE, code)
+        if url_val is not None:
+            urls.append(url_val)
+        hp_val = _match_directive(_HOMEPAGE_LINE_RE, code)
+        if hp_val is not None:
+            homepages.append(hp_val)
+        sha_val = _match_directive(_SHA_LINE_RE, code)
+        if sha_val is not None:
+            shas.append(sha_val)
         if "virtualenv_install_with_resources" in code:
             has_virtualenv = True
         if _TEST_DO_RE.match(code):
@@ -324,26 +363,42 @@ def check_formula(text: str) -> List[str]:
     return errors
 
 
+def _decode_path_safely(raw_path: str) -> str:
+    """Iteratively percent-decode a URL path to detect encoded traversal bypasses."""
+    if re.search(r"%(?:2f|5c)", raw_path, flags=re.IGNORECASE):
+        raise ValueError("invalid url: encoded path separator (%2f or %5c) is not allowed")
+    decoded = raw_path
+    for _ in range(5):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            return decoded
+        decoded = next_decoded
+    raise ValueError("invalid url: excessive percent-encoding in path")
+
+
 def _validate_sdist_url_strict(url: str) -> str:
     """Validate that a formula URL is a trusted HTTPS PyPI or GitHub sdist."""
     validate_url(url)
     parsed = urlsplit(url)
     host = (parsed.hostname or "").lower()
     if parsed.port is not None or parsed.netloc.lower() != host:
-        raise ValueError(f"invalid url: {url!r}; unexpected port or authority component")
+        raise ValueError("invalid url: unexpected port or authority component")
     if host not in _ALLOWED_SDIST_HOSTS:
         raise ValueError(
             f"invalid url host {host!r}; expected one of: {', '.join(sorted(_ALLOWED_SDIST_HOSTS))}"
         )
-    path_lower = parsed.path.lower()
-    if ".." in parsed.path.split("/"):
-        raise ValueError(f"invalid url: {url!r}; path traversal segments are not allowed")
+    decoded_path = _decode_path_safely(parsed.path)
+    if _has_control_or_newline(decoded_path):
+        raise ValueError("invalid url: path contains control characters")
+    if "\\" in decoded_path or ".." in decoded_path.split("/"):
+        raise ValueError("invalid url: path traversal segments are not allowed")
+    path_lower = decoded_path.lower()
     if host == "github.com" and not path_lower.startswith(_GITHUB_REPO_PREFIX):
         raise ValueError(
-            f"invalid GitHub url: {url!r}; expected path under {_GITHUB_REPO_PREFIX}"
+            f"invalid GitHub url: expected path under {_GITHUB_REPO_PREFIX}"
         )
     if not path_lower.endswith((".tar.gz", ".tgz")):
-        raise ValueError(f"invalid url: {url!r}; expected a .tar.gz or .tgz sdist archive")
+        raise ValueError("invalid url: expected a .tar.gz or .tgz sdist archive")
     return host
 
 
@@ -396,24 +451,24 @@ def verify_formula(text: str) -> Tuple[List[str], Dict[str, str]]:
 
         if _CLASS_RE.match(code):
             class_count += 1
-        desc_match = _DESC_LINE_RE.match(code)
-        if desc_match:
-            descs.append(desc_match.group(1))
-        hp_match = _HOMEPAGE_LINE_RE.match(code)
-        if hp_match:
-            homepages.append(hp_match.group(1))
-        url_match = _URL_LINE_RE.match(code)
-        if url_match:
-            urls.append(url_match.group(1))
-        sha_match = _SHA_LINE_RE.match(code)
-        if sha_match:
-            shas.append(sha_match.group(1))
-        lic_match = _LICENSE_LINE_RE.match(code)
-        if lic_match:
-            licenses.append(lic_match.group(1))
-        py_match = _PYTHON_DEP_RE.match(code)
-        if py_match:
-            python_deps.append(py_match.group(1))
+        desc_val = _match_directive(_DESC_LINE_RE, code)
+        if desc_val is not None:
+            descs.append(desc_val)
+        hp_val = _match_directive(_HOMEPAGE_LINE_RE, code)
+        if hp_val is not None:
+            homepages.append(hp_val)
+        url_val = _match_directive(_URL_LINE_RE, code)
+        if url_val is not None:
+            urls.append(url_val)
+        sha_val = _match_directive(_SHA_LINE_RE, code)
+        if sha_val is not None:
+            shas.append(sha_val)
+        lic_val = _match_directive(_LICENSE_LINE_RE, code)
+        if lic_val is not None:
+            licenses.append(lic_val)
+        dep_val = _match_directive(_DEPENDS_ON_LINE_RE, code)
+        if dep_val is not None and _PYTHON_DEP_VALUE_RE.fullmatch(dep_val):
+            python_deps.append(dep_val)
         if "Language::Python::Virtualenv" in code:
             has_virtualenv_include = True
         if "virtualenv_install_with_resources" in code:
@@ -446,7 +501,7 @@ def verify_formula(text: str) -> Tuple[List[str], Dict[str, str]]:
     if len(homepages) != 1:
         errors.append(f"expected exactly 1 homepage declaration, found {len(homepages)}")
     elif homepages[0] != DEFAULT_HOMEPAGE:
-        errors.append(f'homepage must be "{DEFAULT_HOMEPAGE}", found "{homepages[0]}"')
+        errors.append(f'homepage must be "{DEFAULT_HOMEPAGE}"')
 
     url_host = ""
     if len(urls) != 1:
@@ -465,7 +520,7 @@ def verify_formula(text: str) -> Tuple[List[str], Dict[str, str]]:
         if not candidate:
             errors.append("sha256 must not be empty")
         elif not _SHA256_RE.fullmatch(candidate):
-            errors.append(f"invalid sha256 {candidate!r}: must be 64 lowercase hexadecimal characters")
+            errors.append("invalid sha256: must be 64 lowercase hexadecimal characters")
         elif candidate == "0" * 64:
             errors.append("invalid sha256: all-zero placeholder digest is not allowed")
         else:
@@ -474,7 +529,7 @@ def verify_formula(text: str) -> Tuple[List[str], Dict[str, str]]:
     if len(licenses) != 1:
         errors.append(f"expected exactly 1 license declaration, found {len(licenses)}")
     elif licenses[0] != DEFAULT_LICENSE:
-        errors.append(f'license must be "{DEFAULT_LICENSE}", found "{licenses[0]}"')
+        errors.append(f'license must be "{DEFAULT_LICENSE}"')
 
     if not python_deps:
         errors.append('missing Python dependency declaration (e.g. depends_on "python@3.13")')
@@ -647,13 +702,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ValueError as exc:
         return _error(str(exc))
 
-    if args.check and args.verify_formula:
+    if args.check is not None and args.verify_formula is not None:
         return _error("--check and --verify-formula cannot be used together")
 
-    if args.check:
+    if args.check is not None:
         if args.version or args.url or args.sha256 or args.sdist or args.output or args.tap_readme:
             return _error("--check cannot be combined with generation flags")
-        if _has_control_or_newline(args.check):
+        if not args.check or _has_control_or_newline(args.check):
             return _error(f"invalid --check path: {args.check!r}")
         check_path = Path(args.check)
         if not check_path.is_file():
@@ -668,10 +723,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"OK: {args.check}")
         return 0
 
-    if args.verify_formula:
+    if args.verify_formula is not None:
         if args.version or args.url or args.sha256 or args.sdist or args.output or args.tap_readme:
             return _error("--verify-formula cannot be combined with generation flags")
-        if _has_control_or_newline(args.verify_formula):
+        if not args.verify_formula or _has_control_or_newline(args.verify_formula):
             return _error(f"invalid --verify-formula path: {args.verify_formula!r}")
         verify_path = Path(args.verify_formula)
         if not verify_path.is_file():

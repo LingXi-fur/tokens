@@ -79,11 +79,13 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
         self.assertIn('depends_on "python@3.13"', out)
         self.assertIn("virtualenv_install_with_resources", out)
         self.assertIn("test do", out)
+        self.assertIn('require "json"', out)
         self.assertIn('assert_match version.to_s, shell_output("#{bin}/tokens --version")', out)
         self.assertIn('assert_match "usage:", shell_output("#{bin}/tokens --help")', out)
         self.assertIn('isolated_home = testpath/"home"', out)
         self.assertIn('ENV["HOME"] = isolated_home.to_s', out)
         self.assertIn('ENV["USERPROFILE"] = isolated_home.to_s', out)
+        self.assertIn('ENV["XDG_CONFIG_HOME"] = (isolated_home/".config").to_s', out)
         self.assertIn('JSON.parse(shell_output("#{bin}/tokens setup status --json"))', out)
         self.assertIn('assert_equal "setup status", status["command"]', out)
         self.assertEqual([], self.mod.check_formula(out))
@@ -250,6 +252,16 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
             self.assertTrue(readme_path.is_file())
             self.assertNotIn("UnicodeEncodeError", rm.stderr)
 
+            rm_stdout = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--version", "0.5.0", "--tap-readme", "-"],
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(0, rm_stdout.returncode, rm_stdout.stderr.decode("utf-8", errors="replace"))
+            self.assertIn("brew tap LingXi-fur/tap", rm_stdout.stdout.decode("utf-8"))
+            self.assertNotIn(b"UnicodeEncodeError", rm_stdout.stderr)
+
     def test_verify_formula_accepts_github_and_pypi_sdists(self):
         pypi_url = (
             "https://files.pythonhosted.org/packages/source/a/ai_cli_tokens/"
@@ -281,7 +293,9 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
         fake_sk = "sk-" + "1234567890abcdef12345678"
         fake_ghp = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz"
         fake_pw = "super_secret_pw_99"
+        fake_userinfo_pw = "UltraSecretPass99"
         win_local = "C:" + "\\Users\\dev\\tokens"
+        win_local_lower = "C:" + "\\users\\alice\\work"
 
         bad_cases = {
             "short_sha": (good.replace(SAMPLE_SHA, "deadbeef"), "64 lowercase hexadecimal"),
@@ -298,6 +312,34 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
                 good.replace(SAMPLE_URL, "https://github.com/other/repo/releases/download/v0.6.0/pkg.tar.gz"),
                 "/lingxi-fur/tokens/",
             ),
+            "encoded_dotdot_url": (
+                good.replace(
+                    SAMPLE_URL,
+                    "https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/%2e%2e/%2e%2e/other/repo/pkg.tar.gz",
+                ),
+                "path traversal",
+            ),
+            "double_encoded_dotdot_url": (
+                good.replace(
+                    SAMPLE_URL,
+                    "https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/%252e%252e/pkg.tar.gz",
+                ),
+                "path traversal",
+            ),
+            "encoded_slash_url": (
+                good.replace(
+                    SAMPLE_URL,
+                    "https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/a%2fb.tar.gz",
+                ),
+                "encoded path separator",
+            ),
+            "encoded_backslash_url": (
+                good.replace(
+                    SAMPLE_URL,
+                    "https://github.com/LingXi-fur/tokens/releases/download/v0.6.0/a%5cb.tar.gz",
+                ),
+                "encoded path separator",
+            ),
             "wheel_url": (good.replace(".tar.gz", ".whl"), ".tar.gz or .tgz"),
             "missing_license": (good.replace('  license "MIT"\n', ""), "license declaration"),
             "wrong_license": (good.replace('license "MIT"', 'license "Apache-2.0"'), 'license must be "MIT"'),
@@ -313,12 +355,54 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
             ),
             "unbalanced_end": (good + "end\n", "unmatched 'end'"),
             "wrong_class": (good.replace("AiCliTokens", "OtherFormula"), "class AiCliTokens < Formula"),
+            "dup_single_quoted_url": (
+                good.replace(f'  url "{SAMPLE_URL}"\n', f'  url "{SAMPLE_URL}"\n  url \'http://evil.com/x.tar.gz\'\n'),
+                "expected exactly 1 url declaration, found 2",
+            ),
+            "dup_paren_url": (
+                good.replace(f'  url "{SAMPLE_URL}"\n', f'  url "{SAMPLE_URL}"\n  url(\'http://evil.com/x.tar.gz\')\n'),
+                "expected exactly 1 url declaration, found 2",
+            ),
+            "dup_single_quoted_license": (
+                good.replace('  license "MIT"\n', '  license "MIT"\n  license \'Apache-2.0\'\n'),
+                "expected exactly 1 license declaration, found 2",
+            ),
+            "dup_single_quoted_sha": (
+                good.replace(f'  sha256 "{SAMPLE_SHA}"\n', f'  sha256 "{SAMPLE_SHA}"\n  sha256 \'deadbeef\'\n'),
+                "expected exactly 1 sha256 declaration, found 2",
+            ),
+            "dup_single_quoted_homepage": (
+                good.replace(
+                    f'  homepage "{self.mod.DEFAULT_HOMEPAGE}"\n',
+                    f'  homepage "{self.mod.DEFAULT_HOMEPAGE}"\n  homepage \'https://evil.example/\'\n',
+                ),
+                "expected exactly 1 homepage declaration, found 2",
+            ),
             "macos_local_path": (good + "# /" + "Users/alice/secret\n", "/Users/"),
             "linux_local_path": (good + "# /" + "home/bob/tokens\n", "/home/"),
             "windows_local_path": (good + "# " + win_local + "\n", "C:\\Users\\"),
+            "windows_local_path_lower": (good + "# " + win_local_lower + "\n", "C:\\Users\\"),
             "secret_sk": (good + f"# {fake_sk}\n", "api-key-sk"),
             "secret_ghp": (good + f"# {fake_ghp}\n", "github-token"),
             "secret_assignment": (good + f'api_key = "{fake_pw}"\n', "hardcoded-credential"),
+            "secret_hash_rocket": (good + f'api_key => "{fake_userinfo_pw}"\n', "hardcoded-credential"),
+            "secret_aws_secret_access_key": (
+                good + f'aws_secret_access_key = "{fake_userinfo_pw}"\n',
+                "hardcoded-credential",
+            ),
+            "secret_in_sha_field": (good.replace(SAMPLE_SHA, fake_sk), "64 lowercase hexadecimal"),
+            "secret_in_license_field": (good.replace('license "MIT"', f'license "{fake_sk}"'), 'license must be "MIT"'),
+            "secret_in_homepage_field": (
+                good.replace(self.mod.DEFAULT_HOMEPAGE, f"https://evil.com/{fake_ghp}"),
+                "homepage must be",
+            ),
+            "userinfo_in_url_field": (
+                good.replace(
+                    SAMPLE_URL,
+                    f"https://user:{fake_userinfo_pw}@github.com/LingXi-fur/tokens/a.tar.gz",
+                ),
+                "without credentials",
+            ),
         }
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -330,8 +414,33 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
                     self.assertEqual(2, rc, f"{name}: rc={rc} out={out!r} err={err!r}")
                     self.assertEqual("", out)
                     self.assertIn(expected_substr, err, f"{name}: err={err!r}")
-                    for secret in (fake_sk, fake_ghp, fake_pw):
+                    for secret in (fake_sk, fake_ghp, fake_pw, fake_userinfo_pw):
                         self.assertNotIn(secret, err, f"{name}: secret leaked in stderr!")
+
+            # Verify CLI flags also redact secrets/userinfo.
+            rc_u, out_u, err_u = self._run([
+                "--version", "0.6.0",
+                "--url", f"https://user:{fake_userinfo_pw}@github.com/LingXi-fur/tokens/a.tar.gz",
+                "--sha256", SAMPLE_SHA,
+            ])
+            self.assertEqual(2, rc_u)
+            self.assertEqual("", out_u)
+            self.assertNotIn(fake_userinfo_pw, err_u)
+
+            rc_s, out_s, err_s = self._run([
+                "--version", "0.6.0",
+                "--url", SAMPLE_URL,
+                "--sha256", fake_sk,
+            ])
+            self.assertEqual(2, rc_s)
+            self.assertEqual("", out_s)
+            self.assertNotIn(fake_sk, err_s)
+
+            # Verify single-quoted '#' inside a string doesn't truncate comment stripping.
+            self.assertEqual(
+                "x = 'a#b' ",
+                self.mod._strip_comment("x = 'a#b' # comment"),
+            )
 
             multi_bad = (
                 good.replace('  license "MIT"\n', "")
@@ -351,6 +460,8 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
             bad_utf8 = Path(tmp) / "bad_utf8.rb"
             bad_utf8.write_bytes(b"\xff\xfe\xfd")
             bad_invocations = [
+                ["--verify-formula", ""],
+                ["--check", ""],
                 ["--verify-formula", str(Path(tmp) / "missing.rb")],
                 ["--verify-formula", str(tmp)],
                 ["--verify-formula", str(bad_utf8)],
@@ -365,6 +476,10 @@ class HomebrewFormulaScriptTests(unittest.TestCase):
                     self.assertEqual(2, rc, f"{argv}: rc={rc} err={err!r}")
                     self.assertEqual("", out)
                     self.assertIn("error:", err)
+                    if argv == ["--verify-formula", ""]:
+                        self.assertIn("invalid --verify-formula path", err)
+                    elif argv == ["--check", ""]:
+                        self.assertIn("invalid --check path", err)
 
     def test_tap_readme_generation_atomic_and_content(self):
         expected_version = self.mod.read_project_version()
