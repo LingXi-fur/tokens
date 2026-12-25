@@ -120,7 +120,10 @@ def _get_root() -> str:
     roots = _get_roots()
     first_existing = None
     for candidate in roots:
-        if not os.path.isdir(candidate):
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except (OSError, ValueError):
             continue
         if os.access(candidate, os.R_OK):
             return candidate
@@ -164,13 +167,14 @@ def discover() -> list[str]:
     found: list[str] = []
     seen_files: set[str] = set()
     scanned_dirs: set[str] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
 
     for root in _get_roots():
         try:
             if os.path.islink(root) or not os.path.isdir(root):
                 continue
             root_real = os.path.realpath(root)
-        except OSError:
+        except (OSError, ValueError):
             continue
 
         stack = [root]
@@ -179,12 +183,23 @@ def discover() -> list[str]:
             dir_key = _canon_key(current, fallback_abs=True)
             if dir_key in scanned_dirs:
                 continue
+            try:
+                dir_st = os.stat(current, follow_symlinks=False)
+            except (OSError, ValueError):
+                continue
+            if not stat.S_ISDIR(dir_st.st_mode):
+                continue
+            dir_ino = (dir_st.st_dev, dir_st.st_ino) if dir_st.st_ino else None
+            if dir_ino is not None and dir_ino in seen_dir_inodes:
+                continue
             scanned_dirs.add(dir_key)
+            if dir_ino is not None:
+                seen_dir_inodes.add(dir_ino)
             parent_name_lower = os.path.basename(current).lower()
             try:
                 with os.scandir(current) as it:
                     entries = list(it)
-            except OSError:
+            except (OSError, ValueError):
                 continue
             for entry in entries:
                 try:
@@ -199,11 +214,14 @@ def discover() -> list[str]:
                     if not _within_root(root_real, entry.path):
                         continue
                     st = os.stat(entry.path, follow_symlinks=False)
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                if not os.access(entry.path, os.R_OK):
+                try:
+                    if not os.access(entry.path, os.R_OK):
+                        continue
+                except (OSError, ValueError):
                     continue
                 file_key = _canon_key(entry.path, fallback_abs=True)
                 if file_key in seen_files:
@@ -235,7 +253,9 @@ def _parse_timestamp(value) -> datetime | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value <= 0:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if value <= 0:
             return None
         try:
             return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).astimezone(config.TZ)
@@ -308,7 +328,7 @@ def _parse_session_json_state(path: str) -> tuple[list[dict], int]:
             data = json.load(fh)
     except OSError:
         raise
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, RecursionError, ValueError):
         raise readers.CorruptSourceFile("qwen") from None
 
     if not isinstance(data, dict):

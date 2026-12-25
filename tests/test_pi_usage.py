@@ -516,6 +516,101 @@ class PiParseAndPrivacyTests(unittest.TestCase):
         self.assertNotIn("SECRET_DOCTOR_CONTENT", text)
         self.assertNotIn("/Users/secret/project", text)
 
+    def test_hardening_non_utf8_empty_non_finite_huge_ints_and_permissions(self):
+        # Empty file returns cleanly with 0 partial.
+        empty_log = self.sessions_dir / "empty.jsonl"
+        empty_log.parent.mkdir(parents=True, exist_ok=True)
+        empty_log.write_bytes(b"")
+        self.assertEqual(([], 0), pi_usage.parse_state(str(empty_log)))
+
+        # Truncated UTF-8, NaN/Infinity, bool/neg/huge tokens, and huge int timestamp.
+        huge_ts_line = '{"type":"message","id":"ts-huge","timestamp":' + ("9" * 400) + ',"message":{"role":"assistant","usage":{"input":10,"output":2}}}'
+        bad_bytes_log = self.sessions_dir / "hardening.jsonl"
+        payload = (
+            b'{"type":"message","id":"bad-utf8","timestamp":"2026-12-20T12:00:00Z","message":{"role":"assistant","content":"\xff\xfe","usage":{"input":12,"output":3}}}\n'
+            b'{"type":"message","id":"bad-utf8-broken","content":"\xff\n'
+            b'{"type":"message","id":"nan-tok","timestamp":"2026-12-20T12:00:01Z","message":{"role":"assistant","usage":{"input":NaN,"output":5}}}\n'
+            b'{"type":"message","id":"inf-tok","timestamp":"2026-12-20T12:00:02Z","message":{"role":"assistant","usage":{"input":Infinity,"output":5}}}\n'
+            b'{"type":"message","id":"neg-inf","timestamp":"2026-12-20T12:00:03Z","message":{"role":"assistant","usage":{"input":-Infinity,"output":5}}}\n'
+            b'{"type":"message","id":"huge-tok","timestamp":"2026-12-20T12:00:04Z","message":{"role":"assistant","usage":{"input":9007199254740993,"output":1}}}\n'
+            b'{"type":"message","id":"neg-ts","timestamp":-1000,"message":{"role":"assistant","usage":{"input":10,"output":2}}}\n'
+            b'{"type":"message","id":"bool-ts","timestamp":true,"message":{"role":"assistant","usage":{"input":10,"output":2}}}\n'
+            b'{"type":"message","id":"nan-ts","timestamp":NaN,"message":{"role":"assistant","usage":{"input":10,"output":2}}}\n'
+            + huge_ts_line.encode("utf-8") + b"\n"
+            b'{"type":"message","id":"huge-int-digits","timestamp":"2026-12-20T12:00:05Z","message":{"role":"assistant","usage":{"input":' + (b"9" * 4500) + b',"output":1}}}\n'
+            b'{"type":"message","id":"good-after","timestamp":"2026-12-20T12:00:06Z","message":{"role":"assistant","model":"gpt-5.1","usage":{"input":20,"output":5,"cacheRead":2,"cacheWrite":1}}}\n'
+        )
+        bad_bytes_log.write_bytes(payload)
+
+        records, partial = pi_usage.parse_state(str(bad_bytes_log))
+        self.assertEqual(2, len(records))
+        self.assertEqual(15, records[0]["total"])
+        self.assertEqual(28, records[1]["total"])
+        self.assertEqual("gpt-5.1", records[1]["model"])
+        # 10 malformed/invalid lines: broken utf8, nan, inf, -inf, huge-tok, neg-ts, bool-ts, nan-ts, huge-ts, huge-int-digits
+        self.assertEqual(10, partial)
+
+        # Permission error on a directory during discover does not abort scanning sibling dirs.
+        good_dir = self.sessions_dir / "good-dir"
+        denied_dir = self.sessions_dir / "denied-dir"
+        good_dir.mkdir(parents=True, exist_ok=True)
+        denied_dir.mkdir(parents=True, exist_ok=True)
+        good_file = _write_jsonl(
+            good_dir / "ok.jsonl",
+            [
+                {
+                    "type": "message",
+                    "id": "m-ok",
+                    "timestamp": "2026-12-20T12:10:00Z",
+                    "message": {"role": "assistant", "usage": {"input": 7, "output": 3}},
+                }
+            ],
+        )
+
+        real_scandir = os.scandir
+
+        def flaky_scandir(path="."):
+            if os.fspath(path) == str(denied_dir):
+                raise PermissionError("access denied")
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=flaky_scandir):
+            found = pi_usage.discover()
+        self.assertIn(str(good_file), found)
+
+        # PermissionError reading one file via read_all records read_failed and keeps sibling records.
+        real_open = open
+
+        def flaky_open(path, *args, **kwargs):
+            if os.fspath(path) == str(bad_bytes_log):
+                raise PermissionError("cannot read")
+            return real_open(path, *args, **kwargs)
+
+        report = {}
+        with mock.patch("builtins.open", side_effect=flaky_open):
+            all_recs = readers.read_all(sources=["pi"], use_cache=False, collection_report=report)
+        self.assertEqual(1, len(all_recs))
+        self.assertEqual(10, all_recs[0]["total"])
+        self.assertEqual(1, report.get("skipped", {}).get("pi", {}).get("read_failed"))
+
+    def test_discover_handles_bind_mount_dir_inode_cycle(self):
+        nested = self.sessions_dir / "a" / "b"
+        nested.mkdir(parents=True, exist_ok=True)
+        f_ok = _write_jsonl(nested / "loop.jsonl", [])
+        # Simulate two distinct paths sharing the same directory inode.
+        fake_stat_result = os.stat(nested)
+        real_stat = os.stat
+
+        def aliased_stat(path, *args, **kwargs):
+            if os.fspath(path) == str(self.sessions_dir / "a"):
+                return fake_stat_result
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("os.stat", side_effect=aliased_stat):
+            found = pi_usage.discover()
+        self.assertEqual([], found)
+        self.assertTrue(f_ok.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

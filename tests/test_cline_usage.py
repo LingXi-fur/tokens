@@ -334,6 +334,218 @@ class ClineDiscoveryTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": str(custom_tasks)}, clear=False):
                 self.assertEqual([str(custom_ui)], cline_usage.discover())
 
+    def test_expanded_ai_ide_roots_cross_platform_and_override(self):
+        expected_editors = (
+            "Code",
+            "Code - Insiders",
+            "Cursor",
+            "Windsurf",
+            "VSCodium",
+            "Kiro",
+            "Trae",
+            "Antigravity",
+            "Positron",
+        )
+        ext_ids = ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline", "kilocode.kilo-code")
+        self.assertEqual(expected_editors, cline_usage.CLINE_EDITOR_DIRS)
+        self.assertEqual(("Kiro", "Trae", "Antigravity", "Positron"), cline_usage.EXTRA_CLINE_EDITOR_DIRS)
+        self.assertEqual(ext_ids, cline_usage.CLINE_EXTENSION_IDS)
+
+        darwin = cline_usage.resolve_default_roots(env={}, home="/synthetic/home", platform="darwin")
+        self.assertEqual(27, len(darwin))
+        self.assertEqual(
+            tuple(
+                f"/synthetic/home/Library/Application Support/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in expected_editors
+                for ext in ext_ids
+            ),
+            darwin,
+        )
+
+        linux_default = cline_usage.resolve_default_roots(env={}, home="/synthetic/home", platform="linux")
+        self.assertEqual(27, len(linux_default))
+        self.assertEqual(
+            tuple(
+                f"/synthetic/home/.config/{editor}/User/globalStorage/{ext}/tasks"
+                for editor in expected_editors
+                for ext in ext_ids
+            ),
+            linux_default,
+        )
+
+        linux_xdg = cline_usage.resolve_roots(
+            env={"XDG_CONFIG_HOME": "/synthetic/xdg"}, home="/synthetic/home", platform="linux"
+        )
+        self.assertEqual(27, len(linux_xdg))
+        self.assertIn(
+            "/synthetic/xdg/Kiro/User/globalStorage/saoudrizwan.claude-dev/tasks", linux_xdg
+        )
+        self.assertIn(
+            "/synthetic/xdg/Trae/User/globalStorage/rooveterinaryinc.roo-cline/tasks", linux_xdg
+        )
+        self.assertIn(
+            "/synthetic/xdg/Antigravity/User/globalStorage/kilocode.kilo-code/tasks", linux_xdg
+        )
+        self.assertIn(
+            "/synthetic/xdg/Positron/User/globalStorage/saoudrizwan.claude-dev/tasks", linux_xdg
+        )
+
+        # Blank/whitespace XDG_CONFIG_HOME falls back to ~/.config.
+        linux_blank_xdg = cline_usage.resolve_roots(
+            env={"XDG_CONFIG_HOME": "   "}, home="/synthetic/home", platform="linux"
+        )
+        self.assertEqual(linux_default, linux_blank_xdg)
+
+        win_default = cline_usage.resolve_default_roots(
+            env={}, home=r"C:\SyntheticUser", platform="win32"
+        )
+        self.assertEqual(27, len(win_default))
+        self.assertEqual(
+            tuple(
+                rf"C:\SyntheticUser\AppData\Roaming\{editor}\User\globalStorage\{ext}\tasks"
+                for editor in expected_editors
+                for ext in ext_ids
+            ),
+            win_default,
+        )
+
+        win_appdata = cline_usage.resolve_roots(
+            env={"APPDATA": r"D:\Roaming"}, home=r"C:\SyntheticUser", platform="win32"
+        )
+        self.assertEqual(27, len(win_appdata))
+        for ide in ("Kiro", "Trae", "Antigravity", "Positron"):
+            self.assertIn(
+                rf"D:\Roaming\{ide}\User\globalStorage\kilocode.kilo-code\tasks",
+                win_appdata,
+            )
+
+        # TOKENS_CLINE_DIR overrides all 27 defaults; separator-only falls back to all 27.
+        override = cline_usage.resolve_roots(
+            env={"TOKENS_CLINE_DIR": "/synthetic/only"}, home="/synthetic/home", platform="linux"
+        )
+        self.assertEqual(("/synthetic/only",), override)
+        self.assertEqual(
+            darwin,
+            cline_usage.resolve_default_roots(
+                env={"TOKENS_CLINE_DIR": "/synthetic/only"}, home="/synthetic/home", platform="darwin"
+            ),
+        )
+        self.assertEqual(
+            linux_default,
+            cline_usage.resolve_roots(
+                env={"TOKENS_CLINE_DIR": ":::"}, home="/synthetic/home", platform="linux"
+            ),
+        )
+
+    def test_discover_new_ides_dedup_hardlink_same_task_id_and_absent_skip(self):
+        ts_ms = int(datetime(2026, 12, 20, 15, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            config_root = fake_home / ".config"
+
+            def storage(editor: str, ext: str) -> Path:
+                return config_root / editor / "User" / "globalStorage" / ext / "tasks"
+
+            # Same task_id across distinct IDE roots must NOT collide or drop records.
+            kiro_ui = _write_task(
+                storage("Kiro", "saoudrizwan.claude-dev"),
+                "shared-task-id",
+                [{"ts": ts_ms, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 11, "tokensOut": 2})}],
+            )
+            trae_ui = _write_task(
+                storage("Trae", "rooveterinaryinc.roo-cline"),
+                "shared-task-id",
+                [{"ts": ts_ms + 1000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 22, "tokensOut": 4})}],
+            )
+            agy_ui = _write_task(
+                storage("Antigravity", "kilocode.kilo-code"),
+                "task-agy",
+                [{"ts": ts_ms + 2000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 33, "tokensOut": 6})}],
+            )
+            positron_ui = _write_task(
+                storage("Positron", "saoudrizwan.claude-dev"),
+                "task-positron",
+                [{"ts": ts_ms + 3000, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 44, "tokensOut": 8})}],
+            )
+
+            # Symlinked IDE root pointing to Kiro must dedup cleanly.
+            dup_link = storage("Positron", "kilocode.kilo-code")
+            dup_link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(storage("Kiro", "saoudrizwan.claude-dev"), dup_link)
+            except (OSError, NotImplementedError):
+                pass
+
+            # Hardlink inside another IDE root pointing at Kiro's ui_messages.json must dedup by inode.
+            hl_dir = storage("Trae", "kilocode.kilo-code") / "hl-task"
+            hl_dir.mkdir(parents=True, exist_ok=True)
+            hl_created = False
+            try:
+                os.link(kiro_ui, hl_dir / "ui_messages.json")
+                hl_created = True
+            except (OSError, NotImplementedError):
+                hl_created = False
+
+            all_27 = cline_usage.resolve_default_roots(
+                env={"XDG_CONFIG_HOME": str(config_root)},
+                home=str(fake_home),
+                platform="linux",
+            )
+            self.assertEqual(27, len(all_27))
+
+            scandirs: list[str] = []
+            real_scandir = os.scandir
+
+            def tracked_scandir(path="."):
+                scandirs.append(os.fspath(path))
+                return real_scandir(path)
+
+            with mock.patch.object(config, "CLINE_DIRS", all_27), \
+                    mock.patch.object(config, "TZ", ZoneInfo("UTC")), \
+                    mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": ""}, clear=False):
+                with mock.patch("os.scandir", side_effect=tracked_scandir):
+                    found = cline_usage.discover()
+                self.assertEqual(
+                    sorted([str(kiro_ui), str(trae_ui), str(agy_ui), str(positron_ui)]),
+                    found,
+                )
+                # Only existing unique roots scanned (4 populated + optional hardlink dir).
+                self.assertEqual(5 if hl_created else 4, len(scandirs))
+
+                records = readers.read_all(sources=["cline"], use_cache=False)
+                self.assertEqual(4, len(records))
+                self.assertEqual(sorted([13, 26, 39, 52]), sorted(r["total"] for r in records))
+
+    def test_get_roots_unpatched_includes_extra_ai_ides_and_handles_separator_override(self):
+        with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": ":::"}, clear=False):
+            roots = cline_usage._get_roots()
+        self.assertGreaterEqual(len(roots), len(cline_usage._DEFAULT_CONFIG_CLINE_DIRS))
+        if config.CLINE_DIRS is cline_usage._DEFAULT_CONFIG_CLINE_DIRS:
+            joined = "\n".join(roots)
+            for ide in ("Kiro", "Trae", "Antigravity", "Positron"):
+                self.assertIn(ide, joined)
+
+    def test_discover_permission_error_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good_root = Path(tmp) / "good"
+            denied_root = Path(tmp) / "denied"
+            denied_root.mkdir()
+            good_ui = _write_task(good_root, "task-ok", [])
+
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.fspath(path) == str(denied_root):
+                    raise PermissionError("access denied")
+                return real_scandir(path)
+
+            with mock.patch.dict(
+                os.environ,
+                {"TOKENS_CLINE_DIR": os.pathsep.join([str(denied_root), str(good_root)])},
+                clear=False,
+            ), mock.patch("os.scandir", side_effect=flaky_scandir):
+                self.assertEqual([str(good_ui)], cline_usage.discover())
+
 
 class ClineParseAndPrivacyTests(unittest.TestCase):
     def setUp(self):
@@ -581,6 +793,79 @@ class ClineParseAndPrivacyTests(unittest.TestCase):
         self.assertTrue(rec["billing"]["uncertain"])
         self.assertIn("invalid_input", rec["billing"]["reasons"])
         self.assertEqual([0, 0, 0, 0, 0], rec["billing"]["parts"])
+
+    def test_hardening_empty_non_utf8_nan_bool_float_huge_ints_and_permissions(self):
+        ts_ms = int(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+        # Empty file raises CorruptSourceFile (never cached as valid empty).
+        empty_dir = self.tasks_dir / "task-empty"
+        empty_dir.mkdir(parents=True, exist_ok=True)
+        empty_ui = empty_dir / "ui_messages.json"
+        empty_ui.write_bytes(b"")
+        with self.assertRaises(readers.CorruptSourceFile):
+            cline_usage.parse_state(str(empty_ui))
+
+        # Huge integer literal (>4300 digits) in outer JSON raises CorruptSourceFile.
+        huge_dir = self.tasks_dir / "task-huge-outer"
+        huge_dir.mkdir(parents=True, exist_ok=True)
+        huge_ui = huge_dir / "ui_messages.json"
+        huge_ui.write_text('[{"ts":' + ("9" * 4500) + ',"type":"say","say":"api_req_started","text":"{}"}]', encoding="utf-8")
+        with self.assertRaises(readers.CorruptSourceFile):
+            cline_usage.parse_state(str(huge_ui))
+
+        # Truncated UTF-8 inside ignored text body, NaN/Infinity/bool/float/huge token,
+        # huge int ts (10**400), and huge inner int (>4300 digits) are handled gracefully.
+        mixed_dir = self.tasks_dir / "task-mixed"
+        mixed_dir.mkdir(parents=True, exist_ok=True)
+        mixed_ui = mixed_dir / "ui_messages.json"
+        mixed_payload = (
+            b'['
+            b'{"ts":' + str(ts_ms).encode() + b',"type":"say","say":"text","text":"\xff\xfe"},'
+            b'{"ts":' + str(ts_ms + 1).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": NaN, \\"tokensOut\\": 10}"},'
+            b'{"ts":' + str(ts_ms + 2).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": Infinity, \\"tokensOut\\": 10}"},'
+            b'{"ts":' + str(ts_ms + 3).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": true, \\"tokensOut\\": 10}"},'
+            b'{"ts":' + str(ts_ms + 4).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": 1.5, \\"tokensOut\\": 10}"},'
+            b'{"ts":' + str(ts_ms + 5).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": 9007199254740993, \\"tokensOut\\": 10}"},'
+            b'{"ts":' + (b"9" * 400) + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": 10, \\"tokensOut\\": 5}"},'
+            b'{"ts":' + str(ts_ms + 6).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": ' + (b"9" * 4500) + b', \\"tokensOut\\": 5}"},'
+            b'{"ts":' + str(ts_ms + 7).encode() + b',"type":"say","say":"api_req_started","text":"{\\"tokensIn\\": 40, \\"tokensOut\\": 10}"}'
+            b']'
+        )
+        mixed_ui.write_bytes(mixed_payload)
+
+        records, partial = cline_usage.parse_state(str(mixed_ui))
+        # huge-ts + huge-inner-int -> 2 partial; 5 invalid token entries -> uncertain zeroed; 1 valid -> 50.
+        self.assertEqual(2, partial)
+        self.assertEqual(6, len(records))
+        for rec in records[:5]:
+            self.assertEqual(0, rec["total"])
+            self.assertTrue(rec["billing"]["uncertain"])
+            self.assertIn("invalid_input", rec["billing"]["reasons"])
+            self.assertEqual([0, 0, 0, 0, 0], rec["billing"]["parts"])
+        self.assertEqual(50, records[5]["total"])
+        self.assertFalse(records[5]["billing"]["uncertain"])
+
+        # PermissionError reading one file in read_all skips that file cleanly without aborting.
+        ok_ui = _write_task(
+            self.tasks_dir,
+            "task-ok-perm",
+            [{"ts": ts_ms + 8, "type": "say", "say": "api_req_started", "text": json.dumps({"tokensIn": 15, "tokensOut": 5})}],
+        )
+        real_open = open
+
+        def flaky_open(path, *args, **kwargs):
+            if os.fspath(path) == str(mixed_ui):
+                raise PermissionError("cannot read")
+            return real_open(path, *args, **kwargs)
+
+        report = {}
+        with mock.patch("builtins.open", side_effect=flaky_open):
+            all_recs = readers.read_all(sources=["cline"], use_cache=False, collection_report=report)
+        self.assertEqual(1, len(all_recs))
+        self.assertEqual(20, all_recs[0]["total"])
+        self.assertEqual(1, report.get("skipped", {}).get("cline", {}).get("read_failed"))
+        self.assertEqual(2, report.get("skipped", {}).get("cline", {}).get("parse_error"))
+        self.assertTrue(ok_ui.exists())
 
     def test_quota_reports_honest_no_signal_and_no_duplicate_output(self):
         now = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)

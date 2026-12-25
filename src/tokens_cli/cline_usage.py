@@ -21,7 +21,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import ntpath
 import os
+import posixpath
 import stat
 import sys
 
@@ -31,8 +33,80 @@ from . import config, readers
 MISSING_TIME_COUNT = 0
 ZERO_TOKEN_COUNT = 0
 
+EXTRA_CLINE_EDITOR_DIRS = (
+    "Kiro",
+    "Trae",
+    "Antigravity",
+    "Positron",
+)
+CLINE_EDITOR_DIRS = config.CLINE_EDITOR_DIRS + EXTRA_CLINE_EDITOR_DIRS
+CLINE_EXTENSION_IDS = config.CLINE_EXTENSION_IDS
+_DEFAULT_CONFIG_CLINE_DIRS = config.CLINE_DIRS
+
 _TOKEN_KEYS = ("tokensIn", "tokensOut", "cacheReads", "cacheWrites")
 _MODEL_KEYS = ("model", "apiModelId")
+
+
+def _resolve_editor_roots(editors, env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
+    env_map = os.environ if env is None else env
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    fold_case = plat in ("win32", "darwin")
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    norm = pathmod.normpath
+    base_home = config._home(home)
+
+    if is_win:
+        appdata = env_map.get("APPDATA")
+        root = appdata.strip() if isinstance(appdata, str) and appdata.strip() else pathmod.join(base_home, "AppData", "Roaming")
+        storages = (
+            pathmod.join(root, editor, "User", "globalStorage")
+            for editor in editors
+        )
+    elif plat == "darwin":
+        storages = (
+            pathmod.join(
+                base_home, "Library", "Application Support", editor, "User", "globalStorage"
+            )
+            for editor in editors
+        )
+    else:
+        xdg = env_map.get("XDG_CONFIG_HOME")
+        root = xdg.strip() if isinstance(xdg, str) and xdg.strip() else pathmod.join(base_home, ".config")
+        storages = (
+            pathmod.join(root, editor, "User", "globalStorage")
+            for editor in editors
+        )
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for storage in storages:
+        for ext_id in CLINE_EXTENSION_IDS:
+            cleaned = norm(pathmod.join(storage, ext_id, "tasks"))
+            if native:
+                key = _canon_key(cleaned)
+            else:
+                key = cleaned.lower() if fold_case else cleaned
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _resolve_cline_dirs(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
+    env_map = os.environ if env is None else env
+    native = platform is None
+    plat = sys.platform if platform is None else platform
+    is_win = plat == "win32"
+    sep = os.pathsep if native else (";" if is_win else ":")
+    override = env_map.get("TOKENS_CLINE_DIR")
+    if isinstance(override, str) and override.strip():
+        parts = [entry.strip() for entry in override.split(sep) if entry.strip()]
+        if parts:
+            return config.resolve_cline_dirs(env=env_map, home=home, platform=platform)
+    return _resolve_editor_roots(CLINE_EDITOR_DIRS, env=env_map, home=home, platform=platform)
 
 
 def resolve_default_roots(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
@@ -40,12 +114,12 @@ def resolve_default_roots(env=None, home: str | None = None, platform: str | Non
     env_map = {} if env is None else env
     if "TOKENS_CLINE_DIR" in env_map:
         env_map = {k: v for k, v in env_map.items() if k != "TOKENS_CLINE_DIR"}
-    return config.resolve_cline_dirs(env=env_map, home=home, platform=platform)
+    return _resolve_cline_dirs(env=env_map, home=home, platform=platform)
 
 
 def resolve_roots(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
     """Effective Cline-family tasks roots (honors ``TOKENS_CLINE_DIR``)."""
-    return config.resolve_cline_dirs(env=env, home=home, platform=platform)
+    return _resolve_cline_dirs(env=env, home=home, platform=platform)
 
 
 def _canon_key(path: str, *, fallback_abs: bool = False) -> str:
@@ -74,8 +148,20 @@ def _dedup_roots(roots) -> tuple[str, ...]:
 
 def _get_roots() -> tuple[str, ...]:
     override = os.environ.get("TOKENS_CLINE_DIR")
-    if override and override.strip():
-        return config.resolve_cline_dirs()
+    if isinstance(override, str) and override.strip():
+        parts = [entry.strip() for entry in override.split(os.pathsep) if entry.strip()]
+        if parts:
+            return _dedup_roots(parts)
+    if config.CLINE_DIRS is _DEFAULT_CONFIG_CLINE_DIRS:
+        return _dedup_roots(
+            tuple(config.CLINE_DIRS)
+            + _resolve_editor_roots(
+                EXTRA_CLINE_EDITOR_DIRS,
+                env=os.environ,
+                home=config.HOME,
+                platform=None,
+            )
+        )
     return _dedup_roots(config.CLINE_DIRS)
 
 
@@ -83,7 +169,10 @@ def _get_root() -> str:
     roots = _get_roots()
     first_existing = None
     for candidate in roots:
-        if not os.path.isdir(candidate):
+        try:
+            if not os.path.isdir(candidate):
+                continue
+        except (OSError, ValueError):
             continue
         if os.access(candidate, os.R_OK):
             return candidate
@@ -95,37 +184,52 @@ def _get_root() -> str:
 def discover() -> list[str]:
     """Discover readable ``<tasks_root>/<task_id>/ui_messages.json`` files.
 
-    Deduplicated by resolved path; never opens any file and never includes
-    ``api_conversation_history.json`` or symlinks.
+    Deduplicated by resolved path and file identity; never opens any file and
+    never includes ``api_conversation_history.json`` or symlinks.
     """
     found: list[str] = []
     seen: set[str] = set()
+    seen_inodes: set[tuple[int, int]] = set()
+    seen_roots: set[str] = set()
     for root in _get_roots():
-        if not os.path.isdir(root):
-            continue
         try:
-            entries = list(os.scandir(root))
-        except OSError:
+            if not os.path.isdir(root):
+                continue
+            root_key = _canon_key(root, fallback_abs=True)
+        except (OSError, ValueError):
+            continue
+        if root_key in seen_roots:
+            continue
+        seen_roots.add(root_key)
+        try:
+            with os.scandir(root) as it:
+                entries = list(it)
+        except (OSError, ValueError):
             continue
         for entry in entries:
             try:
                 if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     continue
-            except OSError:
+            except (OSError, ValueError):
                 continue
             candidate = os.path.join(entry.path, "ui_messages.json")
             try:
                 if os.path.islink(candidate):
                     continue
-                st = os.stat(candidate)
-            except OSError:
+                st = os.stat(candidate, follow_symlinks=False)
+            except (OSError, ValueError):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
             key = _canon_key(candidate, fallback_abs=True)
             if key in seen:
                 continue
+            ino_key = (st.st_dev, st.st_ino) if st.st_ino else None
+            if ino_key is not None and ino_key in seen_inodes:
+                continue
             seen.add(key)
+            if ino_key is not None:
+                seen_inodes.add(ino_key)
             found.append(candidate)
     found.sort()
     return found
@@ -134,7 +238,9 @@ def discover() -> list[str]:
 def _parse_ts_ms(value) -> datetime | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value <= 0:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value <= 0:
         return None
     try:
         return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).astimezone(config.TZ)
