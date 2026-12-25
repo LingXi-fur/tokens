@@ -362,5 +362,258 @@ class ReportTermSparklineTests(unittest.TestCase):
         self.assertIn("Last 3 days", lines[total_idx + 1])
 
 
+class ReportTermPolishTests(unittest.TestCase):
+    def test_share_bar_utf8_ascii_and_bounds(self):
+        self.assertEqual("░░░░░░░░", report_term._bar(0, 8, unicode_ok=True))
+        self.assertEqual("--------", report_term._bar(0, 8, unicode_ok=False))
+        self.assertEqual("████░░░░", report_term._bar(0.5, 8, unicode_ok=True))
+        self.assertEqual("####----", report_term._bar(0.5, 8, unicode_ok=False))
+        self.assertEqual("████████", report_term._bar(1.0, 8, unicode_ok=True))
+        self.assertEqual("########", report_term._bar(1.0, 8, unicode_ok=False))
+        # Tiny positive share remains visible as 1 filled cell; invalid values clamp cleanly.
+        self.assertEqual("█░░░░░░░", report_term._bar(0.001, 8, unicode_ok=True))
+        self.assertEqual("#-------", report_term._bar(0.001, 8, unicode_ok=False))
+        self.assertEqual("████████", report_term._bar(1.8, 8, unicode_ok=True))
+        self.assertEqual("░░░░░░░░", report_term._bar(-0.3, 8, unicode_ok=True))
+        self.assertEqual("░░░░░░░░", report_term._bar(float("nan"), 8, unicode_ok=True))
+        self.assertEqual("░░░░░░░░", report_term._bar(float("inf"), 8, unicode_ok=True))
+        self.assertEqual("░░░░░░░░", report_term._bar(None, 8, unicode_ok=True))
+        self.assertEqual("░░░░░░░░", report_term._bar(True, 8, unicode_ok=True))
+        self.assertEqual("", report_term._bar(0.5, 0, unicode_ok=True))
+
+    def test_sparkline_ascii_fallback(self):
+        self.assertEqual("", report_term.sparkline([], unicode_ok=False))
+        self.assertEqual("____", report_term.sparkline([0, 0, 0, 0], unicode_ok=False))
+        self.assertEqual("_,-:=+*#", report_term.sparkline([0, 1, 2, 3, 4, 5, 6, 7], unicode_ok=False))
+        self.assertEqual("...", report_term.sparkline([None, -1, float("nan")], unicode_ok=False))
+        self.assertEqual("_..#", report_term.sparkline([0, None, -5, 100], unicode_ok=False))
+        for ch in report_term.sparkline([0, 1, 2, 3, 4, 5, 6, 7, None], unicode_ok=False):
+            self.assertLess(ord(ch), 128)
+
+    def test_stream_supports_unicode_detection(self):
+        class _EncStream:
+            def __init__(self, encoding):
+                self.encoding = encoding
+
+        self.assertTrue(report_term._stream_supports_unicode(_EncStream("utf-8")))
+        self.assertTrue(report_term._stream_supports_unicode(_EncStream(None)))
+        self.assertFalse(report_term._stream_supports_unicode(_EncStream("cp1252")))
+        self.assertFalse(report_term._stream_supports_unicode(_EncStream("ascii")))
+        self.assertFalse(report_term._stream_supports_unicode(_EncStream("latin-1")))
+        self.assertFalse(report_term._stream_supports_unicode(_EncStream("unknown-codec-xyz")))
+
+    def test_source_and_model_share_bars_and_zero_boundaries(self):
+        rows = [
+            (
+                "2026-11-10",
+                {
+                    "total": 1000,
+                    "calls": 4,
+                    "by_model": [("claude-opus-5.5", 750), ("deepseek-v4-pro", 250)],
+                    "by_source": [("claude", 750), ("opencode", 250)],
+                    "cache_read": 0,
+                    "cache_write": 0,
+                },
+            ),
+        ]
+        en = _render_report("day", rows, "2026-11-10", "Today", lang="en")
+        self.assertIn("By model:", en)
+        self.assertIn("By source:", en)
+        self.assertIn("75.0%  ██████░░", en)
+        self.assertIn("25.0%  ██░░░░░░", en)
+        self.assertNotIn("Cache read:", en)
+
+        # Single item and zero total must not divide by zero.
+        single_zero = [
+            (
+                "2026-11-10",
+                {
+                    "total": 0,
+                    "calls": 0,
+                    "by_model": [("model-a", 0)],
+                    "by_source": [("claude", 0)],
+                    "cache_read": 0,
+                },
+            ),
+        ]
+        zero_out = _render_report("day", single_zero, "2026-11-10", "Today", lang="en")
+        self.assertIn("Total tokens: 0", zero_out)
+        self.assertIn("0.0%  ░░░░░░░░", zero_out)
+        self.assertNotIn("Cache read:", zero_out)
+
+        # Empty rows.
+        empty_en = _render_report("day", [], "2026-11-10", "Today", lang="en")
+        self.assertIn("No data in range", empty_en)
+        empty_zh = _render_report("day", [], "2026-11-10", "今天", lang="zh")
+        self.assertIn("范围内无数据", empty_zh)
+
+    def test_cjk_display_width_and_column_alignment(self):
+        self.assertEqual(8, report_term._display_width("中文模型"))
+        self.assertEqual(4, report_term._display_width("日期"))
+        self.assertEqual(8, report_term._display_width("总 token"))
+        self.assertEqual(1, report_term._display_width("e\u0301"))
+
+        rows = [
+            (
+                "2026-11-10",
+                {
+                    "total": 1000,
+                    "calls": 2,
+                    "by_model": [("中文模型", 600), ("ascii-m", 400)],
+                    "by_source": [("本地来源", 600), ("codex", 400)],
+                    "cache_read": 200,
+                },
+            ),
+        ]
+        zh = _render_report("day", rows, "2026-11-10", "今天", lang="zh")
+        lines = zh.splitlines()
+
+        # Breakdown bars must align at the exact same terminal display column.
+        bar_cols = {
+            report_term._display_width(line[:line.index("█")])
+            for line in lines
+            if "█" in line and ("%" in line)
+        }
+        self.assertEqual(1, len(bar_cols))
+
+        # Trend table header, separator, and data row must share exact display width.
+        header = next(line for line in lines if "总 token" in line and "趋势" in line)
+        sep = next(line for line in lines if line.strip().startswith("───"))
+        data_row = next(line for line in lines if line.lstrip().startswith("11-10"))
+        self.assertEqual(
+            report_term._display_width(header),
+            report_term._display_width(sep),
+        )
+        # Strip trailing now marker before comparing trend bar end column.
+        data_without_mark = data_row.split(" ◀")[0]
+        self.assertEqual(
+            report_term._display_width(sep),
+            report_term._display_width(data_without_mark),
+        )
+
+    def test_cache_read_share_summary_honest_and_bounded(self):
+        rows = [
+            (
+                "2026-11-10",
+                {
+                    "total": 1000,
+                    "calls": 3,
+                    "by_model": [("claude-opus-5.5", 1000)],
+                    "by_source": [("claude", 1000)],
+                    "cache_read": 375,
+                    "cache_write": 50,
+                },
+            ),
+        ]
+        zh = _render_report("day", rows, "2026-11-10", "今天", lang="zh")
+        en = _render_report("day", rows, "2026-11-10", "Today", lang="en")
+        self.assertIn("缓存读取：375（占总 token 37.5%）", zh)
+        self.assertIn("Cache read: 375 (37.5% of total)", en)
+
+        # Invalid or out-of-bounds cache_read values must be suppressed.
+        for bad_cache, total in (
+            (0, 1000),
+            (-10, 1000),
+            (None, 1000),
+            (True, 1000),
+            (float("nan"), 1000),
+            (float("inf"), 1000),
+            (1001, 1000),
+            (10, 0),
+        ):
+            self.assertIsNone(
+                report_term._extract_cache_read_share({"total": total, "cache_read": bad_cache})
+            )
+            bad_rows = [
+                (
+                    "2026-11-10",
+                    {
+                        "total": total,
+                        "calls": 1,
+                        "by_model": [("m", total)],
+                        "cache_read": bad_cache,
+                    },
+                ),
+            ]
+            out = _render_report("day", bad_rows, "2026-11-10", "Today", lang="en")
+            self.assertNotIn("Cache read:", out)
+
+    def test_windows_cp1252_strict_encoding_en_and_zh(self):
+        rows = [
+            (
+                "2026-11-01",
+                {
+                    "total": 100,
+                    "calls": 1,
+                    "by_model": [("model-a", 100)],
+                    "by_source": [("claude", 100)],
+                    "cache_read": 20,
+                },
+            ),
+            (
+                "2026-11-02",
+                {
+                    "total": 200,
+                    "calls": 2,
+                    "by_model": [("model-a", 150), ("model-b", 50)],
+                    "by_source": [("claude", 150), ("opencode", 50)],
+                    "cache_read": 50,
+                },
+            ),
+            (
+                "2026-11-04",
+                {
+                    "total": 400,
+                    "calls": 4,
+                    "by_model": [("model-a", 300), ("model-b", 100)],
+                    "by_source": [("claude", 300), ("opencode", 100)],
+                    "cache_read": 100,
+                },
+            ),
+        ]
+        # EN on strict cp1252 stream must encode losslessly as pure ASCII.
+        raw_en = io.BytesIO()
+        stream_en = io.TextIOWrapper(raw_en, encoding="cp1252", errors="strict")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch("sys.stdout", stream_en):
+                report_term.print_report("day", rows, "2026-11-04", "Today", lang="en")
+        stream_en.flush()
+        text_en = raw_en.getvalue().decode("cp1252")
+        self.assertTrue(text_en.isascii())
+        self.assertIn("> Today: 11-04", text_en)
+        self.assertIn("######--", text_en)
+        self.assertIn("##------", text_en)
+        self.assertIn("Cache read: 100 (25.0% of total)", text_en)
+        self.assertIn("< now", text_en)
+        self.assertNotIn("█", text_en)
+        self.assertNotIn("░", text_en)
+
+        # Consecutive rows produce ASCII delta arrow (+100%) and pipe separator.
+        seq_rows = [
+            ("2026-11-01", {"total": 100, "calls": 1, "by_model": [("m", 100)]}),
+            ("2026-11-02", {"total": 200, "calls": 1, "by_model": [("m", 200)]}),
+            ("2026-11-03", {"total": 150, "calls": 1, "by_model": [("m", 150)]}),
+        ]
+        raw_seq = io.BytesIO()
+        stream_seq = io.TextIOWrapper(raw_seq, encoding="cp1252", errors="strict")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch("sys.stdout", stream_seq):
+                report_term.print_report("day", seq_rows, "2026-11-03", "Today", lang="en")
+        stream_seq.flush()
+        text_seq = raw_seq.getvalue().decode("cp1252")
+        self.assertIn(" | vs yesterday -25%", text_seq)
+        self.assertTrue(text_seq.isascii())
+
+        # ZH and empty rows on strict cp1252 must never raise UnicodeEncodeError.
+        for lang, sample in (("zh", rows), ("zh", []), ("en", [])):
+            raw = io.BytesIO()
+            stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch("sys.stdout", stream):
+                    report_term.print_report("day", sample, "2026-11-04", "Today", lang=lang)
+            stream.flush()
+            self.assertTrue(raw.getvalue().decode("cp1252"))
+
+
 if __name__ == "__main__":
     unittest.main()

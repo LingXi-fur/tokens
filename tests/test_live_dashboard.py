@@ -2856,5 +2856,473 @@ class PricingOverridesEndpointTests(unittest.TestCase):
                     thread.join(5)
 
 
+class ServiceDiagnosticsTests(unittest.TestCase):
+    """Tests for `tokens service status` JSON diagnostics, health latency, and safe tail logs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-svc-diag-")
+        self.fake_home = Path(self._tmp.name) / "canary_home_user_xyz"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self._orig_run_cmd_patch = mock.patch(
+            "tokens_cli.service.run_service_command",
+            side_effect=AssertionError("service status must never invoke host launchctl/systemctl"),
+        )
+        self._orig_run_cmd_patch.start()
+
+    def tearDown(self):
+        self._orig_run_cmd_patch.stop()
+        self._tmp.cleanup()
+
+    def _install_managed_file(self, platform="macos", label=None, port=8765, run_at_load=True):
+        from tokens_cli import service
+
+        resolved_label = service.resolve_label(label, platform)
+        target = service.service_file_path(platform, resolved_label, home=self.fake_home)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if platform == "macos":
+            content = service.render_macos_plist(
+                label=resolved_label,
+                serve_args=["--port", str(port)],
+                python_executable="/opt/venv/bin/python3",
+                home=self.fake_home,
+            )
+            if not run_at_load:
+                content = content.replace(
+                    "<key>RunAtLoad</key>\n\t<true/>",
+                    "<key>RunAtLoad</key>\n\t<false/>",
+                )
+        else:
+            content = service.render_linux_unit(
+                serve_args=["--port", str(port)],
+                python_executable="/opt/venv/bin/python3",
+            )
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def _write_log(self, content):
+        from tokens_cli import service
+
+        log_path = service.macos_log_path(home=self.fake_home)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+        return log_path
+
+    def test_status_json_healthy_and_privacy_canary(self):
+        from tokens_cli import service
+
+        self._install_managed_file(platform="macos", port=9123)
+        api_payload = {
+            "snapshot": "snap-9",
+            "has_snapshot": True,
+            "refreshing": False,
+            "checked_at": "2026-12-25T02:00:00+00:00",
+            "error": None,
+        }
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(api_payload, None)), \
+                mock.patch.object(service.time, "perf_counter", side_effect=[10.0, 10.01244]):
+            rc = service.service_status(
+                platform="darwin",
+                home=self.fake_home,
+                as_json=True,
+                stream=out,
+            )
+        self.assertEqual(0, rc)
+        raw = out.getvalue()
+        self.assertNotIn(str(self.fake_home), raw)
+        self.assertNotIn("canary_home_user_xyz", raw)
+        self.assertNotIn("LaunchAgents", raw)
+        self.assertNotIn("tokens-serve.log", raw)
+        data = json.loads(raw)
+        self.assertEqual(1, data["schema_version"])
+        self.assertEqual("macos", data["platform"])
+        self.assertIsNone(data["file"])
+        self.assertTrue(data["installed"])
+        self.assertTrue(data["running"])
+        self.assertTrue(data["reachable"])
+        self.assertTrue(data["auto_start"])
+        self.assertEqual(9123, data["port"])
+        self.assertEqual(12.4, data["health_ms"])
+        self.assertEqual("healthy", data["status"])
+        self.assertIsNone(data["remediation"])
+        self.assertNotIn("recent_logs", data)
+
+    def test_status_json_stopped_degraded_not_installed_unsupported(self):
+        from tokens_cli import service
+
+        # 1. not_installed (macOS)
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, port=8765, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        data = json.loads(out.getvalue())
+        self.assertEqual("not_installed", data["status"])
+        self.assertFalse(data["installed"])
+        self.assertFalse(data["auto_start"])
+        self.assertFalse(data["reachable"])
+        self.assertIsNone(data["health_ms"])
+        self.assertIsNone(data["remediation"])
+
+        # 2. stopped (Linux installed but unreachable)
+        self._install_managed_file(platform="linux", port=8899)
+        for lang, expected_phrase in (("en", "systemctl --user restart"), ("zh", "systemctl --user restart")):
+            out = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(platform="linux", home=self.fake_home, lang=lang, as_json=True, stream=out)
+            self.assertEqual(0, rc)
+            data = json.loads(out.getvalue())
+            self.assertEqual("stopped", data["status"])
+            self.assertEqual("linux", data["platform"])
+            self.assertTrue(data["installed"])
+            self.assertTrue(data["auto_start"])
+            self.assertFalse(data["reachable"])
+            self.assertIsNone(data["health_ms"])
+            self.assertIn(expected_phrase, data["remediation"])
+            self.assertNotIn(str(self.fake_home), out.getvalue())
+
+        # 3. degraded (installed + port conflict http_404)
+        self._install_managed_file(platform="macos", port=9001)
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "http_404")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        data = json.loads(out.getvalue())
+        self.assertEqual("degraded", data["status"])
+        self.assertIn("lsof -i :9001", data["remediation"])
+        self.assertNotIn(str(self.fake_home), out.getvalue())
+
+        # 4. degraded (installed + reachable + scan_error with secret/path canary)
+        out = io.StringIO()
+        secret_err = f"failed reading {self.fake_home}/secret.json token=supersecret123"
+        with mock.patch.object(
+            service,
+            "fetch_status",
+            return_value=({"has_snapshot": False, "error": secret_err}, None),
+        ), mock.patch.object(service.time, "perf_counter", side_effect=[1.0, 1.005]):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        raw = out.getvalue()
+        self.assertNotIn("canary_home_user_xyz", raw)
+        self.assertNotIn("supersecret123", raw)
+        data = json.loads(raw)
+        self.assertEqual("degraded", data["status"])
+        self.assertEqual(5.0, data["health_ms"])
+        self.assertIn("<HOME>", data["scan_error"])
+        self.assertIn("<REDACTED>", data["scan_error"])
+        self.assertIsNotNone(data["remediation"])
+
+        # 5. degraded (not installed + port conflict)
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "invalid_json")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, port=9999, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        data = json.loads(out.getvalue())
+        self.assertEqual("degraded", data["status"])
+        self.assertIn("lsof -i :9999", data["remediation"])
+
+        # 6. unsupported (Windows)
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="win32", home=self.fake_home, port=8765, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        data = json.loads(out.getvalue())
+        self.assertEqual("windows", data["platform"])
+        self.assertEqual("unsupported", data["status"])
+        self.assertFalse(data["auto_start"])
+        self.assertIsNone(data["file"])
+
+    def test_status_json_handles_non_finite_latency_and_run_at_load_false(self):
+        from tokens_cli import service
+
+        self._install_managed_file(platform="macos", port=8770, run_at_load=False)
+        out = io.StringIO()
+        with mock.patch.object(
+            service,
+            "fetch_status",
+            return_value=({"has_snapshot": True, "checked_at": "2026-12-25T00:00:00+00:00"}, None),
+        ), mock.patch.object(service.time, "perf_counter", side_effect=[float("nan"), float("inf")]):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, stream=out)
+        self.assertEqual(0, rc)
+        data = json.loads(out.getvalue())
+        self.assertFalse(data["auto_start"])
+        self.assertIsNone(data["health_ms"])
+        self.assertEqual("healthy", data["status"])
+
+    def test_status_text_shows_latency_remediation_and_cp1252_safe(self):
+        from tokens_cli import service
+
+        self._install_managed_file(platform="macos", port=9200)
+        # Healthy EN & ZH
+        for lang, expected_latency in (("en", "reachable (12.4 ms)"), ("zh", "可达 (12.4 ms)")):
+            out = io.StringIO()
+            with mock.patch.object(
+                service,
+                "fetch_status",
+                return_value=({"has_snapshot": True, "checked_at": "2026-12-25T01:02:03+00:00"}, None),
+            ), mock.patch.object(service.time, "perf_counter", side_effect=[2.0, 2.0124]):
+                rc = service.service_status(platform="darwin", home=self.fake_home, lang=lang, stream=out)
+            self.assertEqual(0, rc)
+            text = out.getvalue()
+            self.assertIn(expected_latency, text)
+            if lang == "en":
+                self.assertIn("Running:   yes (http://127.0.0.1:9200)", text)
+                text.encode("cp1252")
+
+        # Stopped EN & ZH with remediation (never leaks numeric host uid)
+        with mock.patch.object(service, "get_uid", return_value=987654):
+            for lang, expected_label in (("en", "Hint:"), ("zh", "排查建议:")):
+                out = io.StringIO()
+                with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                    rc = service.service_status(platform="darwin", home=self.fake_home, lang=lang, stream=out)
+                self.assertEqual(0, rc)
+                text = out.getvalue()
+                self.assertIn(expected_label, text)
+                self.assertIn("gui/$(id -u)/io.github.tokens.serve", text)
+                self.assertNotIn("987654", text)
+                if lang == "en":
+                    text.encode("cp1252")
+
+    def test_tail_logs_redaction_missing_empty_and_large_file(self):
+        from tokens_cli import service
+
+        # Missing log file (EN, ZH, JSON)
+        for lang, phrase in (("en", "no managed log file"), ("zh", "尚未找到托管服务日志文件")):
+            out = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(platform="darwin", home=self.fake_home, lang=lang, tail_logs=5, stream=out)
+            self.assertEqual(0, rc)
+            self.assertIn(phrase, out.getvalue())
+            if lang == "en":
+                out.getvalue().encode("cp1252")
+
+        out_json = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=5, stream=out_json)
+        self.assertEqual(0, rc)
+        self.assertEqual([], json.loads(out_json.getvalue())["recent_logs"])
+
+        # Empty log file
+        self._write_log("")
+        out_empty = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, lang="en", tail_logs=5, stream=out_empty)
+        self.assertEqual(0, rc)
+        self.assertIn("empty", out_empty.getvalue())
+
+        # Redaction of paths and secrets while preserving non-secret counts
+        log_lines = [
+            "2026-12-25 line 1 startup",
+            "2026-12-25 reading /Users/alice/docs/a.log and /home/bob/data.db",
+            r"2026-12-25 win C:\Users\carol\AppData\log.txt and D:/Users/dave/file.log",
+            f"2026-12-25 custom home {self.fake_home}/state.json",
+            "2026-12-25 Authorization: Bearer abcdef1234567890 api_key=my_secret_key",
+            "2026-12-25 keys sk-proj-1234567890abcdef ghp_1234567890abcdef123456 tokens=1234 total_tokens: 500",
+        ]
+        self._write_log("\n".join(log_lines) + "\n")
+        out_red = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=5, stream=out_red)
+        self.assertEqual(0, rc)
+        raw = out_red.getvalue()
+        for forbidden in (
+            "alice",
+            "bob",
+            "carol",
+            "dave",
+            "canary_home_user_xyz",
+            "abcdef1234567890",
+            "my_secret_key",
+            "sk-proj-1234567890abcdef",
+            "ghp_1234567890abcdef123456",
+            "tokens-serve.log",
+        ):
+            self.assertNotIn(forbidden, raw)
+        recent = json.loads(raw)["recent_logs"]
+        self.assertEqual(5, len(recent))
+        self.assertIn("/Users/<user>", recent[0])
+        self.assertIn("/home/<user>", recent[0])
+        self.assertIn(r"C:\Users\<user>", recent[1])
+        self.assertIn("D:/Users/<user>", recent[1])
+        self.assertIn("<HOME>", recent[2])
+        self.assertIn("Bearer <REDACTED>", recent[3])
+        self.assertIn("api_key=<REDACTED>", recent[3])
+        self.assertIn("tokens=1234", recent[4])
+        self.assertIn("total_tokens: 500", recent[4])
+
+        # Large file (> 1 MiB) tail reads only final N complete lines
+        filler = ("2026-12-25 filler " + ("x" * 100) + "\n") * 12000
+        expected_tail = [f"tail-entry-{i}" for i in range(1, 4)]
+        self._write_log(filler + "\n".join(expected_tail) + "\n")
+        out_big = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=3, stream=out_big)
+        self.assertEqual(0, rc)
+        self.assertEqual(expected_tail, json.loads(out_big.getvalue())["recent_logs"])
+
+        # Linux journald graceful notice
+        out_linux = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="linux", home=self.fake_home, lang="en", tail_logs=10, stream=out_linux)
+        self.assertEqual(0, rc)
+        self.assertIn("journalctl --user -u tokens-serve.service -n 10", out_linux.getvalue())
+        out_linux.getvalue().encode("cp1252")
+
+        # Symlink log file refused safely
+        log_path = service.macos_log_path(home=self.fake_home)
+        secret_file = Path(self._tmp.name) / "outside_secret.txt"
+        secret_file.write_text("TOP_SECRET_OUTSIDE\n", encoding="utf-8")
+        log_path.unlink()
+        try:
+            log_path.symlink_to(secret_file)
+        except OSError:
+            pass
+        else:
+            out_sym = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=5, stream=out_sym)
+            self.assertEqual(0, rc)
+            self.assertNotIn("TOP_SECRET_OUTSIDE", out_sym.getvalue())
+            self.assertEqual([], json.loads(out_sym.getvalue())["recent_logs"])
+
+        # Parent directory symlink refused safely (Library/Logs -> outside_logs)
+        parent_home = Path(self._tmp.name) / "parent_sym_home"
+        outside_logs = Path(self._tmp.name) / "outside_logs"
+        outside_logs.mkdir(parents=True, exist_ok=True)
+        (outside_logs / "tokens-serve.log").write_text("CANARY_PARENT_SYMLINK_LEAK\n", encoding="utf-8")
+        (parent_home / "Library").mkdir(parents=True, exist_ok=True)
+        try:
+            (parent_home / "Library" / "Logs").symlink_to(outside_logs)
+        except OSError:
+            pass
+        else:
+            out_psym = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(platform="darwin", home=parent_home, as_json=True, tail_logs=5, stream=out_psym)
+            self.assertEqual(0, rc)
+            self.assertNotIn("CANARY_PARENT_SYMLINK_LEAK", out_psym.getvalue())
+            self.assertEqual([], json.loads(out_psym.getvalue())["recent_logs"])
+
+    def test_redaction_hardened_env_json_quoted_spaces_and_short_bearer(self):
+        from tokens_cli import service
+
+        lines = [
+            "OPENAI_API_KEY=custom_env_secret_999 DB_PASSWORD=hunter2_env_password MY_SECRET=topsecret_env_val",
+            "APP_PASSWD=legacy_pw_val MY_AUTH_TOKEN=tok_val_abc",
+            '{"api_key": "json_secret_val", "password": "json_pw_val", "total_tokens": 9900}',
+            'api_key="my secret with spaces" token=\'single quoted secret\'',
+            "Bearer 12345 tokens=4200 total_tokens: 9900",
+        ]
+        self._write_log("\n".join(lines) + "\n")
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=10, stream=out)
+        self.assertEqual(0, rc)
+        raw = out.getvalue()
+        for forbidden in (
+            "custom_env_secret_999",
+            "hunter2_env_password",
+            "topsecret_env_val",
+            "legacy_pw_val",
+            "tok_val_abc",
+            "json_secret_val",
+            "json_pw_val",
+            "my secret with spaces",
+            "single quoted secret",
+            "with spaces",
+            "Bearer 12345",
+        ):
+            self.assertNotIn(forbidden, raw)
+        recent = json.loads(raw)["recent_logs"]
+        self.assertIn("OPENAI_API_KEY=<REDACTED>", recent[0])
+        self.assertIn("DB_PASSWORD=<REDACTED>", recent[0])
+        self.assertIn("MY_SECRET=<REDACTED>", recent[0])
+        self.assertIn("APP_PASSWD=<REDACTED>", recent[1])
+        self.assertIn("MY_AUTH_TOKEN=<REDACTED>", recent[1])
+        self.assertIn('"api_key": "<REDACTED>"', recent[2])
+        self.assertIn('"password": "<REDACTED>"', recent[2])
+        self.assertIn('"total_tokens": 9900', recent[2])
+        self.assertIn('api_key="<REDACTED>"', recent[3])
+        self.assertIn("token='<REDACTED>'", recent[3])
+        self.assertIn("Bearer <REDACTED>", recent[4])
+        self.assertIn("tokens=4200", recent[4])
+        self.assertIn("total_tokens: 9900", recent[4])
+
+    def test_fetch_status_rejects_non_standard_nan_and_infinity(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from tokens_cli import service
+
+        for body_bytes in (
+            b'{"checked_at": NaN}',
+            b'{"checked_at": Infinity}',
+            b'{"checked_at": -Infinity}',
+        ):
+            class BadJsonHandler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+
+                def log_message(self, *args):
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), BadJsonHandler)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            try:
+                data, err = service.fetch_status(port=server.server_port, timeout=2.0)
+                self.assertIsNone(data)
+                self.assertEqual("invalid_json", err)
+                out = io.StringIO()
+                rc = service.service_status(
+                    platform="darwin",
+                    home=self.fake_home,
+                    port=server.server_port,
+                    as_json=True,
+                    stream=out,
+                )
+                self.assertEqual(0, rc)
+                payload = json.loads(out.getvalue())
+                self.assertEqual("degraded", payload["status"])
+                self.assertEqual("invalid_json", payload["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+
+    def test_tail_logs_cli_validation_en_and_zh(self):
+        from tokens_cli import service
+
+        # Invalid values exit 2 with single-line localized error
+        for bad in ("0", "-1", "-5", "201", "abc", "3.5", ""):
+            for lang in ("en", "zh"):
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr):
+                    with self.assertRaises(SystemExit) as ctx:
+                        service.run_cli(["service", "status", "--tail-logs", bad, "--lang", lang])
+                self.assertEqual(2, ctx.exception.code)
+                err_lines = stderr.getvalue().strip().splitlines()
+                self.assertEqual(1, len(err_lines), f"expected single line error for {bad!r}/{lang}: {err_lines}")
+                if lang == "zh":
+                    self.assertIn("参数无效", err_lines[0])
+                else:
+                    err_lines[0].encode("cp1252")
+
+        # Optional default without number uses DEFAULT_TAIL_LOGS
+        out = io.StringIO()
+        with mock.patch.object(service, "service_status", return_value=0) as mocked_status, \
+                mock.patch.object(sys, "stdout", out):
+            rc = service.run_cli(["service", "status", "--tail-logs", "--json"])
+        self.assertEqual(0, rc)
+        self.assertEqual(service.DEFAULT_TAIL_LOGS, mocked_status.call_args.kwargs["tail_logs"])
+        self.assertTrue(mocked_status.call_args.kwargs["as_json"])
+
+        # Direct helper rejects bool/non-int/out-of-range
+        for bad in (True, False, 0, -1, 201, 2.5, "abc"):
+            with self.assertRaises(ValueError):
+                service.service_status(platform="darwin", home=self.fake_home, tail_logs=bad)
+
+
 if __name__ == "__main__":
     unittest.main()
