@@ -77,6 +77,7 @@ DEFAULT_BASKET = (
 PART_NAMES = ("input", "output", "cache_read", "cache_write", "reasoning")
 _MILLION = Decimal(1_000_000)
 _DEFAULT_ROUTE_RATIO = Decimal("0.5")
+_DEFAULT_OPTIMIZE_TOP = 5
 _MIN_ROUTE_RATIO = Decimal("0.1")
 _MAX_ROUTE_RATIO = Decimal("0.9")
 
@@ -94,12 +95,22 @@ _TEXT = {
         "title_tool_demo": "Tool comparison ({period}, demo)",
         "title_route": "Hybrid routing simulation ({period})",
         "title_route_demo": "Hybrid routing simulation ({period}, demo)",
+        "title_optimize": "Auto hybrid routing optimizer ({period})",
+        "title_optimize_demo": "Auto hybrid routing optimizer ({period}, demo)",
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "source_line": "Sources:  {sources}",
         "sort_line": "Sort:     {sort}",
         "top_line": "Limit:    top {top}",
         "route_target_line": "Target:   {target} (lightest {ratio}% by output, then total tokens)",
+        "optimize_ratio_line": "Strategy: lightest {ratio}% of calls by output, then total tokens",
+        "optimize_vendor_line": "Vendor:   {vendor} (dominant spend)",
+        "optimize_vendor_same_line": "Vendor:   {vendor} (dominant spend; --same-vendor filter active)",
+        "optimize_headline": "Best option: route the lightest {ratio}% of calls to {target} ({vendor}) to save {savings} (-{pct}%)!",
+        "optimize_headline_nopct": "Best option: route the lightest {ratio}% of calls to {target} ({vendor}) to save {savings}!",
+        "optimize_headline_empty": "Already using the most cost-effective priced models in catalog.",
+        "optimize_headline_no_vendor": "No priced calls with vendor metadata found for --same-vendor filtering.",
+        "optimize_summary_line": "Baseline: {baseline} | Evaluated: {evaluated} priced candidate(s) | Saving options: {winners}",
         "route_headline": "Routing the lightest {ratio}% of calls to {target} saves {savings} (-{pct}%)!",
         "route_headline_nopct": "Routing the lightest {ratio}% of calls to {target} saves {savings}!",
         "route_headline_none": "No savings: {target} is already at least as expensive on the lightest {ratio}% of calls (0 routed, $0.00 saved).",
@@ -143,6 +154,8 @@ _TEXT = {
         "col_top_model": "Top Model",
         "col_status": "Status",
         "col_orig_model": "Original Model",
+        "col_rank": "Rank",
+        "col_vendor": "Vendor",
         "col_routed": "Routed",
         "col_baseline": "Baseline",
         "col_hybrid": "Hybrid",
@@ -188,9 +201,20 @@ _TEXT = {
             "Smart routing keeps calls on their original model when the target is not cheaper "
             "or lacks a rate bucket for non-zero tokens."
         ),
+        "footnote_optimize": (
+            "Scans all locally priced models with positive input or output rates (zero-price entries excluded). "
+            "Smart routing keeps calls on their original model when a candidate is not cheaper or lacks a rate bucket "
+            "for non-zero tokens. Simulated offline with official USD/1M reference rates (plus local catalog cache and overrides)."
+        ),
+        "footnote_optimize_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Scans locally priced models with positive input or output rates (zero-price entries excluded). "
+            "Smart routing keeps calls on their original model when a candidate is not cheaper or lacks a rate bucket."
+        ),
         "help_desc": (
             "Compare candidate model costs on your workload, simulate hybrid routing savings, "
-            "or compare tools side by side, using offline official reference rates."
+            "auto-rank the best lightweight routing targets, or compare tools side by side, "
+            "using offline official reference rates."
         ),
         "help_by": "comparison mode: model (default, what-if cost simulation) or tool (side-by-side by source tool)",
         "help_period": "workload window: day (1d), week (7d, default), month (30d), or all",
@@ -204,9 +228,11 @@ _TEXT = {
             "sort order; --by model: cost (default, cheapest first), delta, name; "
             "--by tool: cost (default, highest spend first), tokens, calls, rate (lowest $/1M first), name"
         ),
-        "help_top": "limit output to the first N ranked rows (1-50)",
-        "help_route": "simulate two-tier hybrid routing of the lightest calls to this cheaper model (cannot combine with --by tool)",
-        "help_ratio": "fraction of lightest priced calls to route with --route (0.1 to 0.9, default: 0.5)",
+        "help_top": "limit output to the first N ranked rows (1-50; default 5 with --optimize)",
+        "help_route": "simulate two-tier hybrid routing of the lightest calls to this cheaper model (cannot combine with --by tool or --optimize)",
+        "help_optimize": "auto-scan locally priced models and rank top hybrid routing savings (cannot combine with --route, --by tool, or --models)",
+        "help_same_vendor": "with --optimize, restrict recommendations to the same vendor as your dominant spend",
+        "help_ratio": "fraction of lightest priced calls to route with --route or --optimize (0.1 to 0.9, default: 0.5)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -214,6 +240,8 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --optimize\n"
+            "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
@@ -235,7 +263,11 @@ _TEXT = {
         "err_unpriced_route": "routing target model {model} has no pricing data; refusing to assume $0",
         "err_invalid_ratio": "invalid value for --ratio: {value}; expected a number between 0.1 and 0.9",
         "err_route_by_tool_conflict": "--route cannot be combined with --by tool",
-        "err_ratio_requires_route": "--ratio requires --route <model>",
+        "err_ratio_requires_route": "--ratio requires --route <model> or --optimize",
+        "err_optimize_route_conflict": "--optimize cannot be combined with --route",
+        "err_optimize_by_tool_conflict": "--optimize cannot be combined with --by tool",
+        "err_optimize_models_conflict": "--optimize cannot be combined with --models",
+        "err_same_vendor_requires_optimize": "--same-vendor requires --optimize",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
@@ -252,12 +284,22 @@ _TEXT = {
         "title_tool_demo": "工具横向对比（{period}，演示数据）",
         "title_route": "混合路由省钱模拟（{period}）",
         "title_route_demo": "混合路由省钱模拟（{period}，演示数据）",
+        "title_optimize": "自动混合路由优化器（{period}）",
+        "title_optimize_demo": "自动混合路由优化器（{period}，演示数据）",
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "source_line": "来源：{sources}",
         "sort_line": "排序：{sort}",
         "top_line": "数量：前 {top}",
         "route_target_line": "目标模型：{target}（按输出 token、再按总 token 取最轻 {ratio}%）",
+        "optimize_ratio_line": "策略：按输出 token、再按总 token 取最轻 {ratio}% 调用",
+        "optimize_vendor_line": "主力厂商：{vendor}（当前最大花费）",
+        "optimize_vendor_same_line": "主力厂商：{vendor}（当前最大花费；已开启 --same-vendor 同厂筛选）",
+        "optimize_headline": "最佳方案：把最轻 {ratio}% 的调用路由到 {target}（{vendor}），可节省 {savings}（-{pct}%）！",
+        "optimize_headline_nopct": "最佳方案：把最轻 {ratio}% 的调用路由到 {target}（{vendor}），可节省 {savings}！",
+        "optimize_headline_empty": "当前已使用目录中最具性价比的定价模型。",
+        "optimize_headline_no_vendor": "未找到包含厂商信息的已定价调用，无法执行 --same-vendor 同厂筛选。",
+        "optimize_summary_line": "基线：{baseline} | 已评估候选：{evaluated} 个非零定价模型 | 可省钱方案：{winners} 个",
         "route_headline": "把最轻 {ratio}% 的调用路由到 {target} 可节省 {savings}（-{pct}%）！",
         "route_headline_nopct": "把最轻 {ratio}% 的调用路由到 {target} 可节省 {savings}！",
         "route_headline_none": "无可节省金额：最轻 {ratio}% 的调用在 {target} 上不更便宜（切流 0 条，节省 $0.00）。",
@@ -301,6 +343,8 @@ _TEXT = {
         "col_top_model": "主要模型",
         "col_status": "状态",
         "col_orig_model": "原模型",
+        "col_rank": "排名",
+        "col_vendor": "厂商",
         "col_routed": "已路由",
         "col_baseline": "原价",
         "col_hybrid": "路由后",
@@ -344,7 +388,17 @@ _TEXT = {
             "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
             "智能路由在目标模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
         ),
-        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、两层混合路由省钱效果或横向对比各来源工具。",
+        "footnote_optimize": (
+            "自动扫描本地所有输入或输出费率大于 0 的已定价模型（已过滤 $0 免费/测试项）。"
+            "智能路由在候选模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
+            "基于官方 USD/百万 token 参考价（及本地缓存价目表与用户覆盖表）离线模拟。"
+        ),
+        "footnote_optimize_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "自动扫描本地所有输入或输出费率大于 0 的已定价模型（已过滤 $0 免费/测试项）。"
+            "智能路由在候选模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
+        ),
+        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、自动推荐最佳混合路由方案、模拟指定目标路由省钱效果或横向对比各来源工具。",
         "help_by": "对比维度：model（默认，模型成本模拟）或 tool（按来源工具横向对比）",
         "help_period": "统计周期：day（1天）、week（7天，默认）、month（30天）或 all（全部）",
         "help_since": "起始日期（含，YYYY-MM-DD 或相对日期）",
@@ -357,9 +411,11 @@ _TEXT = {
             "排序方式；--by model：cost（默认，模拟花费最低优先）、delta、name；"
             "--by tool：cost（默认，花费最高优先）、tokens、calls、rate（$/百万 最低优先）、name"
         ),
-        "help_top": "仅显示排序后的前 N 行（1-50）",
-        "help_route": "模拟将最轻调用路由到该轻量模型（不可与 --by tool 同时使用）",
-        "help_ratio": "配合 --route 使用的轻量调用切流比例（0.1 到 0.9，默认：0.5）",
+        "help_top": "仅显示排序后的前 N 行（1-50；--optimize 下默认为 5）",
+        "help_route": "模拟将最轻调用路由到该轻量模型（不可与 --by tool 或 --optimize 同时使用）",
+        "help_optimize": "自动扫描本地已定价模型并按省钱额排序推荐混合路由方案（不可与 --route、--by tool 或 --models 同时使用）",
+        "help_same_vendor": "配合 --optimize 使用，仅推荐与当前最大花费厂商同厂的轻量模型",
+        "help_ratio": "配合 --route 或 --optimize 使用的轻量调用切流比例（0.1 到 0.9，默认：0.5）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -367,6 +423,8 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --optimize\n"
+            "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
@@ -388,7 +446,11 @@ _TEXT = {
         "err_unpriced_route": "路由目标模型 {model} 缺少定价数据，拒绝按 $0 估算",
         "err_invalid_ratio": "--ratio 的值 {value} 无效；应为 0.1 到 0.9 之间的数字",
         "err_route_by_tool_conflict": "--route 不能与 --by tool 同时使用",
-        "err_ratio_requires_route": "--ratio 必须与 --route <模型名> 同时使用",
+        "err_ratio_requires_route": "--ratio 必须与 --route <模型名> 或 --optimize 同时使用",
+        "err_optimize_route_conflict": "--optimize 不能与 --route 同时使用",
+        "err_optimize_by_tool_conflict": "--optimize 不能与 --by tool 同时使用",
+        "err_optimize_models_conflict": "--optimize 不能与 --models 同时使用",
+        "err_same_vendor_requires_optimize": "--same-vendor 必须与 --optimize 同时使用",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
@@ -1283,6 +1345,316 @@ def _build_route_report(
     }
 
 
+def _collect_optimize_candidates(
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
+    *,
+    dominant_vendor: Optional[str] = None,
+    same_vendor: bool = False,
+) -> List[Tuple[str, List[Optional[Decimal]], Optional[str], Optional[str]]]:
+    """Return eligible priced routing candidates sorted by model name.
+
+    Honesty rules:
+    - Requires at least one positive headline rate (``input > 0`` or
+      ``output > 0``), skipping $0/free/test entries so they never dominate
+      the leaderboard.
+    - Rejects any candidate containing a negative rate.
+    - Deduplicates first-party provider-prefixed aliases (e.g.
+      ``zhipu/glm-5.3-flash`` when ``glm-5.3-flash`` exists with identical
+      rates and vendor).
+    - When ``same_vendor`` is True, restricts candidates to those matching
+      ``dominant_vendor`` case-insensitively.
+    """
+    from . import pricing_catalog
+
+    eligible_map: Dict[str, Tuple[List[Optional[Decimal]], Optional[str], Optional[str]]] = {}
+    for model_name in sorted(rates_table.keys()):
+        if not isinstance(model_name, str) or not model_name.strip():
+            continue
+        rates, rate_source, vendor = _resolve_model_rates(
+            model_name, rates_table, builtin_rates, builtin_entries, catalog,
+            overrides=overrides,
+        )
+        if rates is None or len(rates) != len(PART_NAMES):
+            continue
+        if any(r is not None and r < 0 for r in rates):
+            continue
+        inp_rate, out_rate = rates[0], rates[1]
+        if not ((inp_rate is not None and inp_rate > 0) or (out_rate is not None and out_rate > 0)):
+            continue
+        eligible_map[model_name] = (rates, rate_source, vendor)
+
+    vendor_filter = dominant_vendor.lower() if (same_vendor and dominant_vendor) else None
+    if same_vendor and not vendor_filter:
+        return []
+
+    candidates: List[Tuple[str, List[Optional[Decimal]], Optional[str], Optional[str]]] = []
+    for model_name in sorted(eligible_map.keys()):
+        rates, rate_source, vendor = eligible_map[model_name]
+        bare = pricing_catalog.first_party_bare_name(model_name)
+        if bare and bare in eligible_map:
+            bare_rates, _bare_src, bare_vendor = eligible_map[bare]
+            if bare_rates == rates and (bare_vendor or "").lower() == (vendor or "").lower():
+                continue
+        if vendor_filter is not None:
+            if not vendor or vendor.lower() != vendor_filter:
+                continue
+        candidates.append((model_name, rates, rate_source, vendor))
+    return candidates
+
+
+def _build_optimize_report(
+    matched: Sequence[Tuple[Dict[str, Any], str, str]],
+    *,
+    ratio_dec: Decimal,
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]],
+    outcomes_mod: Any,
+    readers_mod: Any,
+    same_vendor: bool,
+    sort: str,
+    top: int,
+    period: str,
+    period_start: str,
+    period_end: str,
+    computed_days: int,
+    tz_label: str,
+    demo: bool,
+    allowed_sources: Optional[set],
+) -> Dict[str, Any]:
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    baseline_cost_dec = Decimal(0)
+    actual_priced_tokens = 0
+    unpriced_calls = 0
+    unpriced_tokens = 0
+    actual_models_seen = set()
+    priced_calls: List[Dict[str, Any]] = []
+    vendor_spend: Dict[str, Decimal] = {}
+    vendor_calls: Dict[str, int] = {}
+    vendor_cache: Dict[str, Optional[str]] = {}
+
+    for record, _source, _rec_day in matched:
+        requests += 1
+        rec_model = str(record.get("model") or "unknown")
+        actual_models_seen.add(rec_model)
+
+        replay_parts, rec_total = _extract_replay_parts(record, readers_mod)
+        for idx in range(5):
+            parts_acc[idx] += replay_parts[idx]
+        total_tokens += rec_total
+
+        priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
+        if priced_parts is not None and resolved_rates is not None:
+            orig_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            actual_priced_tokens += rec_total
+            baseline_cost_dec += orig_cost
+            priced_calls.append({
+                "model": rec_model,
+                "ts": str(record.get("ts") or record.get("date") or ""),
+                "parts": list(priced_parts),
+                "output_tokens": int(priced_parts[1]),
+                "total_tokens": rec_total,
+                "orig_cost": orig_cost,
+            })
+            if rec_model not in vendor_cache:
+                _r, _s, v = _resolve_model_rates(
+                    rec_model, rates_table, builtin_rates, builtin_entries, catalog,
+                    overrides=overrides,
+                )
+                vendor_cache[rec_model] = v
+            rec_vendor = vendor_cache[rec_model]
+            if isinstance(rec_vendor, str) and rec_vendor:
+                vendor_spend[rec_vendor] = vendor_spend.get(rec_vendor, Decimal(0)) + orig_cost
+                vendor_calls[rec_vendor] = vendor_calls.get(rec_vendor, 0) + 1
+        else:
+            unpriced_calls += 1
+            unpriced_tokens += rec_total
+
+    dominant_vendor: Optional[str] = None
+    if vendor_spend:
+        dominant_vendor = min(
+            vendor_spend.keys(),
+            key=lambda v: (-vendor_spend[v], -vendor_calls[v], v),
+        )
+
+    priced_calls.sort(key=lambda c: (c["output_tokens"], c["total_tokens"], c["model"], c["ts"]))
+    n_priced = len(priced_calls)
+    if n_priced > 0:
+        raw_count = int((Decimal(n_priced) * ratio_dec).to_integral_value(rounding=ROUND_HALF_EVEN))
+        candidate_light_calls = max(1, min(n_priced, raw_count))
+    else:
+        candidate_light_calls = 0
+
+    if n_priced > 0:
+        actual_cost_json: Optional[float] = round(float(baseline_cost_dec), 6)
+    elif requests == 0:
+        actual_cost_json = 0.0
+    else:
+        actual_cost_json = None
+
+    winners: List[Tuple[Decimal, Decimal, str, Dict[str, Any]]] = []
+    candidates_evaluated = 0
+    if n_priced > 0:
+        candidates = _collect_optimize_candidates(
+            rates_table, builtin_rates, builtin_entries, catalog,
+            overrides=overrides,
+            dominant_vendor=dominant_vendor,
+            same_vendor=same_vendor,
+        )
+        candidates_evaluated = len(candidates)
+
+        kept_tail_calls = n_priced - candidate_light_calls
+        light_prepared: List[Tuple[str, int, Tuple[Tuple[int, Decimal], ...], Decimal]] = []
+        for call in priced_calls[:candidate_light_calls]:
+            mask = 0
+            nz_pairs: List[Tuple[int, Decimal]] = []
+            for slot_idx, tok in enumerate(call["parts"]):
+                if tok > 0:
+                    mask |= (1 << slot_idx)
+                    nz_pairs.append((slot_idx, Decimal(tok)))
+            light_prepared.append((call["model"], mask, tuple(nz_pairs), call["orig_cost"]))
+
+        for cand_model, cand_rates, cand_rate_source, cand_vendor in candidates:
+            none_mask = 0
+            for slot_idx, rate in enumerate(cand_rates):
+                if rate is None:
+                    none_mask |= (1 << slot_idx)
+
+            savings_dec = Decimal(0)
+            routed_calls = 0
+            kept_calls = kept_tail_calls
+            already_cheaper_or_same = 0
+            skipped_missing_rate_calls = 0
+            missing_parts_mask = 0
+
+            for c_model, c_mask, nz_pairs, orig_cost in light_prepared:
+                if c_model == cand_model:
+                    already_cheaper_or_same += 1
+                    kept_calls += 1
+                    continue
+                overlap = c_mask & none_mask
+                if overlap:
+                    missing_parts_mask |= overlap
+                    skipped_missing_rate_calls += 1
+                    kept_calls += 1
+                    continue
+                target_cost = sum(
+                    (tok_dec * cand_rates[slot_idx] for slot_idx, tok_dec in nz_pairs),
+                    Decimal(0),
+                ) / _MILLION
+                if target_cost < orig_cost:
+                    routed_calls += 1
+                    savings_dec += orig_cost - target_cost
+                else:
+                    already_cheaper_or_same += 1
+                    kept_calls += 1
+
+            if savings_dec > 0 and routed_calls > 0:
+                hybrid_cost_dec = baseline_cost_dec - savings_dec
+                savings_pct: Optional[float] = (
+                    round(float(savings_dec / baseline_cost_dec * Decimal(100)), 1)
+                    if baseline_cost_dec > 0
+                    else None
+                )
+                missing_parts = [
+                    PART_NAMES[slot_idx]
+                    for slot_idx in range(len(PART_NAMES))
+                    if missing_parts_mask & (1 << slot_idx)
+                ]
+                row = {
+                    "rank": 0,
+                    "model": cand_model,
+                    "vendor": cand_vendor,
+                    "rate_source": cand_rate_source,
+                    "rates_per_m": {
+                        name: (float(rate) if rate is not None else None)
+                        for name, rate in zip(PART_NAMES, cand_rates)
+                    },
+                    "routed_calls": routed_calls,
+                    "kept_calls": kept_calls,
+                    "already_cheaper_or_same": already_cheaper_or_same,
+                    "skipped_missing_rate_calls": skipped_missing_rate_calls,
+                    "target_missing_parts": missing_parts,
+                    "baseline_cost_usd": round(float(baseline_cost_dec), 6),
+                    "hybrid_cost_usd": round(float(hybrid_cost_dec), 6),
+                    "savings_usd": round(float(savings_dec), 6),
+                    "savings_pct": savings_pct,
+                }
+                winners.append((savings_dec, hybrid_cost_dec, cand_model, row))
+
+    winners.sort(key=lambda item: (-item[0], item[1], item[2]))
+    top_rows: List[Dict[str, Any]] = []
+    for idx, (_sav, _hyb, _name, row) in enumerate(winners[:top], start=1):
+        row["rank"] = idx
+        top_rows.append(row)
+
+    best_row = top_rows[0] if top_rows else None
+    best_savings_pct: Optional[float]
+    if best_row is not None:
+        best_savings_pct = best_row["savings_pct"]
+    elif n_priced > 0 and baseline_cost_dec > 0:
+        best_savings_pct = 0.0
+    else:
+        best_savings_pct = None
+
+    return {
+        "schema": COMPARE_SCHEMA,
+        "by": "optimize",
+        "period": period,
+        "period_start": period_start,
+        "period_end": period_end,
+        "days": computed_days,
+        "timezone": tz_label,
+        "demo": bool(demo),
+        "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+        "workload": {
+            "input_tokens": parts_acc[0],
+            "output_tokens": parts_acc[1],
+            "cache_read_tokens": parts_acc[2],
+            "cache_write_tokens": parts_acc[3],
+            "reasoning_tokens": parts_acc[4],
+            "total_tokens": total_tokens,
+            "requests": requests,
+            "actual_cost_usd": actual_cost_json,
+            "actual_priced_tokens": actual_priced_tokens,
+            "actual_unpriced_tokens": unpriced_tokens,
+            "actual_models": sorted(actual_models_seen),
+        },
+        "optimization": {
+            "ratio": float(ratio_dec),
+            "ratio_pct": round(float(ratio_dec * Decimal(100)), 1),
+            "same_vendor": bool(same_vendor),
+            "dominant_vendor": dominant_vendor,
+            "strategy": "lightest_output_then_total",
+            "baseline_cost_usd": round(float(baseline_cost_dec), 6),
+            "total_priced_calls": n_priced,
+            "candidate_light_calls": candidate_light_calls,
+            "unpriced_calls": unpriced_calls,
+            "unpriced_tokens": unpriced_tokens,
+            "candidates_evaluated": candidates_evaluated,
+            "candidates_saving": len(winners),
+            "best_model": best_row["model"] if best_row is not None else None,
+            "best_savings_usd": best_row["savings_usd"] if best_row is not None else 0.0,
+            "best_savings_pct": best_savings_pct,
+        },
+        "recommendations": top_rows,
+        "sort": sort,
+        "top": top,
+    }
+
+
 def build_compare(
     records: Sequence[Dict[str, Any]],
     *,
@@ -1293,6 +1665,8 @@ def build_compare(
     sort: str = "cost",
     top: Optional[int] = None,
     route: Optional[str] = None,
+    optimize: bool = False,
+    same_vendor: bool = False,
     ratio: Union[Decimal, int, float, str, None] = None,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
@@ -1300,21 +1674,36 @@ def build_compare(
     today: Optional[date] = None,
     tz_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the structured offline model simulation, tool comparison, or hybrid routing payload."""
+    """Build the structured offline model simulation, tool comparison, hybrid routing, or optimizer payload."""
     from . import outcomes, pricing_catalog, pricing_overrides, readers
 
     if by not in VALID_BYS:
         raise ValueError(f"invalid by: {by!r}")
-    if route is not None:
+    if not isinstance(optimize, bool):
+        raise ValueError(f"invalid optimize: {optimize!r}")
+    if not isinstance(same_vendor, bool):
+        raise ValueError(f"invalid same_vendor: {same_vendor!r}")
+    if same_vendor and not optimize:
+        raise ValueError("--same-vendor requires --optimize")
+    if optimize:
+        if route is not None:
+            raise ValueError("--optimize cannot be combined with --route")
+        if by == "tool":
+            raise ValueError("--optimize cannot be combined with --by tool")
+        if models is not None:
+            raise ValueError("--optimize cannot be combined with --models")
+        route_model: Optional[str] = None
+        ratio_dec = _coerce_ratio(ratio)
+    elif route is not None:
         if not isinstance(route, str) or not route.strip():
             raise ValueError(f"invalid route: {route!r}")
         if by == "tool":
             raise ValueError("--route cannot be combined with --by tool")
-        route_model: Optional[str] = route.strip()
+        route_model = route.strip()
         ratio_dec = _coerce_ratio(ratio)
     else:
         if ratio is not None:
-            raise ValueError("--ratio requires --route")
+            raise ValueError("--ratio requires --route or --optimize")
         route_model = None
         ratio_dec = _DEFAULT_ROUTE_RATIO
 
@@ -1348,6 +1737,33 @@ def build_compare(
     period_start, period_end, computed_days = _compute_period_bounds(
         since, until, days, min_day, max_day, anchor,
     )
+
+    if optimize:
+        builtin_rates = outcomes._builtin_reference_rates()
+        builtin_entries = pricing_catalog.builtin_reference_entries()
+        catalog = pricing_catalog.load_catalog()
+        override_rates = pricing_overrides.to_decimal_rates()
+        return _build_optimize_report(
+            matched,
+            ratio_dec=ratio_dec,
+            rates_table=rates_table,
+            builtin_rates=builtin_rates,
+            builtin_entries=builtin_entries,
+            catalog=catalog,
+            overrides=override_rates,
+            outcomes_mod=outcomes,
+            readers_mod=readers,
+            same_vendor=same_vendor,
+            sort=sort,
+            top=top if top is not None else _DEFAULT_OPTIMIZE_TOP,
+            period=effective_period,
+            period_start=period_start,
+            period_end=period_end,
+            computed_days=computed_days,
+            tz_label=tz_label,
+            demo=demo,
+            allowed_sources=allowed_sources,
+        )
 
     if route_model is not None:
         builtin_rates = outcomes._builtin_reference_rates()
@@ -1787,15 +2203,71 @@ def _route_note_lines(routing: Dict[str, Any], lang: str) -> Tuple[str, List[str
     return headline, notes
 
 
+def _optimize_note_lines(opt: Dict[str, Any], recs: Sequence[Dict[str, Any]], lang: str) -> Tuple[str, List[str]]:
+    ratio_s = _fmt_ratio_pct(opt["ratio_pct"])
+    dash = _t(lang, "dash")
+    if opt["total_priced_calls"] == 0:
+        headline = _t(lang, "route_headline_no_priced")
+    elif opt.get("same_vendor") and not opt.get("dominant_vendor"):
+        headline = _t(lang, "optimize_headline_no_vendor")
+    elif recs:
+        best = recs[0]
+        target = _clean_label(best["model"])
+        vendor = _clean_label(best["vendor"] or dash)
+        savings_s = _fmt_usd(best["savings_usd"])
+        if best["savings_pct"] is not None:
+            headline = _t(
+                lang,
+                "optimize_headline",
+                ratio=ratio_s,
+                target=target,
+                vendor=vendor,
+                savings=savings_s,
+                pct=f"{best['savings_pct']:.1f}",
+            )
+        else:
+            headline = _t(
+                lang,
+                "optimize_headline_nopct",
+                ratio=ratio_s,
+                target=target,
+                vendor=vendor,
+                savings=savings_s,
+            )
+    else:
+        headline = _t(lang, "optimize_headline_empty")
+
+    notes: List[str] = []
+    if opt["total_priced_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "optimize_summary_line",
+            baseline=_fmt_usd(opt["baseline_cost_usd"]),
+            evaluated=_fmt_int(opt["candidates_evaluated"]),
+            winners=_fmt_int(opt["candidates_saving"]),
+        ))
+    if opt["unpriced_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "route_note_unpriced",
+            calls=_fmt_int(opt["unpriced_calls"]),
+            tokens=_fmt_int(opt["unpriced_tokens"]),
+        ))
+    return headline, notes
+
+
 def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     mode = report.get("by")
     is_tool = mode == "tool"
     is_route = mode == "route"
+    is_optimize = mode == "optimize"
     period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
     if is_tool:
         title_key = "title_tool_demo" if report.get("demo") else "title_tool"
     elif is_route:
         title_key = "title_route_demo" if report.get("demo") else "title_route"
+    elif is_optimize:
+        title_key = "title_optimize_demo" if report.get("demo") else "title_optimize"
     else:
         title_key = "title_demo" if report.get("demo") else "title"
     lines = [_t(lang, title_key, period=period_label)]
@@ -1815,6 +2287,12 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
             target=_clean_label(routing["target_model"]),
             ratio=_fmt_ratio_pct(routing["ratio_pct"]),
         ))
+    if is_optimize:
+        opt = report["optimization"]
+        lines.append(_t(lang, "optimize_ratio_line", ratio=_fmt_ratio_pct(opt["ratio_pct"])))
+        if opt.get("dominant_vendor"):
+            v_key = "optimize_vendor_same_line" if opt.get("same_vendor") else "optimize_vendor_line"
+            lines.append(_t(lang, v_key, vendor=_clean_label(opt["dominant_vendor"])))
     sort_mode = report.get("sort") or "cost"
     if sort_mode != "cost":
         sort_label = _t(lang, f"sort_{sort_mode}") if sort_mode in VALID_SORTS else str(sort_mode)
@@ -1849,6 +2327,53 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
     w = report["workload"]
     if w["requests"] == 0:
         lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    if report.get("by") == "optimize":
+        opt = report["optimization"]
+        recs = report["recommendations"]
+        headline, notes = _optimize_note_lines(opt, recs, lang)
+        lines.extend(["", f"  {headline}"])
+        for note in notes:
+            lines.append(f"  {note}")
+        if recs:
+            opt_table: List[Tuple[str, str, str, str, str, str, str]] = []
+            for row in recs:
+                rank_s = f"#{row['rank']}"
+                model_s = _clean_label(row["model"])
+                vendor_s = _clean_label(row["vendor"] or dash)
+                routed_s = _fmt_int(row["routed_calls"])
+                hyb_s = _fmt_usd(row["hybrid_cost_usd"])
+                sav_s = f"-{_fmt_usd(row['savings_usd'])}"
+                pct_s = f"-{row['savings_pct']:.1f}%" if row["savings_pct"] is not None else dash
+                opt_table.append((rank_s, model_s, vendor_s, routed_s, hyb_s, sav_s, pct_s))
+            headers_o = (
+                _t(lang, "col_rank"),
+                _t(lang, "col_model"),
+                _t(lang, "col_vendor"),
+                _t(lang, "col_routed"),
+                _t(lang, "col_hybrid"),
+                _t(lang, "col_savings"),
+                _t(lang, "col_change"),
+            )
+            widths_o = [
+                max([_display_width(headers_o[i])] + [_display_width(r[i]) for r in opt_table])
+                for i in range(7)
+            ]
+            lines.append("")
+            lines.append(
+                f"  {_rpad(headers_o[0], widths_o[0])}  {_pad(headers_o[1], widths_o[1])}  "
+                f"{_pad(headers_o[2], widths_o[2])}  {_rpad(headers_o[3], widths_o[3])}  "
+                f"{_rpad(headers_o[4], widths_o[4])}  {_rpad(headers_o[5], widths_o[5])}  {headers_o[6]}"
+            )
+            for r in opt_table:
+                lines.append(
+                    f"  {_rpad(r[0], widths_o[0])}  {_pad(r[1], widths_o[1])}  "
+                    f"{_pad(r[2], widths_o[2])}  {_rpad(r[3], widths_o[3])}  "
+                    f"{_rpad(r[4], widths_o[4])}  {_rpad(r[5], widths_o[5])}  {r[6]}"
+                )
+        footnote_key = "footnote_optimize_demo" if report.get("demo") else "footnote_optimize"
+        lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
 
     if report.get("by") == "route":
@@ -2001,6 +2526,38 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         lines.append(_t(lang, "empty"))
         return "\n".join(lines)
 
+    if report.get("by") == "optimize":
+        opt = report["optimization"]
+        recs = report["recommendations"]
+        headline, notes = _optimize_note_lines(opt, recs, lang)
+        lines.append(f"**{_md_cell(headline)}**")
+        for note in notes:
+            lines.append(f"- {_md_cell(note)}")
+        lines.append("")
+        if recs:
+            lines.extend([
+                (
+                    f"| {_t(lang, 'col_rank')} | {_t(lang, 'col_model')} | "
+                    f"{_t(lang, 'col_vendor')} | {_t(lang, 'col_routed')} | "
+                    f"{_t(lang, 'col_hybrid')} | {_t(lang, 'col_savings')} | "
+                    f"{_t(lang, 'col_change')} |"
+                ),
+                "|---:|---|---|---:|---:|---:|---:|",
+            ])
+            for row in recs:
+                rank_s = f"#{row['rank']}"
+                model_code = f"`{_md_cell(row['model'])}`"
+                model_s = f"**{model_code}**" if row["rank"] == 1 else model_code
+                vendor_s = _md_cell(row["vendor"] or dash)
+                routed_s = _fmt_int(row["routed_calls"])
+                hyb_s = _fmt_usd(row["hybrid_cost_usd"])
+                sav_s = f"-{_fmt_usd(row['savings_usd'])}"
+                pct_s = f"-{row['savings_pct']:.1f}%" if row["savings_pct"] is not None else dash
+                lines.append(f"| {rank_s} | {model_s} | {vendor_s} | {routed_s} | {hyb_s} | {sav_s} | {pct_s} |")
+        footnote_key = "footnote_optimize_demo" if report.get("demo") else "footnote_optimize"
+        lines.extend(["", f"> {_t(lang, footnote_key)}"])
+        return "\n".join(lines)
+
     if report.get("by") == "route":
         routing = report["routing"]
         headline, notes = _route_note_lines(routing, lang)
@@ -2095,7 +2652,32 @@ def format_csv(report: Dict[str, Any]) -> str:
     """Render RFC 4180 CSV with formula-injection protection on text cells."""
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
-    if report.get("by") == "route":
+    if report.get("by") == "optimize":
+        opt = report["optimization"]
+        writer.writerow([
+            "rank", "model", "vendor", "rate_source", "ratio", "routed_calls",
+            "kept_calls", "already_cheaper_or_same", "skipped_missing_rate_calls",
+            "target_missing_parts", "baseline_cost_usd", "hybrid_cost_usd",
+            "savings_usd", "savings_pct",
+        ])
+        for row in report["recommendations"]:
+            writer.writerow([
+                _csv_num_cell(row["rank"]),
+                _csv_text_cell(row["model"]),
+                _csv_text_cell(row["vendor"]),
+                _csv_text_cell(row["rate_source"]),
+                _csv_num_cell(opt["ratio"]),
+                _csv_num_cell(row["routed_calls"]),
+                _csv_num_cell(row["kept_calls"]),
+                _csv_num_cell(row["already_cheaper_or_same"]),
+                _csv_num_cell(row["skipped_missing_rate_calls"]),
+                _csv_text_cell(";".join(row["target_missing_parts"])),
+                _csv_num_cell(row["baseline_cost_usd"]),
+                _csv_num_cell(row["hybrid_cost_usd"]),
+                _csv_num_cell(row["savings_usd"]),
+                _csv_num_cell(row["savings_pct"]),
+            ])
+    elif report.get("by") == "route":
         routing = report["routing"]
         writer.writerow([
             "model", "target_model", "ratio", "total_calls", "candidate_calls",
@@ -2194,6 +2776,8 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--sort", choices=VALID_SORTS, default="cost", help=_t(lang, "help_sort"))
     parser.add_argument("--top", metavar="N", help=_t(lang, "help_top"))
     parser.add_argument("--route", metavar="MODEL", help=_t(lang, "help_route"))
+    parser.add_argument("--optimize", action="store_true", help=_t(lang, "help_optimize"))
+    parser.add_argument("--same-vendor", action="store_true", help=_t(lang, "help_same_vendor"))
     parser.add_argument("--ratio", metavar="FLOAT", help=_t(lang, "help_ratio"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
@@ -2235,6 +2819,8 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "sort": "cost",
         "top": None,
         "route": None,
+        "optimize": False,
+        "same_vendor": False,
         "ratio": None,
         "demo": False,
         "lang": None,
@@ -2260,6 +2846,14 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             continue
         if tok == "--json":
             saw_json = True
+            i += 1
+            continue
+        if tok == "--optimize":
+            opts["optimize"] = True
+            i += 1
+            continue
+        if tok == "--same-vendor":
+            opts["same_vendor"] = True
             i += 1
             continue
         if tok in _VALUE_FLAGS:
@@ -2335,9 +2929,18 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
+    if opts["same_vendor"] and not opts["optimize"]:
+        return None, _fail(lang, "err_same_vendor_requires_optimize")
+    if opts["optimize"]:
+        if opts["route"] is not None:
+            return None, _fail(lang, "err_optimize_route_conflict")
+        if opts["by"] == "tool":
+            return None, _fail(lang, "err_optimize_by_tool_conflict")
+        if saw_models:
+            return None, _fail(lang, "err_optimize_models_conflict")
     if opts["route"] is not None and opts["by"] == "tool":
         return None, _fail(lang, "err_route_by_tool_conflict")
-    if saw_ratio and opts["route"] is None:
+    if saw_ratio and opts["route"] is None and not opts["optimize"]:
         return None, _fail(lang, "err_ratio_requires_route")
 
     valid_sorts = VALID_MODEL_SORTS if opts["by"] == "model" else VALID_TOOL_SORTS
@@ -2433,6 +3036,8 @@ def run_cli(
             sort=opts["sort"],
             top=opts["top"],
             route=opts["route"],
+            optimize=opts["optimize"],
+            same_vendor=opts["same_vendor"],
             ratio=opts["ratio"],
             since_override=since_bound,
             until_override=until_bound,
