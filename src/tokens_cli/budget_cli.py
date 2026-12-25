@@ -69,7 +69,8 @@ _BUDGET_TEXT = {
         "pace_line": "  Pace:     {burn}/day · Projected month-end: {projected}",
         "cap_hit_reached": "{sep} Monthly cap reached",
         "cap_hit_date": "{sep} Est. cap hit: {day} ({days}d)",
-        "runway_safe": "  Safe runway: {allowance}/day across {days} {day_word} left",
+        "runway_safe": "  Safe runway: {allowance}/day across {days} days left",
+        "runway_safe_one": "  Safe runway: {allowance}/day across {days} day left",
         "runway_over": "  Over monthly budget by {overage}",
         "forecast_line": "  Forecast: {body}",
         "trend_accelerating": "accelerating",
@@ -124,7 +125,8 @@ _BUDGET_TEXT = {
         "gh_pace": "- Pace: {burn}/day · Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
         "gh_cap_hit_reached": " · Monthly cap reached",
         "gh_cap_hit_date": " · Est. cap hit: {day} ({days}d)",
-        "gh_runway_safe": "- Safe runway: {allowance}/day across {days} {day_word} left",
+        "gh_runway_safe": "- Safe runway: {allowance}/day across {days} days left",
+        "gh_runway_safe_one": "- Safe runway: {allowance}/day across {days} day left",
         "gh_runway_over": "- Over monthly budget by {overage}",
         "gh_forecast_line": "- {body}",
         "gh_sources": "- Top sources: {items}",
@@ -147,6 +149,7 @@ _BUDGET_TEXT = {
         "cap_hit_reached": "{sep} 已达本月上限",
         "cap_hit_date": "{sep} 预计触顶：{day}（{days} 天后）",
         "runway_safe": "  安全日均额度：{allowance}/天（本月剩余 {days} 天）",
+        "runway_safe_one": "  安全日均额度：{allowance}/天（本月剩余 {days} 天）",
         "runway_over": "  已超出月度预算 {overage}",
         "forecast_line": "  预测：{body}",
         "trend_accelerating": "加速",
@@ -202,6 +205,7 @@ _BUDGET_TEXT = {
         "gh_cap_hit_reached": " · 已达本月上限",
         "gh_cap_hit_date": " · 预计触顶：{day}（{days} 天后）",
         "gh_runway_safe": "- 安全日均额度：{allowance}/天（本月剩余 {days} 天）",
+        "gh_runway_safe_one": "- 安全日均额度：{allowance}/天（本月剩余 {days} 天）",
         "gh_runway_over": "- 已超出月度预算 {overage}",
         "gh_forecast_line": "- {body}",
         "gh_sources": "- 主要来源：{items}",
@@ -804,14 +808,15 @@ def _format_forecast_lines(forecast, *, lang="en", sep="·", markdown=False):
         and isinstance(remaining_days, int)
         and remaining_days >= 1
     ):
-        key = "gh_runway_safe" if markdown else "runway_safe"
-        day_word = "day" if remaining_days == 1 else "days"
+        if remaining_days == 1:
+            key = "gh_runway_safe_one" if markdown else "runway_safe_one"
+        else:
+            key = "gh_runway_safe" if markdown else "runway_safe"
         lines.append(_text(
             lang,
             key,
             allowance=_format_usd(float(allowance)),
             days=remaining_days,
-            day_word=day_word,
         ))
 
     parts = []
