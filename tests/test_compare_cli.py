@@ -20,7 +20,7 @@ from unittest import mock
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from tokens_cli import cli, compare_cli, config, outcomes, pricing_catalog, readers, sources
+from tokens_cli import cli, compare_cli, config, outcomes, pricing_catalog, pricing_overrides, readers, sources
 from tests import test_json_contracts
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1558,6 +1558,425 @@ class CompareHybridRoutingTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("混合路由省钱模拟", proc.stdout)
             self.assertIn("可节省", proc.stdout)
+
+
+class CompareAutoOptimizerTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def test_optimize_exact_decimal_ranking_tie_break_and_free_filtering(self):
+        # Controlled rate table covering:
+        # - flagship-a (vendor alpha): expensive
+        # - mid-b (vendor beta): medium savings
+        # - cheap-a (vendor alpha): tied best savings with cheap-b (alpha comes before beta alphabetically)
+        # - cheap-b (vendor beta): tied best savings with cheap-a
+        # - free-zero (vendor alpha): all zeros -> MUST be skipped
+        # - cache-only (vendor alpha): input=0, output=0, cache_read=0.01 -> MUST be skipped
+        # - neg-bad (vendor alpha): negative rate -> MUST be skipped
+        # - all-none (vendor alpha): all None -> MUST be skipped
+        # - alpha/cheap-a (vendor alpha): identical first-party alias -> MUST be deduped
+        fake_rates = {
+            "flagship-a": [Decimal("10"), Decimal("40"), Decimal("1"), Decimal("2"), Decimal("40")],
+            "mid-b": [Decimal("2"), Decimal("8"), Decimal("0.2"), Decimal("0.5"), Decimal("8")],
+            "cheap-b": [Decimal("0.2"), Decimal("1"), Decimal("0.02"), Decimal("0.1"), Decimal("1")],
+            "cheap-a": [Decimal("0.2"), Decimal("1"), Decimal("0.02"), Decimal("0.1"), Decimal("1")],
+            "anthropic/cheap-a": [Decimal("0.2"), Decimal("1"), Decimal("0.02"), Decimal("0.1"), Decimal("1")],
+            "free-zero": [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+            "cache-only": [Decimal("0"), Decimal("0"), Decimal("0.01"), Decimal("0"), Decimal("0")],
+            "neg-bad": [Decimal("-1"), Decimal("0.5"), Decimal("0"), Decimal("0"), Decimal("0")],
+            "all-none": [None, None, None, None, None],
+            "pricier-c": [Decimal("20"), Decimal("80"), Decimal("2"), Decimal("4"), Decimal("80")],
+        }
+        fake_entries = {
+            "flagship-a": {"vendor": "anthropic"},
+            "mid-b": {"vendor": "openai"},
+            "cheap-a": {"vendor": "anthropic"},
+            "anthropic/cheap-a": {"vendor": "anthropic"},
+            "cheap-b": {"vendor": "openai"},
+            "free-zero": {"vendor": "anthropic"},
+            "cache-only": {"vendor": "anthropic"},
+            "neg-bad": {"vendor": "anthropic"},
+            "all-none": {"vendor": "anthropic"},
+            "pricier-c": {"vendor": "google"},
+        }
+        recs = [
+            _make_record(
+                ts="2026-12-23T10:00:00Z", model="flagship-a",
+                inp=200_000, out=20_000, cache_read=100_000, cache_write=10_000, reasoning=5_000,
+            ),
+            _make_record(
+                ts="2026-12-23T11:00:00Z", model="flagship-a",
+                inp=300_000, out=80_000, cache_read=200_000, cache_write=20_000, reasoning=10_000,
+            ),
+        ]
+
+        def _cost(parts, r):
+            return sum(Decimal(p) * rate for p, rate in zip(parts, r)) / Decimal(1_000_000)
+
+        p1 = [200_000, 20_000, 100_000, 10_000, 5_000]
+        p2 = [300_000, 80_000, 200_000, 20_000, 10_000]
+        expected_base = _cost(p1, fake_rates["flagship-a"]) + _cost(p2, fake_rates["flagship-a"])
+        expected_hyb_cheap = _cost(p1, fake_rates["cheap-a"]) + _cost(p2, fake_rates["flagship-a"])
+        expected_sav_cheap = expected_base - expected_hyb_cheap
+        expected_pct_cheap = round(float(expected_sav_cheap / expected_base * Decimal(100)), 1)
+
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            report = compare_cli.build_compare(
+                recs, optimize=True, ratio="0.5", today=self.today, tz_name="UTC",
+            )
+
+        self.assertEqual(report["by"], "optimize")
+        self.assertEqual(report["top"], 5)
+        opt = report["optimization"]
+        self.assertEqual(opt["dominant_vendor"], "anthropic")
+        # Eligible: flagship-a, mid-b, cheap-a, cheap-b, pricier-c (5 total; free/cache-only/neg/none/alias excluded)
+        self.assertEqual(opt["candidates_evaluated"], 5)
+        self.assertEqual(opt["candidates_saving"], 3)
+        self.assertEqual(opt["total_priced_calls"], 2)
+        self.assertEqual(opt["candidate_light_calls"], 1)
+        self.assertAlmostEqual(opt["baseline_cost_usd"], float(expected_base), places=6)
+        self.assertEqual(opt["best_model"], "cheap-a")
+        self.assertAlmostEqual(opt["best_savings_usd"], float(expected_sav_cheap), places=6)
+        self.assertEqual(opt["best_savings_pct"], expected_pct_cheap)
+
+        top_recs = report["recommendations"]
+        self.assertEqual([r["model"] for r in top_recs], ["cheap-a", "cheap-b", "mid-b"])
+        self.assertEqual([r["rank"] for r in top_recs], [1, 2, 3])
+        self.assertAlmostEqual(top_recs[0]["hybrid_cost_usd"], float(expected_hyb_cheap), places=6)
+        self.assertAlmostEqual(top_recs[0]["savings_usd"], float(expected_sav_cheap), places=6)
+        self.assertEqual(top_recs[0]["routed_calls"], 1)
+        self.assertEqual(top_recs[0]["kept_calls"], 1)
+
+        # --top 2 slices recommendations while keeping full candidates_saving count
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r_top2 = compare_cli.build_compare(
+                recs, optimize=True, ratio=0.5, top=2, today=self.today, tz_name="UTC",
+            )
+        self.assertEqual([r["model"] for r in r_top2["recommendations"]], ["cheap-a", "cheap-b"])
+        self.assertEqual(r_top2["top"], 2)
+        self.assertEqual(r_top2["optimization"]["candidates_saving"], 3)
+
+    def test_optimize_same_vendor_picks_dominant_by_spend_not_calls(self):
+        fake_rates = {
+            "opus-x": [Decimal("10"), Decimal("50"), Decimal("1"), Decimal("2"), None],
+            "haiku-x": [Decimal("0.5"), Decimal("2"), Decimal("0.05"), Decimal("0.1"), None],
+            "cheap-other": [Decimal("0.1"), Decimal("0.4"), Decimal("0.01"), Decimal("0.02"), None],
+        }
+        fake_entries = {
+            "opus-x": {"vendor": "anthropic"},
+            "haiku-x": {"vendor": "anthropic"},
+            "cheap-other": {"vendor": "openai"},
+        }
+        # 1 expensive anthropic call > 3 tiny openai calls in spend!
+        recs = [
+            _make_record(ts="2026-12-23T09:00:00Z", model="opus-x", inp=500_000, out=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", model="cheap-other", inp=1_000, out=500),
+            _make_record(ts="2026-12-23T10:01:00Z", model="cheap-other", inp=1_000, out=500),
+            _make_record(ts="2026-12-23T10:02:00Z", model="cheap-other", inp=1_000, out=500),
+        ]
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r_all = compare_cli.build_compare(recs, optimize=True, ratio="0.9", today=self.today, tz_name="UTC")
+            r_same = compare_cli.build_compare(
+                recs, optimize=True, same_vendor=True, ratio="0.9", today=self.today, tz_name="UTC",
+            )
+        self.assertEqual(r_all["optimization"]["dominant_vendor"], "anthropic")
+        self.assertEqual(r_all["recommendations"][0]["model"], "cheap-other")
+        self.assertEqual(r_same["optimization"]["dominant_vendor"], "anthropic")
+        self.assertTrue(r_same["optimization"]["same_vendor"])
+        self.assertEqual([r["model"] for r in r_same["recommendations"]], ["haiku-x"])
+        self.assertEqual(r_same["optimization"]["candidates_evaluated"], 2)
+
+        # --same-vendor with no vendor metadata -> honest empty message
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value={}), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r_nov = compare_cli.build_compare(
+                recs, optimize=True, same_vendor=True, ratio="0.5", today=self.today, tz_name="UTC",
+            )
+        self.assertIsNone(r_nov["optimization"]["dominant_vendor"])
+        self.assertEqual(r_nov["recommendations"], [])
+        self.assertEqual(r_nov["optimization"]["candidates_evaluated"], 0)
+        self.assertIn("vendor metadata", compare_cli.format_terminal(r_nov, lang="en"))
+        self.assertIn("未找到包含厂商信息", compare_cli.format_terminal(r_nov, lang="zh"))
+
+    def test_optimize_already_cheapest_honest_empty_and_missing_bucket_skip(self):
+        fake_rates = {
+            "flagship": [Decimal("10"), Decimal("40"), Decimal("1"), Decimal("2"), Decimal("40")],
+            "cheapest-no-rs": [Decimal("0.05"), Decimal("0.2"), Decimal("0.01"), Decimal("0"), None],
+            "budget-full": [Decimal("0.2"), Decimal("0.8"), Decimal("0.02"), Decimal("0"), Decimal("0.8")],
+        }
+        fake_entries = {
+            "flagship": {"vendor": "alpha"},
+            "cheapest-no-rs": {"vendor": "beta"},
+            "budget-full": {"vendor": "gamma"},
+        }
+        # Only reasoning>0 call -> cheapest-no-rs must be skipped honestly; budget-full wins!
+        rs_rec = _make_record(
+            ts="2026-12-23T09:00:00Z", model="flagship",
+            inp=100_000, out=20_000, cache_read=50_000, cache_write=10_000, reasoning=15_000,
+        )
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r_rs = compare_cli.build_compare([rs_rec], optimize=True, today=self.today, tz_name="UTC")
+        self.assertEqual([r["model"] for r in r_rs["recommendations"]], ["budget-full"])
+
+        # Already on budget-full (with reasoning>0) -> no cheaper valid candidate -> empty!
+        already = _make_record(
+            ts="2026-12-23T09:00:00Z", model="budget-full",
+            inp=100_000, out=20_000, cache_read=50_000, cache_write=10_000, reasoning=15_000,
+        )
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r_opt = compare_cli.build_compare([already], optimize=True, today=self.today, tz_name="UTC")
+        self.assertEqual(r_opt["recommendations"], [])
+        self.assertIsNone(r_opt["optimization"]["best_model"])
+        self.assertEqual(r_opt["optimization"]["best_savings_usd"], 0.0)
+        self.assertEqual(r_opt["optimization"]["best_savings_pct"], 0.0)
+        term_en = compare_cli.format_terminal(r_opt, lang="en")
+        term_en.encode("cp1252")
+        self.assertIn("Already using the most cost-effective priced models in catalog", term_en)
+        self.assertIn("当前已使用目录中最具性价比的定价模型", compare_cli.format_terminal(r_opt, lang="zh"))
+        self.assertIn("Already using the most cost-effective priced models in catalog", compare_cli.format_markdown(r_opt, lang="en"))
+        self.assertEqual(len(list(csv.reader(io.StringIO(compare_cli.format_csv(r_opt), newline="")))), 1)
+
+    def test_optimize_unpriced_and_zero_calls(self):
+        priced = _make_record(ts="2026-12-23T09:00:00Z", model="glm-5.4", inp=100_000, out=20_000)
+        unpriced = _make_record(ts="2026-12-23T10:00:00Z", model="private-unpriced-xyz", inp=500_000, out=100_000)
+        r_mix = compare_cli.build_compare([priced, unpriced], optimize=True, today=self.today, tz_name="UTC")
+        opt = r_mix["optimization"]
+        self.assertEqual(opt["total_priced_calls"], 1)
+        self.assertEqual(opt["unpriced_calls"], 1)
+        self.assertEqual(opt["unpriced_tokens"], 600_000)
+        self.assertGreater(len(r_mix["recommendations"]), 0)
+        self.assertIn("Excluded: 1 unpriced call(s) (600,000 tokens)", compare_cli.format_terminal(r_mix, lang="en"))
+        self.assertIn("已排除：1 条未定价调用", compare_cli.format_terminal(r_mix, lang="zh"))
+
+        r_only_unp = compare_cli.build_compare([unpriced], optimize=True, today=self.today, tz_name="UTC")
+        self.assertIsNone(r_only_unp["workload"]["actual_cost_usd"])
+        self.assertEqual(r_only_unp["optimization"]["total_priced_calls"], 0)
+        self.assertEqual(r_only_unp["recommendations"], [])
+        self.assertIn("No priced calls", compare_cli.format_terminal(r_only_unp, lang="en"))
+        self.assertIn("没有可用于模拟路由的已定价调用", compare_cli.format_terminal(r_only_unp, lang="zh"))
+
+        r_empty = compare_cli.build_compare([], optimize=True, today=self.today, tz_name="UTC")
+        self.assertEqual(r_empty["workload"]["requests"], 0)
+        self.assertEqual(r_empty["optimization"]["candidates_evaluated"], 0)
+        self.assertEqual(r_empty["recommendations"], [])
+        self.assertEqual(len(list(csv.reader(io.StringIO(compare_cli.format_csv(r_empty), newline="")))), 1)
+        self.assertIn("No usage records", compare_cli.format_terminal(r_empty, lang="en"))
+        self.assertIn("没有用量记录", compare_cli.format_markdown(r_empty, lang="zh"))
+
+    def test_optimize_conflict_matrix_single_line_exit_2_en_and_zh(self):
+        cases = [
+            (["compare", "--optimize", "--route", "glm-5.3-flash"], "cannot be combined with --route", "不能与 --route"),
+            (["compare", "--route", "glm-5.3-flash", "--optimize"], "cannot be combined with --route", "不能与 --route"),
+            (["compare", "--optimize", "--by", "tool"], "cannot be combined with --by tool", "不能与 --by tool"),
+            (["compare", "--by", "tool", "--optimize"], "cannot be combined with --by tool", "不能与 --by tool"),
+            (["compare", "--optimize", "--models", "glm-5.3-flash"], "cannot be combined with --models", "不能与 --models"),
+            (["compare", "--models", "glm-5.3-flash", "--optimize"], "cannot be combined with --models", "不能与 --models"),
+            (["compare", "--same-vendor"], "--same-vendor requires --optimize", "--same-vendor 必须与"),
+            (["compare", "--same-vendor", "--route", "glm-5.3-flash"], "--same-vendor requires --optimize", "--same-vendor 必须与"),
+            (["compare", "--route", "glm-5.3-flash", "--same-vendor"], "--same-vendor requires --optimize", "--same-vendor 必须与"),
+            (["compare", "--same-vendor", "--by", "tool"], "--same-vendor requires --optimize", "--same-vendor 必须与"),
+            (["compare", "--by", "tool", "--same-vendor"], "--same-vendor requires --optimize", "--same-vendor 必须与"),
+            (["compare", "--ratio", "0.5"], "--ratio requires --route", "--ratio 必须与"),
+            (["compare", "--optimize", "--ratio", "0.05"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--optimize", "--ratio", "0.95"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--optimize", "--ratio", "NaN"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--optimize", "--ratio", "Inf"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--optimize", "--sort", "rate"], "--by model", "--by model"),
+            (["compare", "--optimize", "--top", "0"], "invalid value for --top", "--top"),
+            (["compare", "--optimize", "--top", "51"], "invalid value for --top", "--top"),
+            (["compare", "--demo", "--optimize", "--json", "--format", "csv"], "--json cannot be combined", "--json 不能与"),
+        ]
+        for argv, en_sub, zh_sub in cases:
+            for lang, sub in (("en", en_sub), ("zh", zh_sub)):
+                with self.subTest(argv=argv, lang=lang):
+                    full_argv = ["compare", "--lang", lang] + argv[1:]
+                    rc, out, err = _run_cli(full_argv, today=self.today)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(len(err.strip().splitlines()), 1)
+                    self.assertIn(sub, err)
+
+        # Boundary ratios and top succeed with --optimize
+        for extra in (["--ratio", "0.1"], ["--ratio", "0.9"], ["--top", "1"], ["--top", "50"]):
+            rc, _out, err = _run_cli(["compare", "--demo", "--optimize"] + extra + ["--json"], today=self.today)
+            self.assertEqual(rc, 0, err)
+
+        # Direct API guards
+        rec = _make_record(ts="2026-12-23T10:00:00Z", model="glm-5.4", inp=1000, out=1000)
+        for kwargs in (
+            {"same_vendor": True},
+            {"optimize": True, "route": "glm-5.3-flash"},
+            {"optimize": True, "by": "tool"},
+            {"optimize": True, "models": ["glm-5.3-flash"]},
+            {"optimize": "yes"},
+            {"same_vendor": "yes"},
+            {"optimize": True, "ratio": "0.05"},
+            {"ratio": "0.5"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                compare_cli.build_compare([rec], today=self.today, tz_name="UTC", **kwargs)
+
+    def test_optimize_formats_escaping_csv_formula_privacy_demo_cp1252_and_help(self):
+        # Hostile candidate model & vendor names for Markdown escaping and CSV formula protection
+        evil_base = "base-expensive"
+        evil_model = "=SUM(A1)|`bad`\nmodel"
+        evil_vendor = "@evil|vendor`"
+        fake_rates = {
+            evil_base: [Decimal("10"), Decimal("40"), Decimal("1"), Decimal("2"), Decimal("40")],
+            evil_model: [Decimal("0.1"), Decimal("0.5"), Decimal("0.01"), Decimal("0"), Decimal("0.5")],
+        }
+        fake_entries = {
+            evil_base: {"vendor": "alpha"},
+            evil_model: {"vendor": evil_vendor},
+        }
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", model=evil_base,
+            inp=100_000, out=20_000,
+            cwd="/synthetic/alice/secret-opt-repo",
+            session="secret-opt-session",
+            prompt="SECRET_OPT_PROMPT",
+        )
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value=fake_entries), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            report = compare_cli.build_compare([rec], optimize=True, today=self.today, tz_name="UTC")
+
+        md_en = compare_cli.format_markdown(report, lang="en")
+        self.assertIn("\\|", md_en)
+        self.assertIn("\\`", md_en)
+        self.assertNotIn("`bad`\nmodel", md_en)
+
+        csv_out = compare_cli.format_csv(report)
+        self.assertFalse(csv_out.startswith("\ufeff"))
+        self.assertIn("\r\n", csv_out)
+        parsed = list(csv.reader(io.StringIO(csv_out, newline="")))
+        self.assertEqual(parsed[0][0], "rank")
+        self.assertEqual(parsed[0][1], "model")
+        self.assertEqual(parsed[0][2], "vendor")
+        self.assertTrue(parsed[1][1].startswith("'="))
+        self.assertTrue(parsed[1][2].startswith("'@"))
+
+        # --demo with zero log read & zero network guard across all formats & EN/ZH
+        with mock.patch.object(readers, "read_all", side_effect=AssertionError("must not read logs")), \
+             mock.patch.object(sources, "resolve", side_effect=AssertionError("must not resolve sources")), \
+             mock.patch.object(socket, "create_connection", side_effect=AssertionError("network forbidden")), \
+             mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("network forbidden")):
+            for fmt in ("table", "term", "markdown", "md", "json", "csv"):
+                for lang in ("en", "zh"):
+                    with self.subTest(fmt=fmt, lang=lang):
+                        rc, out, err = _run_cli(
+                            ["compare", "--demo", "--optimize", "--format", fmt, "--lang", lang],
+                            today=self.today,
+                        )
+                        self.assertEqual(rc, 0, err)
+                        if lang == "en":
+                            out.encode("cp1252")
+                        if fmt == "json":
+                            self.assertNotIn("NaN", out)
+                            self.assertNotIn("Infinity", out)
+                            data = json.loads(out)
+                            self.assertTrue(data["demo"])
+                            self.assertEqual(data["by"], "optimize")
+                            self.assertGreater(len(data["recommendations"]), 0)
+
+        # Privacy canary check with real records_loader
+        for fmt in ("table", "markdown", "csv", "json"):
+            rc, out, err = _run_cli(
+                ["compare", "--optimize", "--same-vendor", "--format", fmt, "--lang", "en"],
+                records_loader=lambda **_kw: [_make_record(
+                    ts="2026-12-23T10:00:00Z", model="claude-opus-5.5",
+                    inp=50_000, out=10_000,
+                    cwd="/synthetic/alice/secret-opt-repo",
+                    session="secret-opt-session",
+                    prompt="SECRET_OPT_PROMPT",
+                )],
+                today=self.today,
+            )
+            self.assertEqual(rc, 0, err)
+            out.encode("cp1252")
+            for canary in ("secret-opt-repo", "/synthetic/alice", "secret-opt-session", "SECRET_OPT_PROMPT"):
+                self.assertNotIn(canary, out)
+
+        # table == term, markdown == md, --json == --format json
+        rc1, t1, _ = _run_cli(["compare", "--demo", "--optimize", "--format", "table"], today=self.today)
+        rc2, t2, _ = _run_cli(["compare", "--demo", "--optimize", "--format", "term"], today=self.today)
+        self.assertEqual((rc1, rc2, t1), (0, 0, t2))
+        rc3, m1, _ = _run_cli(["compare", "--demo", "--optimize", "--format", "markdown"], today=self.today)
+        rc4, m2, _ = _run_cli(["compare", "--demo", "--optimize", "--format", "md"], today=self.today)
+        self.assertEqual((rc3, rc4, m1), (0, 0, m2))
+        rc5, j1, _ = _run_cli(["compare", "--demo", "--optimize", "--json"], today=self.today)
+        rc6, j2, _ = _run_cli(["compare", "--demo", "--optimize", "--format", "json"], today=self.today)
+        self.assertEqual((rc5, rc6, json.loads(j1)), (0, 0, json.loads(j2)))
+
+        # --since/--until/--source filters work with --optimize
+        rc_f, out_f, err_f = _run_cli(
+            [
+                "compare", "--demo", "--optimize", "--same-vendor",
+                "--source", "claude", "--period", "month", "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_f, 0, err_f)
+        pf = json.loads(out_f)
+        self.assertEqual(pf["sources_filter"], ["claude"])
+        self.assertEqual(pf["optimization"]["dominant_vendor"], "anthropic")
+        for row in pf["recommendations"]:
+            self.assertEqual(row["vendor"], "anthropic")
+
+        # Help advertises --optimize and --same-vendor in EN and ZH
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["compare", "--help", "--lang", lang])
+            self.assertEqual(rc, 0, err)
+            for token in ("--optimize", "--same-vendor", "--ratio"):
+                self.assertIn(token, out)
+
+        # Subprocess UTF-8 smoke test
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["USERPROFILE"] = tmp
+            env["PYTHONPATH"] = str(SRC)
+            env["PYTHONIOENCODING"] = "utf-8"
+            proc = subprocess.run(
+                [sys.executable, "-m", "tokens_cli", "compare", "--demo", "--optimize", "--same-vendor", "--lang", "zh"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("自动混合路由优化器", proc.stdout)
+            self.assertIn("最佳方案", proc.stdout)
 
 
 if __name__ == "__main__":
