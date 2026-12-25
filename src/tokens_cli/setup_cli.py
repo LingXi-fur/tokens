@@ -53,6 +53,7 @@ STATUS_STATE_NOT_DETECTED = "not_detected"
 STATUS_CATEGORY_STATUSBAR = "statusbar"
 STATUS_CATEGORY_MCP = "mcp"
 _STATUS_FORBIDDEN_FLAGS = ("--dry-run", "--uninstall", "--force", "--print", "--command")
+_STATUS_ONLY_FLAGS = ("--fix-hints", "--strict")
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
@@ -280,6 +281,16 @@ _SETUP_TEXT = {
         "status_forbidden_flag": (
             "error: {flag} cannot be used with `tokens setup status` (read-only)"
         ),
+        "status_only_flag": (
+            "error: {flag} is only supported with `tokens setup status` or `tokens setup list`"
+        ),
+        "status_next_steps": "Next steps:",
+        "status_all_configured": "All detected integrations are configured.",
+        "status_hint_available": "  {cmd}  (dry-run: {dry_run_cmd})",
+        "status_hint_conflict": "  {cmd}  (inspect diff; pass --force to override after confirming)",
+        "status_strict_failed": (
+            "Strict check failed: {conflict} conflict(s) detected."
+        ),
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -454,6 +465,16 @@ _SETUP_TEXT = {
         "status_forbidden_flag": (
             "参数错误：`tokens setup status` 为只读命令，不能与 {flag} 同时使用"
         ),
+        "status_only_flag": (
+            "参数错误：{flag} 仅支持与 `tokens setup status` 或 `tokens setup list` 同时使用"
+        ),
+        "status_next_steps": "下一步建议：",
+        "status_all_configured": "所有已检测集成均已就绪。",
+        "status_hint_available": "  {cmd}（演练：{dry_run_cmd}）",
+        "status_hint_conflict": "  {cmd}（先检查差异，确认后加 --force 覆盖）",
+        "status_strict_failed": (
+            "严格检查未通过：检测到 {conflict} 项冲突。"
+        ),
     },
 }
 
@@ -467,9 +488,12 @@ _SETUP_HELP = {
             "Makes zero network calls and zero file writes, never prints file paths, "
             "secrets, or unrelated config entries, and classifies each target as "
             "configured, available, conflict, or not_detected. Optionally filter "
-            "with --category statusbar|mcp."
+            "with --category statusbar|mcp, print copyable next steps with "
+            "--fix-hints, or gate on conflicts with --strict (exit 1)."
         ),
         "status_category": "filter integrations by category (statusbar or mcp)",
+        "status_fix_hints": "show copyable setup/dry-run commands for available and conflict targets",
+        "status_strict": "exit with status 1 if any detected target has a conflict",
         "claude_help": "configure Claude Code statusLine to run `tokens line --stdin-session`",
         "claude_desc": (
             "Safely add or remove the tokens-managed `statusLine` entry in "
@@ -634,6 +658,8 @@ _SETUP_HELP = {
             "  tokens setup status\n"
             "  tokens setup list\n"
             "  tokens setup status --category mcp\n"
+            "  tokens setup status --fix-hints\n"
+            "  tokens setup status --strict\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -756,9 +782,12 @@ _SETUP_HELP = {
         "status_desc": (
             "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
             "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
-            "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选。"
+            "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选、"
+            "--fix-hints 输出可复制修复建议，以及 --strict 冲突门禁（有冲突时退出码 1）。"
         ),
         "status_category": "按分类筛选集成（statusbar 或 mcp）",
+        "status_fix_hints": "输出可复制的配置或演练命令建议（仅针对可配置与冲突项）",
+        "status_strict": "若筛选范围内存在任意冲突项则返回退出码 1",
         "claude_help": "配置 Claude Code statusLine 以运行 `tokens line --stdin-session`",
         "claude_desc": (
             "安全地向 ~/.claude/settings.json 添加或移除由 tokens 管理的 `statusLine` 配置"
@@ -902,6 +931,8 @@ _SETUP_HELP = {
             "  tokens setup status\n"
             "  tokens setup list\n"
             "  tokens setup status --category mcp\n"
+            "  tokens setup status --fix-hints\n"
+            "  tokens setup status --strict\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -4127,6 +4158,14 @@ def _recommended_command(target, state):
     return None
 
 
+def _suggested_command(target, state):
+    if state == STATUS_STATE_AVAILABLE:
+        return f"tokens setup {target}"
+    if state == STATUS_STATE_CONFLICT:
+        return f"tokens setup {target} --dry-run"
+    return None
+
+
 def _host_detected(*, has_override, host_dirs=(), binary=None, which=None):
     if has_override:
         return True
@@ -4283,10 +4322,12 @@ def _inspect_script_state(
     return STATUS_STATE_NOT_DETECTED
 
 
-def inspect_setup_status(*, which=None, category=None):
+def inspect_setup_status(*, which=None, category=None, fix_hints=False):
     """Inspect all 16 setup targets strictly read-only without exposing paths or secrets.
 
     Optionally filter by *category* (``"statusbar"`` or ``"mcp"``).
+    When *fix_hints* is true, attach ``suggested_command`` per target and a
+    top-level ``next_commands`` list for ``available`` and ``conflict`` items.
     Returns a JSON-safe summary dictionary conforming to ``schema: 1``.
     """
     if category not in (None, STATUS_CATEGORY_STATUSBAR, STATUS_CATEGORY_MCP):
@@ -4500,19 +4541,26 @@ def inspect_setup_status(*, which=None, category=None):
         STATUS_STATE_NOT_DETECTED: 0,
     }
     targets = []
+    next_commands = []
     for target_name, target_category, inspector in specs:
         if category is not None and target_category != category:
             continue
         state = inspector()
         counts[state] += 1
-        targets.append({
+        entry = {
             "target": target_name,
             "category": target_category,
             "state": state,
             "recommended_command": _recommended_command(target_name, state),
-        })
+        }
+        if fix_hints:
+            suggested = _suggested_command(target_name, state)
+            entry["suggested_command"] = suggested
+            if suggested is not None:
+                next_commands.append(suggested)
+        targets.append(entry)
 
-    return {
+    payload = {
         "schema": STATUS_SCHEMA_VERSION,
         "command": "setup status",
         "summary": {
@@ -4524,6 +4572,9 @@ def inspect_setup_status(*, which=None, category=None):
         },
         "targets": targets,
     }
+    if fix_hints:
+        payload["next_commands"] = next_commands
+    return payload
 
 
 def _stream_supports_unicode(stream):
@@ -4560,7 +4611,7 @@ def _pad_right(text, width):
     return text + (" " * pad)
 
 
-def format_setup_status(report, *, lang="en", unicode_ok=True):
+def format_setup_status(report, *, lang="en", unicode_ok=True, fix_hints=False, strict=False):
     """Render a privacy-safe bilingual terminal summary for ``tokens setup status``."""
     summary = report["summary"]
     subtitle_key = "status_subtitle" if unicode_ok else "status_subtitle_ascii"
@@ -4602,17 +4653,65 @@ def format_setup_status(report, *, lang="en", unicode_ok=True):
         lines.append("")
 
     lines.append(_text(lang, summary_key, **summary))
+
+    if fix_hints:
+        actionable = [
+            item for item in report["targets"]
+            if item["state"] in (STATUS_STATE_AVAILABLE, STATUS_STATE_CONFLICT)
+        ]
+        lines.append("")
+        if not actionable:
+            lines.append(_text(lang, "status_all_configured"))
+        else:
+            lines.append(_text(lang, "status_next_steps"))
+            for item in actionable:
+                target = item["target"]
+                state = item["state"]
+                cmd = item.get("suggested_command") or _suggested_command(target, state)
+                if state == STATUS_STATE_AVAILABLE:
+                    lines.append(
+                        _text(
+                            lang,
+                            "status_hint_available",
+                            cmd=cmd,
+                            dry_run_cmd=f"tokens setup {target} --dry-run",
+                        )
+                    )
+                else:
+                    lines.append(_text(lang, "status_hint_conflict", cmd=cmd))
+
+    if strict and summary["conflict"] > 0:
+        lines.append("")
+        lines.append(_text(lang, "status_strict_failed", conflict=summary["conflict"]))
+
     return "\n".join(lines) + "\n"
 
 
-def _emit_status(report, *, lang="en", as_json=False, stream=None):
+def _emit_status(
+    report,
+    *,
+    lang="en",
+    as_json=False,
+    stream=None,
+    fix_hints=False,
+    strict=False,
+):
     out = sys.stdout if stream is None else stream
     unicode_ok = _stream_supports_unicode(out)
+    exit_code = 1 if (strict and report["summary"]["conflict"] > 0) else 0
     if as_json:
         out.write(json.dumps(report, ensure_ascii=not unicode_ok, indent=2) + "\n")
-        return 0
-    out.write(format_setup_status(report, lang=lang, unicode_ok=unicode_ok))
-    return 0
+        return exit_code
+    out.write(
+        format_setup_status(
+            report,
+            lang=lang,
+            unicode_ok=unicode_ok,
+            fix_hints=fix_hints,
+            strict=strict,
+        )
+    )
+    return exit_code
 
 
 def _find_status_forbidden_flag(setup_argv):
@@ -4654,6 +4753,54 @@ def _find_status_forbidden_flag(setup_argv):
                 return flag
         j += 1
     return None
+
+
+def _find_status_only_flag(setup_argv):
+    """Return the first status-only flag passed to a non-status setup target, or None."""
+    target_idx = None
+    i = 0
+    n = len(setup_argv)
+    while i < n:
+        tok = setup_argv[i]
+        if tok == "--":
+            return None
+        if tok in ("-h", "--help"):
+            return None
+        if tok == "--lang" and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            target_idx = i
+            break
+        i += 1
+
+    if target_idx is None or setup_argv[target_idx] in (TARGET_STATUS, TARGET_LIST):
+        return None
+
+    j = target_idx + 1
+    found = None
+    while j < n:
+        tok = setup_argv[j]
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            return None
+        if tok in ("--command", "--lang") and j + 1 < n and setup_argv[j + 1] not in _STATUS_ONLY_FLAGS:
+            j += 2
+            continue
+        if found is None:
+            if tok in _STATUS_ONLY_FLAGS:
+                found = tok
+            else:
+                for flag in _STATUS_ONLY_FLAGS:
+                    if tok.startswith(flag + "="):
+                        found = flag
+                        break
+        j += 1
+    return found
 
 
 def _format_command_error(lang, err_key):
@@ -4772,6 +4919,8 @@ def build_parser(lang="en"):
         default=None,
         help=text("status_category"),
     )
+    p_status.add_argument("--fix-hints", action="store_true", help=text("status_fix_hints"))
+    p_status.add_argument("--strict", action="store_true", help=text("status_strict"))
     p_status.add_argument("--json", action="store_true", help=text("json"))
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                           help=text("lang"))
@@ -5028,6 +5177,11 @@ def run_cli(argv, *, stream=None, err_stream=None):
         err = sys.stderr if err_stream is None else err_stream
         err.write(_text(error_lang, "status_forbidden_flag", flag=forbidden) + "\n")
         return 2
+    status_only = _find_status_only_flag(setup_argv)
+    if status_only is not None:
+        err = sys.stderr if err_stream is None else err_stream
+        err.write(_text(error_lang, "status_only_flag", flag=status_only) + "\n")
+        return 2
     parser = build_parser(error_lang)
     args = parser.parse_args(setup_argv)
     try:
@@ -5036,8 +5190,15 @@ def run_cli(argv, *, stream=None, err_stream=None):
         parser.error(str(exc))
 
     if args.target in (TARGET_STATUS, TARGET_LIST):
-        report = inspect_setup_status(category=args.category)
-        return _emit_status(report, lang=resolved_lang, as_json=args.json, stream=stream)
+        report = inspect_setup_status(category=args.category, fix_hints=args.fix_hints)
+        return _emit_status(
+            report,
+            lang=resolved_lang,
+            as_json=args.json,
+            stream=stream,
+            fix_hints=args.fix_hints,
+            strict=args.strict,
+        )
 
     try:
         if args.target == TARGET_TMUX:
