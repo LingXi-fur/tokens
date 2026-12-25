@@ -603,5 +603,371 @@ class PricingOverridesCliTests(unittest.TestCase):
         )
 
 
+class PricingOverridesPortableIOTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-ov-io-")
+        self.cache_dir = self._tmp.name
+        self._orig_cache_dir = config.CACHE_DIR
+        self._orig_env = os.environ.get(pricing_overrides.ENV_OVERRIDES_FILE)
+        config.CACHE_DIR = self.cache_dir
+        os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+
+    def tearDown(self) -> None:
+        config.CACHE_DIR = self._orig_cache_dir
+        if self._orig_env is None:
+            os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+        else:
+            os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = self._orig_env
+        self._tmp.cleanup()
+
+    def test_export_deterministic_sorted_and_zero_path_leakage(self) -> None:
+        fake_path = "/Users/example/.cache/tokens/pricing-overrides-v1.json"
+        raw_a = {
+            "schema": 1,
+            "path": fake_path,
+            "host": "dev-box.local",
+            "cwd": "/tmp/secret-project",
+            "updated_at": "2026-12-20T01:02:03Z",
+            "overrides": {
+                "z-model": {
+                    "input": "3.5000",
+                    "output": 12,
+                    "cache_read": 0,
+                    "free": False,
+                    "updated_at": "2026-12-20T01:02:03Z",
+                    "source_path": fake_path,
+                },
+                "a-model": pricing_overrides.free_tier_override(note="Local Ollama"),
+                "m-model": {
+                    "input": 1.25,
+                    "output": "5.00",
+                    "cache_read": 0.1,
+                    "cache_write": None,
+                    "free": False,
+                    "host": "dev-box.local",
+                },
+            },
+        }
+        raw_b = {
+            "models": {
+                "m-model": {"input": "1.250", "output": 5.0, "cache_read": "0.10"},
+                "a-model": {"free": True, "note": "  Local Ollama  "},
+                "z-model": {"input": 3.5, "output": "12.0", "cache_read": 0},
+            }
+        }
+        exp_a = pricing_overrides.export_overrides_payload(raw_a)
+        exp_b = pricing_overrides.export_overrides_payload(raw_b)
+
+        self.assertEqual(exp_a["schema_version"], pricing_overrides.EXPORT_SCHEMA_VERSION)
+        self.assertEqual(list(exp_a["overrides"].keys()), ["a-model", "m-model", "z-model"])
+        self.assertEqual(exp_a, exp_b)
+
+        json_a = json.dumps(exp_a, allow_nan=False, separators=(",", ":"))
+        json_b = json.dumps(exp_b, allow_nan=False, separators=(",", ":"))
+        self.assertEqual(json_a, json_b)
+        for forbidden in ("/Users/", fake_path, "dev-box.local", "secret-project", "updated_at", "source_path"):
+            self.assertNotIn(forbidden, json_a)
+
+        self.assertEqual(exp_a["overrides"]["z-model"]["cache_read"], 0.0)
+        self.assertIsNone(exp_a["overrides"]["z-model"]["cache_write"])
+        self.assertEqual(exp_a["overrides"]["a-model"]["note"], "Local Ollama")
+
+        # Disk export via explicit path (both existing and missing)
+        missing_path = Path(self.cache_dir) / "does-not-exist.json"
+        self.assertEqual(
+            pricing_overrides.export_overrides_payload(path=missing_path),
+            {"schema_version": pricing_overrides.EXPORT_SCHEMA_VERSION, "overrides": {}},
+        )
+
+        custom_path = Path(self.cache_dir) / "team-src.json"
+        pricing_overrides.save_overrides(
+            {
+                "schema": 1,
+                "updated_at": "2026-12-20T00:00:00Z",
+                "overrides": {
+                    "b-model": {"input": 2, "output": 4, "free": False, "updated_at": "2026-12-20T00:00:00Z"},
+                    "a-model": pricing_overrides.free_tier_override(note="vLLM"),
+                },
+            },
+            cache_dir=self.cache_dir,
+        )
+        disk_path = Path(self.cache_dir) / pricing_overrides.CACHE_NAME
+        disk_export = pricing_overrides.export_overrides_payload(path=disk_path)
+        self.assertEqual(list(disk_export["overrides"].keys()), ["a-model", "b-model"])
+        disk_json = json.dumps(disk_export, allow_nan=False)
+        self.assertNotIn(self.cache_dir, disk_json)
+        self.assertNotIn("updated_at", disk_json)
+        self.assertFalse(custom_path.exists())
+
+        # Invalid explicit overrides rejected
+        with self.assertRaises(ValueError):
+            pricing_overrides.export_overrides_payload({"bad": {"input": float("nan"), "output": 1}})
+        with self.assertRaises(ValueError):
+            pricing_overrides.export_overrides_payload(["not", "a", "dict"])  # type: ignore[arg-type]
+
+    def test_plan_and_import_merge_replace_dry_run_idempotent_and_0600(self) -> None:
+        target = Path(self.cache_dir) / "nested" / "team-overrides.json"
+
+        # dry_run=True on missing file inside missing directory must write nothing
+        initial_payload = {
+            "schema_version": 1,
+            "overrides": {
+                "existing-keep": {"input": 1, "output": 2},
+                "existing-update": {"input": 2, "output": 4},
+                "existing-same": {"input": 3, "output": 6},
+                "existing-zero-paid": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "free": False},
+            },
+        }
+        dry = pricing_overrides.import_overrides_payload(
+            initial_payload,
+            path=target,
+            merge=True,
+            dry_run=True,
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertFalse(dry["applied"])
+        self.assertTrue(dry["has_changes"])
+        self.assertEqual(dry["added"], ["existing-keep", "existing-same", "existing-update", "existing-zero-paid"])
+        self.assertEqual(dry["updated"], [])
+        self.assertEqual(dry["unchanged"], [])
+        self.assertEqual(dry["removed"], [])
+        self.assertEqual(dry["resulting_count"], 4)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.parent.exists())
+        self.assertNotIn("path", dry)
+
+        # Apply initial payload
+        applied = pricing_overrides.import_overrides_payload(
+            initial_payload,
+            path=target,
+            merge=True,
+            dry_run=False,
+        )
+        self.assertTrue(applied["applied"])
+        self.assertFalse(applied["dry_run"])
+        self.assertTrue(target.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        before_bytes = target.read_bytes()
+        before_mtime = os.stat(target).st_mtime_ns
+
+        # Re-importing equivalent payload (string/int rate variations) is an idempotent no-op
+        equiv_payload = {
+            "models": {
+                "existing-keep": {"input": "1.0", "output": "2.00"},
+                "existing-update": {"input": "2", "output": 4.0},
+                "existing-same": {"input": 3.0, "output": "6"},
+                "existing-zero-paid": {"input": "0", "output": 0, "cache_read": 0, "cache_write": 0, "free": False},
+            }
+        }
+        noop = pricing_overrides.import_overrides_payload(equiv_payload, path=target, merge=True)
+        self.assertFalse(noop["has_changes"])
+        self.assertFalse(noop["applied"])
+        self.assertEqual(noop["unchanged"], ["existing-keep", "existing-same", "existing-update", "existing-zero-paid"])
+        self.assertEqual(target.read_bytes(), before_bytes)
+        self.assertEqual(os.stat(target).st_mtime_ns, before_mtime)
+
+        # Merge plan & dry_run on existing file must not mutate disk
+        merge_payload = {
+            "schema_version": 1,
+            "overrides": {
+                "existing-same": {"input": "3.00", "output": "6.0"},
+                "existing-update": {"input": 2.5, "output": 5.0},
+                "existing-zero-paid": pricing_overrides.free_tier_override(),
+                "new-local": pricing_overrides.free_tier_override(note="Ollama Qwen"),
+            },
+        }
+        plan_merge = pricing_overrides.plan_overrides_import(
+            merge_payload,
+            existing=json.loads(target.read_text(encoding="utf-8")),
+            merge=True,
+        )
+        self.assertEqual(plan_merge["added"], ["new-local"])
+        self.assertEqual(plan_merge["updated"], ["existing-update", "existing-zero-paid"])
+        self.assertEqual(plan_merge["unchanged"], ["existing-same"])
+        self.assertEqual(plan_merge["removed"], [])
+        self.assertEqual(plan_merge["resulting_count"], 5)
+
+        dry_merge = pricing_overrides.import_overrides_payload(merge_payload, path=target, merge=True, dry_run=True)
+        self.assertFalse(dry_merge["applied"])
+        self.assertTrue(dry_merge["dry_run"])
+        self.assertEqual(dry_merge["added"], ["new-local"])
+        self.assertEqual(target.read_bytes(), before_bytes)
+
+        # Apply merge
+        res_merge = pricing_overrides.import_overrides_payload(merge_payload, path=target, merge=True)
+        self.assertTrue(res_merge["applied"])
+        self.assertEqual(res_merge["resulting_count"], 5)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        # Replace mode (merge=False): dry-run shows removed, then apply removes them
+        replace_payload = {
+            "new-local": pricing_overrides.free_tier_override(note="Ollama Qwen"),
+            "brand-new": {"input": 0.5, "output": 1.5, "cache_read": 0.05},
+        }
+        dry_replace = pricing_overrides.import_overrides_payload(
+            replace_payload,
+            path=target,
+            merge=False,
+            dry_run=True,
+        )
+        self.assertFalse(dry_replace["applied"])
+        self.assertEqual(dry_replace["added"], ["brand-new"])
+        self.assertEqual(dry_replace["unchanged"], ["new-local"])
+        self.assertEqual(
+            dry_replace["removed"],
+            ["existing-keep", "existing-same", "existing-update", "existing-zero-paid"],
+        )
+        self.assertEqual(dry_replace["resulting_count"], 2)
+
+        res_replace = pricing_overrides.import_overrides_payload(
+            replace_payload,
+            path=target,
+            merge=False,
+            dry_run=False,
+        )
+        self.assertTrue(res_replace["applied"])
+        self.assertEqual(res_replace["resulting_count"], 2)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        final_store = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(final_store["overrides"].keys()), ["brand-new", "new-local"])
+        self.assertEqual(final_store["overrides"]["new-local"]["note"], "Ollama Qwen")
+
+    def test_import_rejects_malformed_and_malicious_payloads_without_touching_disk(self) -> None:
+        target = Path(self.cache_dir) / "protected.json"
+        pricing_overrides.import_overrides_payload(
+            {"safe-model": {"input": 1.0, "output": 2.0}},
+            path=target,
+        )
+        original_bytes = target.read_bytes()
+
+        too_many = {
+            f"m-{i}": {"input": 1.0, "output": 2.0}
+            for i in range(pricing_overrides.MAX_IMPORT_ENTRIES + 1)
+        }
+        bad_payloads = [
+            None,
+            [],
+            "not-a-dict",
+            42,
+            {"schema_version": 2, "overrides": {}},
+            {"schema_version": True, "overrides": {}},
+            {"schema": 1, "schema_version": 2, "overrides": {}},
+            {"schema_version": 1},
+            {"overrides": {}, "models": {}},
+            {"overrides": []},
+            {"models": "bad"},
+            {"m1": "not-a-dict"},
+            {"m1": {"input": True, "output": 1}},
+            {"m1": {"input": 1, "output": False}},
+            {"m1": {"input": float("nan"), "output": 1}},
+            {"m1": {"input": float("inf"), "output": 1}},
+            {"m1": {"input": float("-inf"), "output": 1}},
+            {"m1": {"input": "NaN", "output": 1}},
+            {"m1": {"input": "sNaN", "output": 1}},
+            {"m1": {"input": "inf", "output": 1}},
+            {"m1": {"input": "-inf", "output": 1}},
+            {"m1": {"input": "Infinity", "output": 1}},
+            {"m1": {"input": -0.01, "output": 1}},
+            {"m1": {"input": -0.0, "output": 1}},
+            {"m1": {"input": 1, "output": "-2"}},
+            {"m1": {"input": 100_000.01, "output": 1}},
+            {"m1": {"input": "1.1234567", "output": 1}},
+            {"m1": {"input": "١٢", "output": 1}},
+            {"m1": {"input": "２.５", "output": 1}},
+            {"m1": {"input": 1}},
+            {"m1": {"free": True, "input": 0.5}},
+            {"m1": {"free": "true"}},
+            {"m1": {"input": 1, "output": 2, "note": "bad\x00note"}},
+            {"m1": {"input": 1, "output": 2, "note": "x" * (pricing_overrides.MAX_NOTE_LEN + 1)}},
+            {"m1": {"input": 1, "output": 2, "note": 123}},
+            {"": {"input": 1, "output": 2}},
+            {"   ": {"input": 1, "output": 2}},
+            {"bad\x00id": {"input": 1, "output": 2}},
+            {"bad\nid": {"input": 1, "output": 2}},
+            {"bad\tid": {"input": 1, "output": 2}},
+            {"bad\x7fid": {"input": 1, "output": 2}},
+            {"x" * (pricing_overrides.MAX_MODEL_LEN + 1): {"input": 1, "output": 2}},
+            {"dup": {"input": 1, "output": 2}, " dup ": {"input": 1, "output": 2}},
+            too_many,
+        ]
+        for idx, bad in enumerate(bad_payloads):
+            with self.subTest(case=idx):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.plan_overrides_import(bad)
+                with self.assertRaises(ValueError):
+                    pricing_overrides.import_overrides_payload(bad, path=target, merge=False)
+                self.assertEqual(target.read_bytes(), original_bytes)
+
+        # Invalid merge / dry_run flags
+        with self.assertRaises(ValueError):
+            pricing_overrides.plan_overrides_import({}, merge="yes")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pricing_overrides.import_overrides_payload({}, path=target, dry_run=1)  # type: ignore[arg-type]
+        self.assertEqual(target.read_bytes(), original_bytes)
+
+        # Merge exceeding MAX_IMPORT_ENTRIES
+        existing_max = {
+            f"e-{i}": {"input": 1.0, "output": 2.0, "cache_read": None, "cache_write": None, "free": False}
+            for i in range(pricing_overrides.MAX_IMPORT_ENTRIES)
+        }
+        with self.assertRaises(ValueError) as ctx:
+            pricing_overrides.plan_overrides_import({"extra": {"input": 1, "output": 2}}, existing=existing_max, merge=True)
+        self.assertEqual(str(ctx.exception), "too_many_overrides")
+
+    def test_free_tier_override_round_trip_and_validation(self) -> None:
+        plain = pricing_overrides.free_tier_override()
+        self.assertEqual(
+            plain,
+            {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write": 0.0, "free": True},
+        )
+        self.assertNotIn("note", plain)
+
+        noted = pricing_overrides.free_tier_override(note="  Ollama local server  ")
+        self.assertEqual(noted["note"], "Ollama local server")
+
+        for bad_note in (123, "bad\x00note", "line1\nline2", "n" * (pricing_overrides.MAX_NOTE_LEN + 1)):
+            with self.subTest(bad_note=repr(bad_note)):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.free_tier_override(note=bad_note)  # type: ignore[arg-type]
+
+        # End-to-end save/load/decimal/catalog/export/import round-trip
+        saved_path = pricing_overrides.save_overrides(
+            {
+                "schema": 1,
+                "overrides": {
+                    "ollama/llama3:8b": noted,
+                    "vllm/qwen": plain,
+                },
+            },
+            cache_dir=self.cache_dir,
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(saved_path).st_mode), 0o600)
+
+        loaded = pricing_overrides.load_overrides(cache_dir=self.cache_dir)
+        self.assertEqual(loaded["overrides"]["ollama/llama3:8b"]["note"], "Ollama local server")
+        self.assertNotIn("note", loaded["overrides"]["vllm/qwen"])
+        self.assertTrue(loaded["overrides"]["ollama/llama3:8b"]["free"])
+
+        dec = pricing_overrides.to_decimal_rates(loaded)
+        self.assertEqual(
+            dec["ollama/llama3:8b"],
+            [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        )
+        cat = pricing_overrides.to_catalog_entries(loaded)
+        self.assertEqual(cat["ollama/llama3:8b"]["rates"], ["0", "0", "0", "0", "0"])
+        self.assertEqual(cat["ollama/llama3:8b"]["tier"], "User override (free)")
+
+        exported = pricing_overrides.export_overrides_payload(path=saved_path)
+        reimported = pricing_overrides.import_overrides_payload(exported, path=saved_path, merge=False)
+        self.assertFalse(reimported["has_changes"])
+        self.assertFalse(reimported["applied"])
+        self.assertEqual(reimported["unchanged"], ["ollama/llama3:8b", "vllm/qwen"])
+
+
 if __name__ == "__main__":
     unittest.main()
