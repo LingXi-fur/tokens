@@ -772,7 +772,8 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
             all_recs = readers.read_all(sources=["qwen"], use_cache=False, collection_report=report)
         self.assertEqual(2, len(all_recs))
         self.assertEqual(1, report.get("skipped", {}).get("qwen", {}).get("read_failed"))
-        self.assertEqual(2, report.get("skipped", {}).get("qwen", {}).get("parse_error"))
+        expected_parse_errors = 2 if hasattr(sys, "get_int_max_str_digits") else 1
+        self.assertEqual(expected_parse_errors, report.get("skipped", {}).get("qwen", {}).get("parse_error"))
 
 
 if __name__ == "__main__":

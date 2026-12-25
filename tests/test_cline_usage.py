@@ -843,16 +843,20 @@ class ClineParseAndPrivacyTests(unittest.TestCase):
         mixed_ui.write_bytes(mixed_payload)
 
         records, partial = cline_usage.parse_state(str(mixed_ui))
-        # huge-ts + huge-inner-int -> 2 partial; 5 invalid token entries -> uncertain zeroed; 1 valid -> 50.
-        self.assertEqual(2, partial)
-        self.assertEqual(6, len(records))
-        for rec in records[:5]:
+        # On Python 3.9.14+ (int_max_str_digits), huge inner int fails JSON parse ->
+        # 2 partial + 5 invalid-token records; on Python 3.9.13 it parses as an
+        # out-of-range int -> 1 partial + 6 invalid-token records. Either way, 1 valid -> 50.
+        has_int_limit = hasattr(sys, "get_int_max_str_digits")
+        self.assertEqual(2 if has_int_limit else 1, partial)
+        expected_invalid = 5 if has_int_limit else 6
+        self.assertEqual(expected_invalid + 1, len(records))
+        for rec in records[:expected_invalid]:
             self.assertEqual(0, rec["total"])
             self.assertTrue(rec["billing"]["uncertain"])
             self.assertIn("invalid_input", rec["billing"]["reasons"])
             self.assertEqual([0, 0, 0, 0, 0], rec["billing"]["parts"])
-        self.assertEqual(50, records[5]["total"])
-        self.assertFalse(records[5]["billing"]["uncertain"])
+        self.assertEqual(50, records[-1]["total"])
+        self.assertFalse(records[-1]["billing"]["uncertain"])
 
         # PermissionError reading one file in read_all skips that file cleanly without aborting.
         ok_ui = _write_task(
