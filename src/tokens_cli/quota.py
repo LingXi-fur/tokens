@@ -1284,6 +1284,139 @@ _DASHBOARD_ENTRY_KEYS = (
     "signal", "status", "observed_at", "reason",
 )
 
+_STATUS_SEVERITY = {
+    "ok": 0,
+    "warn": 1,
+    "critical": 2,
+    "exhausted": 3,
+}
+
+
+def _derive_status_level(used_percent, status, pace):
+    """Return canonical severity level for one quota entry."""
+    if status == "hit" or used_percent >= 100.0:
+        return "exhausted"
+    if isinstance(pace, dict):
+        level = pace.get("status_level")
+        if level in _STATUS_SEVERITY:
+            return level
+    if used_percent >= 90.0:
+        return "critical"
+    if used_percent >= 75.0:
+        return "warn"
+    return "ok"
+
+
+def _bottleneck_key(item):
+    """Sort key picking the tightest window within one tool (lowest key wins)."""
+    eta = item.get("eta_to_limit_minutes")
+    return (
+        -_STATUS_SEVERITY[item["status_level"]],
+        -item["used_percent"],
+        0 if eta is not None else 1,
+        eta if eta is not None else 0,
+        item.get("window") or "",
+        item.get("_group") or "",
+    )
+
+
+def _ranking_key(item):
+    """Sort key ranking tools from healthiest (lowest) to tightest (highest)."""
+    projected = item.get("projected_utilization_pct")
+    return (
+        _STATUS_SEVERITY[item["status_level"]],
+        item["used_percent"],
+        0 if projected is not None else 1,
+        projected if projected is not None else 0.0,
+        item["source"],
+    )
+
+
+def _public_recommendation_item(item):
+    return {
+        "source": item["source"],
+        "label": item["label"],
+        "window": item["window"],
+        "used_percent": item["used_percent"],
+        "headroom_pct": item["headroom_pct"],
+        "status_level": item["status_level"],
+        "projected_utilization_pct": item["projected_utilization_pct"],
+        "eta_to_limit_minutes": item["eta_to_limit_minutes"],
+    }
+
+
+def recommend_best_tool(report):
+    """Rank comparable tools by bottleneck quota headroom and return a recommendation.
+
+    Considers only non-expired entries with a real, finite, non-negative numeric
+    ``used_percent`` (excluding ``bool``). Each tool is represented by its single
+    tightest window. Returns ``None`` when fewer than two tools are comparable.
+    """
+    if not isinstance(report, dict):
+        return None
+    entries = report.get("entries")
+    if not isinstance(entries, (list, tuple)):
+        return None
+
+    by_source = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        source = _text(entry.get("source"))
+        if source is None:
+            continue
+        if entry.get("signal") == "none":
+            continue
+        status = entry.get("status")
+        if status == "expired":
+            continue
+        used = _number(entry.get("used_percent"))
+        if used is None or used < 0.0:
+            continue
+        pace = entry.get("pace") if isinstance(entry.get("pace"), dict) else None
+        status_level = _derive_status_level(used, status, pace)
+        raw_eta = _number(pace.get("eta_to_limit_minutes")) if pace else None
+        eta = int(round(raw_eta)) if (raw_eta is not None and raw_eta >= 0.0) else None
+        raw_proj = _number(pace.get("projected_utilization_pct")) if pace else None
+        projected = round(raw_proj, 1) if (raw_proj is not None and raw_proj >= 0.0) else None
+        used_rounded = round(used, 2)
+        candidate = {
+            "source": source,
+            "label": _SOURCE_LABELS.get(source, source.title()),
+            "window": _text(entry.get("window")),
+            "used_percent": used_rounded,
+            "headroom_pct": round(max(0.0, 100.0 - used), 2),
+            "status_level": status_level,
+            "projected_utilization_pct": projected,
+            "eta_to_limit_minutes": eta,
+            "_group": _text(entry.get("group")),
+        }
+        prior = by_source.get(source)
+        if prior is None or _bottleneck_key(candidate) < _bottleneck_key(prior):
+            by_source[source] = candidate
+
+    if len(by_source) < 2:
+        return None
+
+    ordered = sorted(by_source.values(), key=_ranking_key)
+    ranking = [_public_recommendation_item(item) for item in ordered]
+    all_exhausted = all(item["status_level"] == "exhausted" for item in ranking)
+    all_healthy = all(item["status_level"] == "ok" for item in ranking)
+    recommended = None if all_exhausted else dict(ranking[0])
+    tightest = ranking[-1]
+    avoid = (
+        dict(tightest)
+        if tightest["status_level"] in ("warn", "critical", "exhausted")
+        else None
+    )
+    return {
+        "recommended": recommended,
+        "avoid": avoid,
+        "ranking": ranking,
+        "all_healthy": all_healthy,
+        "all_exhausted": all_exhausted,
+    }
+
 
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
@@ -1605,6 +1738,9 @@ def summarize_sources(sources, scan, records, now):
         "parsed_files": scan.get("parsed_files", 0),
     }
     report["entries"] = build_entries(report, now)
+    recommendation = recommend_best_tool(report)
+    if recommendation is not None:
+        report["recommendation"] = recommendation
     return report
 
 
@@ -1806,6 +1942,10 @@ _TEXT = {
         "opencode_events": "OpenCode (limit events only; quota depends on upstream provider)",
         "opencode_none": "OpenCode: no local quota signal (quota depends on upstream provider; no local percentage or recent 429 events)",
         "unsupported": "{source}: no local quota signal",
+        "rec_switch_eta": "Recommended now: {rec_label} ({rec_used}% used) - pause {avoid_label} ({avoid_used}% used, est. full in {eta})",
+        "rec_switch": "Recommended now: {rec_label} ({rec_used}% used) - pause {avoid_label} ({avoid_used}% used)",
+        "rec_healthy": "Recommended now: {rec_label} ({rec_used}% used, most headroom)",
+        "rec_all_exhausted": "All tracked subscriptions are at 100% - wait for next reset",
     },
     "zh": {
         "title": "tokens quota",
@@ -1871,6 +2011,10 @@ _TEXT = {
         "opencode_events": "OpenCode（仅撞限事件，无官方百分比；额度取决于所用服务商）",
         "opencode_none": "OpenCode：该工具没有本地额度信号（额度取决于所用服务商，本地无额度百分比或近期 429 撞限记录）",
         "unsupported": "{source}：该工具没有本地额度信号",
+        "rec_switch_eta": "当前优先推荐：{rec_label}（已用 {rec_used}%）— 建议暂避 {avoid_label}（已用 {avoid_used}%，预计 {eta}后触顶）",
+        "rec_switch": "当前优先推荐：{rec_label}（已用 {rec_used}%）— 建议暂避 {avoid_label}（已用 {avoid_used}%）",
+        "rec_healthy": "当前优先推荐：{rec_label}（已用 {rec_used}%，余量最充裕）",
+        "rec_all_exhausted": "所有已监测订阅均已触顶（100%）— 请等待下一窗口重置",
     },
 }
 
@@ -2225,6 +2369,46 @@ def _print_opencode(report, text, now):
     print(text["opencode_none"])
 
 
+def _print_recommendation(recommendation, text, lang):
+    if recommendation.get("all_exhausted"):
+        print()
+        print(text["rec_all_exhausted"])
+        return
+    rec = recommendation.get("recommended")
+    if not isinstance(rec, dict):
+        return
+    rec_label = rec.get("label") or _SOURCE_LABELS.get(rec.get("source"), str(rec.get("source") or ""))
+    rec_used_num = _number(rec.get("used_percent"))
+    if rec_used_num is None:
+        return
+    rec_used = _fmt_number(rec_used_num)
+    avoid = recommendation.get("avoid")
+    print()
+    if isinstance(avoid, dict):
+        avoid_label = avoid.get("label") or _SOURCE_LABELS.get(avoid.get("source"), str(avoid.get("source") or ""))
+        avoid_used_num = _number(avoid.get("used_percent"))
+        if avoid_used_num is not None:
+            avoid_used = _fmt_number(avoid_used_num)
+            eta = _number(avoid.get("eta_to_limit_minutes"))
+            if eta is not None and eta >= 0:
+                print(text["rec_switch_eta"].format(
+                    rec_label=rec_label,
+                    rec_used=rec_used,
+                    avoid_label=avoid_label,
+                    avoid_used=avoid_used,
+                    eta=_format_eta(int(round(eta)), lang),
+                ))
+                return
+            print(text["rec_switch"].format(
+                rec_label=rec_label,
+                rec_used=rec_used,
+                avoid_label=avoid_label,
+                avoid_used=avoid_used,
+            ))
+            return
+    print(text["rec_healthy"].format(rec_label=rec_label, rec_used=rec_used))
+
+
 def print_report(report, lang="en"):
     text = _TEXT.get(lang, _TEXT["en"])
     now = datetime.fromisoformat(report["generated_at"])
@@ -2252,3 +2436,6 @@ def print_report(report, lang="en"):
             continue
         print()
         print(text["unsupported"].format(source=source.title()))
+    recommendation = report.get("recommendation")
+    if isinstance(recommendation, dict):
+        _print_recommendation(recommendation, text, lang)
