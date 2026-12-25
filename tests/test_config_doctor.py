@@ -1,5 +1,6 @@
 from tests import _hermetic  # noqa: F401
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1794,6 +1795,385 @@ class DoctorEcosystemHealthTests(unittest.TestCase):
             if "CANARY_" in secret:
                 self.assertNotIn(secret, env_en_text)
                 self.assertNotIn(secret, env_zh_text)
+
+
+class SpendAlertsHardeningTests(unittest.TestCase):
+    """Hardening tests for spend alerts (#197): parsing, delivery, recovery, privacy."""
+
+    def _rates(self):
+        return {
+            "test-model": [Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        }
+
+    def _rec(self, ts, usd, *, source="opencode", session="sess-1", extra=None):
+        tokens = int(Decimal(str(usd)) * Decimal(1_000_000))
+        row = {
+            "source": source,
+            "session": session,
+            "model": "test-model",
+            "ts": ts.isoformat(),
+            "input": tokens,
+            "output": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "thoughts": 0,
+            "total": tokens,
+            "billing": {
+                "v": 1,
+                "parts": [tokens, 0, 0, 0, 0],
+                "uncertain": False,
+            },
+        }
+        if extra:
+            row.update(extra)
+        return row
+
+    def test_malformed_threshold_env_and_non_finite_values_return_none(self):
+        # Empty / whitespace returns None silently without warning.
+        for blank in ("", "   "):
+            with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: blank}, clear=False):
+                with mock.patch.object(alerts.LOGGER, "warning") as warn_mock:
+                    self.assertIsNone(alerts.absolute_threshold())
+                warn_mock.assert_not_called()
+
+        # Malformed strings return None and emit a warning without crashing.
+        bad_strings = [
+            "0", "-0", "+0", "-1", "-0.001", "abc", "$10", "1_000",
+            "nan", "NaN", "-nan", "sNaN", "inf", "-inf", "Infinity", "-Infinity",
+            "1e309", "1E+500", "1e9999999", "1e10", "1e7",
+            "1e-400", "1e-324", "1e-50", "1e-10", "1e-7",
+            "10\n", "1\t0", "1" * 100, "0" * 80 + "5",
+        ]
+        for raw in bad_strings:
+            with self.subTest(raw=raw[:32]):
+                with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: raw}, clear=False):
+                    with self.assertLogs("tokens.alerts", level="WARNING") as logs:
+                        self.assertIsNone(alerts.absolute_threshold())
+                    self.assertTrue(any(alerts.ABSOLUTE_ENV in line for line in logs.output))
+                    self.assertFalse(any("1" * 40 in line for line in logs.output))
+
+        # Direct parser rejects bool, null-byte strings, non-finite floats/Decimals, and out-of-range values.
+        for bad_obj in (
+            None, True, False, 0, -5, 10 ** 9, "10\x00", "10\r", "10\n",
+            float("nan"), float("inf"), float("-inf"), -1.5, 0.0,
+            Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity"),
+            Decimal("0"), Decimal("-2"), Decimal("1e400"), Decimal("1e-12"),
+            object(), [], {},
+        ):
+            with self.subTest(bad_obj=repr(bad_obj)):
+                self.assertIsNone(alerts._parse_positive_decimal(bad_obj))
+
+        # Valid positive values still parse cleanly.
+        self.assertEqual(Decimal("12.50"), alerts._parse_positive_decimal("  12.50 "))
+        self.assertEqual(Decimal("0.01"), alerts._parse_positive_decimal("0.01"))
+        self.assertEqual(Decimal("5"), alerts._parse_positive_decimal(5))
+
+        # process_scan stays alive even when TOKENS_ALERT_SESSION_USD is malformed.
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "1e9999999"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertLogs("tokens.alerts", level="WARNING"):
+                    recent = alerts.process_scan(
+                        [self._rec(now, "10.00", session="s-malformed")],
+                        now,
+                        state_path=state_path,
+                        notifier=mock.Mock(),
+                        rates=self._rates(),
+                    )
+            self.assertEqual([], recent)
+
+    def test_cost_and_p99_filter_non_finite_negative_and_extreme_values(self):
+        # _p99 filters NaN, sNaN, Infinity, negative, bool, extreme values.
+        dirty = [
+            Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity"),
+            Decimal("-5"), True, False, Decimal("1e400"), float("nan"), float("inf"),
+            Decimal("1.50"), Decimal("3.00"),
+        ]
+        self.assertEqual(Decimal("3.00"), alerts._p99(dirty))
+        self.assertEqual(Decimal(0), alerts._p99([Decimal("NaN"), Decimal("-1"), Decimal("inf")]))
+
+        # _record_cost rejects negative/non-finite parts and rates.
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        base_rec = self._rec(now, "2.00")
+        for bad_rate in (Decimal("NaN"), Decimal("Infinity"), Decimal("-1"), Decimal("1e400")):
+            rates = {"test-model": [bad_rate, Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")]}
+            self.assertEqual(Decimal(0), alerts._record_cost(base_rec, rates))
+        neg_part = dict(base_rec, billing={"v": 1, "parts": [-1000, 0, 0, 0, 0], "uncertain": False})
+        self.assertEqual(Decimal(0), alerts._record_cost(neg_part, self._rates()))
+        nan_part = dict(base_rec, billing={"v": 1, "parts": [float("nan"), 0, 0, 0, 0], "uncertain": False})
+        self.assertEqual(Decimal(0), alerts._record_cost(nan_part, self._rates()))
+        bool_part = dict(base_rec, billing={"v": 1, "parts": [True, 0, 0, 0, 0], "uncertain": False})
+        self.assertEqual(Decimal(0), alerts._record_cost(bool_part, self._rates()))
+
+        # evaluate never outputs NaN/Infinity even with poisoned records/thresholds.
+        records = [
+            self._rec(now, "2.00", session="bad-neg", extra={"billing": {"v": 1, "parts": [-5_000_000, 0, 0, 0, 0], "uncertain": False}}),
+            self._rec(now, "2.00", session="bad-nan", extra={"billing": {"v": 1, "parts": [float("inf"), 0, 0, 0, 0], "uncertain": False}}),
+            self._rec(now, "5.00", session="good"),
+        ]
+        found = alerts.evaluate(records, now, rates=self._rates(), absolute=float("nan"))
+        self.assertEqual([], found)
+        found_good = alerts.evaluate(records, now, rates=self._rates(), absolute=Decimal("3"))
+        self.assertEqual([("opencode", "good")], [item[0] for item in found_good])
+
+        # message never emits NaN or Infinity.
+        msg = alerts.message("opencode", Decimal("NaN"), Decimal("Infinity"), "p99")
+        self.assertNotIn("NaN", msg)
+        self.assertNotIn("Infinity", msg)
+        self.assertIn("$0.00", msg)
+
+    def test_macos_applescript_strips_all_control_chars_and_escapes_specials(self):
+        all_ctrl = "".join(chr(c) for c in range(0x20)) + "\x7f"
+        payload = f'a\\b"c{all_ctrl}end'
+        escaped = alerts.escape_applescript_string(payload)
+        self.assertEqual('a\\\\b\\"c\\t\\n\\rend', escaped)
+        for c in list(range(0x20)) + [0x7F]:
+            self.assertNotIn(chr(c), escaped)
+        script = alerts.build_osascript(payload, title='t"i\x07t\nle\x7f')
+        self.assertIn('with title "t\\"it\\nle"', script)
+        for c in list(range(0x20)) + [0x7F]:
+            self.assertNotIn(chr(c), script)
+
+    def test_linux_notify_send_uses_safe_argv_and_degrades_gracefully(self):
+        sample = 'OpenCode 会话\n1 小时花了 $8.40\x00\x1b[31m\x7f'
+        captured = []
+
+        def fake_run(argv, **kwargs):
+            captured.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        # default_notifier dispatches to notify-send on Linux when present.
+        with mock.patch.object(alerts.platform, "system", return_value="Linux"), \
+                mock.patch.object(alerts.sys, "platform", "linux"), \
+                mock.patch.object(alerts.shutil, "which", return_value="/usr/bin/notify-send") as which_mock, \
+                mock.patch.object(alerts.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(alerts, "notify_macos") as mac_mock:
+            ok = alerts.default_notifier(sample)
+
+        self.assertTrue(ok)
+        mac_mock.assert_not_called()
+        which_mock.assert_called_with("notify-send")
+        self.assertEqual(1, len(captured))
+        argv, kwargs = captured[0]
+        self.assertEqual(["notify-send", "--", "tokens", "OpenCode 会话 1 小时花了 $8.40[31m"], argv)
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(alerts.NOTIFICATION_TIMEOUT, kwargs.get("timeout"))
+        self.assertTrue(kwargs.get("capture_output"))
+        self.assertFalse(kwargs.get("check"))
+        for c in list(range(0x20)) + [0x7F]:
+            self.assertNotIn(chr(c), argv[2])
+            self.assertNotIn(chr(c), argv[3])
+
+        # Non-zero exit code degrades to warning and returns False.
+        fail_run = mock.Mock(return_value=subprocess.CompletedProcess(["notify-send"], 2, b"", b"err"))
+        with mock.patch.object(alerts.shutil, "which", return_value="/usr/bin/notify-send"), \
+                self.assertLogs("tokens.alerts", level="WARNING"):
+            self.assertFalse(alerts.notify_linux("hello", runner=fail_run))
+
+        # Launch error / timeout degrades to warning and returns False.
+        for exc in (OSError("boom"), subprocess.TimeoutExpired(["notify-send"], 10)):
+            err_run = mock.Mock(side_effect=exc)
+            with mock.patch.object(alerts.shutil, "which", return_value="/usr/bin/notify-send"), \
+                    self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertFalse(alerts.notify_linux("hello", runner=err_run))
+
+        # Missing notify-send falls back to logger.warning without calling subprocess.run.
+        with mock.patch.object(alerts.platform, "system", return_value="Linux"), \
+                mock.patch.object(alerts.sys, "platform", "linux"), \
+                mock.patch.object(alerts.shutil, "which", return_value=None), \
+                mock.patch.object(alerts.subprocess, "run") as run_mock, \
+                self.assertLogs("tokens.alerts", level="WARNING"):
+            self.assertFalse(alerts.default_notifier("fallback $9.00"))
+        run_mock.assert_not_called()
+
+    def test_state_recovery_symlink_rejection_permissions_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = root / "alerts-v1.json"
+
+            # Corrupt JSON, non-dict, wrong version / bool version recover to empty.
+            for payload in ("{broken", "[]", '"str"', "123", '{"v":true,"notified":{},"recent":[]}', '{"v":99,"notified":{},"recent":[]}'):
+                state_path.write_text(payload, encoding="utf-8")
+                with self.assertLogs("tokens.alerts", level="WARNING"):
+                    loaded = alerts.load_state(state_path)
+                self.assertEqual({"v": 1, "notified": {}, "recent": []}, loaded)
+
+            # PermissionError on open recovers to empty.
+            with mock.patch.object(alerts.os, "open", side_effect=PermissionError("denied")), \
+                    self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertEqual({"v": 1, "notified": {}, "recent": []}, alerts.load_state(state_path))
+
+            # Directory target is refused for both load and save.
+            dir_target = root / "dir-as-state"
+            dir_target.mkdir()
+            with self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertEqual({"v": 1, "notified": {}, "recent": []}, alerts.load_state(dir_target))
+            with self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertFalse(alerts.save_state({"v": 1, "notified": {}, "recent": []}, dir_target))
+
+            # Symlink target is refused for both load and save without touching victim file.
+            victim = root / "victim.txt"
+            victim.write_text('{"v":1,"notified":{"aaaaaaaaaaaaaaaaaaaaaaaa":1.0},"recent":[]}', encoding="utf-8")
+            link = root / "link-alerts-v1.json"
+            try:
+                os.symlink(str(victim), str(link))
+            except OSError:
+                self.skipTest("symlinks unsupported in this environment")
+            with self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertEqual({"v": 1, "notified": {}, "recent": []}, alerts.load_state(link))
+            with self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertFalse(alerts.save_state({"v": 1, "notified": {}, "recent": []}, link))
+            self.assertEqual(
+                '{"v":1,"notified":{"aaaaaaaaaaaaaaaaaaaaaaaa":1.0},"recent":[]}',
+                victim.read_text(encoding="utf-8"),
+            )
+            self.assertEqual([], list(root.glob(".alerts-*")))
+
+            # Ancestor directory symlinks (direct, nested non-existent, and link/..) are refused.
+            real_dir = root / "real-dir"
+            real_dir.mkdir()
+            real_state = real_dir / "alerts-v1.json"
+            real_state.write_text('{"v":1,"notified":{"cccccccccccccccccccccccc":2.0},"recent":[]}', encoding="utf-8")
+            link_dir = root / "link-dir"
+            os.symlink(str(real_dir), str(link_dir))
+            for bad_path in (
+                link_dir / "alerts-v1.json",
+                link_dir / "nested-new" / "alerts-v1.json",
+                link_dir / ".." / "real-dir" / "alerts-v1.json",
+            ):
+                with self.subTest(bad_path=str(bad_path)):
+                    with self.assertLogs("tokens.alerts", level="WARNING"):
+                        self.assertEqual({"v": 1, "notified": {}, "recent": []}, alerts.load_state(bad_path))
+                    with self.assertLogs("tokens.alerts", level="WARNING"):
+                        self.assertFalse(alerts.save_state({"v": 1, "notified": {}, "recent": []}, bad_path))
+            self.assertFalse((real_dir / "nested-new").exists())
+            self.assertEqual(
+                '{"v":1,"notified":{"cccccccccccccccccccccccc":2.0},"recent":[]}',
+                real_state.read_text(encoding="utf-8"),
+            )
+            self.assertEqual([], list(real_dir.glob(".alerts-*")))
+
+            # Atomic write enforces 0600 permissions.
+            good_path = root / "good-alerts-v1.json"
+            valid_key = "a" * 24
+            ok = alerts.save_state({"v": 1, "notified": {valid_key: 100.0}, "recent": []}, good_path)
+            self.assertTrue(ok)
+            if os.name == "posix":
+                self.assertEqual(0o600, good_path.stat().st_mode & 0o777)
+
+            # Write failure cleans up temp files and preserves previous state.
+            before = good_path.read_text(encoding="utf-8")
+            with mock.patch.object(alerts.json, "dump", side_effect=OSError("disk full")), \
+                    self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertFalse(alerts.save_state({"v": 1, "notified": {}, "recent": []}, good_path))
+            self.assertEqual(before, good_path.read_text(encoding="utf-8"))
+            self.assertEqual([], list(root.glob(".alerts-*")))
+
+            # Windows compatibility: load_state and save_state work without os.O_NOFOLLOW/O_NONBLOCK.
+            real_open = os.open
+            captured_flags = []
+
+            def spy_open(p, flags, *args, **kwargs):
+                captured_flags.append(flags)
+                return real_open(p, flags, *args, **kwargs)
+
+            orig_nofollow = getattr(os, "O_NOFOLLOW", None)
+            orig_nonblock = getattr(os, "O_NONBLOCK", None)
+            try:
+                if hasattr(os, "O_NOFOLLOW"):
+                    delattr(os, "O_NOFOLLOW")
+                if hasattr(os, "O_NONBLOCK"):
+                    delattr(os, "O_NONBLOCK")
+                win_path = root / "win-alerts-v1.json"
+                self.assertTrue(alerts.save_state({"v": 1, "notified": {valid_key: 50.0}, "recent": []}, win_path))
+                with mock.patch.object(alerts.os, "open", side_effect=spy_open):
+                    reloaded_win = alerts.load_state(win_path)
+                self.assertEqual({valid_key: 50.0}, reloaded_win["notified"])
+                self.assertEqual([os.O_RDONLY], captured_flags)
+            finally:
+                if orig_nofollow is not None:
+                    os.O_NOFOLLOW = orig_nofollow
+                if orig_nonblock is not None:
+                    os.O_NONBLOCK = orig_nonblock
+
+            # O_NOFOLLOW TOCTOU failure (e.g. ELOOP) degrades to empty state without crashing.
+            if hasattr(os, "O_NOFOLLOW"):
+                with mock.patch.object(alerts.os, "open", side_effect=OSError(errno.ELOOP, "loop")), \
+                        self.assertLogs("tokens.alerts", level="WARNING"):
+                    self.assertEqual({"v": 1, "notified": {}, "recent": []}, alerts.load_state(good_path))
+
+    def test_privacy_canary_blocks_user_paths_and_raw_session_ids(self):
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        raw_sid = "RAW_SESSION_ID_CANARY_987654"
+        mac_path = "/Users/alice/private-repo/secret.py"
+        linux_path = "/home/bob/private-repo/secret.py"
+        win_path = "C:\\Users\\carol\\private-repo\\secret.py"
+        needles = (raw_sid, "/Users/", "/home/", "C:\\Users\\", "alice", "bob", "carol", "private-repo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            sent = []
+            records = [
+                self._rec(
+                    now,
+                    "12.00",
+                    source=mac_path,
+                    session=raw_sid,
+                    extra={
+                        "cwd": linux_path,
+                        "project": win_path,
+                        "path": mac_path,
+                        "prompt": "SECRET_PROMPT",
+                    },
+                ),
+            ]
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                recent = alerts.process_scan(
+                    records, now, state_path=state_path,
+                    notifier=sent.append, rates=self._rates(),
+                )
+            self.assertEqual(1, len(sent))
+            self.assertEqual(1, len(recent))
+            if os.name == "posix":
+                self.assertEqual(0o600, state_path.stat().st_mode & 0o777)
+
+            raw_disk = state_path.read_text(encoding="utf-8")
+            mem_blob = json.dumps(recent, ensure_ascii=False)
+            for blob in (sent[0], mem_blob, raw_disk):
+                for needle in needles:
+                    self.assertNotIn(needle, blob)
+                self.assertNotIn("SECRET_PROMPT", blob)
+
+            # Even a poisoned state dict passed directly to save_state/load_state is scrubbed.
+            poisoned = {
+                "v": 1,
+                "notified": {raw_sid: now.timestamp(), "b" * 24: now.timestamp()},
+                "recent": [{
+                    "source": mac_path,
+                    "label": linux_path,
+                    "cost": float("nan"),
+                    "baseline": float("inf"),
+                    "reason": "p99",
+                    "message": f"leak {mac_path} {linux_path} {win_path}",
+                    "at": now.isoformat(timespec="seconds"),
+                    "at_ts": now.timestamp(),
+                    "session_id": raw_sid,
+                    "cwd": mac_path,
+                }],
+            }
+            self.assertTrue(alerts.save_state(poisoned, state_path))
+            disk_after = state_path.read_text(encoding="utf-8")
+            reloaded = alerts.load_state(state_path)
+            public_after = alerts._public_recent(reloaded["recent"])
+            for blob in (disk_after, json.dumps(reloaded), json.dumps(public_after)):
+                for needle in needles:
+                    self.assertNotIn(needle, blob)
+                self.assertNotIn("NaN", blob)
+                self.assertNotIn("Infinity", blob)
+            self.assertEqual(["b" * 24], list(reloaded["notified"].keys()))
 
 
 if __name__ == "__main__":
