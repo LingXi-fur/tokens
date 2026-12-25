@@ -1639,7 +1639,7 @@ class BudgetForecastTests(_TempCacheMixin, unittest.TestCase):
         self.assertEqual(1, fc_last["remaining_days"])
         self.assertEqual(20.0, fc_last["safe_daily_allowance_usd"])
         self.assertEqual(0.0, fc_last["overage_usd"])
-        self.assertIn("Safe runway: $20.00/day across 1 days left", budget_cli.format_status(rep_last, lang="en"))
+        self.assertIn("Safe runway: $20.00/day across 1 day left", budget_cli.format_status(rep_last, lang="en"))
 
         # Leap year Feb 28 (2 days left) & Feb 29 (1 day left)
         rep_leap_28 = budget_cli.compute_status(
@@ -1921,6 +1921,91 @@ class BudgetForecastTests(_TempCacheMixin, unittest.TestCase):
         self.assertIn("forecast", mcp_payload)
         self.assertEqual(17, mcp_payload["forecast"]["remaining_days"])
         self.assertEqual("accelerating", mcp_payload["forecast"]["pace_trend"])
+
+    def test_decimal_overflow_last_day_rounding_bool_guard_and_json_strict(self):
+        from tokens_cli import pricing_overrides
+
+        # P1-1: _round_dec never raises InvalidOperation and always returns finite float (no -0.0).
+        self.assertEqual(1e22, budget_cli._round_dec(Decimal("1e22"), 6))
+        self.assertEqual(1e27, budget_cli._round_dec(Decimal("1e27"), 1))
+        self.assertEqual(0.0, budget_cli._round_dec(Decimal("1e400"), 6))
+        self.assertEqual(0.0, budget_cli._round_dec(Decimal("Infinity"), 6))
+        self.assertEqual(0.0, budget_cli._round_dec(Decimal("-Infinity"), 1))
+        self.assertEqual(0.0, budget_cli._round_dec(Decimal("NaN"), 6))
+        neg_zero = budget_cli._round_dec(Decimal("-0.00000001"), 6)
+        self.assertEqual(0.0, neg_zero)
+        self.assertFalse(math.copysign(1.0, neg_zero) < 0.0)
+
+        # P1-1 end-to-end: legitimate pricing_overrides with extreme ratio (trend_pct_dec ~ 1e28).
+        pricing_overrides.set_override(
+            "m-cheap-r109",
+            input_rate=Decimal("0.000001"),
+            output_rate=Decimal("0"),
+            cache_dir=self.cache_dir,
+        )
+        pricing_overrides.set_override(
+            "m-exp-r109",
+            input_rate=Decimal("100000"),
+            output_rate=Decimal("0"),
+            cache_dir=self.cache_dir,
+        )
+        extreme_records = [
+            _make_record("2026-12-03", "m-cheap-r109", 1),
+            _make_record("2026-12-12", "m-exp-r109", 10**15),
+        ]
+        rep_extreme = budget_cli.compute_status(extreme_records, today=date(2026, 12, 15), tz_name="UTC")
+        self.assertEqual("accelerating", rep_extreme["forecast"]["pace_trend"])
+        self._assert_all_finite(rep_extreme["forecast"])
+        json.dumps(rep_extreme, allow_nan=False)
+
+        # P2-2: last day of month half-cent rounding matches month_spent_usd exactly (no $0.000001 drift).
+        pricing_overrides.set_override(
+            "m-half-r109",
+            input_rate=Decimal("1"),
+            output_rate=Decimal("0"),
+            cache_dir=self.cache_dir,
+        )
+        half_records = [
+            _make_record("2026-12-01", "m-half-r109", 52_000_000),
+            _make_record("2026-12-05", "m-half-r109", 500_000),  # 0.50 USD
+            _make_record("2026-12-06", "m-half-r109", 0),
+        ]
+        rep_half_exact = budget_cli.compute_status(half_records, today=date(2026, 12, 31), tz_name="UTC")
+        self.assertEqual(rep_half_exact["month_spent_usd"], rep_half_exact["forecast"]["weekday_weighted_projected_usd"])
+
+        # Direct half-microcent case (52.0000005): month_spent_usd=52.0 (ROUND_HALF_EVEN).
+        pricing_overrides.set_override(
+            "m-micro-r109",
+            input_rate=Decimal("0.000001"),
+            output_rate=Decimal("0"),
+            cache_dir=self.cache_dir,
+        )
+        micro_records = [
+            _make_record("2026-12-01", "m-half-r109", 52_000_000),
+            _make_record("2026-12-05", "m-micro-r109", 500_000),  # 0.0000005 USD
+        ]
+        rep_micro = budget_cli.compute_status(micro_records, today=date(2026, 12, 31), tz_name="UTC")
+        self.assertEqual(rep_micro["month_spent_usd"], rep_micro["forecast"]["weekday_weighted_projected_usd"])
+
+        # P2-3: bool values in malformed forecast dict are strictly ignored.
+        malformed = {
+            "remaining_days": True,
+            "safe_daily_allowance_usd": True,
+            "overage_usd": True,
+            "pace_trend": "accelerating",
+            "trend_pct": True,
+            "weekday_weighted_projected_usd": True,
+        }
+        self.assertEqual([], budget_cli._format_forecast_lines(malformed, lang="en"))
+        self.assertEqual([], budget_cli._format_forecast_lines(malformed, lang="zh"))
+
+        # P2-3 + P3-2: singular/plural day wording for EN runway.
+        one_day = {"remaining_days": 1, "safe_daily_allowance_usd": 5.0, "overage_usd": 0.0}
+        two_days = {"remaining_days": 2, "safe_daily_allowance_usd": 5.0, "overage_usd": 0.0}
+        self.assertEqual(["  Safe runway: $5.00/day across 1 day left"], budget_cli._format_forecast_lines(one_day, lang="en"))
+        self.assertEqual(["  Safe runway: $5.00/day across 2 days left"], budget_cli._format_forecast_lines(two_days, lang="en"))
+        self.assertEqual(["- Safe runway: $5.00/day across 1 day left"], budget_cli._format_forecast_lines(one_day, lang="en", markdown=True))
+        self.assertEqual(["- Safe runway: $5.00/day across 2 days left"], budget_cli._format_forecast_lines(two_days, lang="en", markdown=True))
 
 
 if __name__ == "__main__":

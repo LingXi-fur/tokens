@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import calendar
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import math
 import os
@@ -69,7 +69,7 @@ _BUDGET_TEXT = {
         "pace_line": "  Pace:     {burn}/day · Projected month-end: {projected}",
         "cap_hit_reached": "{sep} Monthly cap reached",
         "cap_hit_date": "{sep} Est. cap hit: {day} ({days}d)",
-        "runway_safe": "  Safe runway: {allowance}/day across {days} days left",
+        "runway_safe": "  Safe runway: {allowance}/day across {days} {day_word} left",
         "runway_over": "  Over monthly budget by {overage}",
         "forecast_line": "  Forecast: {body}",
         "trend_accelerating": "accelerating",
@@ -124,7 +124,7 @@ _BUDGET_TEXT = {
         "gh_pace": "- Pace: {burn}/day · Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
         "gh_cap_hit_reached": " · Monthly cap reached",
         "gh_cap_hit_date": " · Est. cap hit: {day} ({days}d)",
-        "gh_runway_safe": "- Safe runway: {allowance}/day across {days} days left",
+        "gh_runway_safe": "- Safe runway: {allowance}/day across {days} {day_word} left",
         "gh_runway_over": "- Over monthly budget by {overage}",
         "gh_forecast_line": "- {body}",
         "gh_sources": "- Top sources: {items}",
@@ -616,12 +616,21 @@ _CENT = Decimal("0.01")
 
 
 def _round_dec(value, places=6):
-    """Round a Decimal to a finite float (never NaN/Inf, never -0.0)."""
+    """Round a Decimal to a finite float (never raises InvalidOperation, never NaN/Inf/-0.0)."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return 0.0
     quant = _SIX_PLACES if places == 6 else (_ONE_PLACE if places == 1 else Decimal(1).scaleb(-places))
-    num = float(value.quantize(quant, rounding=ROUND_HALF_UP))
+    try:
+        num = float(value.quantize(quant, rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        num = float(value)
     if not math.isfinite(num):
         return 0.0
     return 0.0 if num == 0.0 else num
+
+
+def _is_finite_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
 def _compute_forecast(
@@ -703,12 +712,18 @@ def _compute_forecast(
     weekday_avg_dec = weekday_spend / Decimal(elapsed_weekdays) if elapsed_weekdays >= 1 else None
     weekend_avg_dec = weekend_spend / Decimal(elapsed_weekends) if elapsed_weekends >= 1 else None
     if weekday_avg_dec is not None and weekend_avg_dec is not None:
-        weighted_proj_dec = (
-            month_cost
-            + (weekday_spend * Decimal(remaining_weekdays)) / Decimal(elapsed_weekdays)
-            + (weekend_spend * Decimal(remaining_weekends)) / Decimal(elapsed_weekends)
-        )
-        weekday_weighted_projected_usd = _round_dec(weighted_proj_dec, 6)
+        if remaining_weekdays == 0 and remaining_weekends == 0:
+            # Last day of month: match month_spent_usd rounding exactly (no half-cent drift).
+            weekday_weighted_projected_usd = (
+                0.0 if month_spent_usd == 0.0 else month_spent_usd
+            )
+        else:
+            weighted_proj_dec = (
+                month_cost
+                + (weekday_spend * Decimal(remaining_weekdays)) / Decimal(elapsed_weekdays)
+                + (weekend_spend * Decimal(remaining_weekends)) / Decimal(elapsed_weekends)
+            )
+            weekday_weighted_projected_usd = _round_dec(weighted_proj_dec, 6)
     else:
         weekday_weighted_projected_usd = None
 
@@ -780,28 +795,36 @@ def _format_forecast_lines(forecast, *, lang="en", sep="·", markdown=False):
     allowance = forecast.get("safe_daily_allowance_usd")
     overage = forecast.get("overage_usd")
 
-    if overage is not None and overage > 0.0:
+    if _is_finite_number(overage) and overage > 0.0:
         key = "gh_runway_over" if markdown else "runway_over"
-        lines.append(_text(lang, key, overage=_format_usd(overage)))
-    elif allowance is not None and isinstance(remaining_days, int) and remaining_days >= 1:
+        lines.append(_text(lang, key, overage=_format_usd(float(overage))))
+    elif (
+        _is_finite_number(allowance)
+        and not isinstance(remaining_days, bool)
+        and isinstance(remaining_days, int)
+        and remaining_days >= 1
+    ):
         key = "gh_runway_safe" if markdown else "runway_safe"
-        lines.append(_text(lang, key, allowance=_format_usd(allowance), days=remaining_days))
+        day_word = "day" if remaining_days == 1 else "days"
+        lines.append(_text(
+            lang,
+            key,
+            allowance=_format_usd(float(allowance)),
+            days=remaining_days,
+            day_word=day_word,
+        ))
 
     parts = []
     pace_trend = forecast.get("pace_trend")
     trend_pct = forecast.get("trend_pct")
-    if (
-        pace_trend in ("accelerating", "cooling", "steady")
-        and isinstance(trend_pct, (int, float))
-        and math.isfinite(trend_pct)
-    ):
+    if pace_trend in ("accelerating", "cooling", "steady") and _is_finite_number(trend_pct):
         label = _text(lang, f"trend_{pace_trend}")
-        pct_str = f"{trend_pct:+.1f}%"
+        pct_str = f"{float(trend_pct):+.1f}%"
         parts.append(_text(lang, "forecast_trend_part", label=label, pct=pct_str))
 
     ww_proj = forecast.get("weekday_weighted_projected_usd")
-    if isinstance(ww_proj, (int, float)) and math.isfinite(ww_proj):
-        parts.append(_text(lang, "forecast_weighted_part", projected=_format_usd(ww_proj)))
+    if _is_finite_number(ww_proj):
+        parts.append(_text(lang, "forecast_weighted_part", projected=_format_usd(float(ww_proj))))
 
     if parts:
         body = f" {sep} ".join(parts)
@@ -1971,7 +1994,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             sources_filter=None if _auto else selected_sources,
         )
         if args.json:
-            out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         else:
             out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
         return 0
@@ -2087,7 +2110,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             ephemeral_overrides=overrides,
         )
         if output_format == "json":
-            out.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            out.write(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         elif output_format == "github-summary":
             out.write(format_check_github_summary(result, lang=resolved_lang) + "\n")
         else:
