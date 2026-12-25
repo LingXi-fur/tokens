@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 import io
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -1569,6 +1570,357 @@ class BudgetPerToolTests(_TempCacheMixin, unittest.TestCase):
             code, help_chk, _ = _run_cli(["budget", "check", "--help", "--lang", lang])
             self.assertEqual(0, code)
             self.assertIn("--tool", help_chk)
+
+
+class BudgetForecastTests(_TempCacheMixin, unittest.TestCase):
+    _MODEL = "synthetic-forecast-model"
+
+    def setUp(self):
+        super().setUp()
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2026-12-10T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                self._MODEL: {
+                    "vendor": "synthetic",
+                    "rates": ["1", "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2026-12-10",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+
+    def _rec(self, day, usd, *, source="claude"):
+        return _make_record(day, self._MODEL, int(Decimal(str(usd)) * Decimal(1_000_000)), source=source)
+
+    def _assert_all_finite(self, payload):
+        self.assertIsInstance(payload, dict)
+        for key, value in payload.items():
+            if isinstance(value, float):
+                self.assertTrue(math.isfinite(value), f"{key}={value!r} is not finite")
+
+    def test_safe_daily_runway_calendar_boundaries_overage_and_unconfigured(self):
+        cfg_100 = {
+            "schema": 1,
+            "monthly_usd": 100.0,
+            "daily_usd": None,
+            "warn_percent": 80,
+            "updated_at": "2026-12-01T00:00:00Z",
+        }
+        # Start of month (day 1 of 31): remaining_days=31, ($100 - $31) / 31 = $2.225806
+        rep_start = budget_cli.compute_status(
+            [self._rec("2026-12-01", 31)], today=date(2026, 12, 1), tz_name="UTC", budget_cfg=cfg_100
+        )
+        fc_start = rep_start["forecast"]
+        self.assertEqual(31, fc_start["remaining_days"])
+        self.assertAlmostEqual(69.0 / 31.0, fc_start["safe_daily_allowance_usd"], places=6)
+        self.assertEqual(0.0, fc_start["overage_usd"])
+        self._assert_all_finite(fc_start)
+
+        # Mid-month (day 10 of 31): remaining_days=22, ($100 - $56) / 22 = $2.0
+        rep_mid = budget_cli.compute_status(
+            [self._rec("2026-12-05", 56)], today=date(2026, 12, 10), tz_name="UTC", budget_cfg=cfg_100
+        )
+        fc_mid = rep_mid["forecast"]
+        self.assertEqual(22, fc_mid["remaining_days"])
+        self.assertEqual(2.0, fc_mid["safe_daily_allowance_usd"])
+        self.assertEqual(0.0, fc_mid["overage_usd"])
+        self.assertIn("Safe runway: $2.00/day across 22 days left", budget_cli.format_status(rep_mid, lang="en"))
+        self.assertIn("安全日均额度：$2.00/天（本月剩余 22 天）", budget_cli.format_status(rep_mid, lang="zh"))
+
+        # Last day of month (Dec 31): remaining_days=1, no division by zero
+        rep_last = budget_cli.compute_status(
+            [self._rec("2026-12-31", 80)], today=date(2026, 12, 31), tz_name="UTC", budget_cfg=cfg_100
+        )
+        fc_last = rep_last["forecast"]
+        self.assertEqual(1, fc_last["remaining_days"])
+        self.assertEqual(20.0, fc_last["safe_daily_allowance_usd"])
+        self.assertEqual(0.0, fc_last["overage_usd"])
+        self.assertIn("Safe runway: $20.00/day across 1 days left", budget_cli.format_status(rep_last, lang="en"))
+
+        # Leap year Feb 28 (2 days left) & Feb 29 (1 day left)
+        rep_leap_28 = budget_cli.compute_status(
+            [self._rec("2024-02-10", 80)], today=date(2024, 2, 28), tz_name="UTC", budget_cfg=cfg_100
+        )
+        self.assertEqual(2, rep_leap_28["forecast"]["remaining_days"])
+        self.assertEqual(10.0, rep_leap_28["forecast"]["safe_daily_allowance_usd"])
+
+        rep_leap_29 = budget_cli.compute_status(
+            [self._rec("2024-02-10", 80)], today=date(2024, 2, 29), tz_name="UTC", budget_cfg=cfg_100
+        )
+        self.assertEqual(1, rep_leap_29["forecast"]["remaining_days"])
+        self.assertEqual(20.0, rep_leap_29["forecast"]["safe_daily_allowance_usd"])
+
+        # Non-leap Feb 28 (1 day left)
+        rep_nonleap = budget_cli.compute_status(
+            [self._rec("2026-02-10", 80)], today=date(2026, 2, 28), tz_name="UTC", budget_cfg=cfg_100
+        )
+        self.assertEqual(1, rep_nonleap["forecast"]["remaining_days"])
+        self.assertEqual(20.0, rep_nonleap["forecast"]["safe_daily_allowance_usd"])
+
+        # Exact cap (spent == limit): allowance=0.0, overage=0.0
+        rep_exact = budget_cli.compute_status(
+            [self._rec("2026-12-10", 100)], today=date(2026, 12, 10), tz_name="UTC", budget_cfg=cfg_100
+        )
+        self.assertEqual(0.0, rep_exact["forecast"]["safe_daily_allowance_usd"])
+        self.assertEqual(0.0, rep_exact["forecast"]["overage_usd"])
+
+        # Over budget: allowance=0.0, overage=spent-limit
+        rep_over = budget_cli.compute_status(
+            [self._rec("2026-12-10", 123.45)], today=date(2026, 12, 10), tz_name="UTC", budget_cfg=cfg_100
+        )
+        self.assertEqual(0.0, rep_over["forecast"]["safe_daily_allowance_usd"])
+        self.assertEqual(23.45, rep_over["forecast"]["overage_usd"])
+        self.assertIn("Over monthly budget by $23.45", budget_cli.format_status(rep_over, lang="en"))
+        self.assertIn("已超出月度预算 $23.45", budget_cli.format_status(rep_over, lang="zh"))
+
+        # Decimal precision check: 1.0 - 0.7 = 0.3 exactly, / 10 days = 0.03
+        cfg_dec = dict(cfg_100, monthly_usd=1.0)
+        rep_dec = budget_cli.compute_status(
+            [self._rec("2026-12-22", 0.7)], today=date(2026, 12, 22), tz_name="UTC", budget_cfg=cfg_dec
+        )
+        self.assertEqual(10, rep_dec["forecast"]["remaining_days"])
+        self.assertEqual(0.03, rep_dec["forecast"]["safe_daily_allowance_usd"])
+
+        # Unconfigured monthly limit: allowance=None, overage=None, remaining_days still set
+        rep_none = budget_cli.compute_status(
+            [self._rec("2026-12-10", 10)], today=date(2026, 12, 10), tz_name="UTC", budget_cfg=None
+        )
+        self.assertEqual(22, rep_none["forecast"]["remaining_days"])
+        self.assertIsNone(rep_none["forecast"]["safe_daily_allowance_usd"])
+        self.assertIsNone(rep_none["forecast"]["overage_usd"])
+
+    def test_7d_pace_trend_and_cross_month_window(self):
+        today = date(2026, 12, 20)
+        # Helper to fill prior [today-13..today-7] and recent [today-6..today] with given daily USD.
+        def _run_trend(prior_total, recent_total, cur_today=today):
+            recs = []
+            if prior_total > 0:
+                recs.append(self._rec((cur_today - timedelta_days(10)).isoformat(), prior_total))
+            if recent_total > 0:
+                recs.append(self._rec((cur_today - timedelta_days(2)).isoformat(), recent_total))
+            return budget_cli.compute_status(recs, today=cur_today, tz_name="UTC")
+
+        def timedelta_days(n):
+            from datetime import timedelta
+            return timedelta(days=n)
+
+        # Accelerating (+20% > +15%)
+        rep_acc = _run_trend(70, 84)
+        self.assertEqual("accelerating", rep_acc["forecast"]["pace_trend"])
+        self.assertEqual(20.0, rep_acc["forecast"]["trend_pct"])
+        self.assertEqual(12.0, rep_acc["forecast"]["recent_7d_avg_usd"])
+        self.assertEqual(10.0, rep_acc["forecast"]["prior_7d_avg_usd"])
+
+        # Cooling (-20% < -15%)
+        rep_cool = _run_trend(70, 56)
+        self.assertEqual("cooling", rep_cool["forecast"]["pace_trend"])
+        self.assertEqual(-20.0, rep_cool["forecast"]["trend_pct"])
+        self.assertEqual(8.0, rep_cool["forecast"]["recent_7d_avg_usd"])
+        self.assertEqual(10.0, rep_cool["forecast"]["prior_7d_avg_usd"])
+
+        # Steady exact boundaries (+15.0% and -15.0% are steady, not accelerating/cooling)
+        rep_steady_hi = _run_trend(100, 115)
+        self.assertEqual("steady", rep_steady_hi["forecast"]["pace_trend"])
+        self.assertEqual(15.0, rep_steady_hi["forecast"]["trend_pct"])
+
+        rep_steady_lo = _run_trend(100, 85)
+        self.assertEqual("steady", rep_steady_lo["forecast"]["pace_trend"])
+        self.assertEqual(-15.0, rep_steady_lo["forecast"]["trend_pct"])
+
+        # Just outside threshold -> accelerating / cooling
+        rep_just_over = _run_trend(100, 115.01)
+        self.assertEqual("accelerating", rep_just_over["forecast"]["pace_trend"])
+        rep_just_under = _run_trend(100, 84.99)
+        self.assertEqual("cooling", rep_just_under["forecast"]["pace_trend"])
+
+        # Insufficient data when prior 7d is 0 or no records
+        rep_zero = _run_trend(0, 50)
+        self.assertEqual("insufficient_data", rep_zero["forecast"]["pace_trend"])
+        self.assertIsNone(rep_zero["forecast"]["trend_pct"])
+        self.assertEqual(0.0, rep_zero["forecast"]["prior_7d_avg_usd"])
+        self.assertGreater(rep_zero["forecast"]["recent_7d_avg_usd"], 0.0)
+
+        rep_empty = budget_cli.compute_status([], today=today, tz_name="UTC")
+        self.assertEqual("insufficient_data", rep_empty["forecast"]["pace_trend"])
+        self.assertIsNone(rep_empty["forecast"]["trend_pct"])
+        self.assertEqual(0.0, rep_empty["forecast"]["recent_7d_avg_usd"])
+        self.assertEqual(0.0, rep_empty["forecast"]["prior_7d_avg_usd"])
+
+        # Cross-month window: today = 2026-12-05 -> prior 7d is 2026-11-22..2026-11-28.
+        # Prior-month priced spend feeds trend, MUST NOT leak into month_spent_usd / by_source / unpriced.
+        cross_records = [
+            self._rec("2026-11-25", 70, source="gemini"),
+            _make_record("2026-11-25", "unpriced-nov", 999_999, source="gemini"),
+            self._rec("2026-12-03", 105, source="claude"),
+        ]
+        rep_cross = budget_cli.compute_status(cross_records, today=date(2026, 12, 5), tz_name="UTC")
+        self.assertEqual(105.0, rep_cross["month_spent_usd"])
+        self.assertEqual(0, rep_cross["unpriced_tokens"])
+        self.assertEqual(["claude"], [r["source"] for r in rep_cross["by_source"]])
+        self.assertEqual("accelerating", rep_cross["forecast"]["pace_trend"])
+        self.assertEqual(50.0, rep_cross["forecast"]["trend_pct"])
+        self.assertEqual(15.0, rep_cross["forecast"]["recent_7d_avg_usd"])
+        self.assertEqual(10.0, rep_cross["forecast"]["prior_7d_avg_usd"])
+
+    def test_weekday_weighted_forecast_vs_linear_and_incomplete_history(self):
+        # 2026-12: Dec 1 is Tue. Through Dec 7 (Mon): 5 weekdays (Tue-Fri, Mon) + 2 weekend days (Sat-Sun).
+        # Remaining Dec 8..31 (24 days): 18 weekdays + 6 weekend days.
+        records = [
+            self._rec("2026-12-01", 10),  # Tue
+            self._rec("2026-12-02", 10),  # Wed
+            self._rec("2026-12-03", 10),  # Thu
+            self._rec("2026-12-04", 10),  # Fri
+            self._rec("2026-12-05", 1),   # Sat
+            self._rec("2026-12-06", 1),   # Sun
+            self._rec("2026-12-07", 10),  # Mon
+        ]
+        rep = budget_cli.compute_status(records, today=date(2026, 12, 7), tz_name="UTC")
+        fc = rep["forecast"]
+        # Weekday avg = 50/5 = 10, weekend avg = 2/2 = 1.
+        # Month total = 52; remaining: 18 weekdays + 6 weekend days -> 52 + 180 + 6 = 238.0
+        # Linear: 52 / 7 * 31 = 230.285714 (underestimates because 75% of remaining days are weekdays vs 71.4% elapsed)
+        self.assertEqual(10.0, fc["weekday_avg_usd"])
+        self.assertEqual(1.0, fc["weekend_avg_usd"])
+        self.assertEqual(238.0, fc["weekday_weighted_projected_usd"])
+        self.assertNotAlmostEqual(rep["projected_month_usd"], fc["weekday_weighted_projected_usd"], places=1)
+        self._assert_all_finite(fc)
+
+        # Only weekdays elapsed (2026-06-05 Fri: Jun 1..5 are Mon..Fri) -> None (never fabricated).
+        rep_wd_only = budget_cli.compute_status(
+            [self._rec("2026-06-02", 20)], today=date(2026, 6, 5), tz_name="UTC"
+        )
+        self.assertIsNone(rep_wd_only["forecast"]["weekday_weighted_projected_usd"])
+        self.assertIsNone(rep_wd_only["forecast"]["weekend_avg_usd"])
+        self.assertEqual(4.0, rep_wd_only["forecast"]["weekday_avg_usd"])
+
+        # Only weekend days elapsed (2026-08-02 Sun: Aug 1..2 are Sat..Sun) -> None.
+        rep_we_only = budget_cli.compute_status(
+            [self._rec("2026-08-01", 8)], today=date(2026, 8, 2), tz_name="UTC"
+        )
+        self.assertIsNone(rep_we_only["forecast"]["weekday_weighted_projected_usd"])
+        self.assertIsNone(rep_we_only["forecast"]["weekday_avg_usd"])
+        self.assertEqual(4.0, rep_we_only["forecast"]["weekend_avg_usd"])
+
+        # Last day of month: remaining weekdays=0, remaining weekends=0 -> equals actual month spend.
+        rep_eom = budget_cli.compute_status(
+            [self._rec("2026-12-01", 40), self._rec("2026-12-05", 12)],
+            today=date(2026, 12, 31),
+            tz_name="UTC",
+        )
+        self.assertEqual(52.0, rep_eom["forecast"]["weekday_weighted_projected_usd"])
+
+    def test_outputs_cp1252_ascii_github_summary_demo_and_mcp_compat(self):
+        from tokens_cli import mcp_server
+
+        # Demo across start, mid, and end of month stays finite and deterministic.
+        for d in (date(2026, 12, 1), date(2026, 12, 15), date(2026, 12, 31), date(2024, 2, 29)):
+            cfg = {"schema": 1, "monthly_usd": 100.0, "daily_usd": 10.0, "warn_percent": 80, "updated_at": None}
+            demo_st = budget_cli.build_demo_status(today=d, tz_name="UTC", budget_cfg=cfg)
+            fc = demo_st["forecast"]
+            self._assert_all_finite(fc)
+            self.assertEqual(
+                max(1, demo_st["days_in_month"] - d.day + 1),
+                fc["remaining_days"],
+            )
+            if d.day == 1:
+                self.assertIsNone(fc["weekday_weighted_projected_usd"])
+            else:
+                self.assertIsNotNone(fc["weekday_weighted_projected_usd"])
+
+        # CLI demo JSON, EN/ZH term, and github-summary.
+        code, out_json, err = _run_cli(["budget", "check", "--demo", "--json"])
+        self.assertEqual(0, code, err)
+        data = json.loads(out_json)
+        fc = data["forecast"]
+        for key in (
+            "remaining_days", "safe_daily_allowance_usd", "overage_usd",
+            "pace_trend", "trend_pct", "recent_7d_avg_usd", "prior_7d_avg_usd",
+            "weekday_weighted_projected_usd", "weekday_avg_usd", "weekend_avg_usd",
+        ):
+            self.assertIn(key, fc)
+        self._assert_all_finite(fc)
+
+        code, out_en, err = _run_cli(["budget", "check", "--demo", "--lang", "en"])
+        self.assertEqual(0, code, err)
+        self.assertIn("Safe runway:", out_en)
+        self.assertIn("Forecast:", out_en)
+        for ln in out_en.splitlines():
+            if "Safe runway:" in ln or "Over monthly budget" in ln or "Forecast:" in ln:
+                ln.encode("cp1252")
+
+        code, out_zh, err = _run_cli(["budget", "check", "--demo", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("安全日均额度：", out_zh)
+        self.assertIn("预测：", out_zh)
+
+        code, gh_en, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary", "--lang", "en"])
+        self.assertEqual(0, code, err)
+        self.assertIn("- Safe runway:", gh_en)
+        self.assertIn("Weighted forecast:", gh_en)
+
+        code, gh_zh, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("- 安全日均额度：", gh_zh)
+        self.assertIn("工作日加权预测：", gh_zh)
+
+        # Over-budget github-summary & term EN/ZH + ASCII fallback.
+        code, gh_over_en, err = _run_cli([
+            "budget", "check", "--demo", "--monthly", "50", "--format", "github-summary", "--lang", "en",
+        ])
+        self.assertEqual(11, code, err)
+        self.assertIn("- Over monthly budget by $34.50", gh_over_en)
+        code, gh_over_zh, err = _run_cli([
+            "budget", "check", "--demo", "--monthly", "50", "--format", "github-summary", "--lang", "zh",
+        ])
+        self.assertEqual(11, code, err)
+        self.assertIn("- 已超出月度预算 $34.50", gh_over_zh)
+
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        demo_res = budget_cli.compute_check(
+            budget_cli.build_demo_status(
+                today=date(2026, 12, 25),
+                tz_name="UTC",
+                budget_cfg={"schema": 1, "monthly_usd": 100.0, "daily_usd": 10.0, "warn_percent": 80, "updated_at": None},
+            ),
+            demo=True,
+        )
+        ascii_term = budget_cli.format_check_term(demo_res, lang="en", stream=_AsciiStream())
+        self.assertIn(" | Weighted forecast:", ascii_term)
+        ascii_term.encode("ascii")
+
+        # Unconfigured check JSON includes uniform forecast object.
+        code, unconf_json, err = _run_cli(["budget", "check", "--allow-unconfigured", "--json"])
+        self.assertEqual(0, code, err)
+        unconf_fc = json.loads(unconf_json)["forecast"]
+        self.assertIsNone(unconf_fc["safe_daily_allowance_usd"])
+        self.assertIsNone(unconf_fc["overage_usd"])
+        self.assertEqual("insufficient_data", unconf_fc["pace_trend"])
+
+        # Legacy dict without forecast renders cleanly.
+        self.assertEqual([], budget_cli._format_forecast_lines(None))
+
+        # MCP compatibility: additive forecast present, config_path stripped.
+        budget_cli.update_budget(monthly_usd=100.0, cache_dir=self.cache_dir)
+        now_dt = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        recs = [
+            self._rec("2026-12-03", 10),
+            self._rec("2026-12-12", 20),
+        ]
+        with (
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], False)),
+            mock.patch("tokens_cli.readers.read_all", return_value=recs),
+        ):
+            mcp_payload = mcp_server._tool_budget_status({"timezone": "UTC"}, now=now_dt)
+        self.assertNotIn("config_path", mcp_payload)
+        self.assertIn("forecast", mcp_payload)
+        self.assertEqual(17, mcp_payload["forecast"]["remaining_days"])
+        self.assertEqual("accelerating", mcp_payload["forecast"]["pace_trend"])
 
 
 if __name__ == "__main__":

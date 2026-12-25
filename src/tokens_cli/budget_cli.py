@@ -8,8 +8,8 @@ requests.
 from __future__ import annotations
 
 import calendar
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import math
 import os
@@ -69,6 +69,14 @@ _BUDGET_TEXT = {
         "pace_line": "  Pace:     {burn}/day · Projected month-end: {projected}",
         "cap_hit_reached": "{sep} Monthly cap reached",
         "cap_hit_date": "{sep} Est. cap hit: {day} ({days}d)",
+        "runway_safe": "  Safe runway: {allowance}/day across {days} days left",
+        "runway_over": "  Over monthly budget by {overage}",
+        "forecast_line": "  Forecast: {body}",
+        "trend_accelerating": "accelerating",
+        "trend_cooling": "cooling",
+        "trend_steady": "steady",
+        "forecast_trend_part": "7d trend: {label} ({pct} vs prior 7d)",
+        "forecast_weighted_part": "Weighted forecast: {projected}",
         "sources_line": "  Sources:  {items}",
         "warn_badge": "⚠ At or above {warn_pct}% warning threshold",
         "unpriced_note": "  Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
@@ -116,6 +124,9 @@ _BUDGET_TEXT = {
         "gh_pace": "- Pace: {burn}/day · Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
         "gh_cap_hit_reached": " · Monthly cap reached",
         "gh_cap_hit_date": " · Est. cap hit: {day} ({days}d)",
+        "gh_runway_safe": "- Safe runway: {allowance}/day across {days} days left",
+        "gh_runway_over": "- Over monthly budget by {overage}",
+        "gh_forecast_line": "- {body}",
         "gh_sources": "- Top sources: {items}",
         "gh_policy": "- Fail policy: `--fail-on {fail_on}` (exit {exit_code})",
         "gh_triggers": "- Triggers: {codes}",
@@ -135,6 +146,14 @@ _BUDGET_TEXT = {
         "pace_line": "  日均：{burn}/天 · 预计月末：{projected}",
         "cap_hit_reached": "{sep} 已达本月上限",
         "cap_hit_date": "{sep} 预计触顶：{day}（{days} 天后）",
+        "runway_safe": "  安全日均额度：{allowance}/天（本月剩余 {days} 天）",
+        "runway_over": "  已超出月度预算 {overage}",
+        "forecast_line": "  预测：{body}",
+        "trend_accelerating": "加速",
+        "trend_cooling": "降温",
+        "trend_steady": "平稳",
+        "forecast_trend_part": "近7日趋势：{label}（{pct}）",
+        "forecast_weighted_part": "工作日加权预测：{projected}",
         "sources_line": "  来源构成：{items}",
         "warn_badge": "⚠ 已达到或超过 {warn_pct}% 提醒阈值",
         "unpriced_note": "  说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
@@ -182,6 +201,9 @@ _BUDGET_TEXT = {
         "gh_pace": "- 日均：{burn}/天 · 预计月末：{projected}（已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
         "gh_cap_hit_reached": " · 已达本月上限",
         "gh_cap_hit_date": " · 预计触顶：{day}（{days} 天后）",
+        "gh_runway_safe": "- 安全日均额度：{allowance}/天（本月剩余 {days} 天）",
+        "gh_runway_over": "- 已超出月度预算 {overage}",
+        "gh_forecast_line": "- {body}",
         "gh_sources": "- 主要来源：{items}",
         "gh_policy": "- 失败策略：`--fail-on {fail_on}`（退出码 {exit_code}）",
         "gh_triggers": "- 触发项：{codes}",
@@ -586,6 +608,208 @@ def _format_cap_hit_suffix(projected_cap_day, days_until_cap, *, lang="en", sep=
     return " " + _text(lang, "cap_hit_date", sep=sep, day=projected_cap_day, days=days_until_cap)
 
 
+_TREND_THRESHOLD_PCT = Decimal("15")
+_ZERO = Decimal(0)
+_SIX_PLACES = Decimal("0.000001")
+_ONE_PLACE = Decimal("0.1")
+_CENT = Decimal("0.01")
+
+
+def _round_dec(value, places=6):
+    """Round a Decimal to a finite float (never NaN/Inf, never -0.0)."""
+    quant = _SIX_PLACES if places == 6 else (_ONE_PLACE if places == 1 else Decimal(1).scaleb(-places))
+    num = float(value.quantize(quant, rounding=ROUND_HALF_UP))
+    if not math.isfinite(num):
+        return 0.0
+    return 0.0 if num == 0.0 else num
+
+
+def _compute_forecast(
+    daily_totals,
+    *,
+    today,
+    month_cost,
+    monthly_usd,
+    month_spent_usd,
+):
+    """Compute Decimal-exact safe daily runway, 7d pace trend, and weekday-weighted forecast."""
+    days_in_month = calendar.monthrange(today.year, today.month)[1]
+    # Excludes already-completed past days; includes today so last day of month is 1 (never 0).
+    remaining_days = max(1, days_in_month - today.day + 1)
+
+    if monthly_usd is not None:
+        limit_dec = Decimal(str(monthly_usd))
+        spent_dec = Decimal(str(month_spent_usd))
+        if spent_dec > limit_dec:
+            safe_daily_allowance_usd = 0.0
+            overage_usd = _round_dec(spent_dec - limit_dec, 6)
+        else:
+            safe_daily_allowance_usd = _round_dec((limit_dec - spent_dec) / Decimal(remaining_days), 6)
+            overage_usd = 0.0
+    else:
+        safe_daily_allowance_usd = None
+        overage_usd = None
+
+    # 7-day rolling pace trend: recent [today-6d..today] vs prior [today-13d..today-7d].
+    recent_sum = _ZERO
+    prior_sum = _ZERO
+    for offset in range(7):
+        recent_key = (today - timedelta(days=offset)).isoformat()
+        prior_key = (today - timedelta(days=offset + 7)).isoformat()
+        recent_sum += daily_totals.get(recent_key, _ZERO)
+        prior_sum += daily_totals.get(prior_key, _ZERO)
+    recent_avg_dec = recent_sum / Decimal(7)
+    prior_avg_dec = prior_sum / Decimal(7)
+
+    if prior_sum <= _ZERO:
+        pace_trend = "insufficient_data"
+        trend_pct = None
+    else:
+        # Factor of 1/7 cancels exactly, avoiding repeating-decimal error on exact +/-15% boundaries.
+        trend_pct_dec = (recent_sum - prior_sum) / prior_sum * Decimal(100)
+        if trend_pct_dec > _TREND_THRESHOLD_PCT:
+            pace_trend = "accelerating"
+        elif trend_pct_dec < -_TREND_THRESHOLD_PCT:
+            pace_trend = "cooling"
+        else:
+            pace_trend = "steady"
+        trend_pct = _round_dec(trend_pct_dec, 1)
+
+    # Weekday / weekend weighted monthly forecast over current calendar month.
+    elapsed_weekdays = 0
+    elapsed_weekends = 0
+    remaining_weekdays = 0
+    remaining_weekends = 0
+    weekday_spend = _ZERO
+    weekend_spend = _ZERO
+
+    for day_num in range(1, days_in_month + 1):
+        cur = date(today.year, today.month, day_num)
+        is_weekday = cur.weekday() < 5
+        if day_num <= today.day:
+            day_cost = daily_totals.get(cur.isoformat(), _ZERO)
+            if is_weekday:
+                elapsed_weekdays += 1
+                weekday_spend += day_cost
+            else:
+                elapsed_weekends += 1
+                weekend_spend += day_cost
+        else:
+            if is_weekday:
+                remaining_weekdays += 1
+            else:
+                remaining_weekends += 1
+
+    weekday_avg_dec = weekday_spend / Decimal(elapsed_weekdays) if elapsed_weekdays >= 1 else None
+    weekend_avg_dec = weekend_spend / Decimal(elapsed_weekends) if elapsed_weekends >= 1 else None
+    if weekday_avg_dec is not None and weekend_avg_dec is not None:
+        weighted_proj_dec = (
+            month_cost
+            + (weekday_spend * Decimal(remaining_weekdays)) / Decimal(elapsed_weekdays)
+            + (weekend_spend * Decimal(remaining_weekends)) / Decimal(elapsed_weekends)
+        )
+        weekday_weighted_projected_usd = _round_dec(weighted_proj_dec, 6)
+    else:
+        weekday_weighted_projected_usd = None
+
+    return {
+        "remaining_days": remaining_days,
+        "safe_daily_allowance_usd": safe_daily_allowance_usd,
+        "overage_usd": overage_usd,
+        "pace_trend": pace_trend,
+        "trend_pct": trend_pct,
+        "recent_7d_avg_usd": _round_dec(recent_avg_dec, 6),
+        "prior_7d_avg_usd": _round_dec(prior_avg_dec, 6),
+        "weekday_weighted_projected_usd": weekday_weighted_projected_usd,
+        "weekday_avg_usd": _round_dec(weekday_avg_dec, 6) if weekday_avg_dec is not None else None,
+        "weekend_avg_usd": _round_dec(weekend_avg_dec, 6) if weekend_avg_dec is not None else None,
+    }
+
+
+def _build_demo_daily_totals(today):
+    """Build deterministic synthetic daily USD totals for ``--demo`` forecasts."""
+    daily_totals = {}
+    recent_start = today - timedelta(days=6)
+    window_start = today - timedelta(days=13)
+    month_total_dec = Decimal(str(_DEMO_MONTH_SPENT_USD))
+    today_dec = Decimal(str(_DEMO_TODAY_SPENT_USD))
+
+    daily_totals[today.isoformat()] = today_dec
+
+    # Distribute remaining demo month spend across earlier days of the current month.
+    if today.day >= 2:
+        earlier_target = month_total_dec - today_dec
+        weights = []
+        for day_num in range(1, today.day):
+            cur = date(today.year, today.month, day_num)
+            base_w = Decimal("1.0") if cur.weekday() < 5 else Decimal("0.35")
+            ramp_w = Decimal("1.0") if cur >= recent_start else Decimal("0.72")
+            weights.append((cur, base_w * ramp_w))
+        weight_sum = sum((w for _cur, w in weights), _ZERO)
+        allocated = _ZERO
+        best_day = None
+        best_weight = Decimal("-1")
+        for cur, w in weights:
+            amt = (earlier_target * w / weight_sum).quantize(_CENT, rounding=ROUND_HALF_UP)
+            daily_totals[cur.isoformat()] = amt
+            allocated += amt
+            if w > best_weight:
+                best_weight = w
+                best_day = cur.isoformat()
+        remainder = earlier_target - allocated
+        if best_day is not None and remainder != _ZERO:
+            daily_totals[best_day] = daily_totals[best_day] + remainder
+
+    # Fill prior-month days inside the 14-day rolling trend window so early-month demos stay realistic.
+    month_start = date(today.year, today.month, 1)
+    cur = window_start
+    while cur < month_start:
+        base_amt = Decimal("3.20") if cur.weekday() < 5 else Decimal("1.10")
+        ramp_w = Decimal("1.0") if cur >= recent_start else Decimal("0.72")
+        daily_totals[cur.isoformat()] = (base_amt * ramp_w).quantize(_CENT, rounding=ROUND_HALF_UP)
+        cur += timedelta(days=1)
+
+    return daily_totals
+
+
+def _format_forecast_lines(forecast, *, lang="en", sep="·", markdown=False):
+    if not isinstance(forecast, dict):
+        return []
+    lines = []
+    remaining_days = forecast.get("remaining_days")
+    allowance = forecast.get("safe_daily_allowance_usd")
+    overage = forecast.get("overage_usd")
+
+    if overage is not None and overage > 0.0:
+        key = "gh_runway_over" if markdown else "runway_over"
+        lines.append(_text(lang, key, overage=_format_usd(overage)))
+    elif allowance is not None and isinstance(remaining_days, int) and remaining_days >= 1:
+        key = "gh_runway_safe" if markdown else "runway_safe"
+        lines.append(_text(lang, key, allowance=_format_usd(allowance), days=remaining_days))
+
+    parts = []
+    pace_trend = forecast.get("pace_trend")
+    trend_pct = forecast.get("trend_pct")
+    if (
+        pace_trend in ("accelerating", "cooling", "steady")
+        and isinstance(trend_pct, (int, float))
+        and math.isfinite(trend_pct)
+    ):
+        label = _text(lang, f"trend_{pace_trend}")
+        pct_str = f"{trend_pct:+.1f}%"
+        parts.append(_text(lang, "forecast_trend_part", label=label, pct=pct_str))
+
+    ww_proj = forecast.get("weekday_weighted_projected_usd")
+    if isinstance(ww_proj, (int, float)) and math.isfinite(ww_proj):
+        parts.append(_text(lang, "forecast_weighted_part", projected=_format_usd(ww_proj)))
+
+    if parts:
+        body = f" {sep} ".join(parts)
+        key = "gh_forecast_line" if markdown else "forecast_line"
+        lines.append(_text(lang, key, body=body))
+    return lines
+
+
 def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT):
     rows = [
         row for row in (by_source or ())
@@ -683,6 +907,9 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     today_priced_tokens = 0
     today_unpriced_tokens = 0
     source_buckets = {}
+    daily_totals = {}
+    window_start = (today - timedelta(days=13)).isoformat()
+    earliest_day = month_start if month_start < window_start else window_start
 
     for record in records or ():
         if not isinstance(record, dict):
@@ -690,17 +917,10 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         day = record.get("date")
         if not isinstance(day, str) or not _ISO_DAY_RE.match(day):
             continue
-        if day < month_start or day > today_str:
+        if day < earliest_day or day > today_str:
             continue
+        in_month = (day >= month_start)
         is_today = (day == today_str)
-        raw_source = record.get("source")
-        source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
-        if not source_name:
-            source_name = "unknown"
-        bucket = source_buckets.get(source_name)
-        if bucket is None:
-            bucket = {"cost": Decimal(0), "priced_tokens": 0, "unpriced_tokens": 0}
-            source_buckets[source_name] = bucket
 
         raw_total = record.get("total")
         row_tokens = (
@@ -710,23 +930,42 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         )
         parts, rates = outcomes._model_rates(record, rates_table)
         if parts is None:
-            month_unpriced_tokens += row_tokens
-            bucket["unpriced_tokens"] += row_tokens
-            if is_today:
-                today_unpriced_tokens += row_tokens
+            if in_month:
+                raw_source = record.get("source")
+                source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
+                if not source_name:
+                    source_name = "unknown"
+                bucket = source_buckets.get(source_name)
+                if bucket is None:
+                    bucket = {"cost": Decimal(0), "priced_tokens": 0, "unpriced_tokens": 0}
+                    source_buckets[source_name] = bucket
+                month_unpriced_tokens += row_tokens
+                bucket["unpriced_tokens"] += row_tokens
+                if is_today:
+                    today_unpriced_tokens += row_tokens
             continue
         row_cost = Decimal(0)
         for part, rate in zip(parts, rates):
             if part > 0:
                 row_cost += Decimal(part) * rate
         row_usd = row_cost / Decimal(1_000_000)
-        month_cost += row_usd
-        month_priced_tokens += row_tokens
-        bucket["cost"] += row_usd
-        bucket["priced_tokens"] += row_tokens
-        if is_today:
-            today_cost += row_usd
-            today_priced_tokens += row_tokens
+        daily_totals[day] = daily_totals.get(day, _ZERO) + row_usd
+        if in_month:
+            raw_source = record.get("source")
+            source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
+            if not source_name:
+                source_name = "unknown"
+            bucket = source_buckets.get(source_name)
+            if bucket is None:
+                bucket = {"cost": Decimal(0), "priced_tokens": 0, "unpriced_tokens": 0}
+                source_buckets[source_name] = bucket
+            month_cost += row_usd
+            month_priced_tokens += row_tokens
+            bucket["cost"] += row_usd
+            bucket["priced_tokens"] += row_tokens
+            if is_today:
+                today_cost += row_usd
+                today_priced_tokens += row_tokens
 
     month_spent_usd = round(float(month_cost), 6)
     today_spent_usd = round(float(today_cost), 6)
@@ -770,6 +1009,13 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     projected_cap_day, days_until_cap = _project_cap_hit(
         today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd
     )
+    forecast = _compute_forecast(
+        daily_totals,
+        today=today,
+        month_cost=month_cost,
+        monthly_usd=monthly_usd,
+        month_spent_usd=month_spent_usd,
+    )
 
     month_percent = (
         round(month_spent_usd / monthly_usd * 100.0, 1)
@@ -809,6 +1055,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         "projected_month_usd": projected_month_usd,
         "projected_cap_day": projected_cap_day,
         "days_until_cap": days_until_cap,
+        "forecast": forecast,
         "by_source": by_source,
         "unpriced_tokens": month_unpriced_tokens,
         "today_unpriced_tokens": today_unpriced_tokens,
@@ -880,6 +1127,7 @@ def format_status(report, lang="en", stream=None):
         sep=sep,
     )
     lines.append(pace_line)
+    lines.extend(_format_forecast_lines(report.get("forecast"), lang=lang, sep=sep))
     sources_items = _format_sources_items(report.get("by_source"), sep=sep)
     if sources_items:
         lines.append(_text(lang, "sources_line", items=sources_items))
@@ -974,6 +1222,13 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd
     )
     demo_total = Decimal(str(month_spent_usd))
+    forecast = _compute_forecast(
+        _build_demo_daily_totals(today),
+        today=today,
+        month_cost=demo_total,
+        monthly_usd=monthly_usd,
+        month_spent_usd=month_spent_usd,
+    )
     demo_buckets = {
         row["source"]: {
             "cost": Decimal(str(row["spent_usd"])),
@@ -1037,6 +1292,7 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         "projected_month_usd": projected_month_usd,
         "projected_cap_day": projected_cap_day,
         "days_until_cap": days_until_cap,
+        "forecast": forecast,
         "by_source": by_source,
         "unpriced_tokens": _DEMO_MONTH_UNPRICED_TOKENS,
         "today_unpriced_tokens": _DEMO_TODAY_UNPRICED_TOKENS,
@@ -1160,6 +1416,11 @@ def compute_check(
         "projected_month_usd": status_report.get("projected_month_usd", 0.0),
         "projected_cap_day": status_report.get("projected_cap_day"),
         "days_until_cap": status_report.get("days_until_cap"),
+        "forecast": (
+            dict(status_report["forecast"])
+            if isinstance(status_report.get("forecast"), dict)
+            else None
+        ),
         "by_source": list(status_report.get("by_source") or ()),
         "unpriced_tokens": status_report.get("unpriced_tokens", 0),
         "today_unpriced_tokens": status_report.get("today_unpriced_tokens", 0),
@@ -1250,6 +1511,7 @@ def format_check_term(result, lang="en", stream=None):
         sep=sep,
     )
     lines.append(pace_line)
+    lines.extend(_format_forecast_lines(result.get("forecast"), lang=lang, sep=sep))
     sources_items = _format_sources_items(result.get("by_source"), sep=sep)
     if sources_items:
         lines.append(_text(lang, "sources_line", items=sources_items))
@@ -1348,6 +1610,7 @@ def format_check_github_summary(result, lang="en"):
             markdown=True,
         ),
     ])
+    lines.extend(_format_forecast_lines(result.get("forecast"), lang=lang, markdown=True))
     sources_items = _format_sources_items(result.get("by_source"), markdown=True)
     if sources_items:
         lines.append(_text(lang, "gh_sources", items=sources_items))
@@ -1781,6 +2044,13 @@ def run_cli(argv, *, stream=None, err_stream=None):
                     "projected_month_usd": 0.0,
                     "projected_cap_day": None,
                     "days_until_cap": None,
+                    "forecast": _compute_forecast(
+                        {},
+                        today=today,
+                        month_cost=_ZERO,
+                        monthly_usd=None,
+                        month_spent_usd=0.0,
+                    ),
                     "by_source": [],
                     "unpriced_tokens": 0,
                     "today_unpriced_tokens": 0,
