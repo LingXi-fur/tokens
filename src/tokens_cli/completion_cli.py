@@ -50,7 +50,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
 # Nested sub-actions for commands with a second positional verb.
 SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
     "setup": (
-        ("status", "Show read-only status of all 12 setup integrations"),
+        ("status", "Show read-only status of all 16 setup integrations"),
         ("list", "Alias for status"),
         ("claude-statusline", "Wire Claude Code statusLine to tokens line"),
         ("starship", "Configure managed tokens block in starship.toml"),
@@ -60,6 +60,10 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("mcp-codex", "Register tokens MCP server in Codex CLI"),
         ("mcp-gemini", "Register tokens MCP server in Gemini CLI"),
         ("mcp-windsurf", "Register tokens MCP server in Windsurf"),
+        ("mcp-claude-desktop", "Register tokens MCP server in Claude Desktop"),
+        ("mcp-opencode", "Register tokens MCP server in OpenCode"),
+        ("mcp-cline", "Register tokens MCP server in Cline (VS Code)"),
+        ("mcp-roo", "Register tokens MCP server in Roo Code (VS Code)"),
         ("swiftbar", "Install managed SwiftBar or xbar menu bar plugin"),
         ("raycast", "Install managed Raycast inline Script Command"),
         ("sketchybar", "Install managed SketchyBar plugin script"),

@@ -335,6 +335,7 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         for target in (
             "claude-statusline", "starship", "tmux",
             "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
+            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo",
             "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_en)
@@ -346,6 +347,7 @@ class SetupClaudeStatuslineTests(unittest.TestCase):
         for target in (
             "claude-statusline", "starship", "tmux",
             "mcp-claude", "mcp-cursor", "mcp-codex", "mcp-gemini", "mcp-windsurf",
+            "mcp-claude-desktop", "mcp-opencode", "mcp-cline", "mcp-roo",
             "swiftbar", "raycast", "sketchybar", "waybar",
         ):
             self.assertIn(target, out_zh)
@@ -2869,6 +2871,10 @@ class SetupStatusTests(unittest.TestCase):
         ("mcp-codex", "mcp"),
         ("mcp-gemini", "mcp"),
         ("mcp-windsurf", "mcp"),
+        ("mcp-claude-desktop", "mcp"),
+        ("mcp-opencode", "mcp"),
+        ("mcp-cline", "mcp"),
+        ("mcp-roo", "mcp"),
     )
     ENV_KEYS = (
         "CLAUDE_CONFIG_DIR",
@@ -2880,6 +2886,12 @@ class SetupStatusTests(unittest.TestCase):
         "CODEX_HOME",
         "TOKENS_GEMINI_SETTINGS",
         "TOKENS_WINDSURF_MCP_CONFIG",
+        "CLAUDE_DESKTOP_CONFIG_PATH",
+        "OPENCODE_CONFIG_PATH",
+        "OPENCODE_CONFIG_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "ROO_MCP_SETTINGS_PATH",
+        "APPDATA",
         "TOKENS_SWIFTBAR_DIR",
         "TOKENS_RAYCAST_DIR",
         "TOKENS_SKETCHYBAR_DIR",
@@ -2925,7 +2937,7 @@ class SetupStatusTests(unittest.TestCase):
     def _state_map(self, payload: dict) -> dict[str, dict]:
         return {item["target"]: item for item in payload["targets"]}
 
-    def test_status_empty_home_reports_all_12_not_detected_and_schema(self) -> None:
+    def test_status_empty_home_reports_all_16_not_detected_and_schema(self) -> None:
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         self.assertEqual("", stderr)
@@ -2935,11 +2947,11 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual("setup status", payload["command"])
         self.assertEqual(
             {
-                "total": 12,
+                "total": 16,
                 "configured": 0,
                 "available": 0,
                 "conflict": 0,
-                "not_detected": 12,
+                "not_detected": 16,
             },
             payload["summary"],
         )
@@ -2956,7 +2968,7 @@ class SetupStatusTests(unittest.TestCase):
             self.assertIsNone(item["recommended_command"])
         self.assertEqual([], list(self.fake_home.iterdir()))
 
-    def test_status_all_12_targets_configured_available_and_conflict(self) -> None:
+    def test_status_all_16_targets_configured_available_and_conflict(self) -> None:
         # 1. Host dirs / empty config files make targets available.
         (self.fake_home / ".claude").mkdir(parents=True)
         (self.fake_home / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
@@ -2972,11 +2984,15 @@ class SetupStatusTests(unittest.TestCase):
         (self.fake_home / ".codex").mkdir(parents=True)
         (self.fake_home / ".gemini").mkdir(parents=True)
         (self.fake_home / ".codeium" / "windsurf").mkdir(parents=True)
+        Path(setup_cli.claude_desktop_mcp_config_path()).parent.mkdir(parents=True)
+        Path(setup_cli.opencode_mcp_config_path()).parent.mkdir(parents=True)
+        Path(setup_cli.cline_mcp_config_path()).parent.parent.mkdir(parents=True)
+        Path(setup_cli.roo_mcp_config_path()).parent.parent.mkdir(parents=True)
 
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(12, payload["summary"]["available"])
+        self.assertEqual(16, payload["summary"]["available"])
         for item in payload["targets"]:
             self.assertEqual("available", item["state"], item["target"])
             self.assertEqual(
@@ -2984,7 +3000,7 @@ class SetupStatusTests(unittest.TestCase):
                 item["recommended_command"],
             )
 
-        # 2. Configure all 12 targets using the real setup helpers.
+        # 2. Configure all 16 targets using the real setup helpers.
         for fn in (
             setup_cli.plan_claude_statusline,
             setup_cli.plan_starship,
@@ -2998,6 +3014,10 @@ class SetupStatusTests(unittest.TestCase):
             setup_cli.plan_mcp_codex,
             setup_cli.plan_mcp_gemini,
             setup_cli.plan_mcp_windsurf,
+            setup_cli.plan_mcp_claude_desktop,
+            setup_cli.plan_mcp_opencode,
+            setup_cli.plan_mcp_cline,
+            setup_cli.plan_mcp_roo,
         ):
             code, res = fn()
             self.assertEqual(0, code, res)
@@ -3005,7 +3025,7 @@ class SetupStatusTests(unittest.TestCase):
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(12, payload["summary"]["configured"])
+        self.assertEqual(16, payload["summary"]["configured"])
         for item in payload["targets"]:
             self.assertEqual("configured", item["state"], item["target"])
             self.assertEqual(
@@ -3013,7 +3033,7 @@ class SetupStatusTests(unittest.TestCase):
                 item["recommended_command"],
             )
 
-        # 3. Conflict states across all 12 targets.
+        # 3. Conflict states across all 16 targets.
         (self.fake_home / ".claude" / "settings.json").write_text(
             json.dumps({"statusLine": {"type": "command", "command": "other-tool"}}),
             encoding="utf-8",
@@ -3049,12 +3069,23 @@ class SetupStatusTests(unittest.TestCase):
             self.fake_home / ".cursor" / "mcp.json",
             self.fake_home / ".gemini" / "settings.json",
             self.fake_home / ".codeium" / "windsurf" / "mcp_config.json",
+            Path(setup_cli.claude_desktop_mcp_config_path()),
+            Path(setup_cli.cline_mcp_config_path()),
+            Path(setup_cli.roo_mcp_config_path()),
         ):
             mcp_path.parent.mkdir(parents=True, exist_ok=True)
             mcp_path.write_text(
                 json.dumps({"mcpServers": {"tokens": {"command": "other", "args": ["serve"]}}}),
                 encoding="utf-8",
             )
+        Path(setup_cli.opencode_mcp_config_path()).write_text(
+            json.dumps({
+                "mcp": {
+                    "tokens": {"type": "local", "command": ["tokens", "mcp"], "enabled": False}
+                }
+            }),
+            encoding="utf-8",
+        )
         (self.fake_home / ".codex" / "config.toml").write_text(
             '[mcp_servers.tokens]\ncommand = "other"\nargs = ["mcp"]\n',
             encoding="utf-8",
@@ -3073,7 +3104,7 @@ class SetupStatusTests(unittest.TestCase):
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         payload = json.loads(stdout)
-        self.assertEqual(12, payload["summary"]["conflict"])
+        self.assertEqual(16, payload["summary"]["conflict"])
         for item in payload["targets"]:
             self.assertEqual("conflict", item["state"], item["target"])
             self.assertEqual(
@@ -3101,21 +3132,30 @@ class SetupStatusTests(unittest.TestCase):
             setup_cli.CODEX_MCP_MARKER_END + "\n",
             encoding="utf-8",
         )
+        opencode_cfg = Path(setup_cli.opencode_mcp_config_path())
+        opencode_cfg.parent.mkdir(parents=True, exist_ok=True)
+        opencode_cfg.write_text(json.dumps({"mcp": ["not-a-dict"]}), encoding="utf-8")
 
         rc, stdout, stderr = self._run_cli(["setup", "status", "--json"])
         self.assertEqual(0, rc, stderr)
         states = self._state_map(json.loads(stdout))
-        for target in ("claude-statusline", "mcp-cursor", "mcp-gemini", "starship", "mcp-codex"):
+        for target in (
+            "claude-statusline", "mcp-cursor", "mcp-gemini",
+            "starship", "mcp-codex", "mcp-opencode",
+        ):
             self.assertEqual("conflict", states[target]["state"], target)
 
     def test_status_honors_env_overrides_and_ignores_generic_xdg(self) -> None:
-        # Generic XDG_CONFIG_HOME alone must NOT mark sketchybar/waybar available.
+        # Generic XDG_CONFIG_HOME alone must NOT mark sketchybar/waybar/new MCPs available.
         xdg = Path(self._tmp.name) / "xdg"
         xdg.mkdir()
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
             states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
-            self.assertEqual("not_detected", states["sketchybar"]["state"])
-            self.assertEqual("not_detected", states["waybar"]["state"])
+            for target in (
+                "sketchybar", "waybar", "mcp-claude-desktop",
+                "mcp-opencode", "mcp-cline", "mcp-roo",
+            ):
+                self.assertEqual("not_detected", states[target]["state"], target)
 
         override_root = Path(self._tmp.name) / "overrides"
         override_root.mkdir()
@@ -3128,6 +3168,10 @@ class SetupStatusTests(unittest.TestCase):
             "CODEX_HOME": str(override_root / "codex"),
             "TOKENS_GEMINI_SETTINGS": str(override_root / "gemini.json"),
             "TOKENS_WINDSURF_MCP_CONFIG": str(override_root / "windsurf.json"),
+            "CLAUDE_DESKTOP_CONFIG_PATH": str(override_root / "claude_desktop.json"),
+            "OPENCODE_CONFIG_DIR": str(override_root / "opencode"),
+            "CLINE_MCP_SETTINGS_PATH": str(override_root / "cline_mcp_settings.json"),
+            "ROO_MCP_SETTINGS_PATH": str(override_root / "roo_mcp_settings.json"),
             "TOKENS_SWIFTBAR_DIR": str(override_root / "swiftbar"),
             "TOKENS_RAYCAST_DIR": str(override_root / "raycast"),
             "TOKENS_SKETCHYBAR_DIR": str(override_root / "sketchybar"),
@@ -3147,6 +3191,19 @@ class SetupStatusTests(unittest.TestCase):
         ):
             states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
             self.assertEqual("configured", states["mcp-codex"]["state"])
+
+        # OPENCODE_CONFIG_PATH overrides OPENCODE_CONFIG_DIR.
+        alt_opencode = override_root / "alt-opencode.json"
+        alt_opencode.write_text(setup_cli.render_opencode_mcp_snippet() + "\n", encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENCODE_CONFIG_DIR": str(override_root / "empty-opencode"),
+                "OPENCODE_CONFIG_PATH": str(alt_opencode),
+            },
+        ):
+            states = self._state_map(setup_cli.inspect_setup_status(which=lambda _n: None))
+            self.assertEqual("configured", states["mcp-opencode"]["state"])
 
     def test_status_privacy_canary_zero_paths_zero_secrets_zero_siblings(self) -> None:
         canary_dir = Path(self._tmp.name) / "CANARY_DIR_987654"
@@ -3174,12 +3231,32 @@ class SetupStatusTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        opencode_cfg = canary_dir / "opencode.json"
+        opencode_cfg.write_text(
+            json.dumps({
+                "mcp": {
+                    canary_sibling: {
+                        "type": "remote",
+                        "url": "https://internal.example.invalid",
+                        "headers": {"Authorization": f"Bearer {canary_secret}"},
+                    },
+                    "tokens": {
+                        "type": "local",
+                        "command": [canary_cmd, "mcp"],
+                        "enabled": False,
+                        "environment": {"TOKEN": canary_secret},
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
 
         with mock.patch.dict(
             os.environ,
             {
                 "CLAUDE_CONFIG_DIR": str(claude_dir),
                 "TOKENS_CURSOR_MCP_CONFIG": str(cursor_cfg),
+                "OPENCODE_CONFIG_PATH": str(opencode_cfg),
             },
         ):
             for argv in (
@@ -3219,13 +3296,13 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(0, rc_en)
         self.assertIn("Status bars & menus", out_en)
         self.assertIn("MCP clients", out_en)
-        self.assertIn("Summary: 12 targets", out_en)
+        self.assertIn("Summary: 16 targets", out_en)
 
         rc_zh, out_zh, _ = self._run_cli(["setup", "list", "--lang", "zh"])
         self.assertEqual(0, rc_zh)
         self.assertIn("状态栏与菜单", out_zh)
         self.assertIn("MCP 客户端", out_zh)
-        self.assertIn("汇总：共 12 项", out_zh)
+        self.assertIn("汇总：共 16 项", out_zh)
 
         with mock.patch.dict(os.environ, {"TOKENS_LANG": "zh"}):
             rc_env, out_env, _ = self._run_cli(["setup", "status"])
@@ -3294,6 +3371,51 @@ class SetupStatusTests(unittest.TestCase):
         for ch in ("✓", "○", "·"):
             self.assertNotIn(ch, text)
 
+    def test_status_category_filter_and_validation(self) -> None:
+        rc_mcp, out_mcp, err_mcp = self._run_cli(["setup", "status", "--category", "mcp", "--json"])
+        self.assertEqual(0, rc_mcp, err_mcp)
+        p_mcp = json.loads(out_mcp)
+        self.assertEqual(9, p_mcp["summary"]["total"])
+        self.assertEqual(
+            [t["target"] for t in p_mcp["targets"]],
+            [t for t, cat in self.EXPECTED_TARGETS if cat == "mcp"],
+        )
+
+        rc_bar, out_bar, err_bar = self._run_cli(["setup", "list", "--category=statusbar", "--json"])
+        self.assertEqual(0, rc_bar, err_bar)
+        p_bar = json.loads(out_bar)
+        self.assertEqual(7, p_bar["summary"]["total"])
+        self.assertEqual(
+            [t["target"] for t in p_bar["targets"]],
+            [t for t, cat in self.EXPECTED_TARGETS if cat == "statusbar"],
+        )
+
+        # Text output omits empty category headings.
+        rc_txt, out_txt, _ = self._run_cli(["setup", "status", "--category", "mcp", "--lang", "en"])
+        self.assertEqual(0, rc_txt)
+        self.assertIn("MCP clients", out_txt)
+        self.assertNotIn("Status bars & menus", out_txt)
+        self.assertIn("Summary: 9 targets", out_txt)
+
+        rc_zh, out_zh, _ = self._run_cli(["setup", "status", "--category", "statusbar", "--lang", "zh"])
+        self.assertEqual(0, rc_zh)
+        self.assertIn("状态栏与菜单", out_zh)
+        self.assertNotIn("MCP 客户端", out_zh)
+        self.assertIn("汇总：共 7 项", out_zh)
+
+        # Mutation flags still rejected alongside --category.
+        rc_mut, out_mut, err_mut = self._run_cli(["setup", "status", "--category", "mcp", "--dry-run"])
+        self.assertEqual(2, rc_mut)
+        self.assertEqual("", out_mut)
+        self.assertIn("cannot be used", err_mut)
+
+        # Invalid category rejected cleanly.
+        rc_bad, _, err_bad = self._run_cli(["setup", "status", "--category", "bogus"])
+        self.assertEqual(2, rc_bad)
+        self.assertIn("--category", err_bad)
+        with self.assertRaises(ValueError):
+            setup_cli.inspect_setup_status(category="bogus")
+
     def test_status_zero_heavy_imports(self) -> None:
         code = (
             "import sys\n"
@@ -3321,7 +3443,480 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, (proc.stderr or "") + (proc.stdout or ""))
         payload = json.loads(proc.stdout)
         self.assertEqual(1, payload["schema"])
-        self.assertEqual(12, payload["summary"]["total"])
+        self.assertEqual(16, payload["summary"]["total"])
+
+
+class SetupMcpEcosystemTests(unittest.TestCase):
+    _STD_TARGETS = (
+        ("mcp-claude-desktop", "CLAUDE_DESKTOP_CONFIG_PATH", "claude_desktop_config.json", "Claude Desktop"),
+        ("mcp-cline", "CLINE_MCP_SETTINGS_PATH", "cline_mcp_settings.json", "Cline"),
+        ("mcp-roo", "ROO_MCP_SETTINGS_PATH", "mcp_settings.json", "Roo Code"),
+    )
+    _ALL_TARGETS = (
+        "mcp-claude-desktop",
+        "mcp-opencode",
+        "mcp-cline",
+        "mcp-roo",
+    )
+    _ENV_KEYS = (
+        "CLAUDE_DESKTOP_CONFIG_PATH",
+        "OPENCODE_CONFIG_PATH",
+        "OPENCODE_CONFIG_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "ROO_MCP_SETTINGS_PATH",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "TOKENS_LANG",
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-mcp-eco-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+        self.configs = {
+            "mcp-claude-desktop": self.fake_home / "desktop" / "claude_desktop_config.json",
+            "mcp-opencode": self.fake_home / "opencode" / "opencode.json",
+            "mcp-cline": self.fake_home / "cline" / "cline_mcp_settings.json",
+            "mcp-roo": self.fake_home / "roo" / "mcp_settings.json",
+        }
+        env_patch: dict[str, str] = {
+            "HOME": str(self.fake_home),
+            "CLAUDE_DESKTOP_CONFIG_PATH": str(self.configs["mcp-claude-desktop"]),
+            "OPENCODE_CONFIG_PATH": str(self.configs["mcp-opencode"]),
+            "CLINE_MCP_SETTINGS_PATH": str(self.configs["mcp-cline"]),
+            "ROO_MCP_SETTINGS_PATH": str(self.configs["mcp-roo"]),
+        }
+        if os.name == "nt":
+            env_patch["USERPROFILE"] = str(self.fake_home)
+        patcher = mock.patch.dict(os.environ, env_patch, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in ("OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "APPDATA", "TOKENS_LANG"):
+            os.environ.pop(key, None)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def _assert_mode(self, path: str | Path, expected: int) -> None:
+        if os.name == "posix":
+            actual = stat.S_IMODE(os.stat(path).st_mode)
+            self.assertEqual(expected, actual, f"expected {oct(expected)} got {oct(actual)} for {path}")
+
+    def test_standard_mcp_ecosystem_lifecycle(self) -> None:
+        for target, _env, filename, label in self._STD_TARGETS:
+            with self.subTest(target=target):
+                cfg = self.configs[target]
+                self.assertFalse(cfg.exists())
+
+                # --print and --dry-run perform zero writes.
+                rc_p, out_p, err_p = self._run_cli(["setup", target, "--print"])
+                self.assertEqual(0, rc_p, err_p)
+                self.assertEqual(
+                    {"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}},
+                    json.loads(out_p),
+                )
+                self.assertFalse(cfg.exists())
+
+                rc_d, out_d, err_d = self._run_cli(["setup", target, "--dry-run", "--json"])
+                self.assertEqual(0, rc_d, err_d)
+                self.assertEqual("would_install", json.loads(out_d)["state"])
+                self.assertFalse(cfg.exists())
+
+                # Fresh install creates parent dir with private 0600 mode and no backup.
+                rc_fresh, out_fresh, err_fresh = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(0, rc_fresh, err_fresh)
+                pf = json.loads(out_fresh)
+                self.assertEqual("installed", pf["state"])
+                self.assertIsNone(pf["backup_path"])
+                self._assert_mode(cfg, 0o600)
+                self.assertEqual(
+                    {"mcpServers": {"tokens": {"command": "tokens", "args": ["mcp"]}}},
+                    json.loads(cfg.read_text(encoding="utf-8")),
+                )
+
+                # Uninstall sole entry pops empty mcpServers container.
+                rc_u0, out_u0, err_u0 = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_u0, err_u0)
+                self.assertEqual("uninstalled", json.loads(out_u0)["state"])
+                self.assertEqual({}, json.loads(cfg.read_text(encoding="utf-8")))
+
+                # Install preserves unknown top-level keys and sibling mcpServers.
+                initial = {
+                    "customOption": {"enabled": True},
+                    "mcpServers": {
+                        "filesystem": {"command": "npx", "args": ["-y", "fs-server"]},
+                    },
+                }
+                cfg.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+
+                rc_i, out_i, err_i = self._run_cli(["setup", target, "--json", "--lang", "en"])
+                self.assertEqual(0, rc_i, err_i)
+                pi = json.loads(out_i)
+                self.assertEqual("installed", pi["state"])
+                self.assertIn(label, pi["message"])
+                self._assert_mode(pi["backup_path"], 0o600)
+                loaded = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(initial["customOption"], loaded["customOption"])
+                self.assertEqual(initial["mcpServers"]["filesystem"], loaded["mcpServers"]["filesystem"])
+                self.assertEqual({"command": "tokens", "args": ["mcp"]}, loaded["mcpServers"]["tokens"])
+
+                # Idempotent re-run produces no extra backup.
+                baks_before = list(cfg.parent.glob(f"{filename}.bak.*"))
+                rc_r, out_r, err_r = self._run_cli(["setup", target, "--json"])
+                self.assertEqual(0, rc_r, err_r)
+                self.assertEqual("already_configured", json.loads(out_r)["state"])
+                self.assertEqual(baks_before, list(cfg.parent.glob(f"{filename}.bak.*")))
+
+                # Uninstall removes only tokens, preserving siblings and top-level keys.
+                rc_u, out_u, err_u = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_u, err_u)
+                self.assertEqual("uninstalled", json.loads(out_u)["state"])
+                self.assertEqual(initial, json.loads(cfg.read_text(encoding="utf-8")))
+
+                # Unmanaged entry refused without --force (ZH), replaced with --force.
+                unmanaged = {
+                    "mcpServers": {
+                        "tokens": {"command": "other", "args": ["serve"], "env": {"K": "v"}},
+                    }
+                }
+                cfg.write_text(json.dumps(unmanaged, indent=2) + "\n", encoding="utf-8")
+                rc_c, out_c, _ = self._run_cli(["setup", target, "--json", "--lang", "zh"])
+                self.assertEqual(1, rc_c)
+                pc = json.loads(out_c)
+                self.assertEqual("conflict", pc["state"])
+                self.assertIn("mcpServers.tokens", pc["message"])
+                self.assertEqual(unmanaged, json.loads(cfg.read_text(encoding="utf-8")))
+
+                # Uninstall skips external config.
+                rc_ue, out_ue, _ = self._run_cli(["setup", target, "--uninstall", "--json"])
+                self.assertEqual(0, rc_ue)
+                self.assertEqual("external_config", json.loads(out_ue)["state"])
+                self.assertEqual(unmanaged, json.loads(cfg.read_text(encoding="utf-8")))
+
+                rc_f, out_f, err_f = self._run_cli(["setup", target, "--force", "--json"])
+                self.assertEqual(0, rc_f, err_f)
+                self.assertEqual("installed", json.loads(out_f)["state"])
+                self.assertEqual(
+                    {"command": "tokens", "args": ["mcp"]},
+                    json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["tokens"],
+                )
+
+                # Invalid JSON and non-object containers refused untouched.
+                for raw, expected_state in (
+                    ("{broken json", "invalid_json"),
+                    ("[]", "invalid_settings"),
+                    (json.dumps({"mcpServers": ["bad"]}), "invalid_mcp_servers"),
+                ):
+                    cfg.write_text(raw, encoding="utf-8")
+                    rc_bad, out_bad, _ = self._run_cli(["setup", target, "--json"])
+                    self.assertEqual(1, rc_bad)
+                    self.assertEqual(expected_state, json.loads(out_bad)["state"])
+                    self.assertEqual(raw, cfg.read_text(encoding="utf-8"))
+
+    def test_opencode_native_schema_lifecycle_and_conflicts(self) -> None:
+        cfg = self.configs["mcp-opencode"]
+        self.assertFalse(cfg.exists())
+
+        # --print outputs native OpenCode `mcp` schema.
+        rc_p, out_p, err_p = self._run_cli(["setup", "mcp-opencode", "--print"])
+        self.assertEqual(0, rc_p, err_p)
+        self.assertEqual(
+            {
+                "mcp": {
+                    "tokens": {
+                        "type": "local",
+                        "command": ["tokens", "mcp"],
+                        "enabled": True,
+                    }
+                }
+            },
+            json.loads(out_p),
+        )
+        self.assertFalse(cfg.exists())
+
+        # --dry-run produces diff without creating file.
+        rc_d, out_d, err_d = self._run_cli(["setup", "mcp-opencode", "--dry-run", "--json"])
+        self.assertEqual(0, rc_d, err_d)
+        pd = json.loads(out_d)
+        self.assertEqual("would_install", pd["state"])
+        self.assertIn('"mcp"', pd["diff"])
+        self.assertIn('"enabled": true', pd["diff"])
+        self.assertFalse(cfg.exists())
+
+        # Uninstall missing config reports not_configured.
+        rc_um, out_um, _ = self._run_cli(["setup", "mcp-opencode", "--uninstall", "--json"])
+        self.assertEqual(0, rc_um)
+        self.assertEqual("not_configured", json.loads(out_um)["state"])
+
+        # Install preserves unknown top-level keys and sibling `mcp` entries.
+        initial = {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "example/model",
+            "mcp": {
+                "docs": {"type": "remote", "url": "https://docs.example.invalid", "enabled": True},
+            },
+        }
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps(initial, indent=2) + "\n", encoding="utf-8")
+
+        rc_i, out_i, err_i = self._run_cli(["setup", "mcp-opencode", "--json", "--lang", "en"])
+        self.assertEqual(0, rc_i, err_i)
+        pi = json.loads(out_i)
+        self.assertEqual("installed", pi["state"])
+        self.assertIn("OpenCode", pi["message"])
+        self._assert_mode(pi["backup_path"], 0o600)
+        loaded = json.loads(cfg.read_text(encoding="utf-8"))
+        self.assertEqual(initial["$schema"], loaded["$schema"])
+        self.assertEqual(initial["model"], loaded["model"])
+        self.assertEqual(initial["mcp"]["docs"], loaded["mcp"]["docs"])
+        self.assertEqual(
+            {"type": "local", "command": ["tokens", "mcp"], "enabled": True},
+            loaded["mcp"]["tokens"],
+        )
+
+        # Idempotent re-run does not create another backup.
+        baks_before = list(cfg.parent.glob("opencode.json.bak.*"))
+        rc_r, out_r, err_r = self._run_cli(["setup", "mcp-opencode", "--json"])
+        self.assertEqual(0, rc_r, err_r)
+        self.assertEqual("already_configured", json.loads(out_r)["state"])
+        self.assertEqual(baks_before, list(cfg.parent.glob("opencode.json.bak.*")))
+
+        # Custom --command updates managed entry with backup; default rerun stays idempotent.
+        custom_cmd = "/opt/tokens/bin/tokens"
+        rc_cmd, out_cmd, err_cmd = self._run_cli(
+            ["setup", "mcp-opencode", "--command", custom_cmd, "--json"]
+        )
+        self.assertEqual(0, rc_cmd, err_cmd)
+        self.assertEqual("installed", json.loads(out_cmd)["state"])
+        self.assertEqual(
+            {"type": "local", "command": [custom_cmd, "mcp"], "enabled": True},
+            json.loads(cfg.read_text(encoding="utf-8"))["mcp"]["tokens"],
+        )
+        rc_keep, out_keep, _ = self._run_cli(["setup", "mcp-opencode", "--json"])
+        self.assertEqual(0, rc_keep)
+        self.assertEqual("already_configured", json.loads(out_keep)["state"])
+
+        # Uninstall removes only `mcp.tokens`, keeping siblings.
+        rc_u, out_u, err_u = self._run_cli(["setup", "mcp-opencode", "--uninstall", "--json"])
+        self.assertEqual(0, rc_u, err_u)
+        self.assertEqual("uninstalled", json.loads(out_u)["state"])
+        self.assertEqual(initial, json.loads(cfg.read_text(encoding="utf-8")))
+
+        # Fresh sole install + uninstall pops empty `mcp` key.
+        cfg.unlink()
+        rc_s, _, _ = self._run_cli(["setup", "mcp-opencode", "--json"])
+        self.assertEqual(0, rc_s)
+        rc_us, _, _ = self._run_cli(["setup", "mcp-opencode", "--uninstall", "--json"])
+        self.assertEqual(0, rc_us)
+        self.assertEqual({}, json.loads(cfg.read_text(encoding="utf-8")))
+
+        # All non-managed OpenCode shapes report conflict and refuse overwrite without --force.
+        conflict_entries = (
+            {"type": "local", "command": ["tokens", "mcp"], "enabled": False},
+            {"type": "local", "command": ["tokens", "serve"], "enabled": True},
+            {"type": "remote", "url": "https://other.example.invalid"},
+            {"type": "local", "command": ["tokens", "mcp"], "enabled": True, "environment": {"A": "1"}},
+        )
+        for entry in conflict_entries:
+            with self.subTest(entry=entry):
+                doc = {"mcp": {"tokens": entry}}
+                cfg.write_text(json.dumps(doc), encoding="utf-8")
+                rc_c, out_c, _ = self._run_cli(["setup", "mcp-opencode", "--json", "--lang", "en"])
+                self.assertEqual(1, rc_c)
+                pc = json.loads(out_c)
+                self.assertEqual("conflict", pc["state"])
+                self.assertIn("mcp.tokens", pc["message"])
+                self.assertEqual(doc, json.loads(cfg.read_text(encoding="utf-8")))
+
+                rc_ue, out_ue, _ = self._run_cli(
+                    ["setup", "mcp-opencode", "--uninstall", "--json", "--lang", "zh"]
+                )
+                self.assertEqual(0, rc_ue)
+                pue = json.loads(out_ue)
+                self.assertEqual("external_config", pue["state"])
+                self.assertIn("mcp.tokens", pue["message"])
+
+        # --force backs up and replaces conflict entry.
+        rc_f, out_f, err_f = self._run_cli(["setup", "mcp-opencode", "--force", "--json"])
+        self.assertEqual(0, rc_f, err_f)
+        self.assertEqual("installed", json.loads(out_f)["state"])
+        self.assertEqual(
+            {"type": "local", "command": ["tokens", "mcp"], "enabled": True},
+            json.loads(cfg.read_text(encoding="utf-8"))["mcp"]["tokens"],
+        )
+
+        # Invalid JSON, non-object root, and non-object `mcp` refused untouched.
+        for raw, expected_state in (
+            ("{broken", "invalid_json"),
+            ("[]", "invalid_settings"),
+            (json.dumps({"mcp": ["bad"]}), "invalid_mcp_config"),
+        ):
+            cfg.write_text(raw, encoding="utf-8")
+            rc_bad, out_bad, _ = self._run_cli(["setup", "mcp-opencode", "--json"])
+            self.assertEqual(1, rc_bad)
+            self.assertEqual(expected_state, json.loads(out_bad)["state"])
+            self.assertEqual(raw, cfg.read_text(encoding="utf-8"))
+
+    def test_cross_platform_path_resolution_mocked(self) -> None:
+        base_env = {k: v for k, v in os.environ.items() if k not in self._ENV_KEYS}
+        base_env["HOME"] = str(self.fake_home)
+
+        # 1. macOS defaults
+        with mock.patch.dict(os.environ, base_env, clear=True), \
+             mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.object(os, "name", "posix"):
+            mac_app = self.fake_home / "Library" / "Application Support"
+            self.assertEqual(
+                str(mac_app / "Claude" / "claude_desktop_config.json"),
+                setup_cli.claude_desktop_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(self.fake_home / ".config" / "opencode" / "opencode.json"),
+                setup_cli.opencode_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(mac_app / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json"),
+                setup_cli.cline_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(mac_app / "Code" / "User" / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json"),
+                setup_cli.roo_mcp_config_path(),
+            )
+
+        # 2. Linux defaults + XDG_CONFIG_HOME
+        xdg = self.fake_home / "custom-xdg"
+        with mock.patch.dict(os.environ, {**base_env, "XDG_CONFIG_HOME": str(xdg)}, clear=True), \
+             mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(os, "name", "posix"):
+            self.assertEqual(
+                str(xdg / "Claude" / "claude_desktop_config.json"),
+                setup_cli.claude_desktop_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(xdg / "opencode" / "opencode.json"),
+                setup_cli.opencode_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(xdg / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json"),
+                setup_cli.cline_mcp_config_path(),
+            )
+            self.assertEqual(
+                str(xdg / "Code" / "User" / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json"),
+                setup_cli.roo_mcp_config_path(),
+            )
+
+        # Linux without XDG_CONFIG_HOME falls back to ~/.config
+        with mock.patch.dict(os.environ, base_env, clear=True), \
+             mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(os, "name", "posix"):
+            self.assertEqual(
+                str(self.fake_home / ".config" / "Claude" / "claude_desktop_config.json"),
+                setup_cli.claude_desktop_mcp_config_path(),
+            )
+
+        # 3. Windows APPDATA and fallback ~/AppData/Roaming
+        appdata = self.fake_home / "win-appdata"
+        with mock.patch.dict(os.environ, {**base_env, "APPDATA": str(appdata)}, clear=True), \
+             mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(os, "name", "nt"):
+            self.assertEqual(
+                os.path.join(str(appdata), "Claude", "claude_desktop_config.json"),
+                setup_cli.claude_desktop_mcp_config_path(),
+            )
+            self.assertEqual(
+                os.path.join(str(appdata), "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+                setup_cli.cline_mcp_config_path(),
+            )
+            self.assertEqual(
+                os.path.join(str(appdata), "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
+                setup_cli.roo_mcp_config_path(),
+            )
+
+        with mock.patch.dict(os.environ, base_env, clear=True), \
+             mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(os, "name", "nt"):
+            roaming = os.path.join(str(self.fake_home), "AppData", "Roaming")
+            self.assertEqual(
+                os.path.join(roaming, "Claude", "claude_desktop_config.json"),
+                setup_cli.claude_desktop_mcp_config_path(),
+            )
+            self.assertEqual(
+                os.path.join(roaming, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+                setup_cli.cline_mcp_config_path(),
+            )
+            self.assertEqual(
+                os.path.join(roaming, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
+                setup_cli.roo_mcp_config_path(),
+            )
+
+        # 4. Env overrides take highest precedence
+        oc_dir = self.fake_home / "oc-dir"
+        oc_file = self.fake_home / "oc-file.json"
+        override_env = {
+            **base_env,
+            "CLAUDE_DESKTOP_CONFIG_PATH": str(self.fake_home / "o-cd.json"),
+            "OPENCODE_CONFIG_DIR": str(oc_dir),
+            "CLINE_MCP_SETTINGS_PATH": str(self.fake_home / "o-cline.json"),
+            "ROO_MCP_SETTINGS_PATH": str(self.fake_home / "o-roo.json"),
+        }
+        with mock.patch.dict(os.environ, override_env, clear=True):
+            self.assertEqual(str(self.fake_home / "o-cd.json"), setup_cli.claude_desktop_mcp_config_path())
+            self.assertEqual(str(oc_dir / "opencode.json"), setup_cli.opencode_mcp_config_path())
+            self.assertEqual(str(self.fake_home / "o-cline.json"), setup_cli.cline_mcp_config_path())
+            self.assertEqual(str(self.fake_home / "o-roo.json"), setup_cli.roo_mcp_config_path())
+
+        with mock.patch.dict(os.environ, {**override_env, "OPENCODE_CONFIG_PATH": str(oc_file)}, clear=True):
+            self.assertEqual(str(oc_file), setup_cli.opencode_mcp_config_path())
+
+    def test_ecosystem_help_cp1252_and_zero_heavy_imports(self) -> None:
+        for target in self._ALL_TARGETS:
+            with self.subTest(target=target):
+                rc_en, out_en, _ = self._run_cli(["setup", target, "--help"])
+                self.assertEqual(0, rc_en)
+                for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang"):
+                    self.assertIn(flag, out_en)
+                rc_zh, out_zh, _ = self._run_cli(["setup", target, "--help", "--lang", "zh"])
+                self.assertEqual(0, rc_zh)
+                self.assertIn("演练", out_zh)
+                self.assertIn("示例", out_zh)
+
+                # cp1252 strict stream check for EN dry-run output
+                buf = io.BytesIO()
+                cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+                rc_cp = setup_cli.run_cli(["setup", target, "--dry-run", "--lang", "en"], stream=cp_stream)
+                cp_stream.flush()
+                self.assertEqual(0, rc_cp)
+                self.assertIn("[dry-run]", buf.getvalue().decode("cp1252"))
+
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "for target in ('mcp-claude-desktop', 'mcp-opencode', 'mcp-cline', 'mcp-roo'):\n"
+            "    try:\n"
+            "        cli.main(['setup', target, '--print'])\n"
+            "    except SystemExit as e:\n"
+            "        assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,10 @@ TARGET_MCP_CURSOR = "mcp-cursor"
 TARGET_MCP_CODEX = "mcp-codex"
 TARGET_MCP_GEMINI = "mcp-gemini"
 TARGET_MCP_WINDSURF = "mcp-windsurf"
+TARGET_MCP_CLAUDE_DESKTOP = "mcp-claude-desktop"
+TARGET_MCP_OPENCODE = "mcp-opencode"
+TARGET_MCP_CLINE = "mcp-cline"
+TARGET_MCP_ROO = "mcp-roo"
 TARGET_SWIFTBAR = "swiftbar"
 TARGET_RAYCAST = "raycast"
 TARGET_SKETCHYBAR = "sketchybar"
@@ -165,6 +169,7 @@ _SETUP_TEXT = {
             "Fix or remove the marker comments manually and retry."
         ),
         "invalid_mcp_servers": "Refusing to modify {path}: `mcpServers` must be a JSON object.",
+        "invalid_mcp_config": "Refusing to modify {path}: `mcp` must be a JSON object.",
         "mcp_installed": "Configured {client} MCP server `tokens` in {path}",
         "mcp_installed_next": "Restart {client} (or reload MCP servers) to pick up the read-only `tokens` MCP server.",
         "mcp_already_configured": "{client} MCP server `tokens` is already configured in {path} ({command}).",
@@ -177,6 +182,11 @@ _SETUP_TEXT = {
         "mcp_uninstall_external": "Skipped uninstall: `mcpServers.tokens` in {path} is managed externally ({command}).",
         "mcp_refuse_external": (
             "Refusing to overwrite existing unmanaged `mcpServers.tokens` in {path} ({command}). "
+            "Pass --force to back up the file and replace it."
+        ),
+        "opencode_mcp_uninstall_external": "Skipped uninstall: `mcp.tokens` in {path} is managed externally ({command}).",
+        "opencode_mcp_refuse_external": (
+            "Refusing to overwrite existing unmanaged `mcp.tokens` in {path} ({command}). "
             "Pass --force to back up the file and replace it."
         ),
         "printed": "Printed {target} integration snippet.",
@@ -333,6 +343,7 @@ _SETUP_TEXT = {
             "请手动修复或删除标记注释后重试。"
         ),
         "invalid_mcp_servers": "已拒绝修改 {path}：`mcpServers` 必须是 JSON 对象（object）。",
+        "invalid_mcp_config": "已拒绝修改 {path}：`mcp` 必须是 JSON 对象（object）。",
         "mcp_installed": "已在 {path} 配置 {client} MCP 服务 `tokens`",
         "mcp_installed_next": "重启 {client}（或重载 MCP 服务）即可启用只读的 `tokens` MCP 服务。",
         "mcp_already_configured": "{path} 已配置 {client} MCP 服务 `tokens`（{command}），无需修改。",
@@ -345,6 +356,11 @@ _SETUP_TEXT = {
         "mcp_uninstall_external": "已跳过卸载：{path} 中的 `mcpServers.tokens` 由外部管理（{command}）。",
         "mcp_refuse_external": (
             "已拒绝覆盖 {path} 中现有的未托管 `mcpServers.tokens`（{command}）。"
+            "如确认替换（会先自动备份原文件），请加 --force。"
+        ),
+        "opencode_mcp_uninstall_external": "已跳过卸载：{path} 中的 `mcp.tokens` 由外部管理（{command}）。",
+        "opencode_mcp_refuse_external": (
+            "已拒绝覆盖 {path} 中现有的未托管 `mcp.tokens`（{command}）。"
             "如确认替换（会先自动备份原文件），请加 --force。"
         ),
         "printed": "已输出 {target} 集成配置片段。",
@@ -445,13 +461,15 @@ _SETUP_HELP = {
     "en": {
         "description": "Configure local integrations safely and reversibly.",
         "target_help": "integration to configure",
-        "status_help": "show read-only detection status for all 12 integrations",
+        "status_help": "show read-only detection status for all 16 integrations",
         "status_desc": (
-            "Strictly read-only inspector for all 12 setup targets (alias: list). "
+            "Strictly read-only inspector for all 16 setup targets (alias: list). "
             "Makes zero network calls and zero file writes, never prints file paths, "
             "secrets, or unrelated config entries, and classifies each target as "
-            "configured, available, conflict, or not_detected."
+            "configured, available, conflict, or not_detected. Optionally filter "
+            "with --category statusbar|mcp."
         ),
+        "status_category": "filter integrations by category (statusbar or mcp)",
         "claude_help": "configure Claude Code statusLine to run `tokens line --stdin-session`",
         "claude_desc": (
             "Safely add or remove the tokens-managed `statusLine` entry in "
@@ -507,6 +525,41 @@ _SETUP_HELP = {
         "mcp_windsurf_desc": (
             "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
             "~/.codeium/windsurf/mcp_config.json (honoring TOKENS_WINDSURF_MCP_CONFIG). "
+            "All other top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
+        "mcp_claude_desktop_help": "register the read-only `tokens mcp` server in Claude Desktop",
+        "mcp_claude_desktop_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "Claude Desktop's claude_desktop_config.json (honoring CLAUDE_DESKTOP_CONFIG_PATH; "
+            "defaults to macOS ~/Library/Application Support/Claude, Windows %APPDATA%/Claude, "
+            "or Linux $XDG_CONFIG_HOME/Claude). All other top-level keys and sibling MCP "
+            "servers are preserved, and a private 0600 timestamped backup is created before "
+            "modifying an existing file."
+        ),
+        "mcp_opencode_help": "register the read-only `tokens mcp` server in OpenCode",
+        "mcp_opencode_desc": (
+            "Safely add or remove the tokens-managed `mcp.tokens` entry "
+            "(`{\"type\": \"local\", \"command\": [cmd, \"mcp\"], \"enabled\": true}`) in "
+            "opencode.json (honoring OPENCODE_CONFIG_PATH first, then "
+            "OPENCODE_CONFIG_DIR/opencode.json, falling back to "
+            "$XDG_CONFIG_HOME/opencode/opencode.json). All other top-level keys and sibling "
+            "MCP entries are preserved, and a private 0600 timestamped backup is created "
+            "before modifying an existing file."
+        ),
+        "mcp_cline_help": "register the read-only `tokens mcp` server in Cline (VS Code)",
+        "mcp_cline_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "Cline's cline_mcp_settings.json (honoring CLINE_MCP_SETTINGS_PATH; defaults "
+            "to VS Code globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json). "
+            "All other top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
+        "mcp_roo_help": "register the read-only `tokens mcp` server in Roo Code (VS Code)",
+        "mcp_roo_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "Roo Code's mcp_settings.json (honoring ROO_MCP_SETTINGS_PATH; defaults to "
+            "VS Code globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json). "
             "All other top-level keys and sibling MCP servers are preserved, and a private "
             "0600 timestamped backup is created before modifying an existing file."
         ),
@@ -567,6 +620,10 @@ _SETUP_HELP = {
             "  tokens setup mcp-codex --dry-run\n"
             "  tokens setup mcp-gemini --dry-run\n"
             "  tokens setup mcp-windsurf --dry-run\n"
+            "  tokens setup mcp-claude-desktop --dry-run\n"
+            "  tokens setup mcp-opencode --dry-run\n"
+            "  tokens setup mcp-cline --dry-run\n"
+            "  tokens setup mcp-roo --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
@@ -576,6 +633,7 @@ _SETUP_HELP = {
             "Examples:\n"
             "  tokens setup status\n"
             "  tokens setup list\n"
+            "  tokens setup status --category mcp\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -648,6 +706,34 @@ _SETUP_HELP = {
             "  tokens setup mcp-windsurf\n"
             "  tokens setup mcp-windsurf --uninstall"
         ),
+        "ex_mcp_claude_desktop": (
+            "Examples:\n"
+            "  tokens setup mcp-claude-desktop --print\n"
+            "  tokens setup mcp-claude-desktop --dry-run\n"
+            "  tokens setup mcp-claude-desktop\n"
+            "  tokens setup mcp-claude-desktop --uninstall"
+        ),
+        "ex_mcp_opencode": (
+            "Examples:\n"
+            "  tokens setup mcp-opencode --print\n"
+            "  tokens setup mcp-opencode --dry-run\n"
+            "  tokens setup mcp-opencode\n"
+            "  tokens setup mcp-opencode --uninstall"
+        ),
+        "ex_mcp_cline": (
+            "Examples:\n"
+            "  tokens setup mcp-cline --print\n"
+            "  tokens setup mcp-cline --dry-run\n"
+            "  tokens setup mcp-cline\n"
+            "  tokens setup mcp-cline --uninstall"
+        ),
+        "ex_mcp_roo": (
+            "Examples:\n"
+            "  tokens setup mcp-roo --print\n"
+            "  tokens setup mcp-roo --dry-run\n"
+            "  tokens setup mcp-roo\n"
+            "  tokens setup mcp-roo --uninstall"
+        ),
         "ex_sketchybar": (
             "Examples:\n"
             "  tokens setup sketchybar --print\n"
@@ -666,12 +752,13 @@ _SETUP_HELP = {
     "zh": {
         "description": "安全、可逆地配置本地集成。",
         "target_help": "要配置的集成目标",
-        "status_help": "只读检测全部 12 项集成的配置状态",
+        "status_help": "只读检测全部 16 项集成的配置状态",
         "status_desc": (
             "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
-            "不输出文件路径、密钥或无关配置项，并将全部 12 个目标归类为 "
-            "configured、available、conflict 或 not_detected。"
+            "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
+            "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选。"
         ),
+        "status_category": "按分类筛选集成（statusbar 或 mcp）",
         "claude_help": "配置 Claude Code statusLine 以运行 `tokens line --stdin-session`",
         "claude_desc": (
             "安全地向 ~/.claude/settings.json 添加或移除由 tokens 管理的 `statusLine` 配置"
@@ -719,6 +806,36 @@ _SETUP_HELP = {
             "安全地向 ~/.codeium/windsurf/mcp_config.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
             "（遵循 TOKENS_WINDSURF_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
             "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_claude_desktop_help": "在 Claude Desktop 中注册只读 `tokens mcp` 服务",
+        "mcp_claude_desktop_desc": (
+            "安全地向 Claude Desktop 的 claude_desktop_config.json 添加或移除由 tokens 管理的 "
+            "`mcpServers.tokens` 条目（遵循 CLAUDE_DESKTOP_CONFIG_PATH；默认 macOS "
+            "~/Library/Application Support/Claude、Windows %APPDATA%/Claude、"
+            "Linux $XDG_CONFIG_HOME/Claude）。完整保留所有其他顶层键及兄弟 MCP 服务；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_opencode_help": "在 OpenCode 中注册只读 `tokens mcp` 服务",
+        "mcp_opencode_desc": (
+            "安全地向 opencode.json 添加或移除由 tokens 管理的 `mcp.tokens` 条目"
+            "（`{\"type\": \"local\", \"command\": [cmd, \"mcp\"], \"enabled\": true}`；"
+            "优先遵循 OPENCODE_CONFIG_PATH，其次 OPENCODE_CONFIG_DIR/opencode.json，"
+            "回退到 $XDG_CONFIG_HOME/opencode/opencode.json）。完整保留所有其他顶层键及兄弟 MCP 条目；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_cline_help": "在 Cline（VS Code 扩展）中注册只读 `tokens mcp` 服务",
+        "mcp_cline_desc": (
+            "安全地向 Cline 的 cline_mcp_settings.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 CLINE_MCP_SETTINGS_PATH；默认 VS Code "
+            "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json）。"
+            "完整保留所有其他顶层键及兄弟 MCP 服务；修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
+        "mcp_roo_help": "在 Roo Code（VS Code 扩展）中注册只读 `tokens mcp` 服务",
+        "mcp_roo_desc": (
+            "安全地向 Roo Code 的 mcp_settings.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 ROO_MCP_SETTINGS_PATH；默认 VS Code "
+            "globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json）。"
+            "完整保留所有其他顶层键及兄弟 MCP 服务；修改现有文件前会先创建 0600 私有权限的时间戳备份。"
         ),
         "swiftbar_help": "安装由 tokens 管理的 SwiftBar/xbar 菜单栏插件（`tokens.5m.sh`）",
         "swiftbar_desc": (
@@ -771,6 +888,10 @@ _SETUP_HELP = {
             "  tokens setup mcp-codex --dry-run\n"
             "  tokens setup mcp-gemini --dry-run\n"
             "  tokens setup mcp-windsurf --dry-run\n"
+            "  tokens setup mcp-claude-desktop --dry-run\n"
+            "  tokens setup mcp-opencode --dry-run\n"
+            "  tokens setup mcp-cline --dry-run\n"
+            "  tokens setup mcp-roo --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
@@ -780,6 +901,7 @@ _SETUP_HELP = {
             "示例：\n"
             "  tokens setup status\n"
             "  tokens setup list\n"
+            "  tokens setup status --category mcp\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -851,6 +973,34 @@ _SETUP_HELP = {
             "  tokens setup mcp-windsurf --dry-run\n"
             "  tokens setup mcp-windsurf\n"
             "  tokens setup mcp-windsurf --uninstall"
+        ),
+        "ex_mcp_claude_desktop": (
+            "示例：\n"
+            "  tokens setup mcp-claude-desktop --print\n"
+            "  tokens setup mcp-claude-desktop --dry-run\n"
+            "  tokens setup mcp-claude-desktop\n"
+            "  tokens setup mcp-claude-desktop --uninstall"
+        ),
+        "ex_mcp_opencode": (
+            "示例：\n"
+            "  tokens setup mcp-opencode --print\n"
+            "  tokens setup mcp-opencode --dry-run\n"
+            "  tokens setup mcp-opencode\n"
+            "  tokens setup mcp-opencode --uninstall"
+        ),
+        "ex_mcp_cline": (
+            "示例：\n"
+            "  tokens setup mcp-cline --print\n"
+            "  tokens setup mcp-cline --dry-run\n"
+            "  tokens setup mcp-cline\n"
+            "  tokens setup mcp-cline --uninstall"
+        ),
+        "ex_mcp_roo": (
+            "示例：\n"
+            "  tokens setup mcp-roo --print\n"
+            "  tokens setup mcp-roo --dry-run\n"
+            "  tokens setup mcp-roo\n"
+            "  tokens setup mcp-roo --uninstall"
         ),
         "ex_sketchybar": (
             "示例：\n"
@@ -956,6 +1106,94 @@ def windsurf_mcp_config_path():
     if override:
         return os.path.expanduser(override)
     return os.path.join(os.path.expanduser("~"), ".codeium", "windsurf", "mcp_config.json")
+
+
+def _platform_config_root():
+    """Return the OS-standard per-user application config root directory."""
+    home = os.path.expanduser("~")
+    if sys.platform.startswith("win") or os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return os.path.expanduser(appdata)
+        return os.path.join(home, "AppData", "Roaming")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Application Support")
+    return _xdg_config_home()
+
+
+def claude_desktop_mcp_config_path():
+    """Return the Claude Desktop MCP config path.
+
+    Honors ``CLAUDE_DESKTOP_CONFIG_PATH`` first. Otherwise uses:
+    - macOS: ``~/Library/Application Support/Claude/claude_desktop_config.json``
+    - Windows: ``%APPDATA%/Claude/claude_desktop_config.json``
+      (fallback ``~/AppData/Roaming/Claude/claude_desktop_config.json``)
+    - Linux: ``$XDG_CONFIG_HOME/Claude/claude_desktop_config.json``
+      (fallback ``~/.config/Claude/claude_desktop_config.json``)
+    """
+    override = os.environ.get("CLAUDE_DESKTOP_CONFIG_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(_platform_config_root(), "Claude", "claude_desktop_config.json")
+
+
+def opencode_mcp_config_path():
+    """Return the OpenCode config.json path.
+
+    Honors ``OPENCODE_CONFIG_PATH`` first, then ``OPENCODE_CONFIG_DIR``
+    (``<OPENCODE_CONFIG_DIR>/opencode.json``), falling back to
+    ``$XDG_CONFIG_HOME/opencode/opencode.json`` (or
+    ``~/.config/opencode/opencode.json``).
+    """
+    override = os.environ.get("OPENCODE_CONFIG_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    cfg_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+    if cfg_dir:
+        return os.path.join(os.path.expanduser(cfg_dir), "opencode.json")
+    return os.path.join(_xdg_config_home(), "opencode", "opencode.json")
+
+
+def cline_mcp_config_path():
+    """Return the Cline VS Code extension MCP settings path.
+
+    Honors ``CLINE_MCP_SETTINGS_PATH`` first; otherwise resolves under the
+    OS-standard VS Code ``globalStorage`` directory:
+    ``<config_root>/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json``.
+    """
+    override = os.environ.get("CLINE_MCP_SETTINGS_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(
+        _platform_config_root(),
+        "Code",
+        "User",
+        "globalStorage",
+        "saoudrizwan.claude-dev",
+        "settings",
+        "cline_mcp_settings.json",
+    )
+
+
+def roo_mcp_config_path():
+    """Return the Roo Code VS Code extension MCP settings path.
+
+    Honors ``ROO_MCP_SETTINGS_PATH`` first; otherwise resolves under the
+    OS-standard VS Code ``globalStorage`` directory:
+    ``<config_root>/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json``.
+    """
+    override = os.environ.get("ROO_MCP_SETTINGS_PATH", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(
+        _platform_config_root(),
+        "Code",
+        "User",
+        "globalStorage",
+        "rooveterinaryinc.roo-cline",
+        "settings",
+        "mcp_settings.json",
+    )
 
 
 def swiftbar_plugins_dir():
@@ -1467,6 +1705,50 @@ def is_tokens_managed_mcp_entry(value):
     )
 
 
+def build_opencode_mcp_entry(command=DEFAULT_MCP_COMMAND):
+    """Return the tokens-managed OpenCode ``mcp.tokens`` configuration object."""
+    return {
+        "type": "local",
+        "command": [validate_command(command), *MCP_ARGS],
+        "enabled": True,
+    }
+
+
+def render_opencode_mcp_snippet(command=DEFAULT_MCP_COMMAND):
+    """Render the standalone OpenCode MCP configuration snippet as formatted JSON."""
+    snippet = {"mcp": {MCP_SERVER_NAME: build_opencode_mcp_entry(command)}}
+    return json.dumps(snippet, ensure_ascii=False, indent=2)
+
+
+def extract_opencode_mcp_command(value):
+    """Extract command string from an OpenCode ``mcp`` entry, or None."""
+    if isinstance(value, dict):
+        command = value.get("command")
+        if isinstance(command, list) and command and all(isinstance(item, str) for item in command):
+            return command[0]
+        if isinstance(command, str):
+            return command
+    return None
+
+
+def is_tokens_managed_opencode_mcp_entry(value):
+    """Return True when an OpenCode ``mcp.tokens`` entry is managed by tokens."""
+    if not isinstance(value, dict):
+        return False
+    if set(value.keys()) != {"type", "command", "enabled"}:
+        return False
+    if value.get("type") != "local":
+        return False
+    if value.get("enabled") is not True:
+        return False
+    command = value.get("command")
+    if not isinstance(command, list) or len(command) != 1 + len(MCP_ARGS):
+        return False
+    if not all(isinstance(item, str) for item in command):
+        return False
+    return bool(command[0].strip()) and command[1:] == MCP_ARGS
+
+
 def _backup_path_for(target_path, stamp=None):
     ts = timestamp_stamp() if stamp is None else stamp
     base = f"{target_path}.bak.{ts}"
@@ -1545,12 +1827,19 @@ def _format_statusline_diff(before_present, before_value, after_present, after_v
     return "\n".join(lines)
 
 
-def _format_mcp_diff(before_present, before_value, after_present, after_value):
-    """Build a concise JSON diff showing only the ``mcpServers.tokens`` change."""
+def _format_mcp_diff(
+    before_present,
+    before_value,
+    after_present,
+    after_value,
+    *,
+    container_key="mcpServers",
+):
+    """Build a concise JSON diff showing only the managed MCP entry change."""
     lines = []
     if before_present:
         rendered = json.dumps(
-            {"mcpServers": {MCP_SERVER_NAME: before_value}},
+            {container_key: {MCP_SERVER_NAME: before_value}},
             ensure_ascii=False,
             indent=2,
         )
@@ -1558,7 +1847,7 @@ def _format_mcp_diff(before_present, before_value, after_present, after_value):
             lines.append(f"- {line}")
     if after_present:
         rendered = json.dumps(
-            {"mcpServers": {MCP_SERVER_NAME: after_value}},
+            {container_key: {MCP_SERVER_NAME: after_value}},
             ensure_ascii=False,
             indent=2,
         )
@@ -2687,14 +2976,23 @@ def _plan_mcp(
     print_snippet=False,
     lang="en",
     stamp=None,
+    container_key="mcpServers",
+    invalid_container_state="invalid_mcp_servers",
+    invalid_container_key="invalid_mcp_servers",
+    uninstall_external_key="mcp_uninstall_external",
+    refuse_external_key="mcp_refuse_external",
+    entry_builder=build_mcp_entry,
+    snippet_renderer=render_mcp_snippet,
+    command_extractor=extract_mcp_command,
+    managed_checker=is_tokens_managed_mcp_entry,
 ):
     """Execute (or dry-run/print) reversible MCP server registration in JSON config."""
     target_path = default_path_fn() if path is None else os.fspath(path)
     desired_cmd = DEFAULT_MCP_COMMAND if command is None else validate_command(command)
-    desired_entry = build_mcp_entry(desired_cmd)
+    desired_entry = entry_builder(desired_cmd)
 
     if print_snippet:
-        snippet = render_mcp_snippet(desired_cmd)
+        snippet = snippet_renderer(desired_cmd)
         return _result(
             action="print",
             target=target,
@@ -2728,27 +3026,27 @@ def _plan_mcp(
             exit_code=1,
         )
 
-    has_servers_key = "mcpServers" in data
-    raw_servers = data.get("mcpServers") if has_servers_key else {}
+    has_servers_key = container_key in data
+    raw_servers = data.get(container_key) if has_servers_key else {}
     if has_servers_key and not isinstance(raw_servers, dict):
         return _result(
             action=action,
             target=target,
-            state="invalid_mcp_servers",
+            state=invalid_container_state,
             path=target_path,
             command=desired_cmd,
             settings_exists=exists,
             dry_run=dry_run,
             forced=force,
-            message=_text(lang, "invalid_mcp_servers", path=target_path),
+            message=_text(lang, invalid_container_key, path=target_path),
             exit_code=1,
         )
 
     servers = dict(raw_servers)
     has_entry = MCP_SERVER_NAME in servers
     current_value = servers.get(MCP_SERVER_NAME) if has_entry else None
-    current_cmd = extract_mcp_command(current_value) if has_entry else None
-    is_managed = has_entry and is_tokens_managed_mcp_entry(current_value)
+    current_cmd = command_extractor(current_value) if has_entry else None
+    is_managed = has_entry and managed_checker(current_value)
     write_mode = mode if (exists and mode is not None) else 0o600
 
     if uninstall:
@@ -2789,12 +3087,12 @@ def _plan_mcp(
                 previous_command=current_cmd,
                 message=_text(
                     lang,
-                    "mcp_uninstall_external",
+                    uninstall_external_key,
                     path=target_path,
                     command=current_cmd or repr(current_value),
                 ),
             )
-        diff = _format_mcp_diff(True, current_value, False, None)
+        diff = _format_mcp_diff(True, current_value, False, None, container_key=container_key)
         if dry_run:
             return _result(
                 action=action,
@@ -2813,9 +3111,9 @@ def _plan_mcp(
         remaining_servers = {k: v for k, v in servers.items() if k != MCP_SERVER_NAME}
         updated = dict(data)
         if remaining_servers:
-            updated["mcpServers"] = remaining_servers
+            updated[container_key] = remaining_servers
         else:
-            updated.pop("mcpServers", None)
+            updated.pop(container_key, None)
         try:
             backup_path = _write_private_backup(target_path, stamp=stamp)
             _atomic_write_json(target_path, updated, mode=write_mode)
@@ -2888,14 +3186,14 @@ def _plan_mcp(
             previous_command=current_cmd,
             message=_text(
                 lang,
-                "mcp_refuse_external",
+                refuse_external_key,
                 path=target_path,
                 command=current_cmd or repr(current_value),
             ),
             exit_code=1,
         )
 
-    diff = _format_mcp_diff(has_entry, current_value, True, desired_entry)
+    diff = _format_mcp_diff(has_entry, current_value, True, desired_entry, container_key=container_key)
     replacing = has_entry and (not is_managed or current_value != desired_entry)
     if dry_run:
         msg_key = "mcp_would_replace" if replacing else "mcp_would_install"
@@ -2916,7 +3214,7 @@ def _plan_mcp(
 
     servers[MCP_SERVER_NAME] = desired_entry
     updated = dict(data)
-    updated["mcpServers"] = servers
+    updated[container_key] = servers
     backup_path = None
     try:
         if exists:
@@ -3052,6 +3350,123 @@ def plan_mcp_windsurf(
         target=TARGET_MCP_WINDSURF,
         client_label="Windsurf",
         default_path_fn=windsurf_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_claude_desktop(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Claude Desktop MCP registration in ``claude_desktop_config.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_CLAUDE_DESKTOP,
+        client_label="Claude Desktop",
+        default_path_fn=claude_desktop_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_opencode(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) OpenCode MCP registration in ``opencode.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_OPENCODE,
+        client_label="OpenCode",
+        default_path_fn=opencode_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+        container_key="mcp",
+        invalid_container_state="invalid_mcp_config",
+        invalid_container_key="invalid_mcp_config",
+        uninstall_external_key="opencode_mcp_uninstall_external",
+        refuse_external_key="opencode_mcp_refuse_external",
+        entry_builder=build_opencode_mcp_entry,
+        snippet_renderer=render_opencode_mcp_snippet,
+        command_extractor=extract_opencode_mcp_command,
+        managed_checker=is_tokens_managed_opencode_mcp_entry,
+    )
+
+
+def plan_mcp_cline(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Cline VS Code MCP registration in ``cline_mcp_settings.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_CLINE,
+        client_label="Cline",
+        default_path_fn=cline_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
+def plan_mcp_roo(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Roo Code VS Code MCP registration in ``mcp_settings.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_ROO,
+        client_label="Roo Code",
+        default_path_fn=roo_mcp_config_path,
         path=path,
         command=command,
         uninstall=uninstall,
@@ -3746,17 +4161,26 @@ def _inspect_claude_statusline_state(which=None):
     return STATUS_STATE_NOT_DETECTED
 
 
-def _inspect_json_mcp_state(path, *, has_override, host_dirs, binary, which=None):
+def _inspect_json_mcp_state(
+    path,
+    *,
+    has_override,
+    host_dirs,
+    binary,
+    which=None,
+    container_key="mcpServers",
+    managed_checker=is_tokens_managed_mcp_entry,
+):
     exists, data, _mode, err_state, _err_detail = _read_json_file(path)
     if err_state is not None:
         return STATUS_STATE_CONFLICT
     if exists:
-        if "mcpServers" in data:
-            servers = data.get("mcpServers")
+        if container_key in data:
+            servers = data.get(container_key)
             if not isinstance(servers, dict):
                 return STATUS_STATE_CONFLICT
             if MCP_SERVER_NAME in servers:
-                if is_tokens_managed_mcp_entry(servers.get(MCP_SERVER_NAME)):
+                if managed_checker(servers.get(MCP_SERVER_NAME)):
                     return STATUS_STATE_CONFIGURED
                 return STATUS_STATE_CONFLICT
         return STATUS_STATE_AVAILABLE
@@ -3859,17 +4283,26 @@ def _inspect_script_state(
     return STATUS_STATE_NOT_DETECTED
 
 
-def inspect_setup_status(*, which=None):
-    """Inspect all 12 setup targets strictly read-only without exposing paths or secrets.
+def inspect_setup_status(*, which=None, category=None):
+    """Inspect all 16 setup targets strictly read-only without exposing paths or secrets.
 
+    Optionally filter by *category* (``"statusbar"`` or ``"mcp"``).
     Returns a JSON-safe summary dictionary conforming to ``schema: 1``.
     """
+    if category not in (None, STATUS_CATEGORY_STATUSBAR, STATUS_CATEGORY_MCP):
+        raise ValueError(f"unsupported setup status category: {category!r}")
     home = os.path.expanduser("~")
     xdg = _xdg_config_home()
     swift_dir = swiftbar_plugins_dir()
     ray_dir = raycast_scripts_dir()
     sketchy_dir = sketchybar_plugins_dir()
     way_dir = waybar_scripts_dir()
+    claude_desktop_path = claude_desktop_mcp_config_path()
+    opencode_path = opencode_mcp_config_path()
+    cline_path = cline_mcp_config_path()
+    cline_settings_dir = os.path.dirname(cline_path)
+    roo_path = roo_mcp_config_path()
+    roo_settings_dir = os.path.dirname(roo_path)
 
     specs = (
         (
@@ -4011,6 +4444,53 @@ def inspect_setup_status(*, which=None):
                 which=which,
             ),
         ),
+        (
+            TARGET_MCP_CLAUDE_DESKTOP,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                claude_desktop_path,
+                has_override=_env_has_value("CLAUDE_DESKTOP_CONFIG_PATH"),
+                host_dirs=(os.path.dirname(claude_desktop_path),),
+                binary=None,
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_OPENCODE,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                opencode_path,
+                has_override=_env_has_value("OPENCODE_CONFIG_PATH")
+                or _env_has_value("OPENCODE_CONFIG_DIR"),
+                host_dirs=(os.path.dirname(opencode_path),),
+                binary="opencode",
+                which=which,
+                container_key="mcp",
+                managed_checker=is_tokens_managed_opencode_mcp_entry,
+            ),
+        ),
+        (
+            TARGET_MCP_CLINE,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                cline_path,
+                has_override=_env_has_value("CLINE_MCP_SETTINGS_PATH"),
+                host_dirs=(cline_settings_dir, os.path.dirname(cline_settings_dir)),
+                binary=None,
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_ROO,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                roo_path,
+                has_override=_env_has_value("ROO_MCP_SETTINGS_PATH"),
+                host_dirs=(roo_settings_dir, os.path.dirname(roo_settings_dir)),
+                binary=None,
+                which=which,
+            ),
+        ),
     )
 
     counts = {
@@ -4020,12 +4500,14 @@ def inspect_setup_status(*, which=None):
         STATUS_STATE_NOT_DETECTED: 0,
     }
     targets = []
-    for target_name, category, inspector in specs:
+    for target_name, target_category, inspector in specs:
+        if category is not None and target_category != category:
+            continue
         state = inspector()
         counts[state] += 1
         targets.append({
             "target": target_name,
-            "category": category,
+            "category": target_category,
             "state": state,
             "recommended_command": _recommended_command(target_name, state),
         })
@@ -4103,6 +4585,8 @@ def format_setup_status(report, *, lang="en", unicode_ok=True):
 
     for category, heading_key in groups:
         rows = [item for item in report["targets"] if item["category"] == category]
+        if not rows:
+            continue
         lines.append(_text(lang, heading_key))
         for item in rows:
             state = item["state"]
@@ -4218,6 +4702,14 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
             out.write(_text(lang, "mcp_installed_next", client="Gemini CLI") + "\n")
         elif target == TARGET_MCP_WINDSURF:
             out.write(_text(lang, "mcp_installed_next", client="Windsurf") + "\n")
+        elif target == TARGET_MCP_CLAUDE_DESKTOP:
+            out.write(_text(lang, "mcp_installed_next", client="Claude Desktop") + "\n")
+        elif target == TARGET_MCP_OPENCODE:
+            out.write(_text(lang, "mcp_installed_next", client="OpenCode") + "\n")
+        elif target == TARGET_MCP_CLINE:
+            out.write(_text(lang, "mcp_installed_next", client="Cline") + "\n")
+        elif target == TARGET_MCP_ROO:
+            out.write(_text(lang, "mcp_installed_next", client="Roo Code") + "\n")
         elif target == TARGET_SWIFTBAR:
             out.write(_text(lang, "swiftbar_installed_next") + "\n")
         elif target == TARGET_RAYCAST:
@@ -4273,6 +4765,12 @@ def build_parser(lang="en"):
         epilog=text("ex_status"),
         add_help=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_status.add_argument(
+        "--category",
+        choices=(STATUS_CATEGORY_STATUSBAR, STATUS_CATEGORY_MCP),
+        default=None,
+        help=text("status_category"),
     )
     p_status.add_argument("--json", action="store_true", help=text("json"))
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
@@ -4382,6 +4880,58 @@ def build_parser(lang="en"):
         command_help_key="mcp_command", include_print=True,
     )
 
+    p_mcp_claude_desktop = subparsers.add_parser(
+        TARGET_MCP_CLAUDE_DESKTOP,
+        help=text("mcp_claude_desktop_help"),
+        description=text("mcp_claude_desktop_desc"),
+        epilog=text("ex_mcp_claude_desktop"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_claude_desktop, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_opencode = subparsers.add_parser(
+        TARGET_MCP_OPENCODE,
+        help=text("mcp_opencode_help"),
+        description=text("mcp_opencode_desc"),
+        epilog=text("ex_mcp_opencode"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_opencode, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_cline = subparsers.add_parser(
+        TARGET_MCP_CLINE,
+        help=text("mcp_cline_help"),
+        description=text("mcp_cline_desc"),
+        epilog=text("ex_mcp_cline"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_cline, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_roo = subparsers.add_parser(
+        TARGET_MCP_ROO,
+        help=text("mcp_roo_help"),
+        description=text("mcp_roo_desc"),
+        epilog=text("ex_mcp_roo"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_common_flags(
+        p_mcp_roo, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
     p_swiftbar = subparsers.add_parser(
         TARGET_SWIFTBAR,
         help=text("swiftbar_help"),
@@ -4486,7 +5036,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
         parser.error(str(exc))
 
     if args.target in (TARGET_STATUS, TARGET_LIST):
-        report = inspect_setup_status()
+        report = inspect_setup_status(category=args.category)
         return _emit_status(report, lang=resolved_lang, as_json=args.json, stream=stream)
 
     try:
@@ -4559,6 +5109,42 @@ def run_cli(argv, *, stream=None, err_stream=None):
         )
     elif args.target == TARGET_MCP_WINDSURF:
         exit_code, payload = plan_mcp_windsurf(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_CLAUDE_DESKTOP:
+        exit_code, payload = plan_mcp_claude_desktop(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_OPENCODE:
+        exit_code, payload = plan_mcp_opencode(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_CLINE:
+        exit_code, payload = plan_mcp_cline(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_ROO:
+        exit_code, payload = plan_mcp_roo(
             command=cmd,
             uninstall=args.uninstall,
             force=args.force,
