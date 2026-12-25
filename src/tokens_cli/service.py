@@ -12,6 +12,7 @@ or alter a real service on the host.
 from __future__ import annotations
 import argparse
 from datetime import date, datetime
+import errno
 import http.client
 import json
 import math
@@ -22,6 +23,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,7 +58,7 @@ _MACOS_HOME_RE = re.compile(r"/Users/[^/\s:'\",;)\]}]+")
 _LINUX_HOME_RE = re.compile(r"/home/[^/\s:'\",;)\]}]+")
 _WINDOWS_HOME_RE = re.compile(r"(?i)([A-Za-z]:)([\\/])Users\2[^\\/\s:'\",;)\]}]+")
 _AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+")
-_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{6,}")
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([^\s\"',;)\]}]+)")
 _KNOWN_SECRET_RE = re.compile(
     r"\b(?:"
     r"sk-[A-Za-z0-9_-]{8,}"
@@ -69,8 +71,11 @@ _KNOWN_SECRET_RE = re.compile(
     r")\b"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token"
-    r"|client[_-]?secret|secret|password|token)(\s*[:=]\s*)([\"']?)([^\s\"'&,;}{]+)(\3)"
+    r"(?i)(?<![A-Za-z0-9_])(?P<kq>[\"']?)"
+    r"(?P<key>[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|secret|password|passwd|token))"
+    r"(?P=kq)(?P<sep>\s*[:=]\s*)"
+    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?P<bare>[^\s\"'&,;}{]+))"
 )
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _VALUE_FLAGS_BEFORE_SERVICE = frozenset({
@@ -181,6 +186,21 @@ def service_log_path(platform, home=None):
     return None
 
 
+def _replace_kv_secret(match):
+    kq = match.group("kq")
+    key = match.group("key")
+    sep = match.group("sep")
+    if match.group("dq") is not None:
+        return f'{kq}{key}{kq}{sep}"<REDACTED>"'
+    if match.group("sq") is not None:
+        return f"{kq}{key}{kq}{sep}'<REDACTED>'"
+    return f"{kq}{key}{kq}{sep}<REDACTED>"
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def _redact_sensitive_text(text, *, home=None):
     """Redact host home paths, bearer tokens, and secret-like assignments."""
     if text is None:
@@ -209,7 +229,7 @@ def _redact_sensitive_text(text, *, home=None):
     cleaned = _AUTH_BEARER_RE.sub(r"\1<REDACTED>", cleaned)
     cleaned = _BEARER_RE.sub(r"\1<REDACTED>", cleaned)
     cleaned = _KNOWN_SECRET_RE.sub("<REDACTED_TOKEN>", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2\3<REDACTED>\5", cleaned)
+    cleaned = _KV_SECRET_RE.sub(_replace_kv_secret, cleaned)
     return cleaned
 
 
@@ -235,6 +255,75 @@ def _validate_tail_logs(value, *, lang="en"):
     return number
 
 
+def _open_log_no_symlink(log_path, *, home=None):
+    """Open *log_path* read-only without traversing symlinks beneath *home*.
+
+    Returns ``(file_obj, state)`` where *file_obj* is None when *state* is not ``"ok"``.
+    """
+    base_path = None
+    if home is not None:
+        base_path = Path(home)
+    else:
+        try:
+            candidate = Path.home()
+        except (OSError, RuntimeError):
+            candidate = None
+        if candidate is not None:
+            try:
+                log_path.relative_to(candidate)
+                base_path = candidate
+            except ValueError:
+                base_path = None
+
+    if base_path is not None:
+        try:
+            rel = log_path.relative_to(base_path)
+        except ValueError:
+            return None, "unreadable"
+        current = base_path
+        for part in rel.parts:
+            current = current / part
+            try:
+                if current.is_symlink():
+                    return None, "unreadable"
+            except OSError:
+                return None, "unreadable"
+        try:
+            resolved_base = base_path.resolve()
+            resolved_target = log_path.resolve()
+            resolved_target.relative_to(resolved_base)
+        except (OSError, ValueError):
+            return None, "unreadable"
+    else:
+        try:
+            if log_path.is_symlink():
+                return None, "unreadable"
+        except OSError:
+            return None, "unreadable"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = None
+    try:
+        fd = os.open(str(log_path), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, "unreadable"
+        handle = os.fdopen(fd, "rb")
+        fd = None
+        return handle, "ok"
+    except FileNotFoundError:
+        if fd is not None:
+            os.close(fd)
+        return None, "missing"
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.EACCES):
+            return None, "unreadable"
+        return None, "unreadable"
+
+
 def _read_tail_lines(path, count, *, home=None):
     """Read and redact up to the last *count* lines from a log file safely.
 
@@ -244,17 +333,14 @@ def _read_tail_lines(path, count, *, home=None):
     if path is None:
         return [], "unsupported_platform"
     log_path = Path(path)
+    handle, open_state = _open_log_no_symlink(log_path, home=home)
+    if handle is None:
+        return [], open_state
     try:
-        if log_path.is_symlink():
-            return [], "unreadable"
-        if not log_path.exists():
-            return [], "missing"
-        if not log_path.is_file():
-            return [], "unreadable"
         chunks = []
         read_total = 0
         newline_count = 0
-        with log_path.open("rb") as handle:
+        with handle:
             handle.seek(0, os.SEEK_END)
             pos = handle.tell()
             while pos > 0 and read_total < MAX_TAIL_READ_BYTES and newline_count <= count:
@@ -735,7 +821,10 @@ def fetch_status(port=DEFAULT_PORT, *, host="127.0.0.1", timeout=STATUS_TIMEOUT)
             OSError, ValueError):
         return None, "unreachable"
     try:
-        data = json.loads(b"".join(chunks).decode("utf-8"))
+        data = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None, "invalid_json"
     if not isinstance(data, dict):

@@ -4525,7 +4525,7 @@ class PerCommandHelpTests(unittest.TestCase):
             ("service", "install"): {"--label", "--env", "--port", "--interval", "--source",
                                      "--since", "--until", "--timezone", "--anonymize",
                                      "--no-cache", "--lang", "--force", "--help"},
-            ("service", "status"): {"--label", "--port", "--json", "--lang", "--help"},
+            ("service", "status"): {"--label", "--port", "--json", "--tail-logs", "--lang", "--help"},
             ("line",): {"--port", "--format", "--lang", "--stdin-session", "--json", "--help"},
         }
         for argv, flags in expected.items():
@@ -4537,7 +4537,7 @@ class PerCommandHelpTests(unittest.TestCase):
 
     def test_help_is_localized_in_chinese(self):
         cjk = re.compile(r"[\u4e00-\u9fff]")
-        for argv in [*[ [c] for c in self.MAIN_COMMANDS ], ["line"], ["service"], ["service", "install"]]:
+        for argv in [*[ [c] for c in self.MAIN_COMMANDS ], ["line"], ["service"], ["service", "install"], ["service", "status"]]:
             with self.subTest(argv=argv):
                 _, en_text = self.help_output([*argv, "--help"])
                 code, zh_text = self.help_output([*argv, "--help", "--lang", "zh"])

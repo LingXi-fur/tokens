@@ -3026,8 +3026,8 @@ class ServiceDiagnosticsTests(unittest.TestCase):
             rc = service.service_status(platform="win32", home=self.fake_home, port=8765, as_json=True, stream=out)
         self.assertEqual(0, rc)
         data = json.loads(out.getvalue())
-        self.assertEqual("unsupported", data["platform"] == "windows" and data["status"])
         self.assertEqual("windows", data["platform"])
+        self.assertEqual("unsupported", data["status"])
         self.assertFalse(data["auto_start"])
         self.assertIsNone(data["file"])
 
@@ -3183,6 +3183,113 @@ class ServiceDiagnosticsTests(unittest.TestCase):
             self.assertEqual(0, rc)
             self.assertNotIn("TOP_SECRET_OUTSIDE", out_sym.getvalue())
             self.assertEqual([], json.loads(out_sym.getvalue())["recent_logs"])
+
+        # Parent directory symlink refused safely (Library/Logs -> outside_logs)
+        parent_home = Path(self._tmp.name) / "parent_sym_home"
+        outside_logs = Path(self._tmp.name) / "outside_logs"
+        outside_logs.mkdir(parents=True, exist_ok=True)
+        (outside_logs / "tokens-serve.log").write_text("CANARY_PARENT_SYMLINK_LEAK\n", encoding="utf-8")
+        (parent_home / "Library").mkdir(parents=True, exist_ok=True)
+        try:
+            (parent_home / "Library" / "Logs").symlink_to(outside_logs)
+        except OSError:
+            pass
+        else:
+            out_psym = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(platform="darwin", home=parent_home, as_json=True, tail_logs=5, stream=out_psym)
+            self.assertEqual(0, rc)
+            self.assertNotIn("CANARY_PARENT_SYMLINK_LEAK", out_psym.getvalue())
+            self.assertEqual([], json.loads(out_psym.getvalue())["recent_logs"])
+
+    def test_redaction_hardened_env_json_quoted_spaces_and_short_bearer(self):
+        from tokens_cli import service
+
+        lines = [
+            "OPENAI_API_KEY=custom_env_secret_999 DB_PASSWORD=hunter2_env_password MY_SECRET=topsecret_env_val",
+            "APP_PASSWD=legacy_pw_val MY_AUTH_TOKEN=tok_val_abc",
+            '{"api_key": "json_secret_val", "password": "json_pw_val", "total_tokens": 9900}',
+            'api_key="my secret with spaces" token=\'single quoted secret\'',
+            "Bearer 12345 tokens=4200 total_tokens: 9900",
+        ]
+        self._write_log("\n".join(lines) + "\n")
+        out = io.StringIO()
+        with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+            rc = service.service_status(platform="darwin", home=self.fake_home, as_json=True, tail_logs=10, stream=out)
+        self.assertEqual(0, rc)
+        raw = out.getvalue()
+        for forbidden in (
+            "custom_env_secret_999",
+            "hunter2_env_password",
+            "topsecret_env_val",
+            "legacy_pw_val",
+            "tok_val_abc",
+            "json_secret_val",
+            "json_pw_val",
+            "my secret with spaces",
+            "single quoted secret",
+            "with spaces",
+            "Bearer 12345",
+        ):
+            self.assertNotIn(forbidden, raw)
+        recent = json.loads(raw)["recent_logs"]
+        self.assertIn("OPENAI_API_KEY=<REDACTED>", recent[0])
+        self.assertIn("DB_PASSWORD=<REDACTED>", recent[0])
+        self.assertIn("MY_SECRET=<REDACTED>", recent[0])
+        self.assertIn("APP_PASSWD=<REDACTED>", recent[1])
+        self.assertIn("MY_AUTH_TOKEN=<REDACTED>", recent[1])
+        self.assertIn('"api_key": "<REDACTED>"', recent[2])
+        self.assertIn('"password": "<REDACTED>"', recent[2])
+        self.assertIn('"total_tokens": 9900', recent[2])
+        self.assertIn('api_key="<REDACTED>"', recent[3])
+        self.assertIn("token='<REDACTED>'", recent[3])
+        self.assertIn("Bearer <REDACTED>", recent[4])
+        self.assertIn("tokens=4200", recent[4])
+        self.assertIn("total_tokens: 9900", recent[4])
+
+    def test_fetch_status_rejects_non_standard_nan_and_infinity(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from tokens_cli import service
+
+        for body_bytes in (
+            b'{"checked_at": NaN}',
+            b'{"checked_at": Infinity}',
+            b'{"checked_at": -Infinity}',
+        ):
+            class BadJsonHandler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+
+                def log_message(self, *args):
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), BadJsonHandler)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            try:
+                data, err = service.fetch_status(port=server.server_port, timeout=2.0)
+                self.assertIsNone(data)
+                self.assertEqual("invalid_json", err)
+                out = io.StringIO()
+                rc = service.service_status(
+                    platform="darwin",
+                    home=self.fake_home,
+                    port=server.server_port,
+                    as_json=True,
+                    stream=out,
+                )
+                self.assertEqual(0, rc)
+                payload = json.loads(out.getvalue())
+                self.assertEqual("degraded", payload["status"])
+                self.assertEqual("invalid_json", payload["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
 
     def test_tail_logs_cli_validation_en_and_zh(self):
         from tokens_cli import service
