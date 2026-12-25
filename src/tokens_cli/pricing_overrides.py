@@ -29,9 +29,12 @@ from . import config
 CACHE_NAME = "pricing-overrides-v1.json"
 ENV_OVERRIDES_FILE = "TOKENS_PRICING_OVERRIDES_FILE"
 OVERRIDES_SCHEMA = 1
+EXPORT_SCHEMA_VERSION = OVERRIDES_SCHEMA
 
 MAX_MODEL_LEN = 160
 MAX_RATE = 100_000.0
+MAX_IMPORT_ENTRIES = 500
+MAX_NOTE_LEN = 240
 _MAX_RATE_DEC = Decimal("100000")
 _QUANT_6 = Decimal("0.000001")
 _MAX_RAW_RATE_LEN = 40
@@ -55,6 +58,36 @@ def _clean_ts(value: Any) -> str:
         return ""
     cleaned = _CONTROL_RE.sub("", value).strip()
     return cleaned[:40]
+
+
+def _clean_note(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = _CONTROL_RE.sub("", value).strip()
+    return cleaned[:MAX_NOTE_LEN]
+
+
+def _validate_note(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("invalid_note")
+    if _CONTROL_RE.search(value):
+        raise ValueError("invalid_note")
+    trimmed = value.strip()
+    if len(trimmed) > MAX_NOTE_LEN:
+        raise ValueError("invalid_note")
+    return trimmed
+
+
+def _resolve_path(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    cache_dir: str | None = None,
+) -> str:
+    if path is not None:
+        return os.fspath(path)
+    return overrides_path(cache_dir=cache_dir)
 
 
 def overrides_path(cache_dir: str | None = None) -> str:
@@ -160,7 +193,7 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
             return None
         inp = out = cache_read = cache_write = 0.0
     updated_at = _clean_ts(raw.get("updated_at"))
-    return {
+    entry: dict[str, Any] = {
         "input": inp,
         "output": out,
         "cache_read": cache_read,
@@ -168,6 +201,10 @@ def _sanitize_entry(raw: Any) -> dict[str, Any] | None:
         "free": raw_free,
         "updated_at": updated_at,
     }
+    note = _clean_note(raw.get("note"))
+    if note:
+        entry["note"] = note
+    return entry
 
 
 def _empty_store() -> dict[str, Any]:
@@ -178,11 +215,7 @@ def _empty_store() -> dict[str, Any]:
     }
 
 
-def load_overrides_with_warning(
-    cache_dir: str | None = None,
-) -> tuple[dict[str, Any], str | None]:
-    """Read-only load of ``pricing-overrides-v1.json`` with safe degradation."""
-    path = overrides_path(cache_dir=cache_dir)
+def _load_store_from_path(path: str) -> tuple[dict[str, Any], str | None]:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
@@ -219,10 +252,49 @@ def load_overrides_with_warning(
     return store, ("partial_corrupt" if dropped else None)
 
 
+def load_overrides_with_warning(
+    cache_dir: str | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Read-only load of ``pricing-overrides-v1.json`` with safe degradation."""
+    return _load_store_from_path(overrides_path(cache_dir=cache_dir))
+
+
 def load_overrides(cache_dir: str | None = None) -> dict[str, Any]:
     """Read-only load of ``pricing-overrides-v1.json``; never raises."""
     store, _warning = load_overrides_with_warning(cache_dir=cache_dir)
     return store
+
+
+def _atomic_write_payload(payload: dict[str, Any], path: str) -> str:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".pricing-overrides-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(
+                payload,
+                handle,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
+            handle.write("\n")
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def save_overrides(store: dict[str, Any], cache_dir: str | None = None) -> str:
@@ -245,30 +317,7 @@ def save_overrides(store: dict[str, Any], cache_dir: str | None = None) -> str:
         "updated_at": _clean_ts(store.get("updated_at")) or _utc_now(),
         "overrides": clean_overrides,
     }
-
-    path = overrides_path(cache_dir=cache_dir)
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".pricing-overrides-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        if os.name == "posix":
-            os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return path
+    return _atomic_write_payload(payload, overrides_path(cache_dir=cache_dir))
 
 
 def set_override(
@@ -412,3 +461,294 @@ def to_catalog_entries(
             "tier": "User override (free)" if is_free else "User override",
         }
     return out
+
+
+def free_tier_override(*, note: str = "") -> dict[str, Any]:
+    """Build a canonical $0 override entry for free or local models."""
+    clean_note = _validate_note(note)
+    entry: dict[str, Any] = {
+        "input": 0.0,
+        "output": 0.0,
+        "cache_read": 0.0,
+        "cache_write": 0.0,
+        "free": True,
+    }
+    if clean_note:
+        entry["note"] = clean_note
+    return entry
+
+
+def _validate_override_entry(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("invalid_override_entry")
+    raw_free = raw.get("free", False)
+    if not isinstance(raw_free, bool):
+        raise ValueError("invalid_free_flag")
+    if raw_free:
+        for field in _RATE_FIELDS:
+            val = raw.get(field)
+            if val is not None:
+                if validate_rate(val, allow_none=False) != 0.0:
+                    raise ValueError("free_rate_conflict")
+        inp = out = cache_read = cache_write = 0.0
+    else:
+        if raw.get("input") is None or raw.get("output") is None:
+            raise ValueError("need_input_output")
+        inp = validate_rate(raw.get("input"), allow_none=False)
+        out = validate_rate(raw.get("output"), allow_none=False)
+        cache_read = validate_rate(raw.get("cache_read"), allow_none=True)
+        cache_write = validate_rate(raw.get("cache_write"), allow_none=True)
+    note = _validate_note(raw.get("note"))
+    entry: dict[str, Any] = {
+        "input": inp,
+        "output": out,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "free": raw_free,
+    }
+    if note:
+        entry["note"] = note
+    return entry
+
+
+def _portable_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    clean: dict[str, Any] = {
+        "input": entry["input"],
+        "output": entry["output"],
+        "cache_read": entry["cache_read"],
+        "cache_write": entry["cache_write"],
+        "free": entry["free"],
+    }
+    note = entry.get("note")
+    if note:
+        clean["note"] = note
+    return clean
+
+
+def _comparable_entry(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        entry.get("input"),
+        entry.get("output"),
+        entry.get("cache_read"),
+        entry.get("cache_write"),
+        entry.get("free") is True,
+        entry.get("note", ""),
+    )
+
+
+def _check_schema_version(payload: dict[str, Any]) -> None:
+    has_sv = "schema_version" in payload
+    has_s = "schema" in payload
+    if has_sv:
+        sv = payload["schema_version"]
+        if isinstance(sv, bool) or sv != EXPORT_SCHEMA_VERSION:
+            raise ValueError("unsupported_schema_version")
+    if has_s:
+        s = payload["schema"]
+        if isinstance(s, bool) or s != OVERRIDES_SCHEMA:
+            raise ValueError("unsupported_schema_version")
+    if has_sv and has_s and payload["schema_version"] != payload["schema"]:
+        raise ValueError("unsupported_schema_version")
+
+
+def _extract_raw_overrides_map(payload: Any) -> dict[Any, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("invalid_import_payload")
+    _check_schema_version(payload)
+    has_overrides = "overrides" in payload
+    has_models = "models" in payload
+    if has_overrides and has_models:
+        raise ValueError("ambiguous_import_payload")
+    if has_overrides:
+        raw_map = payload["overrides"]
+    elif has_models:
+        raw_map = payload["models"]
+    elif "schema_version" in payload or "schema" in payload:
+        raise ValueError("invalid_import_payload")
+    else:
+        raw_map = payload
+    if not isinstance(raw_map, dict):
+        raise ValueError("invalid_import_payload")
+    return raw_map
+
+
+def _parse_import_payload(payload: Any) -> dict[str, dict[str, Any]]:
+    raw_map = _extract_raw_overrides_map(payload)
+    if len(raw_map) > MAX_IMPORT_ENTRIES:
+        raise ValueError("too_many_overrides")
+    parsed: dict[str, dict[str, Any]] = {}
+    for raw_model, raw_spec in raw_map.items():
+        model = validate_model_id(raw_model)
+        if model in parsed:
+            raise ValueError("duplicate_model_id")
+        parsed[model] = _validate_override_entry(raw_spec)
+    return dict(sorted(parsed.items()))
+
+
+def _unwrap_existing_overrides(existing: Any) -> dict[str, dict[str, Any]]:
+    if existing is None:
+        return {}
+    if not isinstance(existing, dict):
+        raise ValueError("invalid_existing_overrides")
+    if "overrides" in existing and isinstance(existing["overrides"], dict) and (
+        "schema" in existing or "schema_version" in existing
+    ):
+        raw_map = existing["overrides"]
+    elif "models" in existing and isinstance(existing["models"], dict) and (
+        "schema" in existing or "schema_version" in existing
+    ):
+        raw_map = existing["models"]
+    else:
+        raw_map = existing
+    clean: dict[str, dict[str, Any]] = {}
+    for raw_model, raw_spec in raw_map.items():
+        try:
+            model = validate_model_id(raw_model)
+        except ValueError:
+            continue
+        entry = _sanitize_entry(raw_spec)
+        if entry is not None:
+            clean[model] = entry
+    return clean
+
+
+def export_overrides_payload(
+    overrides: dict[str, Any] | None = None,
+    *,
+    path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic, portable, sorted JSON dict with no local paths.
+
+    Accepts an in-memory store/mapping via ``overrides`` or reads from ``path``
+    (defaulting to the configured overrides file). Strips timestamps, paths,
+    and host metadata; all rates are finite non-negative numbers (``allow_nan=False``).
+    """
+    if overrides is None:
+        store, _warning = _load_store_from_path(_resolve_path(path))
+        source_map = store.get("overrides", {})
+        clean: dict[str, dict[str, Any]] = {}
+        for model in sorted(source_map.keys()):
+            sanitized = _sanitize_entry(source_map[model])
+            if sanitized is not None:
+                clean[model] = _portable_entry(sanitized)
+    else:
+        clean = _parse_import_payload(overrides)
+    return {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "overrides": clean,
+    }
+
+
+def _plan_import(
+    payload: Any,
+    *,
+    existing: dict[str, Any] | None = None,
+    merge: bool = True,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    if not isinstance(merge, bool):
+        raise ValueError("invalid_merge_flag")
+    incoming = _parse_import_payload(payload)
+    existing_map = _unwrap_existing_overrides(existing)
+
+    added: list[str] = []
+    updated: list[str] = []
+    unchanged: list[str] = []
+    resulting: dict[str, dict[str, Any]] = {}
+
+    if merge:
+        for model, entry in existing_map.items():
+            if model not in incoming:
+                resulting[model] = dict(entry)
+        removed: list[str] = []
+    else:
+        removed = sorted(model for model in existing_map if model not in incoming)
+
+    for model in sorted(incoming.keys()):
+        inc_entry = incoming[model]
+        if model not in existing_map:
+            added.append(model)
+            resulting[model] = dict(inc_entry)
+        elif _comparable_entry(existing_map[model]) == _comparable_entry(inc_entry):
+            unchanged.append(model)
+            resulting[model] = dict(existing_map[model])
+        else:
+            updated.append(model)
+            resulting[model] = dict(inc_entry)
+
+    if len(resulting) > MAX_IMPORT_ENTRIES:
+        raise ValueError("too_many_overrides")
+
+    ordered_resulting = dict(sorted(resulting.items()))
+    plan = {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "merge": merge,
+        "added": added,
+        "updated": updated,
+        "unchanged": unchanged,
+        "removed": removed,
+        "resulting_count": len(ordered_resulting),
+        "has_changes": bool(added or updated or removed),
+    }
+    return plan, ordered_resulting
+
+
+def plan_overrides_import(
+    payload: Any,
+    *,
+    existing: dict[str, Any] | None = None,
+    merge: bool = True,
+) -> dict[str, Any]:
+    """Validate an import payload and compute its diff without writing to disk."""
+    plan, _resulting = _plan_import(payload, existing=existing, merge=merge)
+    return plan
+
+
+def import_overrides_payload(
+    payload: Any,
+    *,
+    path: str | os.PathLike[str] | None = None,
+    merge: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Validate and optionally apply an overrides import payload atomically.
+
+    When ``dry_run=True`` or when there are no changes, nothing is written to
+    disk. Writes reuse the atomic ``0600`` store format.
+    """
+    if not isinstance(dry_run, bool):
+        raise ValueError("invalid_dry_run_flag")
+    # Validate payload strictly before touching or reading disk state.
+    if not isinstance(merge, bool):
+        raise ValueError("invalid_merge_flag")
+    incoming = _parse_import_payload(payload)
+    target_path = _resolve_path(path)
+    existing_store, _warning = _load_store_from_path(target_path)
+    plan, ordered_resulting = _plan_import(
+        {"schema_version": EXPORT_SCHEMA_VERSION, "overrides": incoming},
+        existing=existing_store,
+        merge=merge,
+    )
+
+    if dry_run or not plan["has_changes"]:
+        return {**plan, "dry_run": dry_run, "applied": False}
+
+    ts = _utc_now()
+    changed_models = set(plan["added"]) | set(plan["updated"])
+    stored_overrides: dict[str, dict[str, Any]] = {}
+    for model, entry in ordered_resulting.items():
+        if model in changed_models:
+            stored_overrides[model] = {**_portable_entry(entry), "updated_at": ts}
+        else:
+            sanitized = _sanitize_entry(entry)
+            if sanitized is None:
+                stored_overrides[model] = {**_portable_entry(entry), "updated_at": ts}
+            else:
+                stored_overrides[model] = sanitized
+
+    store_payload = {
+        "schema": OVERRIDES_SCHEMA,
+        "updated_at": ts,
+        "overrides": stored_overrides,
+    }
+    _atomic_write_payload(store_payload, target_path)
+    return {**plan, "dry_run": False, "applied": True}
