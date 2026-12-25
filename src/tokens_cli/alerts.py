@@ -602,7 +602,7 @@ def load_state(path=None):
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = None
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         LOGGER.warning("corrupt or unreadable alert state; resetting to empty")
         return _empty_state()
     finally:
