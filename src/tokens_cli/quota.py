@@ -1288,7 +1288,7 @@ _DASHBOARD_ENTRY_KEYS = (
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
            status="unavailable", observed_at=None, reason=None, pace=None):
-    return {
+    row = {
         "source": source,
         "group": group,
         "window": window,
@@ -1299,8 +1299,10 @@ def _entry(source, *, group=None, window=None, window_minutes=None,
         "status": status,
         "observed_at": observed_at,
         "reason": reason,
-        "pace": pace,
     }
+    if pace is not None:
+        row["pace"] = pace
+    return row
 
 
 def build_entries(report, now):
