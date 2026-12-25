@@ -21,6 +21,13 @@ import capture_readme_preview as preview  # noqa: E402
 
 SCRIPT_PATH = SCRIPTS / "capture_readme_preview.py"
 WORKFLOW_TEMPLATE = ROOT / "examples" / "github-profile-metrics.yml"
+BUDGET_GATE_TEMPLATE = ROOT / "examples" / "budget-gate-ci.yml"
+WEEKLY_REPORT_TEMPLATE = ROOT / "examples" / "weekly-cost-report.yml"
+ALL_WORKFLOW_TEMPLATES = (
+    WORKFLOW_TEMPLATE,
+    BUDGET_GATE_TEMPLATE,
+    WEEKLY_REPORT_TEMPLATE,
+)
 TRACKED_PREVIEW = ROOT / "docs" / "assets" / "readme-preview.png"
 
 
@@ -307,9 +314,115 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
             self.assertIn("chromium", stderr.lower())
             self.assertFalse(out.exists())
 
-    def test_github_profile_workflow_template_is_safe_and_complete(self):
-        self.assertTrue(WORKFLOW_TEMPLATE.is_file(), "missing examples/github-profile-metrics.yml")
-        text = WORKFLOW_TEMPLATE.read_text(encoding="utf-8")
+    def test_social_preview_html_en_and_zh_are_offline_and_clean(self):
+        for lang, expected_phrases in (
+            (
+                "en",
+                (
+                    "tokens",
+                    "Local-first AI Coding",
+                    "Token &amp; Cost Intelligence",
+                    "8 Local Sources",
+                    "100% Offline",
+                    "Read-Only MCP",
+                    "Zero Backend",
+                    "pip install ai-cli-tokens",
+                    "tokens serve",
+                    "github.com/LingXi-fur/tokens",
+                ),
+            ),
+            (
+                "zh",
+                (
+                    "tokens",
+                    "本地优先的 AI 编程",
+                    "Token 与成本洞察",
+                    "8 大本地来源",
+                    "100% 离线",
+                    "只读 MCP",
+                    "零后端",
+                    "pip install ai-cli-tokens",
+                    "tokens serve",
+                    "github.com/LingXi-fur/tokens",
+                ),
+            ),
+        ):
+            with self.subTest(lang=lang):
+                doc = preview.build_social_preview_html(lang=lang)
+                for phrase in expected_phrases:
+                    self.assertIn(phrase, doc)
+                # Zero external network URLs or protocol-relative references.
+                for forbidden in ("http://", "https://", "ws://", "wss://", 'src="//', 'href="//'):
+                    self.assertNotIn(forbidden, doc.lower())
+                # Zero personal filesystem paths.
+                self.assertNotIn("/Users/", doc)
+                self.assertNotIn("/home/", doc)
+                self.assertNotIn("C:\\Users\\", doc)
+
+        with self.assertRaisesRegex(ValueError, "unsupported social preview language"):
+            preview.build_social_preview_html(lang="fr")
+
+    def test_social_preview_capture_validates_png_before_overwrite_and_uses_retina_viewport(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "social.png"
+            original = _make_fake_png(1280, 640)
+            target.write_bytes(original)
+
+            fake_page = mock.MagicMock()
+            fake_page.screenshot.return_value = _make_fake_png(2560, 1280, corrupt_ihdr_crc=True)
+            fake_context = mock.MagicMock()
+            fake_context.new_page.return_value = fake_page
+            fake_browser = mock.MagicMock()
+            fake_browser.new_context.return_value = fake_context
+            fake_pw = mock.MagicMock()
+            fake_pw.chromium.launch.return_value = fake_browser
+            fake_cm = mock.MagicMock()
+            fake_cm.__enter__.return_value = fake_pw
+            fake_cm.__exit__.return_value = False
+
+            with mock.patch.object(preview, "_load_sync_playwright", return_value=lambda: fake_cm):
+                with self.assertRaisesRegex(ValueError, "CRC32"):
+                    preview.capture_social_preview(target, lang="en")
+
+            fake_browser.new_context.assert_called_once_with(
+                viewport={"width": 1280, "height": 640},
+                device_scale_factor=2,
+                color_scheme="dark",
+                reduced_motion="no-preference",
+            )
+            fake_page.route.assert_called_once()
+            self.assertEqual(original, target.read_bytes())
+
+    def test_social_preview_cli_flag_combinations_and_missing_playwright(self):
+        code, _, stderr = _run_main(["--check", str(TRACKED_PREVIEW), "--social-preview"])
+        self.assertEqual(2, code, stderr)
+        self.assertIn("cannot be combined", stderr)
+
+        for conflicting in (["--peak"], ["--no-peak"]):
+            with self.subTest(conflicting=conflicting):
+                code, _, stderr = _run_main(["--social-preview", *conflicting])
+                self.assertEqual(2, code, stderr)
+                self.assertIn("cannot be combined", stderr)
+
+        code, _, stderr = _run_main(["--social-preview", "--theme", "light"])
+        self.assertEqual(2, code, stderr)
+        self.assertIn("dark", stderr.lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "social-preview.png"
+            with mock.patch.object(
+                preview,
+                "_load_sync_playwright",
+                side_effect=preview.PlaywrightUnavailableError(preview.PLAYWRIGHT_INSTALL_HINT),
+            ):
+                code, _, stderr = _run_main(["--social-preview", "--output", str(out)])
+            self.assertEqual(2, code)
+            self.assertIn("playwright", stderr.lower())
+            self.assertFalse(out.exists())
+
+    def _assert_workflow_security_baseline(self, path: Path) -> str:
+        self.assertTrue(path.is_file(), f"missing {path}")
+        text = path.read_text(encoding="utf-8")
 
         self.assertRegex(text, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
         self.assertNotIn("write-all", text)
@@ -328,13 +441,42 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
         self.assertNotIn("tokens-cli", text)
         self.assertIn("ai-cli-tokens>=0.6.0,<1.0.0", text)
         self.assertIn("ai-cli-tokens==0.6.0", text)
-        self.assertIn("tokens heatmap --weeks 20 --theme auto", text)
-        self.assertIn("tokens badge", text)
-        self.assertIn("tokens budget check", text)
-        self.assertIn("--format github-summary", text)
         self.assertIn("--demo", text)
         self.assertRegex(text, r"(?i)stay\s+local|local\s+logs")
         self.assertRegex(text, r"(?i)do not upload raw logs")
+
+        # Guard against nonexistent CLI flags drifting into workflow templates.
+        for fake_flag in ("--format markdown", "--by tool", "--metric cost", " --svg"):
+            self.assertNotIn(fake_flag, text)
+        return text
+
+    def test_all_workflow_templates_are_safe_and_complete(self):
+        for template_path in ALL_WORKFLOW_TEMPLATES:
+            with self.subTest(template=template_path.name):
+                self._assert_workflow_security_baseline(template_path)
+
+        profile_text = WORKFLOW_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("tokens heatmap --weeks 20 --theme auto", profile_text)
+        self.assertIn("tokens badge", profile_text)
+        self.assertIn("tokens budget check", profile_text)
+        self.assertIn("--format github-summary", profile_text)
+
+        budget_text = BUDGET_GATE_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("tokens budget check", budget_text)
+        self.assertIn("--monthly 150", budget_text)
+        self.assertIn("--source claude", budget_text)
+        self.assertIn("--format github-summary", budget_text)
+        self.assertIn("GITHUB_STEP_SUMMARY", budget_text)
+        self.assertIn("10)", budget_text)
+        self.assertIn("11)", budget_text)
+
+        weekly_text = WEEKLY_REPORT_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("tokens compare", weekly_text)
+        self.assertIn("--format md", weekly_text)
+        self.assertIn("tokens heatmap", weekly_text)
+        self.assertIn("--theme glass", weekly_text)
+        self.assertIn("GITHUB_STEP_SUMMARY", weekly_text)
+        self.assertIn("actions/upload-artifact@v4", weekly_text)
 
 
 @unittest.skipUnless(
@@ -381,6 +523,51 @@ class CaptureReadmePreviewPlaywrightTests(unittest.TestCase):
             self.assertEqual(0, check.returncode, check.stderr)
             self.assertIn("OK:", check.stdout)
             self.assertIn("2440x2098", check.stdout)
+
+    def test_social_preview_capture_and_check_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for lang, scale, expected_dims in (
+                ("en", 2, "2560x1280"),
+                ("zh", 1, "1280x640"),
+            ):
+                with self.subTest(lang=lang, scale=scale):
+                    output = Path(tmp) / f"social-{lang}-{scale}x.png"
+                    capture = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT_PATH),
+                            "--social-preview",
+                            "--lang",
+                            lang,
+                            "--scale",
+                            str(scale),
+                            "--output",
+                            str(output),
+                        ],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        timeout=60,
+                    )
+                    self.assertEqual(0, capture.returncode, capture.stderr)
+                    self.assertTrue(output.is_file())
+
+                    check = subprocess.run(
+                        [sys.executable, str(SCRIPT_PATH), "--check", str(output)],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        timeout=30,
+                    )
+                    self.assertEqual(0, check.returncode, check.stderr)
+                    self.assertIn("OK:", check.stdout)
+                    self.assertIn(expected_dims, check.stdout)
 
 
 if __name__ == "__main__":

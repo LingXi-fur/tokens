@@ -1,0 +1,79 @@
+# Example GitHub Actions workflow for a weekly `tokens` cost comparison and
+# Liquid Glass activity heatmap report.
+#
+# Privacy boundary (important):
+#   - AI CLI logs (~/.claude, ~/.codex, ~/.gemini, ~/.local/share/opencode, ...)
+#     STAY LOCAL on your machine. Do NOT upload raw logs, secrets, or session
+#     transcripts to GitHub Actions or commit them to a repository.
+#   - Because GitHub-hosted runners cannot see your local logs, this template
+#     runs with `--demo` to produce a deterministic, zero-network weekly report
+#     preview without reading local files or sending any network traffic.
+#   - To generate your real weekly report locally, drop `--demo` and run:
+#       tokens compare --period week --format md --sort delta --top 5
+#       tokens heatmap --weeks 20 --theme glass --output weekly-heatmap.svg
+#
+# Copy this file to `.github/workflows/tokens-weekly-cost-report.yml` in your repo.
+
+name: Tokens weekly cost report (demo dry-run)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 08:00 UTC dry-run report.
+    - cron: "0 8 * * 1"
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  weekly-report:
+    name: Build weekly model comparison and glass heatmap
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tokens CLI
+        # `compare` and `heatmap --theme glass` require ai-cli-tokens 0.6.0+.
+        # Replace with a pinned release version (for example `ai-cli-tokens==0.6.0`)
+        # once published, or install from a reviewed commit/tag in your own repo.
+        run: python -m pip install --upgrade "ai-cli-tokens>=0.6.0,<1.0.0"
+
+      - name: Generate weekly model cost comparison (Markdown)
+        run: |
+          mkdir -p dist/weekly-report
+          tokens compare \
+            --demo \
+            --period week \
+            --format md \
+            --sort delta > dist/weekly-report/model-compare.md
+          cat dist/weekly-report/model-compare.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate Liquid Glass activity heatmap SVG (zero network)
+        run: |
+          tokens heatmap \
+            --demo \
+            --weeks 20 \
+            --theme glass \
+            --output dist/weekly-report/activity-heatmap-glass.svg
+          {
+            echo ""
+            echo "### Activity Heatmap"
+            echo "Generated zero-network SVG artifact: \`dist/weekly-report/activity-heatmap-glass.svg\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload weekly report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tokens-weekly-cost-report
+          path: dist/weekly-report/*
+          retention-days: 14
