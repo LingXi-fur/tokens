@@ -3,9 +3,12 @@
 趋势表按「模型」拆列，而非按来源。
 文案随 lang 参数切换（en/zh），默认沿用中文。
 """
+from __future__ import annotations
+
 import math
 import os
 import sys
+import unicodedata
 from datetime import date, timedelta
 
 from . import aggregate, config
@@ -19,8 +22,12 @@ RESET = "\033[0m"
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
 SPARK_MISSING = "·"
+SPARK_ASCII_CHARS = "_,-:=+*#"
+SPARK_ASCII_MISSING = "."
 SPARK_MAX_PERIODS = 14
 SPARK_MIN_PERIODS = 3
+SHARE_BAR_WIDTH = 8
+_UNICODE_GLYPHS = "■█░▁▂▃▄▅▆▇◀↑↓·─"
 
 TEXT = {
     "zh": {
@@ -31,9 +38,12 @@ TEXT = {
         "focus_sep": "：",
         "calls": "{c} 次调用",
         "by_model": "按模型：",
+        "by_source": "按来源：",
+        "cache_read": "缓存读取：{v}（占总 token {pct:.1f}%）",
         "history": "历史趋势（{label}）",
         "trend": "趋势",
         "now": "◀ 现在",
+        "now_ascii": "< 现在",
         "spark_label": {
             "day": "最近 {n} 天",
             "all": "最近 {n} 天",
@@ -59,9 +69,12 @@ TEXT = {
         "focus_sep": ": ",
         "calls": "{c} calls",
         "by_model": "By model:",
+        "by_source": "By source:",
+        "cache_read": "Cache read: {v} ({pct:.1f}% of total)",
         "history": "Trend history ({label})",
         "trend": "Trend",
         "now": "◀ now",
+        "now_ascii": "< now",
         "spark_label": {
             "day": "Last {n} days",
             "all": "Last {n} days",
@@ -80,6 +93,49 @@ TEXT = {
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
 }
+
+
+def _stream_supports_unicode(stream=None) -> bool:
+    """Return False when the target stream encoding cannot represent report glyphs."""
+    target = sys.stdout if stream is None else stream
+    encoding = getattr(target, "encoding", None)
+    if not encoding:
+        return True
+    try:
+        _UNICODE_GLYPHS.encode(encoding, errors="strict")
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def _safe_print(text: str = "", stream=None) -> None:
+    """Write a line without raising UnicodeEncodeError on narrow console encodings."""
+    out = sys.stdout if stream is None else stream
+    try:
+        out.write(f"{text}\n")
+    except UnicodeEncodeError:
+        encoding = getattr(out, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        out.write(f"{safe}\n")
+
+
+def _display_width(text: str) -> int:
+    width = 0
+    for ch in str(text):
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad_right(text: str, width: int) -> str:
+    s = str(text)
+    return s + " " * max(0, width - _display_width(s))
+
+
+def _pad_left(text: str, width: int) -> str:
+    s = str(text)
+    return " " * max(0, width - _display_width(s)) + s
 
 
 def _use_color(stream=None):
@@ -101,25 +157,27 @@ def _is_missing(value):
     return value < 0
 
 
-def sparkline(values):
+def sparkline(values, unicode_ok=True):
     """把数值序列映射成 8 级方块迷你走势图；负数和 None 显示为 ·，全 0 返回全 ▁。"""
     items = list(values)
     if not items:
         return ""
+    chars = SPARK_CHARS if unicode_ok else SPARK_ASCII_CHARS
+    missing = SPARK_MISSING if unicode_ok else SPARK_ASCII_MISSING
     valid = [v for v in items if not _is_missing(v)]
     if not valid:
-        return SPARK_MISSING * len(items)
+        return missing * len(items)
     vmax = max(valid)
     if vmax == 0:
-        return "".join(SPARK_MISSING if _is_missing(v) else SPARK_CHARS[0] for v in items)
-    levels = len(SPARK_CHARS) - 1
+        return "".join(missing if _is_missing(v) else chars[0] for v in items)
+    levels = len(chars) - 1
     out = []
     for v in items:
         if _is_missing(v):
-            out.append(SPARK_MISSING)
+            out.append(missing)
         else:
             idx = min(levels, int(v / vmax * levels + 0.5))
-            out.append(SPARK_CHARS[idx])
+            out.append(chars[idx])
     return "".join(out)
 
 
@@ -147,9 +205,37 @@ def _human(n, units):
     return str(n)
 
 
-def _bar(ratio, width=24):
-    filled = int(ratio * width)
-    return "█" * filled + "░" * (width - filled)
+def _bar(ratio, width=24, unicode_ok=True):
+    """Render a bounded horizontal bar in Unicode blocks or ASCII fallback."""
+    if width <= 0:
+        return ""
+    if ratio is None or isinstance(ratio, bool):
+        clamped = 0.0
+    else:
+        try:
+            value = float(ratio)
+        except (TypeError, ValueError):
+            value = 0.0
+        clamped = 0.0 if not math.isfinite(value) else max(0.0, min(1.0, value))
+    filled = int(round(clamped * width))
+    if clamped > 0.0 and filled == 0:
+        filled = 1
+    full_ch = "█" if unicode_ok else "#"
+    empty_ch = "░" if unicode_ok else "-"
+    return full_ch * filled + empty_ch * (width - filled)
+
+
+def _extract_cache_read_share(summary):
+    """Return (cache_read, share_pct) when valid 0 < cache_read <= total."""
+    if not isinstance(summary, dict):
+        return None
+    cache_read = summary.get("cache_read")
+    total = summary.get("total")
+    if _is_missing(cache_read) or _is_missing(total):
+        return None
+    if cache_read <= 0 or total <= 0 or cache_read > total:
+        return None
+    return cache_read, (cache_read / total) * 100.0
 
 
 def _top_model_columns(rows, limit=3):
@@ -218,7 +304,7 @@ def _sparkline_slots(mode, rows, max_periods=SPARK_MAX_PERIODS):
     return [(p, _extract_total(s)) for p, s in rows[-max_periods:]]
 
 
-def _format_sparkline_line(mode, rows, focus_date, focus_period, t, dim, cyan, reset):
+def _format_sparkline_line(mode, rows, focus_date, focus_period, t, dim, cyan, reset, unicode_ok=True):
     slots = _sparkline_slots(mode, rows)
     if not slots or len(slots) < SPARK_MIN_PERIODS:
         return None
@@ -227,7 +313,7 @@ def _format_sparkline_line(mode, rows, focus_date, focus_period, t, dim, cyan, r
     if not valid:
         return None
 
-    spark = sparkline(values)
+    spark = sparkline(values, unicode_ok=unicode_ok)
     prefix_tpl = t["spark_label"].get(mode, t["spark_label_fallback"])
     prefix = prefix_tpl.format(n=len(slots))
 
@@ -248,13 +334,14 @@ def _format_sparkline_line(mode, rows, focus_date, focus_period, t, dim, cyan, r
         if curr_val is not None and prev_val is not None and prev_val > 0:
             pct = round((curr_val - prev_val) / prev_val * 100)
             if pct > 0:
-                delta = f"↑{pct}%"
+                delta = f"↑{pct}%" if unicode_ok else f"+{pct}%"
             elif pct < 0:
-                delta = f"↓{abs(pct)}%"
+                delta = f"↓{abs(pct)}%" if unicode_ok else f"-{abs(pct)}%"
             else:
                 delta = "0%"
             vs_label = t["vs_prev"].get(mode, t["vs_prev_fallback"])
-            meta = f"{meta} · {vs_label} {delta}"
+            meta_sep = " · " if unicode_ok else " | "
+            meta = f"{meta}{meta_sep}{vs_label} {delta}"
 
     highlight_idx = None
     if cyan:
@@ -273,19 +360,41 @@ def _format_sparkline_line(mode, rows, focus_date, focus_period, t, dim, cyan, r
     return f"  {prefix}  {spark}  {meta}"
 
 
+def _share_row_line(label, value, total, label_width, color, dim, reset, unicode_ok):
+    valid_total = (not _is_missing(total)) and total > 0
+    valid_value = not _is_missing(value)
+    if valid_total and valid_value:
+        ratio = max(0.0, min(1.0, value / total))
+        pct = value / total * 100.0
+    else:
+        ratio = 0.0
+        pct = 0.0
+    bar = _bar(ratio, SHARE_BAR_WIDTH, unicode_ok=unicode_ok)
+    return (
+        f"    {_pad_right(label, label_width)} {fmt(value):>14}  "
+        f"{color}{pct:5.1f}%{reset}  {dim}{bar}{reset}"
+    )
+
+
 def print_report(mode, rows, focus_date, focus_label, lang="zh"):
     """rows: [(period_str, summarize_dict), ...]，已排序。"""
     t = TEXT.get(lang, TEXT["zh"])
-    use_color = _use_color()
+    out = sys.stdout
+    use_color = _use_color(out)
+    unicode_ok = _stream_supports_unicode(out)
     bold = BOLD if use_color else ""
     dim = DIM if use_color else ""
     cyan = CYAN if use_color else ""
     yellow = YELLOW if use_color else ""
     green = GREEN if use_color else ""
     reset = RESET if use_color else ""
+    head_mark = "■" if unicode_ok else ">"
+    sep_char = "─" if unicode_ok else "-"
+    empty_dot = "·" if unicode_ok else "-"
+    now_label = t["now"] if unicode_ok else t["now_ascii"]
 
     if not rows:
-        print(f"{dim}{t['empty']}{reset}")
+        _safe_print(f"{dim}{t['empty']}{reset}", out)
         return
 
     # 头条：关注期
@@ -298,61 +407,99 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
         focus = rows[-1]
 
     p, s = focus
-    print()
-    print(f"{bold}{cyan}■ {focus_label}{t['focus_sep']}{fmt_period(p, mode, rows)}{reset}")
-    print(f"  {bold}{t['total']}{t['focus_sep']}{fmt(s['total'])}{reset}  "
-          f"{dim}({t['calls'].format(c=s['calls'])}){reset}")
-    spark_line = _format_sparkline_line(mode, rows, focus_date, p, t, dim, cyan, reset)
+    _safe_print("", out)
+    _safe_print(f"{bold}{cyan}{head_mark} {focus_label}{t['focus_sep']}{fmt_period(p, mode, rows)}{reset}", out)
+    _safe_print(
+        f"  {bold}{t['total']}{t['focus_sep']}{fmt(s['total'])}{reset}  "
+        f"{dim}({t['calls'].format(c=s['calls'])}){reset}",
+        out,
+    )
+    spark_line = _format_sparkline_line(
+        mode, rows, focus_date, p, t, dim, cyan, reset, unicode_ok=unicode_ok
+    )
     if spark_line:
-        print(spark_line)
+        _safe_print(spark_line, out)
+
+    by_model = list(s.get("by_model") or ())
+    by_source = list(s.get("by_source") or ())
+    breakdown_labels = [config.pretty_model(model) for model, _ in by_model]
+    breakdown_labels.extend(str(src) for src, _ in by_source)
+    label_width = max([20] + [_display_width(lab) for lab in breakdown_labels])
 
     # 按模型
-    if s["by_model"]:
-        print(f"  {dim}{t['by_model']}{reset}")
-        top_m = max(v for _, v in s["by_model"]) or 1
-        for model, v in s["by_model"]:
-            ratio = v / top_m if top_m else 0
-            pct = v / s["total"] * 100 if s["total"] else 0
-            color = green if model.startswith("deepseek") else yellow
-            print(f"    {config.pretty_model(model):<20} {fmt(v):>14}  "
-                  f"{color}{pct:5.1f}%{reset}  {dim}{_bar(ratio, 16)}{reset}")
-    print()
+    if by_model:
+        _safe_print(f"  {dim}{t['by_model']}{reset}", out)
+        for model, v in by_model:
+            color = green if str(model).startswith("deepseek") else yellow
+            _safe_print(
+                _share_row_line(
+                    config.pretty_model(model), v, s["total"],
+                    label_width, color, dim, reset, unicode_ok,
+                ),
+                out,
+            )
+
+    # 按来源
+    if by_source:
+        _safe_print(f"  {dim}{t['by_source']}{reset}", out)
+        for src, v in by_source:
+            _safe_print(
+                _share_row_line(
+                    str(src), v, s["total"],
+                    label_width, cyan, dim, reset, unicode_ok,
+                ),
+                out,
+            )
+
+    # 缓存读取占比（仅在合法有值时显示）
+    cache_share = _extract_cache_read_share(s)
+    if cache_share is not None:
+        cache_read, cache_pct = cache_share
+        cache_text = t["cache_read"].format(v=fmt(cache_read), pct=cache_pct)
+        _safe_print(f"  {dim}{cache_text}{reset}", out)
+
+    _safe_print("", out)
 
     # 趋势表 —— 按模型拆列
     label = t["period"].get(mode, t["period_fallback"])
     cols = _top_model_columns(rows)
     col_name = {m: config.pretty_model(m) for m in cols}
 
-    print(f"{bold}{t['history'].format(label=label)}{reset}")
-    max_total = max((s2["total"] for _, s2 in rows), default=1) or 1
+    _safe_print(f"{bold}{t['history'].format(label=label)}{reset}", out)
+    max_total = max((s2["total"] for _, s2 in rows if not _is_missing(s2.get("total"))), default=0)
+
+    period_w = max(11, _display_width(label))
+    total_w = max(13, _display_width(t["total"]))
+    col_widths = {m: max(14, _display_width(col_name[m]) + 2) for m in cols}
+    trend_w = max(24, _display_width(t["trend"]))
 
     # 表头：日期 | 总 | 各模型列 | 趋势
-    header = f"  {label:<11} {t['total']:>13}"
-    sep = f"  {'-'*11} {'-'*13}"
+    header = f"  {_pad_right(label, period_w)} {_pad_left(t['total'], total_w)}"
+    sep = f"  {sep_char * period_w} {sep_char * total_w}"
     for m in cols:
-        w = max(14, len(col_name[m]) + 2)
-        header += f"  {col_name[m]:>{w}}"
-        sep += f"  {'-'*w}"
-    header += f"  {t['trend']:<24}"
-    sep += f"  {'-'*24}"
-    print(header)
-    print(sep)
+        w = col_widths[m]
+        header += f"  {_pad_left(col_name[m], w)}"
+        sep += f"  {sep_char * w}"
+    header += f"  {_pad_right(t['trend'], trend_w)}"
+    sep += f"  {sep_char * trend_w}"
+    _safe_print(header, out)
+    _safe_print(sep, out)
 
     for p, s2 in rows:
         mmap = dict(s2["by_model"])
         plab = fmt_period(p, mode, rows)
-        line = f"  {plab:<11} {fmt(s2['total']):>13}"
+        line = f"  {_pad_right(plab, period_w)} {_pad_left(fmt(s2['total']), total_w)}"
         for m in cols:
-            w = max(14, len(col_name[m]) + 2)
+            w = col_widths[m]
             v = mmap.get(m, 0)
-            cell = fmt(v) if v else f"{dim}·{reset}"
-            # · 占 1 视觉位，但带 ANSI；对齐用空格补到宽度（粗略）
             if v:
-                line += f"  {cell:>{w}}"
+                line += f"  {_pad_left(fmt(v), w)}"
             else:
-                line += f"  {' ':>{w-1}}{dim}·{reset}"
-        bar = _bar(s2["total"] / max_total if max_total else 0, 24)
-        mark = f" {cyan}{t['now']}{reset}" if p == focus_date else ""
+                line += f"  {' ' * (w - 1)}{dim}{empty_dot}{reset}"
+        row_total = s2.get("total")
+        row_ratio = (row_total / max_total) if (max_total > 0 and not _is_missing(row_total)) else 0.0
+        bar = _bar(row_ratio, 24, unicode_ok=unicode_ok)
+        mark = f" {cyan}{now_label}{reset}" if p == focus_date else ""
         line += f"  {dim}{bar}{reset}{mark}"
-        print(line)
-    print()
+        _safe_print(line, out)
+    _safe_print("", out)
