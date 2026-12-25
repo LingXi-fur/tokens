@@ -1570,3 +1570,306 @@ class QuotaBurnPaceTests(unittest.TestCase):
         for row in block["codex"]:
             self.assertNotIn("pace", row)
         self.assertNotIn("pace", block["claude"])
+
+
+class QuotaRecommendationTests(unittest.TestCase):
+    """Deterministic multi-subscription smart tool switcher tests."""
+
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _entry(source, used_percent, *, window="5h", status="current",
+               signal="official", status_level=None, projected=None, eta=None,
+               group=None):
+        pace = None
+        if any(value is not None for value in (status_level, projected, eta)):
+            pace = {
+                "status_level": status_level,
+                "projected_utilization_pct": projected,
+                "eta_to_limit_minutes": eta,
+            }
+        return {
+            "source": source,
+            "group": group,
+            "window": window,
+            "window_minutes": 300 if window == "5h" else 10080,
+            "used_percent": used_percent,
+            "resets_at": None,
+            "signal": signal,
+            "status": status,
+            "observed_at": NOW.isoformat(),
+            "reason": None,
+            "pace": pace,
+        }
+
+    def _base_report(self, entries):
+        return {
+            "generated_at": NOW.isoformat(),
+            "timezone": "Asia/Shanghai",
+            "sources": ["claude", "codex", "antigravity"],
+            "unsupported": [],
+            "codex": {"selected": False, "kind": "official", "snapshot_count": 0, "files": 0, "plans": []},
+            "claude": {"selected": False, "kind": "estimate", "samples": {"count": 0, "median": None, "min": None, "max": None}, "current": None, "events": [], "files": 0},
+            "antigravity": {"selected": False, "kind": "none", "available": False, "reason": "agy_cli_not_found", "windows": [], "observed_at": None, "cached": False},
+            "gemini": {"selected": False, "kind": "none", "available": False, "reason": "no_local_quota_signal", "windows": [], "events": []},
+            "opencode": {"selected": False, "kind": "none", "available": False, "reason": "provider_dependent_no_local_quota", "events": []},
+            "cline": {"selected": False, "kind": "none", "available": False, "reason": "no_local_quota_signal", "windows": [], "events": []},
+            "entries": entries,
+            "parsed_files": 0,
+        }
+
+    def test_fewer_than_two_comparable_tools_returns_none(self):
+        self.assertIsNone(quota.recommend_best_tool(None))
+        self.assertIsNone(quota.recommend_best_tool({}))
+        self.assertIsNone(quota.recommend_best_tool({"entries": "not-a-list"}))
+        self.assertIsNone(quota.recommend_best_tool({"entries": []}))
+        # Multiple windows from a single tool still count as 1 tool.
+        self.assertIsNone(quota.recommend_best_tool({"entries": [
+            self._entry("codex", 20.0, window="5h"),
+            self._entry("codex", 45.0, window="week"),
+        ]}))
+        # One real tool plus non-percentage tools (cline/gemini/opencode) returns None.
+        self.assertIsNone(quota.recommend_best_tool({"entries": [
+            self._entry("codex", 35.0, window="5h"),
+            self._entry("cline", None, signal="none", status="unavailable"),
+            self._entry("gemini", None, signal="none", status="unavailable"),
+            self._entry("opencode", None, signal="event", status="hit"),
+        ]}))
+
+    def test_bottleneck_window_prevents_low_weekly_window_from_misleading_rank(self):
+        report = self._base_report([
+            # Tool A (claude): 7d is low (20%), but 5h is 92% critical!
+            self._entry("claude", 20.0, window="week", status_level="ok", projected=40.0),
+            self._entry("claude", 92.0, window="5h", status_level="critical", projected=160.0, eta=18),
+            # Tool B (codex): 5h is 48% ok.
+            self._entry("codex", 48.0, window="5h", status_level="ok", projected=72.0),
+            # Tool C (antigravity): two warn windows at same 60%; lower ETA (35m) must win bottleneck.
+            self._entry("antigravity", 60.0, window="week", status_level="warn", projected=110.0, eta=180),
+            self._entry("antigravity", 60.0, window="5h", status_level="warn", projected=130.0, eta=35),
+        ])
+        rec = quota.recommend_best_tool(report)
+        self.assertIsNotNone(rec)
+        self.assertFalse(rec["all_healthy"])
+        self.assertFalse(rec["all_exhausted"])
+        self.assertEqual(["codex", "antigravity", "claude"], [r["source"] for r in rec["ranking"]])
+        self.assertEqual("codex", rec["recommended"]["source"])
+        self.assertEqual("Codex", rec["recommended"]["label"])
+        self.assertEqual("5h", rec["recommended"]["window"])
+        self.assertEqual(48.0, rec["recommended"]["used_percent"])
+        self.assertEqual(52.0, rec["recommended"]["headroom_pct"])
+        self.assertEqual("ok", rec["recommended"]["status_level"])
+
+        # Tightest tool is claude (5h 92% critical), not misled by 7d 20%.
+        self.assertEqual("claude", rec["avoid"]["source"])
+        self.assertEqual("5h", rec["avoid"]["window"])
+        self.assertEqual(92.0, rec["avoid"]["used_percent"])
+        self.assertEqual("critical", rec["avoid"]["status_level"])
+        self.assertEqual(18, rec["avoid"]["eta_to_limit_minutes"])
+
+        # Antigravity bottleneck picked the 35m ETA window.
+        agy_row = rec["ranking"][1]
+        self.assertEqual("5h", agy_row["window"])
+        self.assertEqual(35, agy_row["eta_to_limit_minutes"])
+        json.dumps(rec, allow_nan=False)
+
+    def test_deterministic_tie_breaking_uses_projected_then_source(self):
+        report = self._base_report([
+            self._entry("codex", 30.0, status_level="ok", projected=80.0),
+            self._entry("claude", 30.0, status_level="ok", projected=55.0),
+            self._entry("antigravity", 30.0, status_level="ok", projected=None),
+        ])
+        rec = quota.recommend_best_tool(report)
+        self.assertEqual(["claude", "codex", "antigravity"], [r["source"] for r in rec["ranking"]])
+
+        # Identical severity, used_percent, and projected break ties alphabetically by source.
+        tied = self._base_report([
+            self._entry("codex", 40.0, status_level="ok", projected=60.0),
+            self._entry("antigravity", 40.0, status_level="ok", projected=60.0),
+            self._entry("claude", 40.0, status_level="ok", projected=60.0),
+        ])
+        rec_tied = quota.recommend_best_tool(tied)
+        self.assertEqual(["antigravity", "claude", "codex"], [r["source"] for r in rec_tied["ranking"]])
+
+    def test_all_healthy_sets_avoid_none_and_renders_en_zh_cp1252(self):
+        report = self._base_report([
+            self._entry("claude", 42.0, status_level="ok", projected=68.0),
+            self._entry("antigravity", 29.0, status_level="ok", projected=58.0),
+        ])
+        rec = quota.recommend_best_tool(report)
+        self.assertTrue(rec["all_healthy"])
+        self.assertFalse(rec["all_exhausted"])
+        self.assertIsNone(rec["avoid"])
+        self.assertEqual("antigravity", rec["recommended"]["source"])
+        report["recommendation"] = rec
+
+        stdout_en = io.StringIO()
+        with mock.patch("sys.stdout", stdout_en):
+            quota.print_report(report, lang="en")
+        en_line = "Recommended now: Antigravity (29% used, most headroom)"
+        self.assertIn(en_line, stdout_en.getvalue())
+        en_line.encode("cp1252")
+
+        stdout_zh = io.StringIO()
+        with mock.patch("sys.stdout", stdout_zh):
+            quota.print_report(report, lang="zh")
+        self.assertIn("当前优先推荐：Antigravity（已用 29%，余量最充裕）", stdout_zh.getvalue())
+
+    def test_avoid_with_and_without_eta_renders_en_zh_cp1252(self):
+        report_eta = self._base_report([
+            self._entry("antigravity", 29.0, status_level="ok", projected=58.0),
+            self._entry("codex", 70.0, status_level="critical", projected=175.0, eta=51),
+        ])
+        report_eta["recommendation"] = quota.recommend_best_tool(report_eta)
+
+        stdout_en = io.StringIO()
+        with mock.patch("sys.stdout", stdout_en):
+            quota.print_report(report_eta, lang="en")
+        en_eta = "Recommended now: Antigravity (29% used) - pause Codex (70% used, est. full in 51m)"
+        self.assertIn(en_eta, stdout_en.getvalue())
+        en_eta.encode("cp1252")
+
+        stdout_zh = io.StringIO()
+        with mock.patch("sys.stdout", stdout_zh):
+            quota.print_report(report_eta, lang="zh")
+        self.assertIn("当前优先推荐：Antigravity（已用 29%）— 建议暂避 Codex（已用 70%，预计 51 分钟后触顶）", stdout_zh.getvalue())
+
+        # Without ETA (e.g. warn based on used >= 75% or exhausted at 100%).
+        report_no_eta = self._base_report([
+            self._entry("claude", 22.0, status_level="ok", projected=40.0),
+            self._entry("codex", 82.0, status_level="warn", projected=95.0, eta=None),
+        ])
+        report_no_eta["recommendation"] = quota.recommend_best_tool(report_no_eta)
+        stdout_en2 = io.StringIO()
+        with mock.patch("sys.stdout", stdout_en2):
+            quota.print_report(report_no_eta, lang="en")
+        en_no_eta = "Recommended now: Claude Code (22% used) - pause Codex (82% used)"
+        self.assertIn(en_no_eta, stdout_en2.getvalue())
+        en_no_eta.encode("cp1252")
+
+        stdout_zh2 = io.StringIO()
+        with mock.patch("sys.stdout", stdout_zh2):
+            quota.print_report(report_no_eta, lang="zh")
+        self.assertIn("当前优先推荐：Claude Code（已用 22%）— 建议暂避 Codex（已用 82%）", stdout_zh2.getvalue())
+
+    def test_all_exhausted_renders_wait_message_and_sets_recommended_none(self):
+        report = self._base_report([
+            self._entry("claude", 100.0, status_level="exhausted"),
+            self._entry("codex", 105.0, status_level="exhausted"),
+            self._entry("antigravity", 95.0, status="hit"),
+        ])
+        rec = quota.recommend_best_tool(report)
+        self.assertTrue(rec["all_exhausted"])
+        self.assertFalse(rec["all_healthy"])
+        self.assertIsNone(rec["recommended"])
+        self.assertIsNotNone(rec["avoid"])
+        self.assertEqual(0.0, rec["avoid"]["headroom_pct"])
+        self.assertEqual("exhausted", rec["ranking"][0]["status_level"])
+        report["recommendation"] = rec
+
+        stdout_en = io.StringIO()
+        with mock.patch("sys.stdout", stdout_en):
+            quota.print_report(report, lang="en")
+        en_line = "All tracked subscriptions are at 100% - wait for next reset"
+        self.assertIn(en_line, stdout_en.getvalue())
+        en_line.encode("cp1252")
+
+        stdout_zh = io.StringIO()
+        with mock.patch("sys.stdout", stdout_zh):
+            quota.print_report(report, lang="zh")
+        self.assertIn("所有已监测订阅均已触顶（100%）— 请等待下一窗口重置", stdout_zh.getvalue())
+
+    def test_expired_and_invalid_numeric_guards_and_strict_json(self):
+        entries = [
+            # Expired windows must be ignored completely.
+            self._entry("claude", 99.0, window="5h", status="expired"),
+            self._entry("claude", 25.0, window="week", status="current"),
+            # Invalid used_percent values must be skipped.
+            self._entry("bad_bool", True),
+            self._entry("bad_neg", -1.0),
+            self._entry("bad_nan", float("nan")),
+            self._entry("bad_inf", float("inf")),
+            self._entry("bad_str", "50"),
+            self._entry("bad_none_sig", 10.0, signal="none"),
+            self._entry("only_expired", 80.0, status="expired"),
+            # Valid second tool with malformed pace values (must be sanitized to None).
+            {
+                "source": "codex",
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 60.0,
+                "signal": "official",
+                "status": "current",
+                "pace": {
+                    "status_level": "warn",
+                    "projected_utilization_pct": float("nan"),
+                    "eta_to_limit_minutes": True,
+                },
+            },
+        ]
+        rec = quota.recommend_best_tool(self._base_report(entries))
+        self.assertIsNotNone(rec)
+        self.assertEqual(["claude", "codex"], [r["source"] for r in rec["ranking"]])
+        self.assertEqual("week", rec["recommended"]["window"])
+        self.assertEqual(25.0, rec["recommended"]["used_percent"])
+        self.assertIsNone(rec["avoid"]["projected_utilization_pct"])
+        self.assertIsNone(rec["avoid"]["eta_to_limit_minutes"])
+        raw = json.dumps(rec, allow_nan=False)
+        self.assertNotIn("NaN", raw)
+        self.assertNotIn("Infinity", raw)
+
+        # If all remaining non-expired entries leave only 1 tool -> None.
+        self.assertIsNone(quota.recommend_best_tool(self._base_report([
+            self._entry("claude", 99.0, status="expired"),
+            self._entry("codex", 50.0, status="current"),
+        ])))
+
+    def test_summarize_sources_and_dashboard_snapshot_isolation(self):
+        from tokens_cli import live_snapshot
+
+        # Single / no-signal sources omit "recommendation".
+        empty_scan = {"claude_events": [], "codex_snapshots": [], "opencode_events": [],
+                      "antigravity": None, "claude_files": 0, "codex_files": 0, "parsed_files": 0}
+        cline_only = quota.summarize_sources(["cline"], empty_scan, [], NOW)
+        self.assertNotIn("recommendation", cline_only)
+        one_tool_scan = {
+            **empty_scan,
+            "codex_snapshots": [snapshot(NOW, 45.0, minutes=300, resets=NOW + timedelta(hours=3))],
+            "codex_files": 1,
+        }
+        one_tool = quota.summarize_sources(["codex", "cline"], one_tool_scan, [], NOW)
+        self.assertNotIn("recommendation", one_tool)
+
+        # Two real tools attach "recommendation" to summarize_sources, but never to dashboard_snapshot.
+        two_tool_scan = {
+            **empty_scan,
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 29.0,
+                        "resets_at": (NOW + timedelta(hours=2, minutes=30)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW - timedelta(minutes=10), 62.0, minutes=300, resets=NOW + timedelta(hours=3)),
+                snapshot(NOW, 70.0, minutes=300, resets=NOW + timedelta(hours=3)),
+            ],
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        full_report = quota.summarize_sources(["claude", "codex", "cline"], two_tool_scan, [], NOW)
+        self.assertIn("recommendation", full_report)
+        self.assertEqual("claude", full_report["recommendation"]["recommended"]["source"])
+        self.assertEqual("codex", full_report["recommendation"]["avoid"]["source"])
+        self.assertEqual(51, full_report["recommendation"]["avoid"]["eta_to_limit_minutes"])
+        json.dumps(full_report, allow_nan=False)
+
+        block = quota.dashboard_snapshot({"claude", "codex", "cline"}, two_tool_scan, [], NOW)
+        self.assertIsNotNone(block)
+        self.assertNotIn("recommendation", block)
+        live_snapshot._quota_shape(block, ["claude", "codex", "cline"], {"name": "Asia/Shanghai"})
