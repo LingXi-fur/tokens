@@ -689,7 +689,9 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         empty_jsonl.write_bytes(b"")
         self.assertEqual(([], 0), qwen_usage.parse_state(str(empty_jsonl)))
 
-        # Huge integer (>4300 digits) in session JSON raises CorruptSourceFile cleanly.
+        # Huge integer (>4300 digits) in session JSON raises CorruptSourceFile cleanly
+        # on Python builds with int_max_str_digits (3.9.14+), and is handled safely on
+        # older Python 3.9 builds.
         huge_json = self.tmp_dir / "hash" / "chats" / "session-huge.json"
         huge_json.write_text(
             '{"messages":[{"type":"gemini","timestamp":"2026-12-20T12:00:00Z","tokens":{"input":'
@@ -697,8 +699,14 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
             + ',"output":1,"cached":0,"thoughts":0,"tool":0,"total":1}}]}',
             encoding="utf-8",
         )
-        with self.assertRaises(readers.CorruptSourceFile):
+        if hasattr(sys, "get_int_max_str_digits"):
+            with self.assertRaises(readers.CorruptSourceFile):
+                qwen_usage.parse_state(str(huge_json))
+        else:
             qwen_usage.parse_state(str(huge_json))
+            with mock.patch("tokens_cli.qwen_usage.json.loads", side_effect=ValueError("int_max_str_digits")):
+                with self.assertRaises(readers.CorruptSourceFile):
+                    qwen_usage.parse_state(str(huge_json))
 
         # Truncated UTF-8 bytes inside session JSON message body do not drop valid records.
         utf8_json = self.tmp_dir / "hash" / "chats" / "session-utf8.json"

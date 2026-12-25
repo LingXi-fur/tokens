@@ -517,7 +517,7 @@ class ClineDiscoveryTests(unittest.TestCase):
                 self.assertEqual(sorted([13, 26, 39, 52]), sorted(r["total"] for r in records))
 
     def test_get_roots_unpatched_includes_extra_ai_ides_and_handles_separator_override(self):
-        with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": ":::"}, clear=False):
+        with mock.patch.dict(os.environ, {"TOKENS_CLINE_DIR": os.pathsep * 3}, clear=False):
             roots = cline_usage._get_roots()
         self.assertGreaterEqual(len(roots), len(cline_usage._DEFAULT_CONFIG_CLINE_DIRS))
         if config.CLINE_DIRS is cline_usage._DEFAULT_CONFIG_CLINE_DIRS:
@@ -805,13 +805,22 @@ class ClineParseAndPrivacyTests(unittest.TestCase):
         with self.assertRaises(readers.CorruptSourceFile):
             cline_usage.parse_state(str(empty_ui))
 
-        # Huge integer literal (>4300 digits) in outer JSON raises CorruptSourceFile.
+        # Huge integer literal (>4300 digits) in outer JSON raises CorruptSourceFile
+        # on Python builds with int_max_str_digits (3.9.14+), and is tolerated cleanly
+        # without OverflowError on older Python 3.9 builds.
         huge_dir = self.tasks_dir / "task-huge-outer"
         huge_dir.mkdir(parents=True, exist_ok=True)
         huge_ui = huge_dir / "ui_messages.json"
         huge_ui.write_text('[{"ts":' + ("9" * 4500) + ',"type":"say","say":"api_req_started","text":"{}"}]', encoding="utf-8")
-        with self.assertRaises(readers.CorruptSourceFile):
-            cline_usage.parse_state(str(huge_ui))
+        if hasattr(sys, "get_int_max_str_digits"):
+            with self.assertRaises(readers.CorruptSourceFile):
+                cline_usage.parse_state(str(huge_ui))
+        else:
+            recs, _ = cline_usage.parse_state(str(huge_ui))
+            self.assertEqual([], recs)
+            with mock.patch("tokens_cli.cline_usage.json.loads", side_effect=ValueError("int_max_str_digits")):
+                with self.assertRaises(readers.CorruptSourceFile):
+                    cline_usage.parse_state(str(huge_ui))
 
         # Truncated UTF-8 inside ignored text body, NaN/Infinity/bool/float/huge token,
         # huge int ts (10**400), and huge inner int (>4300 digits) are handled gracefully.
