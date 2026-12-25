@@ -1913,7 +1913,7 @@ class BudgetForecastTests(_TempCacheMixin, unittest.TestCase):
             self._rec("2026-12-12", 20),
         ]
         with (
-            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], False)),
+            mock.patch("tokens_cli.mcp_server._resolve_sources", return_value=["claude"]),
             mock.patch("tokens_cli.readers.read_all", return_value=recs),
         ):
             mcp_payload = mcp_server._tool_budget_status({"timezone": "UTC"}, now=now_dt)
