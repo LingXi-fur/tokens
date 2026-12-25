@@ -244,14 +244,28 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
             return f"{scaled:.1e}{ulabel}"
         return (f"{scaled:.1f}" if scaled < 10 else str(round(scaled))) + ulabel
 
+    label_rows = [(l, v) for l, v in bars]
+    formatted_labels = [_fmt_label(l, mode, label_rows) for l, _ in bars]
+    max_label_len = max((len(lab) for lab in formatted_labels), default=0)
+
     n = len(bars)
     pad_l, pad_t, pad_r = 62, 18, 20
     plot_w = max(1.0, w - pad_l - pad_r)
     step = plot_w / n
     # 每根柱都标日期：少→横排，中→斜(-45)，密→竖(-90)，永不抽稀
     ang = 0 if n <= 10 else (-45 if step >= 26 else -90)
-    pad_b = 42 if ang == 0 else (58 if ang == -45 else 52)
-    plot_h = max(1.0, h_svg - pad_b - pad_t)
+    base_pad_b = 42
+    plot_h = max(1.0, h_svg - base_pad_b - pad_t)
+    if ang == 0:
+        pad_b = base_pad_b
+    elif ang == -45:
+        est_len = min(max_label_len, 18)
+        pad_b = max(64, min(116, int(round(12 + est_len * 7.2 * 0.71 + 16))))
+        h_svg = int(round(pad_t + plot_h + pad_b))
+    else:
+        est_len = min(max_label_len, 18)
+        pad_b = max(56, min(120, int(round(10 + est_len * 7.2 + 10))))
+        h_svg = int(round(pad_t + plot_h + pad_b))
     bw = max(2.0, min(44.0, step * 0.62))
 
     parts = [
@@ -281,8 +295,7 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         f'x2="{w - pad_r}" y2="{pad_t + plot_h:.1f}" />'
     )
 
-    label_rows = [(l, v) for l, v in bars]
-    for i, (label, v) in enumerate(bars):
+    for i, ((label, v), lab) in enumerate(zip(bars, formatted_labels)):
         x = pad_l + step * i + (step - bw) / 2
         bh = _safe_ratio(v, vmax) * plot_h
         y = pad_t + plot_h - bh
@@ -290,18 +303,17 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
             f'<rect class="bar" x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" '
             f'height="{bh:.1f}" rx="4"><title>{_esc(label)}: {_fmt(v)}</title></rect>'
         )
-        lab = _fmt_label(label, mode, label_rows)
         lx = pad_l + step * i + step / 2
         if ang == 0:
             ly = h_svg - pad_b + 19
             anchor = "middle"
             tr = ""
         elif ang == -45:
-            ly = h_svg - pad_b + 31
+            ly = h_svg - pad_b + 12
             anchor = "end"
             tr = f' transform="rotate(-45 {lx:.1f} {ly:.1f})"'
         else:
-            ly = h_svg - 8
+            ly = h_svg - 10
             anchor = "start"
             tr = f' transform="rotate(-90 {lx:.1f} {ly:.1f})"'
         parts.append(

@@ -1039,6 +1039,62 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
         )
         self.assertNotRegex(pie_svg, r"(?i)\b(nan|inf|infinity)\b")
 
+    def test_rotated_bar_labels_fit_inside_svg_viewbox(self):
+        cases = (
+            (
+                "month",
+                [(f"2025-{m:02d}-01", m * 1000) for m in range(7, 13)]
+                + [(f"2026-{m:02d}-01", m * 1200) for m in range(1, 7)],
+                -45,
+                7,
+            ),
+            (
+                "week",
+                [(f"2025-11-{d:02d}", d * 100) for d in (3, 10, 17, 24)]
+                + [(f"2025-12-{d:02d}", d * 120) for d in (1, 8, 15, 22, 29)]
+                + [(f"2026-01-{d:02d}", d * 140) for d in (5, 12, 19, 26)]
+                + [(f"2026-02-{d:02d}", d * 160) for d in (2, 9, 16, 23)]
+                + [("2026-03-02", 5000)],
+                -45,
+                10,
+            ),
+            (
+                "day",
+                [(f"2026-06-{d:02d}", d * 50) for d in range(1, 31)]
+                + [("2026-07-01", 2000), ("2026-07-02", 2100)],
+                -90,
+                5,
+            ),
+        )
+        for mode, rows, expected_ang, expected_len in cases:
+            with self.subTest(mode=mode, n=len(rows)):
+                svg = report_html._svg_bar_chart(rows, mode, width=820, height=300)
+                vb_match = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg)
+                self.assertIsNotNone(vb_match)
+                svg_h = int(vb_match.group(2))
+                axis_match = re.search(r'<line class="axis"[^>]*y1="([0-9.]+)"', svg)
+                self.assertIsNotNone(axis_match)
+                axis_y = float(axis_match.group(1))
+                # Plot area height stays uncompressed (pad_t=18 + plot_h=240 = 258).
+                self.assertAlmostEqual(258.0, axis_y, places=1)
+                labels = re.findall(
+                    r'<text x="([0-9.]+)" y="([0-9.]+)" text-anchor="[^"]+" '
+                    r'class="xlabel" transform="rotate\((-?\d+) [^"]+\)">([^<]+)</text>',
+                    svg,
+                )
+                self.assertEqual(len(rows), len(labels))
+                for _lx, ly_s, ang_s, text in labels:
+                    ly = float(ly_s)
+                    self.assertEqual(expected_ang, int(ang_s))
+                    self.assertEqual(expected_len, len(text))
+                    if expected_ang == -45:
+                        self.assertAlmostEqual(axis_y + 12.0, ly, places=1)
+                        projected_drop = len(text) * 7.2 * 0.71
+                        self.assertGreaterEqual(svg_h - ly, projected_drop + 12.0)
+                    else:
+                        self.assertAlmostEqual(svg_h - 10.0, ly, places=1)
+                        self.assertGreaterEqual(ly - axis_y, len(text) * 6.5)
+
 
 if __name__ == "__main__":
     unittest.main()
