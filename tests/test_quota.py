@@ -1316,3 +1316,257 @@ class GeminiAndUnifiedQuotaTests(unittest.TestCase):
             text = stdout.getvalue()
             for token in expected_tokens:
                 self.assertIn(token, text)
+
+
+class QuotaBurnPaceTests(unittest.TestCase):
+    """Deterministic pace, projection, ETA, cp1252, and backward-compat tests."""
+
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_five_hour_warn_critical_and_ok_pace(self):
+        window_seconds = 5 * 3600
+
+        # 2h elapsed (40%), 56% used -> pace 1.4x, projected 140%, ETA 94m -> warn.
+        resets_2h = NOW + timedelta(hours=3)
+        warn = quota.compute_window_pace(56.0, resets_2h, window_seconds, NOW)
+        self.assertIsNotNone(warn)
+        self.assertEqual(40.0, warn["elapsed_pct"])
+        self.assertEqual(1.4, warn["pace_ratio"])
+        self.assertEqual(140.0, warn["projected_utilization_pct"])
+        self.assertEqual(94, warn["eta_to_limit_minutes"])
+        self.assertEqual("warn", warn["status_level"])
+
+        # 2h elapsed (40%), 70% used -> pace 1.75x, projected 175%, ETA 51m -> critical.
+        crit = quota.compute_window_pace(70.0, resets_2h, window_seconds, NOW)
+        self.assertEqual(1.75, crit["pace_ratio"])
+        self.assertEqual(175.0, crit["projected_utilization_pct"])
+        self.assertEqual(51, crit["eta_to_limit_minutes"])
+        self.assertEqual("critical", crit["status_level"])
+
+        # 2.5h elapsed (50%), 29% used -> pace 0.58x, projected 58%, no ETA -> ok.
+        resets_2h30 = NOW + timedelta(hours=2, minutes=30)
+        ok = quota.compute_window_pace(29.0, resets_2h30, window_seconds, NOW)
+        self.assertEqual(50.0, ok["elapsed_pct"])
+        self.assertEqual(0.58, ok["pace_ratio"])
+        self.assertEqual(58.0, ok["projected_utilization_pct"])
+        self.assertIsNone(ok["eta_to_limit_minutes"])
+        self.assertEqual("ok", ok["status_level"])
+
+        # 4h elapsed (80%), 76% used -> projected 95% (<100), but used >= 75 -> warn.
+        resets_1h = NOW + timedelta(hours=1)
+        high_used = quota.compute_window_pace(76.0, resets_1h, window_seconds, NOW)
+        self.assertIsNone(high_used["eta_to_limit_minutes"])
+        self.assertEqual("warn", high_used["status_level"])
+
+        # 4.5h elapsed (90%), 91% used -> used >= 90 -> critical even with ETA > 0.
+        resets_30m = NOW + timedelta(minutes=30)
+        very_high = quota.compute_window_pace(91.0, resets_30m, window_seconds, NOW)
+        self.assertEqual("critical", very_high["status_level"])
+
+        # Exact 1.0x pace at 50% elapsed -> projected 100.0%, warn.
+        exact = quota.compute_window_pace(50.0, resets_2h30, window_seconds, NOW)
+        self.assertEqual(1.0, exact["pace_ratio"])
+        self.assertEqual(100.0, exact["projected_utilization_pct"])
+        self.assertEqual("warn", exact["status_level"])
+
+    def test_seven_day_window_pace_and_eta_formatting(self):
+        window_seconds = 7 * 86400
+        # 2d elapsed, 5d remaining, 50% used -> pace 1.75x, ETA = 2d (2880m).
+        resets = NOW + timedelta(days=5)
+        pace = quota.compute_window_pace(50.0, resets, window_seconds, NOW)
+        self.assertIsNotNone(pace)
+        self.assertAlmostEqual(28.6, pace["elapsed_pct"], places=1)
+        self.assertEqual(1.75, pace["pace_ratio"])
+        self.assertEqual(175.0, pace["projected_utilization_pct"])
+        self.assertEqual(2880, pace["eta_to_limit_minutes"])
+        self.assertEqual("warn", pace["status_level"])
+
+        en_hint = quota._pace_hint(pace, quota._TEXT["en"], "en")
+        zh_hint = quota._pace_hint(pace, quota._TEXT["zh"], "zh")
+        self.assertEqual("pace 1.75x \u00b7 est. full in 2d", en_hint)
+        self.assertEqual("节奏 1.75x \u00b7 预计 2 天后触顶", zh_hint)
+        en_hint.encode("cp1252")
+
+    def test_early_window_below_five_percent_suppresses_noise(self):
+        window_seconds = 5 * 3600
+        # 4m elapsed (1.3% < 5%), 15% used -> suppress pace_ratio/projected/ETA.
+        resets = NOW + timedelta(seconds=window_seconds - 4 * 60)
+        pace = quota.compute_window_pace(15.0, resets, window_seconds, NOW)
+        self.assertIsNotNone(pace)
+        self.assertEqual(1.3, pace["elapsed_pct"])
+        self.assertIsNone(pace["pace_ratio"])
+        self.assertIsNone(pace["projected_utilization_pct"])
+        self.assertIsNone(pace["eta_to_limit_minutes"])
+        self.assertEqual("ok", pace["status_level"])
+        self.assertEqual("", quota._pace_hint(pace, quota._TEXT["en"], "en"))
+        self.assertEqual("", quota._pace_hint(pace, quota._TEXT["zh"], "zh"))
+
+        # High usage right after reset still reports critical / warn status_level.
+        crit_early = quota.compute_window_pace(92.0, resets, window_seconds, NOW)
+        self.assertIsNone(crit_early["pace_ratio"])
+        self.assertEqual("critical", crit_early["status_level"])
+
+        # Clock skew: resets_at further than window_seconds away clamps elapsed_pct to 0.0.
+        skew = quota.compute_window_pace(10.0, NOW + timedelta(hours=6), window_seconds, NOW)
+        self.assertEqual(0.0, skew["elapsed_pct"])
+        self.assertIsNone(skew["pace_ratio"])
+        self.assertIsNone(skew["projected_utilization_pct"])
+        self.assertIsNone(skew["eta_to_limit_minutes"])
+
+    def test_exhausted_and_zero_utilization_boundaries(self):
+        window_seconds = 5 * 3600
+        # 5% elapsed, 100% used -> projected capped at 999.9 (finite), exhausted, no ETA.
+        resets_5pct = NOW + timedelta(seconds=window_seconds * 0.95)
+        exh = quota.compute_window_pace(100.0, resets_5pct, window_seconds, NOW)
+        self.assertEqual("exhausted", exh["status_level"])
+        self.assertIsNone(exh["eta_to_limit_minutes"])
+        self.assertEqual(999.9, exh["projected_utilization_pct"])
+        self.assertEqual("", quota._pace_hint(exh, quota._TEXT["en"], "en"))
+
+        # Over-100% utilization also yields exhausted and no ETA.
+        over = quota.compute_window_pace(108.5, NOW + timedelta(hours=2), window_seconds, NOW)
+        self.assertEqual("exhausted", over["status_level"])
+        self.assertIsNone(over["eta_to_limit_minutes"])
+
+        # 0% used at 50% elapsed -> pace_ratio None, projected 0.0, ok headroom.
+        zero = quota.compute_window_pace(0.0, NOW + timedelta(hours=2, minutes=30), window_seconds, NOW)
+        self.assertIsNone(zero["pace_ratio"])
+        self.assertEqual(0.0, zero["projected_utilization_pct"])
+        self.assertIsNone(zero["eta_to_limit_minutes"])
+        self.assertEqual("ok", zero["status_level"])
+        self.assertEqual("on pace \u00b7 ~100% headroom", quota._pace_hint(zero, quota._TEXT["en"], "en"))
+
+        # JSON output never contains NaN or Infinity.
+        serialized = json.dumps([exh, over, zero], allow_nan=False)
+        self.assertNotIn("NaN", serialized)
+        self.assertNotIn("Infinity", serialized)
+
+    def test_missing_invalid_and_past_reset_return_none(self):
+        resets = NOW + timedelta(hours=2)
+        window_seconds = 5 * 3600
+        bad_cases = [
+            (None, resets, window_seconds, NOW),
+            (-5.0, resets, window_seconds, NOW),
+            (True, resets, window_seconds, NOW),
+            (float("nan"), resets, window_seconds, NOW),
+            (float("inf"), resets, window_seconds, NOW),
+            (40.0, None, window_seconds, NOW),
+            (40.0, "not-a-timestamp", window_seconds, NOW),
+            (40.0, NOW, window_seconds, NOW),
+            (40.0, NOW - timedelta(seconds=1), window_seconds, NOW),
+            (40.0, resets, None, NOW),
+            (40.0, resets, 0, NOW),
+            (40.0, resets, -3600, NOW),
+            (40.0, resets, True, NOW),
+            (40.0, resets, window_seconds, None),
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                self.assertIsNone(quota.compute_window_pace(*args))
+
+        # ISO string with Z suffix and epoch now are both accepted.
+        resets_utc = datetime(2026, 11, 10, 13, 0, tzinfo=ZoneInfo("UTC"))
+        iso_res = quota.compute_window_pace(
+            56.0, resets_utc.isoformat().replace("+00:00", "Z"), window_seconds, NOW.timestamp()
+        )
+        self.assertIsNotNone(iso_res)
+        self.assertEqual(40.0, iso_res["elapsed_pct"])
+        self.assertEqual(1.4, iso_res["pace_ratio"])
+
+    def test_report_entries_text_cp1252_and_dashboard_snapshot_compatibility(self):
+        from tokens_cli import live_snapshot
+
+        scan = {
+            "claude_events": [],
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 56.0,
+                        "resets_at": (NOW + timedelta(hours=3)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                    "seven_day": {
+                        "used_percentage": 20.0,
+                        "resets_at": (NOW + timedelta(days=3, hours=12)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW - timedelta(minutes=10), 62.0, minutes=300, resets=NOW + timedelta(hours=3)),
+                snapshot(NOW, 70.0, minutes=300, resets=NOW + timedelta(hours=3)),
+            ],
+            "opencode_events": [],
+            "antigravity": {
+                "kind": "official",
+                "available": True,
+                "reason": None,
+                "observed_at": NOW.isoformat(),
+                "cached": False,
+                "windows": [
+                    {
+                        "group": "Gemini",
+                        "window": "5h",
+                        "window_minutes": 300,
+                        "status": "current",
+                        "used_percent": 29.0,
+                        "resets_at": (NOW + timedelta(hours=2, minutes=30)).isoformat(),
+                        "observed_at": NOW.isoformat(),
+                        "signal": "official",
+                    },
+                    {
+                        "group": "Unknown",
+                        "window": None,
+                        "window_minutes": None,
+                        "status": "current",
+                        "used_percent": 40.0,
+                        "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                        "observed_at": NOW.isoformat(),
+                        "signal": "official",
+                    },
+                ],
+            },
+            "claude_files": 0,
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        report = quota.summarize_sources(["claude", "codex", "antigravity"], scan, [], NOW)
+        # Strict JSON without NaN/Infinity.
+        raw_json = json.dumps(report, allow_nan=False)
+        parsed = json.loads(raw_json)
+        self.assertEqual(1.4, parsed["claude"]["windows"][0]["pace"]["pace_ratio"])
+        self.assertEqual(94, parsed["claude"]["windows"][0]["pace"]["eta_to_limit_minutes"])
+        self.assertEqual("critical", parsed["codex"]["plans"][0]["limits"][0]["windows"][0]["pace"]["status_level"])
+        self.assertEqual(0.58, parsed["antigravity"]["windows"][0]["pace"]["pace_ratio"])
+        self.assertIsNone(parsed["antigravity"]["windows"][1]["pace"])
+        self.assertIsNotNone(parsed["entries"][0]["pace"])
+
+        # EN and ZH output render pace hints cleanly and EN hints are cp1252-safe.
+        for lang, expected in (
+            ("en", ("pace 1.4x \u00b7 est. full in 1h 34m", "pace 1.75x \u00b7 est. full in 51m",
+                    "on pace \u00b7 ~42% headroom", "on pace \u00b7 ~60% headroom")),
+            ("zh", ("节奏 1.4x \u00b7 预计 1 小时 34 分钟后触顶", "节奏 1.75x \u00b7 预计 51 分钟后触顶",
+                    "节奏平稳 \u00b7 预计余量 42%", "节奏平稳 \u00b7 预计余量 60%")),
+        ):
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                quota.print_report(report, lang=lang)
+            text = stdout.getvalue()
+            for token in expected:
+                self.assertIn(token, text)
+                if lang == "en":
+                    token.encode("cp1252")
+
+        # dashboard_snapshot strips incremental pace keys so live_snapshot whitelist passes.
+        block = quota.dashboard_snapshot({"claude", "codex", "antigravity"}, scan, [], NOW)
+        self.assertIsNotNone(block)
+        live_snapshot._quota_shape(block, ["claude", "codex", "antigravity"], {"name": "Asia/Shanghai"})
+        for entry in block["entries"]:
+            self.assertNotIn("pace", entry)
+        for row in block["codex"]:
+            self.assertNotIn("pace", row)
+        self.assertNotIn("pace", block["claude"])

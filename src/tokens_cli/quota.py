@@ -18,6 +18,8 @@ Signal priority by tool (local-first; tokens itself never sends network requests
 Only timestamps, quota metadata, provider/group labels, model names, and token
 totals leave the scanners; message bodies, paths, and session IDs are never read.
 """
+from __future__ import annotations
+
 import json
 import math
 import os
@@ -46,6 +48,7 @@ RECENT_EVENTS = 5
 CACHE_SCHEMA = 2
 
 CLAUDE_OFFICIAL_WINDOWS = quota_official.CLAUDE_OFFICIAL_WINDOWS
+compute_window_pace = quota_official.compute_window_pace
 
 DISABLE_CLI_ENV = "TOKENS_QUOTA_DISABLE_CLI"
 ANTIGRAVITY_CLI_TIMEOUT = 3.0
@@ -864,6 +867,17 @@ def _velocity(rows, latest, now_ts):
     }
 
 
+def _window_pace(used_percent, resets_at, window_minutes, status, now_ts):
+    if status == "expired" or used_percent is None or resets_at is None:
+        return None
+    if (isinstance(window_minutes, bool)
+            or not isinstance(window_minutes, (int, float))
+            or window_minutes <= 0):
+        return None
+    return quota_official.compute_window_pace(
+        used_percent, resets_at, window_minutes * 60, now_ts)
+
+
 def _codex_projection(used, resets_at, velocity, now_ts):
     if used is None:
         return {"status": "expired", "projected_at": None}
@@ -927,10 +941,11 @@ def summarize_codex(snapshots, now):
             used = None if expired else float(latest["used_percent"])
             velocity = None if expired else _velocity(rows, latest, now_ts)
             projection = _codex_projection(used, resets_at, velocity, now_ts)
+            status = "expired" if expired else "current"
             windows.append({
                 "window_minutes": minutes,
                 "window": window_label(minutes),
-                "status": "expired" if expired else "current",
+                "status": status,
                 "used_percent": used,
                 "resets_at": _iso(resets_at),
                 "observed_at": _iso(latest["observed_at"]),
@@ -939,6 +954,7 @@ def summarize_codex(snapshots, now):
                     "status": projection["status"],
                     "projected_at": _iso(projection["projected_at"]),
                 },
+                "pace": _window_pace(used, resets_at, minutes, status, now_ts),
             })
         plans.setdefault(plan_type, []).append({
             "limit_id": limit_id,
@@ -1150,6 +1166,10 @@ def _claude_current(direct, capacity, events, now_ts, basis):
     elif velocity <= 0:
         projection = {"status": "flat", "projected_at": None}
 
+    pace = (
+        None if has_hit
+        else _window_pace(percent, end, SHORT_WINDOW_MINUTES, "current", now_ts)
+    )
     return {
         "start": _iso(start),
         "end": _iso(end),
@@ -1163,6 +1183,7 @@ def _claude_current(direct, capacity, events, now_ts, basis):
             "status": projection["status"],
             "projected_at": _iso(projection["projected_at"]),
         },
+        "pace": pace,
     }
 
 
@@ -1258,9 +1279,15 @@ def summarize_cline():
 
 # ---------- unified entries ----------
 
+_DASHBOARD_ENTRY_KEYS = (
+    "source", "group", "window", "window_minutes", "used_percent", "resets_at",
+    "signal", "status", "observed_at", "reason",
+)
+
+
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
-           status="unavailable", observed_at=None, reason=None):
+           status="unavailable", observed_at=None, reason=None, pace=None):
     return {
         "source": source,
         "group": group,
@@ -1272,6 +1299,7 @@ def _entry(source, *, group=None, window=None, window_minutes=None,
         "status": status,
         "observed_at": observed_at,
         "reason": reason,
+        "pace": pace,
     }
 
 
@@ -1289,6 +1317,12 @@ def build_entries(report, now):
             claude = report.get("claude") or {}
             if claude.get("kind") == "official" and claude.get("windows"):
                 for win in claude["windows"]:
+                    win_status = win.get("status") or "current"
+                    pace = win.get("pace")
+                    if pace is None and win_status != "expired":
+                        pace = _window_pace(
+                            win.get("used_percent"), win.get("resets_at"),
+                            win.get("window_minutes"), win_status, now_ts)
                     entries.append(_entry(
                         "claude",
                         window=win.get("window"),
@@ -1296,12 +1330,19 @@ def build_entries(report, now):
                         used_percent=win.get("used_percent"),
                         resets_at=win.get("resets_at"),
                         signal="official",
-                        status=win.get("status") or "current",
+                        status=win_status,
                         observed_at=win.get("observed_at"),
                         reason=win.get("expired_reason"),
+                        pace=pace,
                     ))
             elif claude.get("current"):
                 cur = claude["current"]
+                cur_status = "hit" if cur.get("has_hit") else "current"
+                pace = cur.get("pace")
+                if pace is None and not cur.get("has_hit"):
+                    pace = _window_pace(
+                        cur.get("estimated_percent"), cur.get("end"),
+                        SHORT_WINDOW_MINUTES, cur_status, now_ts)
                 entries.append(_entry(
                     "claude",
                     window="5h",
@@ -1309,9 +1350,10 @@ def build_entries(report, now):
                     used_percent=cur.get("estimated_percent"),
                     resets_at=cur.get("end"),
                     signal="estimate",
-                    status="hit" if cur.get("has_hit") else "current",
+                    status=cur_status,
                     observed_at=report.get("generated_at"),
                     reason=(claude.get("samples") or {}).get("basis"),
+                    pace=pace,
                 ))
             elif claude.get("events"):
                 latest = claude["events"][0]
@@ -1356,6 +1398,12 @@ def build_entries(report, now):
                         group = limit_label
                     for win in limit.get("windows") or ():
                         added = True
+                        win_status = win.get("status") or "current"
+                        pace = win.get("pace")
+                        if pace is None and win_status != "expired":
+                            pace = _window_pace(
+                                win.get("used_percent"), win.get("resets_at"),
+                                win.get("window_minutes"), win_status, now_ts)
                         entries.append(_entry(
                             "codex",
                             group=group,
@@ -1364,8 +1412,9 @@ def build_entries(report, now):
                             used_percent=win.get("used_percent"),
                             resets_at=win.get("resets_at"),
                             signal="official",
-                            status=win.get("status") or "current",
+                            status=win_status,
                             observed_at=win.get("observed_at"),
+                            pace=pace,
                         ))
             if not added:
                 entries.append(_entry(
@@ -1380,6 +1429,12 @@ def build_entries(report, now):
             windows = agy.get("windows") or []
             if agy.get("kind") == "official" and windows:
                 for win in windows:
+                    win_status = win.get("status") or "current"
+                    pace = win.get("pace")
+                    if pace is None and win_status != "expired":
+                        pace = _window_pace(
+                            win.get("used_percent"), win.get("resets_at"),
+                            win.get("window_minutes"), win_status, now_ts)
                     entries.append(_entry(
                         "antigravity",
                         group=win.get("group"),
@@ -1388,8 +1443,9 @@ def build_entries(report, now):
                         used_percent=win.get("used_percent"),
                         resets_at=win.get("resets_at"),
                         signal="official",
-                        status=win.get("status") or "current",
+                        status=win_status,
                         observed_at=win.get("observed_at") or agy.get("observed_at"),
+                        pace=pace,
                     ))
             else:
                 entries.append(_entry(
@@ -1491,16 +1547,36 @@ def summarize_sources(sources, scan, records, now):
     }
 
     agy_scan = scan.get("antigravity") if isinstance(scan.get("antigravity"), dict) else None
-    antigravity_block = {
-        "selected": "antigravity" in selected,
-        **(agy_scan if ("antigravity" in selected and agy_scan is not None) else {
+    if "antigravity" in selected and agy_scan is not None:
+        agy_payload = dict(agy_scan)
+        if agy_payload.get("kind") == "official" and isinstance(agy_payload.get("windows"), list):
+            now_ts = now.timestamp()
+            enriched_windows = []
+            for win in agy_payload["windows"]:
+                if not isinstance(win, dict):
+                    continue
+                row = dict(win)
+                row["pace"] = _window_pace(
+                    row.get("used_percent"),
+                    row.get("resets_at"),
+                    row.get("window_minutes"),
+                    row.get("status"),
+                    now_ts,
+                )
+                enriched_windows.append(row)
+            agy_payload["windows"] = enriched_windows
+    else:
+        agy_payload = {
             "kind": "none",
             "available": False,
             "reason": "no_local_quota_signal",
             "windows": [],
             "observed_at": None,
             "cached": False,
-        }),
+        }
+    antigravity_block = {
+        "selected": "antigravity" in selected,
+        **agy_payload,
     }
 
     gemini_block = {
@@ -1645,7 +1721,7 @@ def dashboard_snapshot(sources, scan, records, now):
             obs = _epoch(item.get("observed_at"))
             if obs is not None and now_ts - obs > DASHBOARD_FRESH_SECONDS:
                 continue
-        entries.append(dict(item))
+        entries.append({key: item.get(key) for key in _DASHBOARD_ENTRY_KEYS})
 
     has_signal = bool(codex) or claude is not None or any(
         entry.get("signal") != "none" for entry in entries
@@ -1698,6 +1774,9 @@ _TEXT = {
         "past_floor": "ℹ at this pace, passes the highest no-limit usage around {time} (not a predicted limit hit)",
         "insufficient_new": "insufficient data (window just started)",
         "reached": "already at 100%",
+        "pace_eta": "pace {ratio}x \u00b7 est. full in {eta}",
+        "pace_headroom": "on pace \u00b7 ~{headroom}% headroom",
+        "pace_ratio_only": "pace {ratio}x",
         "claude_official": "Claude Code (official, via statusLine cache)",
         "claude": "Claude (estimate, based on {count} rate-limit windows)",
         "claude_floor": "Claude (estimate, capacity floor from {safe} safe windows)",
@@ -1760,6 +1839,9 @@ _TEXT = {
         "past_floor": "ℹ 按当前速度约 {time} 超过历史最高未撞线用量（不代表会撞线）",
         "insufficient_new": "数据不足（窗口刚开始）",
         "reached": "已达 100%",
+        "pace_eta": "节奏 {ratio}x \u00b7 预计 {eta}后触顶",
+        "pace_headroom": "节奏平稳 \u00b7 预计余量 {headroom}%",
+        "pace_ratio_only": "节奏 {ratio}x",
         "claude_official": "Claude Code（官方，来自 statusLine 缓存）",
         "claude": "Claude（估算，依据 {count} 个撞线窗口）",
         "claude_floor": "Claude（估算，容量下限来自 {safe} 个安全窗口）",
@@ -1815,6 +1897,44 @@ def _human_en(n):
 
 def _fmt_number(value):
     return f"{value:.1f}".rstrip("0").rstrip(".")
+
+
+def _fmt_ratio(value):
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _format_eta(minutes, lang):
+    total = int(minutes)
+    if total < 60:
+        return f"{total} 分钟" if lang == "zh" else f"{total}m"
+    if total < 1440:
+        hours, mins = divmod(total, 60)
+        if lang == "zh":
+            return f"{hours} 小时 {mins} 分钟" if mins else f"{hours} 小时"
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem_minutes = divmod(total, 1440)
+    hours = rem_minutes // 60
+    if lang == "zh":
+        return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+    return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+def _pace_hint(pace, text, lang):
+    if not isinstance(pace, dict):
+        return ""
+    if pace.get("status_level") == "exhausted":
+        return ""
+    ratio = pace.get("pace_ratio")
+    projected = pace.get("projected_utilization_pct")
+    eta = pace.get("eta_to_limit_minutes")
+    if eta is not None and ratio is not None:
+        return text["pace_eta"].format(ratio=_fmt_ratio(ratio), eta=_format_eta(eta, lang))
+    if projected is not None and projected < 100.0:
+        headroom = max(0, int(round(100.0 - projected)))
+        return text["pace_headroom"].format(headroom=headroom)
+    if ratio is not None:
+        return text["pace_ratio_only"].format(ratio=_fmt_ratio(ratio))
+    return ""
 
 
 def _signed_number(value):
@@ -1921,6 +2041,9 @@ def _print_codex(report, text, lang, now):
                             time=_fmt_time(_epoch(projection["projected_at"]), now, text))
                 elif projection["status"] == "flat":
                     line += "  " + text["flat"]
+                hint = _pace_hint(window.get("pace"), text, lang)
+                if hint:
+                    line += f"  {hint}"
                 print(line)
 
 
@@ -1947,6 +2070,10 @@ def _print_claude(report, text, lang, now):
             )
             if used is not None and used >= 100:
                 line += "  " + text["reached"]
+            else:
+                hint = _pace_hint(win.get("pace"), text, lang)
+                if hint:
+                    line += f"  {hint}"
             print(line)
     else:
         samples = claude["samples"]
@@ -2024,7 +2151,7 @@ def _print_claude(report, text, lang, now):
                 print(text["recent_item_no_reset"].format(at=at, type=kind))
 
 
-def _print_antigravity(report, text, now):
+def _print_antigravity(report, text, now, lang="en"):
     agy = report.get("antigravity") or {}
     print()
     if agy.get("kind") == "official" and agy.get("windows"):
@@ -2042,10 +2169,17 @@ def _print_antigravity(report, text, now):
                 continue
             used = win.get("used_percent")
             used_text = "—" if used is None else f"{_fmt_number(used)}%"
-            print(
+            line = (
                 f"  {prefix}{label_window}  {used_text}  "
                 f"{text['reset'].format(time=reset)}  {text['sampled'].format(time=sampled)}"
             )
+            if used is not None and used >= 100:
+                line += "  " + text["reached"]
+            else:
+                hint = _pace_hint(win.get("pace"), text, lang)
+                if hint:
+                    line += f"  {hint}"
+            print(line)
         return
     reason = agy.get("reason")
     reason_key = {
@@ -2104,7 +2238,7 @@ def print_report(report, lang="en"):
     if (report.get("codex") or {}).get("selected"):
         _print_codex(report, text, lang, now)
     if (report.get("antigravity") or {}).get("selected"):
-        _print_antigravity(report, text, now)
+        _print_antigravity(report, text, now, lang=lang)
     if (report.get("gemini") or {}).get("selected"):
         _print_gemini(text)
     if (report.get("opencode") or {}).get("selected"):
