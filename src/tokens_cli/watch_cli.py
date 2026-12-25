@@ -34,6 +34,15 @@ DEFAULT_WARN_PERCENT = 80.0
 MAX_ALERT_USD = Decimal("1000000000")
 BUDGET_BAR_WIDTH = 10
 COMPACT_BAR_WIDTH = 8
+SPARKLINE_UNICODE = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+SPARKLINE_ASCII = "_.,-:=+*#"
+MAX_HOURLY_BUCKETS = 24
+MAX_DAILY_BUCKETS = 14
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_DEMO_HOURLY_WEIGHTS = (
+    0, 0, 0, 0, 0, 1, 3, 7, 11, 16, 12,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+)
 DASH = "-"
 
 _ALT_SCREEN_ENTER = "\x1b[?1049h\x1b[?25l"
@@ -73,6 +82,9 @@ _STRINGS = {
         "budget": "Budget",
         "burn": "Burn",
         "est_eod": "Est EOD",
+        "velocity": "Velocity",
+        "activity": "Activity",
+        "peak": "Peak",
         "month": "Month",
         "day": "Day",
         "warn": "[WARN]",
@@ -100,6 +112,9 @@ _STRINGS = {
         "budget": "预算",
         "burn": "燃烧率",
         "est_eod": "预计当日",
+        "velocity": "吞吐速率",
+        "activity": "活跃走势",
+        "peak": "峰值",
         "month": "月度",
         "day": "当日",
         "warn": "[预警]",
@@ -129,6 +144,9 @@ _COMPACT_OVERRIDES = {
         "budget": "Budget",
         "burn": "Burn",
         "est_eod": "EOD",
+        "velocity": "Vel",
+        "activity": "Act",
+        "peak": "Pk",
         "month": "M",
         "day": "D",
         "alert_banner": "ALERT {spent}>={limit}",
@@ -149,6 +167,9 @@ _COMPACT_OVERRIDES = {
         "budget": "预算",
         "burn": "燃烧",
         "est_eod": "预估",
+        "velocity": "吞吐",
+        "activity": "活跃",
+        "peak": "峰",
         "month": "月",
         "day": "日",
         "alert_banner": "告警 {spent}>={limit}",
@@ -433,6 +454,37 @@ def _to_local_dt(dt: datetime, tz_name):
         return dt
 
 
+def _elapsed_day_hours(snapshot):
+    """Return elapsed day hours clamped to [MIN_BURN_ELAPSED_HOURS, 24.0], else None."""
+    if not _has_snapshot(snapshot):
+        return None
+    parsed = _parse_timestamp(snapshot.get("generated_at"))
+    if parsed is None:
+        return None
+    if parsed[0] == "epoch":
+        try:
+            dt = datetime.fromtimestamp(parsed[1], tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        dt = parsed[1]
+
+    local_dt = _to_local_dt(dt, snapshot.get("timezone"))
+    snap_day = snapshot.get("day")
+    if isinstance(snap_day, str) and snap_day.strip():
+        if local_dt.strftime("%Y-%m-%d") != snap_day.strip():
+            return None
+
+    elapsed_seconds = (
+        local_dt.hour * 3600.0
+        + local_dt.minute * 60.0
+        + local_dt.second
+        + local_dt.microsecond / 1_000_000.0
+    )
+    elapsed_hours = elapsed_seconds / 3600.0
+    return max(MIN_BURN_ELAPSED_HOURS, min(24.0, elapsed_hours))
+
+
 def _compute_burn_rate(snapshot):
     """Compute today's (usd_per_hour, est_eod_usd) using elapsed day hours.
 
@@ -444,36 +496,222 @@ def _compute_burn_rate(snapshot):
     cost_usd = _non_negative_number(snapshot.get("cost_usd"))
     if cost_usd is None:
         return None, None
-    parsed = _parse_timestamp(snapshot.get("generated_at"))
-    if parsed is None:
+    effective_hours = _elapsed_day_hours(snapshot)
+    if effective_hours is None:
         return None, None
-    if parsed[0] == "epoch":
-        try:
-            dt = datetime.fromtimestamp(parsed[1], tz=timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None, None
-    else:
-        dt = parsed[1]
-
-    local_dt = _to_local_dt(dt, snapshot.get("timezone"))
-    snap_day = snapshot.get("day")
-    if isinstance(snap_day, str) and snap_day.strip():
-        if local_dt.strftime("%Y-%m-%d") != snap_day.strip():
-            return None, None
-
-    elapsed_seconds = (
-        local_dt.hour * 3600.0
-        + local_dt.minute * 60.0
-        + local_dt.second
-        + local_dt.microsecond / 1_000_000.0
-    )
-    elapsed_hours = elapsed_seconds / 3600.0
-    effective_hours = max(MIN_BURN_ELAPSED_HOURS, min(24.0, elapsed_hours))
     burn_rate = cost_usd / effective_hours
     est_eod = burn_rate * 24.0
     if not (math.isfinite(burn_rate) and math.isfinite(est_eod)):
         return None, None
     return round(burn_rate, 6), round(est_eod, 6)
+
+
+def _compute_tokens_per_hour(snapshot):
+    """Compute today's throughput (tokens_per_hour) with 0.25h midnight clamp."""
+    if not _has_snapshot(snapshot):
+        return None
+    tokens = _non_negative_number(snapshot.get("tokens"))
+    if tokens is None:
+        return None
+    effective_hours = _elapsed_day_hours(snapshot)
+    if effective_hours is None:
+        return None
+    rate = tokens / effective_hours
+    if not math.isfinite(rate):
+        return None
+    return round(rate, 2)
+
+
+def _short_date_label(raw_label) -> str:
+    """Shorten an ISO date string to MM-DD, or sanitize arbitrary text."""
+    text = _sanitize_text(raw_label)
+    if not text:
+        return ""
+    if _ISO_DATE_RE.match(text):
+        return text[5:]
+    return text
+
+
+def _parse_bucket_value(value):
+    """Convert a finite non-negative non-bool numeric value to int, else None."""
+    num = _non_negative_number(value)
+    if num is None:
+        return None
+    try:
+        return int(round(num))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _extract_series_buckets(raw_series, unit: str, snapshot):
+    """Normalize a raw hourly or daily series into an activity_sparkline dict."""
+    if not isinstance(raw_series, (list, tuple)) or not raw_series:
+        return None
+    max_len = MAX_HOURLY_BUCKETS if unit == "hour" else MAX_DAILY_BUCKETS
+    sliced = list(raw_series[-max_len:]) if len(raw_series) > max_len else list(raw_series)
+
+    end_date = None
+    if unit == "day":
+        snap_day = snapshot.get("day")
+        if isinstance(snap_day, str) and _ISO_DATE_RE.match(snap_day.strip()):
+            try:
+                end_date = datetime.strptime(snap_day.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                end_date = None
+
+    buckets = []
+    labels = []
+    valid_count = 0
+    total = len(sliced)
+
+    for idx, item in enumerate(sliced):
+        val = None
+        label = None
+        if isinstance(item, dict):
+            for key in ("tokens", "value", "total", "count"):
+                if key in item:
+                    cand = _parse_bucket_value(item.get(key))
+                    if cand is not None:
+                        val = cand
+                        break
+            for key in ("label", "day", "period", "date", "hour"):
+                raw_lbl = item.get(key)
+                if raw_lbl is None or isinstance(raw_lbl, bool):
+                    continue
+                if key == "hour" and isinstance(raw_lbl, int) and 0 <= raw_lbl <= 23:
+                    label = f"{raw_lbl:02d}:00"
+                    break
+                short_lbl = _short_date_label(raw_lbl)
+                if short_lbl:
+                    label = short_lbl
+                    break
+        else:
+            val = _parse_bucket_value(item)
+
+        if label is None:
+            if unit == "hour":
+                label = f"{idx % 24:02d}:00"
+            elif end_date is not None:
+                label = (end_date - timedelta(days=total - 1 - idx)).strftime("%m-%d")
+
+        if val is not None:
+            valid_count += 1
+            buckets.append(val)
+        else:
+            buckets.append(0)
+        labels.append(label)
+
+    if valid_count == 0 or not buckets:
+        return None
+
+    peak_value = max(buckets)
+    if peak_value > 0:
+        peak_idx = buckets.index(peak_value)
+        raw_peak_label = labels[peak_idx]
+        peak_label = _sanitize_text(raw_peak_label) or None
+    else:
+        peak_label = None
+
+    return {
+        "buckets": buckets,
+        "unit": unit,
+        "peak_label": peak_label,
+        "peak_value": peak_value,
+    }
+
+
+def _extract_activity_sparkline(snapshot, *, no_sparkline: bool = False):
+    """Extract hourly (preferred) or recent daily token buckets from snapshot.
+
+    Returns ``None`` when ``no_sparkline`` is True or no valid series exists
+    (never fabricates synthetic data for live snapshots).
+    """
+    if no_sparkline or not _has_snapshot(snapshot):
+        return None
+    for key in ("hourly_tokens", "hourly", "activity_hourly"):
+        result = _extract_series_buckets(snapshot.get(key), "hour", snapshot)
+        if result is not None:
+            return result
+    for key in ("daily_tokens", "recent_days", "daily"):
+        result = _extract_series_buckets(snapshot.get(key), "day", snapshot)
+        if result is not None:
+            return result
+    return None
+
+
+def _downsample_max(buckets, target_len: int):
+    """Downsample non-negative integer buckets via contiguous max-pooling."""
+    n = len(buckets)
+    if target_len <= 0 or n <= target_len:
+        return list(buckets)
+    out = []
+    for i in range(target_len):
+        start = (i * n) // target_len
+        end = ((i + 1) * n) // target_len
+        if end <= start:
+            end = start + 1
+        out.append(max(buckets[start:end]))
+    return out
+
+
+def _render_sparkline(values, *, unicode_ok: bool = True, max_width=None) -> str:
+    """Render a sparkline using UTF-8 block chars or cp1252/ASCII fallback."""
+    if not isinstance(values, (list, tuple)) or not values:
+        return ""
+    sanitized = []
+    for item in values:
+        num = _non_negative_number(item)
+        sanitized.append(num if num is not None else 0.0)
+    if not sanitized:
+        return ""
+    if max_width is not None:
+        safe_width = int(max_width)
+        if safe_width <= 0:
+            return ""
+        if len(sanitized) > safe_width:
+            if len(sanitized) == MAX_HOURLY_BUCKETS and safe_width >= 12:
+                sanitized = _downsample_max(sanitized, 12)
+            else:
+                sanitized = _downsample_max(sanitized, safe_width)
+
+    chars = SPARKLINE_UNICODE if unicode_ok else SPARKLINE_ASCII
+    vmax = max(sanitized)
+    if vmax <= 0.0:
+        return chars[0] * len(sanitized)
+
+    levels = len(chars) - 1
+    out = []
+    for val in sanitized:
+        if val <= 0.0:
+            out.append(chars[0])
+            continue
+        try:
+            ratio = val / vmax
+        except (OverflowError, ZeroDivisionError):
+            ratio = 1.0
+        if not math.isfinite(ratio) or ratio < 0.0:
+            out.append(chars[0])
+            continue
+        ratio = min(1.0, ratio)
+        idx = int(ratio * levels + 0.5)
+        if idx == 0:
+            idx = 1
+        out.append(chars[min(levels, idx)])
+    return "".join(out)
+
+
+def _stream_supports_unicode_sparkline(stream, *, lang: str = "en", compact: bool = False) -> bool:
+    """Return True if ``stream`` can strictly encode UTF-8 sparkline glyphs."""
+    if compact and lang != "zh":
+        return False
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return True
+    try:
+        SPARKLINE_UNICODE.encode(encoding, errors="strict")
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
 
 
 def _evaluate_alert(snapshot, alert_usd) -> dict:
@@ -797,6 +1035,60 @@ def _format_burn_line(burn_rate, est_eod, strings, *, compact: bool = False) -> 
     return f"{_format_cost_rate(rate_val)}{sep}{strings['est_eod']} {_format_cost(eod_val)}"
 
 
+def _format_tokens_per_hour(rate, *, lang: str = "en") -> str:
+    """Format real-time throughput in localized tok/h units."""
+    val = _non_negative_number(rate)
+    if val is None:
+        return ""
+    if lang == "zh":
+        if val >= 100_000_000.0:
+            return f"{val / 100_000_000.0:.1f}\u4ebf tok/\u65f6"
+        if val >= 10_000.0:
+            return f"{val / 10_000.0:.1f}\u4e07 tok/\u65f6"
+        return f"{int(round(val)):,} tok/\u65f6"
+    if val >= 1_000_000.0:
+        return f"{val / 1_000_000.0:.1f}M tok/h"
+    if val >= 100_000.0:
+        return f"{val / 1_000.0:.0f}K tok/h"
+    if val >= 1_000.0:
+        scaled = val / 1_000.0
+        rounded = round(scaled, 1)
+        if rounded == int(rounded):
+            return f"{int(rounded)}K tok/h"
+        return f"{rounded:.1f}K tok/h"
+    return f"{int(round(val)):,} tok/h"
+
+
+def _format_activity_line(
+    activity,
+    strings,
+    *,
+    avail_width: int,
+    unicode_ok: bool = True,
+) -> str:
+    """Format activity sparkline and optional peak bucket indicator."""
+    if not isinstance(activity, dict):
+        return ""
+    buckets = activity.get("buckets")
+    if not isinstance(buckets, list) or not buckets:
+        return ""
+    peak_value = _non_negative_number(activity.get("peak_value"))
+    raw_peak_label = _sanitize_text(activity.get("peak_label"))
+    peak_suffix = ""
+    if peak_value is not None and peak_value > 0.0 and raw_peak_label:
+        safe_label = _truncate_line(raw_peak_label, 12)
+        peak_suffix = f" {strings['peak']} {safe_label}"
+
+    spark_budget = avail_width - _display_width(peak_suffix)
+    if spark_budget < 1:
+        spark_budget = max(1, avail_width)
+        peak_suffix = ""
+    spark = _render_sparkline(buckets, unicode_ok=unicode_ok, max_width=spark_budget)
+    if not spark:
+        return ""
+    return spark + peak_suffix
+
+
 def _format_reported_at(snapshot) -> str:
     """Format snapshot reported timestamp and optional timezone."""
     raw_ts = snapshot.get("generated_at")
@@ -829,6 +1121,7 @@ def build_payload(
     budget_cfg=None,
     no_budget: bool = False,
     alert_usd=None,
+    no_sparkline: bool = False,
 ) -> dict:
     """Build a JSON-serializable, path-free snapshot payload with derived metrics."""
     has_snap = _has_snapshot(current)
@@ -836,6 +1129,10 @@ def build_payload(
     if has_snap:
         tokens_per_min, usd_per_hour = _compute_rates(current, previous)
         burn_rate, est_eod = _compute_burn_rate(current)
+        tokens_per_hour = _compute_tokens_per_hour(current)
+        activity_sparkline = _extract_activity_sparkline(
+            current, no_sparkline=no_sparkline
+        )
         resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
         raw_tokens = current.get("tokens")
         if not isinstance(raw_tokens, bool) and isinstance(raw_tokens, int) and raw_tokens >= 0:
@@ -845,6 +1142,8 @@ def build_payload(
     else:
         tokens_per_min, usd_per_hour = None, None
         burn_rate, est_eod = None, None
+        tokens_per_hour = None
+        activity_sparkline = None
         resolved_budget = None
         tokens_val = None
 
@@ -858,6 +1157,7 @@ def build_payload(
         "tokens": tokens_val,
         "cost_usd": _non_negative_number(current.get("cost_usd")) if has_snap else None,
         "token_rate_per_min": _safe_round(tokens_per_min, 4),
+        "tokens_per_hour": tokens_per_hour,
         "cost_rate_usd_per_hour": _safe_round(usd_per_hour, 6),
         "unpriced_share": _non_negative_number(current.get("unpriced_share")) if has_snap else None,
         "top_source": (_sanitize_text(current.get("top_source")) or None) if has_snap else None,
@@ -866,6 +1166,7 @@ def build_payload(
         "budget": resolved_budget,
         "burn_rate_usd_per_hour": burn_rate,
         "est_eod_usd": est_eod,
+        "activity_sparkline": activity_sparkline,
         "alert_usd": alert_state["limit_usd"],
         "alert_triggered": bool(alert_state["triggered"]),
     }
@@ -885,6 +1186,8 @@ def render_frame(
     no_budget=False,
     alert_usd=None,
     compact=False,
+    no_sparkline=False,
+    unicode_ok=None,
 ) -> str:
     """Pure function that renders a single ASCII-bordered watch frame.
 
@@ -892,6 +1195,10 @@ def render_frame(
     """
     is_compact = bool(compact)
     strings = _strings_for(lang, compact=is_compact)
+    if unicode_ok is None:
+        use_unicode = not (is_compact and lang != "zh")
+    else:
+        use_unicode = bool(unicode_ok) and not (is_compact and lang != "zh")
     if isinstance(width, bool):
         cols = COMPACT_WIDTH if is_compact else DEFAULT_WIDTH
     else:
@@ -918,6 +1225,7 @@ def render_frame(
         light_rule,
     ]
 
+    activity_data = None
     if not _has_snapshot(current):
         err = ""
         if isinstance(current, dict):
@@ -969,8 +1277,32 @@ def render_frame(
         if burn_text:
             rows.append((strings["burn"], burn_text))
 
+        tokens_per_hour = _compute_tokens_per_hour(current)
+        velocity_text = _format_tokens_per_hour(tokens_per_hour, lang=lang)
+        if velocity_text:
+            rows.append((strings["velocity"], velocity_text))
+
+        activity_data = _extract_activity_sparkline(current, no_sparkline=no_sparkline)
+        if activity_data is not None:
+            rows.append((strings["activity"], ""))
+
     label_width = max(_display_width(label) for label, _ in rows)
+    avail_val_width = max(1, cols - label_width - 2)
+    activity_text = (
+        _format_activity_line(
+            activity_data,
+            strings,
+            avail_width=avail_val_width,
+            unicode_ok=use_unicode,
+        )
+        if activity_data is not None
+        else ""
+    )
     for label, value in rows:
+        if label == strings["activity"] and activity_data is not None:
+            if not activity_text:
+                continue
+            value = activity_text
         if label:
             row_text = f"{_pad_right(label, label_width)}: {value}"
         else:
@@ -979,6 +1311,21 @@ def render_frame(
 
     lines.append(heavy_rule)
     return "\n".join(lines)
+
+
+def _build_demo_hourly_tokens(tokens: int, current_hour: int) -> list:
+    """Distribute synthetic demo tokens across 24 hourly buckets summing to ``tokens``."""
+    safe_hour = max(0, min(MAX_HOURLY_BUCKETS - 1, int(current_hour)))
+    weights = [
+        _DEMO_HOURLY_WEIGHTS[h] if h <= safe_hour else 0
+        for h in range(MAX_HOURLY_BUCKETS)
+    ]
+    total_weight = sum(weights)
+    if total_weight <= 0 or tokens <= 0:
+        return [0] * MAX_HOURLY_BUCKETS
+    hourly = [int(tokens * w // total_weight) for w in weights]
+    hourly[safe_hour] += max(0, tokens - sum(hourly))
+    return hourly
 
 
 def _build_demo_snapshot(step: int, interval: float) -> dict:
@@ -990,6 +1337,7 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
     cost_usd = round(1.62 + step * 0.012, 4)
     month_spent = round(42.50 + step * 0.012, 2)
     monthly_limit = 100.0
+    hourly_tokens = _build_demo_hourly_tokens(tokens, cur_dt.hour)
     return {
         "has_snapshot": True,
         "demo": True,
@@ -998,6 +1346,7 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
         "cost_usd": cost_usd,
         "month_cost_usd": month_spent,
         "tokens": tokens,
+        "hourly_tokens": hourly_tokens,
         "top_source": "claude_code",
         "top_source_label": "Claude Code",
         "top_share": 0.68,
@@ -1135,6 +1484,7 @@ def _run_live_tty(
     alert_usd=None,
     bell: bool = False,
     compact: bool = False,
+    no_sparkline: bool = False,
 ) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
@@ -1187,6 +1537,9 @@ def _run_live_tty(
 
             raw_cols = _terminal_width()
             cols = min(raw_cols, COMPACT_WIDTH) if compact else raw_cols
+            unicode_ok = _stream_supports_unicode_sparkline(
+                stdout, lang=lang, compact=compact
+            )
             frame = render_frame(
                 current,
                 previous if ok else None,
@@ -1196,6 +1549,8 @@ def _run_live_tty(
                 no_budget=no_budget,
                 alert_usd=alert_usd,
                 compact=compact,
+                no_sparkline=no_sparkline,
+                unicode_ok=unicode_ok,
             )
             previous = current if ok else None
             footer = _truncate_line(strings["quit_hint"], cols)
@@ -1306,6 +1661,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use narrow-screen layout suited for tmux split panes (<60 cols).",
     )
     parser.add_argument(
+        "--no-sparkline",
+        action="store_true",
+        help="Hide the activity sparkline and peak indicator.",
+    )
+    parser.add_argument(
         "--lang",
         choices=("en", "zh"),
         default="en",
@@ -1363,6 +1723,7 @@ def run_cli(raw_argv=None) -> int:
                 budget_cfg=budget_cfg,
                 no_budget=args.no_budget,
                 alert_usd=alert_usd,
+                no_sparkline=args.no_sparkline,
             )
             _safe_write(
                 sys.stdout,
@@ -1373,6 +1734,9 @@ def run_cli(raw_argv=None) -> int:
 
         raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
         width = min(raw_width, COMPACT_WIDTH) if args.compact else raw_width
+        unicode_ok = _stream_supports_unicode_sparkline(
+            sys.stdout, lang=args.lang, compact=args.compact
+        )
         frame = render_frame(
             current,
             None,
@@ -1382,6 +1746,8 @@ def run_cli(raw_argv=None) -> int:
             no_budget=args.no_budget,
             alert_usd=alert_usd,
             compact=args.compact,
+            no_sparkline=args.no_sparkline,
+            unicode_ok=unicode_ok,
         )
         alert_state = _evaluate_alert(current, alert_usd)
         bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
@@ -1398,6 +1764,7 @@ def run_cli(raw_argv=None) -> int:
         alert_usd=alert_usd,
         bell=args.bell,
         compact=args.compact,
+        no_sparkline=args.no_sparkline,
     )
 
 

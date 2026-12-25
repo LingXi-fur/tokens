@@ -895,6 +895,292 @@ class WatchCliTests(unittest.TestCase):
                             frame.encode("ascii")
                             frame.encode("cp1252")
 
+    def test_sparkline_utf8_ascii_and_cp1252_fallback(self) -> None:
+        hourly = [0, 0, 50, 200, 800, 400, 100, 0, 0, 0, 0, 0]
+        snap = _make_snapshot(hourly_tokens=hourly, tokens=1550)
+
+        utf8_spark = watch_cli._render_sparkline(hourly, unicode_ok=True)
+        ascii_spark = watch_cli._render_sparkline(hourly, unicode_ok=False)
+        self.assertEqual(len(utf8_spark), len(hourly))
+        self.assertEqual(len(ascii_spark), len(hourly))
+        self.assertTrue(all(ch in watch_cli.SPARKLINE_UNICODE for ch in utf8_spark))
+        self.assertTrue(all(ch in watch_cli.SPARKLINE_ASCII for ch in ascii_spark))
+        self.assertEqual(utf8_spark[4], watch_cli.SPARKLINE_UNICODE[-1])
+        self.assertEqual(ascii_spark[4], watch_cli.SPARKLINE_ASCII[-1])
+        ascii_spark.encode("ascii")
+        ascii_spark.encode("cp1252")
+
+        # cp1252 stdout triggers strict ASCII sparkline fallback without errors
+        for lang in ("en", "zh"):
+            raw_out = io.BytesIO()
+            raw_err = io.BytesIO()
+            stdout_cp1252 = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+            stderr_cp1252 = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+            stdin_buf = _NonTtyStringIO("")
+            with _patch_fetch_line(mock.Mock(return_value=(snap, None))), \
+                    mock.patch.object(sys, "stdin", stdin_buf), \
+                    mock.patch.object(sys, "stdout", stdout_cp1252), \
+                    mock.patch.object(sys, "stderr", stderr_cp1252):
+                code = watch_cli.run_cli(["watch", "--once", "--lang", lang])
+            stdout_cp1252.flush()
+            stderr_cp1252.flush()
+            self.assertEqual(code, 0)
+            decoded = raw_out.getvalue().decode("cp1252")
+            self.assertIn(ascii_spark, decoded)
+            self.assertFalse(any(ch in decoded for ch in watch_cli.SPARKLINE_UNICODE))
+
+    def test_sparkline_edge_cases_and_malformed_bucket_guards(self) -> None:
+        # All zeros -> flat baseline, no division by zero, no fake peak label
+        zeros = [0] * 12
+        self.assertEqual(
+            watch_cli._render_sparkline(zeros, unicode_ok=True),
+            watch_cli.SPARKLINE_UNICODE[0] * 12,
+        )
+        self.assertEqual(
+            watch_cli._render_sparkline(zeros, unicode_ok=False),
+            watch_cli.SPARKLINE_ASCII[0] * 12,
+        )
+        zero_snap = _make_snapshot(hourly_tokens=zeros, tokens=0)
+        zero_meta = watch_cli._extract_activity_sparkline(zero_snap)
+        self.assertEqual(zero_meta["peak_value"], 0)
+        self.assertIsNone(zero_meta["peak_label"])
+        zero_frame = watch_cli.render_frame(zero_snap, None, width=80, lang="en")
+        self.assertIn(watch_cli.SPARKLINE_UNICODE[0] * 12, zero_frame)
+        self.assertNotIn("Peak ", zero_frame)
+
+        # Single peak bucket hits maximum glyph
+        single_peak = [0, 0, 0, 42, 0, 0]
+        sp_utf8 = watch_cli._render_sparkline(single_peak, unicode_ok=True)
+        self.assertEqual(sp_utf8[3], watch_cli.SPARKLINE_UNICODE[-1])
+        self.assertEqual(sp_utf8[0], watch_cli.SPARKLINE_UNICODE[0])
+
+        # Huge finite float values do not overflow or emit NaN/Inf
+        huge = [0.0, 1e308, 5e307, 1e308]
+        huge_spark = watch_cli._render_sparkline(huge, unicode_ok=True)
+        self.assertEqual(len(huge_spark), 4)
+        self.assertEqual(huge_spark[1], watch_cli.SPARKLINE_UNICODE[-1])
+        self.assertIsNone(_NAN_INF_RE.search(huge_spark))
+
+        # Mixed invalid values (negatives, NaN, Inf, bool, string, None, 10**400)
+        mixed = [
+            -10,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "bad",
+            None,
+            10**400,
+            500,
+            0,
+        ]
+        mixed_snap = _make_snapshot(hourly_tokens=mixed, tokens=500)
+        mixed_meta = watch_cli._extract_activity_sparkline(mixed_snap)
+        self.assertEqual(mixed_meta["buckets"], [0, 0, 0, 0, 0, 0, 0, 0, 0, 500, 0])
+        self.assertEqual(mixed_meta["peak_value"], 500)
+        self.assertEqual(mixed_meta["peak_label"], "09:00")
+
+        # All-invalid series gracefully omitted (never fabricated)
+        all_bad = _make_snapshot(
+            hourly_tokens=[True, False, -5, float("nan"), float("inf"), "nope"]
+        )
+        self.assertIsNone(watch_cli._extract_activity_sparkline(all_bad))
+        self.assertIsNone(
+            watch_cli._extract_activity_sparkline(_make_snapshot(hourly_tokens=[]))
+        )
+        self.assertIsNone(watch_cli._extract_activity_sparkline(_make_snapshot()))
+
+        # Daily fallback series (capped to last 14 days) with sanitized labels
+        daily = [
+            {"day": f"2026-12-{d:02d}", "tokens": d * 1000}
+            for d in range(1, 21)
+        ]
+        daily_snap = _make_snapshot(day="2026-12-20", daily_tokens=daily)
+        daily_meta = watch_cli._extract_activity_sparkline(daily_snap)
+        self.assertEqual(daily_meta["unit"], "day")
+        self.assertEqual(len(daily_meta["buckets"]), 14)
+        self.assertEqual(daily_meta["peak_label"], "12-20")
+        self.assertEqual(daily_meta["peak_value"], 20000)
+
+        # Control chars inside peak labels are stripped
+        evil_daily = _make_snapshot(
+            daily_tokens=[{"label": "\x1b[31m12-25\x07\r", "tokens": 999}]
+        )
+        evil_frame = watch_cli.render_frame(evil_daily, None, width=80, lang="en")
+        self._assert_no_control_chars(evil_frame)
+        self.assertIn("Peak 12-25", evil_frame)
+
+    def test_tokens_per_hour_clamp_peak_and_bilingual_formatting(self) -> None:
+        midnight = _make_snapshot(
+            day="2026-12-25",
+            timezone="UTC",
+            generated_at="2026-12-25T00:00:00+00:00",
+            tokens=10000,
+        )
+        early = _make_snapshot(
+            day="2026-12-25",
+            timezone="UTC",
+            generated_at="2026-12-25T00:05:00+00:00",
+            tokens=35500,
+        )
+        midday = _make_snapshot(
+            day="2026-12-25",
+            timezone="UTC",
+            generated_at="2026-12-25T10:00:00+00:00",
+            tokens=1420000,
+            hourly_tokens=[0] * 15 + [500000] + [0] * 8,
+        )
+        # 0.25h midnight clamp prevents explosion/division by zero
+        self.assertEqual(watch_cli._compute_tokens_per_hour(midnight), 40000.0)
+        self.assertEqual(watch_cli._compute_tokens_per_hour(early), 142000.0)
+        self.assertEqual(watch_cli._compute_tokens_per_hour(midday), 142000.0)
+
+        self.assertEqual(
+            watch_cli._format_tokens_per_hour(142000.0, lang="en"),
+            "142K tok/h",
+        )
+        self.assertEqual(
+            watch_cli._format_tokens_per_hour(142000.0, lang="zh"),
+            "14.2万 tok/时",
+        )
+        self.assertEqual(
+            watch_cli._format_tokens_per_hour(1_250_000.0, lang="en"),
+            "1.2M tok/h",
+        )
+        self.assertEqual(
+            watch_cli._format_tokens_per_hour(850.0, lang="en"),
+            "850 tok/h",
+        )
+        self.assertEqual(
+            watch_cli._format_tokens_per_hour(850.0, lang="zh"),
+            "850 tok/时",
+        )
+
+        # Invalid/mismatched snapshots return None
+        self.assertIsNone(
+            watch_cli._compute_tokens_per_hour(_make_snapshot(tokens=True))
+        )
+        self.assertIsNone(
+            watch_cli._compute_tokens_per_hour(_make_snapshot(tokens=-1))
+        )
+        self.assertIsNone(
+            watch_cli._compute_tokens_per_hour(_make_snapshot(tokens=float("nan")))
+        )
+        self.assertIsNone(
+            watch_cli._compute_tokens_per_hour(
+                _make_snapshot(day="2026-12-24", generated_at="2026-12-25T10:00:00+00:00")
+            )
+        )
+
+        frame_en = watch_cli.render_frame(midday, None, width=80, lang="en")
+        frame_zh = watch_cli.render_frame(midday, None, width=80, lang="zh")
+        self.assertIn("142K tok/h", frame_en)
+        self.assertIn("Peak 15:00", frame_en)
+        self.assertIn("14.2万 tok/时", frame_zh)
+        self.assertIn("峰值 15:00", frame_zh)
+        self._assert_no_control_chars(frame_en)
+        self._assert_no_control_chars(frame_zh)
+
+    def test_compact_sparkline_width_and_no_sparkline_flag(self) -> None:
+        hourly = [0, 0, 100, 400, 1200, 3000, 8500, 14000, 22000, 31000, 19000, 5000] + [0] * 12
+        snap = _make_snapshot(
+            day="2026-12-25",
+            generated_at="2026-12-25T12:00:00+00:00",
+            tokens=104200,
+            hourly_tokens=hourly,
+        )
+        for width in (56, 40):
+            with self.subTest(width=width):
+                frame_en = watch_cli.render_frame(
+                    snap, None, width=width, lang="en", compact=True
+                )
+                frame_zh = watch_cli.render_frame(
+                    snap, None, width=width, lang="zh", compact=True
+                )
+                for line in frame_en.splitlines():
+                    self.assertLessEqual(
+                        watch_cli._display_width(line),
+                        width,
+                        f"EN line exceeded {width}: {line!r}",
+                    )
+                for line in frame_zh.splitlines():
+                    self.assertLessEqual(
+                        watch_cli._display_width(line),
+                        width,
+                        f"ZH line exceeded {width}: {line!r}",
+                    )
+                frame_en.encode("ascii")
+                frame_en.encode("cp1252")
+                self.assertIn("Pk 09:00", frame_en)
+                self.assertIn("峰 09:00", frame_zh)
+
+        # --no-sparkline omits activity row and sets JSON field to None
+        code_txt, out_txt, err_txt = _invoke_watch_non_tty(
+            ["--demo", "--once", "--no-sparkline", "--lang", "en"]
+        )
+        self.assertEqual(code_txt, 0, f"stderr={err_txt!r}")
+        self.assertNotIn("Activity", out_txt)
+        self.assertNotIn("Peak ", out_txt)
+        self.assertIn("Velocity", out_txt)
+
+        code_json, out_json, err_json = _invoke_watch_non_tty(
+            ["--demo", "--once", "--json", "--no-sparkline"]
+        )
+        self.assertEqual(code_json, 0, f"stderr={err_json!r}")
+        data_no_spark = json.loads(out_json)
+        self.assertIsNone(data_no_spark["activity_sparkline"])
+        self.assertIsNotNone(data_no_spark["tokens_per_hour"])
+
+    def test_demo_end_to_end_sparkline_velocity_and_json_contract(self) -> None:
+        code_en, out_en, err_en = _invoke_watch_non_tty(
+            ["--demo", "--once", "--lang", "en"]
+        )
+        code_zh, out_zh, err_zh = _invoke_watch_non_tty(
+            ["--demo", "--once", "--lang", "zh"]
+        )
+        code_json, out_json, err_json = _invoke_watch_non_tty(
+            ["--demo", "--once", "--json"]
+        )
+        self.assertEqual(code_en, 0, f"stderr={err_en!r}")
+        self.assertEqual(code_zh, 0, f"stderr={err_zh!r}")
+        self.assertEqual(code_json, 0, f"stderr={err_json!r}")
+
+        self.assertIn("Velocity", out_en)
+        self.assertIn("Activity", out_en)
+        self.assertIn("Peak 09:00", out_en)
+        self.assertTrue(any(ch in out_en for ch in watch_cli.SPARKLINE_UNICODE))
+
+        self.assertIn("吞吐速率", out_zh)
+        self.assertIn("活跃走势", out_zh)
+        self.assertIn("峰值 09:00", out_zh)
+        self.assertTrue(any(ch in out_zh for ch in watch_cli.SPARKLINE_UNICODE))
+
+        self.assertNotIn("\a", out_json)
+        self.assertIsNone(_NAN_INF_RE.search(out_json))
+        payload = json.loads(out_json)
+        self.assertEqual(payload["tokens_per_hour"], 12840.0)
+        spark = payload["activity_sparkline"]
+        self.assertIsInstance(spark, dict)
+        self.assertEqual(spark["unit"], "hour")
+        self.assertEqual(len(spark["buckets"]), 24)
+        self.assertTrue(all(isinstance(b, int) and not isinstance(b, bool) and b >= 0 for b in spark["buckets"]))
+        self.assertEqual(sum(spark["buckets"]), payload["tokens"])
+        self.assertEqual(spark["peak_label"], "09:00")
+        self.assertEqual(spark["peak_value"], max(spark["buckets"]))
+        self.assertNotIn(os.path.expanduser("~"), out_json)
+        # Re-serialize strictly with allow_nan=False
+        json.dumps(payload, allow_nan=False)
+
+        # Unavailable snapshot exposes null fields cleanly
+        with _patch_fetch_line(mock.Mock(return_value=(None, "unavailable"))), \
+                mock.patch.object(budget_cli, "load_budget", return_value=None):
+            err_code, err_out, _ = _invoke_watch_non_tty(["--once", "--json"])
+        self.assertEqual(err_code, 1)
+        err_data = json.loads(err_out)
+        self.assertIsNone(err_data["activity_sparkline"])
+        self.assertIsNone(err_data["tokens_per_hour"])
+
 
 if __name__ == "__main__":
     unittest.main()
