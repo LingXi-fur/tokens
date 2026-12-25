@@ -877,7 +877,10 @@ class ClineParseAndPrivacyTests(unittest.TestCase):
         self.assertEqual(1, len(all_recs))
         self.assertEqual(20, all_recs[0]["total"])
         self.assertEqual(1, report.get("skipped", {}).get("cline", {}).get("read_failed"))
-        self.assertEqual(2, report.get("skipped", {}).get("cline", {}).get("parse_error"))
+        self.assertEqual(
+            2 if has_int_limit else 1,
+            report.get("skipped", {}).get("cline", {}).get("parse_error"),
+        )
         self.assertTrue(ok_ui.exists())
 
     def test_quota_reports_honest_no_signal_and_no_duplicate_output(self):
