@@ -503,3 +503,300 @@ class TasksTests(unittest.TestCase):
         ]
         _, reasons = self.build(records)
         self.assertEqual(1, reasons["atb_usage_mismatch"])
+
+    def test_all_eight_sources_adapter_mapping_and_unknown_not_guessed(self):
+        from tokens_cli import sources as source_registry
+        expected_sources = {s.name for s in source_registry.SOURCES}
+        self.assertEqual(expected_sources, set(tasks.ADAPTER_SOURCES.values()))
+        self.assertEqual(8, len(expected_sources))
+        expected_map = {
+            "claude-code": "claude",
+            "codex": "codex",
+            "gemini-cli": "gemini",
+            "opencode": "opencode",
+            "antigravity": "antigravity",
+            "cline": "cline",
+            "roo": "cline",
+            "roo-code": "cline",
+            "kilo": "cline",
+            "kilo-code": "cline",
+            "pi": "pi",
+            "pi-coding-agent": "pi",
+            "qwen": "qwen",
+            "qwen-code": "qwen",
+        }
+        self.assertEqual(expected_map, tasks.ADAPTER_SOURCES)
+        self.assertIsNone(tasks.ADAPTER_SOURCES.get("custom-plugin-agent"))
+        self.assertIsNone(tasks.ADAPTER_SOURCES.get("unknown"))
+        self.assertIsNone(tasks.ADAPTER_SOURCES.get("cline-custom"))
+
+        self.fake_command(export([
+            task("T-cline", "a-cline", [
+                segment("cline", "cl-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-roo", "a-roo", [
+                segment("roo-code", "ro-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-kilo", "a-kilo", [
+                segment("kilo-code", "ki-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-roo-short", "a-roo-s", [
+                segment("roo", "ro-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-kilo-short", "a-kilo-s", [
+                segment("kilo", "ki-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-pi", "a-pi", [
+                segment("pi-coding-agent", "pi-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-pi-short", "a-pi-s", [
+                segment("pi", "pi-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-qwen", "a-qwen", [
+                segment("qwen-code", "qw-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-qwen-short", "a-qwen-s", [
+                segment("qwen", "qw-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-unknown", "a-unk", [
+                segment("mystery-plugin", "my-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+        ]))
+        records = [
+            record("cl-1", "2026-11-19T10:05:00Z", source="cline"),
+            record("ro-1", "2026-11-19T10:05:00Z", source="cline"),
+            record("ki-1", "2026-11-19T10:05:00Z", source="cline"),
+            record("ro-2", "2026-11-19T10:05:00Z", source="cline"),
+            record("ki-2", "2026-11-19T10:05:00Z", source="cline"),
+            record("pi-1", "2026-11-19T10:05:00Z", source="pi"),
+            record("pi-2", "2026-11-19T10:05:00Z", source="pi"),
+            record("qw-1", "2026-11-19T10:05:00Z", source="qwen"),
+            record("qw-2", "2026-11-19T10:05:00Z", source="qwen"),
+            record("my-1", "2026-11-19T10:05:00Z", source="mystery-plugin"),
+        ]
+        block, _ = self.build(records, include_analytics=True)
+        by_id = {row["id"]: row for row in block["tasks"]}
+        for tid in ("T-cline", "T-roo", "T-kilo", "T-roo-short", "T-kilo-short",
+                    "T-pi", "T-pi-short", "T-qwen", "T-qwen-short"):
+            self.assertEqual(1, by_id[tid]["matched_segments"], tid)
+        self.assertEqual(0, by_id["T-unknown"]["matched_segments"])
+        lb = {row["agent"]: row for row in block["agent_leaderboard"]}
+        self.assertEqual("cline", lb["a-cline"]["source"])
+        self.assertEqual("cline", lb["a-roo"]["source"])
+        self.assertEqual("cline", lb["a-kilo"]["source"])
+        self.assertEqual("pi", lb["a-pi"]["source"])
+        self.assertEqual("qwen", lb["a-qwen"]["source"])
+        self.assertIsNone(lb["a-unk"]["source"])
+
+    def test_summarize_agent_efficiency_metrics_sorting_and_edges(self):
+        from decimal import Decimal
+        self.assertEqual([], tasks.summarize_agent_efficiency([]))
+        self.assertEqual([], tasks.summarize_agent_efficiency(None))
+
+        rows = [
+            # Multi-source priced agent with exact Decimal sum (0.1 + 0.2 = 0.3)
+            {"id": "1", "agent": "alpha", "source": "claude", "status": "done",
+             "merged": True, "cost": Decimal("0.10"), "priced": True,
+             "tokens": 1000, "cache_read": 400},
+            {"id": "2", "agent": "alpha", "source": "codex", "status": "open",
+             "merged": False, "cost": Decimal("0.20"), "priced": True,
+             "tokens": 2000, "cache_read": 1100},
+            # Higher total spend agent (mixed priced + unpriced)
+            {"id": "3", "agent": "beta", "source": "cline", "status": "completed",
+             "merged": False, "cost": Decimal("2.50"), "priced": True,
+             "tokens": 1000, "cache_read": 0},
+            {"id": "4", "agent": "beta", "source": "cline", "status": "failed",
+             "merged": False, "cost": None, "priced": False,
+             "tokens": 500, "cache_read": None},
+            # All-unpriced agents: sorted by total_tasks desc, then agent asc
+            {"id": "5", "agent": "zeta", "source": "pi", "status": "done",
+             "merged": False, "cost": None, "priced": False,
+             "tokens": 400, "cache_read": 500},  # unbounded cache_read > tokens
+            {"id": "6", "agent": "gamma", "source": "qwen", "status": "done",
+             "merged": False, "cost": None, "priced": False,
+             "tokens": 0, "cache_read": 0},  # zero denominator
+            {"id": "7", "agent": "gamma", "source": "qwen", "status": "in_progress",
+             "merged": False, "cost": None, "priced": False,
+             "tokens": 0, "cache_read": 0},
+            # Equal total spend tie-breaker: total_tasks desc, then agent asc
+            {"id": "8", "agent": "delta", "source": "opencode", "status": "merged",
+             "merged": True, "cost": Decimal("0.30"), "priced": True,
+             "tokens": 600},  # missing cache_read key -> None
+        ]
+        board = tasks.summarize_agent_efficiency(rows)
+        self.assertEqual(["beta", "alpha", "delta", "gamma", "zeta"],
+                         [r["agent"] for r in board])
+
+        beta = board[0]
+        self.assertEqual("cline", beta["source"])
+        self.assertEqual(2, beta["total_tasks"])
+        self.assertEqual(1, beta["completed_tasks"])
+        self.assertEqual(0.5, beta["completion_rate"])
+        self.assertEqual(1, beta["priced_tasks"])
+        self.assertEqual(1, beta["unpriced_tasks"])
+        self.assertEqual(2.5, beta["total_usd"])
+        self.assertEqual(2.5, beta["median_usd_per_task"])
+        self.assertEqual(750.0, beta["avg_tokens_per_task"])
+        self.assertEqual(0.0, beta["cache_read_share"])
+
+        alpha = board[1]
+        self.assertIsNone(alpha["source"])
+        self.assertEqual(0.3, alpha["total_usd"])
+        self.assertEqual(0.15, alpha["median_usd_per_task"])
+        self.assertEqual(0.5, alpha["cache_read_share"])
+
+        delta = board[2]
+        self.assertEqual(1, delta["completed_tasks"])
+        self.assertEqual(1.0, delta["completion_rate"])
+        self.assertIsNone(delta["cache_read_share"])
+
+        gamma = board[3]
+        self.assertIsNone(gamma["total_usd"])
+        self.assertIsNone(gamma["median_usd_per_task"])
+        self.assertIsNone(gamma["cache_read_share"])
+        self.assertEqual(0, gamma["priced_tasks"])
+        self.assertEqual(2, gamma["unpriced_tasks"])
+
+        zeta = board[4]
+        self.assertIsNone(zeta["total_usd"])
+        self.assertIsNone(zeta["cache_read_share"])
+        json.dumps(board, allow_nan=False)
+
+    def test_detect_runaway_tasks_thresholds_and_anonymize_canary(self):
+        from decimal import Decimal
+        # Empty / all unpriced
+        self.assertEqual([], tasks.detect_runaway_tasks([]))
+        self.assertEqual([], tasks.detect_runaway_tasks([
+            {"id": "U1", "agent": "a", "status": "done", "cost": None, "priced": False},
+        ]))
+        # 1-2 tasks with $5.00 floor (median >= cost/3 so never falsely flagged)
+        self.assertEqual([], tasks.detect_runaway_tasks([
+            {"id": "S1", "agent": "a", "status": "done", "cost": Decimal("6.00"), "priced": True},
+        ]))
+        # Floor ($5.00) beats 3 * median ($3.00); median of [1,1,1,5,6] = 1.00
+        floor_rows = [
+            {"id": "T1", "agent": "a", "status": "done", "cost": Decimal("1.00"),
+             "priced": True, "title": "Normal 1"},
+            {"id": "T2", "agent": "a", "status": "done", "cost": Decimal("1.00"),
+             "priced": True, "title": "Normal 2"},
+            {"id": "T2b", "agent": "a", "status": "done", "cost": Decimal("1.00"),
+             "priced": True, "title": "Normal 3"},
+            {"id": "T3", "agent": "b", "status": "failed", "cost": Decimal("6.00"),
+             "priced": True, "title": "SECRET_CANARY_TITLE /Users/alice/secret ses_999"},
+            {"id": "T4", "agent": "b", "status": "done", "cost": Decimal("5.00"),
+             "priced": True, "title": "Exact floor boundary"},
+        ]
+        plain = tasks.detect_runaway_tasks(floor_rows, anonymize=False)
+        self.assertEqual(1, len(plain))
+        self.assertEqual("T3", plain[0]["task_id"])
+        self.assertEqual(6.0, plain[0]["cost_usd"])
+        self.assertEqual(6.0, plain[0]["multiple_of_median"])
+        self.assertEqual("failed", plain[0]["status"])
+        self.assertIn("SECRET_CANARY_TITLE", plain[0]["title"])
+
+        anon = tasks.detect_runaway_tasks(floor_rows, anonymize=True)
+        self.assertEqual(1, len(anon))
+        self.assertNotIn("title", anon[0])
+        serialized = json.dumps(anon, allow_nan=False)
+        self.assertNotIn("SECRET_CANARY_TITLE", serialized)
+        self.assertNotIn("/Users/alice", serialized)
+        self.assertNotIn("ses_999", serialized)
+
+        # 3 * median ($12.00) beats floor ($5.00); median of [4,4,4,4,10,12,12.01] = 4.00
+        scaled_rows = [
+            {"id": "M1", "agent": "a", "status": "done", "cost": Decimal("4.00"), "priced": True},
+            {"id": "M2", "agent": "a", "status": "done", "cost": Decimal("4.00"), "priced": True},
+            {"id": "M2b", "agent": "a", "status": "done", "cost": Decimal("4.00"), "priced": True},
+            {"id": "M2c", "agent": "a", "status": "done", "cost": Decimal("4.00"), "priced": True},
+            {"id": "M3", "agent": "a", "status": "done", "cost": Decimal("10.00"), "priced": True},
+            {"id": "M4", "agent": "a", "status": "done", "cost": Decimal("12.00"), "priced": True},
+            {"id": "M5", "agent": "a", "status": "done", "cost": Decimal("12.01"), "priced": True},
+        ]
+        scaled = tasks.detect_runaway_tasks(scaled_rows)
+        self.assertEqual(["M5"], [r["task_id"] for r in scaled])
+        self.assertEqual(3.0, scaled[0]["multiple_of_median"])
+
+        # Zero median avoids divide-by-zero / Inf / NaN
+        zero_median = [
+            {"id": "Z1", "agent": "a", "status": "done", "cost": Decimal("0.00"), "priced": True},
+            {"id": "Z2", "agent": "a", "status": "done", "cost": Decimal("0.00"), "priced": True},
+            {"id": "Z3", "agent": "a", "status": "done", "cost": Decimal("5.50"), "priced": True},
+            {"id": "BAD", "agent": "a", "status": "done", "cost": float("nan"), "priced": True},
+            {"id": "INF", "agent": "a", "status": "done", "cost": float("inf"), "priced": True},
+        ]
+        zero_flagged = tasks.detect_runaway_tasks(zero_median)
+        self.assertEqual(["Z3"], [r["task_id"] for r in zero_flagged])
+        self.assertIsNone(zero_flagged[0]["multiple_of_median"])
+        json.dumps(zero_flagged, allow_nan=False)
+
+    def test_build_tasks_analytics_json_safe_and_live_snapshot_compat(self):
+        from tokens_cli import live_snapshot
+        # Use claude-sonnet-4-5 ($3/$15 per 1M) for predictable high cost.
+        self.fake_command(export([
+            task("T-cheap-1", "worker-a", [
+                segment("claude-code", "s1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")],
+                title="Cheap 1"),
+            task("T-cheap-2", "worker-a", [
+                segment("claude-code", "s2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")],
+                title="Cheap 2"),
+            task("T-runaway", "worker-b", [
+                segment("cline", "s3", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")],
+                title="SUPER_SECRET_RUNAWAY", status="failed", merged=False),
+            task("T-unpriced", "worker-c", [
+                segment("qwen-code", "s4", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")],
+                title="Unpriced model"),
+        ]))
+        records = [
+            dict(
+                record("s1", "2026-11-19T10:05:00Z", total=1000,
+                       parts=(600, 400, 0, 0, 0), model="claude-sonnet-5.5"),
+                billing=readers._claude_billing({
+                    "input_tokens": 600, "output_tokens": 400,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                }),
+            ),
+            dict(
+                record("s2", "2026-11-19T10:05:00Z", total=1000,
+                       parts=(600, 400, 0, 0, 0), model="claude-sonnet-5.5"),
+                billing=readers._claude_billing({
+                    "input_tokens": 600, "output_tokens": 400,
+                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                }),
+            ),
+            dict(
+                record("s3", "2026-11-19T10:05:00Z", source="cline", total=1_000_000,
+                       parts=(200_000, 500_000, 300_000, 0, 0), model="claude-sonnet-5.5"),
+                billing=readers._cline_billing({
+                    "tokensIn": 200_000, "tokensOut": 500_000,
+                    "cacheReads": 300_000, "cacheWrites": 0,
+                }),
+            ),
+            record("s4", "2026-11-19T10:05:00Z", source="qwen", total=5000,
+                   parts=(4000, 1000, 0, 0, 0), model="nonexistent-unpriced-model-xyz"),
+        ]
+        # Default build_tasks stays 100% compatible with live_snapshot._tasks_shape.
+        legacy, _ = self.build(records)
+        legacy_anon, _ = self.build(records, anonymize=True)
+        live_snapshot._tasks_shape(legacy)
+        live_snapshot._tasks_shape(legacy_anon)
+        self.assertNotIn("agent_leaderboard", legacy)
+        self.assertNotIn("runaway_tasks", legacy)
+
+        # Opt-in include_analytics=True adds leaderboard & runaway_tasks.
+        rich, _ = self.build(records, include_analytics=True, anonymize=True)
+        raw_json = json.dumps(rich, allow_nan=False)
+        self.assertNotIn("SUPER_SECRET_RUNAWAY", raw_json)
+        self.assertNotIn("s3", [r.get("task_id") for r in rich["runaway_tasks"]])
+        lb = {r["agent"]: r for r in rich["agent_leaderboard"]}
+        self.assertEqual("cline", lb["worker-b"]["source"])
+        self.assertEqual(0.3, lb["worker-b"]["cache_read_share"])
+        self.assertIsNone(lb["worker-c"]["total_usd"])
+        self.assertEqual(1, lb["worker-c"]["unpriced_tasks"])
+        self.assertEqual(["T-runaway"], [r["task_id"] for r in rich["runaway_tasks"]])
+        self.assertNotIn("title", rich["runaway_tasks"][0])
+
+        # Verify loading=True branch compatibility as well.
+        import threading
+        gate = self.root / "release-loading-compat"
+        self.fake_command(export([]), gate_file=gate)
+        done = threading.Event()
+        tasks.add_refresh_listener(done.set)
+        self.addCleanup(tasks.remove_refresh_listener, done.set)
+        loading_legacy, _ = self.build(records, background=True)
+        live_snapshot._tasks_shape(loading_legacy)
+        self.assertNotIn("agent_leaderboard", loading_legacy)
+        loading_rich, _ = self.build(records, background=True, include_analytics=True)
+        self.assertEqual([], loading_rich["agent_leaderboard"])
+        self.assertEqual([], loading_rich["runaway_tasks"])
+        gate.touch()
+        self.assertTrue(done.wait(20))
