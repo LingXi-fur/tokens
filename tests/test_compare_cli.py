@@ -1358,6 +1358,35 @@ class CompareHybridRoutingTests(unittest.TestCase):
         self.assertEqual(rc_sh, 0, err_sh)
         self.assertEqual(json.loads(out_sh)["routing"]["total_priced_calls"], 2)
 
+        # Single-sided --until with 0 matches must NOT invert period_start > period_end
+        rc_u0, out_u0, err_u0 = _run_cli(
+            [
+                "compare", "--demo", "--route", "claude-haiku-5.5",
+                "--until", "2026-01-01", "--timezone", "UTC", "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_u0, 0, err_u0)
+        p_u0 = json.loads(out_u0)
+        self.assertEqual(p_u0["period_start"], "2026-01-01")
+        self.assertEqual(p_u0["period_end"], "2026-01-01")
+        self.assertEqual(p_u0["days"], 1)
+        self.assertNotIn("all history", compare_cli.format_terminal(p_u0, lang="en"))
+
+        # Single-sided --since keeps days consistent with displayed interval
+        rc_s1, out_s1, err_s1 = _run_cli(
+            [
+                "compare", "--demo", "--route", "claude-haiku-5.5",
+                "--since", "2026-01-01", "--timezone", "UTC", "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_s1, 0, err_s1)
+        p_s1 = json.loads(out_s1)
+        self.assertEqual(p_s1["period_start"], "2026-01-01")
+        self.assertEqual(p_s1["period_end"], "2026-12-23")
+        self.assertEqual(p_s1["days"], (date(2026, 12, 23) - date(2026, 1, 1)).days + 1)
+
         # --demo never reads logs or network
         with mock.patch.object(readers, "read_all", side_effect=AssertionError("must not read logs")), \
              mock.patch.object(sources, "resolve", side_effect=AssertionError("must not resolve sources")), \
@@ -1376,6 +1405,7 @@ class CompareHybridRoutingTests(unittest.TestCase):
     def test_route_bad_inputs_and_conflicts_single_line_exit_2_en_and_zh(self):
         cases = [
             (["compare", "--route", "nonexistent-model-xyz"], "no pricing data", "缺少定价数据"),
+            (["compare", "--route", "bad\nmodel\rname"], "no pricing data", "缺少定价数据"),
             (["compare", "--route", ""], "invalid value for --route", "--route"),
             (["compare", "--route", "   "], "invalid value for --route", "--route"),
             (["compare", "--route"], "missing value for --route", "缺少参数值"),

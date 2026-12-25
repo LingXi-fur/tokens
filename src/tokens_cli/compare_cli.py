@@ -871,6 +871,20 @@ def _compute_period_bounds(
     max_day: Optional[str],
     anchor: date,
 ) -> Tuple[str, str, int]:
+    if since is not None and until is None:
+        period_start = since
+        period_end = max(since, max_day or anchor.isoformat())
+        computed_days = days if days is not None else (
+            (date.fromisoformat(period_end) - date.fromisoformat(period_start)).days + 1
+        )
+        return period_start, period_end, computed_days
+    if since is None and until is not None:
+        period_start = min(min_day, until) if min_day is not None else until
+        period_end = until
+        computed_days = days if days is not None else (
+            (date.fromisoformat(period_end) - date.fromisoformat(period_start)).days + 1
+        )
+        return period_start, period_end, computed_days
     period_start = since if since is not None else (min_day or anchor.isoformat())
     period_end = until if until is not None else (max_day or anchor.isoformat())
     if days is None and min_day and max_day:
@@ -2390,7 +2404,7 @@ def run_cli(
                 overrides=pricing_overrides.to_decimal_rates(),
             )
         except _UnpricedRouteError:
-            return _fail(opts["lang"], "err_unpriced_route", model=opts["route"])
+            return _fail(opts["lang"], "err_unpriced_route", model=repr(opts["route"]))
 
     if opts["demo"]:
         records = _demo_records(anchor, tz_obj)
@@ -2427,7 +2441,7 @@ def run_cli(
             tz_name=opts["timezone"],
         )
     except _UnpricedRouteError:
-        return _fail(opts["lang"], "err_unpriced_route", model=opts["route"])
+        return _fail(opts["lang"], "err_unpriced_route", model=repr(opts["route"]))
 
     fmt = opts["format"]
     if fmt == "json":
