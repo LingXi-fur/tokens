@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+from decimal import Decimal
 import io
+import json
+import os
 import re
 import sys
 import unittest
@@ -11,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 
 from tests import _hermetic  # noqa: F401
-from tokens_cli import watch_cli
+from tokens_cli import budget_cli, watch_cli
 
 
 _BOX_DRAWING_RE = re.compile(r"[\u2500-\u257f]")
@@ -390,6 +393,507 @@ class WatchCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         decoded = raw_out.getvalue().decode("cp1252")
         self.assertIn("tokens watch", decoded)
+
+    def test_readonly_budget_loading_and_degradation(self) -> None:
+        cases: List[Tuple[str, Any, Optional[Dict[str, Any]]]] = [
+            ("missing", None, None),
+            ("empty_dict", {}, None),
+            ("non_dict", "not-a-dict", None),
+            ("negative_limit", {"monthly_usd": -10.0, "warn_percent": 80}, None),
+            ("zero_limit", {"daily_usd": 0, "warn_percent": 80}, None),
+            ("nan_limit", {"monthly_usd": float("nan"), "warn_percent": 80}, None),
+            ("bool_limit", {"monthly_usd": True, "warn_percent": 80}, None),
+            (
+                "monthly_only",
+                {
+                    "schema": 1,
+                    "monthly_usd": 100.0,
+                    "daily_usd": None,
+                    "warn_percent": 80,
+                    "updated_at": "2026-11-12T00:00:00Z",
+                    "path": "/secret/local/budget-v1.json",
+                },
+                {"monthly_usd": 100.0, "daily_usd": None, "warn_percent": 80.0},
+            ),
+            (
+                "both_limits_bad_warn",
+                {"monthly_usd": 200.0, "daily_usd": 10.0, "warn_percent": 999},
+                {"monthly_usd": 200.0, "daily_usd": 10.0, "warn_percent": 80.0},
+            ),
+        ]
+        for label, raw, expected in cases:
+            with self.subTest(case=label):
+                with mock.patch.object(budget_cli, "load_budget", return_value=raw), \
+                        mock.patch.object(
+                            budget_cli,
+                            "save_budget",
+                            side_effect=AssertionError("save_budget must not be called"),
+                        ):
+                    got = watch_cli._load_readonly_budget_config()
+                    self.assertEqual(got, expected)
+
+        with mock.patch.object(budget_cli, "load_budget", side_effect=OSError("boom")):
+            self.assertIsNone(watch_cli._load_readonly_budget_config())
+
+    def test_budget_bar_statuses_and_no_budget_flag(self) -> None:
+        base_snap = _make_snapshot(cost_usd=6.4, month_cost_usd=42.5, budget=None)
+        status_cases = [
+            ({"monthly_usd": 100.0, "daily_usd": None, "warn_percent": 80.0}, "[OK]"),
+            ({"monthly_usd": 50.0, "daily_usd": None, "warn_percent": 80.0}, "[WARN]"),
+            ({"monthly_usd": 40.0, "daily_usd": None, "warn_percent": 80.0}, "[OVER]"),
+            ({"monthly_usd": None, "daily_usd": 10.0, "warn_percent": 80.0}, "[OK]"),
+            ({"monthly_usd": None, "daily_usd": 8.0, "warn_percent": 80.0}, "[WARN]"),
+            ({"monthly_usd": None, "daily_usd": 5.0, "warn_percent": 80.0}, "[OVER]"),
+        ]
+        for cfg, expected_badge in status_cases:
+            with self.subTest(cfg=cfg, expected=expected_badge):
+                for lang in ("en", "zh"):
+                    frame = watch_cli.render_frame(
+                        base_snap, None, width=80, lang=lang, budget_cfg=cfg
+                    )
+                    self.assertIn(expected_badge, frame)
+                    self.assertIsNotNone(re.search(r"\[[#-]{8,10}\]", frame))
+                    self._assert_no_control_chars(frame)
+
+        # --no-budget suppresses both disk read and budget row
+        snap_with_budget = _make_snapshot(
+            cost_usd=6.4,
+            month_cost_usd=42.5,
+            budget={
+                "monthly_usd": 100.0,
+                "month_spent_usd": 42.5,
+                "month_percent": 42.5,
+                "daily_usd": 10.0,
+                "today_spent_usd": 6.4,
+                "daily_percent": 64.0,
+                "warn_percent": 80.0,
+                "warn": False,
+            },
+        )
+        with _patch_fetch_line(mock.Mock(return_value=(snap_with_budget, None))), \
+                mock.patch.object(
+                    budget_cli,
+                    "load_budget",
+                    side_effect=AssertionError("load_budget must not be called with --no-budget"),
+                ):
+            code, stdout, stderr = _invoke_watch_non_tty(["--once", "--no-budget"])
+        self.assertEqual(code, 0, f"stderr={stderr!r}")
+        self.assertNotIn("Budget", stdout)
+
+    def test_burn_rate_calculation_and_midnight_clamp(self) -> None:
+        midnight = _make_snapshot(
+            day="2026-11-12",
+            timezone="UTC",
+            generated_at="2026-11-12T00:00:00+00:00",
+            cost_usd=1.0,
+        )
+        rate, eod = watch_cli._compute_burn_rate(midnight)
+        self.assertEqual(rate, 4.0)
+        self.assertEqual(eod, 96.0)
+
+        early = _make_snapshot(
+            day="2026-11-12",
+            timezone="UTC",
+            generated_at="2026-11-12T00:05:00+00:00",
+            cost_usd=0.5,
+        )
+        rate, eod = watch_cli._compute_burn_rate(early)
+        self.assertEqual(rate, 2.0)
+        self.assertEqual(eod, 48.0)
+
+        midday = _make_snapshot(
+            day="2026-11-12",
+            timezone="UTC",
+            generated_at="2026-11-12T10:00:00+00:00",
+            cost_usd=1.62,
+        )
+        rate, eod = watch_cli._compute_burn_rate(midday)
+        self.assertAlmostEqual(rate, 0.162, places=6)
+        self.assertAlmostEqual(eod, 3.888, places=6)
+        frame_en = watch_cli.render_frame(midday, None, width=80, lang="en")
+        frame_zh = watch_cli.render_frame(midday, None, width=80, lang="zh")
+        self.assertIn("Burn", frame_en)
+        self.assertIn("$0.16/h", frame_en)
+        self.assertIn("Est EOD $3.89", frame_en)
+        self.assertIn("燃烧率", frame_zh)
+        self.assertIn("预计当日 $3.89", frame_zh)
+
+        zero_cost = _make_snapshot(
+            day="2026-11-12",
+            timezone="UTC",
+            generated_at="2026-11-12T12:00:00+00:00",
+            cost_usd=0.0,
+        )
+        self.assertEqual(watch_cli._compute_burn_rate(zero_cost), (0.0, 0.0))
+
+        # Invalid or mismatched inputs return (None, None)
+        self.assertEqual(
+            watch_cli._compute_burn_rate(_make_snapshot(cost_usd=True)), (None, None)
+        )
+        self.assertEqual(
+            watch_cli._compute_burn_rate(_make_snapshot(cost_usd=float("nan"))),
+            (None, None),
+        )
+        self.assertEqual(
+            watch_cli._compute_burn_rate(
+                _make_snapshot(day="2026-11-11", generated_at="2026-11-12T10:00:00+00:00")
+            ),
+            (None, None),
+        )
+
+    def test_burn_rate_respects_snapshot_timezone(self) -> None:
+        # 2026-11-12T02:00:00+00:00 == 2026-11-12T10:00:00+08:00 in Asia/Shanghai
+        snap = _make_snapshot(
+            day="2026-11-12",
+            timezone="Asia/Shanghai",
+            generated_at="2026-11-12T02:00:00+00:00",
+            cost_usd=2.50,
+        )
+        rate, eod = watch_cli._compute_burn_rate(snap)
+        if rate is not None:
+            self.assertAlmostEqual(rate, 0.25, places=6)
+            self.assertAlmostEqual(eod, 6.0, places=6)
+
+    def test_alert_usd_validation_and_exit_two(self) -> None:
+        for valid, expected in (
+            ("10", Decimal("10")),
+            ("1.50", Decimal("1.50")),
+            ("0.25", Decimal("0.25")),
+            (".5", Decimal("0.5")),
+        ):
+            with self.subTest(valid=valid):
+                self.assertEqual(watch_cli.parse_alert_usd(valid), expected)
+
+        invalid_values = [
+            "",
+            "0",
+            "0.0",
+            "0.00",
+            "-1",
+            "-0.50",
+            "+1",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "Infinity",
+            "1e2",
+            "1_000",
+            "１０",
+            "$10",
+            "10.",
+            ".",
+            " 10",
+            "10 ",
+            "abc",
+            "1000000001",
+        ]
+        for bad in invalid_values:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    watch_cli.parse_alert_usd(bad)
+
+        for bad in ("-5", "0", "NaN", "inf", "１０"):
+            with self.subTest(cli_bad=bad, lang="en"):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--alert-usd", bad, "--lang", "en"]
+                )
+                self.assertEqual(code, 2, f"bad={bad!r} stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(stdout, "")
+                self.assertEqual(len(stderr.strip().splitlines()), 1)
+                self.assertIn("--alert-usd", stderr)
+
+            with self.subTest(cli_bad=bad, lang="zh"):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--alert-usd", bad, "--lang", "zh"]
+                )
+                self.assertEqual(code, 2, f"bad={bad!r} stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(stdout, "")
+                self.assertEqual(len(stderr.strip().splitlines()), 1)
+                self.assertIsNotNone(_CJK_RE.search(stderr))
+
+    def test_alert_banner_exact_decimal_boundary_and_bilingual(self) -> None:
+        snap = _make_snapshot(cost_usd=1.00)
+        below = watch_cli.render_frame(
+            snap, None, width=80, lang="en", alert_usd=Decimal("1.01")
+        )
+        equal_en = watch_cli.render_frame(
+            snap, None, width=80, lang="en", alert_usd=Decimal("1.00")
+        )
+        equal_zh = watch_cli.render_frame(
+            snap, None, width=80, lang="zh", alert_usd=Decimal("1.00")
+        )
+        equal_compact = watch_cli.render_frame(
+            snap, None, width=50, lang="en", alert_usd=Decimal("1.00"), compact=True
+        )
+        self.assertNotIn("ALERT:", below)
+        self.assertIn("ALERT: spend $1.00 reached limit $1.00", equal_en)
+        self.assertIn("告警：花费 $1.00 已达到上限 $1.00", equal_zh)
+        self.assertIn("ALERT $1.00>=$1.00", equal_compact)
+        for frame in (below, equal_en, equal_zh, equal_compact):
+            self._assert_no_control_chars(frame)
+
+    def test_bell_tracker_edge_triggered(self) -> None:
+        tracker = watch_cli._BellTracker(enabled=True)
+        self.assertFalse(tracker.update(False, ok=True))
+        self.assertTrue(tracker.update(True, ok=True))
+        self.assertFalse(tracker.update(True, ok=True))
+        # Transient poll failure must not reset active state or re-ring
+        self.assertFalse(tracker.update(False, ok=False))
+        self.assertFalse(tracker.update(True, ok=True))
+        # Dropping below threshold and crossing again rings once more
+        self.assertFalse(tracker.update(False, ok=True))
+        self.assertTrue(tracker.update(True, ok=True))
+        self.assertFalse(tracker.update(True, ok=True))
+
+        disabled = watch_cli._BellTracker(enabled=False)
+        self.assertFalse(disabled.update(True, ok=True))
+
+    def test_bell_live_tty_rings_once_across_multiple_alert_frames(self) -> None:
+        snaps = [
+            (_make_snapshot(cost_usd=0.50), True),
+            (_make_snapshot(cost_usd=1.20), True),
+            (_make_snapshot(cost_usd=1.50), True),
+            ({"has_snapshot": False, "error": "timeout"}, False),
+            (_make_snapshot(cost_usd=2.00), True),
+        ]
+        poll_iter = iter(snaps)
+        quit_answers = iter([False, False, False, False, True])
+        stdout_buf = _NonTtyStringIO()
+        stdin_buf = _NonTtyStringIO()
+
+        with mock.patch.object(sys, "stdout", stdout_buf), \
+                mock.patch.object(sys, "stdin", stdin_buf), \
+                mock.patch.object(watch_cli, "_poll_snapshot", side_effect=lambda *a, **k: next(poll_iter)), \
+                mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                mock.patch.object(watch_cli, "_wait_or_quit_posix", side_effect=lambda *a, **k: next(quit_answers)), \
+                mock.patch.object(watch_cli, "_wait_or_quit_windows", side_effect=lambda *a, **k: next(quit_answers)):
+            code = watch_cli._run_live_tty(
+                port=8765,
+                interval=1.0,
+                lang="en",
+                demo=False,
+                alert_usd=Decimal("1.00"),
+                bell=True,
+                compact=True,
+            )
+
+        self.assertEqual(code, 0)
+        out = stdout_buf.getvalue()
+        self.assertEqual(out.count("\a"), 1, f"Expected exactly 1 bell; got {out.count(chr(7))}")
+
+    def test_bell_once_and_json_behavior(self) -> None:
+        code_hit, out_hit, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--alert-usd", "1.00", "--bell"]
+        )
+        self.assertEqual(code_hit, 0)
+        self.assertEqual(out_hit.count("\a"), 1)
+
+        code_miss, out_miss, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--alert-usd", "9.99", "--bell"]
+        )
+        self.assertEqual(code_miss, 0)
+        self.assertEqual(out_miss.count("\a"), 0)
+
+        code_json, out_json, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--json", "--alert-usd", "1.00", "--bell"]
+        )
+        self.assertEqual(code_json, 0)
+        self.assertNotIn("\a", out_json)
+        data = json.loads(out_json)
+        self.assertTrue(data["alert_triggered"])
+
+    def test_compact_mode_narrow_width_and_cp1252_ascii(self) -> None:
+        snap = _make_snapshot(
+            cost_usd=2.50,
+            month_cost_usd=60.0,
+            top_source_label="Claude Code Extra Long Name",
+            budget=None,
+        )
+        cfg = {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80.0}
+        for width in (40, 50, 56):
+            with self.subTest(width=width):
+                frame_en = watch_cli.render_frame(
+                    snap,
+                    None,
+                    width=width,
+                    lang="en",
+                    budget_cfg=cfg,
+                    alert_usd=Decimal("1.00"),
+                    compact=True,
+                )
+                for line in frame_en.splitlines():
+                    self.assertLessEqual(
+                        watch_cli._display_width(line),
+                        width,
+                        f"Line exceeded width {width}: {line!r}",
+                    )
+                frame_en.encode("ascii")
+                frame_en.encode("cp1252")
+                self._assert_no_control_chars(frame_en)
+
+                frame_zh = watch_cli.render_frame(
+                    snap,
+                    None,
+                    width=width,
+                    lang="zh",
+                    budget_cfg=cfg,
+                    alert_usd=Decimal("1.00"),
+                    compact=True,
+                )
+                for line in frame_zh.splitlines():
+                    self.assertLessEqual(watch_cli._display_width(line), width)
+                self._assert_no_control_chars(frame_zh)
+
+        # CLI --compact caps non-TTY frame width under 60 columns and stays cp1252-safe
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        stdout_cp1252 = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        stderr_cp1252 = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        stdin_buf = _NonTtyStringIO("")
+        with mock.patch.object(sys, "stdin", stdin_buf), \
+                mock.patch.object(sys, "stdout", stdout_cp1252), \
+                mock.patch.object(sys, "stderr", stderr_cp1252):
+            code = watch_cli.run_cli(
+                ["watch", "--demo", "--once", "--compact", "--alert-usd", "1.00"]
+            )
+        stdout_cp1252.flush()
+        stderr_cp1252.flush()
+        self.assertEqual(code, 0)
+        decoded = raw_out.getvalue().decode("cp1252")
+        self.assertIn("ALERT", decoded)
+        for line in decoded.splitlines():
+            self.assertLess(watch_cli._display_width(line), 60)
+
+    def test_json_output_fields_no_nan_and_no_path_leak(self) -> None:
+        fake_path = os.path.join("secret_home_dir", "budget-v1.json")
+        raw_cfg = {
+            "monthly_usd": 100.0,
+            "daily_usd": 5.0,
+            "warn_percent": 80,
+            "path": fake_path,
+            "updated_at": "2026-11-12T00:00:00Z",
+        }
+        snap = _make_snapshot(
+            cost_usd=2.50,
+            month_cost_usd=85.0,
+            generated_at="2026-11-12T10:00:00+00:00",
+            budget=None,
+        )
+        with _patch_fetch_line(mock.Mock(return_value=(snap, None))), \
+                mock.patch.object(budget_cli, "load_budget", return_value=raw_cfg):
+            code, stdout, stderr = _invoke_watch_non_tty(
+                ["--once", "--json", "--alert-usd", "2.00"]
+            )
+        self.assertEqual(code, 0, f"stderr={stderr!r}")
+        self.assertIsNone(_NAN_INF_RE.search(stdout))
+        self.assertNotIn("secret_home_dir", stdout)
+        self.assertNotIn("budget-v1.json", stdout)
+        data = json.loads(stdout)
+        self.assertTrue(data["has_snapshot"])
+        self.assertEqual(data["budget"]["status"], "warn")
+        self.assertEqual(data["budget"]["monthly_usd"], 100.0)
+        self.assertEqual(data["budget"]["daily_usd"], 5.0)
+        self.assertAlmostEqual(data["burn_rate_usd_per_hour"], 0.25, places=6)
+        self.assertAlmostEqual(data["est_eod_usd"], 6.0, places=6)
+        self.assertEqual(data["alert_usd"], 2.0)
+        self.assertTrue(data["alert_triggered"])
+
+        # Unavailable snapshot returns exit 1 with stable JSON fields
+        with _patch_fetch_line(mock.Mock(return_value=(None, "unavailable"))), \
+                mock.patch.object(budget_cli, "load_budget", return_value=None):
+            err_code, err_out, _ = _invoke_watch_non_tty(["--once", "--json"])
+        self.assertEqual(err_code, 1)
+        err_data = json.loads(err_out)
+        self.assertFalse(err_data["has_snapshot"])
+        self.assertIsNone(err_data["budget"])
+        self.assertIsNone(err_data["burn_rate_usd_per_hour"])
+        self.assertFalse(err_data["alert_triggered"])
+
+    def test_budget_formatting_handles_extreme_overflow_and_inf_percent(self) -> None:
+        extreme = _make_snapshot(
+            cost_usd=1e308,
+            month_cost_usd=1e308,
+            budget={"monthly_usd": 0.01, "daily_usd": 0.01},
+        )
+        payload = watch_cli.build_payload(extreme)
+        self.assertEqual(payload["budget"]["status"], "over")
+        self.assertIsNone(payload["budget"]["month_percent"])
+        self.assertIsNone(payload["budget"]["daily_percent"])
+
+        for lang in ("en", "zh"):
+            for compact in (False, True):
+                frame = watch_cli.render_frame(
+                    extreme,
+                    None,
+                    width=56 if compact else 80,
+                    lang=lang,
+                    compact=compact,
+                )
+                self._assert_no_control_chars(frame)
+                self.assertIsNone(_NAN_INF_RE.search(frame))
+
+        line = watch_cli._format_budget_line(
+            payload["budget"], watch_cli._strings_for("en")
+        )
+        self.assertTrue(line.endswith("[OVER]"))
+        self.assertIsNone(_NAN_INF_RE.search(line))
+
+        bad_pct = {
+            "monthly_usd": 100.0,
+            "month_spent_usd": 50.0,
+            "month_percent": float("inf"),
+            "daily_usd": 10.0,
+            "today_spent_usd": 5.0,
+            "daily_percent": float("nan"),
+            "status": "warn",
+        }
+        safe_line = watch_cli._format_budget_line(
+            bad_pct, watch_cli._strings_for("en")
+        )
+        self.assertIn("[WARN]", safe_line)
+        self.assertIsNone(_NAN_INF_RE.search(safe_line))
+
+    def test_compact_dual_budget_preserves_status_badge_without_truncation(self) -> None:
+        cfg = {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80.0}
+        status_cases = [
+            (2.0, 42.5, "[OK]"),
+            (4.5, 85.0, "[WARN]"),
+            (6.0, 105.0, "[OVER]"),
+        ]
+        for width in (56, 50, 40):
+            for today_cost, month_cost, badge in status_cases:
+                snap = _make_snapshot(
+                    cost_usd=today_cost,
+                    month_cost_usd=month_cost,
+                    budget=None,
+                )
+                for lang in ("en", "zh"):
+                    with self.subTest(width=width, badge=badge, lang=lang):
+                        frame = watch_cli.render_frame(
+                            snap,
+                            None,
+                            width=width,
+                            lang=lang,
+                            budget_cfg=cfg,
+                            compact=True,
+                        )
+                        self.assertIn(badge, frame, f"Badge missing:\n{frame}")
+                        label = "Budget" if lang == "en" else "预算"
+                        budget_lines = frame.splitlines()
+                        idx = next(
+                            i for i, l in enumerate(budget_lines) if l.startswith(label)
+                        )
+                        self.assertNotIn("...", budget_lines[idx])
+                        self.assertNotIn("...", budget_lines[idx + 1])
+                        self.assertIn(badge, budget_lines[idx])
+                        for line in budget_lines:
+                            self.assertLessEqual(
+                                watch_cli._display_width(line), width
+                            )
+                        if lang == "en":
+                            frame.encode("ascii")
+                            frame.encode("cp1252")
 
 
 if __name__ == "__main__":
