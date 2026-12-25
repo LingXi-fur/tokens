@@ -24,6 +24,9 @@ BUDGET_SCHEMA = 1
 DEFAULT_WARN_PERCENT = 80
 MAX_BUDGET_USD = 1_000_000_000.0
 PROGRESS_WIDTH = 20
+DEFAULT_HISTORY_MONTHS = 6
+MAX_HISTORY_MONTHS = 12
+HISTORY_BAR_WIDTH = 8
 
 _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
@@ -53,6 +56,26 @@ _DEMO_BY_SOURCE = (
     {"source": "codex", "spent_usd": 21.40, "priced_tokens": 3_700_000, "unpriced_tokens": 0},
     {"source": "gemini", "spent_usd": 7.80, "priced_tokens": 1_400_000, "unpriced_tokens": 100_000},
     {"source": "opencode", "spent_usd": 3.00, "priced_tokens": 500_000, "unpriced_tokens": 25_000},
+)
+# Offsets 0..11 months back from the current month (0 = current month).
+_DEMO_HISTORY_FACTORS = (
+    Decimal("1.00"),   # 0m:  $84.50 (WARN vs $100)
+    Decimal("0.88"),   # -1m: $74.36 (OK)
+    Decimal("0.94"),   # -2m: $79.43 (OK)
+    Decimal("0.72"),   # -3m: $60.84 (OK)
+    Decimal("1.28"),   # -4m: $108.16 (OVER, breaks streak -> 4-month streak)
+    Decimal("0.81"),   # -5m: $68.45 (OK)
+    Decimal("0.76"),   # -6m: $64.22 (OK)
+    Decimal("1.05"),   # -7m: $88.73 (WARN)
+    Decimal("0.65"),   # -8m: $54.93 (OK)
+    Decimal("1.22"),   # -9m: $103.09 (OVER)
+    Decimal("0.84"),   # -10m: $70.98 (OK)
+    Decimal("0.70"),   # -11m: $59.15 (OK)
+)
+_DEMO_HISTORY_UNPRICED = (
+    _DEMO_MONTH_UNPRICED_TOKENS,
+    90_000, 65_000, 40_000, 110_000, 50_000,
+    35_000, 80_000, 20_000, 95_000, 45_000, 30_000,
 )
 _TOP_SOURCES_DISPLAY_LIMIT = 4
 _MD_ESCAPE_RE = re.compile(r"([\\`*_{}\[\]()#+\-!|~<>])")
@@ -97,8 +120,17 @@ _BUDGET_TEXT = {
         "err_tool_source": "unknown source {source!r}; choose from {choices}",
         "err_tool_amount": "invalid USD limit {amount!r} for {source}; expected a finite ASCII positive number (<= {max_usd})",
         "err_tool_conflict": "cannot both set and clear tool budget for: {tools}",
+        "err_history_months": "invalid --history value {value!r}; expected an ASCII integer between 1 and {max_months}",
         "err_incomplete": "Local log collection is incomplete; budget spend could not be computed.",
         "err_format_conflict": "--json cannot be combined with --format {fmt}",
+        "history_heading": "  Monthly history (last {months} months):",
+        "history_heading_one": "  Monthly history (last {months} month):",
+        "history_streak": "Under-budget streak: {streak} months",
+        "history_streak_one": "Under-budget streak: {streak} month",
+        "history_variance_headroom": "Cumulative headroom: {amount}",
+        "history_variance_over": "Cumulative overspend: {amount}",
+        "history_avg": "Avg: {amount}/mo",
+        "history_total": "Total: {amount}",
         "check_demo_tag": " [Demo]",
         "check_verdict_ok": "PASS",
         "check_verdict_warn": "WARN",
@@ -176,8 +208,17 @@ _BUDGET_TEXT = {
         "err_tool_source": "未知来源 {source!r}；可选：{choices}",
         "err_tool_amount": "{source} 的美元上限 {amount!r} 无效；请输入有限的 ASCII 正数（<= {max_usd}）",
         "err_tool_conflict": "不能同时设置并清除同一工具的预算：{tools}",
+        "err_history_months": "无效的 --history 参数 {value!r}；请输入 1 到 {max_months} 之间的 ASCII 整数",
         "err_incomplete": "本地日志读取不完整，无法计算当前预算花费。",
         "err_format_conflict": "--json 不能与 --format {fmt} 同时使用",
+        "history_heading": "  近 {months} 个月预算历史：",
+        "history_heading_one": "  近 {months} 个月预算历史：",
+        "history_streak": "连续达标：{streak} 个月",
+        "history_streak_one": "连续达标：{streak} 个月",
+        "history_variance_headroom": "累计结余：{amount}",
+        "history_variance_over": "累计超支：{amount}",
+        "history_avg": "月均：{amount}/月",
+        "history_total": "合计：{amount}",
         "check_demo_tag": " [示例]",
         "check_verdict_ok": "PASS",
         "check_verdict_warn": "WARN",
@@ -243,6 +284,7 @@ _BUDGET_HELP = {
         "fail_on": "exit nonzero on over (exit 11) or warn (exit 10; default: over)",
         "format": "output format: term, json, or github-summary (default: term)",
         "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
+        "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
         "demo": "use deterministic synthetic demo data without reading local logs or config",
         "json": "print machine-readable JSON",
         "lang": "output language (en or zh)",
@@ -258,6 +300,8 @@ _BUDGET_HELP = {
         "ex_status": (
             "Examples:\n"
             "  tokens budget status\n"
+            "  tokens budget status --history\n"
+            "  tokens budget status --demo --history 12\n"
             "  tokens budget status --source claude --json"
         ),
         "ex_set": (
@@ -305,6 +349,7 @@ _BUDGET_HELP = {
         "fail_on": "失败策略：over（超限退出 11）或 warn（告警退出 10，默认：over）",
         "format": "输出格式：term、json 或 github-summary（默认：term）",
         "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
+        "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
         "demo": "使用确定性示例数据，不读取本地日志或预算配置",
         "json": "输出机器可读 JSON",
         "lang": "输出语言（en 或 zh）",
@@ -320,6 +365,8 @@ _BUDGET_HELP = {
         "ex_status": (
             "示例：\n"
             "  tokens budget status\n"
+            "  tokens budget status --history\n"
+            "  tokens budget status --demo --history 12\n"
             "  tokens budget status --source claude --json"
         ),
         "ex_set": (
@@ -346,6 +393,7 @@ _BUDGET_HELP = {
 }
 
 _ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_ASCII_UINT_RE = re.compile(r"^[0-9]+\Z", re.ASCII)
 _ASCII_POSITIVE_USD_RE = re.compile(
     r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z",
     re.ASCII,
@@ -838,6 +886,278 @@ def _format_forecast_lines(forecast, *, lang="en", sep="·", markdown=False):
     return lines
 
 
+def _month_sequence(today, months):
+    """Return ``months`` calendar keys (``YYYY-MM``) oldest-to-newest ending at ``today``."""
+    count = max(1, min(MAX_HISTORY_MONTHS, int(months)))
+    base_idx = today.year * 12 + (today.month - 1)
+    seq = []
+    for delta in range(-(count - 1), 1):
+        idx = base_idx + delta
+        year, month = idx // 12, (idx % 12) + 1
+        seq.append(f"{year:04d}-{month:02d}")
+    return seq
+
+
+def _stream_bar_chars(stream=None):
+    target = sys.stdout if stream is None else stream
+    encoding = getattr(target, "encoding", None) or "utf-8"
+    try:
+        "█░".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return "#", "-"
+    return "█", "░"
+
+
+def _history_bar(fill_ratio, *, width=HISTORY_BAR_WIDTH, stream=None):
+    safe_width = max(1, int(width))
+    fill_ch, empty_ch = _stream_bar_chars(stream)
+    if fill_ratio is None or not math.isfinite(fill_ratio) or fill_ratio <= 0.0:
+        filled = 0
+    else:
+        clamped = min(1.0, float(fill_ratio))
+        filled = int(round(clamped * safe_width))
+    filled = max(0, min(safe_width, filled))
+    return (fill_ch * filled) + (empty_ch * (safe_width - filled))
+
+
+def _compute_history(
+    month_seq,
+    month_totals,
+    month_unpriced,
+    *,
+    current_month,
+    monthly_usd,
+    warn_percent,
+):
+    """Aggregate pure-Decimal multi-month budget compliance ledger and streak stats."""
+    limit_dec = Decimal(str(monthly_usd)) if monthly_usd is not None else None
+    history = []
+    total_dec = _ZERO
+    prev_spend_dec = None
+
+    for month_key in month_seq:
+        spend_dec = month_totals.get(month_key, _ZERO)
+        if not isinstance(spend_dec, Decimal):
+            spend_dec = Decimal(str(spend_dec))
+        unpriced = int(month_unpriced.get(month_key, 0))
+        spend_usd = _round_dec(spend_dec, 6)
+
+        if limit_dec is not None:
+            pct_val = _round_dec(spend_dec / limit_dec * Decimal(100), 1)
+            if spend_dec >= limit_dec:
+                status = "over"
+            elif pct_val >= warn_percent:
+                status = "warn"
+            else:
+                status = "ok"
+        else:
+            pct_val = None
+            status = "unconfigured"
+
+        if prev_spend_dec is None or prev_spend_dec <= _ZERO:
+            mom_delta_pct = None
+        else:
+            mom_delta_pct = _round_dec(
+                (spend_dec - prev_spend_dec) / prev_spend_dec * Decimal(100), 1
+            )
+
+        history.append({
+            "month": month_key,
+            "spend_usd": spend_usd,
+            "limit_usd": monthly_usd,
+            "percent": pct_val,
+            "status": status,
+            "mom_delta_pct": mom_delta_pct,
+            "unpriced_tokens": unpriced,
+            "is_current_month": month_key == current_month,
+        })
+        total_dec += spend_dec
+        prev_spend_dec = spend_dec
+
+    count = len(month_seq)
+    total_spend_usd = _round_dec(total_dec, 6)
+    avg_monthly_usd = _round_dec(total_dec / Decimal(count), 6) if count > 0 else 0.0
+
+    if limit_dec is not None:
+        months_under_cap = sum(1 for row in history if row["status"] != "over")
+        months_over_cap = sum(1 for row in history if row["status"] == "over")
+        streak = 0
+        for row in reversed(history):
+            if row["status"] == "over":
+                break
+            streak += 1
+        under_budget_streak_months = streak
+        net_variance_usd = _round_dec(limit_dec * Decimal(count) - total_dec, 6)
+    else:
+        months_under_cap = 0
+        months_over_cap = 0
+        under_budget_streak_months = None
+        net_variance_usd = None
+
+    summary = {
+        "months_requested": count,
+        "total_spend_usd": total_spend_usd,
+        "avg_monthly_usd": avg_monthly_usd,
+        "months_under_cap": months_under_cap,
+        "months_over_cap": months_over_cap,
+        "under_budget_streak_months": under_budget_streak_months,
+        "net_variance_usd": net_variance_usd,
+    }
+    return history, summary
+
+
+def _build_demo_history(today, history_months, *, monthly_usd, warn_percent, sources_filter=None):
+    """Build deterministic synthetic multi-month budget history for ``--demo``."""
+    month_seq = _month_sequence(today, history_months)
+    full_spend = sum((Decimal(str(r["spent_usd"])) for r in _DEMO_BY_SOURCE), _ZERO)
+    full_unpriced = sum(r["unpriced_tokens"] for r in _DEMO_BY_SOURCE)
+
+    if sources_filter is None:
+        base_spend = full_spend
+        cur_unpriced = full_unpriced
+    else:
+        allowed = set(sources_filter)
+        base_spend = sum(
+            (Decimal(str(r["spent_usd"])) for r in _DEMO_BY_SOURCE if r["source"] in allowed),
+            _ZERO,
+        )
+        cur_unpriced = sum(r["unpriced_tokens"] for r in _DEMO_BY_SOURCE if r["source"] in allowed)
+
+    unpriced_ratio = (
+        Decimal(cur_unpriced) / Decimal(full_unpriced) if full_unpriced > 0 else _ZERO
+    )
+    month_totals = {}
+    month_unpriced = {}
+    total_len = len(month_seq)
+    for idx, month_key in enumerate(month_seq):
+        offset = total_len - 1 - idx
+        factor = _DEMO_HISTORY_FACTORS[offset] if offset < len(_DEMO_HISTORY_FACTORS) else Decimal("0.80")
+        month_totals[month_key] = (base_spend * factor).quantize(_CENT, rounding=ROUND_HALF_UP)
+        if offset == 0:
+            month_unpriced[month_key] = cur_unpriced
+        else:
+            raw_u = _DEMO_HISTORY_UNPRICED[offset] if offset < len(_DEMO_HISTORY_UNPRICED) else 40_000
+            month_unpriced[month_key] = (
+                raw_u
+                if sources_filter is None
+                else int((Decimal(raw_u) * unpriced_ratio).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+            )
+
+    return _compute_history(
+        month_seq,
+        month_totals,
+        month_unpriced,
+        current_month=today.strftime("%Y-%m"),
+        monthly_usd=monthly_usd,
+        warn_percent=warn_percent,
+    )
+
+
+def _format_history_lines(history, history_summary, *, lang="en", stream=None):
+    """Render compact aligned multi-month budget history ledger for terminal output."""
+    if not isinstance(history, list) or not history:
+        return []
+    sep = _stream_separator(stream)
+    dash = "—" if sep == "·" else "-"
+    months_n = len(history)
+    if isinstance(history_summary, dict):
+        raw_n = history_summary.get("months_requested")
+        if not isinstance(raw_n, bool) and isinstance(raw_n, int) and raw_n >= 1:
+            months_n = raw_n
+
+    heading_key = "history_heading_one" if months_n == 1 else "history_heading"
+    lines = [_text(lang, heading_key, months=months_n)]
+
+    has_limit = any(_is_finite_number(row.get("percent")) for row in history if isinstance(row, dict))
+    max_spend = max(
+        (float(row["spend_usd"]) for row in history if isinstance(row, dict) and _is_finite_number(row.get("spend_usd"))),
+        default=0.0,
+    )
+
+    prepared = []
+    for row in history:
+        if not isinstance(row, dict):
+            continue
+        month = str(row.get("month") or "")
+        is_cur = bool(row.get("is_current_month"))
+        month_col = f"{month}*" if is_cur else f"{month} "
+
+        raw_spend = row.get("spend_usd")
+        spend_val = float(raw_spend) if _is_finite_number(raw_spend) else 0.0
+        spend_str = _format_usd(spend_val)
+
+        raw_pct = row.get("percent")
+        pct_val = float(raw_pct) if _is_finite_number(raw_pct) else None
+        pct_str = f"{pct_val:.1f}%" if pct_val is not None else dash
+
+        if has_limit and pct_val is not None:
+            fill_ratio = pct_val / 100.0
+        elif max_spend > 0.0:
+            fill_ratio = spend_val / max_spend
+        else:
+            fill_ratio = 0.0
+        bar = _history_bar(fill_ratio, width=HISTORY_BAR_WIDTH, stream=stream)
+
+        raw_mom = row.get("mom_delta_pct")
+        if _is_finite_number(raw_mom):
+            mom_val = float(raw_mom)
+            if mom_val == 0.0:
+                mom_val = 0.0
+            mom_str = f"{mom_val:+.1f}%"
+        else:
+            mom_str = dash
+
+        status = row.get("status")
+        badge = f"[{status.upper()}]" if status in ("ok", "warn", "over") else f"[{dash}]"
+        prepared.append((month_col, bar, spend_str, pct_str, mom_str, badge))
+
+    if not prepared:
+        return []
+
+    spend_w = max(7, max(len(r[2]) for r in prepared))
+    pct_w = max(6, max(len(r[3]) for r in prepared))
+    mom_w = max(7, max(len(r[4]) for r in prepared))
+
+    for month_col, bar, spend_str, pct_str, mom_str, badge in prepared:
+        if has_limit:
+            lines.append(
+                f"    {month_col}  {bar}  {spend_str:>{spend_w}}  {pct_str:>{pct_w}}  {mom_str:>{mom_w}}  {badge}"
+            )
+        else:
+            lines.append(
+                f"    {month_col}  {bar}  {spend_str:>{spend_w}}  {mom_str:>{mom_w}}  {badge}"
+            )
+
+    if isinstance(history_summary, dict):
+        parts = []
+        streak = history_summary.get("under_budget_streak_months")
+        variance = history_summary.get("net_variance_usd")
+        total_spend = history_summary.get("total_spend_usd")
+        avg_spend = history_summary.get("avg_monthly_usd")
+
+        if not isinstance(streak, bool) and isinstance(streak, int) and streak >= 0:
+            s_key = "history_streak_one" if streak == 1 else "history_streak"
+            parts.append(_text(lang, s_key, streak=streak))
+        elif _is_finite_number(total_spend):
+            parts.append(_text(lang, "history_total", amount=_format_usd(float(total_spend))))
+
+        if _is_finite_number(variance):
+            var_val = float(variance)
+            if var_val < 0.0:
+                amt = "-" + _format_usd(abs(var_val))
+                parts.append(_text(lang, "history_variance_over", amount=amt))
+            else:
+                amt = "+" + _format_usd(0.0 if var_val == 0.0 else var_val)
+                parts.append(_text(lang, "history_variance_headroom", amount=amt))
+
+        if _is_finite_number(avg_spend):
+            parts.append(_text(lang, "history_avg", amount=_format_usd(float(avg_spend))))
+
+        if parts:
+            lines.append(f"    {f' {sep} '.join(parts)}")
+    return lines
+
+
 def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT):
     rows = [
         row for row in (by_source or ())
@@ -916,7 +1236,7 @@ def _format_reason_text(code, lang="en"):
 
 
 def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=None,
-                   sources_filter=None):
+                   sources_filter=None, history_months=None):
     """Compute current month & today estimated spend, burn rate, attribution, and projection."""
     from . import outcomes
 
@@ -938,6 +1258,16 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     daily_totals = {}
     window_start = (today - timedelta(days=13)).isoformat()
     earliest_day = month_start if month_start < window_start else window_start
+    history_seq = None
+    month_totals = None
+    month_unpriced = None
+    if history_months is not None:
+        history_seq = _month_sequence(today, history_months)
+        month_totals = {m: _ZERO for m in history_seq}
+        month_unpriced = {m: 0 for m in history_seq}
+        history_earliest = f"{history_seq[0]}-01"
+        if history_earliest < earliest_day:
+            earliest_day = history_earliest
 
     for record in records or ():
         if not isinstance(record, dict):
@@ -949,6 +1279,8 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
             continue
         in_month = (day >= month_start)
         is_today = (day == today_str)
+        in_trend_window = (day >= window_start)
+        month_key = day[:7] if month_totals is not None else None
 
         raw_total = record.get("total")
         row_tokens = (
@@ -958,6 +1290,8 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         )
         parts, rates = outcomes._model_rates(record, rates_table)
         if parts is None:
+            if month_unpriced is not None and month_key in month_unpriced:
+                month_unpriced[month_key] += row_tokens
             if in_month:
                 raw_source = record.get("source")
                 source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
@@ -977,7 +1311,10 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
             if part > 0:
                 row_cost += Decimal(part) * rate
         row_usd = row_cost / Decimal(1_000_000)
-        daily_totals[day] = daily_totals.get(day, _ZERO) + row_usd
+        if month_totals is not None and month_key in month_totals:
+            month_totals[month_key] += row_usd
+        if in_trend_window or in_month:
+            daily_totals[day] = daily_totals.get(day, _ZERO) + row_usd
         if in_month:
             raw_source = record.get("source")
             source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
@@ -1059,7 +1396,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         or any(row["warn"] or row["over"] for row in tool_budgets)
     )
 
-    return {
+    report = {
         "schema": BUDGET_SCHEMA,
         "configured": configured,
         "config_path": budget_config_path(cache_dir=cache_dir),
@@ -1091,15 +1428,37 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         "today_priced_tokens": today_priced_tokens,
         "updated_at": updated_at,
     }
+    if history_seq is not None:
+        history, history_summary = _compute_history(
+            history_seq,
+            month_totals,
+            month_unpriced,
+            current_month=month_str,
+            monthly_usd=monthly_usd,
+            warn_percent=warn_percent,
+        )
+        report["history"] = history
+        report["history_summary"] = history_summary
+    return report
 
 
 def format_status(report, lang="en", stream=None):
     """Format a budget status dict for terminal output."""
     if not report.get("configured"):
-        return "\n".join([
+        lines = [
             _text(lang, "not_configured"),
             _text(lang, "configure_hint"),
-        ])
+        ]
+        history_lines = _format_history_lines(
+            report.get("history"),
+            report.get("history_summary"),
+            lang=lang,
+            stream=stream,
+        )
+        if history_lines:
+            lines.extend(history_lines)
+            lines.append(_text(lang, "estimate_note"))
+        return "\n".join(lines)
 
     sep = _stream_separator(stream)
     lines = [
@@ -1161,6 +1520,12 @@ def format_status(report, lang="en", stream=None):
         lines.append(_text(lang, "sources_line", items=sources_items))
     if report["warn"]:
         lines.append("  " + _text(lang, "warn_badge", warn_pct=report["warn_percent"]))
+    lines.extend(_format_history_lines(
+        report.get("history"),
+        report.get("history_summary"),
+        lang=lang,
+        stream=stream,
+    ))
     if report["unpriced_tokens"] > 0:
         lines.append(_text(lang, "unpriced_note", tokens=report["unpriced_tokens"]))
     lines.append(_text(lang, "estimate_note"))
@@ -1227,7 +1592,8 @@ def resolve_effective_budget(
     return effective, overrides
 
 
-def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=None):
+def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=None,
+                      history_months=None):
     """Build a deterministic offline demo spend status without reading logs or cache."""
     month_str = today.strftime("%Y-%m")
     today_str = today.isoformat()
@@ -1297,7 +1663,7 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         or any(row["warn"] or row["over"] for row in tool_budgets)
     )
 
-    return {
+    report = {
         "schema": BUDGET_SCHEMA,
         "configured": configured,
         "timezone": tz_name or config.timezone_name(),
@@ -1328,6 +1694,17 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         "today_priced_tokens": _DEMO_TODAY_PRICED_TOKENS,
         "updated_at": None,
     }
+    if history_months is not None:
+        history, history_summary = _build_demo_history(
+            today,
+            history_months,
+            monthly_usd=monthly_usd,
+            warn_percent=warn_percent,
+            sources_filter=sources_filter,
+        )
+        report["history"] = history
+        report["history_summary"] = history_summary
+    return report
 
 
 def compute_check(
@@ -1717,6 +2094,22 @@ def _parse_positive_usd_arg(value):
     return num
 
 
+def _parse_history_months_value(raw, lang, parser):
+    """Validate ``--history [MONTHS]`` strictly as an ASCII integer in 1..12."""
+    if raw is None:
+        return None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if 1 <= raw <= MAX_HISTORY_MONTHS:
+            return raw
+        parser.error(_text(lang, "err_history_months", value=raw, max_months=MAX_HISTORY_MONTHS))
+    if not isinstance(raw, str) or not _ASCII_UINT_RE.match(raw):
+        parser.error(_text(lang, "err_history_months", value=raw, max_months=MAX_HISTORY_MONTHS))
+    num = int(raw)
+    if not (1 <= num <= MAX_HISTORY_MONTHS):
+        parser.error(_text(lang, "err_history_months", value=raw, max_months=MAX_HISTORY_MONTHS))
+    return num
+
+
 def _parse_warn_pct_arg(value):
     import argparse
 
@@ -1758,6 +2151,9 @@ def build_parser(lang="en"):
                           choices=sorted(source_registry.NAMES) + ["auto"],
                           help=text("source"))
     p_status.add_argument("--timezone", metavar="ZONE", help=text("timezone"))
+    p_status.add_argument("--history", nargs="?", const=str(DEFAULT_HISTORY_MONTHS),
+                          default=None, metavar="MONTHS", type=str, help=text("history"))
+    p_status.add_argument("--demo", action="store_true", help=text("demo"))
     p_status.add_argument("--json", action="store_true", help=text("json"))
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                           help=text("lang"))
@@ -1881,8 +2277,14 @@ def _default_status_action(stripped):
         if tok in ("--lang", "--source", "--timezone") and i + 1 < n:
             i += 2
             continue
-        if tok.startswith(("--lang=", "--source=", "--timezone=")):
+        if tok.startswith(("--lang=", "--source=", "--timezone=", "--history=")):
             i += 1
+            continue
+        if tok == "--history":
+            if i + 1 < n and not stripped[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
             continue
         if tok.startswith("-"):
             i += 1
@@ -1967,16 +2369,36 @@ def run_cli(argv, *, stream=None, err_stream=None):
         return 0
 
     if action == "status":
+        history_months = _parse_history_months_value(args.history, resolved_lang, parser)
         if args.timezone:
             try:
                 config.set_timezone(args.timezone)
             except ValueError:
                 parser.fail("invalid_value", flag="--timezone", value=repr(args.timezone),
                             expected=cli_message(resolved_lang, "expected_timezone"))
-        cfg = load_budget()
         today = datetime.now(config.TZ).date()
         tz_name = config.timezone_name()
-        if cfg is None and not args.json:
+        if args.demo:
+            demo_sources_filter = (
+                [s for s in args.source if s != "auto"]
+                if args.source and "auto" not in args.source
+                else None
+            )
+            effective_cfg, _overrides = resolve_effective_budget(None, demo=True)
+            report = build_demo_status(
+                today=today,
+                tz_name=tz_name,
+                budget_cfg=effective_cfg,
+                sources_filter=demo_sources_filter,
+                history_months=history_months,
+            )
+            if args.json:
+                out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+            else:
+                out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
+            return 0
+        cfg = load_budget()
+        if cfg is None and not args.json and history_months is None:
             out.write(format_status(compute_status([], today=today, tz_name=tz_name, budget_cfg=None),
                                     lang=resolved_lang) + "\n")
             return 0
@@ -1997,6 +2419,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             tz_name=tz_name,
             budget_cfg=cfg,
             sources_filter=None if _auto else selected_sources,
+            history_months=history_months,
         )
         if args.json:
             out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")

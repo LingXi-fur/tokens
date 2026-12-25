@@ -2008,5 +2008,389 @@ class BudgetForecastTests(_TempCacheMixin, unittest.TestCase):
         self.assertEqual(["- Safe runway: $5.00/day across 2 days left"], budget_cli._format_forecast_lines(two_days, lang="en", markdown=True))
 
 
+class BudgetHistoryLedgerTests(_TempCacheMixin, unittest.TestCase):
+    _MODEL = "synthetic-history-model"
+
+    def setUp(self):
+        super().setUp()
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2026-02-15T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                self._MODEL: {
+                    "vendor": "synthetic",
+                    "rates": ["1", "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2026-02-15",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+
+    def _rec(self, day, usd, *, source="claude"):
+        return _make_record(day, self._MODEL, int(Decimal(str(usd)) * Decimal(1_000_000)), source=source)
+
+    def _assert_no_neg_zero_or_nonfinite(self, obj):
+        if isinstance(obj, float):
+            self.assertTrue(math.isfinite(obj), f"non-finite float: {obj!r}")
+            self.assertFalse(obj == 0.0 and math.copysign(1.0, obj) < 0.0, f"negative zero: {obj!r}")
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                self._assert_no_neg_zero_or_nonfinite(k)
+                self._assert_no_neg_zero_or_nonfinite(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                self._assert_no_neg_zero_or_nonfinite(item)
+
+    def test_cross_year_6_and_12_month_calendar_lookback(self):
+        today = date(2026, 2, 15)
+        self.assertEqual(
+            ["2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02"],
+            budget_cli._month_sequence(today, 6),
+        )
+        self.assertEqual(
+            [
+                "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08",
+                "2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02",
+            ],
+            budget_cli._month_sequence(today, 12),
+        )
+        self.assertEqual(["2026-02"], budget_cli._month_sequence(today, 1))
+        # Leap-year lookback includes 2024-02 cleanly.
+        self.assertEqual(
+            ["2024-01", "2024-02", "2024-03"],
+            budget_cli._month_sequence(date(2024, 3, 31), 3),
+        )
+
+        # Records outside [2025-09-01, 2026-02-15] must be ignored.
+        # Older history months must NOT leak into current month spend, by_source, or unpriced_tokens.
+        cfg = {"schema": 1, "monthly_usd": 100.0, "daily_usd": None, "warn_percent": 80, "updated_at": "2026-02-01T00:00:00Z"}
+        records = [
+            self._rec("2025-08-31", 999, source="codex"),  # excluded (too old)
+            self._rec("2026-02-16", 888, source="codex"),  # excluded (future)
+            self._rec("2025-09-10", 50, source="claude"),
+            _make_record("2025-09-11", "unpriced-old", 123_456, source="claude"),
+            self._rec("2025-10-05", 100, source="claude"),  # exact cap -> OVER (breaks streak)
+            self._rec("2025-11-20", 80, source="claude"),   # exact 80% -> WARN (under cap)
+            self._rec("2025-12-15", 0, source="claude"),    # zero spend month
+            self._rec("2026-01-25", 40, source="claude"),   # prior month = 0 -> mom_delta_pct=None
+            self._rec("2026-02-10", 50, source="claude"),   # +25.0% MoM
+        ]
+        rep = budget_cli.compute_status(records, today=today, tz_name="UTC", budget_cfg=cfg, history_months=6)
+        self.assertEqual(50.0, rep["month_spent_usd"])
+        self.assertEqual(0, rep["unpriced_tokens"])
+        self.assertEqual(["claude"], [r["source"] for r in rep["by_source"]])
+
+        history = rep["history"]
+        summary = rep["history_summary"]
+        self.assertEqual(6, len(history))
+        self.assertEqual(
+            ["2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02"],
+            [r["month"] for r in history],
+        )
+        self.assertEqual(["ok", "over", "warn", "ok", "ok", "ok"], [r["status"] for r in history])
+        self.assertEqual([None, 100.0, -20.0, -100.0, None, 25.0], [r["mom_delta_pct"] for r in history])
+        self.assertEqual([123_456, 0, 0, 0, 0, 0], [r["unpriced_tokens"] for r in history])
+        self.assertEqual([False, False, False, False, False, True], [r["is_current_month"] for r in history])
+        self.assertEqual(
+            {
+                "months_requested": 6,
+                "total_spend_usd": 320.0,
+                "avg_monthly_usd": round(320.0 / 6.0, 6),
+                "months_under_cap": 5,
+                "months_over_cap": 1,
+                "under_budget_streak_months": 4,
+                "net_variance_usd": 280.0,
+            },
+            summary,
+        )
+        self._assert_no_neg_zero_or_nonfinite(rep)
+        json.dumps(rep, allow_nan=False)
+
+    def test_decimal_precision_streak_breaks_and_negative_variance(self):
+        cfg = {"schema": 1, "monthly_usd": 0.3, "daily_usd": None, "warn_percent": 80, "updated_at": "2026-02-01T00:00:00Z"}
+        today = date(2026, 2, 15)
+        # 0.1 + 0.2 == 0.3 exactly in Decimal (float would be 0.30000000000000004).
+        # 2025-12: 0.2 (ok)
+        # 2026-01: 0.1 + 0.2 = 0.3 (exact cap -> over)
+        # 2026-02: 0.5 (over -> active streak is 0)
+        records = [
+            self._rec("2025-12-01", "0.2"),
+            self._rec("2026-01-01", "0.1"),
+            self._rec("2026-01-02", "0.2"),
+            self._rec("2026-02-01", "0.5"),
+        ]
+        rep = budget_cli.compute_status(records, today=today, tz_name="UTC", budget_cfg=cfg, history_months=3)
+        self.assertEqual(["ok", "over", "over"], [r["status"] for r in rep["history"]])
+        self.assertEqual(0.3, rep["history"][1]["spend_usd"])
+        self.assertEqual(100.0, rep["history"][1]["percent"])
+        self.assertEqual(50.0, rep["history"][1]["mom_delta_pct"])
+        self.assertEqual(0, rep["history_summary"]["under_budget_streak_months"])
+        self.assertEqual(1, rep["history_summary"]["months_under_cap"])
+        self.assertEqual(2, rep["history_summary"]["months_over_cap"])
+        # Total = 1.0, total limit = 0.9 -> net_variance = -0.1
+        self.assertEqual(-0.1, rep["history_summary"]["net_variance_usd"])
+        rendered_en = budget_cli.format_status(rep, lang="en")
+        self.assertIn("Under-budget streak: 0 months", rendered_en)
+        self.assertIn("Cumulative overspend: -$0.10", rendered_en)
+        rendered_zh = budget_cli.format_status(rep, lang="zh")
+        self.assertIn("连续达标：0 个月", rendered_zh)
+        self.assertIn("累计超支：-$0.10", rendered_zh)
+
+        # Full streak (all months under cap) + exact zero variance edge ($0.00 -> +$0.00, no -0.0).
+        cfg_full = dict(cfg, monthly_usd=100.0)
+        recs_full = [self._rec("2026-01-10", 50), self._rec("2026-02-10", 50)]
+        rep_full = budget_cli.compute_status(recs_full, today=today, tz_name="UTC", budget_cfg=cfg_full, history_months=2)
+        self.assertEqual(2, rep_full["history_summary"]["under_budget_streak_months"])
+        self.assertEqual(0.0, rep_full["history"][1]["mom_delta_pct"])
+        self.assertEqual(100.0, rep_full["history_summary"]["net_variance_usd"])
+
+        # Singular 1-month streak and heading in EN.
+        rep_one = budget_cli.compute_status([self._rec("2026-02-10", 50)], today=today, tz_name="UTC", budget_cfg=cfg_full, history_months=1)
+        rendered_one = budget_cli.format_status(rep_one, lang="en")
+        self.assertIn("Monthly history (last 1 month):", rendered_one)
+        self.assertIn("Under-budget streak: 1 month", rendered_one)
+
+    def test_unconfigured_graceful_degradation_and_cli_reads_history(self):
+        today = date(2026, 2, 15)
+        now_dt = datetime(2026, 2, 15, 12, 0, tzinfo=timezone.utc)
+        recs = [
+            self._rec("2026-01-10", 20),
+            self._rec("2026-02-10", 30),
+        ]
+        rep = budget_cli.compute_status(recs, today=today, tz_name="UTC", budget_cfg=None, history_months=3)
+        self.assertFalse(rep["configured"])
+        self.assertEqual(["unconfigured", "unconfigured", "unconfigured"], [r["status"] for r in rep["history"]])
+        self.assertTrue(all(r["limit_usd"] is None and r["percent"] is None for r in rep["history"]))
+        self.assertIsNone(rep["history_summary"]["under_budget_streak_months"])
+        self.assertIsNone(rep["history_summary"]["net_variance_usd"])
+        self.assertEqual(0, rep["history_summary"]["months_under_cap"])
+        self.assertEqual(0, rep["history_summary"]["months_over_cap"])
+        self.assertEqual(50.0, rep["history_summary"]["total_spend_usd"])
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_dt.astimezone(tz) if tz is not None else now_dt.replace(tzinfo=None)
+
+        with (
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], False)),
+            mock.patch("tokens_cli.readers.read_all", return_value=recs),
+        ):
+            code, out_en, err = _run_cli(["budget", "status", "--history", "3", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            self.assertIn("No budget configured yet.", out_en)
+            self.assertIn("Monthly history (last 3 months):", out_en)
+            self.assertIn("Total: $50.00", out_en)
+            self.assertNotIn("Under-budget streak", out_en)
+
+            code, out_zh, err = _run_cli(["budget", "status", "--history", "3", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            self.assertIn("近 3 个月预算历史：", out_zh)
+            self.assertIn("合计：$50.00", out_zh)
+
+            # Without --history, unconfigured fast-path still prints 2 lines without reading logs.
+            with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read")):
+                code, out_plain, err = _run_cli(["budget", "status", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            self.assertEqual(2, len(out_plain.strip().splitlines()))
+
+    def test_source_filter_demo_default_json_unchanged_and_mcp_compat(self):
+        from tokens_cli import mcp_server
+
+        now_dt = datetime(2026, 2, 15, 12, 0, tzinfo=timezone.utc)
+        recs = [
+            self._rec("2026-01-10", 40, source="claude"),
+            self._rec("2026-01-10", 60, source="codex"),
+            self._rec("2026-02-10", 50, source="claude"),
+            self._rec("2026-02-10", 70, source="codex"),
+        ]
+        budget_cli.update_budget(monthly_usd=100.0, cache_dir=self.cache_dir)
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now_dt.astimezone(tz) if tz is not None else now_dt.replace(tzinfo=None)
+
+        def _fake_read_all(*, sources=None, use_cache=True):
+            return [r for r in recs if sources is None or r["source"] in sources]
+
+        with (
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch(
+                "tokens_cli.sources.resolve",
+                side_effect=lambda req: (list(req), list(req), [], False),
+            ),
+            mock.patch("tokens_cli.readers.read_all", side_effect=_fake_read_all),
+        ):
+            # Default JSON (no --history) must NOT contain history keys.
+            code, plain_json, err = _run_cli(["budget", "status", "--source", "claude", "--json"])
+            self.assertEqual(0, code, err)
+            plain_data = json.loads(plain_json)
+            self.assertNotIn("history", plain_data)
+            self.assertNotIn("history_summary", plain_data)
+
+            # With --history 2 and --source claude: only claude counts ($40, $50).
+            code, hist_json, err = _run_cli(["budget", "status", "--source", "claude", "--history", "2", "--json"])
+            self.assertEqual(0, code, err)
+            hist_data = json.loads(hist_json)
+            self.assertEqual([40.0, 50.0], [r["spend_usd"] for r in hist_data["history"]])
+            self.assertEqual(90.0, hist_data["history_summary"]["total_spend_usd"])
+            self.assertEqual(2, hist_data["history_summary"]["under_budget_streak_months"])
+
+        # --demo is deterministic, never reads logs, and supports --source filtering and implicit status.
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("demo must not read logs")):
+            code1, demo_j1, err = _run_cli(["budget", "--demo", "--history", "--json"])
+            self.assertEqual(0, code1, err)
+            code2, demo_j2, err = _run_cli(["budget", "status", "--demo", "--history=6", "--json"])
+            self.assertEqual(0, code2, err)
+            self.assertEqual(demo_j1, demo_j2)
+            d = json.loads(demo_j1)
+            self.assertEqual(6, len(d["history"]))
+            self.assertEqual(d["month_spent_usd"], d["history"][-1]["spend_usd"])
+            self.assertEqual(4, d["history_summary"]["under_budget_streak_months"])
+            self._assert_no_neg_zero_or_nonfinite(d)
+
+            code_12, demo_12, err = _run_cli(["budget", "--demo", "--history", "12", "--json"])
+            self.assertEqual(0, code_12, err)
+            d12 = json.loads(demo_12)
+            self.assertEqual(12, len(d12["history"]))
+            self.assertEqual(12, d12["history_summary"]["months_requested"])
+
+            # --demo --source filters history proportionally and zero-match source yields 0.0.
+            code_src, demo_src, err = _run_cli(["budget", "status", "--demo", "--source", "claude", "--history", "3", "--json"])
+            self.assertEqual(0, code_src, err)
+            ds = json.loads(demo_src)
+            self.assertEqual(52.3, ds["history"][-1]["spend_usd"])
+
+            code_zero, demo_zero, err = _run_cli(["budget", "status", "--demo", "--source", "pi", "--history", "3", "--json"])
+            self.assertEqual(0, code_zero, err)
+            dz = json.loads(demo_zero)
+            self.assertTrue(all(r["spend_usd"] == 0.0 and r["mom_delta_pct"] is None for r in dz["history"]))
+
+            # --demo without --history keeps history keys absent.
+            code_nh, demo_nh, err = _run_cli(["budget", "status", "--demo", "--json"])
+            self.assertEqual(0, code_nh, err)
+            self.assertNotIn("history", json.loads(demo_nh))
+
+        # MCP compatibility: default payload unchanged (no history keys).
+        with (
+            mock.patch("tokens_cli.mcp_server._resolve_sources", return_value=["claude"]),
+            mock.patch("tokens_cli.readers.read_all", return_value=recs),
+        ):
+            mcp_payload = mcp_server._tool_budget_status({"timezone": "UTC"}, now=now_dt)
+        self.assertNotIn("history", mcp_payload)
+        self.assertNotIn("history_summary", mcp_payload)
+        self.assertNotIn("config_path", mcp_payload)
+
+    def test_invalid_history_args_and_subcommand_misuse_exit_2_en_zh(self):
+        bad_cases = [
+            ["budget", "status", "--history", "0"],
+            ["budget", "status", "--history", "-1"],
+            ["budget", "status", "--history=-3"],
+            ["budget", "status", "--history", "13"],
+            ["budget", "status", "--history", "99"],
+            ["budget", "status", "--history", "3.5"],
+            ["budget", "status", "--history", "abc"],
+            ["budget", "status", "--history", "+6"],
+            ["budget", "status", "--history", "６"],
+            ["budget", "status", "--history="],
+            ["budget", "status", "--history", ""],
+            ["budget", "set", "--monthly", "100", "--history"],
+            ["budget", "clear", "--history"],
+            ["budget", "check", "--history"],
+            ["budget", "check", "--history", "6"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv, lang="en"):
+                code, _out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected exit 2 for {argv}, got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+            with self.subTest(argv=argv, lang="zh"):
+                code, _out, err = _run_cli([*argv, "--lang", "zh"])
+                self.assertEqual(2, code, f"expected exit 2 for {argv} (zh), got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv} (zh): {err!r}")
+                self.assertIn("参数错误：", err)
+
+    def test_cp1252_ascii_degradation_utf8_bars_bool_guard_and_i18n_parity(self):
+        class _Utf8Stream(io.StringIO):
+            encoding = "utf-8"
+
+        class _Cp1252Stream(io.StringIO):
+            encoding = "cp1252"
+
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        demo = budget_cli.build_demo_status(
+            today=date(2026, 2, 15),
+            tz_name="UTC",
+            budget_cfg={"schema": 1, "monthly_usd": 100.0, "daily_usd": 10.0, "warn_percent": 80, "updated_at": None},
+            history_months=6,
+        )
+        utf8_lines = "\n".join(budget_cli._format_history_lines(demo["history"], demo["history_summary"], lang="en", stream=_Utf8Stream()))
+        self.assertIn("█", utf8_lines)
+        self.assertIn("░", utf8_lines)
+        self.assertIn("·", utf8_lines)
+
+        cp1252_lines = "\n".join(budget_cli._format_history_lines(demo["history"], demo["history_summary"], lang="en", stream=_Cp1252Stream()))
+        self.assertNotIn("█", cp1252_lines)
+        self.assertNotIn("░", cp1252_lines)
+        self.assertIn("#", cp1252_lines)
+        self.assertIn("-", cp1252_lines)
+        cp1252_lines.encode("cp1252")
+
+        ascii_lines = "\n".join(budget_cli._format_history_lines(demo["history"], demo["history_summary"], lang="en", stream=_AsciiStream()))
+        self.assertNotIn("█", ascii_lines)
+        self.assertNotIn("·", ascii_lines)
+        self.assertNotIn("—", ascii_lines)
+        self.assertIn(" | ", ascii_lines)
+        ascii_lines.encode("ascii")
+
+        # Bool guard for malformed dicts.
+        malformed = [{
+            "month": "2026-02",
+            "spend_usd": True,
+            "percent": True,
+            "mom_delta_pct": True,
+            "status": "ok",
+            "is_current_month": True,
+        }]
+        bad_summary = {
+            "months_requested": True,
+            "under_budget_streak_months": True,
+            "net_variance_usd": True,
+            "avg_monthly_usd": True,
+            "total_spend_usd": True,
+        }
+        out_malformed = "\n".join(budget_cli._format_history_lines(malformed, bad_summary, lang="en"))
+        self.assertIn("$0.00", out_malformed)
+        self.assertNotIn("Under-budget streak", out_malformed)
+        self.assertNotIn("Cumulative", out_malformed)
+
+        # _BUDGET_TEXT & _BUDGET_HELP key + format-placeholder parity (EN vs ZH).
+        import re as _re
+        ph_re = _re.compile(r"\{([a-zA-Z0-9_]+)(?:![rsa])?(?::[^}]*)?\}")
+        for mapping in (budget_cli._BUDGET_TEXT, budget_cli._BUDGET_HELP):
+            self.assertEqual(set(mapping["en"].keys()), set(mapping["zh"].keys()))
+            for key in mapping["en"]:
+                self.assertEqual(
+                    set(ph_re.findall(mapping["en"][key])),
+                    set(ph_re.findall(mapping["zh"][key])),
+                    f"placeholder mismatch for key {key!r}",
+                )
+
+        # Help output covers --history in both EN and ZH.
+        for lang in ("en", "zh"):
+            code, help_out, _ = _run_cli(["budget", "status", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("--history", help_out)
+
+
 if __name__ == "__main__":
     unittest.main()
