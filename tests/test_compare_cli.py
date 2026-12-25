@@ -1094,5 +1094,471 @@ class CompareToolsAndFormatsTests(unittest.TestCase):
                 self.assertIn(token, out)
 
 
+class CompareHybridRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def test_route_exact_decimal_math_with_cache_buckets_and_lightness_order(self):
+        # glm-5.4:       [1.40, 4.40, 0.26, 0, 4.40]
+        # glm-5.3-flash: [0.15, 0.50, 0.03, 0, 0.50]
+        # Lightness order: (output asc, total asc, model asc, ts asc)
+        # Call A: out=10k, total=110k -> lightest (candidate)
+        # Call B: out=20k, total=70k  -> 2nd lightest (candidate at ratio=0.5, 4*0.5=2)
+        # Call C: out=20k, total=120k -> 3rd (same output as B, larger total -> kept flagship)
+        # Call D: out=50k, total=200k -> heaviest (kept flagship)
+        call_a = _make_record(
+            ts="2026-12-23T12:00:00Z", model="glm-5.4",
+            inp=50_000, out=10_000, cache_read=40_000, cache_write=5_000, reasoning=5_000,
+        )
+        call_b = _make_record(
+            ts="2026-12-23T11:00:00Z", model="glm-5.4",
+            inp=20_000, out=20_000, cache_read=20_000, cache_write=5_000, reasoning=5_000,
+        )
+        call_c = _make_record(
+            ts="2026-12-23T10:00:00Z", model="glm-5.4",
+            inp=50_000, out=20_000, cache_read=40_000, cache_write=5_000, reasoning=5_000,
+        )
+        call_d = _make_record(
+            ts="2026-12-23T09:00:00Z", model="claude-opus-5.5",
+            inp=100_000, out=50_000, cache_read=40_000, cache_write=10_000, reasoning=0,
+        )
+
+        def _cost(parts, rates):
+            return sum(Decimal(p) * Decimal(r) for p, r in zip(parts, rates)) / Decimal(1_000_000)
+
+        glm54 = ["1.40", "4.40", "0.26", "0", "4.40"]
+        flash = ["0.15", "0.50", "0.03", "0", "0.50"]
+        opus55 = ["4", "20", "0.20", "5", "0"]
+
+        a_parts = [50_000, 10_000, 40_000, 5_000, 5_000]
+        b_parts = [20_000, 20_000, 20_000, 5_000, 5_000]
+        c_parts = [50_000, 20_000, 40_000, 5_000, 5_000]
+        d_parts = [100_000, 50_000, 40_000, 10_000, 0]
+
+        expected_base = _cost(a_parts, glm54) + _cost(b_parts, glm54) + _cost(c_parts, glm54) + _cost(d_parts, opus55)
+        expected_hyb = _cost(a_parts, flash) + _cost(b_parts, flash) + _cost(c_parts, glm54) + _cost(d_parts, opus55)
+        expected_sav = expected_base - expected_hyb
+        expected_pct = round(float(expected_sav / expected_base * Decimal(100)), 1)
+
+        report = compare_cli.build_compare(
+            [call_d, call_c, call_a, call_b],
+            route="glm-5.3-flash",
+            ratio="0.5",
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(report["by"], "route")
+        self.assertEqual(report["schema"], compare_cli.COMPARE_SCHEMA)
+        rt = report["routing"]
+        self.assertEqual(rt["target_model"], "glm-5.3-flash")
+        self.assertEqual(rt["ratio"], 0.5)
+        self.assertEqual(rt["ratio_pct"], 50.0)
+        self.assertEqual(rt["total_priced_calls"], 4)
+        self.assertEqual(rt["candidate_light_calls"], 2)
+        self.assertEqual(rt["routed_calls"], 2)
+        self.assertEqual(rt["kept_flagship_calls"], 2)
+        self.assertEqual(rt["already_cheaper_or_same"], 0)
+        self.assertEqual(rt["skipped_missing_rate_calls"], 0)
+        self.assertEqual(rt["target_missing_parts"], [])
+        self.assertEqual(rt["unpriced_calls"], 0)
+        self.assertEqual(rt["unpriced_tokens"], 0)
+        self.assertAlmostEqual(rt["baseline_cost_usd"], float(expected_base), places=6)
+        self.assertAlmostEqual(rt["hybrid_cost_usd"], float(expected_hyb), places=6)
+        self.assertAlmostEqual(rt["savings_usd"], float(expected_sav), places=6)
+        self.assertEqual(rt["savings_pct"], expected_pct)
+
+        # Breakdown sorted by largest savings first: glm-5.4 then claude-opus-5.5
+        self.assertEqual([m["model"] for m in report["models"]], ["glm-5.4", "claude-opus-5.5"])
+        self.assertEqual(report["models"][0]["routed_calls"], 2)
+        self.assertEqual(report["models"][0]["kept_calls"], 1)
+        self.assertEqual(report["models"][1]["routed_calls"], 0)
+        self.assertEqual(report["models"][1]["kept_calls"], 1)
+
+        # --top 1 slices breakdown while preserving exact top-level totals
+        r_top1 = compare_cli.build_compare(
+            [call_d, call_c, call_a, call_b],
+            route="glm-5.3-flash",
+            ratio=0.5,
+            top=1,
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(len(r_top1["models"]), 1)
+        self.assertEqual(r_top1["models"][0]["model"], "glm-5.4")
+        self.assertAlmostEqual(r_top1["routing"]["savings_usd"], float(expected_sav), places=6)
+
+        # --sort name sorts breakdown alphabetically
+        r_name = compare_cli.build_compare(
+            [call_d, call_c, call_a, call_b],
+            route="glm-5.3-flash",
+            ratio=0.5,
+            sort="name",
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual([m["model"] for m in r_name["models"]], ["claude-opus-5.5", "glm-5.4"])
+
+        # N=1 with ratio=0.1 clamps candidate_light_calls to at least 1
+        r_one = compare_cli.build_compare(
+            [call_a],
+            route="glm-5.3-flash",
+            ratio="0.1",
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_one["routing"]["candidate_light_calls"], 1)
+        self.assertEqual(r_one["routing"]["routed_calls"], 1)
+
+    def test_route_smart_never_increases_cost_when_target_more_expensive(self):
+        cheap_rec = _make_record(
+            ts="2026-12-23T10:00:00Z", model="glm-5.3-flash",
+            inp=100_000, out=20_000, cache_read=50_000, cache_write=0, reasoning=10_000,
+        )
+        same_rec = _make_record(
+            ts="2026-12-23T11:00:00Z", model="glm-5.4",
+            inp=100_000, out=30_000, cache_read=50_000, cache_write=0, reasoning=10_000,
+        )
+        report = compare_cli.build_compare(
+            [cheap_rec, same_rec],
+            route="glm-5.4",
+            ratio="0.9",
+            today=self.today,
+            tz_name="UTC",
+        )
+        rt = report["routing"]
+        self.assertEqual(rt["candidate_light_calls"], 2)
+        self.assertEqual(rt["routed_calls"], 0)
+        self.assertEqual(rt["kept_flagship_calls"], 2)
+        self.assertEqual(rt["already_cheaper_or_same"], 2)
+        self.assertEqual(rt["savings_usd"], 0.0)
+        self.assertEqual(rt["savings_pct"], 0.0)
+        self.assertEqual(rt["baseline_cost_usd"], rt["hybrid_cost_usd"])
+
+        term_en = compare_cli.format_terminal(report, lang="en")
+        term_en.encode("cp1252")
+        self.assertIn("No savings:", term_en)
+        self.assertIn("$0.00", term_en)
+        term_zh = compare_cli.format_terminal(report, lang="zh")
+        self.assertIn("无可节省金额", term_zh)
+
+    def test_route_missing_target_rate_bucket_honesty(self):
+        # claude-haiku-5.5 has reasoning=None; never assume $0 for non-zero reasoning!
+        rs_rec = _make_record(
+            ts="2026-12-23T09:00:00Z", model="gemini-4-neon",
+            inp=100_000, out=10_000, cache_read=20_000, cache_write=0, reasoning=25_000,
+        )
+        no_rs_rec = _make_record(
+            ts="2026-12-23T10:00:00Z", model="claude-opus-5.5",
+            inp=100_000, out=20_000, cache_read=20_000, cache_write=10_000, reasoning=0,
+        )
+        # All candidates missing target rate -> 0 routed, $0 saved
+        r_only = compare_cli.build_compare(
+            [rs_rec], route="claude-haiku-5.5", ratio="0.5", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(r_only["routing"]["routed_calls"], 0)
+        self.assertEqual(r_only["routing"]["skipped_missing_rate_calls"], 1)
+        self.assertEqual(r_only["routing"]["target_missing_parts"], ["reasoning"])
+        self.assertEqual(r_only["routing"]["savings_usd"], 0.0)
+        self.assertIn("lacks rates for: reasoning", compare_cli.format_terminal(r_only, lang="en"))
+        self.assertIn("缺少以下费率项", compare_cli.format_terminal(r_only, lang="zh"))
+
+        # Mixed: rs_rec skipped honestly, no_rs_rec routed cleanly
+        r_mix = compare_cli.build_compare(
+            [rs_rec, no_rs_rec], route="claude-haiku-5.5", ratio="0.9", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(r_mix["routing"]["candidate_light_calls"], 2)
+        self.assertEqual(r_mix["routing"]["routed_calls"], 1)
+        self.assertEqual(r_mix["routing"]["skipped_missing_rate_calls"], 1)
+        self.assertEqual(r_mix["routing"]["target_missing_parts"], ["reasoning"])
+        self.assertGreater(r_mix["routing"]["savings_usd"], 0.0)
+        self.assertIn("Note: 1 candidate call(s) kept", compare_cli.format_terminal(r_mix, lang="en"))
+        self.assertIn("提示：1 条候选调用已保留", compare_cli.format_terminal(r_mix, lang="zh"))
+
+    def test_route_mixed_priced_and_unpriced_and_zero_calls(self):
+        priced = _make_record(
+            ts="2026-12-23T09:00:00Z", model="glm-5.4",
+            inp=100_000, out=20_000, cache_read=50_000, cache_write=0, reasoning=0,
+        )
+        unpriced = _make_record(
+            ts="2026-12-23T10:00:00Z", model="my-private-local-ft",
+            inp=300_000, out=100_000,
+        )
+        r_mix = compare_cli.build_compare(
+            [priced, unpriced], route="glm-5.3-flash", ratio="0.5", today=self.today, tz_name="UTC",
+        )
+        rt = r_mix["routing"]
+        self.assertEqual(rt["total_priced_calls"], 1)
+        self.assertEqual(rt["routed_calls"], 1)
+        self.assertEqual(rt["unpriced_calls"], 1)
+        self.assertEqual(rt["unpriced_tokens"], 400_000)
+        self.assertIn("Excluded: 1 unpriced call(s) (400,000 tokens)", compare_cli.format_terminal(r_mix, lang="en"))
+        self.assertIn("已排除：1 条未定价调用", compare_cli.format_terminal(r_mix, lang="zh"))
+
+        # Only unpriced records -> never fabricate $0 baseline
+        r_unp = compare_cli.build_compare(
+            [unpriced], route="glm-5.3-flash", ratio="0.5", today=self.today, tz_name="UTC",
+        )
+        self.assertIsNone(r_unp["workload"]["actual_cost_usd"])
+        self.assertEqual(r_unp["routing"]["total_priced_calls"], 0)
+        self.assertEqual(r_unp["routing"]["routed_calls"], 0)
+        self.assertEqual(r_unp["routing"]["unpriced_calls"], 1)
+        self.assertIsNone(r_unp["routing"]["savings_pct"])
+        self.assertIn("No priced calls", compare_cli.format_terminal(r_unp, lang="en"))
+        self.assertIn("没有可用于模拟路由的已定价调用", compare_cli.format_terminal(r_unp, lang="zh"))
+
+        # Zero records
+        r_empty = compare_cli.build_compare(
+            [], route="glm-5.3-flash", ratio="0.5", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(r_empty["workload"]["requests"], 0)
+        self.assertEqual(r_empty["routing"]["total_priced_calls"], 0)
+        self.assertEqual(r_empty["routing"]["candidate_light_calls"], 0)
+        self.assertEqual(r_empty["routing"]["routed_calls"], 0)
+        self.assertEqual(r_empty["routing"]["savings_usd"], 0.0)
+        self.assertIsNone(r_empty["routing"]["savings_pct"])
+        self.assertEqual(len(list(csv.reader(io.StringIO(compare_cli.format_csv(r_empty), newline="")))), 1)
+
+    def test_route_since_until_source_and_demo_filters(self):
+        recs = [
+            _make_record(ts="2026-12-20T10:00:00Z", source="claude", model="claude-opus-5.5", inp=50_000, out=10_000),
+            _make_record(ts="2026-12-22T20:00:00Z", source="codex", model="gpt-6.2-sol", inp=50_000, out=20_000),
+            _make_record(ts="2026-12-23T10:00:00Z", source="claude", model="claude-sonnet-5.5", inp=50_000, out=30_000),
+        ]
+        # --since/--until window in UTC excludes 2026-12-20
+        rc, out, err = _run_cli(
+            [
+                "compare", "--route", "claude-haiku-5.5", "--ratio", "0.5",
+                "--since", "2026-12-22", "--until", "2026-12-23",
+                "--source", "codex", "--timezone", "UTC", "--json",
+            ],
+            records_loader=lambda **_kw: recs,
+            today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["period"], "custom")
+        self.assertEqual(payload["days"], 2)
+        self.assertEqual(payload["routing"]["total_priced_calls"], 1)
+        self.assertEqual(payload["sources_filter"], ["codex"])
+
+        # Same record 2026-12-22T20:00:00Z lands on 2026-12-23 in Asia/Shanghai
+        rc_sh, out_sh, err_sh = _run_cli(
+            [
+                "compare", "--route", "claude-haiku-5.5", "--ratio", "0.5",
+                "--since", "2026-12-23", "--until", "2026-12-23",
+                "--timezone", "Asia/Shanghai", "--json",
+            ],
+            records_loader=lambda **_kw: recs,
+            today=self.today,
+        )
+        self.assertEqual(rc_sh, 0, err_sh)
+        self.assertEqual(json.loads(out_sh)["routing"]["total_priced_calls"], 2)
+
+        # Single-sided --until with 0 matches must NOT invert period_start > period_end
+        rc_u0, out_u0, err_u0 = _run_cli(
+            [
+                "compare", "--demo", "--route", "claude-haiku-5.5",
+                "--until", "2026-01-01", "--timezone", "UTC", "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_u0, 0, err_u0)
+        p_u0 = json.loads(out_u0)
+        self.assertEqual(p_u0["period_start"], "2026-01-01")
+        self.assertEqual(p_u0["period_end"], "2026-01-01")
+        self.assertEqual(p_u0["days"], 1)
+        self.assertNotIn("all history", compare_cli.format_terminal(p_u0, lang="en"))
+
+        # Single-sided --since keeps days consistent with displayed interval
+        rc_s1, out_s1, err_s1 = _run_cli(
+            [
+                "compare", "--demo", "--route", "claude-haiku-5.5",
+                "--since", "2026-01-01", "--timezone", "UTC", "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_s1, 0, err_s1)
+        p_s1 = json.loads(out_s1)
+        self.assertEqual(p_s1["period_start"], "2026-01-01")
+        self.assertEqual(p_s1["period_end"], "2026-12-23")
+        self.assertEqual(p_s1["days"], (date(2026, 12, 23) - date(2026, 1, 1)).days + 1)
+
+        # --demo never reads logs or network
+        with mock.patch.object(readers, "read_all", side_effect=AssertionError("must not read logs")), \
+             mock.patch.object(sources, "resolve", side_effect=AssertionError("must not resolve sources")), \
+             mock.patch.object(socket, "create_connection", side_effect=AssertionError("network forbidden")), \
+             mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("network forbidden")):
+            rc_d, out_d, err_d = _run_cli(
+                ["compare", "--demo", "--route", "claude-haiku-5.5", "--ratio", "0.5", "--format", "json"],
+                today=self.today,
+            )
+        self.assertEqual(rc_d, 0, err_d)
+        demo_data = json.loads(out_d)
+        self.assertTrue(demo_data["demo"])
+        self.assertEqual(demo_data["routing"]["routed_calls"], 2)
+        self.assertGreater(demo_data["routing"]["savings_usd"], 0.0)
+
+    def test_route_bad_inputs_and_conflicts_single_line_exit_2_en_and_zh(self):
+        cases = [
+            (["compare", "--route", "nonexistent-model-xyz"], "no pricing data", "缺少定价数据"),
+            (["compare", "--route", "bad\nmodel\rname"], "no pricing data", "缺少定价数据"),
+            (["compare", "--route", ""], "invalid value for --route", "--route"),
+            (["compare", "--route", "   "], "invalid value for --route", "--route"),
+            (["compare", "--route"], "missing value for --route", "缺少参数值"),
+            (["compare", "--ratio"], "missing value for --ratio", "缺少参数值"),
+            (["compare", "--ratio", "0.5"], "--ratio requires --route", "--ratio 必须与"),
+            (["compare", "--by", "tool", "--route", "glm-5.3-flash"], "cannot be combined with --by tool", "不能与 --by tool"),
+            (["compare", "--route", "glm-5.3-flash", "--by", "tool"], "cannot be combined with --by tool", "不能与 --by tool"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "0.05"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "0.95"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "0"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "1"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "-0.5"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "NaN"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "nan"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "Inf"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "-inf"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "Infinity"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "abc"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "0.5_0"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", "０.５"], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--ratio", " 0.5 "], "invalid value for --ratio", "--ratio"),
+            (["compare", "--route", "glm-5.3-flash", "--sort", "rate"], "--by model", "--by model"),
+            (["compare", "--since", "not-a-date", "--demo"], "invalid value for --since", "--since"),
+            (["compare", "--until", "2026-02-30", "--demo"], "invalid value for --until", "--until"),
+            (["compare", "--since", "2026-12-25", "--until", "2026-12-20", "--demo"], "cannot be after --until", "不能晚于"),
+            (["compare", "--demo", "--route", "glm-5.3-flash", "--json", "--format", "csv"], "--json cannot be combined", "--json 不能与"),
+        ]
+        for argv, en_sub, zh_sub in cases:
+            for lang, sub in (("en", en_sub), ("zh", zh_sub)):
+                with self.subTest(argv=argv, lang=lang):
+                    full_argv = ["compare", "--lang", lang] + argv[1:]
+                    rc, out, err = _run_cli(full_argv, today=self.today)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(len(err.strip().splitlines()), 1)
+                    self.assertIn(sub, err)
+
+        # Boundary ratios 0.1 and 0.9 succeed
+        for good_ratio in ("0.1", "0.9"):
+            rc, _out, err = _run_cli(
+                ["compare", "--demo", "--route", "glm-5.3-flash", "--ratio", good_ratio, "--json"],
+                today=self.today,
+            )
+            self.assertEqual(rc, 0, err)
+
+        # Direct API guards
+        rec = _make_record(ts="2026-12-23T10:00:00Z", model="glm-5.4", inp=1000, out=1000)
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([rec], route="nonexistent-model-xyz", today=self.today, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([rec], route="  ", today=self.today, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([rec], by="tool", route="glm-5.3-flash", today=self.today, tz_name="UTC")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([rec], ratio="0.5", today=self.today, tz_name="UTC")
+        for bad_ratio in (0.05, 0.95, float("nan"), float("inf"), True, False, "bad"):
+            with self.subTest(bad_ratio=bad_ratio), self.assertRaises(ValueError):
+                compare_cli.build_compare([rec], route="glm-5.3-flash", ratio=bad_ratio, today=self.today, tz_name="UTC")
+
+    def test_route_formats_escaping_csv_formula_privacy_cp1252_and_help(self):
+        # Test hostile model names in Markdown escaping & CSV formula protection
+        evil_orig = "=SUM(A1)|`bad`\nmodel"
+        evil_target = "@evil_target"
+        fake_rates = {
+            evil_orig: [Decimal("10"), Decimal("50"), Decimal("1"), Decimal("0"), Decimal("50")],
+            evil_target: [Decimal("0.1"), Decimal("0.5"), Decimal("0.01"), Decimal("0"), Decimal("0.5")],
+        }
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", model=evil_orig,
+            inp=100_000, out=20_000,
+            cwd="/synthetic/alice/secret-route-repo",
+            session="secret-route-session",
+            prompt="SECRET_ROUTE_PROMPT",
+        )
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates):
+            report = compare_cli.build_compare(
+                [rec], route=evil_target, ratio="0.5", today=self.today, tz_name="UTC",
+            )
+        md_en = compare_cli.format_markdown(report, lang="en")
+        self.assertIn("\\|", md_en)
+        self.assertIn("\\`", md_en)
+        self.assertNotIn("`bad`\nmodel", md_en)
+
+        csv_out = compare_cli.format_csv(report)
+        self.assertFalse(csv_out.startswith("\ufeff"))
+        self.assertIn("\r\n", csv_out)
+        parsed = list(csv.reader(io.StringIO(csv_out, newline="")))
+        self.assertEqual(parsed[0][0], "model")
+        self.assertTrue(parsed[1][0].startswith("'="))
+        self.assertEqual(parsed[1][1], "'@evil_target")
+
+        # All 4 formats + EN cp1252 + ZH + privacy canary on --demo / real loader
+        for fmt in ("table", "term", "markdown", "md", "json", "csv"):
+            for lang in ("en", "zh"):
+                with self.subTest(fmt=fmt, lang=lang):
+                    rc, out, err = _run_cli(
+                        ["compare", "--route", "glm-5.3-flash", "--ratio", "0.5", "--format", fmt, "--lang", lang],
+                        records_loader=lambda **_kw: [_make_record(
+                            ts="2026-12-23T10:00:00Z", model="glm-5.4",
+                            inp=50_000, out=10_000,
+                            cwd="/synthetic/alice/secret-route-repo",
+                            session="secret-route-session",
+                            prompt="SECRET_ROUTE_PROMPT",
+                        )],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 0, err)
+                    if lang == "en":
+                        out.encode("cp1252")
+                    for canary in ("secret-route-repo", "/synthetic/alice", "secret-route-session", "SECRET_ROUTE_PROMPT"):
+                        self.assertNotIn(canary, out)
+                    if fmt == "json":
+                        self.assertNotIn("NaN", out)
+                        self.assertNotIn("Infinity", out)
+
+        # table == term, markdown == md, --json == --format json
+        rc1, t1, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--format", "table"], today=self.today)
+        rc2, t2, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--format", "term"], today=self.today)
+        self.assertEqual((rc1, rc2, t1), (0, 0, t2))
+        rc3, m1, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--format", "markdown"], today=self.today)
+        rc4, m2, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--format", "md"], today=self.today)
+        self.assertEqual((rc3, rc4, m1), (0, 0, m2))
+        rc5, j1, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--json"], today=self.today)
+        rc6, j2, _ = _run_cli(["compare", "--demo", "--route", "claude-haiku-5.5", "--format", "json"], today=self.today)
+        self.assertEqual((rc5, rc6, json.loads(j1)), (0, 0, json.loads(j2)))
+
+        # Help advertises --route, --ratio, --since, --until
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["compare", "--help", "--lang", lang])
+            self.assertEqual(rc, 0, err)
+            for token in ("--route", "--ratio", "--since", "--until"):
+                self.assertIn(token, out)
+
+        # Subprocess smoke test in UTF-8
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["USERPROFILE"] = tmp
+            env["PYTHONPATH"] = str(SRC)
+            env["PYTHONIOENCODING"] = "utf-8"
+            proc = subprocess.run(
+                [sys.executable, "-m", "tokens_cli", "compare", "--demo", "--route", "claude-haiku-5.5", "--lang", "zh"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("混合路由省钱模拟", proc.stdout)
+            self.assertIn("可节省", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

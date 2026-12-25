@@ -12,6 +12,7 @@ Segment ids, session ids and paths never enter the payload.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import shutil
@@ -29,16 +30,28 @@ TASKS_SCHEMA = 1
 ATB_TIMEOUT_SECONDS = 120
 CACHE_TTL_SECONDS = 600
 CACHE_SCHEMA = 1
-# atb adapter names -> tokens source names.  Unknown/plugin adapters stay
-# unmatched instead of being guessed.
+# atb adapter names -> tokens source names (all 8 built-in sources).
+# Unknown/plugin adapters stay unmatched instead of being guessed.
 ADAPTER_SOURCES = {
     "claude-code": "claude",
     "codex": "codex",
     "gemini-cli": "gemini",
     "opencode": "opencode",
     "antigravity": "antigravity",
+    "cline": "cline",
+    "roo": "cline",
+    "roo-code": "cline",
+    "kilo": "cline",
+    "kilo-code": "cline",
+    "pi": "pi",
+    "pi-coding-agent": "pi",
+    "qwen": "qwen",
+    "qwen-code": "qwen",
 }
 BASIS_KINDS = ("worktree", "command", "time_window")
+COMPLETED_STATUSES = frozenset(("done", "completed", "merged", "closed"))
+RUNAWAY_FLOOR_USD = Decimal("5.00")
+RUNAWAY_MEDIAN_MULTIPLIER = Decimal("3")
 
 _RUNNING = set()
 _LOCK = threading.Lock()
@@ -432,7 +445,57 @@ def _comparable_usage(adapter, rows, usage):
     return sum(components[part] for part in reported), expected
 
 
-def _match(exports, index, rates_table):
+def _to_decimal_cost(value):
+    """Parse a finite non-negative numeric cost into Decimal, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() and value >= 0 else None
+    if isinstance(value, int):
+        return Decimal(value) if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return None
+        try:
+            dec = Decimal(str(value))
+        except InvalidOperation:
+            return None
+        return dec if dec.is_finite() and dec >= 0 else None
+    return None
+
+
+def _decimal_median(values):
+    """Exact Decimal median for a non-empty sequence of finite Decimals."""
+    ordered = sorted(values)
+    count = len(ordered)
+    mid = count // 2
+    if count % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal(2)
+
+
+def _task_priced_cost(task):
+    """Return exact Decimal cost for a priced task, or None if unpriced."""
+    if not isinstance(task, dict):
+        return None
+    if "priced" in task:
+        if task["priced"] is not True:
+            return None
+        raw = task.get("cost_usd") if "cost_usd" in task else task.get("cost")
+        return _to_decimal_cost(raw)
+    if "cost_usd" in task:
+        return _to_decimal_cost(task.get("cost_usd"))
+    return _to_decimal_cost(task.get("cost"))
+
+
+def _task_completed(task):
+    """Whether a task counts as completed for ROI completion rate."""
+    status = task.get("status")
+    normalized = status.strip().lower() if isinstance(status, str) else ""
+    return normalized in COMPLETED_STATUSES or bool(task.get("merged"))
+
+
+def _match_with_meta(exports, index, rates_table):
     tasks_by_id, evidence = [], Counter()
     mismatch = 0
     segment_groups = defaultdict(list)
@@ -484,41 +547,86 @@ def _match(exports, index, rates_table):
             if hit is not None:
                 assigned[id(hit[1])].append(record)
 
+    known_sources = frozenset(ADAPTER_SOURCES.values())
     tasks = []
+    meta = []
     for repo, task, _ in tasks_by_id:
         cost = Decimal(0)
         tokens = matched_segments = segments_total = 0
+        priced_records = 0
+        cache_read_total = 0
+        saw_cache_read = False
+        sources = set()
         segment_rows = task.get("sessions") or []
         for segment in segment_rows:
             if not isinstance(segment, dict):
                 continue
             segments_total += 1
+            mapped_source = ADAPTER_SOURCES.get(segment.get("adapter"))
+            if mapped_source:
+                sources.add(mapped_source)
             rows = assigned.get(id(segment), ())
             if not rows:
                 continue
             matched_segments += 1
             for record in rows:
                 tokens += record.get("total", 0) or 0
+                rec_source = record.get("source")
+                if rec_source in known_sources:
+                    sources.add(rec_source)
+                rec_cache_read = _non_negative_int(record.get("cache_read"))
+                if rec_cache_read is not None:
+                    cache_read_total += rec_cache_read
+                    saw_cache_read = True
                 priced = _price(record, rates_table)
                 if priced is not None:
                     cost += priced
+                    priced_records += 1
             comparable, expected = _comparable_usage(
                 segment.get("adapter"), rows, segment.get("usage"))
             if expected is not None and abs(comparable - expected) > 0.05 * max(1, expected):
                 mismatch += 1
+        task_id = task.get("id")
+        title = task.get("title")
+        agent = task.get("agent") or "unknown"
+        status = task.get("status") or "unknown"
+        merged = bool(task.get("merged"))
+        rework_count = int(task.get("rework_count") or 0)
         tasks.append({
             "repo": repo,
-            "id": task.get("id"),
-            "title": task.get("title"),
-            "agent": task.get("agent") or "unknown",
-            "status": task.get("status") or "unknown",
-            "merged": bool(task.get("merged")),
-            "rework_count": int(task.get("rework_count") or 0),
+            "id": task_id,
+            "title": title,
+            "agent": agent,
+            "status": status,
+            "merged": merged,
+            "rework_count": rework_count,
             "cost": cost,
             "tokens": tokens,
             "segments": segments_total,
             "matched_segments": matched_segments,
         })
+        meta.append({
+            "id": task_id,
+            "title": title,
+            "agent": agent,
+            "status": status,
+            "merged": merged,
+            "rework_count": rework_count,
+            "cost": cost if priced_records > 0 else None,
+            "priced": priced_records > 0,
+            "tokens": tokens,
+            "cache_read": cache_read_total if saw_cache_read else None,
+            "source": next(iter(sources)) if len(sources) == 1 else None,
+            "sources": tuple(sorted(sources)),
+            "segments": segments_total,
+            "matched_segments": matched_segments,
+        })
+    return tasks, meta, evidence, mismatch
+
+
+def _match(exports, index, rates_table):
+    tasks, _meta, evidence, mismatch = _match_with_meta(
+        exports, index, rates_table)
     return tasks, evidence, mismatch
 
 
@@ -551,9 +659,147 @@ def _agent_rows(tasks):
     return rows
 
 
+def summarize_agent_efficiency(task_rows):
+    """Aggregate ROI efficiency metrics per agent using exact Decimal math.
+
+    Unpriced tasks are tracked explicitly; ``total_usd`` and
+    ``median_usd_per_task`` stay ``None`` when an agent has zero priced tasks
+    instead of fabricating ``$0.00``.  ``cache_read_share`` is returned only
+    when recorded cache-read tokens have a positive, bounded denominator.
+    """
+    if not task_rows:
+        return []
+    grouped = defaultdict(list)
+    for task in task_rows:
+        if not isinstance(task, dict):
+            continue
+        agent = task.get("agent")
+        if not isinstance(agent, str) or not agent:
+            agent = "unknown"
+        grouped[agent].append(task)
+    ranked = []
+    for agent, items in grouped.items():
+        total_tasks = len(items)
+        completed_tasks = sum(1 for task in items if _task_completed(task))
+        priced_costs = []
+        total_tokens = 0
+        cache_read_sum = 0
+        cache_denom = 0
+        saw_cache_read = False
+        agent_sources = set()
+        for task in items:
+            raw_sources = task.get("sources")
+            if isinstance(raw_sources, (list, tuple, set, frozenset)):
+                for src in raw_sources:
+                    if isinstance(src, str) and src:
+                        agent_sources.add(src)
+            else:
+                src = task.get("source")
+                if isinstance(src, str) and src:
+                    agent_sources.add(src)
+            cost_dec = _task_priced_cost(task)
+            if cost_dec is not None:
+                priced_costs.append(cost_dec)
+            task_tokens = _non_negative_int(task.get("tokens")) or 0
+            total_tokens += task_tokens
+            task_cr = _non_negative_int(task.get("cache_read"))
+            if task_cr is not None:
+                saw_cache_read = True
+                cache_read_sum += task_cr
+                cache_denom += task_tokens
+        priced_tasks = len(priced_costs)
+        unpriced_tasks = total_tasks - priced_tasks
+        total_dec = sum(priced_costs, Decimal(0)) if priced_tasks else None
+        median_dec = _decimal_median(priced_costs) if priced_tasks else None
+        cache_share = None
+        if (saw_cache_read and cache_denom > 0
+                and 0 <= cache_read_sum <= cache_denom):
+            share_val = cache_read_sum / cache_denom
+            if math.isfinite(share_val) and 0.0 <= share_val <= 1.0:
+                cache_share = round(share_val, 4)
+        row = {
+            "agent": agent,
+            "source": next(iter(agent_sources)) if len(agent_sources) == 1 else None,
+            "total_tasks": total_tasks,
+            "completed_tasks": completed_tasks,
+            "completion_rate": round(completed_tasks / total_tasks, 4),
+            "priced_tasks": priced_tasks,
+            "unpriced_tasks": unpriced_tasks,
+            "total_usd": outcomes._money(total_dec) if total_dec is not None else None,
+            "median_usd_per_task": (
+                outcomes._money(median_dec) if median_dec is not None else None
+            ),
+            "avg_tokens_per_task": round(total_tokens / total_tasks, 1),
+            "cache_read_share": cache_share,
+        }
+        ranked.append((total_dec, row))
+    ranked.sort(key=lambda item: (
+        item[0] is None,
+        -(item[0] if item[0] is not None else Decimal(0)),
+        -item[1]["total_tasks"],
+        item[1]["agent"],
+    ))
+    return [row for _, row in ranked]
+
+
+def detect_runaway_tasks(task_rows, *, anonymize=False):
+    """Flag priced tasks exceeding ``max($5.00, 3 * median_priced_task_usd)``.
+
+    Returns privacy-safe entries sorted by cost descending.  When
+    ``anonymize=True``, task titles are strictly omitted.  Paths and session
+    ids never enter the output.
+    """
+    if not task_rows:
+        return []
+    priced = []
+    for task in task_rows:
+        cost_dec = _task_priced_cost(task)
+        if cost_dec is None:
+            continue
+        priced.append((task, cost_dec))
+    if not priced:
+        return []
+    median_usd = _decimal_median([cost_dec for _, cost_dec in priced])
+    threshold_usd = max(
+        RUNAWAY_FLOOR_USD,
+        median_usd * RUNAWAY_MEDIAN_MULTIPLIER,
+    )
+    flagged = []
+    for task, cost_dec in priced:
+        if cost_dec <= threshold_usd:
+            continue
+        multiple = None
+        if median_usd > 0:
+            ratio = float(cost_dec / median_usd)
+            if math.isfinite(ratio):
+                multiple = round(ratio, 2)
+        task_id = task.get("task_id") if "task_id" in task else task.get("id")
+        agent = task.get("agent")
+        status = task.get("status")
+        entry = {
+            "task_id": task_id,
+            "agent": agent if isinstance(agent, str) and agent else "unknown",
+            "status": status if isinstance(status, str) and status else "unknown",
+            "cost_usd": outcomes._money(cost_dec),
+            "multiple_of_median": multiple,
+        }
+        if not anonymize:
+            title = task.get("title")
+            if isinstance(title, str):
+                entry["title"] = title
+        flagged.append((cost_dec, entry))
+    flagged.sort(key=lambda item: (-item[0], str(item[1]["task_id"] or "")))
+    return [entry for _, entry in flagged]
+
+
 def build_tasks(*, records, repos, rates_table, now, anonymize=False,
-                background=False):
-    """(tasks block or None, reasons Counter) for the outcomes build."""
+                background=False, include_analytics=False):
+    """(tasks block or None, reasons Counter) for the outcomes build.
+
+    ``include_analytics=False`` preserves the exact key set enforced by
+    ``live_snapshot._tasks_shape``.  Passing ``include_analytics=True``
+    appends incremental ``agent_leaderboard`` and ``runaway_tasks`` fields.
+    """
     reasons = Counter()
     global _LAST_REPOS
     candidates = _candidate_repos(repos)
@@ -575,17 +821,21 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
         _save_cache(cache)
     if not exports:
         if loading:
-            return {
+            block = {
                 "schema": TASKS_SCHEMA, "available": False, "loading": True,
                 "generated_at": now.isoformat(), "timezone": config.timezone_name(),
                 "repos": len(candidates), "evidence": {kind: 0 for kind in BASIS_KINDS},
                 "agents": [], "tasks": [], "top_tasks": [],
                 "reasons": dict(reasons),
-            }, reasons
+            }
+            if include_analytics:
+                block["agent_leaderboard"] = []
+                block["runaway_tasks"] = []
+            return block, reasons
         return None, reasons
 
-    matched, evidence, mismatch = _match(exports, _record_index(records),
-                                         rates_table)
+    matched, task_meta, evidence, mismatch = _match_with_meta(
+        exports, _record_index(records), rates_table)
     if mismatch:
         reasons["atb_usage_mismatch"] += mismatch
     tasks = sorted(matched, key=lambda task: (-float(task["cost"]), task["id"] or ""))
@@ -596,7 +846,7 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
             task.pop("title", None)
     agents = _agent_rows(tasks)
     top = [dict(task) for task in tasks[:5]]
-    return {
+    block = {
         "schema": TASKS_SCHEMA,
         "available": True,
         "loading": loading,
@@ -608,4 +858,9 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
         "tasks": tasks,
         "top_tasks": top,
         "reasons": dict(reasons),
-    }, reasons
+    }
+    if include_analytics:
+        block["agent_leaderboard"] = summarize_agent_efficiency(task_meta)
+        block["runaway_tasks"] = detect_runaway_tasks(
+            task_meta, anonymize=anonymize)
+    return block, reasons

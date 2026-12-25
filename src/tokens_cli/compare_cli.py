@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 from datetime import date, datetime, timedelta, tzinfo
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import io
 import json
 import re
@@ -76,9 +76,13 @@ DEFAULT_BASKET = (
 # ``thoughts`` in readers.BILLING_COMPONENTS.
 PART_NAMES = ("input", "output", "cache_read", "cache_write", "reasoning")
 _MILLION = Decimal(1_000_000)
+_DEFAULT_ROUTE_RATIO = Decimal("0.5")
+_MIN_ROUTE_RATIO = Decimal("0.1")
+_MAX_ROUTE_RATIO = Decimal("0.9")
 
 _VALUE_FLAGS = frozenset({
-    "--by", "--period", "--models", "--source", "--format", "--sort", "--top", "--lang", "--timezone",
+    "--by", "--period", "--since", "--until", "--models", "--source",
+    "--format", "--sort", "--top", "--route", "--ratio", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -88,11 +92,23 @@ _TEXT = {
         "title_demo": "Model cost simulation ({period}, demo)",
         "title_tool": "Tool comparison ({period})",
         "title_tool_demo": "Tool comparison ({period}, demo)",
+        "title_route": "Hybrid routing simulation ({period})",
+        "title_route_demo": "Hybrid routing simulation ({period}, demo)",
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "source_line": "Sources:  {sources}",
         "sort_line": "Sort:     {sort}",
         "top_line": "Limit:    top {top}",
+        "route_target_line": "Target:   {target} (lightest {ratio}% by output, then total tokens)",
+        "route_headline": "Routing the lightest {ratio}% of calls to {target} saves {savings} (-{pct}%)!",
+        "route_headline_nopct": "Routing the lightest {ratio}% of calls to {target} saves {savings}!",
+        "route_headline_none": "No savings: {target} is already at least as expensive on the lightest {ratio}% of calls (0 routed, $0.00 saved).",
+        "route_headline_missing": "No savings: candidate calls were kept on their original models because {target} lacks rates for: {parts}.",
+        "route_headline_no_priced": "No priced calls available in this window to simulate routing.",
+        "route_summary_line": "Baseline: {baseline} -> Hybrid: {hybrid} | Routed: {routed}/{total} priced calls (kept: {kept})",
+        "route_note_missing": "Note: {count} candidate call(s) kept on original model (target lacks rates for: {parts}).",
+        "route_note_cheaper": "Note: {count} candidate call(s) kept on original model (already same model or cheaper).",
+        "route_note_unpriced": "Excluded: {calls} unpriced call(s) ({tokens} tokens) not included in routing savings.",
         "best_value_line": "Best:     {tool} (lowest $/1M priced tokens)",
         "sort_cost": "cost",
         "sort_delta": "delta",
@@ -126,6 +142,11 @@ _TEXT = {
         "col_per_call": "$/Call",
         "col_top_model": "Top Model",
         "col_status": "Status",
+        "col_orig_model": "Original Model",
+        "col_routed": "Routed",
+        "col_baseline": "Baseline",
+        "col_hybrid": "Hybrid",
+        "col_savings": "Savings",
         "cov_full": "full",
         "cov_partial": "partial ({parts})",
         "cov_unknown": "unknown",
@@ -157,12 +178,24 @@ _TEXT = {
             "Synthetic demo workload only; no local AI CLI logs were read. "
             "Effective $/1M and $/Call are calculated strictly over priced records."
         ),
+        "footnote_route": (
+            "Smart routing keeps calls on their original model when the target is not cheaper "
+            "or lacks a rate bucket for non-zero tokens. Simulated offline with official USD/1M "
+            "reference rates (plus local catalog cache)."
+        ),
+        "footnote_route_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Smart routing keeps calls on their original model when the target is not cheaper "
+            "or lacks a rate bucket for non-zero tokens."
+        ),
         "help_desc": (
-            "Compare candidate model costs on your workload, or compare tools side by side, "
-            "using offline official reference rates."
+            "Compare candidate model costs on your workload, simulate hybrid routing savings, "
+            "or compare tools side by side, using offline official reference rates."
         ),
         "help_by": "comparison mode: model (default, what-if cost simulation) or tool (side-by-side by source tool)",
         "help_period": "workload window: day (1d), week (7d, default), month (30d), or all",
+        "help_since": "inclusive start date (YYYY-MM-DD or relative date)",
+        "help_until": "inclusive end date (YYYY-MM-DD or relative date)",
         "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
         "help_source": "limit workload to a tool source (repeatable)",
         "help_format": "output format: table (default, alias: term), json, markdown (alias: md), or csv",
@@ -172,6 +205,8 @@ _TEXT = {
             "--by tool: cost (default, highest spend first), tokens, calls, rate (lowest $/1M first), name"
         ),
         "help_top": "limit output to the first N ranked rows (1-50)",
+        "help_route": "simulate two-tier hybrid routing of the lightest calls to this cheaper model (cannot combine with --by tool)",
+        "help_ratio": "fraction of lightest priced calls to route with --route (0.1 to 0.9, default: 0.5)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -179,6 +214,8 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
+            "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
             "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
@@ -187,11 +224,18 @@ _TEXT = {
         ),
         "err_invalid_by": "invalid value for --by: {value}; choose from model, tool",
         "err_invalid_period": "invalid value for --period: {value}; choose from day, week, month, all",
+        "err_invalid_date": "invalid value for {flag}: {value}; expected YYYY-MM-DD or a relative date",
+        "err_invalid_date_range": "--since ({since}) cannot be after --until ({until})",
         "err_invalid_format": "invalid value for --format: {value}; choose from table, json, markdown, csv (aliases: term, md)",
         "err_invalid_sort": "invalid value for --sort: {value}; choose from cost, delta, tokens, calls, rate, name",
         "err_sort_for_by": "invalid value for --sort with --by {by}: {value}; choose from {choices}",
         "err_json_format_conflict": "--json cannot be combined with --format {value}; use --format json or omit --format",
         "err_invalid_top": "invalid value for --top: {value}; expected an integer from 1 to 50",
+        "err_invalid_route": "invalid value for --route: {value}; provide a non-empty model name",
+        "err_unpriced_route": "routing target model {model} has no pricing data; refusing to assume $0",
+        "err_invalid_ratio": "invalid value for --ratio: {value}; expected a number between 0.1 and 0.9",
+        "err_route_by_tool_conflict": "--route cannot be combined with --by tool",
+        "err_ratio_requires_route": "--ratio requires --route <model>",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
@@ -206,11 +250,23 @@ _TEXT = {
         "title_demo": "模型成本模拟（{period}，演示数据）",
         "title_tool": "工具横向对比（{period}）",
         "title_tool_demo": "工具横向对比（{period}，演示数据）",
+        "title_route": "混合路由省钱模拟（{period}）",
+        "title_route_demo": "混合路由省钱模拟（{period}，演示数据）",
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "source_line": "来源：{sources}",
         "sort_line": "排序：{sort}",
         "top_line": "数量：前 {top}",
+        "route_target_line": "目标模型：{target}（按输出 token、再按总 token 取最轻 {ratio}%）",
+        "route_headline": "把最轻 {ratio}% 的调用路由到 {target} 可节省 {savings}（-{pct}%）！",
+        "route_headline_nopct": "把最轻 {ratio}% 的调用路由到 {target} 可节省 {savings}！",
+        "route_headline_none": "无可节省金额：最轻 {ratio}% 的调用在 {target} 上不更便宜（切流 0 条，节省 $0.00）。",
+        "route_headline_missing": "无可节省金额：目标模型 {target} 缺少以下费率项，候选调用已保留在原模型：{parts}。",
+        "route_headline_no_priced": "该周期内没有可用于模拟路由的已定价调用。",
+        "route_summary_line": "基线：{baseline} -> 混合路由：{hybrid} | 已切流：{routed}/{total} 条已定价调用（保留原模型：{kept}）",
+        "route_note_missing": "提示：{count} 条候选调用已保留在原模型（目标模型缺少费率项：{parts}）。",
+        "route_note_cheaper": "提示：{count} 条候选调用已保留在原模型（已为目标模型或原价更低）。",
+        "route_note_unpriced": "已排除：{calls} 条未定价调用（{tokens} token），未计入路由节省计算。",
         "best_value_line": "性价比最优：{tool}（已定价 token 的 $/百万 最低）",
         "sort_cost": "成本",
         "sort_delta": "差额",
@@ -244,6 +300,11 @@ _TEXT = {
         "col_per_call": "单次费用",
         "col_top_model": "主要模型",
         "col_status": "状态",
+        "col_orig_model": "原模型",
+        "col_routed": "已路由",
+        "col_baseline": "原价",
+        "col_hybrid": "路由后",
+        "col_savings": "节省",
         "cov_full": "完整",
         "cov_partial": "部分估算（{parts}）",
         "cov_unknown": "未收录",
@@ -275,9 +336,19 @@ _TEXT = {
             "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
             "有效 $/百万 与单次费用仅按已定价记录计算。"
         ),
-        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本或横向对比各来源工具的用量与费用。",
+        "footnote_route": (
+            "智能路由在目标模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
+            "基于官方 USD/百万 token 参考价（及本地缓存价目表）离线模拟。"
+        ),
+        "footnote_route_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "智能路由在目标模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
+        ),
+        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、两层混合路由省钱效果或横向对比各来源工具。",
         "help_by": "对比维度：model（默认，模型成本模拟）或 tool（按来源工具横向对比）",
         "help_period": "统计周期：day（1天）、week（7天，默认）、month（30天）或 all（全部）",
+        "help_since": "起始日期（含，YYYY-MM-DD 或相对日期）",
+        "help_until": "结束日期（含，YYYY-MM-DD 或相对日期）",
         "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
         "help_source": "仅统计指定工具来源（可重复）",
         "help_format": "输出格式：table（默认，别名 term）、json、markdown（别名 md）或 csv",
@@ -287,6 +358,8 @@ _TEXT = {
             "--by tool：cost（默认，花费最高优先）、tokens、calls、rate（$/百万 最低优先）、name"
         ),
         "help_top": "仅显示排序后的前 N 行（1-50）",
+        "help_route": "模拟将最轻调用路由到该轻量模型（不可与 --by tool 同时使用）",
+        "help_ratio": "配合 --route 使用的轻量调用切流比例（0.1 到 0.9，默认：0.5）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -294,6 +367,8 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
+            "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
             "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
@@ -302,11 +377,18 @@ _TEXT = {
         ),
         "err_invalid_by": "--by 的值 {value} 无效；可选值：model、tool",
         "err_invalid_period": "--period 的值 {value} 无效；可选值：day、week、month、all",
+        "err_invalid_date": "{flag} 的值 {value} 无效；应为 YYYY-MM-DD 或相对日期",
+        "err_invalid_date_range": "--since（{since}）不能晚于 --until（{until}）",
         "err_invalid_format": "--format 的值 {value} 无效；可选值：table、json、markdown、csv（别名：term、md）",
         "err_invalid_sort": "--sort 的值 {value} 无效；可选值：cost、delta、tokens、calls、rate、name",
         "err_sort_for_by": "--by {by} 下 --sort 的值 {value} 无效；可选值：{choices}",
         "err_json_format_conflict": "--json 不能与 --format {value} 同时使用；请使用 --format json 或省略 --format",
         "err_invalid_top": "--top 的值 {value} 无效；应为 1 到 50 之间的整数",
+        "err_invalid_route": "--route 的值 {value} 无效；请提供非空模型名",
+        "err_unpriced_route": "路由目标模型 {model} 缺少定价数据，拒绝按 $0 估算",
+        "err_invalid_ratio": "--ratio 的值 {value} 无效；应为 0.1 到 0.9 之间的数字",
+        "err_route_by_tool_conflict": "--route 不能与 --by tool 同时使用",
+        "err_ratio_requires_route": "--ratio 必须与 --route <模型名> 同时使用",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
@@ -318,8 +400,8 @@ _TEXT = {
 }
 
 _PERIOD_LABELS = {
-    "en": {"day": "today", "week": "7d", "month": "30d", "all": "all"},
-    "zh": {"day": "今日", "week": "近 7 天", "month": "近 30 天", "all": "全部"},
+    "en": {"day": "today", "week": "7d", "month": "30d", "all": "all", "custom": "custom"},
+    "zh": {"day": "今日", "week": "近 7 天", "month": "近 30 天", "all": "全部", "custom": "自定义"},
 }
 
 
@@ -457,6 +539,79 @@ def _parse_top_value(raw: str) -> Optional[int]:
     if 1 <= value <= MAX_TOP:
         return value
     return None
+
+
+def _parse_ratio_value(raw: str) -> Optional[Decimal]:
+    if not isinstance(raw, str) or not raw or not raw.isascii() or "_" in raw:
+        return None
+    if raw != raw.strip():
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    if value < _MIN_ROUTE_RATIO or value > _MAX_ROUTE_RATIO:
+        return None
+    return value
+
+
+def _coerce_ratio(ratio: Union[Decimal, int, float, str, None]) -> Decimal:
+    if ratio is None:
+        return _DEFAULT_ROUTE_RATIO
+    if isinstance(ratio, bool):
+        raise ValueError(f"invalid ratio: {ratio!r}")
+    if isinstance(ratio, Decimal):
+        val = ratio
+    elif isinstance(ratio, str):
+        parsed = _parse_ratio_value(ratio)
+        if parsed is None:
+            raise ValueError(f"invalid ratio: {ratio!r}")
+        return parsed
+    elif isinstance(ratio, (int, float)):
+        try:
+            val = Decimal(str(ratio))
+        except InvalidOperation as exc:
+            raise ValueError(f"invalid ratio: {ratio!r}") from exc
+    else:
+        raise ValueError(f"invalid ratio: {ratio!r}")
+    if not val.is_finite() or val < _MIN_ROUTE_RATIO or val > _MAX_ROUTE_RATIO:
+        raise ValueError(f"invalid ratio: {ratio!r}")
+    return val
+
+
+def _parse_date_bound(raw: str, today: date, *, bound: str) -> Optional[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    from . import cli as cli_module
+
+    try:
+        parsed = cli_module.parse_relative_date(raw.strip(), today, bound=bound)
+    except ValueError:
+        return None
+    return parsed.isoformat() if isinstance(parsed, date) else None
+
+
+class _UnpricedRouteError(ValueError):
+    """Raised when a --route target model has no pricing data."""
+
+
+def _resolve_route_target(
+    route_model: str,
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
+) -> Tuple[List[Optional[Decimal]], Optional[str], Optional[str]]:
+    rates, rate_source, vendor = _resolve_model_rates(
+        route_model, rates_table, builtin_rates, builtin_entries, catalog,
+        overrides=overrides,
+    )
+    if rates is None or len(rates) != len(PART_NAMES) or all(r is None for r in rates):
+        raise _UnpricedRouteError(f"unpriced route target: {route_model}")
+    return rates, rate_source, vendor
 
 
 def _dedupe_keep_order(items: Sequence[str]) -> List[str]:
@@ -716,6 +871,20 @@ def _compute_period_bounds(
     max_day: Optional[str],
     anchor: date,
 ) -> Tuple[str, str, int]:
+    if since is not None and until is None:
+        period_start = since
+        period_end = max(since, max_day or anchor.isoformat())
+        computed_days = days if days is not None else (
+            (date.fromisoformat(period_end) - date.fromisoformat(period_start)).days + 1
+        )
+        return period_start, period_end, computed_days
+    if since is None and until is not None:
+        period_start = min(min_day, until) if min_day is not None else until
+        period_end = until
+        computed_days = days if days is not None else (
+            (date.fromisoformat(period_end) - date.fromisoformat(period_start)).days + 1
+        )
+        return period_start, period_end, computed_days
     period_start = since if since is not None else (min_day or anchor.isoformat())
     period_end = until if until is not None else (max_day or anchor.isoformat())
     if days is None and min_day and max_day:
@@ -873,6 +1042,247 @@ def _build_tool_rows(
     )
 
 
+def _build_route_report(
+    matched: Sequence[Tuple[Dict[str, Any], str, str]],
+    *,
+    route_model: str,
+    ratio_dec: Decimal,
+    target_rates: List[Optional[Decimal]],
+    target_rate_source: Optional[str],
+    target_vendor: Optional[str],
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    outcomes_mod: Any,
+    readers_mod: Any,
+    sort: str,
+    top: Optional[int],
+    period: str,
+    period_start: str,
+    period_end: str,
+    computed_days: int,
+    tz_label: str,
+    demo: bool,
+    allowed_sources: Optional[set],
+) -> Dict[str, Any]:
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    baseline_cost_dec = Decimal(0)
+    actual_priced_tokens = 0
+    unpriced_calls = 0
+    unpriced_tokens = 0
+    actual_models_seen = set()
+    priced_calls: List[Dict[str, Any]] = []
+
+    for record, _source, _rec_day in matched:
+        requests += 1
+        rec_model = str(record.get("model") or "unknown")
+        actual_models_seen.add(rec_model)
+
+        replay_parts, rec_total = _extract_replay_parts(record, readers_mod)
+        for idx in range(5):
+            parts_acc[idx] += replay_parts[idx]
+        total_tokens += rec_total
+
+        priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
+        if priced_parts is not None and resolved_rates is not None:
+            orig_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            actual_priced_tokens += rec_total
+            baseline_cost_dec += orig_cost
+            priced_calls.append({
+                "model": rec_model,
+                "ts": str(record.get("ts") or record.get("date") or ""),
+                "parts": list(priced_parts),
+                "output_tokens": int(priced_parts[1]),
+                "total_tokens": rec_total,
+                "orig_cost": orig_cost,
+            })
+        else:
+            unpriced_calls += 1
+            unpriced_tokens += rec_total
+
+    # Deterministic lightness ranking: output tokens asc, total tokens asc,
+    # then (model, ts) for stable tie-breaking.
+    priced_calls.sort(key=lambda c: (c["output_tokens"], c["total_tokens"], c["model"], c["ts"]))
+    n_priced = len(priced_calls)
+    if n_priced > 0:
+        raw_count = int((Decimal(n_priced) * ratio_dec).to_integral_value(rounding=ROUND_HALF_EVEN))
+        candidate_light_calls = max(1, min(n_priced, raw_count))
+    else:
+        candidate_light_calls = 0
+
+    hybrid_cost_dec = Decimal(0)
+    routed_calls = 0
+    kept_flagship_calls = 0
+    already_cheaper_or_same = 0
+    skipped_missing_rate_calls = 0
+    target_missing_parts_set = set()
+    by_model: Dict[str, Dict[str, Any]] = {}
+
+    for idx, call in enumerate(priced_calls):
+        orig_model = call["model"]
+        bucket = by_model.get(orig_model)
+        if bucket is None:
+            bucket = {
+                "model": orig_model,
+                "total_calls": 0,
+                "candidate_calls": 0,
+                "routed_calls": 0,
+                "kept_calls": 0,
+                "already_cheaper_or_same": 0,
+                "skipped_missing_rate_calls": 0,
+                "baseline_cost_dec": Decimal(0),
+                "hybrid_cost_dec": Decimal(0),
+            }
+            by_model[orig_model] = bucket
+
+        orig_cost: Decimal = call["orig_cost"]
+        bucket["total_calls"] += 1
+        bucket["baseline_cost_dec"] += orig_cost
+
+        effective_cost = orig_cost
+        if idx < candidate_light_calls:
+            bucket["candidate_calls"] += 1
+            if orig_model == route_model:
+                already_cheaper_or_same += 1
+                bucket["already_cheaper_or_same"] += 1
+                kept_flagship_calls += 1
+                bucket["kept_calls"] += 1
+            else:
+                missing_parts = [
+                    PART_NAMES[slot_idx]
+                    for slot_idx, (tok, rate) in enumerate(zip(call["parts"], target_rates))
+                    if tok > 0 and rate is None
+                ]
+                if missing_parts:
+                    target_missing_parts_set.update(missing_parts)
+                    skipped_missing_rate_calls += 1
+                    bucket["skipped_missing_rate_calls"] += 1
+                    kept_flagship_calls += 1
+                    bucket["kept_calls"] += 1
+                else:
+                    target_cost = sum(
+                        (Decimal(part) * rate for part, rate in zip(call["parts"], target_rates)
+                         if rate is not None and part),
+                        Decimal(0),
+                    ) / _MILLION
+                    if target_cost < orig_cost:
+                        routed_calls += 1
+                        bucket["routed_calls"] += 1
+                        effective_cost = target_cost
+                    else:
+                        already_cheaper_or_same += 1
+                        bucket["already_cheaper_or_same"] += 1
+                        kept_flagship_calls += 1
+                        bucket["kept_calls"] += 1
+        else:
+            kept_flagship_calls += 1
+            bucket["kept_calls"] += 1
+
+        hybrid_cost_dec += effective_cost
+        bucket["hybrid_cost_dec"] += effective_cost
+
+    savings_dec = baseline_cost_dec - hybrid_cost_dec
+    if n_priced > 0:
+        actual_cost_json: Optional[float] = round(float(baseline_cost_dec), 6)
+    elif requests == 0:
+        actual_cost_json = 0.0
+    else:
+        actual_cost_json = None
+
+    savings_pct: Optional[float] = (
+        round(float(savings_dec / baseline_cost_dec * Decimal(100)), 1)
+        if baseline_cost_dec > 0
+        else None
+    )
+
+    breakdown_rows: List[Dict[str, Any]] = []
+    for b in by_model.values():
+        b_savings_dec = b["baseline_cost_dec"] - b["hybrid_cost_dec"]
+        b_pct: Optional[float] = (
+            round(float(b_savings_dec / b["baseline_cost_dec"] * Decimal(100)), 1)
+            if b["baseline_cost_dec"] > 0
+            else None
+        )
+        breakdown_rows.append({
+            "model": b["model"],
+            "total_calls": b["total_calls"],
+            "candidate_calls": b["candidate_calls"],
+            "routed_calls": b["routed_calls"],
+            "kept_calls": b["kept_calls"],
+            "already_cheaper_or_same": b["already_cheaper_or_same"],
+            "skipped_missing_rate_calls": b["skipped_missing_rate_calls"],
+            "baseline_cost_usd": round(float(b["baseline_cost_dec"]), 6),
+            "hybrid_cost_usd": round(float(b["hybrid_cost_dec"]), 6),
+            "savings_usd": round(float(b_savings_dec), 6),
+            "savings_pct": b_pct,
+        })
+
+    if sort == "name":
+        breakdown_rows.sort(key=lambda r: (r["model"].lower(), r["model"]))
+    else:
+        breakdown_rows.sort(key=lambda r: (-r["savings_usd"], -r["baseline_cost_usd"], r["model"]))
+
+    if top is not None:
+        breakdown_rows = breakdown_rows[:top]
+
+    return {
+        "schema": COMPARE_SCHEMA,
+        "by": "route",
+        "period": period,
+        "period_start": period_start,
+        "period_end": period_end,
+        "days": computed_days,
+        "timezone": tz_label,
+        "demo": bool(demo),
+        "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+        "workload": {
+            "input_tokens": parts_acc[0],
+            "output_tokens": parts_acc[1],
+            "cache_read_tokens": parts_acc[2],
+            "cache_write_tokens": parts_acc[3],
+            "reasoning_tokens": parts_acc[4],
+            "total_tokens": total_tokens,
+            "requests": requests,
+            "actual_cost_usd": actual_cost_json,
+            "actual_priced_tokens": actual_priced_tokens,
+            "actual_unpriced_tokens": unpriced_tokens,
+            "actual_models": sorted(actual_models_seen),
+        },
+        "routing": {
+            "target_model": route_model,
+            "target_vendor": target_vendor,
+            "target_rate_source": target_rate_source,
+            "target_rates_per_m": {
+                name: (float(rate) if rate is not None else None)
+                for name, rate in zip(PART_NAMES, target_rates)
+            },
+            "ratio": float(ratio_dec),
+            "ratio_pct": round(float(ratio_dec * Decimal(100)), 1),
+            "strategy": "lightest_output_then_total",
+            "baseline_cost_usd": round(float(baseline_cost_dec), 6),
+            "hybrid_cost_usd": round(float(hybrid_cost_dec), 6),
+            "savings_usd": round(float(savings_dec), 6),
+            "savings_pct": savings_pct,
+            "total_priced_calls": n_priced,
+            "candidate_light_calls": candidate_light_calls,
+            "routed_calls": routed_calls,
+            "kept_flagship_calls": kept_flagship_calls,
+            "already_cheaper_or_same": already_cheaper_or_same,
+            "skipped_missing_rate_calls": skipped_missing_rate_calls,
+            "target_missing_parts": sorted(target_missing_parts_set),
+            "unpriced_calls": unpriced_calls,
+            "unpriced_tokens": unpriced_tokens,
+        },
+        "models": breakdown_rows,
+        "sort": sort,
+        "top": top,
+    }
+
+
 def build_compare(
     records: Sequence[Dict[str, Any]],
     *,
@@ -882,15 +1292,32 @@ def build_compare(
     sources: Optional[Sequence[str]] = None,
     sort: str = "cost",
     top: Optional[int] = None,
+    route: Optional[str] = None,
+    ratio: Union[Decimal, int, float, str, None] = None,
+    since_override: Optional[str] = None,
+    until_override: Optional[str] = None,
     demo: bool = False,
     today: Optional[date] = None,
     tz_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the structured offline model simulation or tool comparison payload."""
+    """Build the structured offline model simulation, tool comparison, or hybrid routing payload."""
     from . import outcomes, pricing_catalog, pricing_overrides, readers
 
     if by not in VALID_BYS:
         raise ValueError(f"invalid by: {by!r}")
+    if route is not None:
+        if not isinstance(route, str) or not route.strip():
+            raise ValueError(f"invalid route: {route!r}")
+        if by == "tool":
+            raise ValueError("--route cannot be combined with --by tool")
+        route_model: Optional[str] = route.strip()
+        ratio_dec = _coerce_ratio(ratio)
+    else:
+        if ratio is not None:
+            raise ValueError("--ratio requires --route")
+        route_model = None
+        ratio_dec = _DEFAULT_ROUTE_RATIO
+
     valid_sorts = VALID_MODEL_SORTS if by == "model" else VALID_TOOL_SORTS
     if sort not in valid_sorts:
         raise ValueError(f"invalid sort: {sort!r}")
@@ -898,7 +1325,20 @@ def build_compare(
         raise ValueError(f"invalid top: {top!r}")
 
     tz_obj, tz_label = _resolve_tz(tz_name)
-    since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
+    if since_override is not None or until_override is not None:
+        anchor = today or datetime.now(tz_obj).date()
+        since = since_override
+        until = until_override
+        if since is not None and until is not None:
+            if since > until:
+                raise ValueError(f"since ({since}) after until ({until})")
+            days: Optional[int] = (date.fromisoformat(until) - date.fromisoformat(since)).days + 1
+        else:
+            days = None
+        effective_period = "custom"
+    else:
+        since, until, days, anchor = resolve_window(period, today=today, tz=tz_obj)
+        effective_period = period
     allowed_sources = set(sources) if sources else None
 
     rates_table = outcomes._reference_rates()
@@ -908,6 +1348,36 @@ def build_compare(
     period_start, period_end, computed_days = _compute_period_bounds(
         since, until, days, min_day, max_day, anchor,
     )
+
+    if route_model is not None:
+        builtin_rates = outcomes._builtin_reference_rates()
+        builtin_entries = pricing_catalog.builtin_reference_entries()
+        catalog = pricing_catalog.load_catalog()
+        override_rates = pricing_overrides.to_decimal_rates()
+        target_rates, target_rate_source, target_vendor = _resolve_route_target(
+            route_model, rates_table, builtin_rates, builtin_entries, catalog,
+            overrides=override_rates,
+        )
+        return _build_route_report(
+            matched,
+            route_model=route_model,
+            ratio_dec=ratio_dec,
+            target_rates=target_rates,
+            target_rate_source=target_rate_source,
+            target_vendor=target_vendor,
+            rates_table=rates_table,
+            outcomes_mod=outcomes,
+            readers_mod=readers,
+            sort=sort,
+            top=top,
+            period=effective_period,
+            period_start=period_start,
+            period_end=period_end,
+            computed_days=computed_days,
+            tz_label=tz_label,
+            demo=demo,
+            allowed_sources=allowed_sources,
+        )
 
     if by == "tool":
         (
@@ -971,7 +1441,7 @@ def build_compare(
         return {
             "schema": COMPARE_SCHEMA,
             "by": "tool",
-            "period": period,
+            "period": effective_period,
             "period_start": period_start,
             "period_end": period_end,
             "days": computed_days,
@@ -1100,7 +1570,7 @@ def build_compare(
     return {
         "schema": COMPARE_SCHEMA,
         "by": "model",
-        "period": period,
+        "period": effective_period,
         "period_start": period_start,
         "period_end": period_end,
         "days": computed_days,
@@ -1250,20 +1720,101 @@ def _csv_num_cell(value: Any) -> str:
     return str(value)
 
 
+def _fmt_ratio_pct(value: float) -> str:
+    if value == int(value):
+        return f"{int(value)}"
+    return f"{value:.1f}"
+
+
+def _route_note_lines(routing: Dict[str, Any], lang: str) -> Tuple[str, List[str]]:
+    sep = "、" if lang == "zh" else ", "
+    ratio_s = _fmt_ratio_pct(routing["ratio_pct"])
+    target = _clean_label(routing["target_model"])
+    missing_parts = routing.get("target_missing_parts") or []
+    parts_s = sep.join(_t(lang, f"part_{p}") for p in missing_parts)
+
+    if routing["total_priced_calls"] == 0:
+        headline = _t(lang, "route_headline_no_priced")
+    elif routing["routed_calls"] > 0:
+        savings_s = _fmt_usd(routing["savings_usd"])
+        if routing["savings_pct"] is not None:
+            headline = _t(
+                lang,
+                "route_headline",
+                ratio=ratio_s,
+                target=target,
+                savings=savings_s,
+                pct=f"{routing['savings_pct']:.1f}",
+            )
+        else:
+            headline = _t(lang, "route_headline_nopct", ratio=ratio_s, target=target, savings=savings_s)
+    elif routing["skipped_missing_rate_calls"] > 0:
+        headline = _t(lang, "route_headline_missing", target=target, parts=parts_s)
+    else:
+        headline = _t(lang, "route_headline_none", ratio=ratio_s, target=target)
+
+    notes: List[str] = []
+    if routing["total_priced_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "route_summary_line",
+            baseline=_fmt_usd(routing["baseline_cost_usd"]),
+            hybrid=_fmt_usd(routing["hybrid_cost_usd"]),
+            routed=_fmt_int(routing["routed_calls"]),
+            total=_fmt_int(routing["total_priced_calls"]),
+            kept=_fmt_int(routing["kept_flagship_calls"]),
+        ))
+    if routing["skipped_missing_rate_calls"] > 0 and routing["routed_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "route_note_missing",
+            count=_fmt_int(routing["skipped_missing_rate_calls"]),
+            parts=parts_s,
+        ))
+    if routing["already_cheaper_or_same"] > 0 and routing["routed_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "route_note_cheaper",
+            count=_fmt_int(routing["already_cheaper_or_same"]),
+        ))
+    if routing["unpriced_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "route_note_unpriced",
+            calls=_fmt_int(routing["unpriced_calls"]),
+            tokens=_fmt_int(routing["unpriced_tokens"]),
+        ))
+    return headline, notes
+
+
 def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
-    is_tool = report.get("by") == "tool"
+    mode = report.get("by")
+    is_tool = mode == "tool"
+    is_route = mode == "route"
     period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
     if is_tool:
         title_key = "title_tool_demo" if report.get("demo") else "title_tool"
+    elif is_route:
+        title_key = "title_route_demo" if report.get("demo") else "title_route"
     else:
         title_key = "title_demo" if report.get("demo") else "title"
     lines = [_t(lang, title_key, period=period_label)]
     if report["period"] == "all":
         lines.append(_t(lang, "window_line_all", since=report["period_start"], until=report["period_end"]))
-    else:
+    elif report["days"] > 0:
         lines.append(_t(lang, "window_line", since=report["period_start"], until=report["period_end"], days=report["days"]))
+    else:
+        lines.append(_t(lang, "window_line_all", since=report["period_start"], until=report["period_end"]))
     if report.get("sources_filter"):
         lines.append(_t(lang, "source_line", sources=", ".join(report["sources_filter"])))
+    if is_route:
+        routing = report["routing"]
+        lines.append(_t(
+            lang,
+            "route_target_line",
+            target=_clean_label(routing["target_model"]),
+            ratio=_fmt_ratio_pct(routing["ratio_pct"]),
+        ))
     sort_mode = report.get("sort") or "cost"
     if sort_mode != "cost":
         sort_label = _t(lang, f"sort_{sort_mode}") if sort_mode in VALID_SORTS else str(sort_mode)
@@ -1298,6 +1849,55 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
     w = report["workload"]
     if w["requests"] == 0:
         lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    if report.get("by") == "route":
+        routing = report["routing"]
+        headline, notes = _route_note_lines(routing, lang)
+        lines.extend(["", f"  {headline}"])
+        for note in notes:
+            lines.append(f"  {note}")
+        if report["models"]:
+            route_table: List[Tuple[str, str, str, str, str, str]] = []
+            for row in report["models"]:
+                model_s = _clean_label(row["model"])
+                calls_s = _fmt_int(row["total_calls"])
+                routed_s = _fmt_int(row["routed_calls"])
+                base_s = _fmt_usd(row["baseline_cost_usd"])
+                hyb_s = _fmt_usd(row["hybrid_cost_usd"])
+                if row["savings_usd"] > 0:
+                    sav_s = f"-{_fmt_usd(row['savings_usd'])}"
+                    if row["savings_pct"] is not None:
+                        sav_s += f" (-{row['savings_pct']:.1f}%)"
+                else:
+                    sav_s = "$0.00"
+                route_table.append((model_s, calls_s, routed_s, base_s, hyb_s, sav_s))
+            headers_r = (
+                _t(lang, "col_orig_model"),
+                _t(lang, "col_calls"),
+                _t(lang, "col_routed"),
+                _t(lang, "col_baseline"),
+                _t(lang, "col_hybrid"),
+                _t(lang, "col_savings"),
+            )
+            widths_r = [
+                max([_display_width(headers_r[i])] + [_display_width(r[i]) for r in route_table])
+                for i in range(6)
+            ]
+            lines.append("")
+            lines.append(
+                f"  {_pad(headers_r[0], widths_r[0])}  {_rpad(headers_r[1], widths_r[1])}  "
+                f"{_rpad(headers_r[2], widths_r[2])}  {_rpad(headers_r[3], widths_r[3])}  "
+                f"{_rpad(headers_r[4], widths_r[4])}  {headers_r[5]}"
+            )
+            for r in route_table:
+                lines.append(
+                    f"  {_pad(r[0], widths_r[0])}  {_rpad(r[1], widths_r[1])}  "
+                    f"{_rpad(r[2], widths_r[2])}  {_rpad(r[3], widths_r[3])}  "
+                    f"{_rpad(r[4], widths_r[4])}  {r[5]}"
+                )
+        footnote_key = "footnote_route_demo" if report.get("demo") else "footnote_route"
+        lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
 
     if report.get("by") == "tool":
@@ -1401,6 +2001,36 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         lines.append(_t(lang, "empty"))
         return "\n".join(lines)
 
+    if report.get("by") == "route":
+        routing = report["routing"]
+        headline, notes = _route_note_lines(routing, lang)
+        lines.append(f"**{_md_cell(headline)}**")
+        for note in notes:
+            lines.append(f"- {_md_cell(note)}")
+        lines.append("")
+        if report["models"]:
+            lines.extend([
+                (
+                    f"| {_t(lang, 'col_orig_model')} | {_t(lang, 'col_calls')} | "
+                    f"{_t(lang, 'col_routed')} | {_t(lang, 'col_baseline')} | "
+                    f"{_t(lang, 'col_hybrid')} | {_t(lang, 'col_savings')} | "
+                    f"{_t(lang, 'col_change')} |"
+                ),
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ])
+            for row in report["models"]:
+                model_s = f"`{_md_cell(row['model'])}`"
+                calls_s = _fmt_int(row["total_calls"])
+                routed_s = _fmt_int(row["routed_calls"])
+                base_s = _fmt_usd(row["baseline_cost_usd"])
+                hyb_s = _fmt_usd(row["hybrid_cost_usd"])
+                sav_s = f"-{_fmt_usd(row['savings_usd'])}" if row["savings_usd"] > 0 else "$0.00"
+                pct_s = f"-{row['savings_pct']:.1f}%" if row["savings_usd"] > 0 and row["savings_pct"] is not None else dash
+                lines.append(f"| {model_s} | {calls_s} | {routed_s} | {base_s} | {hyb_s} | {sav_s} | {pct_s} |")
+        footnote_key = "footnote_route_demo" if report.get("demo") else "footnote_route"
+        lines.extend(["", f"> {_t(lang, footnote_key)}"])
+        return "\n".join(lines)
+
     if report.get("by") == "tool":
         lines.extend([
             (
@@ -1465,7 +2095,31 @@ def format_csv(report: Dict[str, Any]) -> str:
     """Render RFC 4180 CSV with formula-injection protection on text cells."""
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
-    if report.get("by") == "tool":
+    if report.get("by") == "route":
+        routing = report["routing"]
+        writer.writerow([
+            "model", "target_model", "ratio", "total_calls", "candidate_calls",
+            "routed_calls", "kept_calls", "already_cheaper_or_same",
+            "skipped_missing_rate_calls", "baseline_cost_usd", "hybrid_cost_usd",
+            "savings_usd", "savings_pct",
+        ])
+        for row in report["models"]:
+            writer.writerow([
+                _csv_text_cell(row["model"]),
+                _csv_text_cell(routing["target_model"]),
+                _csv_num_cell(routing["ratio"]),
+                _csv_num_cell(row["total_calls"]),
+                _csv_num_cell(row["candidate_calls"]),
+                _csv_num_cell(row["routed_calls"]),
+                _csv_num_cell(row["kept_calls"]),
+                _csv_num_cell(row["already_cheaper_or_same"]),
+                _csv_num_cell(row["skipped_missing_rate_calls"]),
+                _csv_num_cell(row["baseline_cost_usd"]),
+                _csv_num_cell(row["hybrid_cost_usd"]),
+                _csv_num_cell(row["savings_usd"]),
+                _csv_num_cell(row["savings_pct"]),
+            ])
+    elif report.get("by") == "tool":
         writer.writerow([
             "source", "label", "calls", "priced_calls", "unpriced_calls",
             "input_tokens", "output_tokens", "cache_read_tokens",
@@ -1531,12 +2185,16 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     )
     parser.add_argument("--by", choices=VALID_BYS, default="model", help=_t(lang, "help_by"))
     parser.add_argument("--period", choices=VALID_PERIODS, default="week", help=_t(lang, "help_period"))
+    parser.add_argument("--since", metavar="DATE", help=_t(lang, "help_since"))
+    parser.add_argument("--until", metavar="DATE", help=_t(lang, "help_until"))
     parser.add_argument("--models", metavar="M1,M2,...", action="append", help=_t(lang, "help_models"))
     parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
     parser.add_argument("--format", choices=VALID_FORMATS, default="table", help=_t(lang, "help_format"))
     parser.add_argument("--json", action="store_true", help=_t(lang, "help_json"))
     parser.add_argument("--sort", choices=VALID_SORTS, default="cost", help=_t(lang, "help_sort"))
     parser.add_argument("--top", metavar="N", help=_t(lang, "help_top"))
+    parser.add_argument("--route", metavar="MODEL", help=_t(lang, "help_route"))
+    parser.add_argument("--ratio", metavar="FLOAT", help=_t(lang, "help_ratio"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -1569,11 +2227,15 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     opts: Dict[str, Any] = {
         "by": "model",
         "period": "week",
+        "since": None,
+        "until": None,
         "models": None,
         "sources": [],
         "format": "table",
         "sort": "cost",
         "top": None,
+        "route": None,
+        "ratio": None,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -1582,6 +2244,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     collected_models: List[str] = []
     saw_models = False
     saw_json = False
+    saw_ratio = False
     format_raw: Optional[str] = None
 
     i = 0
@@ -1618,6 +2281,10 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if value not in VALID_PERIODS:
                 return None, _fail(lang, "err_invalid_period", value=repr(value))
             opts["period"] = value
+        elif flag == "--since":
+            opts["since"] = value
+        elif flag == "--until":
+            opts["until"] = value
         elif flag == "--format":
             if value not in VALID_FORMATS:
                 return None, _fail(lang, "err_invalid_format", value=repr(value))
@@ -1631,6 +2298,16 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if parsed_top is None:
                 return None, _fail(lang, "err_invalid_top", value=repr(value))
             opts["top"] = parsed_top
+        elif flag == "--route":
+            if not value or not value.strip():
+                return None, _fail(lang, "err_invalid_route", value=repr(value))
+            opts["route"] = value.strip()
+        elif flag == "--ratio":
+            saw_ratio = True
+            parsed_ratio = _parse_ratio_value(value)
+            if parsed_ratio is None:
+                return None, _fail(lang, "err_invalid_ratio", value=repr(value))
+            opts["ratio"] = parsed_ratio
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -1658,6 +2335,11 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
+    if opts["route"] is not None and opts["by"] == "tool":
+        return None, _fail(lang, "err_route_by_tool_conflict")
+    if saw_ratio and opts["route"] is None:
+        return None, _fail(lang, "err_ratio_requires_route")
+
     valid_sorts = VALID_MODEL_SORTS if opts["by"] == "model" else VALID_TOOL_SORTS
     if opts["sort"] not in valid_sorts:
         sep = "、" if lang == "zh" else ", "
@@ -1682,7 +2364,7 @@ def run_cli(
     today: Optional[date] = None,
 ) -> int:
     """Entry point for ``tokens compare``."""
-    from . import readers, sources as source_registry
+    from . import outcomes, pricing_catalog, pricing_overrides, readers, sources as source_registry
 
     valid_sources = sorted(source_registry.NAMES)
     opts, rc = _parse_argv(raw_argv, valid_sources)
@@ -1697,6 +2379,32 @@ def run_cli(
 
     tz_obj, _tz_label = _resolve_tz(opts["timezone"])
     anchor = today or datetime.now(tz_obj).date()
+
+    since_bound: Optional[str] = None
+    until_bound: Optional[str] = None
+    if opts["since"] is not None:
+        since_bound = _parse_date_bound(opts["since"], anchor, bound="since")
+        if since_bound is None:
+            return _fail(opts["lang"], "err_invalid_date", flag="--since", value=repr(opts["since"]))
+    if opts["until"] is not None:
+        until_bound = _parse_date_bound(opts["until"], anchor, bound="until")
+        if until_bound is None:
+            return _fail(opts["lang"], "err_invalid_date", flag="--until", value=repr(opts["until"]))
+    if since_bound is not None and until_bound is not None and since_bound > until_bound:
+        return _fail(opts["lang"], "err_invalid_date_range", since=since_bound, until=until_bound)
+
+    if opts["route"] is not None:
+        try:
+            _resolve_route_target(
+                opts["route"],
+                outcomes._reference_rates(),
+                outcomes._builtin_reference_rates(),
+                pricing_catalog.builtin_reference_entries(),
+                pricing_catalog.load_catalog(),
+                overrides=pricing_overrides.to_decimal_rates(),
+            )
+        except _UnpricedRouteError:
+            return _fail(opts["lang"], "err_unpriced_route", model=repr(opts["route"]))
 
     if opts["demo"]:
         records = _demo_records(anchor, tz_obj)
@@ -1715,18 +2423,25 @@ def run_cli(
                 return 1
         source_filter = selected_sources if opts["sources"] else None
 
-    report = build_compare(
-        records,
-        by=opts["by"],
-        period=opts["period"],
-        models=opts["models"],
-        sources=source_filter,
-        sort=opts["sort"],
-        top=opts["top"],
-        demo=opts["demo"],
-        today=anchor,
-        tz_name=opts["timezone"],
-    )
+    try:
+        report = build_compare(
+            records,
+            by=opts["by"],
+            period=opts["period"],
+            models=opts["models"],
+            sources=source_filter,
+            sort=opts["sort"],
+            top=opts["top"],
+            route=opts["route"],
+            ratio=opts["ratio"],
+            since_override=since_bound,
+            until_override=until_bound,
+            demo=opts["demo"],
+            today=anchor,
+            tz_name=opts["timezone"],
+        )
+    except _UnpricedRouteError:
+        return _fail(opts["lang"], "err_unpriced_route", model=repr(opts["route"]))
 
     fmt = opts["format"]
     if fmt == "json":
