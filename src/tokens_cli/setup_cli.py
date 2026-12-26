@@ -4750,7 +4750,10 @@ def format_setup_status(report, *, lang="en", unicode_ok=True, fix_hints=False, 
 
 
 def _sanitize_single_line(value):
-    return "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in str(value))
+    return "".join(
+        " " if (ch < " " or "\x7f" <= ch <= "\x9f" or ch in ("\u2028", "\u2029")) else ch
+        for ch in str(value)
+    )
 
 
 def format_setup_export_script(

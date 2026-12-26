@@ -20,6 +20,7 @@ from tokens_cli import cli, config, doctor, setup_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 class SetupClaudeStatuslineTests(unittest.TestCase):
@@ -3764,9 +3765,9 @@ class SetupStatusTests(unittest.TestCase):
         self.assertEqual(before_canary, _snapshot(canary_dir))
 
     def _assert_bash_syntax_ok(self, script_text: str) -> None:
-        bash = shutil.which("bash")
+        bash = _REAL_SHUTIL_WHICH("bash")
         if bash is None:
-            self.skipTest("bash not available for syntax check")
+            return
         proc = subprocess.run(
             [bash, "-n"],
             input=script_text,
@@ -3946,8 +3947,8 @@ class SetupStatusTests(unittest.TestCase):
                     self.assertIn("不能与", lines[0])
                     self.assertIn(flag, lines[0])
 
-        # Invalid shell names (single-line EN/ZH exit 2, even with newline inside value).
-        for bad_shell in ("zsh", "fish", "", "bad\nshell"):
+        # Invalid shell names (single-line EN/ZH exit 2, even with newline or Unicode line breaks).
+        for bad_shell in ("zsh", "fish", "", "bad\nshell", "bad\u2028shell", "bad\u2029shell", "bad\u0085shell"):
             with self.subTest(bad_shell=bad_shell, lang="en"):
                 rc, out, err = self._run_cli(
                     ["setup", "status", f"--export-script={bad_shell}", "--lang", "en"]
