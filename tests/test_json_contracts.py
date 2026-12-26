@@ -336,5 +336,75 @@ class JsonContractTests(unittest.TestCase):
         self.assertTrue(any("$.meta.label" in error for error in errors), errors)
 
 
+class LazyImportHygieneTests(unittest.TestCase):
+    _CORE_MODULES = (
+        "tokens_cli.service",
+        "tokens_cli.quota",
+        "tokens_cli.alerts",
+        "tokens_cli.setup_cli",
+        "tokens_cli.budget_cli",
+        "tokens_cli.compare_cli",
+        "tokens_cli.watch_cli",
+        "tokens_cli.digest",
+    )
+    _FORBIDDEN_STDLIB = (
+        "urllib.request",
+        "urllib.error",
+        "http.client",
+        "plistlib",
+        "sqlite3",
+        "csv",
+        "statistics",
+        "tempfile",
+        "shutil",
+        "subprocess",
+        "email.parser",
+        "ssl",
+        "socket",
+    )
+
+    def test_core_modules_defer_heavy_stdlib_imports(self):
+        probe = (
+            "import importlib, json, sys\n"
+            "importlib.import_module(sys.argv[1])\n"
+            "forbidden = sys.argv[2:]\n"
+            "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-import-hygiene-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": str(SRC),
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            for mod_name in self._CORE_MODULES:
+                with self.subTest(module=mod_name):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", probe, mod_name, *self._FORBIDDEN_STDLIB],
+                        cwd=tmp,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+                    loaded = json.loads(proc.stdout)
+                    self.assertEqual(
+                        [],
+                        loaded,
+                        f"{mod_name} eagerly imported heavy stdlib module(s): {loaded}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

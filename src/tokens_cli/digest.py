@@ -12,12 +12,25 @@ import collections
 from decimal import Decimal
 import os
 import platform
-import shutil
-import subprocess
 import sys
 from datetime import date, datetime, timedelta
 
-from . import config, outcomes, readers
+from . import config
+
+
+def __getattr__(name):
+    if name == "shutil":
+        import shutil as _mod
+    elif name == "subprocess":
+        import subprocess as _mod
+    elif name == "outcomes":
+        from . import outcomes as _mod
+    elif name == "readers":
+        from . import readers as _mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = _mod
+    return _mod
 
 #: Default period length for a digest.
 DEFAULT_DAYS = 7
@@ -116,21 +129,24 @@ def _token_total(records):
 
 
 def _priced_windows(records, rates):
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
     reasons = collections.defaultdict(int)
-    return outcomes._session_windows(records, rates, reasons)
+    return outcomes_mod._session_windows(records, rates, reasons)
 
 
 def _unpriced_tokens(records, rates):
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
     unpriced = 0
     for record in records:
-        parts, _rates = outcomes._model_rates(record, rates)
+        parts, _rates = outcomes_mod._model_rates(record, rates)
         if parts is None:
             unpriced += int(record.get("total") or 0)
     return unpriced
 
 
 def _block(records, since, until, now):
-    return outcomes.build_outcomes(records, since=since, until=until, now=now)
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
+    return outcomes_mod.build_outcomes(records, since=since, until=until, now=now)
 
 
 def _sorted_rows(rows, key):
@@ -153,10 +169,11 @@ def _model_rows(block):
 
 
 def _project_rows(block):
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
     rows = []
     for row in block.get("projects") or []:
         label = row.get("project")
-        if label == outcomes.NO_CWD_LABEL:
+        if label == outcomes_mod.NO_CWD_LABEL:
             continue
         rows.append({
             "label": label,
@@ -170,6 +187,7 @@ def _project_rows(block):
 
 def _previous_spend(records, rates):
     """Compute total and per-tool spend for the previous period without git."""
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
     windows = _priced_windows(records, rates)
     total = Decimal(0)
     by_tool = collections.defaultdict(Decimal)
@@ -177,8 +195,8 @@ def _previous_spend(records, rates):
         total += window["cost"]
         for source, cost in window["source_costs"].items():
             by_tool[source] += cost
-    return (outcomes._money(total),
-            {source: outcomes._money(cost) for source, cost in by_tool.items()})
+    return (outcomes_mod._money(total),
+            {source: outcomes_mod._money(cost) for source, cost in by_tool.items()})
 
 
 def _delta(current, previous):
@@ -204,7 +222,8 @@ def build_data(records, since, until, now=None,
     total_cost = float(current_block["totals"].get("cost") or 0)
     total_tokens = _token_total(current)
 
-    rates = outcomes._reference_rates()
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
+    rates = outcomes_mod._reference_rates()
     previous_cost, previous_tools = _previous_spend(previous, rates)
     tools = _tool_rows(current_block)
     models = _model_rows(current_block)
@@ -218,7 +237,7 @@ def build_data(records, since, until, now=None,
                       default=0.0)
     unassigned = sum(float(row.get("cost") or 0)
                      for row in current_block.get("projects") or []
-                     if row.get("project") == outcomes.NO_CWD_LABEL)
+                     if row.get("project") == outcomes_mod.NO_CWD_LABEL)
 
     notable = _notable(tools=tools, previous_tools=previous_tools,
                        total_cost=total_cost, total_tokens=total_tokens,
@@ -373,12 +392,14 @@ def copy_to_clipboard(text, system=None):
         candidates = [["clip"]]
     else:
         candidates = [["wl-copy"], ["xclip", "-selection", "clipboard"]]
+    shutil_mod = globals().get("shutil") or __getattr__("shutil")
+    subprocess_mod = globals().get("subprocess") or __getattr__("subprocess")
     for command in candidates:
-        if shutil.which(command[0]) is None:
+        if shutil_mod.which(command[0]) is None:
             continue
         try:
-            subprocess.run(command, input=text.encode("utf-8"), check=True)
-        except (OSError, subprocess.SubprocessError):
+            subprocess_mod.run(command, input=text.encode("utf-8"), check=True)
+        except (OSError, subprocess_mod.SubprocessError):
             continue
         return True
     return False
@@ -399,11 +420,12 @@ def run(args, sources, lang):
         from . import cli
         cli._no_records_message(sources, lang=lang)
         return 1
+    readers_mod = globals().get("readers") or __getattr__("readers")
     try:
         from . import cli
         with cli._ColdStartHint(lang):
-            records = readers.read_all(sources=sources, use_cache=not args.no_cache)
-    except readers.CollectionIncompleteError:
+            records = readers_mod.read_all(sources=sources, use_cache=not args.no_cache)
+    except readers_mod.CollectionIncompleteError:
         print("Local log collection is incomplete; no digest was produced.",
               file=sys.stderr)
         return 1

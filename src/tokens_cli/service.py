@@ -13,24 +13,16 @@ from __future__ import annotations
 import argparse
 from datetime import date, datetime
 import errno
-import http.client
 import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import posixpath
 import re
 import shlex
-import shutil
 import stat
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import lang as lang_module, sources as source_registry
 
@@ -112,6 +104,7 @@ def run_service_command(cmd, *, check=False):
 
     Tests patch this function so no real service manager is ever invoked.
     """
+    import subprocess
     return subprocess.run(
         list(cmd),
         capture_output=True,
@@ -503,6 +496,7 @@ def _detect_auto_start(path, platform, *, file_exists, managed):
     if platform not in ("macos", "linux") or not (file_exists and managed):
         return False
     if platform == "macos" and path is not None:
+        import plistlib
         try:
             data = plistlib.loads(Path(path).read_bytes())
         except Exception:
@@ -660,6 +654,7 @@ def render_macos_plist(*, label=DEFAULT_MACOS_LABEL, serve_args=(), env=None,
     }
     if env:
         payload["EnvironmentVariables"] = {k: env[k] for k in sorted(env)}
+    import plistlib
     xml_text = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
     anchor = '<plist version="1.0">'
     if anchor in xml_text:
@@ -726,6 +721,7 @@ def render_windows_instructions(*, serve_args=(), env=None, python_executable=No
         serve_args=serve_args,
         python_executable=python_executable,
     )
+    import subprocess
     quoted_cmd = subprocess.list2cmdline(argv)
     task_name = "TokensServe"
     env_lines = []
@@ -839,6 +835,7 @@ def _backup_path_for(target_path, stamp=None):
 
 
 def _write_text_atomic(path, content):
+    import tempfile
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
@@ -869,6 +866,7 @@ def _infer_port_from_file(path, platform):
         return None
     tokens = []
     if platform == "macos":
+        import plistlib
         try:
             data = plistlib.loads(raw)
         except Exception:
@@ -894,6 +892,9 @@ def fetch_status(port=DEFAULT_PORT, *, host="127.0.0.1", timeout=STATUS_TIMEOUT)
 
     Returns ``(data, error)`` where *data* is a dict on HTTP 200 valid JSON.
     """
+    import http.client
+    import urllib.error
+    import urllib.request
     deadline = time.monotonic() + max(0.05, float(timeout))
     url = f"http://{host}:{port}/api/status"
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -987,6 +988,7 @@ def _parse_macos_plist_bytes(raw_bytes):
 
     Returns ``(valid, parsed_dict_or_none)``.
     """
+    import plistlib
     try:
         data = plistlib.loads(raw_bytes)
     except Exception:
@@ -1406,6 +1408,7 @@ def install_service(*, label=None, serve_args=(), env=None, force=False,
                     f"Refusing to overwrite. Pass --force to back up and replace it, or choose another --label.\n"
                 )
             return 1
+        import shutil
         backup_path = _backup_path_for(target, stamp=stamp)
         shutil.copy2(target, backup_path)
 
@@ -1817,6 +1820,7 @@ def _iso_date(value):
 
 
 def _timezone_name(value):
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     try:
         ZoneInfo(value)
     except (ZoneInfoNotFoundError, ValueError, KeyError):
