@@ -27,11 +27,21 @@ import posixpath
 import stat
 import sys
 
-from . import config, readers
+from . import config
 
 # Module-level diagnostics counters (exposed for optional diagnostics/tests).
 MISSING_TIME_COUNT = 0
 ZERO_TOKEN_COUNT = 0
+
+_PREFILTER_MIN_LEN = 64
+
+
+def __getattr__(name: str):
+    """Lazily load heavy sibling modules when accessed as module attributes."""
+    if name == "readers":
+        from . import readers as mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 EXTRA_CLINE_EDITOR_DIRS = (
     "Kiro",
@@ -463,15 +473,31 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     """
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
+    from . import readers
+
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
         raise OSError("source file exceeds size limit")
 
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
+            raw = fh.read()
     except OSError:
         raise
+
+    if '"api_req_started"' not in raw and "\\u" not in raw:
+        if len(raw) >= _PREFILTER_MIN_LEN and raw[0] == "[" and raw[-1] == "]":
+            return [], 0
+        stripped = raw.strip()
+        if stripped == "[]" or (
+            len(stripped) >= _PREFILTER_MIN_LEN
+            and stripped[0] == "["
+            and stripped[-1] == "]"
+        ):
+            return [], 0
+
+    try:
+        data = json.loads(raw)
     except (json.JSONDecodeError, RecursionError, ValueError):
         raise readers.CorruptSourceFile("cline") from None
 
