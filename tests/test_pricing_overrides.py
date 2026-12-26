@@ -991,7 +991,7 @@ class PricingPresetPacksAndDiscountTests(unittest.TestCase):
     def test_list_preset_packs_deterministic_and_immutable(self) -> None:
         packs = pricing_overrides.list_preset_packs()
         names = [p["name"] for p in packs]
-        self.assertEqual(names, ["local-lmstudio", "local-ollama", "local-vllm"])
+        self.assertEqual(names, ["local-lmstudio", "local-ollama", "local-vllm", "openrouter-free"])
         for pack in packs:
             self.assertEqual(set(pack.keys()), {"name", "description", "model_count", "models"})
             self.assertTrue(pack["description"])
@@ -1015,7 +1015,10 @@ class PricingPresetPacksAndDiscountTests(unittest.TestCase):
         packs[0]["name"] = "tampered"
         packs.clear()
         fresh = pricing_overrides.list_preset_packs()
-        self.assertEqual([p["name"] for p in fresh], ["local-lmstudio", "local-ollama", "local-vllm"])
+        self.assertEqual(
+            [p["name"] for p in fresh],
+            ["local-lmstudio", "local-ollama", "local-vllm", "openrouter-free"],
+        )
         self.assertNotIn("evil-model", fresh[0]["models"])
 
     def test_preset_pack_payload_format_and_invalid_names(self) -> None:
@@ -1051,6 +1054,7 @@ class PricingPresetPacksAndDiscountTests(unittest.TestCase):
                 self.assertIn("local-ollama", msg)
                 self.assertIn("local-lmstudio", msg)
                 self.assertIn("local-vllm", msg)
+                self.assertIn("openrouter-free", msg)
 
     def test_preset_pack_end_to_end_plan_import_0600_and_idempotent(self) -> None:
         target = Path(self.cache_dir) / "nested" / "presets.json"
@@ -1323,6 +1327,376 @@ class PricingPresetPacksAndDiscountTests(unittest.TestCase):
             with self.subTest(payload_case=idx):
                 with self.assertRaises(ValueError):
                     pricing_overrides.scale_overrides_payload(bad, discount_pct=10)
+
+    def test_openrouter_free_preset_no_overlap_and_end_to_end_import(self) -> None:
+        packs = pricing_overrides.list_preset_packs()
+        by_name = {p["name"]: p for p in packs}
+        self.assertIn("openrouter-free", by_name)
+
+        openrouter = by_name["openrouter-free"]
+        self.assertEqual(openrouter["model_count"], 6)
+        self.assertEqual(len(openrouter["models"]), 6)
+        self.assertEqual(openrouter["models"], sorted(openrouter["models"]))
+        for model in openrouter["models"]:
+            with self.subTest(model=model):
+                self.assertTrue(model.endswith(":free"))
+                self.assertEqual(pricing_overrides.validate_model_id(model), model)
+
+        # No model overlap (exact or case-insensitive) with any of the 3 local preset packs.
+        openrouter_set = set(openrouter["models"])
+        openrouter_lower = {m.lower() for m in openrouter_set}
+        for local_name in ("local-lmstudio", "local-ollama", "local-vllm"):
+            local_models = set(by_name[local_name]["models"])
+            self.assertEqual(openrouter_set & local_models, set())
+            self.assertEqual(openrouter_lower & {m.lower() for m in local_models}, set())
+
+        payload = pricing_overrides.preset_pack_payload("openrouter-free")
+        self.assertEqual(payload["schema_version"], pricing_overrides.EXPORT_SCHEMA_VERSION)
+        self.assertEqual(list(payload["overrides"].keys()), openrouter["models"])
+        for model, entry in payload["overrides"].items():
+            self.assertEqual(entry["input"], 0.0)
+            self.assertEqual(entry["output"], 0.0)
+            self.assertEqual(entry["cache_read"], 0.0)
+            self.assertEqual(entry["cache_write"], 0.0)
+            self.assertTrue(entry["free"])
+            self.assertTrue(entry.get("note"))
+
+        target = Path(self.cache_dir) / "nested" / "openrouter.json"
+        plan = pricing_overrides.plan_overrides_import(payload, existing=None, merge=True)
+        self.assertTrue(plan["has_changes"])
+        self.assertEqual(plan["added"], openrouter["models"])
+        self.assertEqual(plan["resulting_count"], 6)
+
+        dry = pricing_overrides.import_overrides_payload(
+            payload, path=target, merge=True, dry_run=True
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertFalse(dry["applied"])
+        self.assertFalse(target.exists())
+
+        applied = pricing_overrides.import_overrides_payload(
+            payload, path=target, merge=True, dry_run=False
+        )
+        self.assertTrue(applied["applied"])
+        self.assertFalse(applied["dry_run"])
+        self.assertTrue(target.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        noop = pricing_overrides.import_overrides_payload(
+            payload, path=target, merge=True, dry_run=False
+        )
+        self.assertFalse(noop["has_changes"])
+        self.assertFalse(noop["applied"])
+        self.assertEqual(noop["unchanged"], openrouter["models"])
+
+        # Merging with local-ollama yields 12 distinct entries with no conflicts.
+        ollama_payload = pricing_overrides.preset_pack_payload("local-ollama")
+        merged = pricing_overrides.import_overrides_payload(
+            ollama_payload, path=target, merge=True, dry_run=False
+        )
+        self.assertTrue(merged["applied"])
+        self.assertEqual(merged["resulting_count"], 6 + len(ollama_payload["overrides"]))
+
+        os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = str(target)
+        sample_model = openrouter["models"][0]
+        self.assertEqual(
+            pricing_overrides.to_decimal_rates()[sample_model],
+            [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        )
+        cat = pricing_overrides.to_catalog_entries()[sample_model]
+        self.assertEqual(cat["tier"], "User override (free)")
+        self.assertEqual(cat["rates"], ["0", "0", "0", "0", "0"])
+
+    def test_batch_api_discount_payload_50_pct_note_and_immutability(self) -> None:
+        source = {
+            "schema_version": 1,
+            "host": "private-box.local",
+            "overrides": {
+                "gpt-batch": {
+                    "input": 2.5,
+                    "output": 10.0,
+                    "cache_read": 0.25,
+                    "cache_write": None,
+                    "reasoning": 5.0,
+                    "free": False,
+                    "note": "Standard rate",
+                },
+                "claude-batch": {
+                    "input": "3.0",
+                    "output": "15.0",
+                    "free": False,
+                },
+                "local-free": pricing_overrides.free_tier_override(note="Free model"),
+            },
+        }
+        snapshot = copy.deepcopy(source)
+        missing_target = Path(self.cache_dir) / "batch-should-not-exist.json"
+        os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = str(missing_target)
+
+        expected = pricing_overrides.scale_overrides_payload(source, discount_pct=50)
+        res = pricing_overrides.batch_api_discount_payload(source)
+        self.assertEqual(res, expected)
+        self.assertEqual(res["overrides"]["gpt-batch"]["input"], 1.25)
+        self.assertEqual(res["overrides"]["gpt-batch"]["output"], 5.0)
+        self.assertEqual(res["overrides"]["gpt-batch"]["cache_read"], 0.125)
+        self.assertIsNone(res["overrides"]["gpt-batch"]["cache_write"])
+        self.assertEqual(res["overrides"]["gpt-batch"]["reasoning"], 2.5)
+        self.assertEqual(res["overrides"]["gpt-batch"]["note"], "Standard rate")
+        self.assertNotIn("note", res["overrides"]["claude-batch"])
+        self.assertEqual(res["overrides"]["local-free"]["input"], 0.0)
+        self.assertTrue(res["overrides"]["local-free"]["free"])
+
+        # Deep-copy isolation: mutating output must not mutate input or fresh calls.
+        res["overrides"]["gpt-batch"]["input"] = 999.0
+        self.assertEqual(source, snapshot)
+        self.assertEqual(
+            pricing_overrides.batch_api_discount_payload(source)["overrides"]["gpt-batch"]["input"],
+            1.25,
+        )
+
+        # Custom note validates, trims, and applies to all entries.
+        noted = pricing_overrides.batch_api_discount_payload(source, note="  Batch API 50% off  ")
+        for entry in noted["overrides"].values():
+            self.assertEqual(entry["note"], "Batch API 50% off")
+        serialized = json.dumps(noted, allow_nan=False, separators=(",", ":"))
+        self.assertNotIn("private-box.local", serialized)
+
+        # Blank/whitespace note preserves existing notes without adding empty note keys.
+        for blank in ("", "   "):
+            with self.subTest(note=repr(blank)):
+                kept = pricing_overrides.batch_api_discount_payload(source, note=blank)
+                self.assertEqual(kept, expected)
+
+        # Invalid note values rejected cleanly.
+        for bad_note in (123, "bad\x00note", "line1\nline2", "x" * (pricing_overrides.MAX_NOTE_LEN + 1)):
+            with self.subTest(bad_note=repr(bad_note)):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.batch_api_discount_payload(source, note=bad_note)  # type: ignore[arg-type]
+                self.assertEqual(str(ctx.exception), "invalid_note")
+
+        # Invalid payload rejected cleanly.
+        with self.assertRaises(ValueError):
+            pricing_overrides.batch_api_discount_payload({"m": {"input": float("nan"), "output": 1}})
+
+        self.assertEqual(source, snapshot)
+        self.assertFalse(missing_target.exists())
+
+    def test_diff_overrides_payloads_exact_decimal_sorting_and_contracts(self) -> None:
+        fake_path = "/Users/example/.cache/tokens/pricing-overrides-v1.json"
+        current = {
+            "schema_version": 1,
+            "path": fake_path,
+            "host": "laptop.local",
+            "cwd": "/tmp/secret-dir",
+            "updated_at": "2026-12-20T00:00:00Z",
+            "overrides": {
+                "removed-b": {"input": 1.0, "output": 2.0, "source_path": fake_path},
+                "removed-a": pricing_overrides.free_tier_override(note="Old free"),
+                "same-model": {"input": "1.00", "output": 2, "cache_read": None, "note": "old note"},
+                "z-change": {
+                    "input": 0.1,
+                    "output": 1.0,
+                    "cache_read": 0.0,
+                    "cache_write": None,
+                    "reasoning": 10.0,
+                },
+                "a-change": {
+                    "input": "1.15",
+                    "output": 2.0,
+                    "cache_read": 0.5,
+                    "cache_write": 0.0,
+                    "reasoning": 4.0,
+                },
+            },
+        }
+        incoming = {
+            "schema": 1,
+            "host": "other-box.local",
+            "overrides": {
+                "added-z": {"input": 3.0, "output": 6.0},
+                "added-a": pricing_overrides.free_tier_override(note="New free"),
+                "same-model": {"input": 1, "output": "2.000", "reasoning": None, "note": "new note"},
+                "z-change": {
+                    "input": 0.3,
+                    "output": 0.0,
+                    "cache_read": 0.25,
+                    "cache_write": 1.5,
+                    "reasoning": None,
+                },
+                "a-change": {
+                    "input": 0.9775,
+                    "output": 2.0,
+                    "cache_read": 0.5,
+                    "cache_write": 0.0,
+                    "reasoning": 5.0,
+                },
+            },
+        }
+        cur_snap = copy.deepcopy(current)
+        inc_snap = copy.deepcopy(incoming)
+        missing_target = Path(self.cache_dir) / "diff-should-not-exist.json"
+        os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = str(missing_target)
+
+        diff = pricing_overrides.diff_overrides_payloads(current, incoming)
+        self.assertEqual(
+            set(diff.keys()),
+            {"added", "removed", "changed", "unchanged_count", "summary"},
+        )
+        self.assertEqual(diff["added"], ["added-a", "added-z"])
+        self.assertEqual(diff["removed"], ["removed-a", "removed-b"])
+        self.assertEqual(diff["unchanged_count"], 1)
+        self.assertEqual(
+            diff["summary"],
+            {
+                "added_count": 2,
+                "removed_count": 2,
+                "changed_count": 2,
+                "unchanged_count": 1,
+            },
+        )
+        self.assertEqual([item["model"] for item in diff["changed"]], ["a-change", "z-change"])
+
+        a_fields = diff["changed"][0]["fields"]
+        self.assertEqual(list(a_fields.keys()), ["input", "reasoning"])
+        self.assertEqual(
+            a_fields["input"],
+            {"old": 1.15, "new": 0.9775, "delta": -0.1725, "pct_delta": -15.0},
+        )
+        self.assertEqual(
+            a_fields["reasoning"],
+            {"old": 4.0, "new": 5.0, "delta": 1.0, "pct_delta": 25.0},
+        )
+
+        z_fields = diff["changed"][1]["fields"]
+        self.assertEqual(
+            list(z_fields.keys()),
+            ["input", "output", "cache_read", "cache_write", "reasoning"],
+        )
+        # Exact Decimal arithmetic avoids 0.3 - 0.1 == 0.19999999999999998.
+        self.assertEqual(
+            z_fields["input"],
+            {"old": 0.1, "new": 0.3, "delta": 0.2, "pct_delta": 200.0},
+        )
+        self.assertEqual(
+            z_fields["output"],
+            {"old": 1.0, "new": 0.0, "delta": -1.0, "pct_delta": -100.0},
+        )
+        # old == 0 prevents division by zero -> pct_delta is None.
+        self.assertEqual(
+            z_fields["cache_read"],
+            {"old": 0.0, "new": 0.25, "delta": 0.25, "pct_delta": None},
+        )
+        # None -> value and value -> None transitions keep delta/pct_delta honest as None.
+        self.assertEqual(
+            z_fields["cache_write"],
+            {"old": None, "new": 1.5, "delta": None, "pct_delta": None},
+        )
+        self.assertEqual(
+            z_fields["reasoning"],
+            {"old": 10.0, "new": None, "delta": None, "pct_delta": None},
+        )
+
+        # Deterministic JSON serialization with allow_nan=False and zero path/host leakage.
+        json_1 = json.dumps(diff, allow_nan=False, separators=(",", ":"))
+        json_2 = json.dumps(
+            pricing_overrides.diff_overrides_payloads(current, incoming),
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        self.assertEqual(json_1, json_2)
+        for forbidden in (
+            "/Users/",
+            fake_path,
+            "laptop.local",
+            "other-box.local",
+            "/tmp/secret-dir",
+            "updated_at",
+            "source_path",
+        ):
+            self.assertNotIn(forbidden, json_1)
+
+        # All wrapper shapes (bare / models / schema+overrides / schema_version+overrides) match.
+        bare_cur = {"m": {"input": 2, "output": 4}}
+        bare_inc = {"m": {"input": 1, "output": 4}}
+        expected_bare = pricing_overrides.diff_overrides_payloads(bare_cur, bare_inc)
+        self.assertEqual(
+            pricing_overrides.diff_overrides_payloads({"models": bare_cur}, {"schema_version": 1, "overrides": bare_inc}),
+            expected_bare,
+        )
+        self.assertEqual(
+            expected_bare["changed"][0]["fields"]["input"],
+            {"old": 2.0, "new": 1.0, "delta": -1.0, "pct_delta": -50.0},
+        )
+
+        # Batch API 50% discount diff verifies -50.0 pct_delta across non-zero fields.
+        batch_src = {
+            "m": {"input": 2.0, "output": 8.0, "cache_read": 0.0, "cache_write": None, "reasoning": 4.0}
+        }
+        batch_diff = pricing_overrides.diff_overrides_payloads(
+            batch_src,
+            pricing_overrides.batch_api_discount_payload(batch_src),
+        )
+        b_fields = batch_diff["changed"][0]["fields"]
+        self.assertEqual(set(b_fields.keys()), {"input", "output", "reasoning"})
+        for field in ("input", "output", "reasoning"):
+            self.assertEqual(b_fields[field]["pct_delta"], -50.0)
+
+        # Empty-to-empty diff.
+        empty_diff = pricing_overrides.diff_overrides_payloads({}, {"schema_version": 1, "overrides": {}})
+        self.assertEqual(
+            empty_diff,
+            {
+                "added": [],
+                "removed": [],
+                "changed": [],
+                "unchanged_count": 0,
+                "summary": {
+                    "added_count": 0,
+                    "removed_count": 0,
+                    "changed_count": 0,
+                    "unchanged_count": 0,
+                },
+            },
+        )
+
+        # Inputs untouched and zero disk writes.
+        self.assertEqual(current, cur_snap)
+        self.assertEqual(incoming, inc_snap)
+        self.assertFalse(missing_target.exists())
+
+    def test_diff_overrides_payloads_rejects_malformed_payloads(self) -> None:
+        valid = {"m1": {"input": 1.0, "output": 2.0}}
+        bad_payloads = [
+            None,
+            [],
+            "bad",
+            42,
+            {"schema_version": 2, "overrides": {}},
+            {"overrides": {}, "models": {}},
+            {"schema_version": 1},
+            {"m1": {"input": float("nan"), "output": 1}},
+            {"m1": {"input": float("inf"), "output": 1}},
+            {"m1": {"input": -1, "output": 1}},
+            {"m1": {"input": -0.0, "output": 1}},
+            {"m1": {"input": True, "output": 1}},
+            {"m1": {"input": "1.1234567", "output": 1}},
+            {"m1": {"input": 1, "output": 2, "reasoning": -0.5}},
+            {"m1": {"input": 1, "output": 2, "reasoning": float("nan")}},
+            {"m1": {"free": True, "reasoning": 1.0}},
+            {"m1": {"input": 1}},
+            {"dup": {"input": 1, "output": 2}, " dup ": {"input": 1, "output": 2}},
+            {"/secret/local/path/model\x00bad": {"input": 1, "output": 2}},
+        ]
+        for idx, bad in enumerate(bad_payloads):
+            with self.subTest(side="current", case=idx):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.diff_overrides_payloads(bad, valid)
+                self.assertNotIn("/secret/local/path", str(ctx.exception))
+            with self.subTest(side="incoming", case=idx):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.diff_overrides_payloads(valid, bad)
+                self.assertNotIn("/secret/local/path", str(ctx.exception))
 
 
 if __name__ == "__main__":

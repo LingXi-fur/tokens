@@ -41,6 +41,11 @@ EXTRA_CLINE_EDITOR_DIRS = (
 )
 CLINE_EDITOR_DIRS = config.CLINE_EDITOR_DIRS + EXTRA_CLINE_EDITOR_DIRS
 CLINE_EXTENSION_IDS = config.CLINE_EXTENSION_IDS
+_CLINE_EXTENSION_LABELS = {
+    "saoudrizwan.claude-dev": "cline",
+    "rooveterinaryinc.roo-cline": "roo",
+    "kilocode.kilo-code": "kilo",
+}
 _DEFAULT_CONFIG_CLINE_DIRS = config.CLINE_DIRS
 
 _TOKEN_KEYS = ("tokensIn", "tokensOut", "cacheReads", "cacheWrites")
@@ -233,6 +238,198 @@ def discover() -> list[str]:
             found.append(candidate)
     found.sort()
     return found
+
+
+def inspect_cline_roots(
+    *,
+    home: str | None = None,
+    env=None,
+    platform_name: str | None = None,
+) -> dict:
+    """Read-only, privacy-safe diagnostics across env overrides and 9x3 IDE roots.
+
+    Inspects configured ``TOKENS_CLINE_DIR`` entries (if any) and all
+    ``CLINE_EDITOR_DIRS`` x ``CLINE_EXTENSION_IDS`` candidate task roots without
+    opening any file or writing to disk. Never includes real host paths,
+    usernames, directory names, or raw environment variable values in output.
+    """
+    env_map = os.environ if env is None else env
+    native = platform_name is None
+    plat = sys.platform if platform_name is None else platform_name
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    sep = os.pathsep if native else (";" if is_win else ":")
+    norm = pathmod.normpath
+    base_home = config._home(home)
+    probe_fs = native or (is_win == (sys.platform == "win32"))
+
+    env_parts: list[str] = []
+    override = env_map.get("TOKENS_CLINE_DIR")
+    if isinstance(override, str) and override.strip():
+        env_parts = [entry.strip() for entry in override.split(sep) if entry.strip()]
+    configured_override = bool(env_parts)
+
+    candidates: list[tuple[str, str, str, str]] = []
+    for raw_entry in env_parts:
+        candidates.append(("env", "env", "env", norm(raw_entry)))
+
+    if is_win:
+        appdata = env_map.get("APPDATA")
+        base_root = (
+            appdata.strip()
+            if isinstance(appdata, str) and appdata.strip()
+            else pathmod.join(base_home, "AppData", "Roaming")
+        )
+        for editor in CLINE_EDITOR_DIRS:
+            storage = pathmod.join(base_root, editor, "User", "globalStorage")
+            for ext_id in CLINE_EXTENSION_IDS:
+                ext_label = _CLINE_EXTENSION_LABELS.get(ext_id, ext_id)
+                candidates.append(
+                    (editor, ext_label, "ide", norm(pathmod.join(storage, ext_id, "tasks")))
+                )
+    elif plat == "darwin":
+        for editor in CLINE_EDITOR_DIRS:
+            storage = pathmod.join(
+                base_home, "Library", "Application Support", editor, "User", "globalStorage"
+            )
+            for ext_id in CLINE_EXTENSION_IDS:
+                ext_label = _CLINE_EXTENSION_LABELS.get(ext_id, ext_id)
+                candidates.append(
+                    (editor, ext_label, "ide", norm(pathmod.join(storage, ext_id, "tasks")))
+                )
+    else:
+        xdg = env_map.get("XDG_CONFIG_HOME")
+        base_root = (
+            xdg.strip()
+            if isinstance(xdg, str) and xdg.strip()
+            else pathmod.join(base_home, ".config")
+        )
+        for editor in CLINE_EDITOR_DIRS:
+            storage = pathmod.join(base_root, editor, "User", "globalStorage")
+            for ext_id in CLINE_EXTENSION_IDS:
+                ext_label = _CLINE_EXTENSION_LABELS.get(ext_id, ext_id)
+                candidates.append(
+                    (editor, ext_label, "ide", norm(pathmod.join(storage, ext_id, "tasks")))
+                )
+
+    seen_root_keys: set[str] = set()
+    seen_root_inodes: set[tuple[int, int]] = set()
+    seen_file_keys: set[str] = set()
+    seen_file_inodes: set[tuple[int, int]] = set()
+
+    roots_out: list[dict] = []
+    by_ide: dict[str, dict[str, int]] = {
+        editor: {"existing_roots": 0, "unique_active_roots": 0, "task_dirs": 0}
+        for editor in CLINE_EDITOR_DIRS
+    }
+    by_extension: dict[str, dict[str, int]] = {
+        _CLINE_EXTENSION_LABELS.get(ext_id, ext_id): {
+            "existing_roots": 0,
+            "unique_active_roots": 0,
+            "task_dirs": 0,
+        }
+        for ext_id in CLINE_EXTENSION_IDS
+    }
+    if configured_override:
+        by_ide["env"] = {"existing_roots": 0, "unique_active_roots": 0, "task_dirs": 0}
+        by_extension["env"] = {"existing_roots": 0, "unique_active_roots": 0, "task_dirs": 0}
+
+    existing_roots = 0
+    unique_active_roots = 0
+    deduped_roots = 0
+    total_task_dirs = 0
+
+    for ide, ext_label, source_kind, root_path in candidates:
+        exists = False
+        task_dir_count = 0
+        deduped_duplicate = False
+
+        if probe_fs:
+            try:
+                root_st = os.stat(root_path)
+            except (OSError, ValueError):
+                root_st = None
+            if root_st is not None and stat.S_ISDIR(root_st.st_mode):
+                exists = True
+                root_ino = (root_st.st_dev, root_st.st_ino) if root_st.st_ino else None
+                root_key = _canon_key(root_path, fallback_abs=True)
+                if root_key in seen_root_keys or (
+                    root_ino is not None and root_ino in seen_root_inodes
+                ):
+                    deduped_duplicate = True
+                else:
+                    seen_root_keys.add(root_key)
+                    if root_ino is not None:
+                        seen_root_inodes.add(root_ino)
+                    try:
+                        with os.scandir(root_path) as it:
+                            entries = list(it)
+                    except (OSError, ValueError):
+                        entries = []
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except (OSError, ValueError):
+                            continue
+                        candidate_file = os.path.join(entry.path, "ui_messages.json")
+                        try:
+                            if os.path.islink(candidate_file):
+                                continue
+                            file_st = os.stat(candidate_file, follow_symlinks=False)
+                        except (OSError, ValueError):
+                            continue
+                        if not stat.S_ISREG(file_st.st_mode):
+                            continue
+                        file_key = _canon_key(candidate_file, fallback_abs=True)
+                        if file_key in seen_file_keys:
+                            continue
+                        file_ino = (file_st.st_dev, file_st.st_ino) if file_st.st_ino else None
+                        if file_ino is not None and file_ino in seen_file_inodes:
+                            continue
+                        seen_file_keys.add(file_key)
+                        if file_ino is not None:
+                            seen_file_inodes.add(file_ino)
+                        task_dir_count += 1
+
+        if exists:
+            existing_roots += 1
+            by_ide[ide]["existing_roots"] += 1
+            by_extension[ext_label]["existing_roots"] += 1
+            if deduped_duplicate:
+                deduped_roots += 1
+            else:
+                unique_active_roots += 1
+                total_task_dirs += task_dir_count
+                by_ide[ide]["unique_active_roots"] += 1
+                by_ide[ide]["task_dirs"] += task_dir_count
+                by_extension[ext_label]["unique_active_roots"] += 1
+                by_extension[ext_label]["task_dirs"] += task_dir_count
+
+        roots_out.append(
+            {
+                "ide": ide,
+                "extension": ext_label,
+                "source_kind": source_kind,
+                "exists": exists,
+                "task_dir_count": task_dir_count,
+                "deduped_duplicate": deduped_duplicate,
+            }
+        )
+
+    return {
+        "configured_override": configured_override,
+        "roots": roots_out,
+        "summary": {
+            "total_candidates": len(roots_out),
+            "existing_roots": existing_roots,
+            "unique_active_roots": unique_active_roots,
+            "deduped_roots": deduped_roots,
+            "total_task_dirs": total_task_dirs,
+            "by_ide": by_ide,
+            "by_extension": by_extension,
+        },
+    }
 
 
 def _parse_ts_ms(value) -> datetime | None:

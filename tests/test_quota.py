@@ -2137,3 +2137,292 @@ class QuotaRunwayTests(unittest.TestCase):
         self.assertIn("安全速率 10.7%/天", zh_text)
         codex_section_zh = zh_text.split("Codex · plus", 1)[1]
         self.assertNotIn("安全速率", codex_section_zh)
+
+
+class QuotaFleetSummaryTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _entry(source, used_percent, *, window="5h", resets_at=None,
+               signal="official", status="current", group=None,
+               has_hit=None):
+        row = quota._entry(
+            source,
+            group=group,
+            window=window,
+            window_minutes=300 if window == "5h" else 10080 if window == "week" else None,
+            used_percent=used_percent,
+            resets_at=resets_at,
+            signal=signal,
+            status=status,
+            observed_at=NOW.isoformat(),
+        )
+        if has_hit is not None:
+            row["has_hit"] = has_hit
+        return row
+
+    def test_empty_and_invalid_inputs_return_zeroed_summary(self):
+        expected = {
+            "active_tools": 0,
+            "healthy_tools": 0,
+            "tight_tools": 0,
+            "exhausted_tools": 0,
+            "next_reset": None,
+            "best_available": None,
+        }
+        for bad in (None, {}, 123, [], ["not-a-dict"]):
+            self.assertEqual(expected, quota.summarize_quota_fleet(bad, now=NOW))
+        only_noise = [
+            self._entry("cline", None, signal="none", status="unavailable"),
+            self._entry("codex", 90.0, status="expired", resets_at=(NOW - timedelta(minutes=5)).isoformat()),
+            self._entry("claude", 50.0, status="current", resets_at=(NOW - timedelta(seconds=1)).isoformat()),
+        ]
+        self.assertEqual(expected, quota.summarize_quota_fleet(only_noise, now=NOW))
+
+    def test_health_classification_uses_highest_active_window_and_boundaries(self):
+        entries = [
+            # Healthy tool (79.9 boundary; expired 99% window must be ignored).
+            self._entry("claude", 99.0, window="5h", status="expired",
+                        resets_at=(NOW - timedelta(minutes=1)).isoformat()),
+            self._entry("claude", 79.9, window="week",
+                        resets_at=(NOW + timedelta(hours=10)).isoformat()),
+            # Tight tool (80.0 boundary; lower 5h window does not hide tight week window).
+            self._entry("codex", 20.0, window="5h",
+                        resets_at=(NOW + timedelta(hours=2)).isoformat()),
+            self._entry("codex", 80.0, window="week",
+                        resets_at=(NOW + timedelta(days=3)).isoformat()),
+            # Exhausted via used_percent >= 100.
+            self._entry("antigravity", 100.0, window="5h",
+                        resets_at=(NOW + timedelta(hours=1, minutes=24)).isoformat()),
+            # Exhausted via event hit without numeric percentage.
+            self._entry("opencode", None, window=None, signal="event", status="hit",
+                        resets_at=(NOW + timedelta(minutes=45)).isoformat()),
+            # Exhausted via has_hit=True with sub-100 used_percent.
+            self._entry("custom", 60.0, window="daily", has_hit=True,
+                        resets_at=(NOW + timedelta(hours=5)).isoformat()),
+            # Ignored invalid entries.
+            self._entry("bad_bool", True, resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_nan", float("nan"), resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_inf", float("inf"), resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_ninf", float("-inf"), resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_neg", -5.0, resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_str", "50", resets_at=(NOW + timedelta(minutes=5)).isoformat()),
+            self._entry("bad_none", 10.0, signal="none"),
+            self._entry("", 10.0),
+        ]
+        summary = quota.summarize_quota_fleet(entries, now=NOW)
+        self.assertEqual(5, summary["active_tools"])
+        self.assertEqual(1, summary["healthy_tools"])
+        self.assertEqual(1, summary["tight_tools"])
+        self.assertEqual(3, summary["exhausted_tools"])
+        self.assertEqual("opencode", summary["next_reset"]["source"])
+        self.assertEqual("OpenCode", summary["next_reset"]["label"])
+        self.assertIsNone(summary["next_reset"]["window"])
+        self.assertEqual(2700, summary["next_reset"]["remaining_seconds"])
+        self.assertEqual(45, summary["next_reset"]["remaining_minutes"])
+        # best_available reuses recommend_best_tool() and picks claude (79.9% vs codex 80.0%).
+        self.assertEqual("claude", summary["best_available"]["source"])
+        raw = json.dumps(summary, allow_nan=False)
+        self.assertNotIn("NaN", raw)
+        self.assertNotIn("Infinity", raw)
+
+    def test_overflow_reset_epoch_and_zero_used_percent(self):
+        entries = [
+            self._entry("claude", 0.0, window="5h", resets_at=1e20),
+            self._entry("codex", 25.0, window="5h",
+                        resets_at=(NOW + timedelta(milliseconds=100)).isoformat()),
+        ]
+        summary = quota.summarize_quota_fleet(entries, now=NOW)
+        self.assertEqual(2, summary["active_tools"])
+        self.assertEqual(2, summary["healthy_tools"])
+        self.assertEqual("codex", summary["next_reset"]["source"])
+        self.assertEqual(1, summary["next_reset"]["remaining_seconds"])
+        self.assertEqual(1, summary["next_reset"]["remaining_minutes"])
+        self.assertEqual("claude", summary["best_available"]["source"])
+        json.dumps(summary, allow_nan=False)
+
+        # Only an overflow reset epoch -> next_reset safely None.
+        only_overflow = quota.summarize_quota_fleet(
+            [self._entry("claude", 10.0, resets_at=1e20)], now=NOW)
+        self.assertEqual(1, only_overflow["active_tools"])
+        self.assertIsNone(only_overflow["next_reset"])
+
+    def test_next_reset_tie_break_is_deterministic_across_orders(self):
+        reset_iso = (NOW + timedelta(hours=1, minutes=24)).isoformat()
+        entries_a = [
+            self._entry("codex", 40.0, window="5h", resets_at=reset_iso),
+            self._entry("claude", 40.0, window="week", resets_at=reset_iso),
+            self._entry("claude", 40.0, window="5h", resets_at=reset_iso),
+        ]
+        entries_b = list(reversed(entries_a))
+        res_a = quota.summarize_quota_fleet(entries_a, now=NOW)
+        res_b = quota.summarize_quota_fleet(entries_b, now=NOW)
+        self.assertEqual(res_a, res_b)
+        self.assertEqual("claude", res_a["next_reset"]["source"])
+        self.assertEqual("Claude Code", res_a["next_reset"]["label"])
+        self.assertEqual("5h", res_a["next_reset"]["window"])
+        self.assertEqual(5040, res_a["next_reset"]["remaining_seconds"])
+        self.assertEqual(84, res_a["next_reset"]["remaining_minutes"])
+
+    def test_best_available_none_when_single_tool_or_all_exhausted(self):
+        single = [self._entry("claude", 20.0, resets_at=(NOW + timedelta(hours=2)).isoformat())]
+        s_res = quota.summarize_quota_fleet(single, now=NOW)
+        self.assertEqual(1, s_res["active_tools"])
+        self.assertEqual(1, s_res["healthy_tools"])
+        self.assertIsNone(s_res["best_available"])
+
+        exhausted = [
+            self._entry("claude", 100.0, resets_at=(NOW + timedelta(hours=1)).isoformat()),
+            self._entry("codex", 110.0, resets_at=(NOW + timedelta(hours=2)).isoformat()),
+        ]
+        e_res = quota.summarize_quota_fleet(exhausted, now=NOW)
+        self.assertEqual(2, e_res["active_tools"])
+        self.assertEqual(2, e_res["exhausted_tools"])
+        self.assertIsNone(e_res["best_available"])
+        self.assertEqual("claude", e_res["next_reset"]["source"])
+
+    def test_summarize_sources_attaches_fleet_summary_and_keeps_contracts_isolated(self):
+        from tokens_cli import live_snapshot
+
+        scan = {
+            "claude_events": [],
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 35.0,
+                        "resets_at": (NOW + timedelta(hours=1, minutes=24)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW, 85.0, minutes=300, resets=NOW + timedelta(hours=3)),
+            ],
+            "opencode_events": [],
+            "antigravity": None,
+            "claude_files": 0,
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        report = quota.summarize_sources(["claude", "codex", "cline"], scan, [], NOW)
+        raw = json.dumps(report, allow_nan=False)
+        parsed = json.loads(raw)
+        fleet = parsed["fleet_summary"]
+        self.assertEqual(2, fleet["active_tools"])
+        self.assertEqual(1, fleet["healthy_tools"])
+        self.assertEqual(1, fleet["tight_tools"])
+        self.assertEqual(0, fleet["exhausted_tools"])
+        self.assertEqual("claude", fleet["next_reset"]["source"])
+        self.assertEqual(84, fleet["next_reset"]["remaining_minutes"])
+        self.assertEqual("claude", fleet["best_available"]["source"])
+
+        # _entry() exact key set for signal == "none" is untouched.
+        cline_entry = next(e for e in parsed["entries"] if e["source"] == "cline")
+        self.assertEqual(
+            {"source", "group", "window", "window_minutes", "used_percent",
+             "resets_at", "signal", "status", "observed_at", "reason"},
+            set(cline_entry.keys()),
+        )
+
+        # dashboard_snapshot() never exposes fleet_summary.
+        block = quota.dashboard_snapshot({"claude", "codex", "cline"}, scan, [], NOW)
+        self.assertIsNotNone(block)
+        self.assertNotIn("fleet_summary", block)
+        live_snapshot._quota_shape(block, ["claude", "codex", "cline"], {"name": "Asia/Shanghai"})
+
+        # CLI --json payload carries top-level fleet_summary.
+        out = io.StringIO()
+        with mock.patch.object(cli.source_registry, "resolve",
+                               return_value=(["claude", "codex", "cline"], [], [], False)), \
+                mock.patch.object(quota, "collect", return_value=report), \
+                mock.patch("sys.stdout", out):
+            rc = cli.main(["quota", "--json"])
+        self.assertEqual(0, rc)
+        cli_payload = json.loads(out.getvalue())
+        self.assertEqual(fleet, cli_payload["fleet_summary"])
+
+    def test_print_report_fleet_summary_en_zh_ascii_cp1252_and_threshold(self):
+        base = {
+            "generated_at": NOW.isoformat(),
+            "timezone": "Asia/Shanghai",
+            "sources": ["claude", "codex"],
+            "unsupported": [],
+            "codex": {"selected": False, "plans": []},
+            "claude": {"selected": False, "samples": {"count": 0, "basis": "none"}, "events": []},
+            "antigravity": {"selected": False},
+            "gemini": {"selected": False},
+            "opencode": {"selected": False},
+            "cline": {"selected": False},
+            "entries": [],
+        }
+
+        # Fewer than 2 active tools -> silent.
+        one_report = dict(base, fleet_summary={
+            "active_tools": 1, "healthy_tools": 1, "tight_tools": 0,
+            "exhausted_tools": 0, "next_reset": None, "best_available": None,
+        })
+        for lang in ("en", "zh"):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                quota.print_report(one_report, lang=lang)
+            self.assertNotIn("Fleet:", buf.getvalue())
+            self.assertNotIn("总览：", buf.getvalue())
+
+        # 2+ active tools with reset + window.
+        reset_report = dict(base, fleet_summary=quota.summarize_quota_fleet([
+            self._entry("claude", 30.0, window="5h", resets_at=(NOW + timedelta(hours=1, minutes=24)).isoformat()),
+            self._entry("antigravity", 50.0, window="week", resets_at=(NOW + timedelta(days=2)).isoformat()),
+            self._entry("codex", 85.0, window="5h", resets_at=(NOW + timedelta(hours=3)).isoformat()),
+        ], now=NOW))
+        out_en = io.StringIO()
+        with mock.patch("sys.stdout", out_en):
+            quota.print_report(reset_report, lang="en")
+        en_line = "Fleet: 2 healthy, 1 tight - Next reset: Claude Code (5h) in 1h 24m"
+        self.assertIn(en_line, out_en.getvalue())
+        self.assertTrue(en_line.isascii())
+        en_line.encode("cp1252")
+
+        out_zh = io.StringIO()
+        with mock.patch("sys.stdout", out_zh):
+            quota.print_report(reset_report, lang="zh")
+        self.assertIn("总览：2 个健康，1 个偏紧 — 最近重置：Claude Code（5h），约 1 小时 24 分钟后", out_zh.getvalue())
+
+        # 2+ active tools with reset and no window.
+        no_win_report = dict(base, fleet_summary=quota.summarize_quota_fleet([
+            self._entry("claude", 20.0, window=None, resets_at=(NOW + timedelta(minutes=30)).isoformat()),
+            self._entry("codex", 100.0, window="5h", resets_at=None),
+        ], now=NOW))
+        buf_en = io.StringIO()
+        with mock.patch("sys.stdout", buf_en):
+            quota.print_report(no_win_report, lang="en")
+        en_no_win = "Fleet: 1 healthy, 1 exhausted - Next reset: Claude Code in 30m"
+        self.assertIn(en_no_win, buf_en.getvalue())
+        self.assertTrue(en_no_win.isascii())
+        en_no_win.encode("cp1252")
+
+        buf_zh = io.StringIO()
+        with mock.patch("sys.stdout", buf_zh):
+            quota.print_report(no_win_report, lang="zh")
+        self.assertIn("总览：1 个健康，1 个已满 — 最近重置：Claude Code，约 30 分钟后", buf_zh.getvalue())
+
+        # 2+ active tools with no next_reset.
+        no_reset_report = dict(base, fleet_summary=quota.summarize_quota_fleet([
+            self._entry("claude", 20.0, resets_at=None),
+            self._entry("codex", 40.0, resets_at=None),
+        ], now=NOW))
+        buf_en2 = io.StringIO()
+        with mock.patch("sys.stdout", buf_en2):
+            quota.print_report(no_reset_report, lang="en")
+        self.assertIn("Fleet: 2 healthy", buf_en2.getvalue())
+        self.assertNotIn("Next reset:", buf_en2.getvalue())
+
+        buf_zh2 = io.StringIO()
+        with mock.patch("sys.stdout", buf_zh2):
+            quota.print_report(no_reset_report, lang="zh")
+        self.assertIn("总览：2 个健康", buf_zh2.getvalue())
+        self.assertNotIn("最近重置：", buf_zh2.getvalue())
+
