@@ -2160,9 +2160,10 @@ class WatchCliTests(unittest.TestCase):
                     except OSError:
                         pass
 
-        # P1-2: PermissionError / EROFS inside dir_fd open returns exit 1 (not exit 2)
+        # P1-2: PermissionError / EROFS during open returns exit 1 (not exit 2)
         with tempfile.TemporaryDirectory(prefix="watch-export-eacces-") as tmp:
             denied_path = os.path.join(tmp, "denied.json")
+            use_dir_fd = hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
             for err_exc in (
                 PermissionError(errno.EACCES, "permission denied"),
                 OSError(errno.EROFS, "read-only fs"),
@@ -2170,7 +2171,7 @@ class WatchCliTests(unittest.TestCase):
                 for lang in ("en", "zh"):
                     with self.subTest(exc=err_exc, lang=lang):
                         with mock.patch.object(
-                            watch_cli, "_supports_dir_fd_atomic_replace", return_value=True
+                            watch_cli, "_supports_dir_fd_atomic_replace", return_value=use_dir_fd
                         ), mock.patch.object(os, "open", side_effect=err_exc):
                             code, stdout, stderr = _invoke_watch_non_tty(
                                 ["--demo", "--once", "--export-snapshot", denied_path, "--lang", lang]
