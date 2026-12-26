@@ -2392,5 +2392,407 @@ class BudgetHistoryLedgerTests(_TempCacheMixin, unittest.TestCase):
             self.assertIn("--history", help_out)
 
 
+class TestBudgetStatusExports(_TempCacheMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        orig_tz = config.timezone_name()
+        self.addCleanup(config.set_timezone, orig_tz)
+        config.set_timezone("UTC")
+
+    def test_status_format_aliases_defaults_and_conflicts_en_zh(self):
+        code, term_default, err = _run_cli(["budget", "status", "--demo"])
+        self.assertEqual(0, code, err)
+        code, term_explicit, err = _run_cli(["budget", "status", "--demo", "--format", "term"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(term_default, term_explicit)
+
+        code, json_flag, err = _run_cli(["budget", "status", "--demo", "--json"])
+        self.assertEqual(0, code, err)
+        code, json_fmt, err = _run_cli(["budget", "status", "--demo", "--format", "json"])
+        self.assertEqual(0, code, err)
+        code, json_both, err = _run_cli(["budget", "status", "--demo", "--json", "--format", "json"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(json_flag, json_fmt)
+        self.assertEqual(json_flag, json_both)
+
+        code, md_full, err = _run_cli(["budget", "status", "--demo", "--format", "markdown"])
+        self.assertEqual(0, code, err)
+        code, md_alias, err = _run_cli(["budget", "status", "--demo", "--format", "md"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(md_full, md_alias)
+
+        # Implicit status action with --format (both space and = forms).
+        code, imp_csv, err = _run_cli(["budget", "--demo", "--format", "csv"])
+        self.assertEqual(0, code, err)
+        self.assertTrue(imp_csv.startswith("scope,period,spend_usd,limit_usd,percent,status\r\n"))
+        code, imp_md, err = _run_cli(["budget", "--demo", "--format=markdown", "--history", "3"])
+        self.assertEqual(0, code, err)
+        self.assertIn("#### Monthly history (last 3 months)", imp_md)
+
+        # Order-independent --json vs non-json --format conflicts, invalid formats, subcommand misuse.
+        bad_cases = [
+            ["budget", "status", "--demo", "--json", "--format", "term"],
+            ["budget", "status", "--demo", "--format", "term", "--json"],
+            ["budget", "status", "--demo", "--json", "--format", "markdown"],
+            ["budget", "status", "--demo", "--format", "markdown", "--json"],
+            ["budget", "status", "--demo", "--json", "--format", "md"],
+            ["budget", "status", "--demo", "--format", "md", "--json"],
+            ["budget", "status", "--demo", "--json", "--format", "csv"],
+            ["budget", "status", "--demo", "--format", "csv", "--json"],
+            ["budget", "status", "--format", "yaml"],
+            ["budget", "status", "--format", "github-summary"],
+            ["budget", "status", "--format=html"],
+            ["budget", "status", "--format", ""],
+            ["budget", "set", "--monthly", "100", "--format", "csv"],
+            ["budget", "clear", "--format", "markdown"],
+            ["budget", "check", "--demo", "--format", "markdown"],
+            ["budget", "check", "--demo", "--format", "csv"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv, lang="en"):
+                code, _out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected exit 2 for {argv}, got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+            with self.subTest(argv=argv, lang="zh"):
+                code, _out, err = _run_cli([*argv, "--lang", "zh"])
+                self.assertEqual(2, code, f"expected exit 2 for {argv} (zh), got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv} (zh): {err!r}")
+                self.assertIn("参数错误：", err)
+
+        # Help parity and preservation of budget check --format choices.
+        for lang in ("en", "zh"):
+            code, status_help, _ = _run_cli(["budget", "status", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("--format", status_help)
+            self.assertIn("markdown", status_help)
+            self.assertIn("csv", status_help)
+            code, check_help, _ = _run_cli(["budget", "check", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("github-summary", check_help)
+            self.assertNotIn("markdown", check_help)
+
+        # budget check --format github-summary remains intact.
+        code, gh_out, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary"])
+        self.assertEqual(0, code, err)
+        self.assertIn("### tokens budget check", gh_out)
+
+    def test_status_markdown_export_bilingual_history_tools_escaping_and_cp1252(self):
+        # EN & ZH with history, demo mode, cp1252 safety for EN.
+        code, md_en, err = _run_cli(["budget", "status", "--demo", "--history", "6", "--format", "markdown", "--lang", "en"])
+        self.assertEqual(0, code, err)
+        md_en.encode("cp1252")
+        self.assertIn("### tokens budget status (", md_en)
+        self.assertIn("| Scope | Spent | Limit | Utilization | Status |", md_en)
+        self.assertIn("| Monthly (", md_en)
+        self.assertIn("| Daily (", md_en)
+        self.assertIn("Pace:", md_en)
+        self.assertIn("Safe runway:", md_en)
+        self.assertIn("7d trend:", md_en)
+        self.assertIn("Weighted forecast:", md_en)
+        self.assertIn("#### Monthly history (last 6 months)", md_en)
+        self.assertIn("| Month | Spent | Limit | Utilization | MoM | Unpriced Tokens | Status |", md_en)
+        self.assertIn("Under-budget streak: 4 months", md_en)
+        self.assertNotIn("⚠", md_en)
+        self.assertNotIn("█", md_en)
+        self.assertNotIn(self.cache_dir, md_en)
+
+        code, md_zh, err = _run_cli(["budget", "status", "--demo", "--history", "6", "--format", "md", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("### 花费预算（", md_zh)
+        self.assertIn("| 范围 | 花费 | 上限 | 占比 | 状态 |", md_zh)
+        self.assertIn("安全日均额度：", md_zh)
+        self.assertIn("#### 近 6 个月预算历史", md_zh)
+        self.assertIn("| 月份 | 花费 | 上限 | 占比 | 环比 | 未定价 token | 状态 |", md_zh)
+        self.assertIn("连续达标：4 个月", md_zh)
+        self.assertNotIn(self.cache_dir, md_zh)
+
+        # Single-month history heading uses singular form in EN.
+        code, md_one, err = _run_cli(["budget", "status", "--demo", "--history", "1", "--format", "markdown"])
+        self.assertEqual(0, code, err)
+        self.assertIn("#### Monthly history (last 1 month)", md_one)
+
+        # Without --history, omits history section.
+        code, md_no_hist, err = _run_cli(["budget", "status", "--demo", "--format", "markdown"])
+        self.assertEqual(0, code, err)
+        self.assertNotIn("Monthly history", md_no_hist)
+        self.assertNotIn("Under-budget streak", md_no_hist)
+
+        # Over-budget + per-tool rows + hostile cell escaping + config_path leak guard.
+        hostile_report = {
+            "schema": 1,
+            "configured": True,
+            "config_path": "/secret/local/budget-v1.json",
+            "month": "2026-12|evil",
+            "today": "2026-12-26`x",
+            "days_elapsed": 26,
+            "days_in_month": 31,
+            "days_left": 5,
+            "monthly_usd": 100.0,
+            "month_spent_usd": 120.0,
+            "month_percent": 120.0,
+            "daily_usd": 10.0,
+            "today_spent_usd": 12.0,
+            "daily_percent": 120.0,
+            "tool_budgets": [
+                {
+                    "source": "bad|tool`name\\x\nline",
+                    "limit_usd": 40.0,
+                    "spent_usd": 52.3,
+                    "percent": 130.8,
+                    "warn": True,
+                    "over": True,
+                    "unpriced_tokens": 0,
+                },
+            ],
+            "warn_percent": 80,
+            "warn": True,
+            "daily_burn_usd": 4.62,
+            "projected_month_usd": 143.22,
+            "projected_cap_day": "2026-12-26",
+            "days_until_cap": 0,
+            "forecast": {
+                "remaining_days": 6,
+                "safe_daily_allowance_usd": 0.0,
+                "overage_usd": 20.0,
+                "pace_trend": "accelerating",
+                "trend_pct": 25.0,
+                "weekday_weighted_projected_usd": 145.0,
+            },
+            "by_source": [
+                {
+                    "source": "a|b`c\\d\ne",
+                    "spent_usd": 52.3,
+                    "share_pct": 43.6,
+                    "priced_tokens": 1000,
+                    "unpriced_tokens": 0,
+                },
+            ],
+            "unpriced_tokens": True,  # malformed bool must be ignored safely
+            "history": [
+                {
+                    "month": "2026-12|m",
+                    "spend_usd": True,
+                    "limit_usd": float("nan"),
+                    "percent": float("inf"),
+                    "status": "ok",
+                    "mom_delta_pct": -0.0,
+                    "unpriced_tokens": True,
+                    "is_current_month": True,
+                },
+            ],
+            "history_summary": {
+                "months_requested": True,
+                "under_budget_streak_months": True,
+                "net_variance_usd": float("nan"),
+                "avg_monthly_usd": True,
+                "total_spend_usd": True,
+            },
+        }
+        rendered = budget_cli.format_status_markdown(hostile_report, lang="en")
+        rendered.encode("cp1252")
+        self.assertNotIn("/secret/local/budget-v1.json", rendered)
+        self.assertIn("bad\\|tool\\`name\\\\x line", rendered)
+        self.assertIn("a\\|b\\`c\\\\d e", rendered)
+        self.assertIn("2026-12\\|evil", rendered)
+        self.assertIn("2026-12-26\\`x", rendered)
+        self.assertIn("2026-12\\|m*", rendered)
+        self.assertIn("Over monthly budget by $20.00", rendered)
+        self.assertIn("+0.0%", rendered)
+        self.assertNotIn("-0.0%", rendered)
+        self.assertNotIn("Under-budget streak", rendered)
+        self.assertNotIn("tokens this month have no official reference price", rendered)
+        # Ensure escaped pipe never splits a table row unexpectedly.
+        for line in rendered.splitlines():
+            if line.startswith("| Tool:"):
+                raw_unescaped_pipes = len(
+                    [i for i, ch in enumerate(line) if ch == "|" and (i == 0 or line[i - 1] != "\\")]
+                )
+                self.assertEqual(6, raw_unescaped_pipes, line)
+
+        # Unconfigured markdown (EN & ZH).
+        unconf = budget_cli.compute_status([], today=date(2026, 12, 26), tz_name="UTC", budget_cfg=None)
+        unconf_en = budget_cli.format_status_markdown(unconf, lang="en")
+        unconf_en.encode("cp1252")
+        self.assertIn("UNCONFIGURED", unconf_en)
+        self.assertIn("tokens budget set --monthly 100", unconf_en)
+        unconf_zh = budget_cli.format_status_markdown(unconf, lang="zh")
+        self.assertIn("未配置", unconf_zh)
+
+    def test_status_csv_export_rfc4180_headers_formula_guard_and_numeric_safety(self):
+        import csv as _csv
+
+        # Summary CSV (without --history): exact header, CRLF, no BOM, no trailing extra LF.
+        code, csv_sum, err = _run_cli(["budget", "status", "--demo", "--format", "csv"])
+        self.assertEqual(0, code, err)
+        self.assertFalse(csv_sum.startswith("\ufeff"))
+        self.assertTrue(csv_sum.endswith("\r\n"))
+        self.assertFalse(csv_sum.endswith("\r\n\r\n"))
+        self.assertNotIn("\n", csv_sum.replace("\r\n", ""))
+        sum_rows = list(_csv.reader(io.StringIO(csv_sum, newline="")))
+        self.assertEqual(["scope", "period", "spend_usd", "limit_usd", "percent", "status"], sum_rows[0])
+        self.assertEqual("monthly", sum_rows[1][0])
+        self.assertEqual("84.5", sum_rows[1][2])
+        self.assertEqual("100.0", sum_rows[1][3])
+        self.assertEqual("84.5", sum_rows[1][4])
+        self.assertEqual("warn", sum_rows[1][5])
+        self.assertEqual("daily", sum_rows[2][0])
+        self.assertEqual("ok", sum_rows[2][5])
+
+        # History CSV (with --history 6): exact header, 6 rows, oldest-to-newest, current month flag.
+        code, csv_hist, err = _run_cli(["budget", "status", "--demo", "--history", "6", "--format", "csv"])
+        self.assertEqual(0, code, err)
+        self.assertFalse(csv_hist.startswith("\ufeff"))
+        self.assertTrue(csv_hist.endswith("\r\n"))
+        self.assertNotIn("\n", csv_hist.replace("\r\n", ""))
+        hist_rows = list(_csv.reader(io.StringIO(csv_hist, newline="")))
+        self.assertEqual(
+            ["month", "spend_usd", "limit_usd", "percent", "status", "mom_delta_pct", "unpriced_tokens", "is_current_month"],
+            hist_rows[0],
+        )
+        self.assertEqual(7, len(hist_rows))
+        self.assertEqual("", hist_rows[1][5])  # first month has no MoM delta
+        self.assertEqual(["false"] * 5 + ["true"], [r[7] for r in hist_rows[1:]])
+        self.assertTrue(any(r[4] == "over" for r in hist_rows[1:]))
+        # All numeric columns parse cleanly without NaN/Inf/-0.0.
+        for row in hist_rows[1:]:
+            for col in (1, 2, 3, 5):
+                val = row[col]
+                if val != "":
+                    self.assertNotEqual("-0.0", val)
+                    num = float(val)
+                    self.assertTrue(math.isfinite(num))
+
+        # Per-tool rows + formula injection protection on text columns + numeric purity.
+        hostile_summary = {
+            "configured": True,
+            "month": "=CMD|' /C calc'!A0",
+            "today": "+SUM(1,2)",
+            "month_spent_usd": -0.0,
+            "monthly_usd": 1e-6,
+            "month_percent": float("nan"),
+            "today_spent_usd": float("inf"),
+            "daily_usd": True,
+            "daily_percent": -12.3,
+            "warn_percent": 80,
+            "tool_budgets": [
+                {
+                    "source": "claude",
+                    "spent_usd": 52.3,
+                    "limit_usd": 40.0,
+                    "percent": 130.8,
+                    "warn": True,
+                    "over": True,
+                },
+            ],
+        }
+        s_csv = budget_cli.format_status_csv(hostile_summary)
+        s_rows = list(_csv.reader(io.StringIO(s_csv, newline="")))
+        self.assertEqual("'=CMD|' /C calc'!A0", s_rows[1][1])
+        self.assertEqual("0.0", s_rows[1][2])
+        self.assertEqual("0.000001", s_rows[1][3])
+        self.assertEqual("", s_rows[1][4])
+        self.assertEqual("'+SUM(1,2)", s_rows[2][1])
+        self.assertEqual("", s_rows[2][2])
+        self.assertEqual("", s_rows[2][3])
+        self.assertEqual("-12.3", s_rows[2][4])
+        self.assertEqual("tool:claude", s_rows[3][0])
+        self.assertEqual("over", s_rows[3][5])
+
+        # History formula injection guard across all trigger characters.
+        hostile_hist = {
+            "configured": True,
+            "history": [
+                {"month": "=1+1", "spend_usd": 1.0, "limit_usd": 2.0, "percent": 50.0, "status": "-bad", "mom_delta_pct": -5.5, "unpriced_tokens": 0, "is_current_month": False},
+                {"month": "@SUM(A1)", "spend_usd": -0.0, "limit_usd": None, "percent": float("inf"), "status": "\tevil", "mom_delta_pct": float("nan"), "unpriced_tokens": True, "is_current_month": True},
+                {"month": "\rCR", "spend_usd": Decimal("0.000001"), "limit_usd": Decimal("10"), "percent": Decimal("-0.0"), "status": "\ufeff=x", "mom_delta_pct": None, "unpriced_tokens": 42, "is_current_month": False},
+            ],
+        }
+        h_csv = budget_cli.format_status_csv(hostile_hist)
+        h_rows = list(_csv.reader(io.StringIO(h_csv, newline="")))
+        self.assertEqual("'=1+1", h_rows[1][0])
+        self.assertEqual("'-bad", h_rows[1][4])
+        self.assertEqual("-5.5", h_rows[1][5])
+        self.assertEqual("'@SUM(A1)", h_rows[2][0])
+        self.assertEqual("0.0", h_rows[2][1])
+        self.assertEqual("", h_rows[2][3])
+        self.assertEqual("'\tevil", h_rows[2][4])
+        self.assertEqual("", h_rows[2][6])
+        self.assertEqual("true", h_rows[2][7])
+        self.assertEqual("'\rCR", h_rows[3][0])
+        self.assertEqual("0.000001", h_rows[3][1])
+        self.assertEqual("0.0", h_rows[3][3])
+        self.assertEqual("'\ufeff=x", h_rows[3][4])
+        self.assertEqual("42", h_rows[3][6])
+
+    def test_status_exports_with_saved_config_and_unconfigured_real_records(self):
+        import csv as _csv
+
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                "synthetic-export-model": {
+                    "vendor": "synthetic",
+                    "rates": ["10", "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2026-12-26",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+
+        today = datetime.now(config.TZ).date()
+        today_str = today.isoformat()
+        recs = [
+            _make_record(today_str, "synthetic-export-model", 1_000_000, source="claude"),
+            _make_record(today_str, "synthetic-export-model", 500_000, source="codex"),
+        ]
+
+        # Unconfigured real records MUST still be read for markdown and csv exports.
+        with (
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude", "codex"], ["claude", "codex"], [], True)),
+            mock.patch("tokens_cli.readers.read_all", return_value=recs),
+        ):
+            code, md_unconf, err = _run_cli(["budget", "status", "--format", "markdown"])
+            self.assertEqual(0, code, err)
+            self.assertIn("UNCONFIGURED", md_unconf)
+            self.assertIn("$15.00 | — | — | UNCONFIGURED", md_unconf)
+            code, csv_unconf, err = _run_cli(["budget", "status", "--format", "csv"])
+            self.assertEqual(0, code, err)
+            rows = list(_csv.reader(io.StringIO(csv_unconf, newline="")))
+            self.assertEqual("unconfigured", rows[1][5])
+            self.assertEqual("15.0", rows[1][2])
+            self.assertEqual("", rows[1][3])
+
+        # Configured with monthly/daily/per-tool limits: exports include tool rows and never leak path.
+        budget_cli.update_budget(
+            monthly_usd=100.0,
+            daily_usd=10.0,
+            tool_monthly_usd={"claude": 50.0, "codex": 25.0},
+            warn_percent=80,
+        )
+        with (
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude", "codex"], ["claude", "codex"], [], True)),
+            mock.patch("tokens_cli.readers.read_all", return_value=recs),
+        ):
+            code, md_cfg, err = _run_cli(["budget", "status", "--format", "markdown"])
+            self.assertEqual(0, code, err)
+            self.assertIn("Tool: Claude Code", md_cfg)
+            self.assertIn("Tool: Codex (", md_cfg)
+            self.assertNotIn(self.cache_dir, md_cfg)
+            md_cfg.encode("cp1252")
+
+            code, csv_cfg, err = _run_cli(["budget", "status", "--format", "csv"])
+            self.assertEqual(0, code, err)
+            rows = list(_csv.reader(io.StringIO(csv_cfg, newline="")))
+            scopes = [r[0] for r in rows[1:]]
+            self.assertEqual(["monthly", "daily", "tool:claude", "tool:codex"], scopes)
+            self.assertNotIn(self.cache_dir, csv_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()
