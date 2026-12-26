@@ -2160,6 +2160,21 @@ class PricingOverridesLintTests(unittest.TestCase):
             self.assertNotIn(forbidden, serialized)
         self.assertIn("<redacted>", serialized)
 
+        # R153 P2-3 & P3: embedded host paths and CSI/OSC escape params must also be stripped/redacted.
+        embedded = {
+            "schema_version": 1,
+            "models": {
+                "foo /Users/alice/secret/model": {"input": -1, "output": 2},
+                "bar C:\\Users\\bob\\secret": {"input": -2, "output": 2},
+                "ansi\x1b[31mRED\x1b]0;TITLE\x07model": {"input": -3, "output": 2},
+            },
+        }
+        res_emb = pricing_overrides.lint_overrides_payload(embedded)
+        ser_emb = self._assert_contract(res_emb)
+        for forbidden in ("alice", "bob", "secret", "[31m", "]0;", "TITLE", "\x1b", "\x07"):
+            self.assertNotIn(forbidden, ser_emb)
+        self.assertIn("<redacted>", ser_emb)
+
 
 if __name__ == "__main__":
     unittest.main()

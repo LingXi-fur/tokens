@@ -192,7 +192,7 @@ def _use_color(stream=None):
 
 
 def _is_missing(value):
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return True
     if isinstance(value, float) and not math.isfinite(value):
         return True
@@ -537,7 +537,7 @@ def _sparkline_slots(mode, rows, max_periods=SPARK_MAX_PERIODS):
                     cur += timedelta(weeks=1)
                 return slots
             if mode == "month" and all(d.day == 1 for d in parsed):
-                aggregate_mod = globals().get("aggregate") or __getattr__("aggregate")
+                aggregate_mod = globals()["aggregate"] if "aggregate" in globals() else __getattr__("aggregate")
                 start_d = max(first_d, aggregate_mod.add_months(last_d, -(max_periods - 1)))
                 slots = []
                 cur = start_d
@@ -678,7 +678,12 @@ def _md_breakdown_table(heading, name_col, entries, total, t, *, pretty_model=Fa
         safe_label = _md_escape(raw_label, pretty_model=pretty_model)
         val_text = _fmt_md_value(value)
         if valid_total and not _is_missing(value):
-            pct = value / total * 100.0
+            try:
+                pct = value / total * 100.0
+            except (ZeroDivisionError, OverflowError):
+                pct = 0.0
+            if not math.isfinite(pct):
+                pct = 0.0
         else:
             pct = 0.0
         lines.append(f"| {safe_label} | {val_text} | {pct:.1f}% |")
@@ -794,7 +799,7 @@ def render_markdown(mode, rows, *, focus_date=None, focus_label=None, lang="zh",
     else:
         try:
             model_limit = max(0, int(max_models))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             model_limit = 3
 
     label = t["period"].get(mode, t["period_fallback"])

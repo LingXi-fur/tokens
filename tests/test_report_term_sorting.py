@@ -1468,6 +1468,36 @@ class ReportTermMarkdownTests(unittest.TestCase):
         self.assertIn("| m-a | 0 | 0.0% |", dirty_md)
         self.assertIn("| s | — | 0.0% |", dirty_md)
 
+    def test_r153_falsy_aggregate_inf_max_models_string_values_and_overflow_pct(self):
+        class _FalsyAggregate:
+            def __bool__(self):
+                return False
+
+            def add_months(self, d, n):
+                called.append((d, n))
+                return aggregate.add_months(d, n)
+
+        called = []
+        month_rows = [
+            ("2026-09-01", {"total": 100, "calls": 1, "by_model": [("m1", 100)]}),
+            ("2026-10-01", {"total": 200, "calls": 2, "by_model": [("m1", 200)]}),
+            ("2026-11-01", {"total": 300, "calls": 3, "by_model": [("m1", 300)]}),
+        ]
+        with mock.patch.dict(report_term.__dict__, {"aggregate": _FalsyAggregate()}):
+            slots = report_term._sparkline_slots("month", month_rows)
+        self.assertEqual(3, len(slots))
+        self.assertTrue(called)
+
+        # max_models=inf/-inf, string numbers, and extreme float ratios must not crash or emit inf%
+        weird_rows = [
+            ("2026-11-09", {"total": "1000", "calls": "2", "by_model": [("m1", "500")]}),
+            ("2026-11-10", {"total": 1e-308, "calls": 1, "by_model": [("m1", 1e308)]}),
+        ]
+        for limit in (float("inf"), float("-inf")):
+            md = report_term.render_markdown("day", weird_rows, focus_date="2026-11-10", lang="en", max_models=limit)
+            self.assertNotIn("inf%", md.lower())
+            self.assertNotIn("nan", md.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

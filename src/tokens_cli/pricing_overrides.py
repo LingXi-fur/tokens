@@ -1266,6 +1266,13 @@ _LINT_FIRST_PARTY_PREFIXES = (
     "zai/",
 )
 _LINT_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~)")
+_LINT_EMBEDDED_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\s\\]+\\|(?:^|[\s'\"(=])(?:/(?:Users|home|var|tmp|etc|private|opt|root)/|~/))",
+    re.IGNORECASE,
+)
+_LINT_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
 
 
 def _lint_clean_text(
@@ -1279,6 +1286,7 @@ def _lint_clean_text(
         raw = value if isinstance(value, str) else str(value)
     except Exception:
         return "<invalid>"
+    raw = _LINT_ANSI_RE.sub("", raw)
     out: list[str] = []
     for ch in raw:
         cat = unicodedata.category(ch)
@@ -1293,7 +1301,7 @@ def _lint_clean_text(
     cleaned = " ".join("".join(out).split())
     if redact_separators and ("/" in cleaned or "\\" in cleaned or cleaned.startswith("~")):
         return "<redacted>"
-    if redact_paths and _LINT_ABS_PATH_RE.match(cleaned):
+    if redact_paths and (_LINT_ABS_PATH_RE.match(cleaned) or _LINT_EMBEDDED_PATH_RE.search(cleaned)):
         return "<redacted>"
     return cleaned[:max_len]
 
