@@ -519,5 +519,521 @@ class LazyImportHygieneTests(unittest.TestCase):
         self.assertEqual(alerts.LOGGER.name, "tokens.alerts")
 
 
+def _service_table_rows(markdown):
+    return [line for line in markdown.splitlines() if line.startswith("|")]
+
+
+def _count_unescaped_pipes(line):
+    count = 0
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "|":
+            count += 1
+    return count
+
+
+class ServiceColdImportHygieneTests(unittest.TestCase):
+    _FORBIDDEN_TOP = (
+        "argparse",
+        "csv",
+        "email",
+        "http",
+        "platform",
+        "plistlib",
+        "shutil",
+        "socket",
+        "sqlite3",
+        "ssl",
+        "statistics",
+        "subprocess",
+        "tempfile",
+        "urllib",
+        "xml",
+        "zoneinfo",
+    )
+    _FORBIDDEN_TRANSITIVE = (
+        "argparse",
+        "csv",
+        "email.parser",
+        "http.client",
+        "plistlib",
+        "shutil",
+        "socket",
+        "sqlite3",
+        "ssl",
+        "statistics",
+        "subprocess",
+        "tempfile",
+        "tokens_cli.lang",
+        "tokens_cli.sources",
+        "urllib.error",
+        "urllib.request",
+        "xml",
+        "xml.parsers.expat",
+    )
+
+    def test_no_heavy_top_level_imports_ast(self):
+        import ast
+        src_path = SRC / "tokens_cli" / "service.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        top_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_imports.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top_imports.add(node.module.split(".")[0])
+        leaked = sorted(top_imports & set(self._FORBIDDEN_TOP))
+        self.assertEqual([], leaked, f"unexpected top-level imports: {leaked}")
+
+    def test_isolated_subprocess_import_hygiene(self):
+        probe = (
+            "import importlib, json, sys\n"
+            "importlib.import_module('tokens_cli.config')\n"
+            "before = set(sys.modules)\n"
+            "importlib.import_module('tokens_cli.service')\n"
+            "forbidden = sys.argv[1:]\n"
+            "print(json.dumps([m for m in forbidden if m in sys.modules and m not in before]))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-service-light-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": str(SRC),
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for win_key in ("SystemRoot", "PATHEXT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, *self._FORBIDDEN_TRANSITIVE],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+            leaked = json.loads(proc.stdout.strip())
+            self.assertEqual([], leaked, f"transitive heavy imports leaked: {leaked}")
+
+    def test_lazy_getattr_and_falsy_mock_compatibility(self):
+        from unittest import mock
+        from tokens_cli import service
+
+        with self.assertRaises(AttributeError):
+            _ = service.definitely_nonexistent_attribute_xyz
+
+        mod = service.__getattr__("argparse")
+        self.assertIs(mod, service.argparse)
+
+        for falsy_value in (None, False, 0, {}):
+            with self.subTest(falsy_value=falsy_value):
+                with mock.patch.dict(service.__dict__, {"source_registry": falsy_value}, clear=False):
+                    self.assertIs(service._get_lazy("source_registry"), falsy_value)
+
+
+class EstimateLogFootprintTests(unittest.TestCase):
+    def _assert_json_strict(self, payload):
+        encoded = json.dumps(payload, allow_nan=False)
+        decoded = json.loads(encoded)
+        self.assertIsInstance(decoded, dict)
+
+    def test_human_units_and_threshold_boundary(self):
+        from tokens_cli import service
+
+        cases = [
+            (0, "0 B", "ok", False),
+            (512, "512 B", "ok", False),
+            (1023, "1023 B", "ok", False),
+            (1024, "1.0 KiB", "ok", False),
+            (1536, "1.5 KiB", "ok", False),
+            (1024 * 1024, "1.0 MiB", "ok", False),
+            (10 * 1024 * 1024, "10.0 MiB", "ok", False),
+            (10 * 1024 * 1024 + 1, "10.0 MiB", "warn", True),
+            (int(12.5 * 1024 * 1024), "12.5 MiB", "warn", True),
+        ]
+        for raw_bytes, expected_human, expected_status, expected_rotate in cases:
+            with self.subTest(raw_bytes=raw_bytes):
+                res = service.estimate_log_footprint(raw_bytes)
+                self._assert_json_strict(res)
+                self.assertEqual(raw_bytes, res["bytes"])
+                self.assertEqual(expected_human, res["human"])
+                self.assertEqual(expected_status, res["status"])
+                self.assertEqual(expected_rotate, res["suggest_rotate"])
+                self.assertIsNone(res["days_until_warn"])
+                self.assertEqual(10.0, res["warn_mb"])
+                self.assertEqual(10 * 1024 * 1024, res["warn_bytes"])
+
+    def test_days_until_warn_projections(self):
+        from tokens_cli import service
+
+        mib = 1024 * 1024
+        res = service.estimate_log_footprint(4 * mib, daily_growth_bytes=2 * mib)
+        self._assert_json_strict(res)
+        self.assertEqual("ok", res["status"])
+        self.assertEqual(3.0, res["days_until_warn"])
+
+        exact = service.estimate_log_footprint(10 * mib, daily_growth_bytes=mib)
+        self._assert_json_strict(exact)
+        self.assertEqual("ok", exact["status"])
+        self.assertEqual(0.0, exact["days_until_warn"])
+
+        over = service.estimate_log_footprint(12 * mib, daily_growth_bytes=mib)
+        self._assert_json_strict(over)
+        self.assertEqual("warn", over["status"])
+        self.assertEqual(0.0, over["days_until_warn"])
+
+        custom = service.estimate_log_footprint(1 * mib, daily_growth_bytes=mib, warn_mb=5.0)
+        self._assert_json_strict(custom)
+        self.assertEqual(5.0, custom["warn_mb"])
+        self.assertEqual(4.0, custom["days_until_warn"])
+
+        frac = service.estimate_log_footprint(0, daily_growth_bytes=3 * mib, warn_mb=1.0)
+        self._assert_json_strict(frac)
+        self.assertEqual(0.3, frac["days_until_warn"])
+
+    def test_invalid_inputs_rejected_safely(self):
+        from tokens_cli import service
+
+        bad_bytes = (None, True, False, -1, -0.5, float("nan"), float("inf"), float("-inf"), "1024", [], {}, 10**500)
+        for bad in bad_bytes:
+            with self.subTest(bad_log_bytes=bad):
+                res = service.estimate_log_footprint(bad, daily_growth_bytes=1024)
+                self._assert_json_strict(res)
+                self.assertEqual("unknown", res["status"])
+                self.assertIsNone(res["bytes"])
+                self.assertIsNone(res["human"])
+                self.assertIsNone(res["days_until_warn"])
+                self.assertFalse(res["suggest_rotate"])
+
+        bad_growth = (None, True, False, 0, -10, float("nan"), float("inf"), float("-inf"), "50", object(), 10**500)
+        for bad in bad_growth:
+            with self.subTest(bad_growth=bad):
+                res = service.estimate_log_footprint(1024, daily_growth_bytes=bad)
+                self._assert_json_strict(res)
+                self.assertEqual("ok", res["status"])
+                self.assertIsNone(res["days_until_warn"])
+
+        bad_warn = (None, True, False, 0, -1.0, float("nan"), float("inf"), float("-inf"), "10", 1e308, 10**500)
+        for bad in bad_warn:
+            with self.subTest(bad_warn_mb=bad):
+                res = service.estimate_log_footprint(1024, daily_growth_bytes=100, warn_mb=bad)
+                self._assert_json_strict(res)
+                self.assertEqual("unknown", res["status"])
+                self.assertIsNone(res["warn_mb"])
+                self.assertIsNone(res["warn_bytes"])
+                self.assertIsNone(res["days_until_warn"])
+
+
+class RenderServiceHealthMarkdownTests(unittest.TestCase):
+    def _assert_valid_table(self, md):
+        self.assertTrue(md.endswith("\n"))
+        rows = _service_table_rows(md)
+        self.assertGreaterEqual(len(rows), 8)
+        for row in rows:
+            self.assertEqual(3, _count_unescaped_pipes(row), f"broken Markdown row: {row!r}")
+
+    def test_healthy_macos_en_and_zh(self):
+        from tokens_cli import service
+
+        report = {
+            "platform": "darwin",
+            "exists": True,
+            "managed": True,
+            "managed_file_valid": True,
+            "in_sync": True,
+            "drifted_fields": [],
+            "log_bytes": int(2.5 * 1024 * 1024),
+        }
+        en = service.render_service_health_markdown(report, lang="en")
+        self._assert_valid_table(en)
+        self.assertIn("macOS (launchd)", en)
+        self.assertIn("Installed (managed)", en)
+        self.assertIn("Valid", en)
+        self.assertIn("None (in sync)", en)
+        self.assertIn("2.5 MiB", en)
+        self.assertIn("`tokens service status`", en)
+        self.assertNotIn("rotate", en.lower())
+
+        zh = service.render_service_health_markdown(report, lang="zh")
+        self._assert_valid_table(zh)
+        self.assertIn("macOS (launchd)", zh)
+        self.assertIn("已安装（托管）", zh)
+        self.assertIn("有效", zh)
+        self.assertIn("无（一致）", zh)
+        self.assertIn("2.5 MiB", zh)
+        self.assertIn("`tokens service status`", zh)
+        self.assertNotIn("轮转", zh)
+
+    def test_drifted_linux_large_log_rotation_hint(self):
+        from tokens_cli import service
+
+        report = {
+            "platform": "linux",
+            "exists": True,
+            "managed": True,
+            "valid": True,
+            "in_sync": False,
+            "drifted_fields": ["host", "port", "interval", "exec"],
+            "log_bytes": 12 * 1024 * 1024,
+        }
+        en = service.render_service_health_markdown(report, lang="en")
+        self._assert_valid_table(en)
+        self.assertIn("Linux (systemd)", en)
+        self.assertIn("host, port, interval, exec", en)
+        self.assertIn("12.0 MiB", en)
+        self.assertIn("rotate", en.lower())
+        self.assertIn("`tokens service install`", en)
+
+        zh = service.render_service_health_markdown(report, lang="zh")
+        self._assert_valid_table(zh)
+        self.assertIn("Linux (systemd)", zh)
+        self.assertIn("host, port, interval, exec", zh)
+        self.assertIn("12.0 MiB", zh)
+        self.assertIn("轮转", zh)
+        self.assertIn("`tokens service install`", zh)
+
+    def test_uninstalled_and_windows_schtasks(self):
+        from tokens_cli import service
+
+        win = service.render_service_health_markdown(
+            {"platform": "win32", "exists": False, "managed": False, "valid": False, "in_sync": False},
+            lang="en",
+        )
+        self._assert_valid_table(win)
+        self.assertIn("Windows (schtasks)", win)
+        self.assertIn("Not installed", win)
+        self.assertIn("`tokens service print`", win)
+
+        linux_missing = service.render_service_health_markdown(
+            {"platform": "linux", "exists": False, "managed": False, "in_sync": False},
+            lang="zh",
+        )
+        self._assert_valid_table(linux_missing)
+        self.assertIn("Linux (systemd)", linux_missing)
+        self.assertIn("未安装", linux_missing)
+        self.assertIn("`tokens service install`", linux_missing)
+
+    def test_unmanaged_and_corrupt_managed_file(self):
+        from tokens_cli import service
+
+        unmanaged = service.render_service_health_markdown(
+            {"platform": "macos", "exists": True, "managed": False, "valid": True, "in_sync": False},
+            lang="en",
+        )
+        self._assert_valid_table(unmanaged)
+        self.assertIn("Unmanaged file exists", unmanaged)
+        self.assertIn("`tokens service status`", unmanaged)
+
+        corrupt = service.render_service_health_markdown(
+            {
+                "platform": "macos",
+                "exists": True,
+                "managed": True,
+                "managed_file_valid": False,
+                "valid": True,
+                "in_sync": False,
+            },
+            lang="en",
+        )
+        self._assert_valid_table(corrupt)
+        self.assertIn("Invalid", corrupt)
+        self.assertIn("`tokens service print` / `tokens service install`", corrupt)
+
+        corrupt_zh = service.render_service_health_markdown(
+            {
+                "platform": "macos",
+                "exists": True,
+                "managed": True,
+                "managed_file_valid": False,
+                "in_sync": False,
+            },
+            lang="zh",
+        )
+        self._assert_valid_table(corrupt_zh)
+        self.assertIn("无效", corrupt_zh)
+
+    def test_exact_10mib_no_rotation_warning(self):
+        from tokens_cli import service
+
+        md = service.render_service_health_markdown(
+            {"platform": "macos", "exists": True, "managed": True, "valid": True, "in_sync": True, "log_bytes": 10 * 1024 * 1024},
+            lang="en",
+        )
+        self._assert_valid_table(md)
+        self.assertIn("10.0 MiB", md)
+        self.assertNotIn("rotate", md.lower())
+
+    def test_direct_inspect_service_drift_integration(self):
+        from tokens_cli import service
+
+        with tempfile.TemporaryDirectory(prefix="tokens-drift-md-") as tmp:
+            plist_path = Path(tmp) / "io.github.tokens.serve.plist"
+            plist_path.write_text(
+                service.render_macos_plist(
+                    label="io.github.tokens.serve",
+                    serve_args=["--port", "9001"],
+                    python_executable="/usr/bin/python3",
+                    home=tmp,
+                ),
+                encoding="utf-8",
+            )
+            drift = service.inspect_service_drift(
+                plist_path,
+                platform="macos",
+                serve_args=["--port", "8765"],
+                python_executable="/usr/bin/python3",
+                label="io.github.tokens.serve",
+            )
+            md = service.render_service_health_markdown(drift, lang="en")
+            self._assert_valid_table(md)
+            self.assertIn("Installed (managed)", md)
+            self.assertIn("Valid", md)
+            self.assertIn("port", md)
+            self.assertNotIn(tmp, md)
+
+    def test_privacy_canaries_and_path_stripping(self):
+        from tokens_cli import service
+
+        report = {
+            "platform": "darwin",
+            "exists": True,
+            "managed": True,
+            "managed_file_valid": True,
+            "in_sync": False,
+            "drifted_fields": [
+                "/Users/alice/Library/LaunchAgents/io.github.tokens.serve.plist",
+                "/Users/\u200balice/secret/config.json",
+                "/home/carol/.config/systemd/user/tokens-serve.service",
+                r"C:\Users\bob\AppData\Local\tokens-serve.log",
+                r"D:/Users/dave/private.plist",
+                r"\\fileserver\share\eve\secret.log",
+                "~/Library/Logs/tokens-serve.log",
+                "file:/Users/frank/data.db",
+                "Authorization: Bearer sk-1234567890abcdef",
+                "api_key=supersecretvalue999",
+            ],
+            "log_bytes": 512,
+        }
+        for lang in ("en", "zh"):
+            md = service.render_service_health_markdown(report, lang=lang)
+            self._assert_valid_table(md)
+            for canary in (
+                "alice",
+                "bob",
+                "carol",
+                "dave",
+                "eve",
+                "frank",
+                "fileserver",
+                "AppData",
+                "LaunchAgents",
+                "tokens-serve.service",
+                "sk-1234567890abcdef",
+                "supersecretvalue999",
+                "C:",
+                "D:",
+            ):
+                self.assertNotIn(canary, md, f"canary leaked ({lang}): {canary}")
+            self.assertIn("512 B", md)
+
+    def test_ansi_osc_bidi_and_markdown_table_injection_sanitized(self):
+        from tokens_cli import service
+
+        hostile = [
+            "\x1b[31mport\x1b[0m",
+            "\x9b1minterval\x9b0m",
+            "\x1b]8;;https://evil.example\x07click\x1b]8;;\x07",
+            "\x1b]0;pwned\x1b\\exec",
+            "\x9d0;hidden\x9chost",
+            "\u202e\u2066bidi\u2069\u200b\ufeff",
+            "a\\b|c\n| forged | row |",
+            "line1\r\nline2\u2028line3",
+        ]
+        report = {
+            "platform": "\x1b[32mlinux\x1b[0m",
+            "exists": True,
+            "managed": True,
+            "managed_file_valid": True,
+            "in_sync": False,
+            "drifted_fields": hostile,
+            "log_bytes": 1536,
+        }
+        md = service.render_service_health_markdown(report, lang="en")
+        self._assert_valid_table(md)
+        self.assertIn("Linux (systemd)", md)
+        self.assertIn("port", md)
+        self.assertIn("interval", md)
+        self.assertIn("exec", md)
+        self.assertIn("host", md)
+        self.assertIn(r"a\\b\|c \| forged \| row \|", md)
+        self.assertNotIn("\x1b", md)
+        self.assertNotIn("\x9b", md)
+        self.assertNotIn("\x9d", md)
+        self.assertNotIn("\x07", md)
+        self.assertNotIn("\u202e", md)
+        self.assertNotIn("\u2066", md)
+        self.assertNotIn("\u2069", md)
+        self.assertNotIn("\u200b", md)
+        self.assertNotIn("\ufeff", md)
+        self.assertNotIn("evil.example", md)
+        self.assertNotIn("pwned", md)
+        self.assertNotIn("| forged |", md)
+
+    def test_malformed_inputs_never_crash(self):
+        from tokens_cli import service
+
+        malformed = [
+            None,
+            [],
+            123,
+            "oops",
+            float("nan"),
+            float("inf"),
+            {},
+            {
+                "platform": 42,
+                "exists": "yes",
+                "managed": 1,
+                "managed_file_valid": "true",
+                "in_sync": "nope",
+                "drifted_fields": "port",
+                "log_bytes": float("nan"),
+            },
+            {
+                "platform": "darwin",
+                "drifted_fields": [None, True, False, "", 123, "port", "port"],
+                "log_bytes": -999,
+            },
+            {
+                "platform": "macos",
+                "log_bytes": float("inf"),
+            },
+            {
+                "platform": "macos",
+                "log_bytes": True,
+            },
+        ]
+        for payload in malformed:
+            for lang in ("en", "zh", "zh-CN", None, 123):
+                with self.subTest(payload=payload, lang=lang):
+                    md = service.render_service_health_markdown(payload, lang=lang)
+                    self._assert_valid_table(md)
+
+
 if __name__ == "__main__":
     unittest.main()
