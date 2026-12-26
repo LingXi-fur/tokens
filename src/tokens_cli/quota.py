@@ -1504,6 +1504,132 @@ def recommend_best_tool(report):
     }
 
 
+FLEET_TIGHT_PERCENT = 80.0
+FLEET_EXHAUSTED_PERCENT = 100.0
+
+
+def summarize_quota_fleet(entries, *, now=None):
+    """Summarize active tool health counts, soonest reset, and best tool.
+
+    Pure and deterministic when ``now`` is supplied. Skips non-dict rows,
+    ``signal == "none"`` placeholders, expired windows, and invalid numeric
+    values (``bool``, ``NaN``, ``Inf``, or negative ``used_percent``).
+    """
+    empty = {
+        "active_tools": 0,
+        "healthy_tools": 0,
+        "tight_tools": 0,
+        "exhausted_tools": 0,
+        "next_reset": None,
+        "best_available": None,
+    }
+    if not isinstance(entries, (list, tuple)):
+        return empty
+
+    if now is None:
+        now_ts = datetime.now(config.TZ).timestamp()
+    else:
+        now_ts = _to_epoch(now)
+
+    tool_states = {}
+    valid_entries = []
+    best_reset = None
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        source = _text(entry.get("source"))
+        if source is None:
+            continue
+        if entry.get("signal") == "none":
+            continue
+        status = entry.get("status")
+        if status == "expired":
+            continue
+
+        reset_ts = _to_epoch(entry.get("resets_at"))
+        if reset_ts is not None and now_ts is not None and reset_ts <= now_ts:
+            continue
+
+        has_hit = status == "hit" or entry.get("has_hit") is True
+        used = _number(entry.get("used_percent"))
+        if used is not None and used < 0.0:
+            used = None
+        if not has_hit and used is None:
+            continue
+
+        state = tool_states.get(source)
+        if state is None:
+            state = {"max_used": None, "has_hit": False}
+            tool_states[source] = state
+        if has_hit:
+            state["has_hit"] = True
+        if used is not None and (state["max_used"] is None or used > state["max_used"]):
+            state["max_used"] = used
+
+        rec_entry = (
+            dict(entry, status="hit")
+            if (entry.get("has_hit") is True and status != "hit")
+            else entry
+        )
+        valid_entries.append(rec_entry)
+
+        if reset_ts is not None and now_ts is not None:
+            remaining_raw = reset_ts - now_ts
+            if math.isfinite(remaining_raw) and remaining_raw > 0.0:
+                try:
+                    resets_iso = _iso(reset_ts)
+                except (OSError, OverflowError, ValueError):
+                    resets_iso = None
+                if resets_iso is not None:
+                    window_name = _text(entry.get("window"))
+                    group_name = _text(entry.get("group"))
+                    sort_key = (
+                        remaining_raw,
+                        source,
+                        window_name or "",
+                        group_name or "",
+                        reset_ts,
+                    )
+                    if best_reset is None or sort_key < best_reset[0]:
+                        best_reset = (sort_key, {
+                            "source": source,
+                            "label": _SOURCE_LABELS.get(source, source.title()),
+                            "window": window_name,
+                            "resets_at": resets_iso,
+                            "remaining_seconds": max(1, int(round(remaining_raw))),
+                            "remaining_minutes": max(1, int(round(remaining_raw / 60.0))),
+                        })
+
+    healthy_tools = 0
+    tight_tools = 0
+    exhausted_tools = 0
+    for state in tool_states.values():
+        max_used = state["max_used"]
+        if state["has_hit"] or (max_used is not None and max_used >= FLEET_EXHAUSTED_PERCENT):
+            exhausted_tools += 1
+        elif max_used is not None and max_used >= FLEET_TIGHT_PERCENT:
+            tight_tools += 1
+        else:
+            healthy_tools += 1
+
+    rec = recommend_best_tool({"entries": valid_entries})
+    best_available = (
+        dict(rec["recommended"])
+        if isinstance(rec, dict) and isinstance(rec.get("recommended"), dict)
+        else None
+    )
+
+    return {
+        "active_tools": healthy_tools + tight_tools + exhausted_tools,
+        "healthy_tools": healthy_tools,
+        "tight_tools": tight_tools,
+        "exhausted_tools": exhausted_tools,
+        "next_reset": best_reset[1] if best_reset is not None else None,
+        "best_available": best_available,
+    }
+
+
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
            status="unavailable", observed_at=None, reason=None, pace=None,
@@ -1861,6 +1987,7 @@ def summarize_sources(sources, scan, records, now):
     recommendation = recommend_best_tool(report)
     if recommendation is not None:
         report["recommendation"] = recommendation
+    report["fleet_summary"] = summarize_quota_fleet(report["entries"], now=now)
     return report
 
 
@@ -2068,6 +2195,13 @@ _TEXT = {
         "rec_switch": "Recommended now: {rec_label} ({rec_used}% used) - pause {avoid_label} ({avoid_used}% used)",
         "rec_healthy": "Recommended now: {rec_label} ({rec_used}% used, most headroom)",
         "rec_all_exhausted": "All tracked subscriptions are at 100% - wait for next reset",
+        "fleet_healthy": "{count} healthy",
+        "fleet_tight": "{count} tight",
+        "fleet_exhausted": "{count} exhausted",
+        "fleet_list_sep": ", ",
+        "fleet_summary": "Fleet: {counts}",
+        "fleet_summary_reset": "Fleet: {counts} - Next reset: {label} ({window}) in {eta}",
+        "fleet_summary_reset_no_window": "Fleet: {counts} - Next reset: {label} in {eta}",
     },
     "zh": {
         "title": "tokens quota",
@@ -2139,6 +2273,13 @@ _TEXT = {
         "rec_switch": "当前优先推荐：{rec_label}（已用 {rec_used}%）— 建议暂避 {avoid_label}（已用 {avoid_used}%）",
         "rec_healthy": "当前优先推荐：{rec_label}（已用 {rec_used}%，余量最充裕）",
         "rec_all_exhausted": "所有已监测订阅均已触顶（100%）— 请等待下一窗口重置",
+        "fleet_healthy": "{count} 个健康",
+        "fleet_tight": "{count} 个偏紧",
+        "fleet_exhausted": "{count} 个已满",
+        "fleet_list_sep": "，",
+        "fleet_summary": "总览：{counts}",
+        "fleet_summary_reset": "总览：{counts} — 最近重置：{label}（{window}），约 {eta}后",
+        "fleet_summary_reset_no_window": "总览：{counts} — 最近重置：{label}，约 {eta}后",
     },
 }
 
@@ -2567,6 +2708,44 @@ def _print_recommendation(recommendation, text, lang):
     print(text["rec_healthy"].format(rec_label=rec_label, rec_used=rec_used))
 
 
+def _print_fleet_summary(fleet_summary, text, lang, *, leading_blank=False):
+    active = fleet_summary.get("active_tools")
+    if isinstance(active, bool) or not isinstance(active, int) or active < 2:
+        return
+    parts = []
+    for key, text_key in (
+        ("healthy_tools", "fleet_healthy"),
+        ("tight_tools", "fleet_tight"),
+        ("exhausted_tools", "fleet_exhausted"),
+    ):
+        count = fleet_summary.get(key)
+        if not isinstance(count, bool) and isinstance(count, int) and count > 0:
+            parts.append(text[text_key].format(count=count))
+    if not parts:
+        return
+    counts = text["fleet_list_sep"].join(parts)
+    if leading_blank:
+        print()
+    next_reset = fleet_summary.get("next_reset")
+    if isinstance(next_reset, dict):
+        label = (
+            next_reset.get("label")
+            or _SOURCE_LABELS.get(next_reset.get("source"), str(next_reset.get("source") or ""))
+        )
+        rem_min = _number(next_reset.get("remaining_minutes"))
+        if label and rem_min is not None and rem_min >= 0:
+            eta = _format_eta(int(round(rem_min)), lang)
+            window = _text(next_reset.get("window"))
+            if window:
+                print(text["fleet_summary_reset"].format(
+                    counts=counts, label=label, window=window, eta=eta))
+            else:
+                print(text["fleet_summary_reset_no_window"].format(
+                    counts=counts, label=label, eta=eta))
+            return
+    print(text["fleet_summary"].format(counts=counts))
+
+
 def print_report(report, lang="en"):
     text = _TEXT.get(lang, _TEXT["en"])
     now = datetime.fromisoformat(report["generated_at"])
@@ -2595,5 +2774,9 @@ def print_report(report, lang="en"):
         print()
         print(text["unsupported"].format(source=source.title()))
     recommendation = report.get("recommendation")
-    if isinstance(recommendation, dict):
+    has_rec = isinstance(recommendation, dict)
+    if has_rec:
         _print_recommendation(recommendation, text, lang)
+    fleet_summary = report.get("fleet_summary")
+    if isinstance(fleet_summary, dict):
+        _print_fleet_summary(fleet_summary, text, lang, leading_blank=not has_rec)
