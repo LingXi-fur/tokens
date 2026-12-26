@@ -939,7 +939,7 @@ def simulate_alerts(
         )
         item = {
             "source": safe_source,
-            "label": _source_label(source),
+            "label": _scrub_privacy(_source_label(source), raw_session=session),
             "cost": cost_val,
             "baseline": base_val,
             "reason": safe_reason,

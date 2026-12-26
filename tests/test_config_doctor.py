@@ -2454,9 +2454,11 @@ class AlertSimulationTests(unittest.TestCase):
             ]
 
             with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: "5"}, clear=True):
-                diag_off = alerts.simulate_alerts(
-                    records, self.now, state_path=state_path, rates=self.rates,
-                )
+                with mock.patch.object(alerts, "load_state") as load_mock:
+                    diag_off = alerts.simulate_alerts(
+                        records, self.now, state_path=state_path, rates=self.rates,
+                    )
+                load_mock.assert_not_called()
                 diag_force = alerts.simulate_alerts(
                     records, self.now, state_path=state_path, rates=self.rates, ignore_enabled=True,
                 )
@@ -2516,6 +2518,7 @@ class AlertSimulationTests(unittest.TestCase):
         linux_path = "/home/bob/private-repo/secret.py"
         win_path = "C:\\Users\\carol\\private-repo\\secret.py"
         needles = (raw_sid, "/Users/", "/home/", "C:\\Users\\", "alice", "bob", "carol", "private-repo", "SECRET_PROMPT")
+        short_sid = "SHORT_RAW_SESSION_42"
         records = [
             _AlertSimHelpers.rec(
                 self.now - timedelta(minutes=5),
@@ -2529,15 +2532,22 @@ class AlertSimulationTests(unittest.TestCase):
                     "prompt": "SECRET_PROMPT",
                 },
             ),
+            _AlertSimHelpers.rec(
+                self.now - timedelta(minutes=5),
+                "11.00",
+                source=short_sid,
+                session=short_sid,
+            ),
         ]
         with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1"}, clear=True):
             diag = alerts.simulate_alerts(
                 records, self.now, rates=self.rates, absolute=Decimal("5"),
             )
         blob = json.dumps(diag, ensure_ascii=False, allow_nan=False)
-        for needle in needles:
+        for needle in needles + (short_sid,):
             self.assertNotIn(needle, blob)
         self.assertEqual("unknown", diag["would_fire"][0]["source"])
+        self.assertEqual("[redacted]", diag["would_fire"][1]["label"])
 
     def test_simulate_non_finite_now_and_corrupt_state(self):
         with tempfile.TemporaryDirectory() as tmp:
