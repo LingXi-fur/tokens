@@ -109,11 +109,14 @@ _PLAN_MAX_PRICE_USD = Decimal("1000000")
 _PLAN_MAX_NAME_LEN = 64
 MAX_SEATS = 10_000
 _MONTHS_PER_YEAR = Decimal(12)
+_UNDER_USD_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_UNDER_USD_MAX = Decimal(1_000_000_000)
+_UNDER_USD_MAX_LEN = 64
 
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
     "--format", "--sort", "--top", "--route", "--ratio", "--plan",
-    "--seats", "--lang", "--timezone",
+    "--seats", "--under-usd", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -147,6 +150,8 @@ _TEXT = {
         "source_line": "Sources:  {sources}",
         "sort_line": "Sort:     {sort}",
         "top_line": "Limit:    top {top}",
+        "budget_line": "Budget:   at most {limit} ({matched} of {total} candidate model(s) within budget)",
+        "budget_none": "No candidate model fits within the {limit} budget; raise --under-usd or add cheaper models with --models.",
         "route_target_line": "Target:   {target} (lightest {ratio}% by output, then total tokens)",
         "optimize_ratio_line": "Strategy: lightest {ratio}% of calls by output, then total tokens",
         "optimize_vendor_line": "Vendor:   {vendor} (dominant spend)",
@@ -305,6 +310,12 @@ _TEXT = {
         "help_plan_roi": "compare subscription plans vs 30-day normalized API spend (default --period month)",
         "help_plan": "custom subscription plan for --plan-roi: NAME=USD or SOURCE:NAME=USD (repeatable; replaces reference plans)",
         "help_seats": "number of team seats for --plan-roi (integer 1-10000, default: 1)",
+        "help_under_usd": (
+            "keep only models whose simulated total cost is at most LIMIT USD "
+            "(positive decimal up to 1000000000; applied before --top; unknown models never match and "
+            "partial-rate models are compared on priced buckets only; "
+            "cannot combine with --plan-roi, --by tool, --route, or --optimize)"
+        ),
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -322,6 +333,7 @@ _TEXT = {
             "  tokens compare --by tool --demo --sort rate\n"
             "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
+            "  tokens compare --demo --under-usd 5 --top 3\n"
             "  tokens compare --period month --format markdown\n"
             "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --json"
         ),
@@ -347,6 +359,12 @@ _TEXT = {
         "err_plan_requires_plan_roi": "--plan requires --plan-roi",
         "err_invalid_seats": "invalid value for --seats: {value}; expected an integer from 1 to 10000",
         "err_duplicate_seats": "--seats may only be specified once",
+        "err_invalid_under_usd": "invalid value for --under-usd: {value}; expected a positive decimal USD amount up to 1000000000",
+        "err_duplicate_under_usd": "--under-usd may only be specified once",
+        "err_under_usd_plan_roi_conflict": "--under-usd cannot be combined with --plan-roi",
+        "err_under_usd_by_tool_conflict": "--under-usd cannot be combined with --by tool",
+        "err_under_usd_route_conflict": "--under-usd cannot be combined with --route",
+        "err_under_usd_optimize_conflict": "--under-usd cannot be combined with --optimize",
         "err_seats_requires_plan_roi": "--seats requires --plan-roi",
         "err_plan_roi_route_conflict": "--plan-roi cannot be combined with --route",
         "err_plan_roi_optimize_conflict": "--plan-roi cannot be combined with --optimize",
@@ -392,6 +410,8 @@ _TEXT = {
         "source_line": "来源：{sources}",
         "sort_line": "排序：{sort}",
         "top_line": "数量：前 {top}",
+        "budget_line": "预算：不超过 {limit}（{total} 个候选模型中 {matched} 个符合）",
+        "budget_none": "没有任何候选模型的总成本在 {limit} 预算内；请调高 --under-usd，或用 --models 加入更便宜的模型。",
         "route_target_line": "目标模型：{target}（按输出 token、再按总 token 取最轻 {ratio}%）",
         "optimize_ratio_line": "策略：按输出 token、再按总 token 取最轻 {ratio}% 调用",
         "optimize_vendor_line": "主力厂商：{vendor}（当前最大花费）",
@@ -543,6 +563,11 @@ _TEXT = {
         "help_plan_roi": "对比订阅套餐月费与 30 天月化 API 等效花费（默认 --period month）",
         "help_plan": "配合 --plan-roi 使用的自定义套餐：NAME=USD 或 SOURCE:NAME=USD（可重复；指定后仅评估自定义套餐）",
         "help_seats": "配合 --plan-roi 使用的团队席位数（整数 1-10000，默认：1）",
+        "help_under_usd": (
+            "仅保留模拟总成本不超过 LIMIT 美元的模型（正十进制数，最大 1000000000；先筛选再应用 --top；"
+            "未收录的模型不会匹配，部分估算模型仅按已有费率项比较；"
+            "不可与 --plan-roi、--by tool、--route 或 --optimize 同时使用）"
+        ),
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -560,6 +585,7 @@ _TEXT = {
             "  tokens compare --by tool --demo --sort rate\n"
             "  tokens compare --by tool --format csv\n"
             "  tokens compare --period month --sort delta --top 5\n"
+            "  tokens compare --demo --under-usd 5 --top 3\n"
             "  tokens compare --period month --format markdown\n"
             "  tokens compare --models claude-opus-5.5,gpt-6-luna,deepseek-v4.1-flash --json"
         ),
@@ -585,6 +611,12 @@ _TEXT = {
         "err_plan_requires_plan_roi": "--plan 必须与 --plan-roi 同时使用",
         "err_invalid_seats": "--seats 的值 {value} 无效；应为 1 到 10000 之间的整数",
         "err_duplicate_seats": "--seats 不能重复指定",
+        "err_invalid_under_usd": "--under-usd 的值 {value} 无效；应为不超过 1000000000 的正十进制美元金额",
+        "err_duplicate_under_usd": "--under-usd 不能重复指定",
+        "err_under_usd_plan_roi_conflict": "--under-usd 不能与 --plan-roi 同时使用",
+        "err_under_usd_by_tool_conflict": "--under-usd 不能与 --by tool 同时使用",
+        "err_under_usd_route_conflict": "--under-usd 不能与 --route 同时使用",
+        "err_under_usd_optimize_conflict": "--under-usd 不能与 --optimize 同时使用",
         "err_seats_requires_plan_roi": "--seats 必须与 --plan-roi 同时使用",
         "err_plan_roi_route_conflict": "--plan-roi 不能与 --route 同时使用",
         "err_plan_roi_optimize_conflict": "--plan-roi 不能与 --optimize 同时使用",
@@ -759,6 +791,45 @@ def _coerce_seats(seats: Any) -> int:
     if seats < 1 or seats > MAX_SEATS:
         raise ValueError(f"invalid seats: {seats!r}")
     return seats
+
+
+def _parse_under_usd_value(raw: str) -> Optional[Decimal]:
+    """Strict ASCII positive decimal in ``(0, 1_000_000_000]``; no sign, exponent, or spaces."""
+    if not isinstance(raw, str) or not raw or len(raw) > _UNDER_USD_MAX_LEN:
+        return None
+    if not raw.isascii() or not _UNDER_USD_RE.fullmatch(raw):
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not value.is_finite() or value <= 0 or value > _UNDER_USD_MAX:
+        return None
+    return value
+
+
+def _coerce_under_usd(under_usd: Union[Decimal, int, float, str, None]) -> Optional[Decimal]:
+    if under_usd is None:
+        return None
+    if isinstance(under_usd, bool):
+        raise ValueError(f"invalid under_usd: {under_usd!r}")
+    if isinstance(under_usd, str):
+        parsed = _parse_under_usd_value(under_usd)
+        if parsed is None:
+            raise ValueError(f"invalid under_usd: {under_usd!r}")
+        return parsed
+    if isinstance(under_usd, Decimal):
+        val = under_usd
+    elif isinstance(under_usd, (int, float)):
+        try:
+            val = Decimal(str(under_usd))
+        except InvalidOperation as exc:
+            raise ValueError(f"invalid under_usd: {under_usd!r}") from exc
+    else:
+        raise ValueError(f"invalid under_usd: {under_usd!r}")
+    if not val.is_finite() or val <= 0 or val > _UNDER_USD_MAX:
+        raise ValueError(f"invalid under_usd: {under_usd!r}")
+    return val
 
 
 def _parse_ratio_value(raw: str) -> Optional[Decimal]:
@@ -1070,6 +1141,7 @@ def _simulate_model(
     builtin_entries: Dict[str, Dict[str, Any]],
     catalog: Optional[Dict[str, Any]],
     overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
+    exact_costs: Optional[Dict[str, Decimal]] = None,
 ) -> Dict[str, Any]:
     rates, rate_source, vendor = _resolve_model_rates(
         model, rates_table, builtin_rates, builtin_entries, catalog,
@@ -1104,6 +1176,8 @@ def _simulate_model(
                 sim_cost += Decimal(tokens) * rate / _MILLION
 
     complete = len(missing_parts) == 0
+    if exact_costs is not None:
+        exact_costs[model] = sim_cost
     sim_cost_f = round(float(sim_cost), 6)
     delta_usd: Optional[float] = None
     delta_pct: Optional[float] = None
@@ -2356,6 +2430,7 @@ def build_compare(
     plan_roi: bool = False,
     plans: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
     seats: int = 1,
+    under_usd: Union[Decimal, int, float, str, None] = None,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
     demo: bool = False,
@@ -2374,6 +2449,16 @@ def build_compare(
     if not isinstance(plan_roi, bool):
         raise ValueError(f"invalid plan_roi: {plan_roi!r}")
     seats_val = _coerce_seats(seats)
+    budget_limit = _coerce_under_usd(under_usd)
+    if budget_limit is not None:
+        if plan_roi:
+            raise ValueError("--under-usd cannot be combined with --plan-roi")
+        if by == "tool":
+            raise ValueError("--under-usd cannot be combined with --by tool")
+        if route is not None:
+            raise ValueError("--under-usd cannot be combined with --route")
+        if optimize:
+            raise ValueError("--under-usd cannot be combined with --optimize")
     if plans is not None and not plan_roi:
         raise ValueError("--plan requires --plan-roi")
     if seats_val != 1 and not plan_roi:
@@ -2669,6 +2754,7 @@ def build_compare(
     else:
         candidate_models = [m for m in DEFAULT_BASKET if m in rates_table]
 
+    exact_costs: Dict[str, Decimal] = {}
     model_rows = [
         _simulate_model(
             name,
@@ -2679,6 +2765,7 @@ def build_compare(
             builtin_entries,
             catalog,
             overrides=override_rates,
+            exact_costs=exact_costs if budget_limit is not None else None,
         )
         for name in candidate_models
     ]
@@ -2714,10 +2801,30 @@ def build_compare(
     else:
         model_rows = cheapest_rows
 
+    budget_filter: Optional[Dict[str, Any]] = None
+    if budget_limit is not None:
+        # Exact Decimal comparison on the unrounded simulated cost. Unknown
+        # models have no cost and never match; partial-rate models are compared
+        # on their priced buckets only, exactly as shown (Coverage flags them).
+        within = {name for name, cost in exact_costs.items() if cost <= budget_limit}
+        total_candidates = len(model_rows)
+        model_rows = [row for row in model_rows if row["model"] in within]
+        for row in model_rows:
+            cost_dec = exact_costs[row["model"]]
+            row["budget_headroom_usd"] = _safe_round_decimal(budget_limit - cost_dec, 6)
+            row["budget_utilization_pct"] = _safe_round_decimal(cost_dec / budget_limit * Decimal(100), 2)
+        if cheapest_complete is not None and cheapest_complete not in within:
+            cheapest_complete = None
+        budget_filter = {
+            "limit_usd": float(budget_limit),
+            "matched_count": len(model_rows),
+            "excluded_count": total_candidates - len(model_rows),
+        }
+
     if top is not None:
         model_rows = model_rows[:top]
 
-    return {
+    report: Dict[str, Any] = {
         "schema": COMPARE_SCHEMA,
         "by": "model",
         "period": effective_period,
@@ -2745,6 +2852,9 @@ def build_compare(
         "sort": sort,
         "top": top,
     }
+    if budget_filter is not None:
+        report["budget_filter"] = budget_filter
+    return report
 
 
 def _display_width(value: str) -> int:
@@ -2785,6 +2895,14 @@ def _fmt_int(value: int) -> str:
 
 def _fmt_usd(value: float) -> str:
     return f"${value:,.2f}"
+
+
+def _fmt_limit_usd(value: float) -> str:
+    """Format a budget limit without hiding sub-cent precision."""
+    text = format(Decimal(repr(float(value))), "f")
+    whole, _, frac = text.partition(".")
+    frac = frac.rstrip("0").ljust(2, "0")
+    return f"${int(whole):,}.{frac}"
 
 
 def _fmt_signed_usd(value: float) -> str:
@@ -3145,6 +3263,15 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     top_limit = report.get("top")
     if isinstance(top_limit, int) and not isinstance(top_limit, bool):
         lines.append(_t(lang, "top_line", top=top_limit))
+    budget = report.get("budget_filter")
+    if isinstance(budget, dict):
+        lines.append(_t(
+            lang,
+            "budget_line",
+            limit=_fmt_limit_usd(budget["limit_usd"]),
+            matched=_fmt_int(budget["matched_count"]),
+            total=_fmt_int(budget["matched_count"] + budget["excluded_count"]),
+        ))
     if is_tool and report.get("best_value_tool"):
         best_src = report["best_value_tool"]
         best_label = _clean_label(_source_label(best_src))
@@ -3441,6 +3568,10 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
             f"{_rpad(vs_s, widths[2])}  {cov_s}"
         )
 
+    budget = report.get("budget_filter")
+    if isinstance(budget, dict) and not table_rows:
+        lines.extend(["", _t(lang, "budget_none", limit=_fmt_limit_usd(budget["limit_usd"]))])
+
     footnote_key = "footnote_demo" if report.get("demo") else "footnote"
     lines.extend(["", _t(lang, footnote_key)])
     return "\n".join(lines)
@@ -3640,6 +3771,10 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         cov_s = _md_cell(cov_raw)
         lines.append(f"| {model_s} | {sim_s} | {delta_s} | {pct_s} | {cov_s} |")
 
+    budget = report.get("budget_filter")
+    if isinstance(budget, dict) and not report["models"]:
+        lines.extend(["", _md_cell(_t(lang, "budget_none", limit=_fmt_limit_usd(budget["limit_usd"])))])
+
     footnote_key = "footnote_demo" if report.get("demo") else "footnote"
     lines.extend(["", f"> {_t(lang, footnote_key)}"])
     return "\n".join(lines)
@@ -3780,14 +3915,18 @@ def format_csv(report: Dict[str, Any]) -> str:
                 _csv_num_cell(bool(best_src and row["source"] == best_src)),
             ])
     else:
-        writer.writerow([
+        has_budget = isinstance(report.get("budget_filter"), dict)
+        model_headers = [
             "model", "vendor", "known", "rate_source", "complete",
             "missing_parts", "simulated_cost_usd", "delta_usd",
             "delta_pct", "cheapest_complete",
-        ])
+        ]
+        if has_budget:
+            model_headers.extend(["budget_headroom_usd", "budget_utilization_pct"])
+        writer.writerow(model_headers)
         cheapest = report.get("cheapest_complete")
         for row in report["models"]:
-            writer.writerow([
+            model_cells = [
                 _csv_text_cell(row["model"]),
                 _csv_text_cell(row["vendor"]),
                 _csv_num_cell(row["known"]),
@@ -3798,7 +3937,13 @@ def format_csv(report: Dict[str, Any]) -> str:
                 _csv_num_cell(row["delta_usd"]),
                 _csv_num_cell(row["delta_pct"]),
                 _csv_num_cell(bool(cheapest and row["model"] == cheapest and row["known"] and row["complete"])),
-            ])
+            ]
+            if has_budget:
+                model_cells.extend([
+                    _csv_num_cell(row.get("budget_headroom_usd")),
+                    _csv_num_cell(row.get("budget_utilization_pct")),
+                ])
+            writer.writerow(model_cells)
     return buf.getvalue()
 
 
@@ -3826,6 +3971,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--plan-roi", action="store_true", help=_t(lang, "help_plan_roi"))
     parser.add_argument("--plan", metavar="SPEC", action="append", help=_t(lang, "help_plan"))
     parser.add_argument("--seats", metavar="N", help=_t(lang, "help_seats"))
+    parser.add_argument("--under-usd", metavar="LIMIT", help=_t(lang, "help_under_usd"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -3872,6 +4018,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "plan_roi": False,
         "plans": None,
         "seats": 1,
+        "under_usd": None,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -3883,6 +4030,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     saw_period = False
     saw_plans = False
     saw_seats = False
+    saw_under = False
     saw_json = False
     saw_ratio = False
     format_raw: Optional[str] = None
@@ -3975,6 +4123,14 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if parsed_seats is None:
                 return None, _fail(lang, "err_invalid_seats", value=repr(value))
             opts["seats"] = parsed_seats
+        elif flag == "--under-usd":
+            if saw_under:
+                return None, _fail(lang, "err_duplicate_under_usd")
+            saw_under = True
+            parsed_under = _parse_under_usd_value(value)
+            if parsed_under is None:
+                return None, _fail(lang, "err_invalid_under_usd", value=repr(value))
+            opts["under_usd"] = parsed_under
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -4002,6 +4158,15 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
+    if saw_under:
+        if opts["plan_roi"]:
+            return None, _fail(lang, "err_under_usd_plan_roi_conflict")
+        if opts["by"] == "tool":
+            return None, _fail(lang, "err_under_usd_by_tool_conflict")
+        if opts["route"] is not None:
+            return None, _fail(lang, "err_under_usd_route_conflict")
+        if opts["optimize"]:
+            return None, _fail(lang, "err_under_usd_optimize_conflict")
     if saw_plans and not opts["plan_roi"]:
         return None, _fail(lang, "err_plan_requires_plan_roi")
     if saw_seats and not opts["plan_roi"]:
@@ -4137,6 +4302,7 @@ def run_cli(
             plan_roi=opts["plan_roi"],
             plans=opts["plans"],
             seats=opts["seats"],
+            under_usd=opts["under_usd"],
             since_override=since_bound,
             until_override=until_bound,
             demo=opts["demo"],

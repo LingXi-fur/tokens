@@ -2900,5 +2900,305 @@ class CompareTeamSeatsTests(unittest.TestCase):
             self.assertIn("团队年省", proc.stdout)
 
 
+class CompareBudgetFilterTests(unittest.TestCase):
+    """``--under-usd LIMIT`` budget ceiling filter."""
+
+    MODELS = ["glm-5.3-flash", "glm-5.4", "unknown-model-xyz"]
+
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def _records(self, inp=20_000_000):
+        # glm-5.3-flash input $0.15/M -> $3.00 for 20M tokens; glm-5.4 $1.40/M -> $28.00.
+        return [_make_record(ts="2026-12-23T10:00:00Z", model="glm-5.4", inp=inp)]
+
+    def _build(self, **kwargs):
+        kwargs.setdefault("models", self.MODELS)
+        return compare_cli.build_compare(self._records(), today=self.today, tz_name="UTC", **kwargs)
+
+    def test_absent_flag_is_byte_identical_and_adds_nothing(self):
+        base = self._build()
+        explicit_none = self._build(under_usd=None)
+        self.assertEqual(base, explicit_none)
+        self.assertNotIn("budget_filter", base)
+        for row in base["models"]:
+            self.assertNotIn("budget_headroom_usd", row)
+            self.assertNotIn("budget_utilization_pct", row)
+        for fmt in ("table", "json", "markdown", "csv"):
+            with self.subTest(fmt=fmt):
+                rc, out, err = _run_cli(["compare", "--demo", "--format", fmt], today=self.today)
+                self.assertEqual(rc, 0, err)
+                self.assertNotIn("budget", out.lower())
+        self.assertEqual(
+            compare_cli.format_csv(base).splitlines()[0],
+            "model,vendor,known,rate_source,complete,missing_parts,simulated_cost_usd,"
+            "delta_usd,delta_pct,cheapest_complete",
+        )
+
+    def test_exact_decimal_boundary_headroom_and_utilization(self):
+        at_limit = self._build(under_usd="3")
+        self.assertEqual([m["model"] for m in at_limit["models"]], ["glm-5.3-flash"])
+        row = at_limit["models"][0]
+        self.assertEqual(row["simulated_cost_usd"], 3.0)
+        self.assertEqual(row["budget_headroom_usd"], 0.0)
+        self.assertEqual(row["budget_utilization_pct"], 100.0)
+        self.assertEqual(
+            at_limit["budget_filter"],
+            {"limit_usd": 3.0, "matched_count": 1, "excluded_count": 2},
+        )
+        self.assertEqual(at_limit["cheapest_complete"], "glm-5.3-flash")
+
+        # One micro-dollar below: rounded display cost (3.0) would wrongly pass a
+        # rounded comparison; the exact Decimal comparison must exclude it.
+        just_under = self._build(under_usd="2.999999")
+        self.assertEqual(just_under["models"], [])
+        self.assertEqual(just_under["budget_filter"]["matched_count"], 0)
+        self.assertEqual(just_under["budget_filter"]["excluded_count"], 3)
+        self.assertIsNone(just_under["cheapest_complete"])
+
+        # 20_000_003 tokens -> exact cost 3.00000045 (displays as 3.0) must NOT fit $3.
+        over = compare_cli.build_compare(
+            self._records(inp=20_000_003), models=self.MODELS, under_usd=Decimal("3"),
+            today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(over["models"], [])
+        fits = compare_cli.build_compare(
+            self._records(inp=20_000_003), models=self.MODELS, under_usd=Decimal("3.00000045"),
+            today=self.today, tz_name="UTC",
+        )
+        self.assertEqual([m["model"] for m in fits["models"]], ["glm-5.3-flash"])
+
+        both = self._build(under_usd=Decimal("28"))
+        self.assertEqual([m["model"] for m in both["models"]], ["glm-5.3-flash", "glm-5.4"])
+        by_name = {m["model"]: m for m in both["models"]}
+        self.assertEqual(by_name["glm-5.3-flash"]["budget_headroom_usd"], 25.0)
+        self.assertEqual(by_name["glm-5.3-flash"]["budget_utilization_pct"], 10.71)
+        self.assertEqual(by_name["glm-5.4"]["budget_headroom_usd"], 0.0)
+        self.assertEqual(by_name["glm-5.4"]["budget_utilization_pct"], 100.0)
+        self.assertEqual(both["budget_filter"]["excluded_count"], 1)  # unknown model
+
+    def test_filter_applies_before_top_and_follows_sort(self):
+        models = ["glm-5.3-flash", "glm-5.4", "claude-haiku-5.5", "gpt-6-luna"]
+        full = self._build(models=models)
+        costs = {m["model"]: m["simulated_cost_usd"] for m in full["models"]}
+        limit = Decimal("5")
+        expected = [m for m in sorted(costs) if costs[m] <= 5]
+        self.assertNotIn("glm-5.4", expected)
+        self.assertGreaterEqual(len(expected), 2)
+
+        top1 = self._build(models=models, under_usd=limit, top=1)
+        self.assertEqual(len(top1["models"]), 1)
+        # top applies AFTER filtering: the sole row is the cheapest in-budget model.
+        self.assertEqual(top1["models"][0]["model"], full["models"][0]["model"])
+        self.assertEqual(top1["budget_filter"]["matched_count"], len(expected))
+        self.assertEqual(top1["budget_filter"]["excluded_count"], len(models) - len(expected))
+
+        by_name = self._build(models=models, under_usd=limit, sort="name")
+        self.assertEqual([m["model"] for m in by_name["models"]], expected)
+        by_delta = self._build(models=models, under_usd=limit, sort="delta")
+        self.assertEqual(
+            sorted(m["model"] for m in by_delta["models"]), expected,
+        )
+        # top=1 with name sort skips over-budget models instead of showing them.
+        name_top = self._build(models=models, under_usd=limit, sort="name", top=1)
+        self.assertEqual(name_top["models"][0]["model"], expected[0])
+
+    def test_empty_workload_and_unpriced_actual(self):
+        report = compare_cli.build_compare(
+            [], models=self.MODELS, under_usd="1", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(report["budget_filter"]["matched_count"], 2)
+        for row in report["models"]:
+            self.assertEqual(row["budget_headroom_usd"], 1.0)
+            self.assertEqual(row["budget_utilization_pct"], 0.0)
+        json.dumps(report, allow_nan=False)
+
+    def test_no_match_is_honest_empty_table_exit_zero(self):
+        for lang in ("en", "zh"):
+            for fmt in ("table", "markdown", "csv", "json"):
+                with self.subTest(lang=lang, fmt=fmt):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--under-usd", "0.0001", "--format", fmt, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual((rc, err), (0, ""))
+                    if fmt == "json":
+                        data = json.loads(out)
+                        self.assertEqual(data["models"], [])
+                        self.assertEqual(data["budget_filter"]["matched_count"], 0)
+                        self.assertEqual(data["budget_filter"]["limit_usd"], 0.0001)
+                        self.assertIsNone(data["cheapest_complete"])
+                    elif fmt == "csv":
+                        rows = list(csv.reader(io.StringIO(out)))
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual(rows[0][-2:], ["budget_headroom_usd", "budget_utilization_pct"])
+                    else:
+                        self.assertIn("$0.0001", out)
+                        self.assertIn("--under-usd", out)
+                        if lang == "en":
+                            self.assertIn("No candidate model fits within the $0.0001 budget", out)
+                            out.encode("cp1252")
+                        else:
+                            self.assertIn("预算", out)
+
+    def test_output_formats_summary_line_and_csv_columns(self):
+        rc, out, err = _run_cli(
+            ["compare", "--demo", "--under-usd", "5", "--lang", "en"], today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        out.encode("cp1252")
+        self.assertIn("Budget:   at most $5.00 (7 of 9 candidate model(s) within budget)", out)
+        self.assertEqual(sum(1 for ln in out.splitlines() if ln.startswith("Budget:")), 1)
+
+        rc, out_md, err = _run_cli(
+            ["compare", "--demo", "--under-usd", "5", "--format", "md"], today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        out_md.encode("cp1252")
+        self.assertIn("- Budget: at most $5.00 (7 of 9 candidate model(s) within budget)", out_md)
+
+        rc, out_zh, err = _run_cli(
+            ["compare", "--demo", "--under-usd=5", "--top", "2", "--lang", "zh"], today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("预算：不超过 $5.00（9 个候选模型中 7 个符合）", out_zh)
+
+        rc, out_csv, err = _run_cli(
+            ["compare", "--demo", "--under-usd", "5", "--format", "csv"], today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("\r\n", out_csv)
+        parsed = list(csv.DictReader(io.StringIO(out_csv)))
+        self.assertEqual(len(parsed), 7)
+        for r in parsed:
+            cost = Decimal(r["simulated_cost_usd"])
+            self.assertLessEqual(cost, Decimal(5))
+            self.assertAlmostEqual(float(r["budget_headroom_usd"]), float(5 - cost), places=6)
+            self.assertAlmostEqual(float(r["budget_utilization_pct"]), float(cost / 5 * 100), places=1)
+
+        rc, out_j, err = _run_cli(
+            ["compare", "--demo", "--under-usd", "5", "--json", "--top", "3"], today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out_j)
+        self.assertEqual(len(data["models"]), 3)
+        self.assertEqual(data["budget_filter"], {"limit_usd": 5.0, "matched_count": 7, "excluded_count": 2})
+        json.dumps(data, allow_nan=False)
+
+    def test_csv_budget_columns_have_no_formula_injection_and_hostile_models_are_safe(self):
+        hostile = "=CMD|'/C calc'!A0"
+        report = compare_cli.build_compare(
+            self._records(), models=["glm-5.3-flash", hostile], under_usd="10",
+            today=self.today, tz_name="UTC",
+        )
+        out = compare_cli.format_csv(report)
+        parsed = list(csv.DictReader(io.StringIO(out)))
+        self.assertEqual([r["model"] for r in parsed], ["glm-5.3-flash"])
+        self.assertEqual(parsed[0]["budget_headroom_usd"], "7.0")
+        self.assertEqual(parsed[0]["budget_utilization_pct"], "30.0")
+        for r in parsed:
+            for value in r.values():
+                self.assertFalse(value[:1] in ("=", "+", "@"), value)
+
+    def test_validation_errors_are_single_line_en_and_zh(self):
+        bad_values = [
+            "", "0", "0.0", "00", "-0", "-1", "+1", "1e3", "1E3", "1_0", "NaN", "nan", "Inf", "-Inf",
+            "Infinity", "abc", "true", "False", " 5", "5 ", "5.", ".5", "1,5", "$5", "５", "1.2.3",
+            "1000000000.000001", "1000000001", "9" * 40, "2\n3", "0x10",
+        ]
+        for lang in ("en", "zh"):
+            for raw in bad_values:
+                with self.subTest(lang=lang, value=raw):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--under-usd", raw, "--lang", lang], today=self.today,
+                    )
+                    self.assertEqual(rc, 2, (raw, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+                    self.assertIn("--under-usd", lines[0])
+        # Boundary values that must be accepted.
+        for raw in ("0.000001", "1", "1000000000", "1000000000.00", "12.50"):
+            with self.subTest(accepted=raw):
+                rc, out, err = _run_cli(["compare", "--demo", "--under-usd", raw, "--json"], today=self.today)
+                self.assertEqual(rc, 0, (raw, err))
+
+        conflicts = [
+            ["compare", "--demo", "--under-usd", "5", "--plan-roi"],
+            ["compare", "--demo", "--under-usd", "5", "--by", "tool"],
+            ["compare", "--demo", "--under-usd", "5", "--route", "claude-haiku-5.5"],
+            ["compare", "--demo", "--under-usd", "5", "--optimize"],
+            ["compare", "--demo", "--under-usd", "5", "--plan-roi", "--seats", "3"],
+            ["compare", "--demo", "--under-usd", "5", "--duplicate"],
+            ["compare", "--demo", "--under-usd", "5", "--under-usd", "5"],
+            ["compare", "--demo", "--under-usd", "5", "--under-usd=6"],
+            ["compare", "--demo", "--under-usd=5", "--under-usd", "5"],
+            ["compare", "--demo", "--under-usd"],
+            ["compare", "--demo", "--under-usd="],
+        ]
+        for lang in ("en", "zh"):
+            for argv in conflicts:
+                with self.subTest(lang=lang, argv=argv):
+                    rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2, (argv, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+    def test_programmatic_validation_and_conflicts_raise_value_error(self):
+        for bad in (0, -1, 0.0, -0.0, True, False, "0", "-0", "abc", "1e3", float("nan"), float("inf"),
+                    Decimal("NaN"), Decimal("Infinity"), Decimal("-0"), Decimal("0"),
+                    1_000_000_001, Decimal("1000000000.01"), [], {}, b"5", "1000000001"):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError):
+                    compare_cli.build_compare([], under_usd=bad, today=self.today, tz_name="UTC")
+        for ok in (1, 1.5, "2.5", Decimal("0.000001"), 1_000_000_000):
+            with self.subTest(ok=repr(ok)):
+                report = compare_cli.build_compare([], under_usd=ok, today=self.today, tz_name="UTC")
+                self.assertIn("budget_filter", report)
+        for extra in ({"plan_roi": True}, {"by": "tool"}, {"route": "claude-haiku-5.5"}, {"optimize": True}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ValueError):
+                    compare_cli.build_compare([], under_usd="5", today=self.today, tz_name="UTC", **extra)
+
+    def test_help_takes_priority_and_documents_flag(self):
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["compare", "--under-usd", "bogus", "--help", "--lang", lang])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("--under-usd LIMIT", out)
+            rc, out, err = _run_cli(["compare", "--under-usd", "5", "--under-usd", "6", "--plan-roi", "-h"])
+            self.assertEqual(rc, 0, err)
+
+    def test_i18n_parity_for_budget_keys(self):
+        en_text = compare_cli._TEXT["en"]
+        zh_text = compare_cli._TEXT["zh"]
+        self.assertEqual(set(en_text), set(zh_text))
+        placeholder_re = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+        keys = [k for k in en_text if "under_usd" in k or k.startswith("budget_")]
+        self.assertGreaterEqual(len(keys), 9)
+        for key in keys:
+            self.assertEqual(
+                set(placeholder_re.findall(en_text[key])),
+                set(placeholder_re.findall(zh_text[key])),
+                key,
+            )
+            en_text[key].encode("ascii")
+
+    def test_timezone_does_not_change_budget_semantics(self):
+        records = self._records()
+        for tz_name in ("UTC", "Asia/Shanghai"):
+            with self.subTest(tz=tz_name):
+                report = compare_cli.build_compare(
+                    records, models=self.MODELS, under_usd="3", period="all",
+                    today=self.today, tz_name=tz_name,
+                )
+                self.assertEqual(report["budget_filter"]["matched_count"], 1)
+                self.assertEqual(report["models"][0]["model"], "glm-5.3-flash")
+
+
 if __name__ == "__main__":
     unittest.main()
