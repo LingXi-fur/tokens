@@ -2164,15 +2164,23 @@ class WatchCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="watch-export-eacces-") as tmp:
             denied_path = os.path.join(tmp, "denied.json")
             use_dir_fd = hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+            # On Windows Python 3.9, tempfile.mkstemp retries PermissionError up to
+            # TMP_MAX (2^31-1) times when the directory is still writable, so patch
+            # tempfile.mkstemp directly on the non-dir_fd fallback path.
             for err_exc in (
                 PermissionError(errno.EACCES, "permission denied"),
                 OSError(errno.EROFS, "read-only fs"),
             ):
                 for lang in ("en", "zh"):
                     with self.subTest(exc=err_exc, lang=lang):
+                        fail_ctx = (
+                            mock.patch.object(os, "open", side_effect=err_exc)
+                            if use_dir_fd
+                            else mock.patch.object(tempfile, "mkstemp", side_effect=err_exc)
+                        )
                         with mock.patch.object(
                             watch_cli, "_supports_dir_fd_atomic_replace", return_value=use_dir_fd
-                        ), mock.patch.object(os, "open", side_effect=err_exc):
+                        ), fail_ctx:
                             code, stdout, stderr = _invoke_watch_non_tty(
                                 ["--demo", "--once", "--export-snapshot", denied_path, "--lang", lang]
                             )
