@@ -1060,16 +1060,21 @@ class ClineRootInspectorTests(unittest.TestCase):
             # Env override points to a custom dir and a duplicate alias of Code/cline.
             custom_dir = root / "env-custom-secret"
             _write_task(custom_dir, "env-task-1", [])
+            is_win = sys.platform == "win32"
+            test_platform = "win32" if is_win else "linux"
+            env_sep = ";" if is_win else ":"
             env_map = {
-                "XDG_CONFIG_HOME": str(config_root),
-                "TOKENS_CLINE_DIR": ":".join([str(custom_dir), str(storage("Code", "saoudrizwan.claude-dev"))]),
+                ("APPDATA" if is_win else "XDG_CONFIG_HOME"): str(config_root),
+                "TOKENS_CLINE_DIR": env_sep.join(
+                    [str(custom_dir), str(storage("Code", "saoudrizwan.claude-dev"))]
+                ),
             }
 
             with mock.patch("builtins.open", side_effect=AssertionError("inspect_cline_roots must never open files")):
                 report = cline_usage.inspect_cline_roots(
                     home=str(fake_home),
                     env=env_map,
-                    platform_name="linux",
+                    platform_name=test_platform,
                 )
 
             self.assertTrue(report["configured_override"])
