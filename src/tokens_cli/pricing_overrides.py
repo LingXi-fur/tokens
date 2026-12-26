@@ -46,6 +46,7 @@ OVERRIDE_VENDOR = "custom"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DECIMAL_RATE_RE = re.compile(r"^\d+(?:\.\d{1,6})?\Z", re.ASCII)
 _RATE_FIELDS = ("input", "output", "cache_read", "cache_write")
+_DIFF_RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
 
 def _utc_now(now: datetime | None = None) -> str:
@@ -803,6 +804,22 @@ _PRESET_PACKS: dict[str, dict[str, Any]] = {
             )
         ),
     },
+    "openrouter-free": {
+        "description": "Common OpenRouter :free community models ($0/1M tokens)",
+        "note": "Preset: openrouter-free (community free)",
+        "models": tuple(
+            sorted(
+                (
+                    "deepseek/deepseek-chat-v3-0324:free",
+                    "deepseek/deepseek-r1:free",
+                    "google/gemini-2.0-flash-exp:free",
+                    "meta-llama/llama-3.3-70b-instruct:free",
+                    "mistralai/mistral-small-3.1-24b-instruct:free",
+                    "qwen/qwen-2.5-coder-32b-instruct:free",
+                )
+            )
+        ),
+    },
 }
 
 
@@ -868,6 +885,26 @@ def _scale_rate_value(value: float | int | Decimal, factor: Decimal) -> float:
     return 0.0 if num == 0.0 else num
 
 
+def _parse_payload_with_reasoning(payload: Any) -> dict[str, dict[str, Any]]:
+    raw_map = _extract_raw_overrides_map(payload)
+    parsed = _parse_import_payload(payload)
+    raw_by_model: dict[str, dict[str, Any]] = {
+        validate_model_id(raw_model): raw_spec
+        for raw_model, raw_spec in raw_map.items()
+    }
+    result: dict[str, dict[str, Any]] = {}
+    for model in sorted(parsed.keys()):
+        entry = dict(parsed[model])
+        raw_spec = raw_by_model[model]
+        if "reasoning" in raw_spec:
+            reasoning_val = validate_rate(raw_spec["reasoning"], allow_none=True)
+            if entry["free"] and reasoning_val is not None and reasoning_val != 0.0:
+                raise ValueError("free_rate_conflict")
+            entry["reasoning"] = reasoning_val
+        result[model] = entry
+    return result
+
+
 def scale_overrides_payload(
     payload: Any,
     *,
@@ -881,12 +918,7 @@ def scale_overrides_payload(
     the import validator, and never mutates ``payload`` or writes to disk.
     """
     discount_dec = _parse_discount_pct(discount_pct)
-    raw_map = _extract_raw_overrides_map(payload)
-    parsed = _parse_import_payload(payload)
-    raw_by_model: dict[str, dict[str, Any]] = {
-        validate_model_id(raw_model): raw_spec
-        for raw_model, raw_spec in raw_map.items()
-    }
+    parsed = _parse_payload_with_reasoning(payload)
 
     with localcontext() as ctx:
         ctx.prec = 50
@@ -895,16 +927,13 @@ def scale_overrides_payload(
     scaled_overrides: dict[str, dict[str, Any]] = {}
     for model in sorted(parsed.keys()):
         entry = parsed[model]
-        raw_spec = raw_by_model[model]
         scaled_entry: dict[str, Any] = {}
         for field in _RATE_FIELDS:
             val = entry[field]
             scaled_entry[field] = None if val is None else _scale_rate_value(val, factor)
         scaled_entry["free"] = entry["free"]
-        if "reasoning" in raw_spec:
-            reasoning_val = validate_rate(raw_spec["reasoning"], allow_none=True)
-            if entry["free"] and reasoning_val is not None and reasoning_val != 0.0:
-                raise ValueError("free_rate_conflict")
+        if "reasoning" in entry:
+            reasoning_val = entry["reasoning"]
             if reasoning_val is None:
                 scaled_entry["reasoning"] = None
             else:
@@ -917,4 +946,106 @@ def scale_overrides_payload(
     return {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "overrides": scaled_overrides,
+    }
+
+
+def batch_api_discount_payload(
+    payload: Any,
+    *,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Return a new portable payload with the standard 50% Batch API discount applied.
+
+    Reuses :func:`scale_overrides_payload` with ``discount_pct=50``, never mutates
+    ``payload``, and never writes to disk. When ``note`` is provided and non-empty
+    after trimming, it is validated and applied to every entry in the returned copy.
+    """
+    clean_note = _validate_note(note) if note is not None else None
+    scaled = scale_overrides_payload(payload, discount_pct=50)
+    if clean_note:
+        for entry in scaled["overrides"].values():
+            entry["note"] = clean_note
+    return scaled
+
+
+def _dec_to_float(value: Decimal) -> float:
+    num = float(value)
+    return 0.0 if num == 0.0 else num
+
+
+def diff_overrides_payloads(
+    current_payload: Any,
+    incoming_payload: Any,
+) -> dict[str, Any]:
+    """Pure read-only semantic diff between two pricing override payloads.
+
+    Compares models and each rate field (``input``, ``output``, ``cache_read``,
+    ``cache_write``, ``reasoning``) using exact ``Decimal`` arithmetic. Returns a
+    deterministically sorted dict strictly serializable with
+    ``json.dumps(..., allow_nan=False)`` and containing no local paths or host
+    metadata. Never mutates input payloads or touches disk.
+    """
+    current_map = _parse_payload_with_reasoning(current_payload)
+    incoming_map = _parse_payload_with_reasoning(incoming_payload)
+
+    current_models = set(current_map.keys())
+    incoming_models = set(incoming_map.keys())
+
+    added = sorted(incoming_models - current_models)
+    removed = sorted(current_models - incoming_models)
+    common = sorted(current_models & incoming_models)
+
+    changed: list[dict[str, Any]] = []
+    unchanged_count = 0
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for model in common:
+            cur_entry = current_map[model]
+            inc_entry = incoming_map[model]
+            field_diffs: dict[str, dict[str, float | None]] = {}
+            for field in _DIFF_RATE_FIELDS:
+                cur_raw = cur_entry.get(field)
+                inc_raw = inc_entry.get(field)
+                cur_dec = None if cur_raw is None else _parse_rate_decimal(cur_raw)
+                inc_dec = None if inc_raw is None else _parse_rate_decimal(inc_raw)
+                if cur_dec == inc_dec:
+                    continue
+                old_val = None if cur_dec is None else _dec_to_float(cur_dec)
+                new_val = None if inc_dec is None else _dec_to_float(inc_dec)
+                if cur_dec is None or inc_dec is None:
+                    delta_val: float | None = None
+                    pct_delta_val: float | None = None
+                else:
+                    delta_dec = (inc_dec - cur_dec).quantize(_QUANT_6, rounding=ROUND_HALF_UP)
+                    delta_val = _dec_to_float(delta_dec)
+                    if cur_dec == 0:
+                        pct_delta_val = None
+                    else:
+                        pct_dec = ((inc_dec - cur_dec) * Decimal("100") / cur_dec).quantize(
+                            _QUANT_6, rounding=ROUND_HALF_UP
+                        )
+                        pct_delta_val = _dec_to_float(pct_dec)
+                field_diffs[field] = {
+                    "old": old_val,
+                    "new": new_val,
+                    "delta": delta_val,
+                    "pct_delta": pct_delta_val,
+                }
+            if field_diffs:
+                changed.append({"model": model, "fields": field_diffs})
+            else:
+                unchanged_count += 1
+
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged_count": unchanged_count,
+        "summary": {
+            "added_count": len(added),
+            "removed_count": len(removed),
+            "changed_count": len(changed),
+            "unchanged_count": unchanged_count,
+        },
     }
