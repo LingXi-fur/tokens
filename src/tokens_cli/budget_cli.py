@@ -39,7 +39,7 @@ _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
 })
 _ACTIONS = ("status", "set", "clear", "check")
 _CHECK_FAIL_ON = ("over", "warn")
-_CHECK_FORMATS = ("term", "json", "github-summary")
+_CHECK_FORMATS = ("term", "json", "github-summary", "markdown", "md")
 _STATUS_FORMATS = ("term", "json", "markdown", "md", "csv")
 _CSV_FORMULA_RE = re.compile(
     r"^[ \t\r\n\x00-\x1f\x7f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]*[=+\-@]"
@@ -131,6 +131,9 @@ _BUDGET_TEXT = {
         "err_history_months": "invalid --history value {value!r}; expected an ASCII integer between 1 and {max_months}",
         "err_incomplete": "Local log collection is incomplete; budget spend could not be computed.",
         "err_format_conflict": "--json cannot be combined with --format {fmt}",
+        "err_format_duplicate": "--format cannot be specified more than once",
+        "err_format_invalid": "invalid --format value {value!r}; choose from {choices}",
+        "err_suggest_history_conflict": "--suggest cannot be combined with --history",
         "err_buffer_percent": "invalid --buffer value {value!r}; expected an ASCII integer between 0 and {max_pct}",
         "err_buffer_requires_suggest": "--buffer can only be used together with --suggest",
         "err_buffer_duplicate": "--buffer cannot be specified more than once",
@@ -198,6 +201,23 @@ _BUDGET_TEXT = {
         "gh_unpriced": "- Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
         "gh_estimate": "- Estimated with official reference prices, not actual billing.",
         "gh_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100` or pass `--monthly` / `--daily` / `--tool SOURCE=USD`.",
+        "check_md_demo_tag": " [Demo]",
+        "check_md_title": "### tokens budget check - {verdict}{demo_tag}",
+        "check_md_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100` or pass `--monthly` / `--daily` / `--tool SOURCE=USD`.",
+        "check_md_headers": "| Scope | Spent | Limit | Pct | Status |",
+        "check_md_sep": "| --- | ---: | ---: | ---: | --- |",
+        "check_md_monthly_row": "| Monthly ({month}) | {spent} | {limit} | {pct} | {status} |",
+        "check_md_daily_row": "| Daily ({day}) | {spent} | {limit} | {pct} | {status} |",
+        "check_md_tool_row": "| Tool: {label} ({month}) | {spent} | {limit} | {pct} | {status} |",
+        "check_md_pace": "- Pace: {burn}/day; Projected month-end: {projected} ({days_elapsed}/{days_in_month} days elapsed, {days_left} left)",
+        "check_md_cap_hit_reached": "; Monthly cap reached",
+        "check_md_cap_hit_date": "; Est. cap hit: {day} ({days}d)",
+        "check_md_sources": "- Top sources: {items}",
+        "check_md_policy": "- Fail policy: `--fail-on {fail_on}` (exit {exit_code})",
+        "check_md_triggers": "- Triggers: {codes}",
+        "check_md_warn_pct": "- Warning threshold: {warn_pct}%",
+        "check_md_unpriced": "- Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
+        "check_md_estimate": "- Estimated with official reference prices, not actual billing.",
         "status_md_title": "### tokens budget status ({month}, {days_elapsed}/{days_in_month} days, {days_left} left)",
         "status_md_unconfigured_title": "### tokens budget status — UNCONFIGURED",
         "status_md_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100`.",
@@ -249,6 +269,9 @@ _BUDGET_TEXT = {
         "err_history_months": "无效的 --history 参数 {value!r}；请输入 1 到 {max_months} 之间的 ASCII 整数",
         "err_incomplete": "本地日志读取不完整，无法计算当前预算花费。",
         "err_format_conflict": "--json 不能与 --format {fmt} 同时使用",
+        "err_format_duplicate": "--format 不能重复指定",
+        "err_format_invalid": "无效的 --format 参数 {value!r}；可选：{choices}",
+        "err_suggest_history_conflict": "--suggest 不能与 --history 同时使用",
         "err_buffer_percent": "无效的 --buffer 参数 {value!r}；请输入 0 到 {max_pct} 之间的 ASCII 整数",
         "err_buffer_requires_suggest": "--buffer 只能与 --suggest 同时使用",
         "err_buffer_duplicate": "--buffer 不能重复指定",
@@ -316,6 +339,23 @@ _BUDGET_TEXT = {
         "gh_unpriced": "- 说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
         "gh_estimate": "- 金额按官方参考价估算，不是实际扣费。",
         "gh_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100` 或传入 `--monthly` / `--daily` / `--tool SOURCE=USD`。",
+        "check_md_demo_tag": " [示例]",
+        "check_md_title": "### 花费预算门禁 - {verdict}{demo_tag}",
+        "check_md_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100` 或传入 `--monthly` / `--daily` / `--tool SOURCE=USD`。",
+        "check_md_headers": "| 范围 | 花费 | 上限 | 占比 | 状态 |",
+        "check_md_sep": "| --- | ---: | ---: | ---: | --- |",
+        "check_md_monthly_row": "| 本月（{month}） | {spent} | {limit} | {pct} | {status} |",
+        "check_md_daily_row": "| 今日（{day}） | {spent} | {limit} | {pct} | {status} |",
+        "check_md_tool_row": "| 工具：{label}（{month}） | {spent} | {limit} | {pct} | {status} |",
+        "check_md_pace": "- 日均：{burn}/天；预计月末：{projected}（已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
+        "check_md_cap_hit_reached": "；已达本月上限",
+        "check_md_cap_hit_date": "；预计触顶：{day}（{days} 天后）",
+        "check_md_sources": "- 主要来源：{items}",
+        "check_md_policy": "- 失败策略：`--fail-on {fail_on}`（退出码 {exit_code}）",
+        "check_md_triggers": "- 触发项：{codes}",
+        "check_md_warn_pct": "- 提醒阈值：{warn_pct}%",
+        "check_md_unpriced": "- 说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
+        "check_md_estimate": "- 金额按官方参考价估算，不是实际扣费。",
         "status_md_title": "### 花费预算（{month}，已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
         "status_md_unconfigured_title": "### 花费预算 — 未配置",
         "status_md_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100`。",
@@ -350,7 +390,7 @@ _BUDGET_HELP = {
         "daily_override": "ephemeral daily limit in USD for this check only (not saved)",
         "tool_limit_override": "ephemeral per-tool monthly limit as SOURCE=USD (not saved); repeatable",
         "fail_on": "exit nonzero on over (exit 11) or warn (exit 10; default: over)",
-        "format": "output format: term, json, or github-summary (default: term)",
+        "format": "output format: term, json, github-summary, or markdown (alias: md) (default: term)",
         "status_format": "output format: term, json, markdown (alias: md), or csv (default: term)",
         "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
         "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
@@ -394,6 +434,7 @@ _BUDGET_HELP = {
             "  tokens budget check\n"
             "  tokens budget check --monthly 150 --daily 20 --fail-on warn\n"
             "  tokens budget check --tool claude=60 --fail-on warn\n"
+            "  tokens budget check --demo --format markdown\n"
             "  tokens budget check --demo --format github-summary\n"
             "  tokens budget check --allow-unconfigured --json"
         ),
@@ -420,7 +461,7 @@ _BUDGET_HELP = {
         "daily_override": "仅本次检查生效的临时每日上限（美元，不写入磁盘）",
         "tool_limit_override": "仅本次检查生效的临时工具月度上限（SOURCE=USD，不写入磁盘，可重复指定）",
         "fail_on": "失败策略：over（超限退出 11）或 warn（告警退出 10，默认：over）",
-        "format": "输出格式：term、json 或 github-summary（默认：term）",
+        "format": "输出格式：term、json、github-summary 或 markdown（别名 md）（默认：term）",
         "status_format": "输出格式：term、json、markdown（别名 md）或 csv（默认：term）",
         "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
         "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
@@ -464,6 +505,7 @@ _BUDGET_HELP = {
             "  tokens budget check\n"
             "  tokens budget check --monthly 150 --daily 20 --fail-on warn\n"
             "  tokens budget check --tool claude=60 --fail-on warn\n"
+            "  tokens budget check --demo --format markdown\n"
             "  tokens budget check --demo --format github-summary\n"
             "  tokens budget check --allow-unconfigured --json"
         ),
@@ -1461,7 +1503,7 @@ def _compute_suggestion(
 
 
 def _safe_md_inline_code(value):
-    cleaned = re.sub(r"[\x00-\x1f\x7f\r\n`]+", " ", str(value)).strip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f\r\n\u0085\u2028\u2029`]+", " ", str(value)).strip()
     return cleaned
 
 
@@ -2950,6 +2992,213 @@ def format_check_github_summary(result, lang="en"):
     return "\n".join(lines)
 
 
+def _md_check_scope_badge(reasons, limit, over_code, warn_code, *, dash="-"):
+    if not _is_finite_number(limit) or float(limit) <= 0.0:
+        return dash
+    if over_code in reasons:
+        return "EXCEEDED"
+    if warn_code in reasons:
+        return "WARN"
+    return "PASS"
+
+
+def format_check_markdown(result, lang="en"):
+    """Format a ``budget check`` verdict as a restrained GFM card (EN pure ASCII, table-safe)."""
+    status = str(result.get("status") or "unconfigured")
+    verdict_map = {
+        "ok": "PASS",
+        "warn": "WARN",
+        "over": "EXCEEDED",
+        "unconfigured": "UNCONFIGURED",
+    }
+    verdict = verdict_map.get(status, "UNCONFIGURED")
+    demo_tag = _text(lang, "check_md_demo_tag") if result.get("demo") else ""
+    title = _text(lang, "check_md_title", verdict=verdict, demo_tag=demo_tag)
+    fail_on = _safe_md_inline_code(result.get("fail_on") or "over")
+    raw_exit = result.get("exit_code")
+    exit_code = raw_exit if not isinstance(raw_exit, bool) and isinstance(raw_exit, int) else 0
+    if status == "unconfigured":
+        return "\n".join([
+            title,
+            "",
+            _text(lang, "check_md_unconfigured"),
+            "",
+            _text(lang, "check_md_policy", fail_on=fail_on, exit_code=exit_code),
+        ])
+
+    dash = "-" if lang != "zh" else "—"
+    limits = result.get("limits") if isinstance(result.get("limits"), dict) else {}
+    spend = result.get("spend") if isinstance(result.get("spend"), dict) else {}
+    raw_reasons = result.get("reasons")
+    reasons = [str(code) for code in raw_reasons] if isinstance(raw_reasons, list) else []
+    month_str = _md_cell(result.get("month") or "")
+    today_str = _md_cell(result.get("today") or "")
+
+    raw_warn = limits.get("warn_percent")
+    warn_pct = (
+        raw_warn
+        if not isinstance(raw_warn, bool) and isinstance(raw_warn, int)
+        else DEFAULT_WARN_PERCENT
+    )
+    raw_days_elapsed = result.get("days_elapsed")
+    days_elapsed = (
+        raw_days_elapsed
+        if not isinstance(raw_days_elapsed, bool) and isinstance(raw_days_elapsed, int)
+        else 1
+    )
+    raw_days_in_month = result.get("days_in_month")
+    days_in_month = (
+        raw_days_in_month
+        if not isinstance(raw_days_in_month, bool) and isinstance(raw_days_in_month, int)
+        else 30
+    )
+    raw_days_left = result.get("days_left")
+    days_left = (
+        raw_days_left
+        if not isinstance(raw_days_left, bool) and isinstance(raw_days_left, int)
+        else 0
+    )
+
+    m_limit_val = float(limits["monthly_usd"]) if _is_finite_number(limits.get("monthly_usd")) else None
+    m_spent_val = float(spend["month_usd"]) if _is_finite_number(spend.get("month_usd")) else 0.0
+    m_pct_val = float(spend["month_percent"]) if _is_finite_number(spend.get("month_percent")) else None
+    m_limit = _md_cell(_format_usd(m_limit_val, trim_whole=True)) if m_limit_val is not None else dash
+    m_pct = _md_cell(f"{m_pct_val:.1f}%") if m_pct_val is not None else dash
+    m_status = _md_check_scope_badge(reasons, m_limit_val, "monthly_over", "monthly_warn", dash=dash)
+
+    d_limit_val = float(limits["daily_usd"]) if _is_finite_number(limits.get("daily_usd")) else None
+    d_spent_val = float(spend["today_usd"]) if _is_finite_number(spend.get("today_usd")) else 0.0
+    d_pct_val = float(spend["daily_percent"]) if _is_finite_number(spend.get("daily_percent")) else None
+    d_limit = _md_cell(_format_usd(d_limit_val, trim_whole=True)) if d_limit_val is not None else dash
+    d_pct = _md_cell(f"{d_pct_val:.1f}%") if d_pct_val is not None else dash
+    d_status = _md_check_scope_badge(reasons, d_limit_val, "daily_over", "daily_warn", dash=dash)
+
+    lines = [
+        title,
+        "",
+        _text(lang, "check_md_headers"),
+        _text(lang, "check_md_sep"),
+        _text(
+            lang,
+            "check_md_monthly_row",
+            month=month_str,
+            spent=_md_cell(_format_usd(m_spent_val)),
+            limit=m_limit,
+            pct=m_pct,
+            status=_md_cell(m_status),
+        ),
+        _text(
+            lang,
+            "check_md_daily_row",
+            day=today_str,
+            spent=_md_cell(_format_usd(d_spent_val)),
+            limit=d_limit,
+            pct=d_pct,
+            status=_md_cell(d_status),
+        ),
+    ]
+    for row in result.get("tool_budgets") or ():
+        if not isinstance(row, dict):
+            continue
+        t_label = _md_cell(_source_label(str(row.get("source") or "unknown")))
+        t_raw_limit = row.get("limit_usd")
+        t_limit = (
+            _md_cell(_format_usd(float(t_raw_limit), trim_whole=True))
+            if _is_finite_number(t_raw_limit)
+            else dash
+        )
+        t_spent_val = float(row["spent_usd"]) if _is_finite_number(row.get("spent_usd")) else 0.0
+        t_spent = _md_cell(_format_usd(t_spent_val))
+        t_pct = _md_cell(f"{float(row['percent']):.1f}%") if _is_finite_number(row.get("percent")) else dash
+        t_code = (
+            "over" if row.get("over")
+            else ("warn" if row.get("warn") else _budget_row_status(
+                row.get("limit_usd"), row.get("spent_usd"), row.get("percent"), warn_pct
+            ))
+        )
+        t_status = {"over": "EXCEEDED", "warn": "WARN", "ok": "PASS"}.get(t_code, dash)
+        lines.append(_text(
+            lang,
+            "check_md_tool_row",
+            label=t_label,
+            month=month_str,
+            spent=t_spent,
+            limit=t_limit,
+            pct=t_pct,
+            status=_md_cell(t_status),
+        ))
+
+    burn_val = float(spend["daily_burn_usd"]) if _is_finite_number(spend.get("daily_burn_usd")) else 0.0
+    proj_val = (
+        float(result["projected_month_usd"])
+        if _is_finite_number(result.get("projected_month_usd"))
+        else 0.0
+    )
+    cap_suffix = ""
+    raw_cap_day = result.get("projected_cap_day")
+    raw_days_cap = result.get("days_until_cap")
+    if (
+        isinstance(raw_cap_day, str)
+        and raw_cap_day.strip()
+        and not isinstance(raw_days_cap, bool)
+        and isinstance(raw_days_cap, int)
+    ):
+        if raw_days_cap == 0:
+            cap_suffix = _text(lang, "check_md_cap_hit_reached")
+        else:
+            cap_suffix = _text(
+                lang,
+                "check_md_cap_hit_date",
+                day=_md_cell(raw_cap_day),
+                days=raw_days_cap,
+            )
+    lines.extend([
+        "",
+        _text(
+            lang,
+            "check_md_pace",
+            burn=_md_cell(_format_usd(burn_val)),
+            projected=_md_cell(_format_usd(proj_val)),
+            days_elapsed=days_elapsed,
+            days_in_month=days_in_month,
+            days_left=days_left,
+        ) + cap_suffix,
+    ])
+    forecast_lines = _format_forecast_lines(result.get("forecast"), lang=lang, sep="|", markdown=True)
+    for fc_line in forecast_lines:
+        lines.append(fc_line.replace(" | ", "; "))
+    source_parts = []
+    for row in (result.get("by_source") or ()):
+        if not isinstance(row, dict):
+            continue
+        if not _is_finite_number(row.get("spent_usd")) or float(row["spent_usd"]) <= 0.0:
+            continue
+        label = _md_cell(_source_label(str(row.get("source") or "unknown")))
+        spent_str = _md_cell(_format_usd(float(row["spent_usd"])))
+        raw_share = row.get("share_pct")
+        share_val = float(raw_share) if _is_finite_number(raw_share) else 0.0
+        source_parts.append(f"{label} {spent_str} ({share_val:.1f}%)")
+        if len(source_parts) >= _TOP_SOURCES_DISPLAY_LIMIT:
+            break
+    if source_parts:
+        lines.append(_text(lang, "check_md_sources", items=", ".join(source_parts)))
+    lines.append(_text(lang, "check_md_policy", fail_on=fail_on, exit_code=exit_code))
+    if reasons:
+        codes = ", ".join(f"`{_safe_md_inline_code(code)}`" for code in reasons)
+        lines.append(_text(lang, "check_md_triggers", codes=codes))
+    lines.append(_text(lang, "check_md_warn_pct", warn_pct=warn_pct))
+    raw_unpriced = result.get("unpriced_tokens")
+    unpriced_tokens = (
+        raw_unpriced
+        if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0
+        else 0
+    )
+    if unpriced_tokens > 0:
+        lines.append(_text(lang, "check_md_unpriced", tokens=unpriced_tokens))
+    lines.append(_text(lang, "check_md_estimate"))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # CLI parsing and dispatch
 # ---------------------------------------------------------------------------
@@ -3063,6 +3312,26 @@ def _parse_warn_pct_arg(value):
     return num
 
 
+def _parse_check_format(raw_list, lang, parser):
+    """Validate optional ``--format`` on ``budget check`` (reject duplicates & invalid values)."""
+    if not raw_list:
+        return None
+    if len(raw_list) > 1:
+        parser.error(_text(lang, "err_format_duplicate"))
+    raw = raw_list[0]
+    if raw not in _CHECK_FORMATS:
+        safe_val = (
+            str(raw)
+            .replace("\u0085", "\\u0085")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        parser.error(_text(
+            lang, "err_format_invalid", value=safe_val, choices=", ".join(_CHECK_FORMATS),
+        ))
+    return raw
+
+
 def build_parser(lang="en"):
     import argparse
     from . import sources as source_registry
@@ -3160,8 +3429,8 @@ def build_parser(lang="en"):
     p_check.add_argument("--warn", "--warn-pct", dest="warn_pct",
                          type=_parse_warn_pct_arg, default=None,
                          metavar="PCT", help=text("warn_override"))
-    p_check.add_argument("--format", choices=_CHECK_FORMATS, default=None,
-                         help=text("format"))
+    p_check.add_argument("--format", action="append", default=[], metavar="FORMAT",
+                         type=str, help=text("format"))
     p_check.add_argument("--json", action="store_true", help=text("json"))
     p_check.add_argument("--allow-unconfigured", action="store_true",
                          help=text("allow_unconfigured"))
@@ -3317,6 +3586,8 @@ def run_cli(argv, *, stream=None, err_stream=None):
     if action == "status":
         if args.json and args.format is not None and args.format != "json":
             parser.error(_text(resolved_lang, "err_format_conflict", fmt=args.format))
+        if args.suggest and args.history is not None:
+            parser.error(_text(resolved_lang, "err_suggest_history_conflict"))
         output_format = "json" if args.json else (args.format or "term")
         if output_format == "md":
             output_format = "markdown"
@@ -3396,9 +3667,12 @@ def run_cli(argv, *, stream=None, err_stream=None):
         return 0
 
     if action == "check":
-        if args.json and args.format is not None and args.format != "json":
-            parser.error(_text(resolved_lang, "err_format_conflict", fmt=args.format))
-        output_format = "json" if args.json else (args.format or "term")
+        requested_format = _parse_check_format(args.format, resolved_lang, parser)
+        if args.json and requested_format is not None and requested_format != "json":
+            parser.error(_text(resolved_lang, "err_format_conflict", fmt=requested_format))
+        output_format = "json" if args.json else (requested_format or "term")
+        if output_format == "md":
+            output_format = "markdown"
         if args.timezone:
             try:
                 config.set_timezone(args.timezone)
@@ -3509,6 +3783,8 @@ def run_cli(argv, *, stream=None, err_stream=None):
             out.write(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         elif output_format == "github-summary":
             out.write(format_check_github_summary(result, lang=resolved_lang) + "\n")
+        elif output_format == "markdown":
+            out.write(format_check_markdown(result, lang=resolved_lang) + "\n")
         else:
             out.write(format_check_term(result, lang=resolved_lang, stream=out) + "\n")
         return result["exit_code"]
