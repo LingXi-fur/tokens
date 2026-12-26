@@ -2541,6 +2541,92 @@ class WatchOnelineTicksTests(unittest.TestCase):
             en[key].encode("cp1252")
             self.assertIsNone(_CJK_RE.search(en[key]), key)
 
+    def test_watch_oneline_and_json_avoid_heavy_stdlib_imports(self) -> None:
+        import subprocess
+        from pathlib import Path
+
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        forbidden = (
+            "statistics",
+            "fractions",
+            "random",
+            "bisect",
+            "shutil",
+            "fnmatch",
+            "zlib",
+            "bz2",
+            "lzma",
+        )
+        probe = (
+            "import json, sys\n"
+            "before = set(sys.modules)\n"
+            "from tokens_cli import cli\n"
+            "code = cli.main(sys.argv[1:])\n"
+            "added = sorted(set(sys.modules) - before)\n"
+            "assert code == 0, f'exit={code}'\n"
+            "print('__WATCH_IMPORTS__:' + json.dumps(added), file=sys.stderr)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="watch-imports-") as tmp_home:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": tmp_home,
+                "USERPROFILE": tmp_home,
+                "PYTHONPATH": src_dir,
+                "TZ": "UTC",
+            }
+            for win_key in ("SystemRoot", "SYSTEMROOT", "PATHEXT", "COMSPEC"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            for argv in (
+                ["watch", "--demo", "--once", "--oneline"],
+                ["watch", "--demo", "--json"],
+            ):
+                with self.subTest(argv=argv):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", probe, *argv],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    payload_line = next(
+                        (
+                            line[len("__WATCH_IMPORTS__:"):]
+                            for line in proc.stderr.splitlines()
+                            if line.startswith("__WATCH_IMPORTS__:")
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(payload_line, f"missing probe output: {proc.stderr!r}")
+                    added = set(json.loads(payload_line))
+                    leaked = sorted(added.intersection(forbidden))
+                    self.assertEqual([], leaked, f"unexpected stdlib imports for {argv}: {leaked}")
+
+    def test_terminal_width_prefers_columns_then_os_terminal_size(self) -> None:
+        with mock.patch.dict(os.environ, {"COLUMNS": "112"}, clear=False):
+            self.assertEqual(watch_cli._terminal_width(), 112)
+        with mock.patch.dict(os.environ, {"COLUMNS": "5"}, clear=False):
+            self.assertEqual(watch_cli._terminal_width(), watch_cli.MIN_WIDTH)
+        for bad in ("", "0", "-10", "wide"):
+            with self.subTest(columns=bad), \
+                    mock.patch.dict(os.environ, {"COLUMNS": bad}, clear=False), \
+                    mock.patch("os.get_terminal_size", return_value=os.terminal_size((96, 24))):
+                self.assertEqual(watch_cli._terminal_width(), 96)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COLUMNS", None)
+            with mock.patch("os.get_terminal_size", side_effect=OSError("not a tty")):
+                self.assertEqual(watch_cli._terminal_width(), watch_cli.DEFAULT_WIDTH)
+
+    def test_median_exact_odd_even_and_empty(self) -> None:
+        with self.assertRaises(ValueError):
+            watch_cli._median([])
+        self.assertEqual(watch_cli._median([30, 10, 20]), 20)
+        self.assertEqual(watch_cli._median([10, 20, 30, 40]), 25.0)
+        self.assertIsInstance(watch_cli._median([10, 20]), float)
+        dec_med = watch_cli._median([Decimal("1.1"), Decimal("2.2"), Decimal("5.0"), Decimal("0.1")])
+        self.assertEqual(dec_med, Decimal("1.65"))
+        self.assertIsInstance(dec_med, Decimal)
+
 
 if __name__ == "__main__":
     unittest.main()

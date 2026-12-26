@@ -649,6 +649,18 @@ def _extract_hourly_series_raw(snapshot):
     return None
 
 
+def _median(values):
+    """Return the exact median of a non-empty sequence (int/float/Decimal compatible)."""
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 0:
+        raise ValueError("no median for empty data")
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
 def compute_burn_anomaly(
     hourly_tokens,
     rate_tokens_per_hr=None,
@@ -705,10 +717,9 @@ def compute_burn_anomaly(
     if len(history_vals) < ANOMALY_MIN_HISTORY_BUCKETS:
         return quiet
 
-    import statistics
     try:
-        baseline = float(statistics.median(history_vals))
-    except (OverflowError, statistics.StatisticsError, ValueError):
+        baseline = float(_median(history_vals))
+    except (OverflowError, TypeError, ValueError):
         return quiet
     if not math.isfinite(baseline) or baseline <= 0.0:
         return quiet
@@ -2430,13 +2441,24 @@ def _is_tty(stream) -> bool:
 
 
 def _terminal_width() -> int:
-    """Return current terminal column width with a safe fallback."""
+    """Return current terminal column width without importing shutil."""
+    raw_cols = os.environ.get("COLUMNS")
+    if raw_cols:
+        try:
+            cols = int(raw_cols)
+            if cols > 0:
+                return max(MIN_WIDTH, cols)
+        except ValueError:
+            pass
     try:
-        import shutil
-        cols = shutil.get_terminal_size(fallback=(DEFAULT_WIDTH, 24)).columns
-        return max(MIN_WIDTH, int(cols))
-    except Exception:
-        return DEFAULT_WIDTH
+        stream = sys.__stdout__
+        if stream is not None:
+            cols = os.get_terminal_size(stream.fileno()).columns
+            if cols > 0:
+                return max(MIN_WIDTH, int(cols))
+    except (AttributeError, ValueError, OSError):
+        pass
+    return DEFAULT_WIDTH
 
 
 def _safe_write(stream, text: str) -> None:
@@ -2761,11 +2783,26 @@ def _detect_lang_hint(argv) -> str:
     return hint
 
 
+class _WatchHelpFormatter(argparse.HelpFormatter):
+    """HelpFormatter using _terminal_width() so argparse avoids importing shutil."""
+
+    def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+        if width is None:
+            width = _terminal_width() - 2
+        super().__init__(
+            prog,
+            indent_increment=indent_increment,
+            max_help_position=max_help_position,
+            width=width,
+        )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser for ``tokens watch``."""
     parser = argparse.ArgumentParser(
         prog="tokens watch",
         description="Watch live /api/line snapshots from loopback tokens serve.",
+        formatter_class=_WatchHelpFormatter,
     )
     parser.add_argument(
         "--port",

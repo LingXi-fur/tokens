@@ -8,7 +8,6 @@ on ``~/.claude/settings.json`` (including ``CLAUDE_CONFIG_DIR`` overrides).
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import difflib
 import json
 import os
 import re
@@ -21,6 +20,10 @@ from . import lang as lang_module
 
 
 def __getattr__(name):
+    if name == "difflib":
+        import difflib as _difflib
+        globals()["difflib"] = _difflib
+        return _difflib
     if name == "shutil":
         import shutil as _shutil
         globals()["shutil"] = _shutil
@@ -2063,7 +2066,8 @@ def _read_text_file(path):
 
 def _format_text_diff(before_text, after_text, path):
     """Build a unified diff between *before_text* and *after_text*."""
-    return "\n".join(difflib.unified_diff(
+    difflib_mod = globals().get("difflib") or __getattr__("difflib")
+    return "\n".join(difflib_mod.unified_diff(
         _split_ascii_lines(before_text, keepends=False),
         _split_ascii_lines(after_text, keepends=False),
         fromfile=f"{path} (before)",
@@ -5130,17 +5134,50 @@ def _add_common_flags(subparser, text, *, default_command, command_help_key, inc
     subparser.add_argument("-h", "--help", action="help", help=text("help"))
 
 
+def _terminal_width(default=80):
+    cols_env = os.environ.get("COLUMNS")
+    if cols_env:
+        try:
+            cols = int(cols_env)
+            if cols > 0:
+                return cols
+        except ValueError:
+            pass
+    for stream in (sys.__stdout__, sys.stdout):
+        if stream is None:
+            continue
+        try:
+            cols = os.get_terminal_size(stream.fileno()).columns
+            if cols > 0:
+                return cols
+        except (AttributeError, OSError, ValueError):
+            continue
+    return default
+
+
 def build_parser(lang="en"):
     import argparse
     from .cli import parser_class
 
+    class _FastRawDescriptionHelpFormatter(argparse.RawDescriptionHelpFormatter):
+        def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+            if width is None:
+                width = _terminal_width() - 2
+            super().__init__(
+                prog,
+                indent_increment=indent_increment,
+                max_help_position=max_help_position,
+                width=width,
+            )
+
+    formatter_cls = _FastRawDescriptionHelpFormatter
     text = lambda key: _help(lang, key)  # noqa: E731
     parser = parser_class(lang)(
         prog="tokens setup",
         description=text("description"),
         epilog=text("ex_setup"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, default=None, help=text("lang"))
     parser.add_argument("-h", "--help", action="help", help=text("help"))
@@ -5153,7 +5190,7 @@ def build_parser(lang="en"):
         description=text("status_desc"),
         epilog=text("ex_status"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     p_status.add_argument(
         "--category",
@@ -5195,7 +5232,7 @@ def build_parser(lang="en"):
         description=text("claude_desc"),
         epilog=text("ex_claude"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_claude, text, default_command=DEFAULT_COMMAND, command_help_key="command"
@@ -5207,7 +5244,7 @@ def build_parser(lang="en"):
         description=text("starship_desc"),
         epilog=text("ex_starship"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_starship, text, default_command=DEFAULT_LINE_COMMAND,
@@ -5220,7 +5257,7 @@ def build_parser(lang="en"):
         description=text("tmux_desc"),
         epilog=text("ex_tmux"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_tmux, text, default_command=DEFAULT_LINE_COMMAND,
@@ -5233,7 +5270,7 @@ def build_parser(lang="en"):
         description=text("mcp_claude_desc"),
         epilog=text("ex_mcp_claude"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_claude, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5246,7 +5283,7 @@ def build_parser(lang="en"):
         description=text("mcp_cursor_desc"),
         epilog=text("ex_mcp_cursor"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_cursor, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5259,7 +5296,7 @@ def build_parser(lang="en"):
         description=text("mcp_codex_desc"),
         epilog=text("ex_mcp_codex"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_codex, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5272,7 +5309,7 @@ def build_parser(lang="en"):
         description=text("mcp_gemini_desc"),
         epilog=text("ex_mcp_gemini"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_gemini, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5285,7 +5322,7 @@ def build_parser(lang="en"):
         description=text("mcp_windsurf_desc"),
         epilog=text("ex_mcp_windsurf"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_windsurf, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5298,7 +5335,7 @@ def build_parser(lang="en"):
         description=text("mcp_claude_desktop_desc"),
         epilog=text("ex_mcp_claude_desktop"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_claude_desktop, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5311,7 +5348,7 @@ def build_parser(lang="en"):
         description=text("mcp_opencode_desc"),
         epilog=text("ex_mcp_opencode"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_opencode, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5324,7 +5361,7 @@ def build_parser(lang="en"):
         description=text("mcp_cline_desc"),
         epilog=text("ex_mcp_cline"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_cline, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5337,7 +5374,7 @@ def build_parser(lang="en"):
         description=text("mcp_roo_desc"),
         epilog=text("ex_mcp_roo"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_mcp_roo, text, default_command=DEFAULT_MCP_COMMAND,
@@ -5350,7 +5387,7 @@ def build_parser(lang="en"):
         description=text("swiftbar_desc"),
         epilog=text("ex_swiftbar"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_swiftbar, text, default_command=DEFAULT_LINE_COMMAND,
@@ -5363,7 +5400,7 @@ def build_parser(lang="en"):
         description=text("raycast_desc"),
         epilog=text("ex_raycast"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_raycast, text, default_command=DEFAULT_LINE_COMMAND,
@@ -5376,7 +5413,7 @@ def build_parser(lang="en"):
         description=text("sketchybar_desc"),
         epilog=text("ex_sketchybar"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_sketchybar, text, default_command=DEFAULT_LINE_COMMAND,
@@ -5389,7 +5426,7 @@ def build_parser(lang="en"):
         description=text("waybar_desc"),
         epilog=text("ex_waybar"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     _add_common_flags(
         p_waybar, text, default_command=DEFAULT_LINE_COMMAND,

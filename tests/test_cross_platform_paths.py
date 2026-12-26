@@ -696,6 +696,9 @@ class StartupBenchScriptTests(unittest.TestCase):
             ("--runs", "1.5"),
             ("--runs", "1", "--runs", "2"),
             ("--json", "--json"),
+            ("--markdown", "--markdown"),
+            ("--json", "--markdown"),
+            ("--markdown", "--json"),
             ("--commands", ""),
             ("--commands", "nonexistent"),
             ("--commands", "version,version"),
@@ -754,6 +757,180 @@ class StartupBenchScriptTests(unittest.TestCase):
                 {"module": "alpha.mod", "cumulative_ms": 1.2, "self_ms": 0.1},
             ],
         )
+
+    def test_extra_presets_preserve_default_commands(self):
+        import json
+
+        self.assertEqual(
+            self.mod.DEFAULT_COMMANDS,
+            ("version", "help", "budget_status_demo", "watch_demo_once_oneline"),
+        )
+        self.assertEqual(self.mod.COMMAND_PRESETS["compare_help"], ("compare", "--help"))
+        self.assertEqual(
+            self.mod.COMMAND_PRESETS["setup_status_json"],
+            ("setup", "status", "--json"),
+        )
+        self.assertNotIn("compare_help", self.mod.DEFAULT_COMMANDS)
+        self.assertNotIn("setup_status_json", self.mod.DEFAULT_COMMANDS)
+
+        proc = self._run_cli(
+            "--commands", "compare_help,setup_status_json",
+            "--runs", "1",
+            "--top-imports", "0",
+            "--json",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            [item["name"] for item in payload["commands"]],
+            ["compare_help", "setup_status_json"],
+        )
+        self.assertEqual(payload["commands"][0]["args"], ["compare", "--help"])
+        self.assertEqual(payload["commands"][1]["args"], ["setup", "status", "--json"])
+
+    def test_markdown_output_windows_na_and_budget_status(self):
+        import re
+
+        canary_user = "canary_md_user_402"
+        canary_home = f"/canary_md_root_402/{canary_user}"
+        proc = self._run_cli(
+            "--commands", "compare_help",
+            "--runs", "1",
+            "--markdown",
+            env_extra={
+                "HOME": canary_home,
+                "USER": canary_user,
+                "LOGNAME": canary_user,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        lines = proc.stdout.strip().splitlines()
+        self.assertEqual(
+            lines[0],
+            "| Command | Median ms | Min-Max ms | Modules | Peak RSS MB | Budget Status |",
+        )
+        self.assertEqual(lines[1], "| --- | ---: | ---: | ---: | ---: | --- |")
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[2].startswith("| `compare_help` | "))
+        self.assertTrue(lines[2].endswith(" | no budget |"))
+        for forbidden in (str(self.root), os.path.expanduser("~"), canary_home, canary_user):
+            if forbidden:
+                self.assertNotIn(forbidden, proc.stdout)
+        real_user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        if real_user:
+            self.assertIsNone(
+                re.search(rf"[/\\]{re.escape(real_user)}(?:[/\\]|$)", proc.stdout)
+            )
+
+        # Budget-exceeded run still emits the Markdown table on stdout and exits 1.
+        fail_proc = self._run_cli(
+            "--commands", "version",
+            "--runs", "1",
+            "--budget-ms", "0",
+            "--budget-modules", "0",
+            "--markdown",
+        )
+        self.assertEqual(fail_proc.returncode, 1)
+        self.assertIn("FAIL (median_ms, modules_count)", fail_proc.stdout)
+        self.assertIn("budget exceeded:", fail_proc.stderr)
+
+        # Simulated Windows peak_rss_mb=None renders as n/a with PASS/FAIL statuses.
+        md = self.mod.format_markdown_report(
+            [
+                {
+                    "name": "version",
+                    "median_ms": 12.345,
+                    "min_ms": 10.0,
+                    "max_ms": 15.5,
+                    "modules_count": 90,
+                    "peak_rss_mb": None,
+                },
+                {
+                    "name": "compare_help",
+                    "median_ms": 50.0,
+                    "min_ms": 48.0,
+                    "max_ms": 52.0,
+                    "modules_count": 250,
+                    "peak_rss_mb": None,
+                },
+            ],
+            [
+                {
+                    "command": "compare_help",
+                    "metric": "modules_count",
+                    "actual": 250,
+                    "budget": 220,
+                }
+            ],
+            has_budget=True,
+        )
+        md_lines = md.splitlines()
+        self.assertEqual(
+            md_lines[2],
+            "| `version` | 12.345 | 10.000-15.500 | 90 | n/a | PASS |",
+        )
+        self.assertEqual(
+            md_lines[3],
+            "| `compare_help` | 50.000 | 48.000-52.000 | 250 | n/a | FAIL (modules_count) |",
+        )
+
+    def test_startup_budget_ci_example_security_and_flags(self):
+        import re
+        import shlex
+
+        workflow = self.root / "examples" / "startup-budget-ci.yml"
+        self.assertTrue(workflow.is_file())
+        text = workflow.read_text(encoding="utf-8")
+
+        self.assertNotIn("pull_request_target", text)
+        self.assertNotIn("${{", text)
+        self.assertNotIn("write-all", text)
+        self.assertIsNone(re.search(r"permissions:\s*write\b", text))
+        self.assertIsNone(re.search(r"\b[a-z-]+:\s*write\b", text))
+        self.assertRegex(text, r"(?m)^permissions:\s*\n\s+contents:\s*read\s*$")
+        self.assertIn("runs-on: ubuntu-latest", text)
+        self.assertIn("actions/checkout@v4", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertIn("actions/setup-python@v5", text)
+        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', text)
+        self.assertIsNone(
+            re.search(r"/(?:private/)?Users/|[A-Za-z]:\\Users\\", text)
+        )
+
+        # Extract the exact bench_startup.py invocation and verify every flag and preset.
+        cmd_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if "python3 scripts/bench_startup.py " in line and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(cmd_lines), 1)
+        cmd_part = cmd_lines[0].split(">>", 1)[0].strip()
+        tokens = shlex.split(cmd_part)
+        self.assertEqual(tokens[:2], ["python3", "scripts/bench_startup.py"])
+
+        parser = self.mod._build_parser()
+        parsed = parser.parse_args(tokens[2:])
+        self.assertTrue(parsed.markdown)
+        self.assertFalse(parsed.json)
+        selected = self.mod._parse_commands_arg(parsed.commands)
+        self.assertEqual(
+            selected,
+            [
+                "version",
+                "help",
+                "budget_status_demo",
+                "watch_demo_once_oneline",
+                "compare_help",
+                "setup_status_json",
+            ],
+        )
+        for preset in selected:
+            self.assertIn(preset, self.mod.COMMAND_PRESETS)
+        self.assertIsNotNone(self.mod._parse_int_range(parsed.runs, "--runs", 1, 20))
+        self.assertIsNotNone(self.mod._parse_budget_float(parsed.budget_ms, "--budget-ms"))
+        self.assertIsNotNone(self.mod._parse_budget_int(parsed.budget_modules, "--budget-modules"))
+        self.assertIsNotNone(self.mod._parse_budget_float(parsed.budget_rss_mb, "--budget-rss-mb"))
 
 
 if __name__ == "__main__":
