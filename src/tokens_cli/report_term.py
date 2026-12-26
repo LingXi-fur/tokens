@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import unicodedata
 from datetime import date, timedelta
@@ -27,7 +28,11 @@ SPARK_ASCII_MISSING = "."
 SPARK_MAX_PERIODS = 14
 SPARK_MIN_PERIODS = 3
 SHARE_BAR_WIDTH = 8
+_INSIGHT_MODEL_MAX_LEN = 40
 _UNICODE_GLYPHS = "■█░▁▂▃▄▅▆▇◀↑↓→★·─"
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
 
 TEXT = {
     "zh": {
@@ -60,6 +65,15 @@ TEXT = {
         },
         "vs_prev_fallback": "较上期",
         "vs_prior": "较上期：{arrow} {delta}",
+        "avg_label": {
+            "day": "日均：{v} tok",
+            "all": "日均：{v} tok",
+            "week": "周均：{v} tok",
+            "month": "月均：{v} tok",
+        },
+        "avg_label_fallback": "期均：{v} tok",
+        "top_model_share": "主力模型：{model}（{pct:.1f}%）",
+        "insight_sep": " · ",
         "units": (("亿", 1_0000_0000), ("万", 1_0000)),
     },
     "en": {
@@ -92,6 +106,15 @@ TEXT = {
         },
         "vs_prev_fallback": "vs prev",
         "vs_prior": "vs prior: {arrow} {delta}",
+        "avg_label": {
+            "day": "Avg/day: {v} tok",
+            "all": "Avg/day: {v} tok",
+            "week": "Avg/week: {v} tok",
+            "month": "Avg/month: {v} tok",
+        },
+        "avg_label_fallback": "Avg/period: {v} tok",
+        "top_model_share": "Top model: {model} ({pct:.1f}%)",
+        "insight_sep": " - ",
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
 }
@@ -343,6 +366,116 @@ def _find_peak_total(rows):
     return max(positive)
 
 
+def _sanitize_model_label(name, max_len=_INSIGHT_MODEL_MAX_LEN):
+    """Strip ANSI/control chars and cap length to guard terminal output."""
+    text = config.pretty_model(name)
+    if not isinstance(text, str):
+        text = str(text)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C").strip()
+    if not text:
+        text = "(unknown)"
+    if max_len > 3 and len(text) > max_len:
+        text = text[: max_len - 3] + "..."
+    return text
+
+
+def _format_compact_tokens(n, units):
+    """Format a non-negative integer compactly using pure integer math."""
+    for unit, div in units:
+        if n >= div:
+            tenths = (n * 10 + div // 2) // div
+            whole, frac = divmod(tenths, 10)
+            if frac == 0:
+                return f"{whole}{unit}"
+            return f"{whole}.{frac}{unit}"
+    return str(n)
+
+
+def _compute_report_insights(rows, mode, focus_row):
+    """Return deterministic active-period avg and top-model share insights, or None.
+
+    Uses exact arbitrary-precision integer math so arbitrarily large Python ints
+    never raise OverflowError while bool, float (including NaN/Inf), negative,
+    and malformed values are safely skipped.
+    """
+    _ = mode
+    active_totals = []
+    for row in rows or ():
+        if not isinstance(row, (tuple, list)) or len(row) < 2:
+            continue
+        val = _extract_int_total(row[1])
+        if val is not None and val > 0:
+            active_totals.append(val)
+    avg_tokens = None
+    if len(active_totals) >= 2:
+        count = len(active_totals)
+        avg_tokens = (sum(active_totals) + count // 2) // count
+
+    focus_summary = None
+    if isinstance(focus_row, dict):
+        focus_summary = focus_row
+    elif (
+        isinstance(focus_row, (tuple, list))
+        and len(focus_row) >= 2
+        and isinstance(focus_row[1], dict)
+    ):
+        focus_summary = focus_row[1]
+
+    top_model = None
+    top_model_share_pct = None
+    if focus_summary is not None:
+        model_totals = {}
+        raw_by_model = focus_summary.get("by_model")
+        if isinstance(raw_by_model, (list, tuple)):
+            for entry in raw_by_model:
+                if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                    continue
+                model_name, value = entry[0], entry[1]
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    continue
+                label = _sanitize_model_label(model_name)
+                model_totals[label] = model_totals.get(label, 0) + value
+        if len(model_totals) >= 2:
+            model_sum = sum(model_totals.values())
+            if model_sum > 0:
+                best_model, best_val = sorted(
+                    model_totals.items(),
+                    key=lambda item: (-item[1], item[0]),
+                )[0]
+                tenths = (best_val * 1000 + model_sum // 2) // model_sum
+                tenths = max(0, min(1000, tenths))
+                top_model = best_model
+                top_model_share_pct = tenths / 10.0
+
+    if avg_tokens is None and top_model is None:
+        return None
+    return {
+        "avg_tokens": avg_tokens,
+        "top_model": top_model,
+        "top_model_share_pct": top_model_share_pct,
+    }
+
+
+def _format_insight_line(rows, mode, focus_row, t, dim, reset):
+    """Render the restrained single-line summary insight, or None."""
+    insights = _compute_report_insights(rows, mode, focus_row)
+    if insights is None:
+        return None
+    parts = []
+    avg_tokens = insights["avg_tokens"]
+    if avg_tokens is not None:
+        avg_tpl = t["avg_label"].get(mode, t["avg_label_fallback"])
+        parts.append(avg_tpl.format(v=_format_compact_tokens(avg_tokens, t["units"])))
+    top_model = insights["top_model"]
+    top_pct = insights["top_model_share_pct"]
+    if top_model is not None and top_pct is not None:
+        parts.append(t["top_model_share"].format(model=top_model, pct=top_pct))
+    if not parts:
+        return None
+    return f"  {dim}{t['insight_sep'].join(parts)}{reset}"
+
+
 def _sparkline_slots(mode, rows, max_periods=SPARK_MAX_PERIODS):
     """取最近最多 max_periods 期的 (period, total_or_None)；日/周/月模式补齐空期为 None。"""
     if len(rows) < SPARK_MIN_PERIODS:
@@ -550,6 +683,11 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
     )
     if delta_line:
         _safe_print(delta_line, out)
+
+    # 活跃周期均值与主力模型集中度（仅在至少 1 项有效时显示）
+    insight_line = _format_insight_line(rows, mode, focus, t, dim, reset)
+    if insight_line:
+        _safe_print(insight_line, out)
 
     _safe_print("", out)
 

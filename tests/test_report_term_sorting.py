@@ -854,5 +854,239 @@ class ReportTermDeltaAndPeakTests(unittest.TestCase):
         self.assertIn("*", zh_out)
 
 
+class ReportTermInsightsTests(unittest.TestCase):
+    def test_both_insights_bilingual_and_mode_labels(self):
+        rows = [
+            (
+                "2026-11-01",
+                {
+                    "total": 1_000_000,
+                    "calls": 2,
+                    "by_model": [("claude-opus-5.5", 700_000), ("deepseek-v4-pro", 300_000)],
+                },
+            ),
+            (
+                "2026-11-02",
+                {
+                    "total": 1_800_000,
+                    "calls": 3,
+                    "by_model": [("claude-opus-5.5", 1_231_200), ("deepseek-v4-pro", 568_800)],
+                },
+            ),
+        ]
+        # avg = 1,400,000; top model share = 1,231,200 / 1,800,000 = 68.4%
+        self.assertIn(
+            "  Avg/day: 1.4M tok - Top model: claude-opus-5.5 (68.4%)",
+            _render_report("day", rows, "2026-11-02", "Today", lang="en"),
+        )
+        self.assertIn(
+            "  日均：140万 tok · 主力模型：claude-opus-5.5（68.4%）",
+            _render_report("day", rows, "2026-11-02", "今天", lang="zh"),
+        )
+        self.assertIn(
+            "  Avg/week: 1.4M tok - Top model: claude-opus-5.5 (68.4%)",
+            _render_report("week", rows, "2026-11-02", "This week", lang="en"),
+        )
+        self.assertIn(
+            "  周均：140万 tok · 主力模型：claude-opus-5.5（68.4%）",
+            _render_report("week", rows, "2026-11-02", "本周", lang="zh"),
+        )
+        self.assertIn(
+            "  Avg/month: 1.4M tok - Top model: claude-opus-5.5 (68.4%)",
+            _render_report("month", rows, "2026-11-02", "This month", lang="en"),
+        )
+        self.assertIn(
+            "  月均：140万 tok · 主力模型：claude-opus-5.5（68.4%）",
+            _render_report("month", rows, "2026-11-02", "本月", lang="zh"),
+        )
+        self.assertIn(
+            "  Avg/day: 1.4M tok - Top model: claude-opus-5.5 (68.4%)",
+            _render_report("all", rows, "2026-11-02", "Today", lang="en"),
+        )
+        self.assertIn(
+            "  Avg/period: 1.4M tok - Top model: claude-opus-5.5 (68.4%)",
+            _render_report("custom", rows, "2026-11-02", "Period", lang="en"),
+        )
+        self.assertIn(
+            "  期均：140万 tok · 主力模型：claude-opus-5.5（68.4%）",
+            _render_report("custom", rows, "2026-11-02", "周期", lang="zh"),
+        )
+
+    def test_single_insight_and_silent_when_insufficient(self):
+        # Avg only: 2 active days, 1 model on focus day.
+        avg_only = [
+            ("2026-11-01", _spark_summary(1000)),
+            ("2026-11-02", _spark_summary(0)),
+            ("2026-11-03", _spark_summary(2000)),
+        ]
+        en_avg = _render_report("day", avg_only, "2026-11-03", "Today", lang="en")
+        zh_avg = _render_report("day", avg_only, "2026-11-03", "今天", lang="zh")
+        self.assertIn("  Avg/day: 1.5K tok\n", en_avg)
+        self.assertNotIn("Top model:", en_avg)
+        self.assertIn("  日均：1500 tok\n", zh_avg)
+        self.assertNotIn("主力模型：", zh_avg)
+
+        # Top model only: 1 active day, 2 non-zero models.
+        model_only = [
+            ("2026-11-01", _summary(("model-a", 750), ("model-b", 250))),
+        ]
+        en_m = _render_report("day", model_only, "2026-11-01", "Today", lang="en")
+        zh_m = _render_report("day", model_only, "2026-11-01", "今天", lang="zh")
+        self.assertIn("  Top model: model-a (75.0%)\n", en_m)
+        self.assertNotIn("Avg/day:", en_m)
+        self.assertIn("  主力模型：model-a（75.0%）\n", zh_m)
+        self.assertNotIn("日均：", zh_m)
+
+        # Completely silent cases.
+        silent_cases = [
+            [],
+            [("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(0))],
+            [("2026-11-01", _spark_summary(500))],
+            [("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(500))],
+            [("2026-11-01", _summary(("model-a", 500), ("model-a", 500)))],
+            [("2026-11-01", _summary(("model-a", 500), ("model-b", 0)))],
+        ]
+        for rows in silent_cases:
+            focus_date = rows[-1][0] if rows else "2026-11-01"
+            focus_row = rows[-1] if rows else None
+            self.assertIsNone(report_term._compute_report_insights(rows, "day", focus_row))
+            en = _render_report("day", rows, focus_date, "Today", lang="en")
+            zh = _render_report("day", rows, focus_date, "今天", lang="zh")
+            self.assertNotIn("Avg/", en)
+            self.assertNotIn("Top model:", en)
+            self.assertNotIn("日均：", zh)
+            self.assertNotIn("主力模型：", zh)
+
+    def test_tie_break_is_deterministic_lexicographic(self):
+        fwd = ("2026-11-01", _summary(("model-b", 500), ("model-a", 500)))
+        rev = ("2026-11-01", _summary(("model-a", 500), ("model-b", 500)))
+        self.assertEqual(
+            {"avg_tokens": None, "top_model": "model-a", "top_model_share_pct": 50.0},
+            report_term._compute_report_insights([fwd], "day", fwd),
+        )
+        self.assertEqual(
+            {"avg_tokens": None, "top_model": "model-a", "top_model_share_pct": 50.0},
+            report_term._compute_report_insights([rev], "day", rev),
+        )
+
+    def test_huge_ints_and_invalid_values_never_overflow_or_leak(self):
+        huge_a = 10**400
+        huge_b = 3 * 10**400
+        huge_rows = [
+            (
+                "2026-11-01",
+                {
+                    "total": huge_a,
+                    "calls": 1,
+                    "by_model": [("m1", huge_a)],
+                },
+            ),
+            (
+                "2026-11-02",
+                {
+                    "total": huge_b,
+                    "calls": 2,
+                    "by_model": [("m1", 2 * 10**400), ("m2", 10**400)],
+                },
+            ),
+        ]
+        insights = report_term._compute_report_insights(huge_rows, "day", huge_rows[1])
+        self.assertEqual(2 * 10**400, insights["avg_tokens"])
+        self.assertEqual("m1", insights["top_model"])
+        self.assertEqual(66.7, insights["top_model_share_pct"])
+
+        compact = report_term._format_compact_tokens(
+            insights["avg_tokens"], report_term.TEXT["en"]["units"]
+        )
+        self.assertTrue(compact.endswith("B"))
+        self.assertTrue(compact[:-1].isdigit())
+
+        # Extreme ratio overflowing float in other code paths still renders safely.
+        overflow_rows = [
+            ("2026-11-01", {"total": 1, "calls": 1, "by_model": []}),
+            ("2026-11-02", {"total": 10**400, "calls": 1, "by_model": []}),
+        ]
+        out = _render_report("day", overflow_rows, "2026-11-02", "Today", lang="en")
+        self.assertIn("Avg/day: ", out)
+
+        # Invalid totals and model values are safely skipped.
+        bad_values = [True, False, 100.5, float("nan"), float("inf"), float("-inf"), None, -10, "100"]
+        for bad in bad_values:
+            bad_rows = [
+                ("2026-11-01", {"total": bad, "by_model": [("m1", bad), ("m2", 100)]}),
+                ("2026-11-02", {"total": 200, "by_model": [("m1", 200), ("m2", bad)]}),
+            ]
+            self.assertIsNone(
+                report_term._compute_report_insights(bad_rows, "day", bad_rows[1])
+            )
+        # Malformed containers and dict-form focus_row.
+        self.assertIsNone(report_term._compute_report_insights(["bad", None, (1,)], "day", None))
+        direct = report_term._compute_report_insights(
+            [], "day", {"by_model": [("a", 60), ("b", 40)]}
+        )
+        self.assertEqual(
+            {"avg_tokens": None, "top_model": "a", "top_model_share_pct": 60.0},
+            direct,
+        )
+
+    def test_model_label_sanitization_truncation_and_cp1252_safety(self):
+        long_name = "claude-" + ("x" * 60)
+        evil_row = (
+            "2026-11-01",
+            {
+                "total": 1000,
+                "calls": 2,
+                "by_model": [
+                    ("\x1b[31mclaude-evil\x1b[0m\r\n\t\x07\u202e", 700),
+                    ("other-model", 300),
+                ],
+            },
+        )
+        insights = report_term._compute_report_insights([evil_row], "day", evil_row)
+        self.assertEqual("claude-evil", insights["top_model"])
+        self.assertEqual(70.0, insights["top_model_share_pct"])
+
+        # ANSI-only name collapses to (unknown) cleanly.
+        ansi_only = (
+            "2026-11-01",
+            {"total": 1000, "calls": 2, "by_model": [("\x1b[31m\x1b[0m", 800), ("b", 200)]},
+        )
+        self.assertEqual(
+            "(unknown)",
+            report_term._compute_report_insights([ansi_only], "day", ansi_only)["top_model"],
+        )
+
+        # Control-char spoof of same model merges into 1 distinct model.
+        spoof = (
+            "2026-11-01",
+            {"total": 1000, "calls": 2, "by_model": [("same\x1b[0m", 600), ("same", 400)]},
+        )
+        self.assertIsNone(report_term._compute_report_insights([spoof], "day", spoof))
+
+        # Long label is truncated with ASCII ellipsis.
+        truncated = report_term._sanitize_model_label(long_name)
+        self.assertEqual(report_term._INSIGHT_MODEL_MAX_LEN, len(truncated))
+        self.assertTrue(truncated.endswith("..."))
+
+        # EN cp1252 strict output stays pure ASCII; color TTY strips back to plain.
+        rows = [
+            ("2026-11-01", _summary(("claude-opus-5.5", 1000), ("deepseek-v4-pro", 500))),
+            ("2026-11-02", _summary(("claude-opus-5.5", 1500), ("deepseek-v4-pro", 500))),
+        ]
+        en_cp1252 = _render_cp1252("day", rows, "2026-11-02", "Today", lang="en")
+        self.assertTrue(en_cp1252.isascii())
+        self.assertIn("  Avg/day: 1.8K tok - Top model: claude-opus-5.5 (75.0%)", en_cp1252)
+
+        colored = _render_report(
+            "day", rows, "2026-11-02", "Today", lang="en",
+            tty=True, env={"TERM": "xterm-256color"},
+        )
+        plain = _render_report("day", rows, "2026-11-02", "Today", lang="en", tty=False)
+        self.assertEqual(plain, _ANSI_RE.sub("", colored))
+
+        zh_cp1252 = _render_cp1252("day", rows, "2026-11-02", "Today", lang="zh")
+        self.assertIn("claude-opus-5.5", zh_cp1252)
+
+
 if __name__ == "__main__":
     unittest.main()
