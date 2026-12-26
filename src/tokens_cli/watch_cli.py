@@ -653,10 +653,9 @@ def _compute_effective_usd_per_1m(snapshot):
     cost_usd = _non_negative_number(snapshot.get("cost_usd"))
     if cost_usd is None:
         return None
-    if "unpriced_share" in snapshot and snapshot.get("unpriced_share") is not None:
-        unpriced = _finite_number(snapshot.get("unpriced_share"))
-        if unpriced is None or unpriced != 0.0:
-            return None
+    unpriced = _finite_number(snapshot.get("unpriced_share"))
+    if unpriced is None or unpriced != 0.0:
+        return None
     try:
         rate = (Decimal(str(cost_usd)) * Decimal(1_000_000)) / Decimal(str(tokens))
     except (InvalidOperation, ZeroDivisionError, OverflowError):
@@ -1944,6 +1943,35 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _normalize_alert_option_values(argv, known_flags) -> list:
+    """Rewrite ``--alert-usd/--alert-tokens <neg-val>`` to ``--opt=<neg-val>``.
+
+    Prevents argparse from treating non-numeric negative payloads such as
+    ``-500k`` or ``-inf`` as unknown flags with a multi-line English usage
+    dump instead of the single-line localized exit-2 validation error.
+    """
+    out = []
+    i = 0
+    total = len(argv)
+    alert_flags = ("--alert-usd", "--alert-tokens")
+    while i < total:
+        token = argv[i]
+        if token == "--":
+            out.extend(argv[i:])
+            break
+        if token in alert_flags and i + 1 < total:
+            nxt = argv[i + 1]
+            if nxt.startswith("-") and nxt != "-" and nxt not in known_flags:
+                flag_head = nxt.split("=", 1)[0]
+                if flag_head not in known_flags:
+                    out.append(f"{token}={nxt}")
+                    i += 2
+                    continue
+        out.append(token)
+        i += 1
+    return out
+
+
 def run_cli(raw_argv=None) -> int:
     """Entry point for ``tokens watch`` CLI."""
     argv = list(sys.argv[1:] if raw_argv is None else raw_argv)
@@ -1952,6 +1980,7 @@ def run_cli(raw_argv=None) -> int:
 
     lang_hint = _detect_lang_hint(argv)
     parser = _build_parser()
+    argv = _normalize_alert_option_values(argv, set(parser._option_string_actions.keys()))
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:

@@ -1242,7 +1242,7 @@ class WatchCliTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     watch_cli.parse_alert_tokens(bad)
 
-        for bad in ("0", "-500", "NaN", "inf", "５００k", "1_000", "10g", "1001b"):
+        for bad in ("0", "-500", "-500k", "-inf", "NaN", "inf", "0.5", "500k\n", "500\rk", "５００k", "1_000", "10g", "1001b"):
             with self.subTest(cli_bad=bad, lang="en"):
                 code, stdout, stderr = _invoke_watch_non_tty(
                     ["--demo", "--once", "--alert-tokens", bad, "--lang", "en"]
@@ -1262,8 +1262,21 @@ class WatchCliTests(unittest.TestCase):
                 self.assertIn("--alert-tokens", stderr)
                 self.assertIsNotNone(_CJK_RE.search(stderr))
 
+        for bad in ("-inf", "-1e5"):
+            for lang in ("en", "zh"):
+                with self.subTest(usd_cli_bad=bad, lang=lang):
+                    code, stdout, stderr = _invoke_watch_non_tty(
+                        ["--demo", "--once", "--alert-usd", bad, "--lang", lang]
+                    )
+                    self.assertEqual(code, 2, f"stdout={stdout!r} stderr={stderr!r}")
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(len(stderr.strip().splitlines()), 1)
+                    self.assertIn("--alert-usd", stderr)
+                    if lang == "zh":
+                        self.assertIsNotNone(_CJK_RE.search(stderr))
+
         for lang in ("en", "zh"):
-            with self.subTest(cli_bad="-500k", lang=lang):
+            with self.subTest(cli_bad="-500k", eq_form=True, lang=lang):
                 code, stdout, stderr = _invoke_watch_non_tty(
                     ["--demo", "--once", "--alert-tokens=-500k", "--lang", lang]
                 )
@@ -1434,6 +1447,19 @@ class WatchCliTests(unittest.TestCase):
             0.75,
             places=6,
         )
+        # Explicit cache_hit_rate=None falls back cleanly to token breakdown
+        self.assertAlmostEqual(
+            watch_cli._compute_cache_hit_rate(
+                _make_snapshot(
+                    cache_hit_rate=None,
+                    input_tokens=15800,
+                    cache_read_tokens=84200,
+                    cache_write_tokens=0,
+                )
+            ),
+            0.842,
+            places=6,
+        )
         # Missing/zero/invalid breakdown returns None
         for bad_snap in (
             _make_snapshot(),
@@ -1466,7 +1492,15 @@ class WatchCliTests(unittest.TestCase):
             ),
             0.005,
         )
+        missing_unpriced = _make_snapshot(tokens=10_000, cost_usd=1.0)
+        missing_unpriced.pop("unpriced_share", None)
         for bad_eff in (
+            missing_unpriced,
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=None),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=-0.1),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=float("nan")),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=float("inf")),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=False),
             _make_snapshot(tokens=0, cost_usd=0.0),
             _make_snapshot(tokens=None, cost_usd=1.0),
             _make_snapshot(tokens=True, cost_usd=1.0),
