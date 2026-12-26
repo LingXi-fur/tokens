@@ -1181,6 +1181,499 @@ class WatchCliTests(unittest.TestCase):
         self.assertIsNone(err_data["activity_sparkline"])
         self.assertIsNone(err_data["tokens_per_hour"])
 
+    def test_alert_tokens_validation_and_exit_two(self) -> None:
+        for valid, expected in (
+            ("1", 1),
+            ("500", 500),
+            ("500000", 500_000),
+            ("500k", 500_000),
+            ("500K", 500_000),
+            ("1.5M", 1_500_000),
+            ("1.5m", 1_500_000),
+            ("2.5b", 2_500_000_000),
+            ("2.5B", 2_500_000_000),
+            (".5k", 500),
+            ("1.500k", 1_500),
+            ("1000b", 1_000_000_000_000),
+            ("1000000000000", 1_000_000_000_000),
+        ):
+            with self.subTest(valid=valid):
+                self.assertEqual(watch_cli.parse_alert_tokens(valid), expected)
+
+        invalid_values: List[Any] = [
+            None,
+            True,
+            100,
+            "",
+            "0",
+            "0k",
+            "0.0M",
+            "-1",
+            "-500k",
+            "+500",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "Infinity",
+            "1e5",
+            "1_000",
+            "1.5",
+            "1.2345k",
+            "0.0001k",
+            "５００k",
+            "500ｋ",
+            "500kb",
+            "500g",
+            "500t",
+            "500.",
+            "500.k",
+            ".k",
+            ".",
+            " 500k",
+            "500k ",
+            "1000000000001",
+            "1001b",
+            "9" * 65,
+            "abc",
+        ]
+        for bad in invalid_values:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    watch_cli.parse_alert_tokens(bad)
+
+        for bad in ("0", "-500", "-500k", "-inf", "NaN", "inf", "0.5", "500k\n", "500\rk", "５００k", "1_000", "10g", "1001b"):
+            with self.subTest(cli_bad=bad, lang="en"):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--alert-tokens", bad, "--lang", "en"]
+                )
+                self.assertEqual(code, 2, f"bad={bad!r} stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(stdout, "")
+                self.assertEqual(len(stderr.strip().splitlines()), 1)
+                self.assertIn("--alert-tokens", stderr)
+
+            with self.subTest(cli_bad=bad, lang="zh"):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--alert-tokens", bad, "--lang", "zh"]
+                )
+                self.assertEqual(code, 2, f"bad={bad!r} stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(stdout, "")
+                self.assertEqual(len(stderr.strip().splitlines()), 1)
+                self.assertIn("--alert-tokens", stderr)
+                self.assertIsNotNone(_CJK_RE.search(stderr))
+
+        for bad in ("-inf", "-1e5"):
+            for lang in ("en", "zh"):
+                with self.subTest(usd_cli_bad=bad, lang=lang):
+                    code, stdout, stderr = _invoke_watch_non_tty(
+                        ["--demo", "--once", "--alert-usd", bad, "--lang", lang]
+                    )
+                    self.assertEqual(code, 2, f"stdout={stdout!r} stderr={stderr!r}")
+                    self.assertEqual(stdout, "")
+                    self.assertEqual(len(stderr.strip().splitlines()), 1)
+                    self.assertIn("--alert-usd", stderr)
+                    if lang == "zh":
+                        self.assertIsNotNone(_CJK_RE.search(stderr))
+
+        for lang in ("en", "zh"):
+            with self.subTest(cli_bad="-500k", eq_form=True, lang=lang):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--alert-tokens=-500k", "--lang", lang]
+                )
+                self.assertEqual(code, 2, f"stdout={stdout!r} stderr={stderr!r}")
+                self.assertEqual(stdout, "")
+                self.assertEqual(len(stderr.strip().splitlines()), 1)
+                self.assertIn("--alert-tokens", stderr)
+                if lang == "zh":
+                    self.assertIsNotNone(_CJK_RE.search(stderr))
+
+    def test_alert_tokens_and_combined_banner_bell_and_json(self) -> None:
+        snap = _make_snapshot(cost_usd=1.62, tokens=100_000)
+
+        # Boundary checks: exact >= triggers, limit + 1 does not
+        below_tok = watch_cli.render_frame(
+            snap, None, width=80, lang="en", alert_tokens=100_001
+        )
+        tok_en = watch_cli.render_frame(
+            snap, None, width=80, lang="en", alert_tokens=100_000
+        )
+        tok_zh = watch_cli.render_frame(
+            snap, None, width=80, lang="zh", alert_tokens=100_000
+        )
+        tok_compact = watch_cli.render_frame(
+            snap, None, width=50, lang="en", alert_tokens=100_000, compact=True
+        )
+        self.assertNotIn("ALERT:", below_tok)
+        self.assertIn("ALERT: tokens 100,000 reached limit 100,000", tok_en)
+        self.assertIn("告警：用量 100,000 已达到上限 100,000", tok_zh)
+        self.assertIn("ALERT 100,000>=100,000", tok_compact)
+
+        # Combined USD + tokens merged banner
+        both_en = watch_cli.render_frame(
+            snap, None, width=80, lang="en", alert_usd=Decimal("1.50"), alert_tokens=100_000
+        )
+        both_zh = watch_cli.render_frame(
+            snap, None, width=80, lang="zh", alert_usd=Decimal("1.50"), alert_tokens=100_000
+        )
+        both_compact = watch_cli.render_frame(
+            snap, None, width=50, lang="en", alert_usd=Decimal("1.50"), alert_tokens=100_000, compact=True
+        )
+        self.assertIn("ALERT: spend $1.62 >= $1.50 | tokens 100,000 >= 100,000", both_en)
+        self.assertIn("告警：花费 $1.62 >= $1.50 | 用量 100,000 >= 100,000", both_zh)
+        self.assertIn("ALERT $1.62>=$1.50 | 100,000>=100,000", both_compact)
+        self.assertEqual(both_en.count("ALERT:"), 1)
+        for frame in (below_tok, tok_en, tok_zh, tok_compact, both_en, both_zh, both_compact):
+            self._assert_no_control_chars(frame)
+
+        # Invalid snapshot token values must not trigger token alert
+        for bad_tok in (True, False, -1, float("nan"), float("inf"), "bad", None):
+            with self.subTest(bad_tok=bad_tok):
+                state = watch_cli._evaluate_alert(
+                    _make_snapshot(tokens=bad_tok), None, 1
+                )
+                self.assertFalse(state["tokens_triggered"])
+                self.assertFalse(state["triggered"])
+                self.assertEqual(state["reasons"], [])
+
+        # Live TTY bell rings once on token crossing, stays silent when USD also crosses
+        snaps = [
+            (_make_snapshot(cost_usd=0.50, tokens=50_000), True),
+            (_make_snapshot(cost_usd=0.80, tokens=110_000), True),  # tokens triggers -> ring #1
+            (_make_snapshot(cost_usd=2.00, tokens=120_000), True),  # both active -> silent
+            ({"has_snapshot": False, "error": "timeout"}, False),   # transient err -> silent
+            (_make_snapshot(cost_usd=0.50, tokens=50_000), True),   # clears
+            (_make_snapshot(cost_usd=2.00, tokens=50_000), True),   # usd triggers -> ring #2
+        ]
+        poll_iter = iter(snaps)
+        quit_answers = iter([False, False, False, False, False, True])
+        stdout_buf = _NonTtyStringIO()
+        stdin_buf = _NonTtyStringIO()
+        with mock.patch.object(sys, "stdout", stdout_buf), \
+                mock.patch.object(sys, "stdin", stdin_buf), \
+                mock.patch.object(watch_cli, "_poll_snapshot", side_effect=lambda *a, **k: next(poll_iter)), \
+                mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                mock.patch.object(watch_cli, "_wait_or_quit_posix", side_effect=lambda *a, **k: next(quit_answers)), \
+                mock.patch.object(watch_cli, "_wait_or_quit_windows", side_effect=lambda *a, **k: next(quit_answers)):
+            code = watch_cli._run_live_tty(
+                port=8765,
+                interval=1.0,
+                lang="en",
+                demo=False,
+                alert_usd=Decimal("1.50"),
+                alert_tokens=100_000,
+                bell=True,
+                compact=True,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout_buf.getvalue().count("\a"), 2)
+
+        # --once --bell on demo (128,400 tokens, $1.62)
+        code_hit, out_hit, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--alert-tokens", "100k", "--bell"]
+        )
+        self.assertEqual(code_hit, 0)
+        self.assertEqual(out_hit.count("\a"), 1)
+
+        code_miss, out_miss, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--alert-tokens", "500k", "--bell"]
+        )
+        self.assertEqual(code_miss, 0)
+        self.assertEqual(out_miss.count("\a"), 0)
+
+        # --json forbids bell and reports alert_tokens, alert_tokens_triggered, alert_reasons
+        json_cases = [
+            (["--demo", "--once", "--json", "--bell", "--alert-usd", "5", "--alert-tokens", "500k"], False, False, []),
+            (["--demo", "--once", "--json", "--bell", "--alert-usd", "1", "--alert-tokens", "500k"], True, False, ["usd"]),
+            (["--demo", "--once", "--json", "--bell", "--alert-usd", "5", "--alert-tokens", "100k"], True, True, ["tokens"]),
+            (["--demo", "--once", "--json", "--bell", "--alert-usd", "1", "--alert-tokens", "100k"], True, True, ["usd", "tokens"]),
+        ]
+        for argv, exp_triggered, exp_tok_triggered, exp_reasons in json_cases:
+            with self.subTest(argv=argv):
+                code_j, out_j, err_j = _invoke_watch_non_tty(argv)
+                self.assertEqual(code_j, 0, f"stderr={err_j!r}")
+                self.assertNotIn("\a", out_j)
+                data = json.loads(out_j)
+                self.assertEqual(data["alert_triggered"], exp_triggered)
+                self.assertEqual(data["alert_tokens_triggered"], exp_tok_triggered)
+                self.assertEqual(data["alert_reasons"], exp_reasons)
+                self.assertIsInstance(data["alert_tokens"], int)
+                json.dumps(data, allow_nan=False)
+
+    def test_efficiency_hud_computation_and_guards(self) -> None:
+        # Direct cache_hit_rate valid boundaries
+        self.assertEqual(
+            watch_cli._compute_cache_hit_rate(_make_snapshot(cache_hit_rate=0.0)), 0.0
+        )
+        self.assertEqual(
+            watch_cli._compute_cache_hit_rate(_make_snapshot(cache_hit_rate=0.842)), 0.842
+        )
+        self.assertEqual(
+            watch_cli._compute_cache_hit_rate(_make_snapshot(cache_hit_rate=1.0)), 1.0
+        )
+        # Invalid direct cache_hit_rate must return None (even if token fields exist)
+        for bad_rate in (-0.01, 1.01, True, False, float("nan"), float("inf"), "0.842"):
+            with self.subTest(bad_rate=bad_rate):
+                snap = _make_snapshot(
+                    cache_hit_rate=bad_rate,
+                    input_tokens=100,
+                    cache_read_tokens=900,
+                    cache_write_tokens=0,
+                )
+                self.assertIsNone(watch_cli._compute_cache_hit_rate(snap))
+
+        # Derived from token breakdown
+        self.assertAlmostEqual(
+            watch_cli._compute_cache_hit_rate(
+                _make_snapshot(
+                    input_tokens=15800,
+                    cache_read_tokens=84200,
+                    cache_write_tokens=0,
+                )
+            ),
+            0.842,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            watch_cli._compute_cache_hit_rate(
+                _make_snapshot(input=1000, cache_read=4000, cache_write=0)
+            ),
+            0.8,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            watch_cli._compute_cache_hit_rate(
+                _make_snapshot(input_tokens=1000, cache_read_tokens=3000)
+            ),
+            0.75,
+            places=6,
+        )
+        # Explicit cache_hit_rate=None falls back cleanly to token breakdown
+        self.assertAlmostEqual(
+            watch_cli._compute_cache_hit_rate(
+                _make_snapshot(
+                    cache_hit_rate=None,
+                    input_tokens=15800,
+                    cache_read_tokens=84200,
+                    cache_write_tokens=0,
+                )
+            ),
+            0.842,
+            places=6,
+        )
+        # Missing/zero/invalid breakdown returns None
+        for bad_snap in (
+            _make_snapshot(),
+            _make_snapshot(input_tokens=0, cache_read_tokens=0, cache_write_tokens=0),
+            _make_snapshot(input_tokens=True, cache_read_tokens=500),
+            _make_snapshot(input_tokens=100, cache_read_tokens=500, cache_write_tokens=-1),
+            _make_snapshot(input_tokens=100, cache_read_tokens=float("nan")),
+            _make_snapshot(input_tokens=100, cache_read_tokens=10**400),
+            _make_snapshot(input_tokens=1e308, cache_read_tokens=1e308, cache_write_tokens=0),
+        ):
+            with self.subTest(bad_snap=bad_snap):
+                self.assertIsNone(watch_cli._compute_cache_hit_rate(bad_snap))
+
+        # effective_usd_per_1m valid and guarded cases
+        self.assertEqual(
+            watch_cli._compute_effective_usd_per_1m(
+                _make_snapshot(tokens=1_000_000, cost_usd=1.82, unpriced_share=0.0)
+            ),
+            1.82,
+        )
+        self.assertEqual(
+            watch_cli._compute_effective_usd_per_1m(
+                _make_snapshot(tokens=10_000, cost_usd=0.0, unpriced_share=0.0)
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            watch_cli._compute_effective_usd_per_1m(
+                _make_snapshot(tokens=1_000_000, cost_usd=0.005, unpriced_share=0.0)
+            ),
+            0.005,
+        )
+        missing_unpriced = _make_snapshot(tokens=10_000, cost_usd=1.0)
+        missing_unpriced.pop("unpriced_share", None)
+        for bad_eff in (
+            missing_unpriced,
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=None),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=-0.1),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=float("nan")),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=float("inf")),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=False),
+            _make_snapshot(tokens=0, cost_usd=0.0),
+            _make_snapshot(tokens=None, cost_usd=1.0),
+            _make_snapshot(tokens=True, cost_usd=1.0),
+            _make_snapshot(tokens=10_000, cost_usd=None),
+            _make_snapshot(tokens=10_000, cost_usd=True),
+            _make_snapshot(tokens=10_000, cost_usd=-0.5),
+            _make_snapshot(tokens=10_000, cost_usd=float("nan")),
+            _make_snapshot(tokens=10_000, cost_usd=float("inf")),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=0.25),
+            _make_snapshot(tokens=10_000, cost_usd=1.0, unpriced_share=True),
+            _make_snapshot(tokens=1, cost_usd=1e308, unpriced_share=0.0),
+        ):
+            with self.subTest(bad_eff=bad_eff):
+                self.assertIsNone(watch_cli._compute_effective_usd_per_1m(bad_eff))
+
+        # Render EN/ZH exact format and cp1252 safety
+        snap_both = _make_snapshot(
+            tokens=1_000_000,
+            cost_usd=1.82,
+            unpriced_share=0.0,
+            cache_hit_rate=0.842,
+        )
+        frame_en = watch_cli.render_frame(snap_both, None, width=80, lang="en")
+        frame_zh = watch_cli.render_frame(snap_both, None, width=80, lang="zh")
+        self.assertRegex(frame_en, r"Efficiency\s+: cache 84\.2% \u00b7 \$1\.82/1M")
+        self.assertRegex(frame_zh, r"效率\s+: 缓存 84\.2% \u00b7 \$1\.82/百万")
+        frame_en.encode("cp1252")
+        self._assert_no_control_chars(frame_en)
+        self._assert_no_control_chars(frame_zh)
+
+        # Partial rendering (cache only / price only) and full omission
+        snap_cache_only = _make_snapshot(tokens=0, cost_usd=None, cache_hit_rate=0.842)
+        en_cache = watch_cli.render_frame(snap_cache_only, None, width=80, lang="en")
+        self.assertIn("cache 84.2%", en_cache)
+        self.assertNotIn("/1M", en_cache)
+
+        snap_price_only = _make_snapshot(tokens=1_000_000, cost_usd=1.82, unpriced_share=0.0)
+        en_price = watch_cli.render_frame(snap_price_only, None, width=80, lang="en")
+        self.assertIn("$1.82/1M", en_price)
+        self.assertNotIn("cache ", en_price)
+
+        snap_none = _make_snapshot(tokens=0, cost_usd=None)
+        en_none = watch_cli.render_frame(snap_none, None, width=80, lang="en")
+        zh_none = watch_cli.render_frame(snap_none, None, width=80, lang="zh")
+        self.assertNotIn("Efficiency", en_none)
+        self.assertNotIn("效率", zh_none)
+
+    def test_compact_widths_56_40_20_and_cp1252_with_alerts_and_efficiency(self) -> None:
+        hourly = [0, 0, 100, 400, 1200, 3000, 8500, 14000, 22000, 31000, 19000, 5000] + [0] * 12
+        snap = _make_snapshot(
+            day="2026-12-26",
+            generated_at="2026-12-26T12:00:00+00:00",
+            tokens=1_000_000,
+            cost_usd=1.82,
+            month_cost_usd=60.0,
+            unpriced_share=0.0,
+            cache_hit_rate=0.842,
+            hourly_tokens=hourly,
+            budget=None,
+        )
+        cfg = {"monthly_usd": 100.0, "daily_usd": 5.0, "warn_percent": 80.0}
+        for width in (56, 40, 20):
+            with self.subTest(width=width):
+                frame_en = watch_cli.render_frame(
+                    snap,
+                    None,
+                    width=width,
+                    lang="en",
+                    budget_cfg=cfg,
+                    alert_usd=Decimal("1.00"),
+                    alert_tokens=500_000,
+                    compact=True,
+                )
+                frame_zh = watch_cli.render_frame(
+                    snap,
+                    None,
+                    width=width,
+                    lang="zh",
+                    budget_cfg=cfg,
+                    alert_usd=Decimal("1.00"),
+                    alert_tokens=500_000,
+                    compact=True,
+                )
+                for line in frame_en.splitlines():
+                    self.assertLessEqual(
+                        watch_cli._display_width(line),
+                        width,
+                        f"EN line exceeded {width}: {line!r}",
+                    )
+                for line in frame_zh.splitlines():
+                    self.assertLessEqual(
+                        watch_cli._display_width(line),
+                        width,
+                        f"ZH line exceeded {width}: {line!r}",
+                    )
+                frame_en.encode("ascii")
+                frame_en.encode("cp1252")
+                self._assert_no_control_chars(frame_en)
+                self._assert_no_control_chars(frame_zh)
+                self.assertIsNone(_NAN_INF_RE.search(frame_en))
+                self.assertIsNone(_NAN_INF_RE.search(frame_zh))
+
+    def test_demo_end_to_end_efficiency_and_json_contract(self) -> None:
+        code_en, out_en, err_en = _invoke_watch_non_tty(
+            ["--demo", "--once", "--lang", "en"]
+        )
+        code_zh, out_zh, err_zh = _invoke_watch_non_tty(
+            ["--demo", "--once", "--lang", "zh"]
+        )
+        code_json, out_json, err_json = _invoke_watch_non_tty(
+            ["--demo", "--once", "--json"]
+        )
+        self.assertEqual(code_en, 0, f"stderr={err_en!r}")
+        self.assertEqual(code_zh, 0, f"stderr={err_zh!r}")
+        self.assertEqual(code_json, 0, f"stderr={err_json!r}")
+
+        self.assertIn("Efficiency", out_en)
+        self.assertIn("cache ", out_en)
+        self.assertIn("/1M", out_en)
+        eff_line_en = next(l for l in out_en.splitlines() if l.startswith("Efficiency"))
+        eff_line_en.encode("cp1252")
+
+        # Full EN demo frame under strict cp1252 stdout falls back sparkline cleanly
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        stdout_cp1252 = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        stderr_cp1252 = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        stdin_buf = _NonTtyStringIO("")
+        with mock.patch.object(sys, "stdin", stdin_buf), \
+                mock.patch.object(sys, "stdout", stdout_cp1252), \
+                mock.patch.object(sys, "stderr", stderr_cp1252):
+            cp_code = watch_cli.run_cli(["watch", "--demo", "--once", "--lang", "en"])
+        stdout_cp1252.flush()
+        stderr_cp1252.flush()
+        self.assertEqual(cp_code, 0)
+        cp_decoded = raw_out.getvalue().decode("cp1252")
+        self.assertIn("Efficiency", cp_decoded)
+        self.assertIn("cache ", cp_decoded)
+        self.assertIn("/1M", cp_decoded)
+
+        self.assertIn("效率", out_zh)
+        self.assertIn("缓存 ", out_zh)
+        self.assertIn("/百万", out_zh)
+
+        self.assertNotIn("\a", out_json)
+        self.assertIsNone(_NAN_INF_RE.search(out_json))
+        payload = json.loads(out_json)
+        self.assertIsInstance(payload["cache_hit_rate"], float)
+        self.assertGreater(payload["cache_hit_rate"], 0.0)
+        self.assertLessEqual(payload["cache_hit_rate"], 1.0)
+        self.assertIsInstance(payload["effective_usd_per_1m"], float)
+        self.assertGreater(payload["effective_usd_per_1m"], 0.0)
+        self.assertIsNone(payload["alert_tokens"])
+        self.assertFalse(payload["alert_tokens_triggered"])
+        self.assertEqual(payload["alert_reasons"], [])
+        self.assertFalse(payload["alert_triggered"])
+        self.assertNotIn(os.path.expanduser("~"), out_json)
+        json.dumps(payload, allow_nan=False)
+
+        with _patch_fetch_line(mock.Mock(return_value=(None, "unavailable"))), \
+                mock.patch.object(budget_cli, "load_budget", return_value=None):
+            err_code, err_out, _ = _invoke_watch_non_tty(
+                ["--once", "--json", "--alert-tokens", "100k"]
+            )
+        self.assertEqual(err_code, 1)
+        err_data = json.loads(err_out)
+        self.assertIsNone(err_data["cache_hit_rate"])
+        self.assertIsNone(err_data["effective_usd_per_1m"])
+        self.assertEqual(err_data["alert_tokens"], 100_000)
+        self.assertFalse(err_data["alert_tokens_triggered"])
+        self.assertEqual(err_data["alert_reasons"], [])
+        self.assertFalse(err_data["alert_triggered"])
+
 
 if __name__ == "__main__":
     unittest.main()
