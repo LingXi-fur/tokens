@@ -2,6 +2,7 @@
 from tests import _hermetic  # noqa: F401
 
 import importlib
+import inspect
 import pkgutil
 import re
 import string
@@ -1230,6 +1231,292 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
             ".kpis.kpis-4",
         ):
             self.assertIn(token, print_block)
+
+    def test_write_report_signature_compatible(self):
+        sig = inspect.signature(report_html.write_report)
+        self.assertEqual(
+            ["mode", "rows", "focus_date", "focus_label", "all_sources", "lang", "discovery"],
+            list(sig.parameters.keys()),
+        )
+        self.assertEqual("zh", sig.parameters["lang"].default)
+        self.assertIsNone(sig.parameters["discovery"].default)
+
+    def test_pure_css_theme_toggle_structure_and_fallback_selectors(self):
+        rows = [
+            ("2026-07-01", {
+                "total": 125_000, "calls": 18, "cache_read": 30_000,
+                "by_model": [("claude-sonnet-4-5", 90_000), ("gpt-5-codex", 35_000)],
+                "by_source": [("claude", 90_000), ("codex", 35_000)],
+            }),
+            ("2026-07-02", {
+                "total": 375_000, "calls": 42, "cache_read": 150_000,
+                "by_model": [("claude-sonnet-4-5", 225_000), ("gpt-5-codex", 150_000)],
+                "by_source": [("claude", 225_000), ("codex", 150_000)],
+            }),
+        ]
+        for lang, expected_footer in (
+            ("zh", "亮/暗可切换"),
+            ("en", "Light/dark toggleable"),
+        ):
+            with self.subTest(lang=lang):
+                t = report_html.TEXT[lang]
+                _, doc = self._render(
+                    "week", rows, "2026-07-02", "Focus", ["claude", "codex"], lang=lang,
+                )
+                chk_pos = doc.find('id="tokens-theme-toggle"')
+                wrap_pos = doc.find('<main class="wrap">')
+                pill_pos = doc.find('for="tokens-theme-toggle"')
+                self.assertGreater(chk_pos, 0)
+                self.assertLess(chk_pos, wrap_pos)
+                self.assertGreater(pill_pos, wrap_pos)
+                self.assertIn(f'aria-label="{t["theme_toggle_aria"]}"', doc)
+                self.assertIn(f'>{t["theme_to_dark"]}<', doc)
+                self.assertIn(f'>{t["theme_to_light"]}<', doc)
+                self.assertIn('class="page-bg"', doc)
+                self.assertIn(expected_footer, doc)
+                self.assertNotIn("xmlns=", doc.lower())
+                for rule in (
+                    ":root:has(#tokens-theme-toggle:checked)",
+                    ".theme-toggle-input:checked ~ .wrap",
+                    ".theme-toggle-input:checked ~ .page-bg",
+                    ".theme-toggle-input:focus-visible ~ .wrap .theme-pill",
+                    "@media (prefers-color-scheme: dark)",
+                    "@media (prefers-reduced-motion:reduce)",
+                    "@media print",
+                    ".theme-toggle-input,.theme-pill,.page-bg{display:none!important}",
+                    ".bar:hover",
+                    ".slice:hover",
+                    ".chart:has(.bar:hover) .bar:not(:hover)",
+                    ".pie:has(.slice:hover) .slice:not(:hover)",
+                ):
+                    self.assertIn(rule, doc)
+
+    def test_svg_titles_and_xss_escaping_with_share_pct(self):
+        bar_svg = report_html._svg_bar_chart(
+            [("2026-07-01", 250), ("2026-07-02", 750)], "day",
+        )
+        self.assertEqual(
+            ["2026-07-01: 250 (25.0%)", "2026-07-02: 750 (75.0%)"],
+            re.findall(r'<rect class="bar"[^>]*><title>([^<]+)</title></rect>', bar_svg),
+        )
+        zero_svg = report_html._svg_bar_chart([("2026-07-01", 0)], "day")
+        self.assertEqual(
+            ["2026-07-01: 0 (0.0%)"],
+            re.findall(r'<rect class="bar"[^>]*><title>([^<]+)</title></rect>', zero_svg),
+        )
+        mixed_svg = report_html._svg_bar_chart(
+            [("a", 10 ** 400), ("b", 1.5), ("c", float("nan"))], "day",
+        )
+        self.assertNotRegex(mixed_svg, r"(?i)\b(nan|inf|infinity)\b")
+        self.assertEqual(3, len(re.findall(r"<title>", mixed_svg)))
+
+        one_pie = report_html._svg_pie([("solo-model", 1_234)])
+        self.assertEqual(
+            ["solo-model: 1,234 (100.0%)"],
+            re.findall(r'<circle class="slice"[^>]*><title>([^<]+)</title></circle>', one_pie),
+        )
+        multi_pie = report_html._svg_pie([("alpha", 1_000), ("beta", 3_000)])
+        self.assertEqual(
+            ["alpha: 1,000 (25.0%)", "beta: 3,000 (75.0%)"],
+            re.findall(r'<path class="slice"[^>]*><title>([^<]+)</title></path>', multi_pie),
+        )
+
+        payload = '<script>alert(1)</script>" onmouseover="x()'
+        for svg in (
+            report_html._svg_bar_chart([(payload, 42)], "day"),
+            report_html._svg_pie([(payload, 42)]),
+        ):
+            self.assertNotIn("<script>", svg.lower())
+            self.assertNotIn('onmouseover="x()"', svg)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&quot; onmouseover=&quot;x()", svg)
+
+    def test_legend_share_bars_clamped_and_safe_sum(self):
+        html_out = report_html._legend_html(
+            [
+                ("over", 500),
+                ("normal", 50),
+                ("neg", -10),
+                ("nan", float("nan")),
+                ("inf", float("inf")),
+            ],
+            100,
+            lambda s: s,
+            "No data",
+        )
+        widths = [
+            float(w)
+            for w in re.findall(r'class="share-fill" style="width:([0-9.]+)%;background-color:', html_out)
+        ]
+        self.assertEqual([100.0, 50.0, 0.0, 0.0, 0.0], widths)
+        for w in widths:
+            self.assertGreaterEqual(w, 0.0)
+            self.assertLessEqual(w, 100.0)
+
+        zero_out = report_html._legend_html([("m", 10)], 0, lambda s: s, "No data")
+        self.assertIn("width:0.0%;background-color:", zero_out)
+        self.assertEqual(
+            '<p class="hint">No data</p>',
+            report_html._legend_html([], 0, lambda s: s, "No data"),
+        )
+
+        # Mixed huge int and float in write_report does not overflow.
+        _, huge_doc = self._render(
+            "week",
+            [("2026-07-02", {
+                "total": 10 ** 400, "calls": 1,
+                "by_model": [("huge", 10 ** 400), ("tiny", 1.5)],
+                "by_source": [("claude", 10 ** 400), ("codex", 2.5)],
+            })],
+            "2026-07-02",
+            "This week",
+            ["claude", "codex"],
+            lang="en",
+        )
+        self.assertNotRegex(huge_doc, r"(?i)\b(nan|inf|infinity)\b")
+
+    @unittest.skipIf(sync_playwright is None, "Playwright not installed")
+    def test_pure_css_theme_toggle_mobile_overflow_and_print_clean(self):
+        rows = [
+            ("2026-07-01", {
+                "total": 125_000, "calls": 18, "cache_read": 30_000,
+                "by_model": [("claude-sonnet-4-5", 90_000), ("gpt-5-codex", 35_000)],
+                "by_source": [("claude", 90_000), ("codex", 35_000)],
+            }),
+            ("2026-07-02", {
+                "total": 375_000, "calls": 42, "cache_read": 150_000,
+                "by_model": [
+                    ("claude-sonnet-4-5", 225_000),
+                    ("gpt-5-codex", 112_500),
+                    ("gemini-2.5-pro-ultra-long-model-name-variant", 37_500),
+                ],
+                "by_source": [("claude", 225_000), ("codex", 112_500), ("gemini", 37_500)],
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as exc:  # pragma: no cover
+                self.skipTest(f"Chromium unavailable: {exc}")
+            try:
+                for lang in ("en", "zh"):
+                    with mock.patch.object(config, "OUT_DIR", tmp):
+                        report_path = Path(
+                            report_html.write_report(
+                                "week", rows, "2026-07-02",
+                                "This week" if lang == "en" else "本周",
+                                ["claude", "codex", "gemini"], lang=lang,
+                            )
+                        )
+                    url = report_path.as_uri()
+                    for color_scheme in ("light", "dark"):
+                        with self.subTest(lang=lang, os_scheme=color_scheme):
+                            ctx = browser.new_context(
+                                viewport={"width": 1280, "height": 900},
+                                color_scheme=color_scheme,
+                            )
+                            page = ctx.new_page()
+                            console_errors = []
+                            page_errors = []
+                            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                            page.on("pageerror", lambda e: page_errors.append(str(e)))
+                            page.goto(url, wait_until="load")
+
+                            def snapshot():
+                                return page.evaluate(
+                                    """() => {
+                                        const csBody = getComputedStyle(document.body);
+                                        const csCard = getComputedStyle(document.querySelector('.card'));
+                                        const optDark = getComputedStyle(document.querySelector('.theme-opt-dark')).display;
+                                        const optLight = getComputedStyle(document.querySelector('.theme-opt-light')).display;
+                                        const pillDisp = getComputedStyle(document.querySelector('.theme-pill')).display;
+                                        return {
+                                            bg: csBody.backgroundColor,
+                                            color: csBody.color,
+                                            cardBlur: csCard.backdropFilter || csCard.webkitBackdropFilter,
+                                            optDark,
+                                            optLight,
+                                            pillDisp,
+                                            checked: document.getElementById('tokens-theme-toggle').checked,
+                                            overflow: document.documentElement.scrollWidth > window.innerWidth,
+                                        };
+                                    }"""
+                                )
+
+                            initial = snapshot()
+                            self.assertFalse(initial["checked"])
+                            self.assertFalse(initial["overflow"])
+                            self.assertNotEqual("none", initial["pillDisp"])
+                            if color_scheme == "light":
+                                self.assertEqual("rgb(237, 241, 247)", initial["bg"])
+                                self.assertEqual("flex", initial["optDark"])
+                                self.assertEqual("none", initial["optLight"])
+                            else:
+                                self.assertEqual("rgb(9, 11, 16)", initial["bg"])
+                                self.assertEqual("none", initial["optDark"])
+                                self.assertEqual("flex", initial["optLight"])
+
+                            page.click(".theme-pill")
+                            self.assertNotEqual(
+                                "#edf1f7" if color_scheme == "light" else "#090b10",
+                                page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()"),
+                            )
+                            page.wait_for_timeout(360)
+                            toggled = snapshot()
+                            self.assertTrue(toggled["checked"])
+                            self.assertFalse(toggled["overflow"])
+                            if color_scheme == "light":
+                                self.assertEqual("rgb(9, 11, 16)", toggled["bg"])
+                                self.assertEqual("flex", toggled["optLight"])
+                                self.assertEqual("none", toggled["optDark"])
+                            else:
+                                self.assertEqual("rgb(237, 241, 247)", toggled["bg"])
+                                self.assertEqual("flex", toggled["optDark"])
+                                self.assertEqual("none", toggled["optLight"])
+
+                            # 390px mobile viewport: zero horizontal overflow and bounded share bars
+                            page.set_viewport_size({"width": 390, "height": 844})
+                            mobile_checked = page.evaluate(
+                                """() => ({
+                                    scrollW: document.documentElement.scrollWidth,
+                                    innerW: window.innerWidth,
+                                    badBars: Array.from(document.querySelectorAll('.share-fill')).filter(el => {
+                                        const tr = el.parentElement.getBoundingClientRect();
+                                        const fr = el.getBoundingClientRect();
+                                        return fr.right > tr.right + 0.5 || fr.width < -0.5;
+                                    }).length,
+                                })"""
+                            )
+                            self.assertLessEqual(mobile_checked["scrollW"], mobile_checked["innerW"])
+                            self.assertEqual(0, mobile_checked["badBars"])
+
+                            page.click(".theme-pill")
+                            mobile_unchecked = page.evaluate(
+                                "() => ({scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth})"
+                            )
+                            self.assertLessEqual(mobile_unchecked["scrollW"], mobile_unchecked["innerW"])
+
+                            # Print media while dark toggle is active
+                            if not page.evaluate("() => document.getElementById('tokens-theme-toggle').checked"):
+                                page.click(".theme-pill")
+                            page.emulate_media(media="print")
+                            printed = snapshot()
+                            self.assertEqual("none", printed["pillDisp"])
+                            self.assertEqual("rgb(255, 255, 255)", printed["bg"])
+                            self.assertEqual("rgb(17, 24, 39)", printed["color"])
+                            self.assertEqual("none", printed["cardBlur"])
+
+                            # Reduced motion disables transitions
+                            page.emulate_media(media="screen", reduced_motion="reduce")
+                            dur = page.evaluate(
+                                "() => getComputedStyle(document.querySelector('.theme-pill')).transitionDuration"
+                            )
+                            self.assertEqual("0s", dur)
+
+                            self.assertEqual([], console_errors)
+                            self.assertEqual([], page_errors)
+                            ctx.close()
+            finally:
+                browser.close()
 
 
 if __name__ == "__main__":

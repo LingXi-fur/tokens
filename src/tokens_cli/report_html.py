@@ -1,6 +1,6 @@
 """生成独立 HTML 报告：日=日历热力图样式，周/月=内联 SVG 柱状图 + 饼图 + 明细表。
 
-无 CDN/JS 依赖，双击即开。亮/暗双色自动跟随系统（prefers-color-scheme）。
+无 CDN/JS 依赖，双击即开。亮/暗双色随系统并支持纯 CSS 液态玻璃胶囊手动切换。
 """
 from __future__ import annotations
 
@@ -36,7 +36,10 @@ TEXT = {
         "details": "明细",
         "total": "总 token",
         "calls": "调用",
-        "footer": "by <b>tokens</b> · 数据来自 {paths} · 亮/暗随系统",
+        "theme_toggle_aria": "切换浅色/暗色主题",
+        "theme_to_dark": "暗色",
+        "theme_to_light": "浅色",
+        "footer": "by <b>tokens</b> · 数据来自 {paths} · 亮/暗可切换",
         "units": (("亿", 1_0000_0000), ("万", 1_0000)),
     },
     "en": {
@@ -58,7 +61,10 @@ TEXT = {
         "details": "Details",
         "total": "Total tokens",
         "calls": "Calls",
-        "footer": "by <b>tokens</b> · Data from {paths} · Light/dark follows system",
+        "theme_toggle_aria": "Toggle light/dark theme",
+        "theme_to_dark": "Dark",
+        "theme_to_light": "Light",
+        "footer": "by <b>tokens</b> · Data from {paths} · Light/dark toggleable",
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
 }
@@ -159,6 +165,18 @@ def _safe_ratio(num, den):
     if not math.isfinite(ratio):
         return 0.0
     return max(0.0, min(1.0, ratio))
+
+
+def _safe_sum(values):
+    """Sum already-sanitized non-negative ints/floats without int-to-float overflow."""
+    total = 0
+    for val in values:
+        v = _safe_value(val)
+        try:
+            total = total + v
+        except OverflowError:
+            total = int(total) + int(v)
+    return total
 
 
 def _extract_cache_read_share(summary):
@@ -340,13 +358,16 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         f'x2="{w - pad_r}" y2="{pad_t + plot_h:.1f}" />'
     )
 
+    total_bars = _safe_sum(v for _, v in bars)
     for i, ((label, v), lab) in enumerate(zip(bars, formatted_labels)):
         x = pad_l + step * i + (step - bw) / 2
         bh = _safe_ratio(v, vmax) * plot_h
         y = pad_t + plot_h - bh
+        bar_frac = _safe_ratio(v, total_bars)
         parts.append(
             f'<rect class="bar" x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" '
-            f'height="{bh:.1f}" rx="4"><title>{_esc(label)}: {_fmt(v)}</title></rect>'
+            f'height="{bh:.1f}" rx="4">'
+            f'<title>{_esc(label)}: {_fmt(v)} ({_pct(bar_frac)})</title></rect>'
         )
         lx = pad_l + step * i + step / 2
         if ang == 0:
@@ -379,7 +400,7 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
     hole_r = r * 0.58
 
     clean = [(str(label), _safe_value(v)) for label, v in (slices or ())]
-    total = sum(v for _, v in clean)
+    total = _safe_sum(v for _, v in clean)
     if total <= 0:
         return (
             f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" aria-label="0 TOKENS">'
@@ -402,10 +423,11 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
         a0 = angle
         a1 = angle + frac * 2 * math.pi
         color = SERIES[i % len(SERIES)]
+        tip = f"{_esc(label)}: {_fmt(v)} ({_pct(frac)})"
         if frac >= 0.999:
             parts.append(
                 f'<circle class="slice" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" '
-                f'fill="{color}"><title>{_esc(label)} {_pct(frac)}</title></circle>'
+                f'fill="{color}"><title>{tip}</title></circle>'
             )
         else:
             large = 1 if frac > 0.5 else 0
@@ -419,7 +441,7 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
             )
             parts.append(
                 f'<path class="slice" d="{d}" fill="{color}">'
-                f'<title>{_esc(label)} {_pct(frac)}</title></path>'
+                f'<title>{tip}</title></path>'
             )
         angle = a1
     parts.append(f'<circle class="pie-hole" cx="{cx:.1f}" cy="{cy:.1f}" r="{hole_r:.1f}" />')
@@ -437,19 +459,19 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
 
 # ---------- 组装 ----------
 
-_STYLE = """
-:root{
-  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Hiragino Sans GB","Helvetica Neue",system-ui,sans-serif;
+_LIGHT_VARS = """
   --bg:#edf1f7;
-  --bg-glow-a:rgba(47,111,237,.10);
-  --bg-glow-b:rgba(43,159,130,.08);
-  --bg-glow-c:rgba(117,100,223,.06);
+  --bg-glow-a:rgba(47,111,237,.11);
+  --bg-glow-b:rgba(43,159,130,.085);
+  --bg-glow-c:rgba(117,100,223,.065);
   --glass:rgba(255,255,255,.72);
   --glass-strong:rgba(255,255,255,.84);
+  --glass-pill:rgba(255,255,255,.70);
   --glass-tile:rgba(255,255,255,.58);
-  --glass-border:rgba(255,255,255,.78);
+  --glass-border:rgba(255,255,255,.80);
+  --pill-sheen:rgba(255,255,255,.55);
   --edge-line:rgba(29,29,31,.08);
-  --edge-strong:rgba(29,29,31,.14);
+  --edge-strong:rgba(29,29,31,.16);
   --panel-solid:#fafbfd;
   --ink:#1d1d1f;
   --dim:#515661;
@@ -461,75 +483,182 @@ _STYLE = """
   --peak-border:rgba(0,95,196,.18);
   --bar-top:#4c89f5;
   --bar-bot:#1f5fd1;
-  --hover-bg:rgba(29,29,31,.035);
-  --track:rgba(29,29,31,.08);
+  --hover-bg:rgba(29,29,31,.04);
+  --track:rgba(29,29,31,.085);
+  --track-shadow:inset 0 1px 2px rgba(15,23,42,.08);
   --shadow-card:inset 0 1px 0 rgba(255,255,255,.92),0 1px 2px rgba(15,23,42,.04),0 12px 32px rgba(15,23,42,.06);
   --shadow-kpi:inset 0 1px 0 rgba(255,255,255,.95),0 1px 2px rgba(15,23,42,.03),0 6px 20px rgba(15,23,42,.05);
+  --shadow-pill:inset 0 1px 0 rgba(255,255,255,.96),inset 0 -1px 0 rgba(255,255,255,.32),0 1px 2px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.07);
   --l0:rgba(29,29,31,.065);
   --l1:#d5e4ff; --l1-ink:#14366b;
   --l2:#3a7ae0; --l2-ink:#ffffff;
   --l3:#1d5bc6; --l3-ink:#ffffff;
   --l4:#0e419c; --l4-ink:#ffffff;
   --hm-num:#555c68;
-  --radius-card:22px;
-  --radius-kpi:18px;
   color-scheme:light;
-}
-@media (prefers-color-scheme: dark){
-  :root{
-    --bg:#090b10;
-    --bg-glow-a:rgba(66,133,244,.16);
-    --bg-glow-b:rgba(43,159,130,.10);
-    --bg-glow-c:rgba(117,100,223,.10);
-    --glass:rgba(26,29,38,.66);
-    --glass-strong:rgba(32,36,46,.76);
-    --glass-tile:rgba(255,255,255,.045);
-    --glass-border:rgba(255,255,255,.10);
-    --edge-line:rgba(255,255,255,.08);
-    --edge-strong:rgba(255,255,255,.16);
-    --panel-solid:#171a22;
-    --ink:#f5f5f7;
-    --dim:#a6abb6;
-    --faint:#8c929f;
-    --accent:#6ea8ff;
-    --accent-2:#5b96f5;
-    --cache-dot:#4cc9a6;
-    --peak-bg:rgba(110,168,255,.12);
-    --peak-border:rgba(110,168,255,.26);
-    --bar-top:#7db3ff;
-    --bar-bot:#3b74d6;
-    --hover-bg:rgba(255,255,255,.05);
-    --track:rgba(255,255,255,.10);
-    --shadow-card:inset 0 1px 0 rgba(255,255,255,.10),0 1px 2px rgba(0,0,0,.32),0 16px 40px rgba(0,0,0,.42);
-    --shadow-kpi:inset 0 1px 0 rgba(255,255,255,.11),0 1px 2px rgba(0,0,0,.28),0 8px 24px rgba(0,0,0,.36);
-    --l0:rgba(255,255,255,.065);
-    --l1:#1e3557; --l1-ink:#c9e0ff;
-    --l2:#2a5596; --l2-ink:#f2f7ff;
-    --l3:#356ec9; --l3-ink:#ffffff;
-    --l4:#69a3ff; --l4-ink:#071326;
-    --hm-num:#939aa8;
-    color-scheme:dark;
-  }
-}
+"""
+
+_DARK_VARS = """
+  --bg:#090b10;
+  --bg-glow-a:rgba(66,133,244,.16);
+  --bg-glow-b:rgba(43,159,130,.10);
+  --bg-glow-c:rgba(117,100,223,.10);
+  --glass:rgba(26,29,38,.66);
+  --glass-strong:rgba(32,36,46,.76);
+  --glass-pill:rgba(38,43,56,.64);
+  --glass-tile:rgba(255,255,255,.045);
+  --glass-border:rgba(255,255,255,.12);
+  --pill-sheen:rgba(255,255,255,.10);
+  --edge-line:rgba(255,255,255,.08);
+  --edge-strong:rgba(255,255,255,.20);
+  --panel-solid:#171a22;
+  --ink:#f5f5f7;
+  --dim:#a6abb6;
+  --faint:#8c929f;
+  --accent:#6ea8ff;
+  --accent-2:#5b96f5;
+  --cache-dot:#4cc9a6;
+  --peak-bg:rgba(110,168,255,.12);
+  --peak-border:rgba(110,168,255,.26);
+  --bar-top:#7db3ff;
+  --bar-bot:#3b74d6;
+  --hover-bg:rgba(255,255,255,.055);
+  --track:rgba(255,255,255,.11);
+  --track-shadow:inset 0 1px 2px rgba(0,0,0,.38);
+  --shadow-card:inset 0 1px 0 rgba(255,255,255,.10),0 1px 2px rgba(0,0,0,.32),0 16px 40px rgba(0,0,0,.42);
+  --shadow-kpi:inset 0 1px 0 rgba(255,255,255,.11),0 1px 2px rgba(0,0,0,.28),0 8px 24px rgba(0,0,0,.36);
+  --shadow-pill:inset 0 1px 0 rgba(255,255,255,.18),inset 0 -1px 0 rgba(255,255,255,.04),0 1px 2px rgba(0,0,0,.34),0 8px 22px rgba(0,0,0,.38);
+  --l0:rgba(255,255,255,.065);
+  --l1:#1e3557; --l1-ink:#c9e0ff;
+  --l2:#2a5596; --l2-ink:#f2f7ff;
+  --l3:#356ec9; --l3-ink:#ffffff;
+  --l4:#69a3ff; --l4-ink:#071326;
+  --hm-num:#939aa8;
+  color-scheme:dark;
+"""
+
+_STYLE = (
+    ":root{\n"
+    '  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Hiragino Sans GB","Helvetica Neue",system-ui,sans-serif;\n'
+    "  --radius-card:22px;\n"
+    "  --radius-kpi:18px;\n"
+    + _LIGHT_VARS
+    + "}\n"
+    ".theme-opt-dark{display:inline-flex}\n"
+    ".theme-opt-light{display:none}\n"
+    ":root:has(#tokens-theme-toggle:checked),\n"
+    ".theme-toggle-input:checked ~ .wrap,\n"
+    ".theme-toggle-input:checked ~ .page-bg{\n"
+    + _DARK_VARS
+    + "}\n"
+    ".theme-toggle-input:checked ~ .wrap .theme-opt-dark{display:none}\n"
+    ".theme-toggle-input:checked ~ .wrap .theme-opt-light{display:inline-flex}\n"
+    "@media (prefers-color-scheme: dark){\n"
+    "  :root{\n"
+    + _DARK_VARS
+    + "  }\n"
+    "  .theme-opt-dark{display:none}\n"
+    "  .theme-opt-light{display:inline-flex}\n"
+    "  :root:has(#tokens-theme-toggle:checked),\n"
+    "  .theme-toggle-input:checked ~ .wrap,\n"
+    "  .theme-toggle-input:checked ~ .page-bg{\n"
+    + _LIGHT_VARS
+    + "  }\n"
+    "  .theme-toggle-input:checked ~ .wrap .theme-opt-dark{display:inline-flex}\n"
+    "  .theme-toggle-input:checked ~ .wrap .theme-opt-light{display:none}\n"
+    "}\n"
+    + """
 *,*::before,*::after{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{
   margin:0;
   min-height:100vh;
-  background:
-    radial-gradient(900px 520px at 14% -8%,var(--bg-glow-a),transparent 62%),
-    radial-gradient(760px 460px at 88% 2%,var(--bg-glow-b),transparent 58%),
-    radial-gradient(820px 520px at 56% 108%,var(--bg-glow-c),transparent 64%),
-    var(--bg);
-  background-attachment:fixed;
+  background:var(--bg);
   color:var(--ink);
   font:14px/1.55 var(--font);
   padding:32px 20px 60px;
   -webkit-font-smoothing:antialiased;
   -moz-osx-font-smoothing:grayscale;
+  transition:background-color .28s ease,color .24s ease;
 }
-.wrap{max-width:1060px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
-.hero{padding:6px 4px 4px}
+.page-bg{
+  position:fixed;
+  inset:0;
+  z-index:-1;
+  pointer-events:none;
+  background:
+    radial-gradient(900px 520px at 14% -8%,var(--bg-glow-a),transparent 62%),
+    radial-gradient(760px 460px at 88% 2%,var(--bg-glow-b),transparent 58%),
+    radial-gradient(820px 520px at 56% 108%,var(--bg-glow-c),transparent 64%),
+    var(--bg);
+  transition:background-color .28s ease;
+}
+.theme-toggle-input{
+  position:fixed;
+  width:1px;
+  height:1px;
+  padding:0;
+  margin:-1px;
+  overflow:hidden;
+  clip:rect(0,0,0,0);
+  clip-path:inset(50%);
+  white-space:nowrap;
+  border:0;
+  opacity:0;
+}
+.wrap{
+  max-width:1060px;
+  margin:0 auto;
+  display:flex;
+  flex-direction:column;
+  gap:16px;
+  color:var(--ink);
+  transition:color .24s ease;
+}
+.hero{
+  padding:6px 4px 4px;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px 16px;
+}
+.hero-copy{min-width:0;flex:1 1 auto}
+.theme-pill{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  flex:0 0 auto;
+  align-self:flex-start;
+  margin-top:2px;
+  padding:7px 13px;
+  border-radius:999px;
+  font-size:12px;
+  font-weight:600;
+  letter-spacing:.01em;
+  line-height:1;
+  color:var(--ink);
+  background-color:var(--glass-pill);
+  background-image:linear-gradient(180deg,var(--pill-sheen),transparent 62%);
+  border:1px solid var(--edge-line);
+  box-shadow:var(--shadow-pill);
+  cursor:pointer;
+  user-select:none;
+  -webkit-user-select:none;
+  white-space:nowrap;
+  transition:background-color .24s ease,border-color .2s ease,color .24s ease,box-shadow .24s ease,transform .16s ease;
+}
+.theme-pill:hover{
+  background-color:var(--glass-strong);
+  border-color:var(--edge-strong);
+  transform:translateY(-1px);
+}
+.theme-pill:active{transform:scale(.97)}
+.theme-toggle-input:focus-visible ~ .wrap .theme-pill{
+  outline:2px solid var(--accent);
+  outline-offset:2px;
+}
+.theme-opt{align-items:center;gap:6px}
+.theme-icon{width:14px;height:14px;flex:0 0 auto;display:block}
 h1{
   font-size:clamp(22px,3.2vw,28px);
   line-height:1.2;
@@ -556,11 +685,12 @@ h1{
   min-width:0;
   position:relative;
   overflow:hidden;
+  transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
 }
 @supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .kpi,.card{
-    -webkit-backdrop-filter:blur(22px) saturate(165%);
-    backdrop-filter:blur(22px) saturate(165%);
+  .kpi,.card,.theme-pill{
+    -webkit-backdrop-filter:blur(22px) saturate(170%);
+    backdrop-filter:blur(22px) saturate(170%);
     border-color:var(--glass-border);
   }
 }
@@ -608,6 +738,7 @@ h1{
   padding:20px 22px;
   box-shadow:var(--shadow-card);
   min-width:0;
+  transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
 }
 .card h2{
   font-size:12px;
@@ -657,16 +788,34 @@ h1{
 .axis{stroke:var(--edge-strong);stroke-width:1}
 .bar-stop-top{stop-color:var(--bar-top)}
 .bar-stop-bot{stop-color:var(--bar-bot)}
-.bar{fill:url(#bar-fill-grad)}
+.bar{
+  fill:url(#bar-fill-grad);
+  transition:filter .18s ease,opacity .18s ease;
+}
+.bar:hover{filter:brightness(1.12);opacity:.96}
 .tick{fill:var(--faint);font-size:10.5px;font-variant-numeric:tabular-nums}
 .xlabel{fill:var(--dim);font-size:10.5px;font-variant-numeric:tabular-nums}
-.slice{stroke:var(--panel-solid);stroke-width:2;stroke-linejoin:round}
+.slice{
+  stroke:var(--panel-solid);
+  stroke-width:2;
+  stroke-linejoin:round;
+  transition:filter .18s ease,opacity .18s ease,stroke .24s ease;
+}
+.slice:hover{filter:brightness(1.10);opacity:.95}
+.chart:has(.bar:hover) .bar:not(:hover),
+.pie:has(.slice:hover) .slice:not(:hover){opacity:.72}
 .pie-empty{fill:none;stroke:var(--track);stroke-width:26}
-.pie-hole{fill:var(--panel-solid)}
+.pie-hole{fill:var(--panel-solid);transition:fill .24s ease}
 .pie-center{fill:var(--ink);font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
 .pie-sub{fill:var(--dim);font-size:10px;font-weight:600;letter-spacing:.08em}
-.legend{list-style:none;padding:0;margin:16px 0 0;display:grid;grid-template-columns:1fr;gap:10px}
-.legend li{min-width:0}
+.legend{list-style:none;padding:0;margin:16px 0 0;display:grid;grid-template-columns:1fr;gap:4px}
+.legend li{
+  min-width:0;
+  padding:5px 8px;
+  border-radius:10px;
+  transition:background-color .18s ease;
+}
+.legend li:hover{background:var(--hover-bg)}
 .leg-row{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink);min-width:0}
 .leg-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .leg-row em{
@@ -680,13 +829,25 @@ h1{
 }
 .dot{display:inline-block;width:9px;height:9px;border-radius:3px;flex:0 0 auto}
 .share-track{
-  height:4px;
+  width:100%;
+  max-width:100%;
+  height:6px;
   border-radius:999px;
   background:var(--track);
+  box-shadow:var(--track-shadow);
   overflow:hidden;
-  margin-top:5px;
+  margin-top:6px;
 }
-.share-fill{display:block;height:100%;border-radius:999px}
+.share-fill{
+  display:block;
+  height:100%;
+  max-width:100%;
+  border-radius:999px;
+  background-image:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,0) 70%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.38);
+  transition:width .3s ease,filter .18s ease;
+}
+.legend li:hover .share-fill{filter:brightness(1.08)}
 .hm-wrap{display:flex;flex-direction:column;gap:20px}
 .hm-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
 .hm-month{font-size:13.5px;font-weight:700}
@@ -734,10 +895,13 @@ a{color:var(--accent)}
 @media (max-width:640px){
   body{padding:20px 14px 44px}
   .wrap{gap:12px}
+  .hero{flex-wrap:wrap;gap:10px 12px}
+  .theme-pill{padding:6px 11px;font-size:11.5px}
   .kpis,.kpis.kpis-4{grid-template-columns:1fr;gap:10px}
   .kpi{padding:14px 16px}
   .kpi .v{margin-top:6px}
   .card{padding:16px 16px;border-radius:18px}
+  .legend li{padding:5px 4px}
   th,td{padding:8px 10px}
 }
 @media (prefers-reduced-motion:reduce){
@@ -745,7 +909,10 @@ a{color:var(--accent)}
 }
 @page{margin:14mm}
 @media print{
-  :root{
+  :root,
+  :root:has(#tokens-theme-toggle:checked),
+  .theme-toggle-input:checked ~ .wrap,
+  .theme-toggle-input:checked ~ .page-bg{
     --bg:#fff;
     --panel-solid:#fff;
     --ink:#111827;
@@ -762,6 +929,7 @@ a{color:var(--accent)}
     --edge-strong:#9ca3af;
     --hover-bg:#f3f4f6;
     --track:#e5e7eb;
+    --track-shadow:none;
     --l0:#f3f4f6;
     --l1:#d5e4ff; --l1-ink:#14366b;
     --l2:#3a7ae0; --l2-ink:#fff;
@@ -770,16 +938,18 @@ a{color:var(--accent)}
     --hm-num:#374151;
     color-scheme:light;
   }
+  .theme-toggle-input,.theme-pill,.page-bg{display:none!important}
+  body,.wrap,.card,.kpi,.bar,.slice,.pie-hole,.share-fill{transition:none!important}
   body{
-    background:#fff;
-    background-image:none;
-    color:#111827;
+    background:#fff!important;
+    background-image:none!important;
+    color:#111827!important;
     padding:0;
     min-height:0;
     -webkit-print-color-adjust:exact;
     print-color-adjust:exact;
   }
-  .wrap{max-width:none;gap:12px}
+  .wrap{max-width:none;gap:12px;color:#111827!important}
   .hero{padding:0 0 2px}
   .kpis{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .kpis.kpis-4{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -796,6 +966,8 @@ a{color:var(--accent)}
     page-break-inside:avoid;
   }
   .peak-pill{break-inside:avoid;page-break-inside:avoid}
+  .share-track,.share-fill{box-shadow:none}
+  .share-fill{background-image:none}
   .table-scroll{overflow:visible;margin:0;padding:0}
   table{min-width:0;width:100%;font-size:11.5px}
   thead{display:table-header-group}
@@ -806,6 +978,26 @@ a{color:var(--accent)}
   footer{color:#4b5563;padding-top:4px}
 }
 """
+)
+
+
+_MOON_SVG = (
+    '<svg class="theme-icon" viewBox="0 0 16 16" width="14" height="14" '
+    'fill="none" stroke="currentColor" stroke-width="1.5" '
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M13.2 10.1A5.5 5.5 0 0 1 5.9 2.8a5.5 5.5 0 1 0 7.3 7.3Z"/>'
+    '</svg>'
+)
+
+_SUN_SVG = (
+    '<svg class="theme-icon" viewBox="0 0 16 16" width="14" height="14" '
+    'fill="none" stroke="currentColor" stroke-width="1.5" '
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<circle cx="8" cy="8" r="2.8"/>'
+    '<path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5'
+    'M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/>'
+    '</svg>'
+)
 
 
 def _legend_html(slices, total_value, label_fn, no_data):
@@ -816,6 +1008,7 @@ def _legend_html(slices, total_value, label_fn, no_data):
         col = SERIES[i % len(SERIES)]
         val = _safe_value(value)
         frac = _safe_ratio(val, total_value)
+        pct_width = max(0.0, min(100.0, frac * 100.0))
         items.append(
             f'<li>'
             f'<div class="leg-row">'
@@ -824,7 +1017,7 @@ def _legend_html(slices, total_value, label_fn, no_data):
             f'<em>{_fmt(val)} · {_pct(frac)}</em>'
             f'</div>'
             f'<div class="share-track" aria-hidden="true">'
-            f'<span class="share-fill" style="width:{frac * 100:.1f}%;background:{col}"></span>'
+            f'<span class="share-fill" style="width:{pct_width:.1f}%;background-color:{col}"></span>'
             f'</div>'
             f'</li>'
         )
@@ -876,8 +1069,8 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
         kpis_cls = ""
     model_slices = focus["by_model"][:8]
     src_slices = focus["by_source"]
-    model_total = sum(v for _, v in model_slices)
-    src_total = sum(v for _, v in src_slices)
+    model_total = _safe_sum(v for _, v in model_slices)
+    src_total = _safe_sum(v for _, v in src_slices)
 
     cols = report_term._top_model_columns(clean_rows)
     col_name = {m: config.pretty_model(m) for m in cols}
@@ -920,16 +1113,29 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     footer = t["footer"].format(paths=_esc(_footer_paths(safe_sources)))
     period_col = (pt + t["period_col"] if t is TEXT["zh"] else t["period_col"])
 
+    theme_aria = _esc(t["theme_toggle_aria"])
+    theme_pill = (
+        f'<label for="tokens-theme-toggle" class="theme-pill" title="{theme_aria}">'
+        f'<span class="theme-opt theme-opt-dark">{_MOON_SVG}<span>{_esc(t["theme_to_dark"])}</span></span>'
+        f'<span class="theme-opt theme-opt-light">{_SUN_SVG}<span>{_esc(t["theme_to_light"])}</span></span>'
+        f'</label>'
+    )
+
     html_doc = f"""<!doctype html>
 <html lang={_esc(t['html_lang'])}><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{_CSP}">
 <meta name="color-scheme" content="light dark">
 <title>{_esc(title)}</title>
 <style>{_STYLE}</style></head><body>
+<input type="checkbox" id="tokens-theme-toggle" class="theme-toggle-input" aria-label="{theme_aria}">
+<div class="page-bg" aria-hidden="true"></div>
 <main class="wrap">
 <header class="hero">
+<div class="hero-copy">
 <h1>{_esc(title)}</h1>
 <div class="sub">{_esc(sub)}</div>
+</div>
+{theme_pill}
 </header>
 
 <section class="kpis{kpis_cls}">
