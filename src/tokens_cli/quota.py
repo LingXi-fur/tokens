@@ -24,16 +24,28 @@ import json
 import math
 import os
 import re
-import shutil
-import sqlite3
-import statistics
-import subprocess
-import tempfile
 import time
 from datetime import datetime, timezone
-from urllib.parse import quote
 
-from . import config, quota_official, readers, codex_usage, line as line_module, sources as source_registry
+from . import config, quota_official, sources as source_registry
+
+
+def __getattr__(name):
+    if name == "shutil":
+        import shutil as _mod
+    elif name == "subprocess":
+        import subprocess as _mod
+    elif name == "readers":
+        from . import readers as _mod
+    elif name == "codex_usage":
+        from . import readers as _readers  # avoid circular import order in readers/codex_usage
+        from . import codex_usage as _mod
+    elif name == "line_module":
+        from . import line as _mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = _mod
+    return _mod
 
 DEFAULT_SOURCES = tuple(source.name for source in source_registry.SOURCES
                         if source.quota_supported)
@@ -122,6 +134,7 @@ def _cli_disabled():
 def _atomic_write_json(path, payload, prefix=".quota-"):
     temporary = None
     try:
+        import tempfile
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=prefix, dir=os.path.dirname(path))
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -232,6 +245,8 @@ def _scan_codex_file(path):
 
 
 def _connect_sqlite_ro(path):
+    import sqlite3
+    from urllib.parse import quote
     uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
     try:
         return sqlite3.connect(uri, uri=True, timeout=2)
@@ -260,6 +275,7 @@ def _scan_opencode_db(path):
     """Read structured 429 / limit-hit events from OpenCode SQLite (read-only)."""
     if not path or not os.path.isfile(path):
         return []
+    import sqlite3
     events = []
     con = None
     try:
@@ -324,7 +340,8 @@ def _scan_opencode_db(path):
 
 def load_claude_official_cache(cache_dir=None):
     """Load official Claude rate_limits cached by ``tokens line --stdin-session``."""
-    path = line_module.claude_quota_cache_path(cache_dir=cache_dir or config.CACHE_DIR)
+    line_mod = globals().get("line_module") or __getattr__("line_module")
+    path = line_mod.claude_quota_cache_path(cache_dir=cache_dir or config.CACHE_DIR)
     return quota_official.load_claude_official_cache(path)
 
 
@@ -593,7 +610,8 @@ def collect_antigravity_quota(now, use_cache=True, save_cache=True):
         cached = _load_antigravity_cache(now)
         if cached is not None:
             return cached
-    agy_path = shutil.which("agy")
+    shutil_mod = globals().get("shutil") or __getattr__("shutil")
+    agy_path = shutil_mod.which("agy")
     if not agy_path:
         return {
             "kind": "none",
@@ -603,17 +621,18 @@ def collect_antigravity_quota(now, use_cache=True, save_cache=True):
             "observed_at": None,
             "cached": False,
         }
+    subprocess_mod = globals().get("subprocess") or __getattr__("subprocess")
     timeout = agy_timeout()
     deadline = time.monotonic() + timeout
     try:
-        proc = subprocess.run(
+        proc = subprocess_mod.run(
             [agy_path, "usage", "--json"],
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess_mod.TimeoutExpired:
         return {
             "kind": "none",
             "available": False,
@@ -638,14 +657,14 @@ def collect_antigravity_quota(now, use_cache=True, save_cache=True):
         remaining = deadline - time.monotonic()
         if remaining > 0.2 and ("unknown" in err_low or "unrecognized" in err_low) and "--json" in err_low:
             try:
-                proc2 = subprocess.run(
+                proc2 = subprocess_mod.run(
                     [agy_path, "usage"],
                     capture_output=True,
                     text=True,
                     timeout=remaining,
                     check=False,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess_mod.TimeoutExpired:
                 return {
                     "kind": "none",
                     "available": False,
@@ -729,8 +748,8 @@ def scan_rate_limits(sources, use_cache=True, now=None):
     """Scan local quota signals with a per-file cache keyed by size and mtime."""
     selected = set(sources)
     now = now or datetime.now(config.TZ)
-    claude_files = readers.SOURCES["claude"][0]() if "claude" in selected else []
-    codex_files = codex_usage.discover() if "codex" in selected else []
+    claude_files = (globals().get("readers") or __getattr__("readers")).SOURCES["claude"][0]() if "claude" in selected else []
+    codex_files = (globals().get("codex_usage") or __getattr__("codex_usage")).discover() if "codex" in selected else []
     codex_files = [path for path in codex_files if path.endswith(".jsonl")]
     opencode_db = config.OPENCODE_DB if ("opencode" in selected and os.path.isfile(config.OPENCODE_DB)) else None
 
@@ -823,7 +842,7 @@ def direct_claude_records(records):
         request = record.get("request_model")
         if not isinstance(model, str) or not model.startswith("claude-"):
             continue
-        if not isinstance(request, str) or readers._native_model_identity(request) != model:
+        if not isinstance(request, str) or (globals().get("readers") or __getattr__("readers"))._native_model_identity(request) != model:
             continue
         at = _epoch(record.get("ts"))
         total = record.get("total")
@@ -1047,7 +1066,10 @@ def summarize_codex(snapshots, now):
 
 
 def _median(values):
-    return statistics.median(values) if values else None
+    if not values:
+        return None
+    import statistics
+    return statistics.median(values)
 
 
 def _dedupe_events(events):
@@ -1995,7 +2017,7 @@ def collect(sources=None, use_cache=True, now=None):
     selected = list(sources) if sources is not None else list(DEFAULT_SOURCES)
     now = now or datetime.now(config.TZ)
     scan = scan_rate_limits(selected, use_cache=use_cache, now=now)
-    claude_records = (readers.read_all(sources=["claude"], use_cache=use_cache)
+    claude_records = ((globals().get("readers") or __getattr__("readers")).read_all(sources=["claude"], use_cache=use_cache)
                       if "claude" in selected else [])
     return summarize_sources(selected, scan, claude_records, now)
 

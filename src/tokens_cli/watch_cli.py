@@ -16,15 +16,18 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
-import statistics
 import sys
-import tempfile
 import time
 import unicodedata
 
-from .line import fetch_line
+
+def __getattr__(name: str):
+    if name == "fetch_line":
+        from .line import fetch_line as _fetch_line
+        globals()["fetch_line"] = _fetch_line
+        return _fetch_line
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 DEFAULT_PORT = 8765
@@ -702,6 +705,7 @@ def compute_burn_anomaly(
     if len(history_vals) < ANOMALY_MIN_HISTORY_BUCKETS:
         return quiet
 
+    import statistics
     try:
         baseline = float(statistics.median(history_vals))
     except (OverflowError, statistics.StatisticsError, ValueError):
@@ -1782,6 +1786,7 @@ def _write_snapshot_atomic(target_path: str, content: str) -> None:
     ):
         raise _ExportPathError("invalid_export_path")
 
+    import tempfile
     fd, tmp_path = tempfile.mkstemp(prefix=".tokens-watch-", suffix=".tmp", dir=parent)
     try:
         if hasattr(os, "fchmod"):
@@ -2404,7 +2409,8 @@ def _poll_snapshot(port: int, *, demo: bool, step: int, interval: float):
     if demo:
         return _build_demo_snapshot(step, interval), True
     try:
-        data, err = fetch_line(port=port)
+        fn = globals().get("fetch_line") or __getattr__("fetch_line")
+        data, err = fn(port=port)
     except Exception as exc:  # pragma: no cover - defensive guard
         return {"has_snapshot": False, "error": type(exc).__name__}, False
     if err or not _has_snapshot(data):
@@ -2426,6 +2432,7 @@ def _is_tty(stream) -> bool:
 def _terminal_width() -> int:
     """Return current terminal column width with a safe fallback."""
     try:
+        import shutil
         cols = shutil.get_terminal_size(fallback=(DEFAULT_WIDTH, 24)).columns
         return max(MIN_WIDTH, int(cols))
     except Exception:

@@ -13,13 +13,19 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import sys
-import tempfile
 import unicodedata
 
 from . import lang as lang_module
+
+
+def __getattr__(name):
+    if name == "shutil":
+        import shutil as _shutil
+        globals()["shutil"] = _shutil
+        return _shutil
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DEFAULT_COMMAND = "tokens line --stdin-session"
 DEFAULT_LINE_COMMAND = "tokens line"
@@ -1925,6 +1931,7 @@ def _write_private_backup(source_path, stamp=None):
 
 def _atomic_write_json(target_path, data, *, mode=0o600):
     """Atomically write formatted JSON (2-space indent + trailing newline)."""
+    import tempfile
     directory = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(directory, exist_ok=True)
     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
@@ -2018,6 +2025,7 @@ def _read_settings(path):
 
 def _atomic_write_text(target_path, content, *, mode=0o644):
     """Atomically write UTF-8 text preserving exact line endings and POSIX mode."""
+    import tempfile
     directory = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tokens-setup-", suffix=".tmp", dir=directory)
@@ -4276,7 +4284,7 @@ def _host_detected(*, has_override, host_dirs=(), binary=None, which=None):
     for directory in host_dirs:
         if directory and os.path.isdir(directory):
             return True
-    which_fn = shutil.which if which is None else which
+    which_fn = (globals().get("shutil") or __getattr__("shutil")).which if which is None else which
     if binary and which_fn(binary):
         return True
     return False

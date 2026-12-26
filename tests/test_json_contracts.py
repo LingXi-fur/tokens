@@ -336,5 +336,106 @@ class JsonContractTests(unittest.TestCase):
         self.assertTrue(any("$.meta.label" in error for error in errors), errors)
 
 
+class LazyImportHygieneTests(unittest.TestCase):
+    _CORE_MODULES = (
+        "tokens_cli.service",
+        "tokens_cli.quota",
+        "tokens_cli.alerts",
+        "tokens_cli.setup_cli",
+        "tokens_cli.budget_cli",
+        "tokens_cli.compare_cli",
+        "tokens_cli.watch_cli",
+        "tokens_cli.digest",
+    )
+    _FORBIDDEN_STDLIB = (
+        "urllib.request",
+        "urllib.error",
+        "http.client",
+        "plistlib",
+        "sqlite3",
+        "csv",
+        "statistics",
+        "tempfile",
+        "shutil",
+        "subprocess",
+        "email.parser",
+        "ssl",
+        "socket",
+    )
+
+    def test_core_modules_defer_heavy_stdlib_imports(self):
+        # 1. OS-independent AST guard: none of the 8 core modules may import heavy
+        #    stdlib modules at module top level (catches tempfile/shutil even on
+        #    Windows where config -> zoneinfo -> tzdata loads them via importlib.resources).
+        import ast
+        forbidden_top = {
+            "urllib", "http", "plistlib", "sqlite3", "csv", "statistics",
+            "tempfile", "shutil", "subprocess", "platform", "email", "ssl", "socket",
+        }
+        for mod_name in self._CORE_MODULES:
+            short = mod_name.split(".")[-1]
+            src_path = SRC / "tokens_cli" / f"{short}.py"
+            tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+            top_imports = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_imports.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top_imports.add(node.module.split(".")[0])
+            leaked_ast = sorted(top_imports & forbidden_top)
+            self.assertEqual([], leaked_ast, f"{mod_name} has forbidden top-level import(s): {leaked_ast}")
+
+        # 2. Subprocess transitive import guard: diff sys.modules against a baseline
+        #    after tokens_cli.config (for modules that depend on config) so Windows
+        #    tzdata/importlib.resources internals do not mask real transitive leaks.
+        probe = (
+            "import importlib, json, sys\n"
+            "mod_name, pre_config = sys.argv[1], sys.argv[2] == '1'\n"
+            "if pre_config:\n"
+            "    importlib.import_module('tokens_cli.config')\n"
+            "before = set(sys.modules)\n"
+            "importlib.import_module(mod_name)\n"
+            "forbidden = sys.argv[3:]\n"
+            "print(json.dumps([m for m in forbidden if m in sys.modules and m not in before]))\n"
+        )
+        no_config_mods = {"tokens_cli.setup_cli", "tokens_cli.watch_cli"}
+        with tempfile.TemporaryDirectory(prefix="tokens-import-hygiene-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": str(SRC),
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            for mod_name in self._CORE_MODULES:
+                with self.subTest(module=mod_name):
+                    pre_config = "0" if mod_name in no_config_mods else "1"
+                    proc = subprocess.run(
+                        [sys.executable, "-c", probe, mod_name, pre_config, *self._FORBIDDEN_STDLIB],
+                        cwd=tmp,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+                    loaded = json.loads(proc.stdout)
+                    self.assertEqual(
+                        [],
+                        loaded,
+                        f"{mod_name} eagerly imported heavy stdlib module(s): {loaded}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
