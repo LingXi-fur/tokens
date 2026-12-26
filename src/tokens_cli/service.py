@@ -44,6 +44,7 @@ MIN_TAIL_LOGS = 1
 MAX_TAIL_LOGS = 200
 TAIL_CHUNK_BYTES = 8192
 MAX_TAIL_READ_BYTES = 1024 * 1024
+MAX_SERVICE_FILE_BYTES = 256 * 1024
 MAX_LOG_LINE_CHARS = 1000
 STATUS_SCHEMA_VERSION = 1
 
@@ -322,6 +323,126 @@ def _open_log_no_symlink(log_path, *, home=None):
         if exc.errno in (errno.ELOOP, errno.EISDIR, errno.EACCES):
             return None, "unreadable"
         return None, "unreadable"
+
+
+def _resolve_symlink_base(path, home=None):
+    if home is not None:
+        return Path(home)
+    try:
+        candidate = Path.home()
+    except (OSError, RuntimeError):
+        return None
+    try:
+        Path(path).relative_to(candidate)
+        return candidate
+    except ValueError:
+        return None
+
+
+def _has_symlink_beneath(path, *, home=None, include_leaf=True):
+    """Return True if components beneath *home* (optionally including leaf) are symlinks."""
+    base_path = _resolve_symlink_base(path, home=home)
+    if base_path is None:
+        return False
+    target = Path(path)
+    try:
+        rel = target.relative_to(base_path)
+    except ValueError:
+        return True
+    parts = rel.parts if include_leaf else rel.parts[:-1]
+    current = base_path
+    for part in parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    check_target = target if include_leaf else target.parent
+    try:
+        resolved_base = base_path.resolve()
+        resolved_target = check_target.resolve()
+        resolved_target.relative_to(resolved_base)
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _read_regular_bytes_no_symlink(path, *, max_bytes=MAX_SERVICE_FILE_BYTES, check_home=False, home=None):
+    """Read *path* as a regular non-symlink file using lstat + O_NOFOLLOW + fstat.
+
+    Returns ``(bytes_or_none, state)`` where *state* is one of:
+    ``"ok"``, ``"missing"``, ``"parent_symlink"``, ``"symlink"``,
+    ``"not_regular"``, ``"too_large"``, or ``"unreadable"``.
+    """
+    target = Path(path)
+    if check_home and _has_symlink_beneath(target, home=home, include_leaf=False):
+        return None, "parent_symlink"
+    try:
+        st = os.lstat(str(target))
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_regular"
+    if max_bytes is not None and st.st_size > max_bytes:
+        return None, "too_large"
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = None
+    try:
+        fd = os.open(str(target), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            os.close(fd)
+            fd = None
+            return None, "not_regular"
+        if max_bytes is not None and fst.st_size > max_bytes:
+            os.close(fd)
+            fd = None
+            return None, "too_large"
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            if max_bytes is None:
+                return handle.read(), "ok"
+            data = handle.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                return None, "too_large"
+            return data, "ok"
+    except FileNotFoundError:
+        if fd is not None:
+            os.close(fd)
+        return None, "missing"
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)
+        if exc.errno == errno.ELOOP:
+            return None, "symlink"
+        return None, "unreadable"
+
+
+def _stat_log_bytes_no_symlink(path, *, home=None):
+    """Return byte size of a regular non-symlink log file, or None."""
+    if path is None:
+        return None
+    log_path = Path(path)
+    if _has_symlink_beneath(log_path, home=home, include_leaf=True):
+        return None
+    try:
+        st = os.lstat(str(log_path))
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return int(st.st_size)
 
 
 def _read_tail_lines(path, count, *, home=None):
@@ -765,22 +886,7 @@ def _infer_port_from_file(path, platform):
                 except ValueError:
                     return None
                 break
-    for idx, tok in enumerate(tokens):
-        if tok == "--port" and idx + 1 < len(tokens):
-            try:
-                val = int(tokens[idx + 1])
-                if 1 <= val <= 65535:
-                    return val
-            except ValueError:
-                return None
-        if tok.startswith("--port="):
-            try:
-                val = int(tok.split("=", 1)[1])
-                if 1 <= val <= 65535:
-                    return val
-            except ValueError:
-                return None
-    return None
+    return _infer_port_from_tokens(tokens)
 
 
 def fetch_status(port=DEFAULT_PORT, *, host="127.0.0.1", timeout=STATUS_TIMEOUT):
@@ -840,6 +946,375 @@ def _command_failed_message(cmd, result, lang):
     else:
         base = f"Command failed (exit {result.returncode}): {cmd_str}"
     return f"{base}\n{detail}" if detail else base
+
+
+_SYSTEMD_SECTION_RE = re.compile(r"^\[([^\[\]]+)\]\s*$")
+_SINGLE_VALUE_SERVE_FLAGS = {
+    "--port": "port",
+    "--interval": "interval",
+    "--since": "since",
+    "--until": "until",
+    "--timezone": "timezone",
+}
+_BOOL_SERVE_FLAGS = ("--anonymize", "--no-cache")
+
+
+def _normalize_service_platform(platform):
+    """Normalize 'macos'/'darwin' -> 'macos', 'linux*' -> 'linux', etc."""
+    if platform is None:
+        return detect_platform(None)
+    raw = str(platform).strip().lower()
+    if raw in ("macos", "darwin"):
+        return "macos"
+    if raw.startswith("linux"):
+        return "linux"
+    return detect_platform(raw)
+
+
+def _has_managed_marker(raw_bytes, platform):
+    """Return True if *raw_bytes* contains the ownership marker comment line."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    marker = PLIST_MARKER_LINE if platform == "macos" else SYSTEMD_MARKER_LINE
+    return any(line.strip() == marker for line in text.splitlines())
+
+
+def _unescape_systemd_percent(value):
+    return str(value).replace("%%", "%")
+
+
+def _parse_macos_plist_bytes(raw_bytes):
+    """Validate and extract comparable fields from macOS launchd plist bytes.
+
+    Returns ``(valid, parsed_dict_or_none)``.
+    """
+    try:
+        data = plistlib.loads(raw_bytes)
+    except Exception:
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    label_val = data.get("Label")
+    if not isinstance(label_val, str) or not label_val.strip():
+        return False, None
+    prog_args = data.get("ProgramArguments")
+    if (
+        not isinstance(prog_args, list)
+        or not prog_args
+        or not all(isinstance(item, str) and bool(item) for item in prog_args)
+    ):
+        return False, None
+    env_raw = data.get("EnvironmentVariables")
+    if env_raw is not None:
+        if not isinstance(env_raw, dict):
+            return False, None
+        env_map = {}
+        for key, value in env_raw.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                return False, None
+            env_map[key] = value
+    else:
+        env_map = {}
+    if "KeepAlive" in data and not isinstance(data["KeepAlive"], (bool, dict)):
+        return False, None
+    if "RunAtLoad" in data and not isinstance(data["RunAtLoad"], bool):
+        return False, None
+    for path_key in ("StandardOutPath", "StandardErrorPath"):
+        if path_key in data and not isinstance(data[path_key], str):
+            return False, None
+    run_at_load = bool(data["RunAtLoad"]) if "RunAtLoad" in data else True
+    return True, {
+        "label": label_val,
+        "argv": list(prog_args),
+        "env": env_map,
+        "run_at_load": run_at_load,
+    }
+
+
+def _parse_linux_unit_bytes(raw_bytes):
+    """Validate and extract comparable fields from Linux systemd unit bytes.
+
+    Returns ``(valid, parsed_dict_or_none)``.
+    """
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, None
+    if "\x00" in text:
+        return False, None
+
+    current_section = None
+    sections = set()
+    exec_start_raw = None
+    env_map = {}
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        sec_match = _SYSTEMD_SECTION_RE.match(line)
+        if sec_match:
+            sec_name = sec_match.group(1).strip()
+            if not sec_name:
+                return False, None
+            current_section = sec_name
+            sections.add(sec_name)
+            continue
+        if current_section is None or "=" not in line:
+            return False, None
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            return False, None
+        if current_section == "Service":
+            if key == "ExecStart":
+                if not val:
+                    exec_start_raw = None
+                else:
+                    exec_start_raw = val
+            elif key == "Environment":
+                if not val:
+                    env_map.clear()
+                    continue
+                try:
+                    parts = shlex.split(val)
+                except ValueError:
+                    return False, None
+                for item in parts:
+                    unescaped = _unescape_systemd_percent(item)
+                    if "=" not in unescaped:
+                        return False, None
+                    env_k, env_v = unescaped.split("=", 1)
+                    if not env_k:
+                        return False, None
+                    env_map[env_k] = env_v
+
+    if "Service" not in sections or not exec_start_raw:
+        return False, None
+    try:
+        raw_tokens = shlex.split(exec_start_raw)
+    except ValueError:
+        return False, None
+    argv = [_unescape_systemd_percent(tok) for tok in raw_tokens]
+    if not argv or not all(isinstance(item, str) and bool(item) for item in argv):
+        return False, None
+    return True, {
+        "label": None,
+        "argv": argv,
+        "env": env_map,
+        "run_at_load": True,
+    }
+
+
+def _parse_service_file_bytes(raw_bytes, platform):
+    if platform == "macos":
+        return _parse_macos_plist_bytes(raw_bytes)
+    if platform == "linux":
+        return _parse_linux_unit_bytes(raw_bytes)
+    return False, None
+
+
+def _normalize_single_serve_value(field, raw_value):
+    val = str(raw_value).strip()
+    if field == "port":
+        if _INT_RE.match(val):
+            try:
+                return str(int(val))
+            except ValueError:
+                return val
+        return val
+    if field == "interval":
+        try:
+            num = float(val)
+            if math.isfinite(num):
+                return f"{num:g}"
+        except ValueError:
+            pass
+        return val
+    return val
+
+
+def _parse_serve_args_fields(tokens):
+    """Parse `tokens serve` CLI arguments into normalized comparison buckets."""
+    singles = {field: [] for field in _SINGLE_VALUE_SERVE_FLAGS.values()}
+    sources = []
+    flags = set()
+    extra_args = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = str(tokens[i])
+        if tok in _SINGLE_VALUE_SERVE_FLAGS:
+            field = _SINGLE_VALUE_SERVE_FLAGS[tok]
+            if i + 1 < n:
+                singles[field].append(_normalize_single_serve_value(field, tokens[i + 1]))
+                i += 2
+            else:
+                singles[field].append("<missing>")
+                i += 1
+            continue
+        if tok == "--source":
+            if i + 1 < n:
+                sources.append(str(tokens[i + 1]).strip())
+                i += 2
+            else:
+                sources.append("<missing>")
+                i += 1
+            continue
+        if tok in _BOOL_SERVE_FLAGS:
+            flags.add(tok)
+            i += 1
+            continue
+        if "=" in tok:
+            opt, opt_val = tok.split("=", 1)
+            if opt in _SINGLE_VALUE_SERVE_FLAGS:
+                field = _SINGLE_VALUE_SERVE_FLAGS[opt]
+                singles[field].append(_normalize_single_serve_value(field, opt_val))
+                i += 1
+                continue
+            if opt == "--source":
+                sources.append(opt_val.strip())
+                i += 1
+                continue
+        extra_args.append(tok)
+        i += 1
+    return {
+        "singles": singles,
+        "sources": sorted(sources),
+        "flags": flags,
+        "extra_args": extra_args,
+    }
+
+
+def _infer_port_from_tokens(tokens):
+    for idx, tok in enumerate(tokens):
+        if tok == "--port" and idx + 1 < len(tokens):
+            try:
+                val = int(tokens[idx + 1])
+                if 1 <= val <= 65535:
+                    return val
+            except ValueError:
+                return None
+        if tok.startswith("--port="):
+            try:
+                val = int(tok.split("=", 1)[1])
+                if 1 <= val <= 65535:
+                    return val
+            except ValueError:
+                return None
+    return None
+
+
+def inspect_service_drift(
+    target_path,
+    *,
+    platform,
+    serve_args=(),
+    env=None,
+    python_executable=None,
+    label=None,
+):
+    """Read-only, symlink-safe drift check against expected rendered service config.
+
+    Returns a strictly redacted dict containing only abstract field names:
+    ``exists``, ``managed``, ``valid``, ``in_sync``, and ``drifted_fields``.
+    Host paths, usernames, passwords, environment variable names, and values
+    are never included in the result.
+    """
+    if target_path is None:
+        return {
+            "exists": False,
+            "managed": False,
+            "valid": False,
+            "in_sync": False,
+            "drifted_fields": [],
+        }
+
+    plat = _normalize_service_platform(platform)
+    raw_bytes, read_state = _read_regular_bytes_no_symlink(
+        target_path,
+        max_bytes=MAX_SERVICE_FILE_BYTES,
+        check_home=False,
+    )
+    if read_state == "missing":
+        return {
+            "exists": False,
+            "managed": False,
+            "valid": False,
+            "in_sync": False,
+            "drifted_fields": [],
+        }
+    if read_state != "ok":
+        return {
+            "exists": True,
+            "managed": False,
+            "valid": False,
+            "in_sync": False,
+            "drifted_fields": [],
+        }
+    if plat not in ("macos", "linux"):
+        return {
+            "exists": True,
+            "managed": False,
+            "valid": False,
+            "in_sync": False,
+            "drifted_fields": [],
+        }
+
+    managed = _has_managed_marker(raw_bytes, plat)
+    valid, actual = _parse_service_file_bytes(raw_bytes, plat)
+    if not valid or actual is None:
+        return {
+            "exists": True,
+            "managed": managed,
+            "valid": False,
+            "in_sync": False,
+            "drifted_fields": [],
+        }
+
+    drifted = set()
+    if plat == "macos" and label is not None:
+        if actual["label"] != str(label):
+            drifted.add("label")
+
+    expected_argv = build_program_arguments(
+        serve_args=list(serve_args or ()),
+        python_executable=python_executable,
+    )
+    expected_program = expected_argv[:4]
+    expected_tail = expected_argv[4:]
+
+    actual_argv = actual["argv"]
+    if len(actual_argv) >= 4 and actual_argv[1:4] == ["-m", "tokens_cli", "serve"]:
+        if actual_argv[:4] != expected_program:
+            drifted.add("program")
+        actual_parsed = _parse_serve_args_fields(actual_argv[4:])
+        expected_parsed = _parse_serve_args_fields(expected_tail)
+        for field in _SINGLE_VALUE_SERVE_FLAGS.values():
+            if actual_parsed["singles"][field] != expected_parsed["singles"][field]:
+                drifted.add(field)
+        if actual_parsed["sources"] != expected_parsed["sources"]:
+            drifted.add("sources")
+        if (
+            actual_parsed["flags"] != expected_parsed["flags"]
+            or actual_parsed["extra_args"] != expected_parsed["extra_args"]
+        ):
+            drifted.add("args")
+    else:
+        drifted.add("program")
+
+    expected_env = {str(k): str(v) for k, v in (env or {}).items()}
+    if actual["env"] != expected_env:
+        drifted.add("env_keys")
+
+    drifted_list = sorted(drifted)
+    return {
+        "exists": True,
+        "managed": managed,
+        "valid": True,
+        "in_sync": bool(managed and not drifted_list),
+        "drifted_fields": drifted_list,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1067,14 +1542,36 @@ def service_status(*, label=None, port=None, platform=None, home=None,
     resolved_label = resolve_label(label, plat) if plat in ("macos", "linux") else None
     target = service_file_path(plat, resolved_label, home=home) if resolved_label else None
 
-    file_exists = bool(target and target.exists())
-    managed = is_managed_file(target, plat) if file_exists else False
+    file_exists = False
+    managed = False
+    managed_file_valid = None
+    parsed_file = None
+    if target is not None:
+        raw_bytes, read_state = _read_regular_bytes_no_symlink(
+            target,
+            max_bytes=MAX_SERVICE_FILE_BYTES,
+            check_home=True,
+            home=home,
+        )
+        if read_state == "ok":
+            file_exists = True
+            managed = _has_managed_marker(raw_bytes, plat)
+            file_valid, parsed_file = _parse_service_file_bytes(raw_bytes, plat)
+            managed_file_valid = bool(file_valid) if managed else None
+        elif read_state == "parent_symlink":
+            file_exists = False
+            managed = False
+            managed_file_valid = False
+        elif read_state != "missing":
+            file_exists = True
+            managed = False
+            managed_file_valid = False
     installed = file_exists and managed
 
     if port is not None:
         effective_port = port
     else:
-        inferred = _infer_port_from_file(target, plat) if file_exists else None
+        inferred = _infer_port_from_tokens(parsed_file["argv"]) if parsed_file is not None else None
         effective_port = inferred if inferred is not None else DEFAULT_PORT
 
     start_time = time.perf_counter()
@@ -1093,12 +1590,12 @@ def service_status(*, label=None, port=None, platform=None, home=None,
     raw_scan_error = api_data.get("error") if running else None
     scan_error = _redact_sensitive_text(raw_scan_error, home=home) if raw_scan_error is not None else None
 
-    auto_start = _detect_auto_start(
-        target,
-        plat,
-        file_exists=file_exists,
-        managed=managed,
-    )
+    if not installed:
+        auto_start = False
+    elif parsed_file is not None and plat == "macos":
+        auto_start = bool(parsed_file["run_at_load"])
+    else:
+        auto_start = True
     status_label = _classify_status(
         plat,
         installed=installed,
@@ -1117,10 +1614,12 @@ def service_status(*, label=None, port=None, platform=None, home=None,
         lang=lang,
     )
 
+    log_path = service_log_path(plat, home=home)
+    log_bytes = _stat_log_bytes_no_symlink(log_path, home=home) if log_path is not None else None
+
     recent_logs = None
     log_state = None
     if log_limit is not None:
-        log_path = service_log_path(plat, home=home)
         recent_logs, log_state = _read_tail_lines(log_path, log_limit, home=home)
 
     if as_json:
@@ -1132,6 +1631,7 @@ def service_status(*, label=None, port=None, platform=None, home=None,
             "installed": installed,
             "file_exists": file_exists,
             "managed": managed,
+            "managed_file_valid": managed_file_valid,
             "auto_start": auto_start,
             "port": effective_port,
             "running": running,
@@ -1145,6 +1645,7 @@ def service_status(*, label=None, port=None, platform=None, home=None,
             "snapshot": snapshot_id,
             "refreshing": refreshing,
             "scan_error": scan_error,
+            "log_bytes": log_bytes,
         }
         if recent_logs is not None:
             payload["recent_logs"] = recent_logs
