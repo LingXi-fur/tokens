@@ -61,14 +61,22 @@ ABSOLUTE_ENV = "TOKENS_ALERT_SESSION_USD"
 #: Fixed rule parameters (documented in docs/cli.html and docs/zh/cli.html).
 BASELINE_DAYS = 14
 P99_MULTIPLIER = 3
+CRITICAL_MULTIPLIER = 2
 MINIMUM_USD = Decimal("2")
 WINDOW = timedelta(hours=1)
 NOTIFY_AGAIN = timedelta(hours=24)
+
+SEVERITY_WARNING = "warning"
+SEVERITY_CRITICAL = "critical"
+SEVERITY_NONE = "none"
+_VALID_SEVERITIES = (SEVERITY_WARNING, SEVERITY_CRITICAL)
 
 STATE_VERSION = 1
 STATE_FILENAME = "alerts-v1.json"
 MAX_RECENT = 20
 NOTIFICATION_TIMEOUT = 10
+_DEFAULT_HISTORY_WINDOW_HOURS = Decimal(24)
+_MAX_HISTORY_WINDOW_HOURS = Decimal(24 * 365 * 10)
 
 _MILLION = Decimal(1_000_000)
 _MAX_THRESHOLD_LEN = 64
@@ -290,20 +298,60 @@ def _peak_hourly_spend(rows, window_seconds):
     return best
 
 
-def evaluate(records, now, rates=None, absolute=None):
-    """Evaluate spend anomalies purely from ``records`` and ``now``.
+class AlertEvent(tuple):
+    """4-tuple ``(key, cost, baseline, reason)`` carrying a ``severity`` attribute."""
 
-    Pure function: reads no clock, environment variables, cache files, or
-    notification sinks.  Returns a deterministic list of
-    ``((source, session), current_cost, baseline_p99, reason)`` tuples sorted
-    by descending cost, where ``reason`` is ``"absolute"`` or ``"p99"``.
+    def __new__(cls, key, cost, baseline, reason, severity=SEVERITY_WARNING):
+        obj = super().__new__(cls, (key, cost, baseline, reason))
+        obj.severity = severity if severity in _VALID_SEVERITIES else SEVERITY_WARNING
+        return obj
+
+
+def classify_severity(cost, *, reason, baseline=None, threshold=None):
+    """Classify alert severity deterministically using exact Decimal arithmetic.
+
+    Returns ``"critical"`` when spend reaches at least ``2x`` the trigger
+    threshold (``threshold * 2`` for ``"absolute"`` or
+    ``baseline * P99_MULTIPLIER * 2`` for ``"p99"``), and ``"warning"``
+    otherwise.  Rejects booleans, ``NaN``, ``Infinity``, negative values, and
+    values exceeding ``_MAX_SAFE_COST`` without raising.
     """
+    cost_val = _to_finite_nonneg_decimal(cost)
+    if cost_val is None or cost_val <= 0 or cost_val > _MAX_SAFE_COST:
+        return SEVERITY_WARNING
+    if reason == "absolute":
+        thr_val = _to_finite_nonneg_decimal(threshold)
+        if thr_val is None or thr_val <= 0 or thr_val > _MAX_SAFE_COST:
+            return SEVERITY_WARNING
+        try:
+            crit_limit = thr_val * CRITICAL_MULTIPLIER
+        except (InvalidOperation, OverflowError):
+            return SEVERITY_WARNING
+        if crit_limit.is_finite() and cost_val >= crit_limit:
+            return SEVERITY_CRITICAL
+        return SEVERITY_WARNING
+    if reason == "p99":
+        base_val = _to_finite_nonneg_decimal(baseline)
+        if base_val is None or base_val <= 0 or base_val > _MAX_SAFE_COST:
+            return SEVERITY_WARNING
+        try:
+            crit_limit = base_val * P99_MULTIPLIER * CRITICAL_MULTIPLIER
+        except (InvalidOperation, OverflowError):
+            return SEVERITY_WARNING
+        if crit_limit.is_finite() and cost_val >= crit_limit:
+            return SEVERITY_CRITICAL
+        return SEVERITY_WARNING
+    return SEVERITY_WARNING
+
+
+def _evaluate_with_stats(records, now, rates=None, absolute=None):
+    """Evaluate spend anomalies and return ``(events, current_session_count)``."""
     rates = rates if rates is not None else _rate_table()
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     now_stamp = now.timestamp()
     if not math.isfinite(now_stamp):
-        return []
+        return [], 0
     window_seconds = WINDOW.total_seconds()
     current_start = now_stamp - window_seconds
     baseline_start = now_stamp - BASELINE_DAYS * 86400
@@ -351,10 +399,30 @@ def evaluate(records, now, rates=None, absolute=None):
         if not cost.is_finite() or cost <= 0 or cost > _MAX_SAFE_COST:
             continue
         if abs_threshold is not None and cost > abs_threshold:
-            anomalies.append((key, cost, p99, "absolute"))
+            severity = classify_severity(
+                cost, reason="absolute", baseline=p99, threshold=abs_threshold,
+            )
+            anomalies.append(AlertEvent(key, cost, p99, "absolute", severity=severity))
         elif p99 > 0 and cost > p99_limit and cost >= MINIMUM_USD:
-            anomalies.append((key, cost, p99, "p99"))
+            severity = classify_severity(cost, reason="p99", baseline=p99)
+            anomalies.append(AlertEvent(key, cost, p99, "p99", severity=severity))
     anomalies.sort(key=lambda item: (-item[1], item[0]))
+    return anomalies, len(current)
+
+
+def evaluate(records, now, rates=None, absolute=None):
+    """Evaluate spend anomalies purely from ``records`` and ``now``.
+
+    Pure function: reads no clock, environment variables, cache files, or
+    notification sinks.  Returns a deterministic list of
+    :class:`AlertEvent` 4-tuples ``((source, session), current_cost,
+    baseline_p99, reason)`` (with ``.severity`` set to ``"warning"`` or
+    ``"critical"``) sorted by descending cost, where ``reason`` is
+    ``"absolute"`` or ``"p99"``.
+    """
+    anomalies, _session_count = _evaluate_with_stats(
+        records, now, rates=rates, absolute=absolute,
+    )
     return anomalies
 
 
@@ -490,6 +558,15 @@ def _sanitize_recent_entry(item, require_at_ts=True):
         baseline = 0.0
     reason_raw = item.get("reason")
     reason = reason_raw if reason_raw in ("p99", "absolute") else "p99"
+    sev_raw = item.get("severity")
+    if sev_raw in _VALID_SEVERITIES:
+        severity = sev_raw
+    else:
+        severity = classify_severity(
+            Decimal(str(cost)),
+            reason=reason,
+            baseline=Decimal(str(baseline)),
+        )
     msg = _scrub_privacy(item.get("message", ""))
     at_raw = item.get("at")
     at_val = _scrub_privacy(at_raw) if isinstance(at_raw, str) else None
@@ -499,6 +576,7 @@ def _sanitize_recent_entry(item, require_at_ts=True):
         "cost": cost,
         "baseline": baseline,
         "reason": reason,
+        "severity": severity,
         "message": msg,
         "at": at_val,
     }
@@ -748,14 +826,18 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
             notified.pop(key, None)
 
     abs_usd = absolute_threshold()
-    for (source, session), cost, baseline, reason in evaluate(
-            records, now, rates=rates, absolute=abs_usd):
+    for event in evaluate(records, now, rates=rates, absolute=abs_usd):
+        (source, session), cost, baseline, reason = event
+        severity = getattr(event, "severity", None)
+        if severity not in _VALID_SEVERITIES:
+            severity = classify_severity(
+                cost,
+                reason=reason,
+                baseline=baseline,
+                threshold=abs_usd if reason == "absolute" else None,
+            )
         key = _session_key(source, session)
-        last = notified.get(key)
-        if (not isinstance(last, bool)
-                and isinstance(last, (int, float))
-                and math.isfinite(last)
-                and now_stamp - last < cooldown):
+        if _in_cooldown(notified.get(key), now_stamp, cooldown):
             continue
         text = _scrub_privacy(
             message(source, cost, baseline, reason, threshold=abs_usd),
@@ -769,6 +851,7 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
             "cost": round(_safe_float(cost, default=0.0), 2),
             "baseline": round(_safe_float(baseline, default=0.0), 2),
             "reason": reason,
+            "severity": severity,
             "message": text,
             "at": now.isoformat(timespec="seconds"),
             "at_ts": now_stamp,
@@ -780,6 +863,175 @@ def process_scan(records, now, state_path=None, notifier=None, rates=None):
     del recent[MAX_RECENT:]
     save_state(state, state_path)
     return _public_recent(recent)
+
+
+def _in_cooldown(last, now_stamp, cooldown):
+    return (
+        not isinstance(last, bool)
+        and isinstance(last, (int, float))
+        and math.isfinite(last)
+        and now_stamp - last < cooldown
+    )
+
+
+def simulate_alerts(
+    records,
+    now,
+    *,
+    state_path=None,
+    rates=None,
+    absolute=None,
+    ignore_enabled=False,
+):
+    """Dry-run spend alert evaluation with zero side effects.
+
+    Reads persisted deduplication state read-only (never writes files, creates
+    directories, or dispatches OS notifications) and returns a privacy-scrubbed,
+    strictly JSON-serializable diagnostic dictionary.
+    """
+    is_enabled = enabled()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now_stamp = now.timestamp()
+    if not math.isfinite(now_stamp):
+        return {
+            "enabled": bool(is_enabled),
+            "would_fire": [],
+            "suppressed": [],
+            "session_count": 0,
+            "highest_severity": SEVERITY_NONE,
+        }
+    abs_usd = absolute_threshold() if absolute is None else _parse_positive_decimal(absolute)
+    anomalies, session_count = _evaluate_with_stats(
+        records, now, rates=rates, absolute=abs_usd,
+    )
+    if is_enabled or ignore_enabled:
+        state = load_state(state_path)
+        raw_notified = state.get("notified")
+        notified = raw_notified if isinstance(raw_notified, dict) else {}
+    else:
+        notified = {}
+    cooldown = NOTIFY_AGAIN.total_seconds()
+
+    would_fire = []
+    suppressed = []
+    for event in anomalies:
+        (source, session), cost, baseline, reason = event
+        safe_reason = reason if reason in ("p99", "absolute") else "p99"
+        severity = getattr(event, "severity", None)
+        if severity not in _VALID_SEVERITIES:
+            severity = classify_severity(
+                cost,
+                reason=safe_reason,
+                baseline=baseline,
+                threshold=abs_usd if safe_reason == "absolute" else None,
+            )
+        safe_source = source if isinstance(source, str) and source in source_registry.BY_NAME else "unknown"
+        cost_val = round(_safe_float(cost, default=0.0), 2)
+        base_val = round(_safe_float(baseline, default=0.0), 2)
+        if cost_val < 0:
+            cost_val = 0.0
+        if base_val < 0:
+            base_val = 0.0
+        text = _scrub_privacy(
+            message(source, cost, baseline, safe_reason, threshold=abs_usd),
+            raw_session=session,
+        )
+        item = {
+            "source": safe_source,
+            "label": _source_label(source),
+            "cost": cost_val,
+            "baseline": base_val,
+            "reason": safe_reason,
+            "severity": severity,
+            "message": text,
+        }
+        if not is_enabled and not ignore_enabled:
+            item["suppression_reason"] = "disabled"
+            suppressed.append(item)
+            continue
+        key = _session_key(source, session)
+        if _in_cooldown(notified.get(key), now_stamp, cooldown):
+            item["suppression_reason"] = "cooldown"
+            suppressed.append(item)
+            continue
+        would_fire.append(item)
+
+    if any(item["severity"] == SEVERITY_CRITICAL for item in would_fire):
+        highest_severity = SEVERITY_CRITICAL
+    elif any(item["severity"] == SEVERITY_WARNING for item in would_fire):
+        highest_severity = SEVERITY_WARNING
+    else:
+        highest_severity = SEVERITY_NONE
+
+    return {
+        "enabled": bool(is_enabled),
+        "would_fire": would_fire,
+        "suppressed": suppressed,
+        "session_count": int(session_count),
+        "highest_severity": highest_severity,
+    }
+
+
+def summarize_alert_history(state_path=None, *, now=None, window_hours=24):
+    """Summarize persisted ``recent`` alerts read-only with safe degradation.
+
+    Returns counts for all valid ``recent`` records, those inside the trailing
+    ``window_hours`` window, bucketed counts by ``source``/``reason``/``severity``,
+    and the highest recorded spend amount.
+    """
+    if isinstance(now, datetime):
+        ref_now = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        now_stamp = ref_now.timestamp()
+        if not math.isfinite(now_stamp):
+            now_stamp = datetime.now(timezone.utc).timestamp()
+    else:
+        now_stamp = datetime.now(timezone.utc).timestamp()
+
+    window_dec = _to_finite_nonneg_decimal(window_hours)
+    if window_dec is None:
+        window_dec = _DEFAULT_HISTORY_WINDOW_HOURS
+    elif window_dec > _MAX_HISTORY_WINDOW_HOURS:
+        window_dec = _MAX_HISTORY_WINDOW_HOURS
+    window_hours_out = _safe_float(window_dec, default=float(_DEFAULT_HISTORY_WINDOW_HOURS))
+    cutoff = now_stamp - window_hours_out * 3600.0
+
+    state = load_state(state_path)
+    recent = state.get("recent")
+    if not isinstance(recent, list):
+        recent = []
+
+    by_source = collections.defaultdict(int)
+    by_reason = {"absolute": 0, "p99": 0}
+    by_severity = {SEVERITY_CRITICAL: 0, SEVERITY_WARNING: 0}
+    total = 0
+    in_window = 0
+    max_cost = Decimal(0)
+
+    for raw_item in recent:
+        entry = _sanitize_recent_entry(raw_item, require_at_ts=True)
+        if entry is None:
+            continue
+        total += 1
+        at_ts = entry["at_ts"]
+        if math.isfinite(at_ts) and cutoff < at_ts <= now_stamp:
+            in_window += 1
+        by_source[entry["source"]] += 1
+        by_reason[entry["reason"]] = by_reason.get(entry["reason"], 0) + 1
+        by_severity[entry["severity"]] = by_severity.get(entry["severity"], 0) + 1
+        cost_dec = _to_finite_nonneg_decimal(entry["cost"])
+        if cost_dec is not None and cost_dec <= _MAX_SAFE_COST and cost_dec > max_cost:
+            max_cost = cost_dec
+
+    return {
+        "total": total,
+        "in_window": in_window,
+        "window_hours": window_hours_out,
+        "max_cost": round(_safe_float(max_cost, default=0.0), 2),
+        "by_source": dict(sorted(by_source.items())),
+        "by_reason": dict(sorted(by_reason.items())),
+        "by_severity": dict(sorted(by_severity.items())),
+    }
 
 
 def doctor_status():

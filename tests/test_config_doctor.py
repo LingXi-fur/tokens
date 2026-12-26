@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -2174,6 +2174,543 @@ class SpendAlertsHardeningTests(unittest.TestCase):
                 self.assertNotIn("NaN", blob)
                 self.assertNotIn("Infinity", blob)
             self.assertEqual(["b" * 24], list(reloaded["notified"].keys()))
+
+
+class _AlertSimHelpers:
+    @staticmethod
+    def rates():
+        return {
+            "test-model": [Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        }
+
+    @staticmethod
+    def rec(ts, usd, *, source="opencode", session="sess-1", extra=None):
+        tokens = int(Decimal(str(usd)) * Decimal(1_000_000))
+        row = {
+            "source": source,
+            "session": session,
+            "model": "test-model",
+            "ts": ts.isoformat(),
+            "input": tokens,
+            "output": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "thoughts": 0,
+            "total": tokens,
+            "billing": {
+                "v": 1,
+                "parts": [tokens, 0, 0, 0, 0],
+                "uncertain": False,
+            },
+        }
+        if extra:
+            row.update(extra)
+        return row
+
+
+class AlertSeverityTests(unittest.TestCase):
+    def test_classify_severity_absolute_exact_decimal(self):
+        self.assertEqual(
+            "warning",
+            alerts.classify_severity(Decimal("5.01"), reason="absolute", threshold=Decimal("5.00")),
+        )
+        self.assertEqual(
+            "warning",
+            alerts.classify_severity(
+                Decimal("9.9999999999999999999999999"),
+                reason="absolute",
+                threshold=Decimal("5.00"),
+            ),
+        )
+        self.assertEqual(
+            "critical",
+            alerts.classify_severity(Decimal("10.00"), reason="absolute", threshold=Decimal("5.00")),
+        )
+        self.assertEqual(
+            "critical",
+            alerts.classify_severity(Decimal("12.50"), reason="absolute", threshold=Decimal("5.00")),
+        )
+
+    def test_classify_severity_p99_exact_decimal(self):
+        # 0.10 * 3 * 2 == 0.60 exactly in Decimal (unlike binary float 0.6000000000000001).
+        self.assertEqual(
+            "critical",
+            alerts.classify_severity(Decimal("0.60"), reason="p99", baseline=Decimal("0.10")),
+        )
+        self.assertEqual(
+            "warning",
+            alerts.classify_severity(
+                Decimal("0.5999999999999999999999999"),
+                reason="p99",
+                baseline=Decimal("0.10"),
+            ),
+        )
+        self.assertEqual(
+            "warning",
+            alerts.classify_severity(Decimal("6.59"), reason="p99", baseline=Decimal("1.10")),
+        )
+        self.assertEqual(
+            "critical",
+            alerts.classify_severity(Decimal("6.60"), reason="p99", baseline=Decimal("1.10")),
+        )
+
+    def test_classify_severity_rejects_invalid_inputs(self):
+        bad_values = (
+            None,
+            True,
+            False,
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            Decimal("-Infinity"),
+            Decimal("-1"),
+            Decimal("0"),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -5.0,
+            "10.00",
+            Decimal("1000000000001"),
+            object(),
+        )
+        for bad in bad_values:
+            self.assertEqual(
+                "warning",
+                alerts.classify_severity(bad, reason="absolute", threshold=Decimal("5")),
+            )
+            self.assertEqual(
+                "warning",
+                alerts.classify_severity(Decimal("100"), reason="absolute", threshold=bad),
+            )
+            self.assertEqual(
+                "warning",
+                alerts.classify_severity(Decimal("100"), reason="p99", baseline=bad),
+            )
+        self.assertEqual(
+            "warning",
+            alerts.classify_severity(Decimal("100"), reason="unknown", threshold=Decimal("1")),
+        )
+
+    def test_evaluate_preserves_4_tuple_contract_and_attaches_severity(self):
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        records = [
+            _AlertSimHelpers.rec(now - timedelta(days=2), "1.00", session="base"),
+            _AlertSimHelpers.rec(now - timedelta(minutes=10), "4.00", session="warn-p99"),
+            _AlertSimHelpers.rec(now - timedelta(minutes=10), "6.00", session="crit-p99"),
+        ]
+        found = alerts.evaluate(records, now, rates=_AlertSimHelpers.rates(), absolute=None)
+        self.assertEqual(2, len(found))
+        self.assertIsInstance(found[0], tuple)
+        self.assertEqual(4, len(found[0]))
+
+        key_0, cost_0, base_0, reason_0 = found[0]
+        self.assertEqual(("opencode", "crit-p99"), key_0)
+        self.assertEqual(Decimal("6.00"), cost_0)
+        self.assertEqual(Decimal("1.00"), base_0)
+        self.assertEqual("p99", reason_0)
+        self.assertEqual("critical", found[0].severity)
+        self.assertEqual(found[0], (("opencode", "crit-p99"), Decimal("6.00"), Decimal("1.00"), "p99"))
+
+        key_1, cost_1, base_1, reason_1 = found[1]
+        self.assertEqual(("opencode", "warn-p99"), key_1)
+        self.assertEqual(Decimal("4.00"), cost_1)
+        self.assertEqual(Decimal("1.00"), base_1)
+        self.assertEqual("p99", reason_1)
+        self.assertEqual("warning", found[1].severity)
+
+    def test_evaluate_absolute_and_timezone_equivalence(self):
+        now_utc = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        now_shanghai = now_utc.astimezone(timezone(timedelta(hours=8)))
+        records = [
+            _AlertSimHelpers.rec(now_utc - timedelta(minutes=10), "9.99", session="s-warn"),
+            _AlertSimHelpers.rec(now_utc - timedelta(minutes=10), "10.00", session="s-crit"),
+        ]
+        res_utc = alerts.evaluate(records, now_utc, rates=_AlertSimHelpers.rates(), absolute=Decimal("5"))
+        res_sh = alerts.evaluate(records, now_shanghai, rates=_AlertSimHelpers.rates(), absolute=Decimal("5"))
+        self.assertEqual(res_utc, res_sh)
+        self.assertEqual(["critical", "warning"], [ev.severity for ev in res_utc])
+        self.assertEqual(["critical", "warning"], [ev.severity for ev in res_sh])
+
+    def test_process_scan_persists_severity_and_handles_legacy_or_poisoned_entries(self):
+        now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            records = [
+                _AlertSimHelpers.rec(now - timedelta(minutes=5), "12.00", session="s-crit"),
+                _AlertSimHelpers.rec(now - timedelta(minutes=5), "7.00", session="s-warn"),
+            ]
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            sent = []
+            with mock.patch.dict(os.environ, env, clear=True):
+                recent = alerts.process_scan(
+                    records, now, state_path=state_path, notifier=sent.append, rates=_AlertSimHelpers.rates(),
+                )
+            self.assertEqual(2, len(sent))
+            self.assertEqual(["critical", "warning"], [item["severity"] for item in recent])
+
+            reloaded = alerts.load_state(state_path)
+            self.assertEqual(["critical", "warning"], [item["severity"] for item in reloaded["recent"]])
+
+            # Legacy state without severity derives p99 severity and defaults absolute to warning.
+            legacy = {
+                "v": 1,
+                "notified": {},
+                "recent": [
+                    {
+                        "source": "opencode",
+                        "label": "OpenCode",
+                        "cost": 8.4,
+                        "baseline": 1.1,
+                        "reason": "p99",
+                        "message": "legacy p99",
+                        "at": now.isoformat(timespec="seconds"),
+                        "at_ts": now.timestamp(),
+                    },
+                    {
+                        "source": "opencode",
+                        "label": "OpenCode",
+                        "cost": 50.0,
+                        "baseline": 0.0,
+                        "reason": "absolute",
+                        "severity": "/Users/alice/secret",
+                        "message": "legacy abs",
+                        "at": now.isoformat(timespec="seconds"),
+                        "at_ts": (now - timedelta(minutes=1)).timestamp(),
+                    },
+                ],
+            }
+            self.assertTrue(alerts.save_state(legacy, state_path))
+            disk = state_path.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/alice", disk)
+            reloaded_legacy = alerts.load_state(state_path)
+            self.assertEqual("critical", reloaded_legacy["recent"][0]["severity"])
+            self.assertEqual("warning", reloaded_legacy["recent"][1]["severity"])
+
+            # Plain 4-tuple returned by a patched evaluate() still gets severity attached.
+            plain_events = [(("opencode", "patched"), Decimal("10.00"), Decimal("0"), "absolute")]
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(alerts, "evaluate", return_value=plain_events):
+                patched_recent = alerts.process_scan(
+                    [], now + timedelta(minutes=5), state_path=state_path,
+                    notifier=sent.append, rates=_AlertSimHelpers.rates(),
+                )
+            self.assertEqual("critical", patched_recent[0]["severity"])
+
+
+class AlertSimulationTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        self.rates = _AlertSimHelpers.rates()
+
+    def test_simulate_zero_side_effects_when_state_dir_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_dir = Path(tmp) / "does-not-exist"
+            state_path = missing_dir / "alerts-v1.json"
+            records = [_AlertSimHelpers.rec(self.now - timedelta(minutes=5), "12.00", session="s1")]
+            env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(alerts, "save_state") as save_mock, \
+                    mock.patch.object(alerts, "default_notifier") as notify_mock, \
+                    mock.patch.object(alerts, "notify_macos") as mac_mock, \
+                    mock.patch.object(alerts, "notify_linux") as linux_mock, \
+                    mock.patch.object(alerts.subprocess, "run") as run_mock:
+                diag = alerts.simulate_alerts(
+                    records, self.now, state_path=state_path, rates=self.rates,
+                )
+            save_mock.assert_not_called()
+            notify_mock.assert_not_called()
+            mac_mock.assert_not_called()
+            linux_mock.assert_not_called()
+            run_mock.assert_not_called()
+            self.assertFalse(missing_dir.exists())
+            self.assertFalse(state_path.exists())
+            self.assertTrue(diag["enabled"])
+            self.assertEqual(1, diag["session_count"])
+            self.assertEqual("critical", diag["highest_severity"])
+            self.assertEqual(1, len(diag["would_fire"]))
+            self.assertEqual([], diag["suppressed"])
+            item = diag["would_fire"][0]
+            self.assertEqual("opencode", item["source"])
+            self.assertEqual("absolute", item["reason"])
+            self.assertEqual("critical", item["severity"])
+            self.assertEqual(12.0, item["cost"])
+            json.dumps(diag, allow_nan=False)
+
+    def test_simulate_disabled_and_ignore_enabled_with_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            cooled_key = alerts._session_key("opencode", "s-cooled")
+            state = {
+                "v": 1,
+                "notified": {cooled_key: (self.now - timedelta(hours=23, minutes=59)).timestamp()},
+                "recent": [],
+            }
+            self.assertTrue(alerts.save_state(state, state_path))
+            before_bytes = state_path.read_bytes()
+
+            records = [
+                _AlertSimHelpers.rec(self.now - timedelta(minutes=5), "12.00", session="s-cooled"),
+                _AlertSimHelpers.rec(self.now - timedelta(minutes=5), "7.00", session="s-warn"),
+                _AlertSimHelpers.rec(self.now - timedelta(minutes=5), "1.00", session="s-normal"),
+            ]
+
+            with mock.patch.dict(os.environ, {alerts.ABSOLUTE_ENV: "5"}, clear=True):
+                diag_off = alerts.simulate_alerts(
+                    records, self.now, state_path=state_path, rates=self.rates,
+                )
+                diag_force = alerts.simulate_alerts(
+                    records, self.now, state_path=state_path, rates=self.rates, ignore_enabled=True,
+                )
+
+            self.assertEqual(before_bytes, state_path.read_bytes())
+
+            self.assertFalse(diag_off["enabled"])
+            self.assertEqual(3, diag_off["session_count"])
+            self.assertEqual([], diag_off["would_fire"])
+            self.assertEqual("none", diag_off["highest_severity"])
+            self.assertEqual(
+                ["disabled", "disabled"],
+                [item["suppression_reason"] for item in diag_off["suppressed"]],
+            )
+
+            self.assertFalse(diag_force["enabled"])
+            self.assertEqual(3, diag_force["session_count"])
+            self.assertEqual("warning", diag_force["highest_severity"])
+            self.assertEqual(1, len(diag_force["would_fire"]))
+            self.assertEqual("warning", diag_force["would_fire"][0]["severity"])
+            self.assertEqual(1, len(diag_force["suppressed"]))
+            self.assertEqual("cooldown", diag_force["suppressed"][0]["suppression_reason"])
+            self.assertEqual("critical", diag_force["suppressed"][0]["severity"])
+
+            # After 24h01m cooldown expires, both sessions would fire.
+            later = self.now + timedelta(hours=24, minutes=1)
+            records_later = [_AlertSimHelpers.rec(later - timedelta(minutes=5), "12.00", session="s-cooled")]
+            with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}, clear=True):
+                diag_later = alerts.simulate_alerts(
+                    records_later, later, state_path=state_path, rates=self.rates,
+                )
+            self.assertEqual(1, len(diag_later["would_fire"]))
+            self.assertEqual([], diag_later["suppressed"])
+            self.assertEqual("critical", diag_later["highest_severity"])
+
+    def test_simulate_absolute_override_and_invalid_threshold_no_env_fallback(self):
+        records = [_AlertSimHelpers.rec(self.now - timedelta(minutes=5), "8.00", session="s1")]
+        env = {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            from_env = alerts.simulate_alerts(records, self.now, rates=self.rates)
+            self.assertEqual(1, len(from_env["would_fire"]))
+
+            higher = alerts.simulate_alerts(
+                records, self.now, rates=self.rates, absolute=Decimal("10"),
+            )
+            self.assertEqual([], higher["would_fire"])
+            self.assertEqual("none", higher["highest_severity"])
+
+            bad_explicit = alerts.simulate_alerts(
+                records, self.now, rates=self.rates, absolute=float("nan"),
+            )
+            self.assertEqual([], bad_explicit["would_fire"])
+
+    def test_simulate_privacy_canary_and_strict_json(self):
+        raw_sid = "RAW_SESSION_ID_SIM_987654"
+        mac_path = "/Users/alice/private-repo/secret.py"
+        linux_path = "/home/bob/private-repo/secret.py"
+        win_path = "C:\\Users\\carol\\private-repo\\secret.py"
+        needles = (raw_sid, "/Users/", "/home/", "C:\\Users\\", "alice", "bob", "carol", "private-repo", "SECRET_PROMPT")
+        records = [
+            _AlertSimHelpers.rec(
+                self.now - timedelta(minutes=5),
+                "12.00",
+                source=mac_path,
+                session=raw_sid,
+                extra={
+                    "cwd": linux_path,
+                    "project": win_path,
+                    "path": mac_path,
+                    "prompt": "SECRET_PROMPT",
+                },
+            ),
+        ]
+        with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1"}, clear=True):
+            diag = alerts.simulate_alerts(
+                records, self.now, rates=self.rates, absolute=Decimal("5"),
+            )
+        blob = json.dumps(diag, ensure_ascii=False, allow_nan=False)
+        for needle in needles:
+            self.assertNotIn(needle, blob)
+        self.assertEqual("unknown", diag["would_fire"][0]["source"])
+
+    def test_simulate_non_finite_now_and_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            state_path.write_text("{corrupt", encoding="utf-8")
+            records = [_AlertSimHelpers.rec(self.now - timedelta(minutes=5), "6.00", session="s1")]
+            with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1", alerts.ABSOLUTE_ENV: "5"}, clear=True), \
+                    self.assertLogs("tokens.alerts", level="WARNING"):
+                diag = alerts.simulate_alerts(
+                    records, self.now, state_path=state_path, rates=self.rates,
+                )
+            self.assertEqual(1, len(diag["would_fire"]))
+            self.assertEqual("warning", diag["highest_severity"])
+
+        fake_now = mock.Mock(tzinfo=timezone.utc)
+        fake_now.timestamp.return_value = float("inf")
+        with mock.patch.dict(os.environ, {alerts.ALERTS_ENV: "1"}, clear=True):
+            empty_diag = alerts.simulate_alerts([], fake_now, rates=self.rates)
+        self.assertEqual(
+            {
+                "enabled": True,
+                "would_fire": [],
+                "suppressed": [],
+                "session_count": 0,
+                "highest_severity": "none",
+            },
+            empty_diag,
+        )
+
+
+class AlertHistorySummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+    def test_empty_or_missing_state_returns_zero_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope" / "alerts-v1.json"
+            summary = alerts.summarize_alert_history(missing, now=self.now)
+            self.assertFalse(missing.parent.exists())
+            self.assertEqual(
+                {
+                    "total": 0,
+                    "in_window": 0,
+                    "window_hours": 24.0,
+                    "max_cost": 0.0,
+                    "by_source": {},
+                    "by_reason": {"absolute": 0, "p99": 0},
+                    "by_severity": {"critical": 0, "warning": 0},
+                },
+                summary,
+            )
+            json.dumps(summary, allow_nan=False)
+
+    def test_buckets_window_and_max_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+            state = {
+                "v": 1,
+                "notified": {},
+                "recent": [
+                    {
+                        "source": "opencode",
+                        "label": "OpenCode",
+                        "cost": 12.5,
+                        "baseline": 1.0,
+                        "reason": "absolute",
+                        "severity": "critical",
+                        "message": "m1",
+                        "at": (self.now - timedelta(hours=1)).isoformat(timespec="seconds"),
+                        "at_ts": (self.now - timedelta(hours=1)).timestamp(),
+                    },
+                    {
+                        "source": "claude",
+                        "label": "Claude Code",
+                        "cost": 4.25,
+                        "baseline": 1.0,
+                        "reason": "p99",
+                        "severity": "warning",
+                        "message": "m2",
+                        "at": (self.now - timedelta(hours=23, minutes=59)).isoformat(timespec="seconds"),
+                        "at_ts": (self.now - timedelta(hours=23, minutes=59)).timestamp(),
+                    },
+                    {
+                        "source": "opencode",
+                        "label": "OpenCode",
+                        "cost": 30.0,
+                        "baseline": 2.0,
+                        "reason": "p99",
+                        "severity": "critical",
+                        "message": "m3",
+                        "at": (self.now - timedelta(hours=24)).isoformat(timespec="seconds"),
+                        "at_ts": (self.now - timedelta(hours=24)).timestamp(),
+                    },
+                    {
+                        "source": "codex",
+                        "label": "Codex",
+                        "cost": 9.0,
+                        "baseline": 0.0,
+                        "reason": "absolute",
+                        "severity": "warning",
+                        "message": "m4",
+                        "at": (self.now + timedelta(minutes=5)).isoformat(timespec="seconds"),
+                        "at_ts": (self.now + timedelta(minutes=5)).timestamp(),
+                    },
+                ],
+            }
+            self.assertTrue(alerts.save_state(state, state_path))
+            summary = alerts.summarize_alert_history(state_path, now=self.now, window_hours=24)
+            self.assertEqual(4, summary["total"])
+            self.assertEqual(2, summary["in_window"])
+            self.assertEqual(24.0, summary["window_hours"])
+            self.assertEqual(30.0, summary["max_cost"])
+            self.assertEqual({"claude": 1, "codex": 1, "opencode": 2}, summary["by_source"])
+            self.assertEqual({"absolute": 2, "p99": 2}, summary["by_reason"])
+            self.assertEqual({"critical": 2, "warning": 2}, summary["by_severity"])
+            json.dumps(summary, allow_nan=False)
+
+            short = alerts.summarize_alert_history(state_path, now=self.now, window_hours=2)
+            self.assertEqual(1, short["in_window"])
+            zero = alerts.summarize_alert_history(state_path, now=self.now, window_hours=0)
+            self.assertEqual(0, zero["in_window"])
+
+    def test_degrades_safely_on_malformed_state_and_bad_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corrupt = root / "corrupt.json"
+            for payload in ("{bad", "[]", '{"v":true,"notified":{},"recent":[]}', '{"v":99,"notified":{},"recent":[]}'):
+                corrupt.write_text(payload, encoding="utf-8")
+                with self.assertLogs("tokens.alerts", level="WARNING"):
+                    summary = alerts.summarize_alert_history(corrupt, now=self.now)
+                self.assertEqual(0, summary["total"])
+                self.assertEqual(0, summary["in_window"])
+                json.dumps(summary, allow_nan=False)
+
+            dir_path = root / "as-dir"
+            dir_path.mkdir()
+            with self.assertLogs("tokens.alerts", level="WARNING"):
+                self.assertEqual(0, alerts.summarize_alert_history(dir_path, now=self.now)["total"])
+
+            for bad_window in (True, False, -5, float("nan"), float("inf"), "bad"):
+                summary = alerts.summarize_alert_history(corrupt, now=self.now, window_hours=bad_window)
+                self.assertEqual(24.0, summary["window_hours"])
+            huge = alerts.summarize_alert_history(corrupt, now=self.now, window_hours=10**12)
+            self.assertEqual(87600.0, huge["window_hours"])
+
+            poisoned = {
+                "v": 1,
+                "notified": {},
+                "recent": [
+                    "not-a-dict",
+                    {"at_ts": float("nan"), "cost": 5.0},
+                    {"at_ts": True, "cost": 5.0},
+                    {
+                        "source": "/Users/alice/repo",
+                        "cost": float("nan"),
+                        "baseline": float("inf"),
+                        "reason": "bogus",
+                        "severity": "extreme",
+                        "message": "/Users/alice/secret",
+                        "at_ts": self.now.timestamp(),
+                    },
+                ],
+            }
+            with mock.patch.object(alerts, "load_state", return_value=poisoned):
+                summary = alerts.summarize_alert_history(now=self.now)
+            self.assertEqual(1, summary["total"])
+            self.assertEqual(1, summary["in_window"])
+            self.assertEqual(0.0, summary["max_cost"])
+            self.assertEqual({"unknown": 1}, summary["by_source"])
+            self.assertEqual({"absolute": 0, "p99": 1}, summary["by_reason"])
+            self.assertEqual({"critical": 0, "warning": 1}, summary["by_severity"])
+            blob = json.dumps(summary, allow_nan=False)
+            self.assertNotIn("/Users/alice", blob)
 
 
 if __name__ == "__main__":
