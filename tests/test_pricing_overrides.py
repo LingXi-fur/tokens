@@ -1699,5 +1699,224 @@ class PricingPresetPacksAndDiscountTests(unittest.TestCase):
                 self.assertNotIn("/secret/local/path", str(ctx.exception))
 
 
+class PricingComposeAndMarkdownTests(unittest.TestCase):
+    def _a(self) -> dict:
+        return {"overrides": {"m1": {"input": 1.0, "output": 2.0, "note": "A"}, "m2": {"input": 3, "output": 4}}}
+
+    def _b(self) -> dict:
+        return {"schema_version": 1, "overrides": {"m1": {"input": 5.0, "output": 6.0, "note": "B"}, "m3": {"free": True}}}
+
+    def test_compose_last_wins_and_reports_conflicts(self) -> None:
+        a, b = self._a(), self._b()
+        a_snap, b_snap = copy.deepcopy(a), copy.deepcopy(b)
+        out = pricing_overrides.compose_overrides_payloads(a, b)
+        self.assertEqual(out["schema_version"], 1)
+        self.assertEqual(sorted(out["overrides"]), ["m1", "m2", "m3"])
+        self.assertEqual(out["overrides"]["m1"]["input"], 5.0)
+        self.assertEqual(out["overrides"]["m1"]["note"], "B")
+        self.assertEqual(
+            out["conflicts"],
+            [{"model": "m1", "kept_source": 1, "dropped_sources": [0]}],
+        )
+        self.assertEqual(a, a_snap)
+        self.assertEqual(b, b_snap)
+        json.dumps(out, allow_nan=False)
+
+    def test_compose_first_wins(self) -> None:
+        out = pricing_overrides.compose_overrides_payloads(self._a(), self._b(), on_conflict="first")
+        self.assertEqual(out["overrides"]["m1"]["input"], 1.0)
+        self.assertEqual(
+            out["conflicts"],
+            [{"model": "m1", "kept_source": 0, "dropped_sources": [1]}],
+        )
+
+    def test_compose_error_mode(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            pricing_overrides.compose_overrides_payloads(self._a(), self._b(), on_conflict="error")
+        self.assertIn("m1", str(ctx.exception))
+        self.assertIn("[0, 1]", str(ctx.exception))
+
+    def test_compose_identical_rates_are_not_conflicts(self) -> None:
+        a = {"m1": {"input": 1, "output": 2, "note": "x"}}
+        b = {"overrides": {"m1": {"input": 1.0, "output": 2.0, "note": "y"}}}
+        for mode in ("last", "first", "error"):
+            with self.subTest(mode=mode):
+                out = pricing_overrides.compose_overrides_payloads(a, b, on_conflict=mode)
+                self.assertEqual(out["conflicts"], [])
+                self.assertEqual(
+                    out["overrides"]["m1"]["note"], "x" if mode == "first" else "y"
+                )
+
+    def test_compose_three_sources_partial_conflict(self) -> None:
+        p0 = {"m": {"input": 1, "output": 1}}
+        p1 = {"m": {"input": 1, "output": 1}}
+        p2 = {"m": {"input": 2, "output": 2}}
+        last = pricing_overrides.compose_overrides_payloads(p0, p1, p2)
+        self.assertEqual(
+            last["conflicts"], [{"model": "m", "kept_source": 2, "dropped_sources": [0, 1]}]
+        )
+        first = pricing_overrides.compose_overrides_payloads(p0, p1, p2, on_conflict="first")
+        self.assertEqual(
+            first["conflicts"], [{"model": "m", "kept_source": 0, "dropped_sources": [2]}]
+        )
+
+    def test_compose_single_payload_and_reasoning_preserved(self) -> None:
+        src = {"m": {"input": 1, "output": 2, "reasoning": 3}}
+        out = pricing_overrides.compose_overrides_payloads(src)
+        self.assertEqual(out["overrides"]["m"]["reasoning"], 3.0)
+        out["overrides"]["m"]["input"] = 99.0
+        self.assertEqual(src["m"]["input"], 1)
+        differing = pricing_overrides.compose_overrides_payloads(
+            src, {"m": {"input": 1, "output": 2, "reasoning": 4}}
+        )
+        self.assertEqual(len(differing["conflicts"]), 1)
+
+    def test_compose_rejects_bad_input(self) -> None:
+        good = {"m": {"input": 1, "output": 2}}
+        with self.assertRaises(ValueError):
+            pricing_overrides.compose_overrides_payloads()
+        for bad_mode in ("LAST", "", None, 1, "merge"):
+            with self.subTest(mode=bad_mode):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.compose_overrides_payloads(good, on_conflict=bad_mode)  # type: ignore[arg-type]
+                self.assertIn("on_conflict", str(ctx.exception))
+        for bad in (None, [], "x", {"m": {"input": -1, "output": 1}}, {"schema_version": 2, "overrides": {}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.compose_overrides_payloads(good, bad)
+                self.assertIn("source index 1", str(ctx.exception))
+
+    def test_compose_rejects_too_many_models(self) -> None:
+        a = {f"a{i}": {"input": 1, "output": 1} for i in range(300)}
+        b = {f"b{i}": {"input": 1, "output": 1} for i in range(300)}
+        with self.assertRaises(ValueError):
+            pricing_overrides.compose_overrides_payloads(a, b)
+
+    def test_compose_presets_end_to_end_with_plan_import(self) -> None:
+        custom = {"overrides": {"codellama:34b": {"input": 1.5, "output": 2.5}, "my-model": {"input": 1, "output": 2}}}
+        out = pricing_overrides.compose_overrides_payloads(
+            pricing_overrides.preset_pack_payload("local-ollama"),
+            pricing_overrides.preset_pack_payload("openrouter-free"),
+            custom,
+        )
+        self.assertEqual(
+            [c["model"] for c in out["conflicts"]], ["codellama:34b"]
+        )
+        plan = pricing_overrides.plan_overrides_import(out)
+        self.assertEqual(plan["resulting_count"], 6 + 6 + 1)
+        self.assertEqual(len(plan["added"]), 13)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "ov.json")
+            res = pricing_overrides.import_overrides_payload(out, path=target)
+            self.assertIn("my-model", res["added"])
+            with open(target, encoding="utf-8") as fh:
+                stored = json.load(fh)
+            self.assertEqual(stored["overrides"]["codellama:34b"]["input"], 1.5)
+
+    def test_render_markdown_basic_en(self) -> None:
+        payload = {
+            "overrides": {
+                "zeta": {"input": 1.5, "output": 2, "cache_read": 0.15, "reasoning": 3, "note": "n1"},
+                "alpha": {"free": True, "note": "local"},
+                "mid": {"input": 0, "output": 0},
+            }
+        }
+        snap = copy.deepcopy(payload)
+        md = pricing_overrides.render_overrides_markdown(payload, title="Pricing")
+        self.assertEqual(payload, snap)
+        lines = md.splitlines()
+        self.assertEqual(lines[0], "### Pricing")
+        self.assertIn("$/1M tokens", md)
+        header = "| Model | Input | Output | Cache read | Cache write | Reasoning | Note |"
+        self.assertIn(header, lines)
+        rows = [ln for ln in lines if ln.startswith("| `")]
+        self.assertEqual([r.split("`")[1] for r in rows], ["alpha", "mid", "zeta"])
+        self.assertEqual(
+            rows[0], "| `alpha` | $0 | $0 | $0 | $0 | - | **Free** local |"
+        )
+        self.assertEqual(rows[2], "| `zeta` | $1.5 | $2 | $0.15 | - | $3 | n1 |")
+        for ln in lines[lines.index(header):]:
+            if ln:
+                self.assertEqual(ln.count("|"), 8, ln)
+        md.encode("ascii")
+        md.encode("cp1252")
+        self.assertEqual(md, pricing_overrides.render_overrides_markdown(payload, title="Pricing"))
+        self.assertTrue(md.endswith("\n"))
+
+    def test_render_markdown_zh(self) -> None:
+        md = pricing_overrides.render_overrides_markdown(
+            {"m": {"input": 1, "output": 2}}, lang="zh"
+        )
+        self.assertIn("| 模型 | 输入 | 输出 | 缓存读取 | 缓存写入 | 推理 | 备注 |", md)
+        self.assertIn("—", md)
+        self.assertNotIn("Cache read", md)
+        free = pricing_overrides.render_overrides_markdown({"f": {"free": True}}, lang="zh")
+        self.assertIn("**免费**", free)
+
+    def test_render_markdown_empty_payload_is_one_line(self) -> None:
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                md = pricing_overrides.render_overrides_markdown({"overrides": {}}, lang=lang)
+                self.assertEqual(len(md.strip().splitlines()), 1)
+                self.assertNotIn("|", md)
+        en = pricing_overrides.render_overrides_markdown({})
+        en.encode("cp1252")
+        self.assertIn("No pricing overrides", en)
+
+    def test_render_markdown_sanitizes_cells(self) -> None:
+        model = "ev`il|mo\u2028del\u2029"
+        note = "a|b `c`\u2028d\u2029e\x1b f\x85g <img src=x> \u202ertl \u4e2d"
+        payload = {
+            "overrides": {
+                model: {"input": 1, "output": 2},
+                "ok": {"input": 1, "output": 2, "note": note.replace("\x1b", "")},
+            }
+        }
+        # note with raw control chars is rejected by the import validator itself
+        with self.assertRaises(ValueError):
+            pricing_overrides.render_overrides_markdown(
+                {"m": {"input": 1, "output": 2, "note": "x\ny"}}
+            )
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                md = pricing_overrides.render_overrides_markdown(payload, lang=lang, title="t|\u2028`x`")
+                for ch in ("\u2028", "\u2029", "\x85", "\x1b", "\u202e", "`c`", "<img"):
+                    self.assertNotIn(ch, md)
+                self.assertEqual(len(md.splitlines()), len(md.split("\n")) - 1)
+                for ln in md.splitlines():
+                    if ln.startswith("| ") and "---" not in ln:
+                        # exactly 7 cells: 8 pipes once escaped pipes are removed
+                        self.assertEqual(ln.replace("\\|", "").count("|"), 8, ln)
+                self.assertEqual(md.splitlines()[0].count("|"), 0)
+                if lang == "en":
+                    md.encode("ascii")
+                    md.encode("cp1252")
+                    self.assertIn("{U+4E2D}", md)
+                else:
+                    self.assertIn("中", md)
+
+    def test_render_markdown_validation_errors(self) -> None:
+        good = {"m": {"input": 1, "output": 2}}
+        for bad_lang in ("fr", "EN", None, 1):
+            with self.subTest(lang=bad_lang):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.render_overrides_markdown(good, lang=bad_lang)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pricing_overrides.render_overrides_markdown(good, title=5)  # type: ignore[arg-type]
+        for bad in (None, [], "x", {"m": {"input": float("nan"), "output": 1}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.render_overrides_markdown(bad)
+
+    def test_render_markdown_accepts_compose_output(self) -> None:
+        out = pricing_overrides.compose_overrides_payloads(
+            pricing_overrides.preset_pack_payload("local-vllm"), self._a()
+        )
+        md = pricing_overrides.render_overrides_markdown(out)
+        self.assertIn("`Qwen/Qwen2.5-Coder-32B-Instruct`", md)
+        self.assertIn("`m1`", md)
+        md.encode("cp1252")
+
+
 if __name__ == "__main__":
     unittest.main()

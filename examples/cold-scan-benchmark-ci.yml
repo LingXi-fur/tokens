@@ -1,0 +1,57 @@
+# Example GitHub Actions workflow: run the synthetic cold-scan benchmark in CI and
+# upload its JSON summary as an artifact, failing when scan time exceeds a budget.
+#
+# Usage: copy this file to `.github/workflows/tokens-cold-scan-benchmark.yml` in a
+# checkout of the tokens repository (it needs `scripts/bench_cold_scan.py`), then
+# tune `--budget-cold-ms` / `--budget-warm-ms` to your runner (exit 1 when exceeded).
+#
+# Privacy boundary: the benchmark generates synthetic logs in a temporary sandbox
+# and never reads your real AI CLI logs. The JSON summary contains no host paths.
+
+name: Tokens cold-scan benchmark
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  cold-scan-benchmark:
+    name: Benchmark cold and warm scans on synthetic data
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run synthetic cold-scan benchmark
+        # Budgets are generous for shared runners; tighten them once you have a baseline.
+        run: |
+          python scripts/bench_cold_scan.py \
+            --all-sources \
+            --small-files 20 \
+            --small-lines 50 \
+            --big-mb "" \
+            --json \
+            --budget-cold-ms 2000 \
+            --budget-warm-ms 1500 > cold-scan-benchmark.json
+
+      - name: Upload benchmark JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-scan-benchmark
+          path: cold-scan-benchmark.json
+          if-no-files-found: ignore
+          retention-days: 14
