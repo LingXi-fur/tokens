@@ -808,7 +808,7 @@ class StartupBenchScriptTests(unittest.TestCase):
         lines = proc.stdout.strip().splitlines()
         self.assertEqual(
             lines[0],
-            "| Command | Median ms | Min–Max ms | Modules | Peak RSS MB | Budget Status |",
+            "| Command | Median ms | Min-Max ms | Modules | Peak RSS MB | Budget Status |",
         )
         self.assertEqual(lines[1], "| --- | ---: | ---: | ---: | ---: | --- |")
         self.assertEqual(len(lines), 3)
@@ -868,11 +868,11 @@ class StartupBenchScriptTests(unittest.TestCase):
         md_lines = md.splitlines()
         self.assertEqual(
             md_lines[2],
-            "| `version` | 12.345 | 10.000–15.500 | 90 | n/a | PASS |",
+            "| `version` | 12.345 | 10.000-15.500 | 90 | n/a | PASS |",
         )
         self.assertEqual(
             md_lines[3],
-            "| `compare_help` | 50.000 | 48.000–52.000 | 250 | n/a | FAIL (modules_count) |",
+            "| `compare_help` | 50.000 | 48.000-52.000 | 250 | n/a | FAIL (modules_count) |",
         )
 
     def test_startup_budget_ci_example_security_and_flags(self):

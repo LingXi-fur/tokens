@@ -446,14 +446,14 @@ def format_markdown_report(
             str(violation["metric"])
         )
     lines = [
-        "| Command | Median ms | Min–Max ms | Modules | Peak RSS MB | Budget Status |",
+        "| Command | Median ms | Min-Max ms | Modules | Peak RSS MB | Budget Status |",
         "| --- | ---: | ---: | ---: | ---: | --- |",
     ]
     for item in results:
         status = _format_budget_status(item["name"], violations_by_cmd, has_budget)
         lines.append(
             f"| `{item['name']}` | {item['median_ms']:.3f} | "
-            f"{item['min_ms']:.3f}–{item['max_ms']:.3f} | "
+            f"{item['min_ms']:.3f}-{item['max_ms']:.3f} | "
             f"{item['modules_count']} | {_format_rss(item['peak_rss_mb'])} | {status} |"
         )
     return "\n".join(lines)

@@ -3211,6 +3211,7 @@ class CompareBudgetFilterTests(unittest.TestCase):
         probe = (
             "import contextlib, io, json, sys\n"
             "import tokens_cli.cli as cli\n"
+            "import tokens_cli.config\n"
             "before = set(sys.modules)\n"
             "with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n"
             "    try:\n"
