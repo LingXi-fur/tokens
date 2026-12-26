@@ -20,7 +20,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import ntpath
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -188,6 +190,173 @@ def discover() -> list[str]:
 
     found.sort()
     return found
+
+
+def inspect_pi_roots(
+    *,
+    home: str | None = None,
+    env=None,
+    platform_name: str | None = None,
+) -> dict:
+    """Read-only, privacy-safe diagnostics across ``PI_CODING_AGENT_DIR`` and default root.
+
+    Inspects configured ``PI_CODING_AGENT_DIR`` entries (if any) and the default
+    ``~/.pi/agent/sessions`` candidate root without opening any file or writing
+    to disk. Never includes real host paths, usernames, directory names, or raw
+    environment variable values in output.
+    """
+    env_map = os.environ if env is None else env
+    native = platform_name is None
+    plat = sys.platform if platform_name is None else platform_name
+    is_win = plat == "win32"
+    pathmod = os.path if native else (ntpath if is_win else posixpath)
+    sep = os.pathsep if native else (";" if is_win else ":")
+    norm = pathmod.normpath
+    base_home = config._home(home)
+    probe_fs = native or (is_win == (sys.platform == "win32"))
+
+    env_parts: list[str] = []
+    override = env_map.get("PI_CODING_AGENT_DIR")
+    if isinstance(override, str) and override.strip():
+        env_parts = [entry.strip() for entry in override.split(sep) if entry.strip()]
+    configured_override = bool(env_parts)
+
+    candidates: list[tuple[str, str]] = []
+    for raw_entry in env_parts:
+        if "\x00" in raw_entry:
+            candidates.append(("env", raw_entry))
+            continue
+        try:
+            candidates.append(("env", norm(raw_entry)))
+        except (OSError, ValueError):
+            candidates.append(("env", raw_entry))
+
+    default_root = norm(pathmod.join(base_home, ".pi", "agent", "sessions"))
+    candidates.append(("default", default_root))
+
+    seen_root_keys: set[str] = set()
+    seen_root_inodes: set[tuple[int, int]] = set()
+    seen_dir_keys: set[str] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
+    seen_file_keys: set[str] = set()
+    seen_file_inodes: set[tuple[int, int]] = set()
+
+    roots_out: list[dict] = []
+    existing_roots = 0
+    unique_active_roots = 0
+    deduped_roots = 0
+    total_session_files = 0
+
+    for source_kind, root_path in candidates:
+        exists = False
+        session_file_count = 0
+        deduped_duplicate = False
+
+        if probe_fs and "\x00" not in root_path:
+            try:
+                root_st = os.stat(root_path)
+            except (OSError, ValueError):
+                root_st = None
+            if root_st is not None and stat.S_ISDIR(root_st.st_mode):
+                exists = True
+                root_ino = (root_st.st_dev, root_st.st_ino) if root_st.st_ino else None
+                root_key = _canon_key(root_path, fallback_abs=True)
+                if root_key in seen_root_keys or (
+                    root_ino is not None and root_ino in seen_root_inodes
+                ):
+                    deduped_duplicate = True
+                else:
+                    seen_root_keys.add(root_key)
+                    if root_ino is not None:
+                        seen_root_inodes.add(root_ino)
+                    try:
+                        root_real = os.path.realpath(root_path)
+                    except (OSError, ValueError):
+                        root_real = None
+                    if root_real is not None:
+                        stack: list[tuple[str, object | None]] = [(root_path, root_st)]
+                        while stack:
+                            current, pre_st = stack.pop()
+                            dir_key = _canon_key(current, fallback_abs=True)
+                            if dir_key in seen_dir_keys:
+                                continue
+                            if pre_st is not None:
+                                dir_st = pre_st
+                            else:
+                                try:
+                                    dir_st = os.stat(current, follow_symlinks=False)
+                                except (OSError, ValueError):
+                                    continue
+                            if not stat.S_ISDIR(dir_st.st_mode):
+                                continue
+                            dir_ino = (dir_st.st_dev, dir_st.st_ino) if dir_st.st_ino else None
+                            if dir_ino is not None and dir_ino in seen_dir_inodes:
+                                continue
+                            seen_dir_keys.add(dir_key)
+                            if dir_ino is not None:
+                                seen_dir_inodes.add(dir_ino)
+                            try:
+                                with os.scandir(current) as it:
+                                    entries = list(it)
+                            except (OSError, ValueError):
+                                continue
+                            for entry in entries:
+                                try:
+                                    if entry.is_symlink():
+                                        continue
+                                    if entry.is_dir(follow_symlinks=False):
+                                        if _within_root(root_real, entry.path):
+                                            stack.append((entry.path, None))
+                                        continue
+                                    if not entry.name.lower().endswith(".jsonl"):
+                                        continue
+                                    if not _within_root(root_real, entry.path):
+                                        continue
+                                    file_st = os.stat(entry.path, follow_symlinks=False)
+                                except (OSError, ValueError):
+                                    continue
+                                if not stat.S_ISREG(file_st.st_mode):
+                                    continue
+                                file_key = _canon_key(entry.path, fallback_abs=True)
+                                if file_key in seen_file_keys:
+                                    continue
+                                file_ino = (file_st.st_dev, file_st.st_ino) if file_st.st_ino else None
+                                if file_ino is not None and file_ino in seen_file_inodes:
+                                    continue
+                                seen_file_keys.add(file_key)
+                                if file_ino is not None:
+                                    seen_file_inodes.add(file_ino)
+                                session_file_count += 1
+
+        if exists:
+            existing_roots += 1
+            if deduped_duplicate:
+                deduped_roots += 1
+            else:
+                unique_active_roots += 1
+                total_session_files += session_file_count
+
+        roots_out.append(
+            {
+                "source_kind": source_kind,
+                "exists": exists,
+                "session_file_count": session_file_count,
+                "deduped_duplicate": deduped_duplicate,
+            }
+        )
+
+    return {
+        "source": "pi",
+        "configured_override": configured_override,
+        "roots": roots_out,
+        "summary": {
+            "total_candidates": len(roots_out),
+            "existing_roots": existing_roots,
+            "unique_active_roots": unique_active_roots,
+            "deduped_roots": deduped_roots,
+            "total_session_files": total_session_files,
+        },
+    }
 
 
 def _reject_json_constant(value: str):
