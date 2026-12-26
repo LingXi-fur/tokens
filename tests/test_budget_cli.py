@@ -2445,7 +2445,6 @@ class TestBudgetStatusExports(_TempCacheMixin, unittest.TestCase):
             ["budget", "status", "--format", ""],
             ["budget", "set", "--monthly", "100", "--format", "csv"],
             ["budget", "clear", "--format", "markdown"],
-            ["budget", "check", "--demo", "--format", "markdown"],
             ["budget", "check", "--demo", "--format", "csv"],
         ]
         for argv in bad_cases:
@@ -2471,7 +2470,8 @@ class TestBudgetStatusExports(_TempCacheMixin, unittest.TestCase):
             code, check_help, _ = _run_cli(["budget", "check", "--help", "--lang", lang])
             self.assertEqual(0, code)
             self.assertIn("github-summary", check_help)
-            self.assertNotIn("markdown", check_help)
+            self.assertIn("markdown", check_help)
+            self.assertIn("md", check_help)
 
         # budget check --format github-summary remains intact.
         code, gh_out, err = _run_cli(["budget", "check", "--demo", "--format", "github-summary"])
@@ -3206,6 +3206,262 @@ class TestBudgetSmartSuggest(_TempCacheMixin, unittest.TestCase):
             self.assertEqual(0, code)
             self.assertIn("--suggest", help_out)
             self.assertIn("--buffer", help_out)
+
+
+class TestBudgetCheckMarkdownAndMutex(_TempCacheMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        orig_tz = config.timezone_name()
+        self.addCleanup(config.set_timezone, orig_tz)
+        config.set_timezone("UTC")
+
+    def _assert_table_rows_intact(self, md_text):
+        table_rows = [ln for ln in md_text.splitlines() if ln.startswith("|")]
+        self.assertGreaterEqual(len(table_rows), 4, md_text)
+        for row in table_rows:
+            unescaped = [
+                i for i, ch in enumerate(row)
+                if ch == "|" and (i == 0 or row[i - 1] != "\\")
+            ]
+            # 5 columns -> 6 unescaped pipe delimiters (leading + 4 inner + trailing).
+            self.assertEqual(6, len(unescaped), f"broken table row: {row!r}")
+
+    def test_check_format_aliases_defaults_duplicates_and_conflicts_en_zh(self):
+        code, term_def, err = _run_cli(["budget", "check", "--demo"])
+        self.assertEqual(0, code, err)
+        code, term_exp, err = _run_cli(["budget", "check", "--demo", "--format", "term"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(term_def, term_exp)
+
+        code, json_flag, err = _run_cli(["budget", "check", "--demo", "--json"])
+        self.assertEqual(0, code, err)
+        code, json_fmt, err = _run_cli(["budget", "check", "--demo", "--format", "json"])
+        self.assertEqual(0, code, err)
+        code, json_both, err = _run_cli(["budget", "check", "--demo", "--json", "--format", "json"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(json_flag, json_fmt)
+        self.assertEqual(json_flag, json_both)
+        json.loads(json_fmt, parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(c)))
+
+        for lang in ("en", "zh"):
+            code_m, md_full, err_m = _run_cli(["budget", "check", "--demo", "--format", "markdown", "--lang", lang])
+            self.assertEqual(0, code_m, err_m)
+            code_a, md_alias, err_a = _run_cli(["budget", "check", "--demo", "--format", "md", "--lang", lang])
+            self.assertEqual(0, code_a, err_a)
+            self.assertEqual(md_full, md_alias)
+            if lang == "en":
+                md_full.encode("ascii")
+                md_full.encode("cp1252")
+
+        bad_cases = [
+            ["budget", "check", "--demo", "--format", "term", "--format", "term"],
+            ["budget", "check", "--demo", "--format", "json", "--format", "markdown"],
+            ["budget", "check", "--demo", "--format", "md", "--format", "markdown"],
+            ["budget", "check", "--demo", "--format", "github-summary", "--format", "md"],
+            ["budget", "check", "--demo", "--json", "--format", "markdown"],
+            ["budget", "check", "--demo", "--format", "markdown", "--json"],
+            ["budget", "check", "--demo", "--json", "--format", "md"],
+            ["budget", "check", "--demo", "--format", "md", "--json"],
+            ["budget", "check", "--demo", "--format", "yaml"],
+            ["budget", "check", "--demo", "--format", "csv"],
+            ["budget", "check", "--demo", "--format="],
+            ["budget", "check", "--demo", "--format", "bad\u2028line"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv, lang="en"):
+                code, out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected 2 for {argv}, got {code}")
+                self.assertEqual("", out)
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+            with self.subTest(argv=argv, lang="zh"):
+                code, out, err = _run_cli([*argv, "--lang", "zh"])
+                self.assertEqual(2, code, f"expected 2 for {argv} (zh), got {code}")
+                self.assertEqual("", out)
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv} (zh): {err!r}")
+                self.assertIn("参数错误：", err)
+
+    def test_check_markdown_bilingual_cards_exit_codes_and_demo_read_only(self):
+        with (
+            mock.patch.object(budget_cli, "load_budget", side_effect=AssertionError("demo must not read config")),
+            mock.patch.object(budget_cli, "save_budget", side_effect=AssertionError("demo must not write config")),
+            mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("demo must not read logs")),
+        ):
+            # PASS (monthly=200, daily=20, tool claude=100 -> all under 80% warn)
+            code, md_pass, err = _run_cli([
+                "budget", "check", "--demo", "--monthly", "200", "--daily", "20",
+                "--tool", "claude=100", "--format", "markdown", "--lang", "en",
+            ])
+            self.assertEqual(0, code, err)
+            md_pass.encode("ascii")
+            md_pass.encode("cp1252")
+            self.assertTrue(md_pass.startswith("### tokens budget check - PASS [Demo]"))
+            self.assertIn("| Scope | Spent | Limit | Pct | Status |", md_pass)
+            self.assertIn("| Monthly (", md_pass)
+            self.assertIn("| Daily (", md_pass)
+            self.assertIn("| Tool: Claude Code (", md_pass)
+            self.assertIn("| PASS |", md_pass)
+            self.assertNotIn("| EXCEEDED |", md_pass)
+            self._assert_table_rows_intact(md_pass)
+
+            # WARN -> exit 0 on over, exit 10 on warn
+            code, md_warn, err = _run_cli([
+                "budget", "check", "--demo", "--fail-on", "warn", "--format", "md", "--lang", "en",
+            ])
+            self.assertEqual(10, code, err)
+            md_warn.encode("ascii")
+            self.assertTrue(md_warn.startswith("### tokens budget check - WARN [Demo]"))
+            self.assertIn("| WARN |", md_warn)
+            self.assertIn("125,000", md_warn)
+            self._assert_table_rows_intact(md_warn)
+
+            # EXCEEDED (monthly + daily + tool) -> exit 11 EN & ZH
+            code, md_over_en, err = _run_cli([
+                "budget", "check", "--demo", "--monthly", "50", "--daily", "5",
+                "--tool", "claude=40", "--format", "markdown", "--lang", "en",
+            ])
+            self.assertEqual(11, code, err)
+            md_over_en.encode("ascii")
+            md_over_en.encode("cp1252")
+            self.assertTrue(md_over_en.startswith("### tokens budget check - EXCEEDED [Demo]"))
+            self.assertEqual(3, md_over_en.count("| EXCEEDED |"))
+            self.assertIn("`monthly_over`", md_over_en)
+            self.assertIn("`daily_over`", md_over_en)
+            self.assertIn("`tool_over:claude`", md_over_en)
+            self._assert_table_rows_intact(md_over_en)
+
+            code, md_over_zh, err = _run_cli([
+                "budget", "check", "--demo", "--monthly", "50", "--daily", "5",
+                "--tool", "claude=40", "--format", "md", "--lang", "zh",
+            ])
+            self.assertEqual(11, code, err)
+            self.assertTrue(md_over_zh.startswith("### 花费预算门禁 - EXCEEDED [示例]"))
+            self.assertIn("| 范围 | 花费 | 上限 | 占比 | 状态 |", md_over_zh)
+            self.assertIn("| 本月（", md_over_zh)
+            self.assertIn("| 今日（", md_over_zh)
+            self.assertIn("| 工具：Claude Code（", md_over_zh)
+            self.assertEqual(3, md_over_zh.count("| EXCEEDED |"))
+            self.assertIn("- 失败策略：`--fail-on over`（退出码 11）", md_over_zh)
+            self._assert_table_rows_intact(md_over_zh)
+
+        # Unconfigured with and without --allow-unconfigured
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")):
+            code, md_unconf, err = _run_cli(["budget", "check", "--format", "markdown", "--lang", "en"])
+            self.assertEqual(2, code, err)
+            md_unconf.encode("ascii")
+            self.assertTrue(md_unconf.startswith("### tokens budget check - UNCONFIGURED"))
+            code, md_unconf_ok, err = _run_cli([
+                "budget", "check", "--allow-unconfigured", "--format", "md", "--lang", "zh",
+            ])
+            self.assertEqual(0, code, err)
+            self.assertTrue(md_unconf_ok.startswith("### 花费预算门禁 - UNCONFIGURED"))
+            self.assertIn("尚未配置预算上限", md_unconf_ok)
+
+    def test_check_markdown_sanitizes_hostile_cells_bools_and_paths(self):
+        hostile = {
+            "schema": 1,
+            "action": "check",
+            "status": "over",
+            "exit_code": 11,
+            "fail_on": "over`x\ny",
+            "reasons": ["monthly_over", "tool_over:bad|tool`name\nline\u2028z"],
+            "timezone": "UTC",
+            "month": "2026-12|evil\nline",
+            "today": "2026-12-26`day\r\nx",
+            "days_elapsed": True,
+            "days_in_month": 31,
+            "days_left": True,
+            "config_path": "/secret/local/budget-v1.json",
+            "limits": {
+                "monthly_usd": 100.0,
+                "daily_usd": None,
+                "warn_percent": True,
+                "tool_monthly_usd": {},
+            },
+            "tool_monthly_usd": {},
+            "tool_budgets": [
+                {
+                    "source": "bad|tool`name\\x\nline\u0085\u2029z",
+                    "limit_usd": 40.0,
+                    "spent_usd": 52.3,
+                    "percent": float("nan"),
+                    "warn": False,
+                    "over": False,  # derived from spent >= limit
+                },
+            ],
+            "spend": {
+                "month_usd": 120.0,
+                "today_usd": float("inf"),
+                "month_percent": 120.0,
+                "daily_percent": True,
+                "daily_burn_usd": float("nan"),
+            },
+            "projected_month_usd": True,
+            "projected_cap_day": "2026-12-26|cap\nx",
+            "days_until_cap": 0,
+            "forecast": {
+                "remaining_days": 6,
+                "safe_daily_allowance_usd": 0.0,
+                "overage_usd": 20.0,
+                "pace_trend": "accelerating",
+                "trend_pct": 25.0,
+                "weekday_weighted_projected_usd": 145.0,
+            },
+            "by_source": [
+                {"source": "a|b`c\\d\ne", "spent_usd": 52.3, "share_pct": 43.6},
+            ],
+            "unpriced_tokens": True,
+            "demo": False,
+        }
+        rendered = budget_cli.format_check_markdown(hostile, lang="en")
+        rendered.encode("ascii")
+        rendered.encode("cp1252")
+        self.assertNotIn("/secret/local/budget-v1.json", rendered)
+        self.assertIn("2026-12\\|evil line", rendered)
+        self.assertIn("2026-12-26\\`day x", rendered)
+        self.assertIn("bad\\|tool\\`name\\\\x line z", rendered)
+        self.assertIn("| EXCEEDED |", rendered)
+        self.assertIn("a\\|b\\`c\\\\d e $52.30 (43.6%)", rendered)
+        self.assertIn("; Monthly cap reached", rendered)
+        self.assertIn("- Over monthly budget by $20.00", rendered)
+        self.assertNotIn("tokens this month have no official reference price", rendered)
+        self._assert_table_rows_intact(rendered)
+        # No raw control characters or Unicode line separators may survive.
+        for bad_ch in ("\r", "\u0085", "\u2028", "\u2029", "\x00"):
+            self.assertNotIn(bad_ch, rendered)
+
+    def test_status_suggest_and_history_mutually_exclusive_en_zh(self):
+        cases = [
+            ["budget", "status", "--suggest", "--history"],
+            ["budget", "status", "--history", "--suggest"],
+            ["budget", "status", "--suggest", "--history", "6"],
+            ["budget", "status", "--history=3", "--suggest"],
+            ["budget", "status", "--demo", "--suggest", "--history", "--format", "csv"],
+            ["budget", "status", "--demo", "--suggest", "--history", "6", "--format", "json"],
+            ["budget", "status", "--demo", "--suggest", "--history", "6", "--format", "markdown"],
+            ["budget", "status", "--demo", "--suggest", "--history", "6", "--format", "term"],
+            ["budget", "--suggest", "--history", "--format", "csv"],
+        ]
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must fail before reading logs")):
+            for argv in cases:
+                with self.subTest(argv=argv, lang="en"):
+                    code, out, err = _run_cli(argv)
+                    self.assertEqual(2, code, f"expected 2 for {argv}, got {code}")
+                    self.assertEqual("", out)
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(1, len(lines), f"expected single-line stderr: {err!r}")
+                    self.assertIn("--suggest", err)
+                    self.assertIn("--history", err)
+                with self.subTest(argv=argv, lang="zh"):
+                    code, out, err = _run_cli([*argv, "--lang", "zh"])
+                    self.assertEqual(2, code, f"expected 2 for {argv} (zh), got {code}")
+                    self.assertEqual("", out)
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(1, len(lines), f"expected single-line stderr: {err!r}")
+                    self.assertIn("参数错误：", err)
+                    self.assertIn("--suggest", err)
+                    self.assertIn("--history", err)
 
 
 if __name__ == "__main__":

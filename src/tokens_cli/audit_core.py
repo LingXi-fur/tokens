@@ -1141,3 +1141,290 @@ def detect_expensive_sessions(
             "total_outlier_spend_usd": 0.0 if total_outlier_spend_f is None else total_outlier_spend_f,
         },
     }
+
+
+def _norm_zero(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    return 0.0 if val == 0.0 else val
+
+
+def _pct_change_float(
+    current: Optional[Decimal],
+    prior: Optional[Decimal],
+    ndigits: int = 2,
+) -> Optional[float]:
+    if current is None or prior is None or prior <= _ZERO:
+        return None
+    if not current.is_finite() or not prior.is_finite():
+        return None
+    try:
+        pct = ((current - prior) / prior) * _HUNDRED
+    except (InvalidOperation, ZeroDivisionError):
+        return None
+    if not pct.is_finite():
+        return None
+    return _norm_zero(_safe_round_float(pct, ndigits))
+
+
+def _summarize_efficiency_period(
+    records: Any,
+    rates_table: Dict[str, Any],
+) -> Dict[str, Any]:
+    calls = 0
+    tokens = 0
+    input_tokens = 0
+    cache_read_tokens = 0
+    cache_write_tokens = 0
+    spend_dec = _ZERO
+    by_model: Dict[str, Decimal] = {}
+    skipped = 0
+    unpriced = 0
+
+    if _is_record_sequence(records):
+        for record in records:
+            if not isinstance(record, dict):
+                skipped += 1
+                continue
+            model = record.get("model")
+            if not isinstance(model, str) or not model.strip():
+                skipped += 1
+                continue
+            parts, _rates, cost_dec = _extract_priced_record(record, rates_table)
+            if parts is None or cost_dec is None:
+                unpriced += 1
+                continue
+            inp, out, cache_read, cache_write, reasoning = parts
+            rec_tokens = inp + out + cache_read + cache_write + reasoning
+            calls += 1
+            tokens += rec_tokens
+            input_tokens += inp
+            cache_read_tokens += cache_read
+            cache_write_tokens += cache_write
+            spend_dec += cost_dec
+            by_model[model] = by_model.get(model, _ZERO) + cost_dec
+
+    has_data = calls > 0
+    prompt_tokens = input_tokens + cache_read_tokens + cache_write_tokens
+
+    eff_unit_dec: Optional[Decimal] = None
+    if tokens > 0 and spend_dec.is_finite():
+        try:
+            cand = (spend_dec / Decimal(tokens)) * _MILLION
+            if cand.is_finite():
+                eff_unit_dec = cand
+        except (InvalidOperation, ZeroDivisionError):
+            eff_unit_dec = None
+
+    cache_hit_dec: Optional[Decimal] = None
+    if prompt_tokens > 0:
+        try:
+            cand = Decimal(cache_read_tokens) / Decimal(prompt_tokens)
+            if cand.is_finite():
+                cache_hit_dec = cand
+        except (InvalidOperation, ZeroDivisionError):
+            cache_hit_dec = None
+
+    spend_f = _norm_zero(_safe_round_float(spend_dec, 6)) if spend_dec.is_finite() else None
+    eff_unit_f = _norm_zero(_safe_round_float(eff_unit_dec, 4)) if eff_unit_dec is not None else None
+    cache_hit_f = _norm_zero(_safe_round_float(cache_hit_dec, 6)) if cache_hit_dec is not None else None
+
+    score: Optional[int] = None
+    grade: Optional[str] = None
+    if has_data:
+        single_diff = {
+            "schema": 1,
+            "anonymized": False,
+            "metrics": {
+                "requests": {"current": calls, "previous": None},
+                "total_tokens": {"current": tokens, "previous": None},
+                "cost_usd": {"current": spend_f, "previous": None},
+                "unpriced_tokens": {"current": 0, "previous": 0},
+                "cache_hit_rate": {"current": cache_hit_f, "previous": None},
+            },
+            "models": [],
+            "sources": [],
+            "projects": [],
+        }
+        eff_res = analyze_efficiency(single_diff, anonymize=False)
+        score = eff_res.get("score")
+        grade = eff_res.get("grade")
+
+    return {
+        "summary": {
+            "calls": calls,
+            "tokens": tokens,
+            "spend_usd": spend_f,
+            "effective_usd_per_1m": eff_unit_f,
+            "cache_hit_rate": cache_hit_f,
+            "efficiency_score": score,
+            "grade": grade,
+            "skipped_records": skipped,
+            "unpriced_records": unpriced,
+        },
+        "spend_dec": spend_dec,
+        "eff_unit_dec": eff_unit_dec,
+        "cache_hit_dec": cache_hit_dec,
+        "by_model": by_model,
+    }
+
+
+def _classify_period_trend(
+    cur_calls: int,
+    prior_calls: int,
+    cur_score: Optional[int],
+    prior_score: Optional[int],
+    cur_unit_dec: Optional[Decimal],
+    prior_unit_dec: Optional[Decimal],
+    cache_pp_dec: Optional[Decimal],
+) -> str:
+    if cur_calls <= 0 or prior_calls <= 0 or cur_score is None or prior_score is None:
+        return "insufficient_data"
+    score_delta = cur_score - prior_score
+    if score_delta != 0:
+        return "improved" if score_delta > 0 else "regressed"
+    if cur_unit_dec is not None and prior_unit_dec is not None and cur_unit_dec.is_finite() and prior_unit_dec.is_finite():
+        if prior_unit_dec > _ZERO:
+            try:
+                unit_pct = ((cur_unit_dec - prior_unit_dec) / prior_unit_dec) * _HUNDRED
+            except (InvalidOperation, ZeroDivisionError):
+                unit_pct = None
+            if unit_pct is not None and unit_pct.is_finite():
+                if unit_pct <= -_ONE:
+                    return "improved"
+                if unit_pct >= _ONE:
+                    return "regressed"
+        elif cur_unit_dec > _ZERO:
+            return "regressed"
+    if cache_pp_dec is not None and cache_pp_dec.is_finite():
+        if cache_pp_dec >= _ONE:
+            return "improved"
+        if cache_pp_dec <= -_ONE:
+            return "regressed"
+    return "steady"
+
+
+def compare_efficiency_periods(
+    current_records: Sequence[Dict[str, Any]],
+    prior_records: Sequence[Dict[str, Any]],
+    *,
+    top_movers: int = 5,
+    rates_table: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compare efficiency and exact Decimal cost metrics across two record periods."""
+    top_limit = 5 if (isinstance(top_movers, bool) or not isinstance(top_movers, int)) else max(0, top_movers)
+    table = _resolve_rates_table(rates_table)
+
+    cur_data = _summarize_efficiency_period(current_records, table)
+    prior_data = _summarize_efficiency_period(prior_records, table)
+
+    cur_summary: Dict[str, Any] = cur_data["summary"]
+    prior_summary: Dict[str, Any] = prior_data["summary"]
+    cur_spend_dec: Decimal = cur_data["spend_dec"]
+    prior_spend_dec: Decimal = prior_data["spend_dec"]
+    cur_unit_dec: Optional[Decimal] = cur_data["eff_unit_dec"]
+    prior_unit_dec: Optional[Decimal] = prior_data["eff_unit_dec"]
+    cur_cache_dec: Optional[Decimal] = cur_data["cache_hit_dec"]
+    prior_cache_dec: Optional[Decimal] = prior_data["cache_hit_dec"]
+
+    spend_delta_f: Optional[float] = None
+    if cur_spend_dec.is_finite() and prior_spend_dec.is_finite():
+        spend_delta_f = _norm_zero(_safe_round_float(cur_spend_dec - prior_spend_dec, 6))
+    spend_pct = _pct_change_float(cur_spend_dec, prior_spend_dec, 2)
+
+    tokens_delta = cur_summary["tokens"] - prior_summary["tokens"]
+    tokens_pct = _pct_change_float(Decimal(cur_summary["tokens"]), Decimal(prior_summary["tokens"]), 2)
+
+    eff_delta_f: Optional[float] = None
+    eff_delta_pct: Optional[float] = None
+    if cur_unit_dec is not None and prior_unit_dec is not None:
+        eff_delta_f = _norm_zero(_safe_round_float(cur_unit_dec - prior_unit_dec, 4))
+        eff_delta_pct = _pct_change_float(cur_unit_dec, prior_unit_dec, 2)
+
+    cache_pp_dec: Optional[Decimal] = None
+    cache_pp_f: Optional[float] = None
+    if cur_cache_dec is not None and prior_cache_dec is not None:
+        try:
+            cand = (cur_cache_dec - prior_cache_dec) * _HUNDRED
+            if cand.is_finite():
+                cache_pp_dec = cand
+                cache_pp_f = _norm_zero(_safe_round_float(cand, 4))
+        except InvalidOperation:
+            cache_pp_dec = None
+            cache_pp_f = None
+
+    cur_score: Optional[int] = cur_summary["efficiency_score"]
+    prior_score: Optional[int] = prior_summary["efficiency_score"]
+    cur_grade: Optional[str] = cur_summary["grade"]
+    prior_grade: Optional[str] = prior_summary["grade"]
+
+    score_delta: Optional[int] = (
+        cur_score - prior_score
+        if cur_score is not None and prior_score is not None
+        else None
+    )
+    grade_change: Optional[str] = (
+        f"{prior_grade}->{cur_grade}"
+        if prior_grade is not None and cur_grade is not None
+        else None
+    )
+
+    trend = _classify_period_trend(
+        cur_summary["calls"],
+        prior_summary["calls"],
+        cur_score,
+        prior_score,
+        cur_unit_dec,
+        prior_unit_dec,
+        cache_pp_dec,
+    )
+
+    cur_models: Dict[str, Decimal] = cur_data["by_model"]
+    prior_models: Dict[str, Decimal] = prior_data["by_model"]
+    all_models = set(cur_models.keys()) | set(prior_models.keys())
+    ranked_movers: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    for raw_model in all_models:
+        cur_m = cur_models.get(raw_model, _ZERO)
+        prior_m = prior_models.get(raw_model, _ZERO)
+        if not cur_m.is_finite() or not prior_m.is_finite():
+            continue
+        delta_m = cur_m - prior_m
+        if delta_m == _ZERO or not delta_m.is_finite():
+            continue
+        cur_f = _norm_zero(_safe_round_float(cur_m, 6))
+        prior_f = _norm_zero(_safe_round_float(prior_m, 6))
+        delta_f = _norm_zero(_safe_round_float(delta_m, 6))
+        if cur_f is None or prior_f is None or delta_f is None or delta_f == 0.0:
+            continue
+        safe_label = _safe_name({"model": raw_model}, "model", "Model", anon=False)
+        mover = {
+            "model": safe_label,
+            "current_spend_usd": cur_f,
+            "prior_spend_usd": prior_f,
+            "delta_spend_usd": delta_f,
+            "delta_pct": _pct_change_float(cur_m, prior_m, 2),
+        }
+        sort_key = (-abs(delta_m), -cur_m, -prior_m, safe_label, raw_model)
+        ranked_movers.append((sort_key, mover))
+
+    ranked_movers.sort(key=lambda item: item[0])
+    movers = [item[1] for item in ranked_movers[:top_limit]] if top_limit > 0 else []
+
+    return {
+        "schema": 1,
+        "current": cur_summary,
+        "prior": prior_summary,
+        "deltas": {
+            "spend_usd": spend_delta_f,
+            "spend_pct": spend_pct,
+            "tokens": tokens_delta,
+            "tokens_pct": tokens_pct,
+            "effective_usd_per_1m": eff_delta_f,
+            "effective_usd_per_1m_pct": eff_delta_pct,
+            "cache_hit_rate_pp": cache_pp_f,
+            "efficiency_score_delta": score_delta,
+            "grade_change": grade_change,
+            "trend": trend,
+        },
+        "top_movers": movers,
+    }

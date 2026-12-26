@@ -776,5 +776,286 @@ class QwenParseAndIntegrationTests(unittest.TestCase):
         self.assertEqual(expected_parse_errors, report.get("skipped", {}).get("qwen", {}).get("parse_error"))
 
 
+class QwenRootInspectorTests(unittest.TestCase):
+    def test_empty_defaults_and_privacy_contract_all_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "synthetic-alice"
+            for plat, env in (
+                ("darwin", {}),
+                ("linux", {}),
+                ("win32", {}),
+            ):
+                home_arg = r"C:\SyntheticUser" if plat == "win32" else str(fake_home)
+                report = qwen_usage.inspect_qwen_roots(
+                    home=home_arg,
+                    env=env,
+                    platform_name=plat,
+                )
+                self.assertEqual(
+                    {"source", "configured_override", "roots", "summary"},
+                    set(report.keys()),
+                )
+                self.assertEqual("qwen", report["source"])
+                self.assertFalse(report["configured_override"])
+                self.assertEqual(2, len(report["roots"]))
+                self.assertEqual(
+                    {
+                        "total_candidates": 2,
+                        "existing_roots": 0,
+                        "unique_active_roots": 0,
+                        "deduped_roots": 0,
+                        "total_session_files": 0,
+                    },
+                    report["summary"],
+                )
+                for row in report["roots"]:
+                    self.assertEqual(
+                        {"source_kind", "exists", "session_file_count", "deduped_duplicate"},
+                        set(row.keys()),
+                    )
+                    self.assertEqual("default", row["source_kind"])
+                    self.assertFalse(row["exists"])
+                    self.assertEqual(0, row["session_file_count"])
+                    self.assertFalse(row["deduped_duplicate"])
+
+                serialized = json.dumps(report, allow_nan=False)
+                for forbidden in (
+                    str(fake_home),
+                    "synthetic-alice",
+                    "SyntheticUser",
+                    "/Users/",
+                    "/home/",
+                    "C:\\",
+                    ".qwen",
+                ):
+                    self.assertNotIn(forbidden, serialized)
+
+    def test_deterministic_order_precedence_and_dedup_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home-private"
+            default_tmp = fake_home / ".qwen" / "tmp"
+            default_usage = fake_home / ".qwen" / "usage"
+            custom_qwen = root / "env-custom-secret"
+            ignored_qwen_home = root / "ignored-qwen-home"
+
+            sess_custom = custom_qwen / "tmp" / "proj-a" / "chats" / "session-001.json"
+            usage_custom = custom_qwen / "usage" / "token-usage-2026-12.jsonl"
+            _write_json(sess_custom, {"sessionId": "s1", "messages": []})
+            _write_jsonl(usage_custom, [])
+            # Non-matching files must be ignored.
+            _write_json(custom_qwen / "tmp" / "proj-a" / "session-wrong.json", {"messages": []})
+            _write_jsonl(custom_qwen / "usage" / "other.jsonl", [])
+
+            # Default tmp & usage files.
+            _write_json(default_tmp / "proj-d" / "chats" / "session-def.json", {"messages": []})
+            _write_jsonl(default_usage / "token-usage-2026-11.jsonl", [])
+
+            # Ignored QWEN_HOME file must NOT be counted when TOKENS_QWEN_DIR is set.
+            _write_json(
+                ignored_qwen_home / "tmp" / "proj-i" / "chats" / "session-ignored.json",
+                {"messages": []},
+            )
+
+            # Hardlink of sess_custom inside default_tmp must NOT double-count.
+            hl_ok = False
+            try:
+                os.link(sess_custom, default_tmp / "proj-d" / "chats" / "session-hl.json")
+                hl_ok = True
+            except (OSError, NotImplementedError):
+                hl_ok = False
+
+            # Escaping symlink & self-loop inside custom_qwen must be skipped.
+            outside = root / "outside-secret"
+            outside.mkdir()
+            outside_file = outside / "session-escape.json"
+            _write_json(outside_file, {"messages": []})
+            try:
+                os.symlink(outside_file, custom_qwen / "tmp" / "proj-a" / "chats" / "session-sym.json")
+                os.symlink(custom_qwen, custom_qwen / "self-loop")
+            except (OSError, NotImplementedError):
+                pass
+
+            # Symlinked alias root pointing to custom_qwen must be flagged deduped_duplicate.
+            alias_root = root / "alias-qwen"
+            symlink_ok = False
+            try:
+                os.symlink(custom_qwen, alias_root)
+                symlink_ok = True
+            except (OSError, NotImplementedError):
+                symlink_ok = False
+
+            is_win = sys.platform == "win32"
+            test_platform = "win32" if is_win else "linux"
+            env_sep = ";" if is_win else ":"
+            override_entries = [str(custom_qwen)]
+            if symlink_ok:
+                override_entries.append(str(alias_root))
+            override_entries.append(str(default_tmp))
+            env_map = {
+                "TOKENS_QWEN_DIR": env_sep.join(override_entries),
+                "QWEN_HOME": str(ignored_qwen_home),
+            }
+
+            with mock.patch("builtins.open", side_effect=AssertionError("inspect_qwen_roots must never open files")):
+                report = qwen_usage.inspect_qwen_roots(
+                    home=str(fake_home),
+                    env=env_map,
+                    platform_name=test_platform,
+                )
+
+            self.assertEqual("qwen", report["source"])
+            self.assertTrue(report["configured_override"])
+            expected_env_count = len(override_entries)
+            expected_total = expected_env_count + 2
+            self.assertEqual(expected_total, len(report["roots"]))
+            self.assertEqual(
+                ["env"] * expected_env_count + ["default", "default"],
+                [r["source_kind"] for r in report["roots"]],
+            )
+
+            # Entry 0 owns custom_qwen (session-001.json + token-usage-2026-12.jsonl).
+            self.assertEqual(2, report["roots"][0]["session_file_count"])
+            self.assertFalse(report["roots"][0]["deduped_duplicate"])
+
+            if symlink_ok:
+                self.assertTrue(report["roots"][1]["exists"])
+                self.assertTrue(report["roots"][1]["deduped_duplicate"])
+                self.assertEqual(0, report["roots"][1]["session_file_count"])
+
+            # Explicit env entry for default_tmp owns session-def.json (hardlink deduped).
+            default_tmp_env = report["roots"][expected_env_count - 1]
+            self.assertTrue(default_tmp_env["exists"])
+            self.assertFalse(default_tmp_env["deduped_duplicate"])
+            self.assertEqual(1, default_tmp_env["session_file_count"])
+
+            # Default tmp row is deduped; default usage row owns token-usage-2026-11.jsonl.
+            default_tmp_row, default_usage_row = report["roots"][-2:]
+            self.assertTrue(default_tmp_row["exists"])
+            self.assertTrue(default_tmp_row["deduped_duplicate"])
+            self.assertEqual(0, default_tmp_row["session_file_count"])
+            self.assertTrue(default_usage_row["exists"])
+            self.assertFalse(default_usage_row["deduped_duplicate"])
+            self.assertEqual(1, default_usage_row["session_file_count"])
+
+            summary = report["summary"]
+            self.assertEqual(expected_total, summary["total_candidates"])
+            self.assertEqual(4, summary["total_session_files"])
+            self.assertEqual(
+                summary["existing_roots"],
+                summary["unique_active_roots"] + summary["deduped_roots"],
+            )
+            if hl_ok:
+                self.assertEqual(4, summary["total_session_files"])
+
+            serialized = json.dumps(report, allow_nan=False)
+            for forbidden in (
+                str(root),
+                "home-private",
+                "env-custom-secret",
+                "ignored-qwen-home",
+                "alias-qwen",
+                "outside-secret",
+                "/Users/",
+                "/home/",
+                "C:\\",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+            # QWEN_HOME fallback when TOKENS_QWEN_DIR is empty / separator-only.
+            qwen_home_dir = root / "fallback-qwen-home"
+            _write_json(qwen_home_dir / "tmp" / "p" / "chats" / "session-fb.json", {"messages": []})
+            _write_jsonl(qwen_home_dir / "usage" / "token-usage-fb.jsonl", [])
+            fb_report = qwen_usage.inspect_qwen_roots(
+                home=str(root / "empty-home"),
+                env={"TOKENS_QWEN_DIR": f"{env_sep}{env_sep}  ", "QWEN_HOME": str(qwen_home_dir)},
+                platform_name=test_platform,
+            )
+            self.assertTrue(fb_report["configured_override"])
+            self.assertEqual(4, fb_report["summary"]["total_candidates"])
+            self.assertEqual(["env", "env", "default", "default"], [r["source_kind"] for r in fb_report["roots"]])
+            self.assertEqual(2, fb_report["summary"]["total_session_files"])
+            self.assertEqual(1, fb_report["roots"][0]["session_file_count"])
+            self.assertEqual(1, fb_report["roots"][1]["session_file_count"])
+
+    def test_symlink_loop_dangling_nul_and_permission_errors_degrade_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_a = root / "loop-a"
+            loop_b = root / "loop-b"
+            dangling = root / "dangling"
+            denied = root / "denied"
+            denied.mkdir()
+            reg_file = root / "not-a-dir"
+            reg_file.write_text("x", encoding="utf-8")
+
+            try:
+                os.symlink(loop_b, loop_a)
+                os.symlink(loop_a, loop_b)
+                os.symlink(root / "does-not-exist", dangling)
+            except (OSError, NotImplementedError):
+                pass
+
+            env_val = os.pathsep.join(
+                [str(loop_a), str(dangling), str(denied), str(reg_file), "bad\x00path"]
+            )
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.fspath(path) == str(denied):
+                    raise PermissionError("access denied")
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir), \
+                    mock.patch("builtins.open", side_effect=AssertionError("must never open files")):
+                report = qwen_usage.inspect_qwen_roots(
+                    home=str(root / "empty-home"),
+                    env={"TOKENS_QWEN_DIR": env_val, "QWEN_HOME": ""},
+                )
+
+            self.assertTrue(report["configured_override"])
+            env_rows = [r for r in report["roots"] if r["source_kind"] == "env"]
+            self.assertEqual(5, len(env_rows))
+            for idx in (0, 1, 3, 4):
+                self.assertFalse(env_rows[idx]["exists"])
+                self.assertEqual(0, env_rows[idx]["session_file_count"])
+                self.assertFalse(env_rows[idx]["deduped_duplicate"])
+            self.assertTrue(env_rows[2]["exists"])
+            self.assertEqual(0, env_rows[2]["session_file_count"])
+            self.assertFalse(env_rows[2]["deduped_duplicate"])
+            self.assertEqual(
+                report["summary"]["existing_roots"],
+                report["summary"]["unique_active_roots"] + report["summary"]["deduped_roots"],
+            )
+
+            serialized = json.dumps(report, allow_nan=False)
+            self.assertNotIn(str(root), serialized)
+            self.assertNotIn("loop-a", serialized)
+            self.assertNotIn("dangling", serialized)
+            self.assertNotIn("bad", serialized)
+
+    def test_windows_override_separator_and_separator_only(self):
+        sep_only = qwen_usage.inspect_qwen_roots(
+            home=r"C:\SyntheticUser",
+            env={"TOKENS_QWEN_DIR": ";;;   ;", "QWEN_HOME": ";;  "},
+            platform_name="win32",
+        )
+        self.assertFalse(sep_only["configured_override"])
+        self.assertEqual(2, sep_only["summary"]["total_candidates"])
+
+        multi = qwen_usage.inspect_qwen_roots(
+            home=r"C:\SyntheticUser",
+            env={"TOKENS_QWEN_DIR": r"D:\one;D:\two;   ", "QWEN_HOME": ""},
+            platform_name="win32",
+        )
+        self.assertTrue(multi["configured_override"])
+        self.assertEqual(4, multi["summary"]["total_candidates"])
+        self.assertEqual(["env", "env", "default", "default"], [r["source_kind"] for r in multi["roots"]])
+        serialized = json.dumps(multi, allow_nan=False)
+        self.assertNotIn(r"D:\one", serialized)
+        self.assertNotIn(r"D:\two", serialized)
+        self.assertNotIn(r"C:\SyntheticUser", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()
