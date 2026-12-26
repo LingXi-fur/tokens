@@ -848,6 +848,23 @@ class ReaderCheckupMultiSourceTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertEqual("error", json.loads(stdout)["sources"]["codex"]["status"])
 
+        # Non-string unhashable IDs in Codex JSONL must never raise TypeError
+        unhashable_codex = self.codex / "2026" / "12" / "rollout-unhashable.jsonl"
+        self._write_jsonl(unhashable_codex, [
+            {"type": "session_meta", "timestamp": "2026-12-10T08:00:00Z",
+             "payload": {"id": ["bad"], "session_id": {"nested": 1}}},
+            {"type": "token_usage_record", "timestamp": "2026-12-10T08:05:00Z",
+             "payload": {"thread_id": ["bad"], "response_id": {"k": "v"},
+                         "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}},
+            {"type": "event_msg", "timestamp": "2026-12-10T08:06:00Z",
+             "payload": {"type": "token_count", "info": {
+                 "last_token_usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                 "total_token_usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}}},
+        ])
+        code, stdout, _ = self._run_main(["--sources", "codex", "--json"])
+        self.assertEqual(0, code)
+        self.assertIn(json.loads(stdout)["sources"]["codex"]["status"], ("ok", "unsupported", "error"))
+
     def test_default_sources_and_cli_validation(self):
         code, stdout, _ = self._run_main(["--json"])
         self.assertEqual(0, code)

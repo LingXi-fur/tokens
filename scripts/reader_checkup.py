@@ -624,7 +624,11 @@ def _codex_raw(path, since30, extras):
             continue
         kind = event.get("type")
         if kind == "session_meta":
-            session = payload.get("id") or payload.get("session_id") or session
+            cand = payload.get("id")
+            if not (isinstance(cand, str) and cand):
+                cand = payload.get("session_id")
+            if isinstance(cand, str) and cand:
+                session = cand
             continue
         modern = kind == "token_usage_record"
         if modern:
@@ -643,9 +647,13 @@ def _codex_raw(path, since30, extras):
         if not day or total is None:
             continue
         if modern:
-            sid = payload.get("thread_id") or payload.get("session_id") or session
+            sid = payload.get("thread_id")
+            if not (isinstance(sid, str) and sid):
+                sid = payload.get("session_id")
+            if not (isinstance(sid, str) and sid):
+                sid = session
             response = payload.get("response_id")
-            if not sid or not response:
+            if not (isinstance(sid, str) and sid and isinstance(response, str) and response):
                 continue
             if (sid, response) in seen_modern:
                 continue
