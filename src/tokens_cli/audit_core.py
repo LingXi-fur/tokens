@@ -11,6 +11,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}")
 _SAFE_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63})?")
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2})?)"
+    r"(?:\.(\d+))?"
+    r"(Z|z|[+-]\d{2}:?\d{2})?$"
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _WS_RE = re.compile(r"\s+")
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -704,6 +709,12 @@ def _extract_priced_record(
     """Validate one record against billing evidence and reference rates."""
     if _has_invalid_token_field(record):
         return None, None, None
+    model = record.get("model")
+    if not isinstance(model, str) or not isinstance(rates_table, dict):
+        return None, None, None
+    entry = rates_table.get(model)
+    if not isinstance(entry, (list, tuple)) or len(entry) != 5:
+        return None, None, None
     from . import outcomes
 
     parts, raw_rates = outcomes._model_rates(record, rates_table)
@@ -738,7 +749,19 @@ def _parse_iso_utc(raw_ts: Any) -> Optional[datetime]:
     text = raw_ts.strip()
     if not text or _CTRL_RE.search(text):
         return None
-    if text.endswith(("Z", "z")):
+    match = _ISO_TS_RE.match(text)
+    if match:
+        base, frac, tz_part = match.groups()
+        base = base.replace("t", "T").replace(" ", "T")
+        text = f"{base}.{(frac + '000000')[:6]}" if frac is not None else base
+        if tz_part:
+            if tz_part in ("Z", "z"):
+                text += "+00:00"
+            elif len(tz_part) == 5 and ":" not in tz_part:
+                text += f"{tz_part[:3]}:{tz_part[3:]}"
+            else:
+                text += tz_part
+    elif text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
@@ -900,7 +923,7 @@ def analyze_model_opportunities(
         savings_f = _safe_round_float(savings_dec, 6)
         if spend_f is None or savings_f is None:
             continue
-        if savings_f < 0.0:
+        if savings_f <= 0.0:
             savings_f = 0.0
             savings_dec = _ZERO
 
@@ -934,7 +957,7 @@ def analyze_model_opportunities(
             "cache_hit_rate": cache_hit_rate,
             "output_to_input_ratio": output_to_input,
             "potential_cache_savings_usd": savings_f,
-            "cache_optimization_eligible": savings_dec > _ZERO,
+            "cache_optimization_eligible": savings_f > 0.0,
         }
         sort_key = (-savings_dec, -spend_dec, -tokens, raw_model)
         ranked_rows.append((sort_key, row, spend_dec, savings_dec))

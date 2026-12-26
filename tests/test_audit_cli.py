@@ -1262,6 +1262,46 @@ class ModelOpportunitiesTests(unittest.TestCase):
         for canary in ("/Users/secret/path", "SECRET_SESS_XYZ", "SENSITIVE_PROMPT_TEXT", "/Users/alice/private-model", "\x1b[31m", "cheap"):
             self.assertNotIn(canary, dumped)
 
+    def test_r133_regressions_malformed_rates_tiny_savings_and_dotdot_model(self) -> None:
+        # P2-1: malformed rates_table entries must never raise TypeError
+        malformed_rates = {
+            "m-int": 123,
+            "m-str": "bad",
+            "m-short": [Decimal("1")],
+            "m-dict": {"a": 1},
+            "tiny": [Decimal("1"), Decimal("1"), Decimal("0.9"), None, None],
+            "vendor/../secret-model": [Decimal("2"), Decimal("10"), Decimal("0.2"), None, None],
+            "foo..bar": [Decimal("2"), Decimal("10"), Decimal("0.2"), None, None],
+        }
+        recs = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-int", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-str", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-short", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-dict", inp=100_000),
+            # P2-2: savings = 0.5 * 0.1 / 1e6 = 5e-8 -> rounds to 0.0 -> eligible MUST be False
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="tiny", inp=1),
+            # M9: '..' traversal model names must sanitize to "Model"
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="vendor/../secret-model", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="foo..bar", inp=100_000),
+        ]
+        res = audit_core.analyze_model_opportunities(recs, min_spend_usd=0.0, rates_table=malformed_rates)
+        self._assert_contract(res)
+        self.assertEqual(4, res["summary"]["unpriced_records"])
+        self.assertEqual(3, res["summary"]["model_count"])
+        tiny_row = next(r for r in res["models"] if r["model"] == "tiny")
+        self.assertEqual(0.0, tiny_row["potential_cache_savings_usd"])
+        self.assertFalse(tiny_row["cache_optimization_eligible"])
+        self.assertEqual(2, sum(1 for r in res["models"] if r["model"] == "Model"))
+        dumped = json.dumps(res, allow_nan=False)
+        for forbidden in ("..", "secret-model", "foo..bar"):
+            self.assertNotIn(forbidden, dumped)
+
+        # Verify summary savings matches per-row rounded savings when only tiny row present
+        tiny_only = audit_core.analyze_model_opportunities([recs[4]], min_spend_usd=0.0, rates_table=malformed_rates)
+        self._assert_contract(tiny_only)
+        self.assertEqual(0, tiny_only["summary"]["eligible_count"])
+        self.assertEqual(0.0, tiny_only["summary"]["total_potential_cache_savings_usd"])
+
 
 class ExpensiveSessionsTests(unittest.TestCase):
     """Comprehensive tests for audit_core.detect_expensive_sessions."""
@@ -1455,6 +1495,36 @@ class ExpensiveSessionsTests(unittest.TestCase):
             rates_table=rates,
         )
         self.assertEqual(res["sessions"][0]["session_key"], res_subset["sessions"][0]["session_key"])
+
+    def test_r133_parse_iso_utc_py39_fractional_and_colonless_offset(self) -> None:
+        dt_ns = audit_core._parse_iso_utc("2026-12-23T10:00:00.123456789Z")
+        self.assertIsNotNone(dt_ns)
+        self.assertEqual("2026-12-23T10:00:00.123456Z", audit_core._format_utc_iso(dt_ns))  # type: ignore[arg-type]
+
+        dt_one = audit_core._parse_iso_utc("2026-12-23T10:00:00.5Z")
+        self.assertIsNotNone(dt_one)
+        self.assertEqual("2026-12-23T10:00:00.500000Z", audit_core._format_utc_iso(dt_one))  # type: ignore[arg-type]
+
+        dt_five_off = audit_core._parse_iso_utc("2026-12-23T18:00:00.12345+0800")
+        self.assertIsNotNone(dt_five_off)
+        self.assertEqual("2026-12-23T10:00:00.123450Z", audit_core._format_utc_iso(dt_five_off))  # type: ignore[arg-type]
+
+        dt_nocolon = audit_core._parse_iso_utc("2026-12-23T18:00:00+0800")
+        self.assertIsNotNone(dt_nocolon)
+        self.assertEqual("2026-12-23T10:00:00Z", audit_core._format_utc_iso(dt_nocolon))  # type: ignore[arg-type]
+
+        # End-to-end duration check with mixed fractional & colonless offset timestamps
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None]}
+        recs = [
+            _make_record(ts="2026-12-23T10:00:00.5Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="n1"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="n2"),
+            _make_record(ts="2026-12-23T18:00:00.123456789+0800", day="2026-12-23", source="claude", model="m", inp=5_000_000, session="span"),
+            _make_record(ts="2026-12-23T10:01:00.623456Z", day="2026-12-23", source="claude", model="m", inp=5_000_000, session="span"),
+        ]
+        res = audit_core.detect_expensive_sessions(recs, min_cost_usd=5.0, median_multiplier=3.0, rates_table=rates)
+        self._assert_contract(res)
+        self.assertEqual(1, res["summary"]["outlier_count"])
+        self.assertAlmostEqual(60.5, res["sessions"][0]["duration_seconds"], places=3)
 
 
 if __name__ == "__main__":
