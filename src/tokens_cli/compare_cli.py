@@ -107,11 +107,13 @@ _PLAN_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _PLAN_MIN_PRICE_USD = Decimal("0.000001")
 _PLAN_MAX_PRICE_USD = Decimal("1000000")
 _PLAN_MAX_NAME_LEN = 64
+MAX_SEATS = 10_000
+_MONTHS_PER_YEAR = Decimal(12)
 
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
     "--format", "--sort", "--top", "--route", "--ratio", "--plan",
-    "--lang", "--timezone",
+    "--seats", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -131,6 +133,8 @@ _TEXT = {
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "plan_roi_window_line": "Scale:    30d monthly equiv. (from {days}d window)",
         "plan_roi_window_line_unknown": "Scale:    30d monthly equiv. (window length unavailable)",
+        "seats_line": "Seats:    {seats} (team scaling; annual = 12 x monthly net)",
+        "plan_roi_team_summary": "Team ({seats} seats): {plan} ({source}); API {api}/mo vs plan {plan_cost}/mo; net {net_mo}/mo ({net_yr}/yr)",
         "plan_roi_source_all": "All tools",
         "plan_roi_headline_win": "Subscription wins: {plan} ({source}, {price}/mo) vs {api}/30d API ({mult}x, saves {savings}/mo).",
         "plan_roi_headline_even": "Breakeven: {plan} ({source}, {price}/mo) vs {api}/30d API ({mult}x, net {savings}/mo).",
@@ -208,6 +212,7 @@ _TEXT = {
         "col_api_30d": "API/30d",
         "col_multiple": "Multiple",
         "col_net_savings": "Net Savings",
+        "col_team_annual": "Team/yr",
         "col_verdict": "Verdict",
         "verdict_subscription_wins": "sub wins",
         "verdict_breakeven": "breakeven",
@@ -299,6 +304,7 @@ _TEXT = {
         "help_ratio": "fraction of lightest priced calls to route with --route or --optimize (0.1 to 0.9, default: 0.5)",
         "help_plan_roi": "compare subscription plans vs 30-day normalized API spend (default --period month)",
         "help_plan": "custom subscription plan for --plan-roi: NAME=USD or SOURCE:NAME=USD (repeatable; replaces reference plans)",
+        "help_seats": "number of team seats for --plan-roi (integer 1-10000, default: 1)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -309,6 +315,7 @@ _TEXT = {
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
+            "  tokens compare --demo --plan-roi --seats 10\n"
             "  tokens compare --demo --plan-roi --plan \"claude:Claude Max=100\" --plan \"All-in-One=60\"\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
@@ -338,6 +345,9 @@ _TEXT = {
         "err_same_vendor_requires_optimize": "--same-vendor requires --optimize",
         "err_invalid_plan": "invalid value for --plan: {value}; expected NAME=USD or SOURCE:NAME=USD with a positive finite ASCII price and valid source",
         "err_plan_requires_plan_roi": "--plan requires --plan-roi",
+        "err_invalid_seats": "invalid value for --seats: {value}; expected an integer from 1 to 10000",
+        "err_duplicate_seats": "--seats may only be specified once",
+        "err_seats_requires_plan_roi": "--seats requires --plan-roi",
         "err_plan_roi_route_conflict": "--plan-roi cannot be combined with --route",
         "err_plan_roi_optimize_conflict": "--plan-roi cannot be combined with --optimize",
         "err_plan_roi_same_vendor_conflict": "--plan-roi cannot be combined with --same-vendor",
@@ -368,6 +378,8 @@ _TEXT = {
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "plan_roi_window_line": "折算口径：按 30 天月化（统计窗口：{days} 天）",
         "plan_roi_window_line_unknown": "折算口径：按 30 天月化（无法确定窗口天数）",
+        "seats_line": "席位：{seats} 个（团队缩放；年省 = 12 × 月净省）",
+        "plan_roi_team_summary": "团队汇总（{seats} 席位）：{plan}（{source}）；API {api}/月 对比套餐 {plan_cost}/月；月净差 {net_mo}（年净差 {net_yr}）",
         "plan_roi_source_all": "全部工具",
         "plan_roi_headline_win": "订阅划算：{plan}（{source}，{price}/月）对比 {api}/30天 API（{mult}x，月省 {savings}）。",
         "plan_roi_headline_even": "基本持平：{plan}（{source}，{price}/月）对比 {api}/30天 API（{mult}x，净差 {savings}）。",
@@ -445,6 +457,7 @@ _TEXT = {
         "col_api_30d": "30天等效",
         "col_multiple": "倍数",
         "col_net_savings": "净省",
+        "col_team_annual": "团队年省",
         "col_verdict": "结论",
         "verdict_subscription_wins": "订阅划算",
         "verdict_breakeven": "持平",
@@ -529,6 +542,7 @@ _TEXT = {
         "help_ratio": "配合 --route 或 --optimize 使用的轻量调用切流比例（0.1 到 0.9，默认：0.5）",
         "help_plan_roi": "对比订阅套餐月费与 30 天月化 API 等效花费（默认 --period month）",
         "help_plan": "配合 --plan-roi 使用的自定义套餐：NAME=USD 或 SOURCE:NAME=USD（可重复；指定后仅评估自定义套餐）",
+        "help_seats": "配合 --plan-roi 使用的团队席位数（整数 1-10000，默认：1）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -539,6 +553,7 @@ _TEXT = {
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
+            "  tokens compare --demo --plan-roi --seats 10\n"
             "  tokens compare --demo --plan-roi --plan \"claude:Claude Max=100\" --plan \"All-in-One=60\"\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
@@ -568,6 +583,9 @@ _TEXT = {
         "err_same_vendor_requires_optimize": "--same-vendor 必须与 --optimize 同时使用",
         "err_invalid_plan": "--plan 的值 {value} 无效；应为 NAME=USD 或 SOURCE:NAME=USD，价格须为正有限 ASCII 十进制数且来源有效",
         "err_plan_requires_plan_roi": "--plan 必须与 --plan-roi 同时使用",
+        "err_invalid_seats": "--seats 的值 {value} 无效；应为 1 到 10000 之间的整数",
+        "err_duplicate_seats": "--seats 不能重复指定",
+        "err_seats_requires_plan_roi": "--seats 必须与 --plan-roi 同时使用",
         "err_plan_roi_route_conflict": "--plan-roi 不能与 --route 同时使用",
         "err_plan_roi_optimize_conflict": "--plan-roi 不能与 --optimize 同时使用",
         "err_plan_roi_same_vendor_conflict": "--plan-roi 不能与 --same-vendor 同时使用",
@@ -724,6 +742,23 @@ def _parse_top_value(raw: str) -> Optional[int]:
     if 1 <= value <= MAX_TOP:
         return value
     return None
+
+
+def _parse_seats_value(raw: str) -> Optional[int]:
+    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    value = int(raw)
+    if 1 <= value <= MAX_SEATS:
+        return value
+    return None
+
+
+def _coerce_seats(seats: Any) -> int:
+    if isinstance(seats, bool) or not isinstance(seats, int):
+        raise ValueError(f"invalid seats: {seats!r}")
+    if seats < 1 or seats > MAX_SEATS:
+        raise ValueError(f"invalid seats: {seats!r}")
+    return seats
 
 
 def _parse_ratio_value(raw: str) -> Optional[Decimal]:
@@ -1948,6 +1983,7 @@ def _build_plan_roi_report(
     matched: Sequence[Tuple[Dict[str, Any], str, str]],
     *,
     plan_specs: Optional[List[Dict[str, Any]]],
+    seats: int = 1,
     rates_table: Dict[str, List[Optional[Decimal]]],
     outcomes_mod: Any,
     readers_mod: Any,
@@ -1961,6 +1997,8 @@ def _build_plan_roi_report(
     demo: bool,
     allowed_sources: Optional[set],
 ) -> Dict[str, Any]:
+    seats_dec = Decimal(seats)
+    is_team = seats > 1
     parts_acc = [0, 0, 0, 0, 0]
     total_tokens = 0
     requests = 0
@@ -2123,11 +2161,30 @@ def _build_plan_roi_report(
             "verdict": verdict,
             "is_best_for_source": False,
         }
+        if is_team:
+            team_plan_monthly_dec = price_dec * seats_dec
+            if monthly_equiv_dec is not None and net_dec is not None:
+                team_monthly_api_dec = (
+                    spend_dec * _SUBSCRIPTION_MONTH_DAYS * seats_dec
+                ) / Decimal(computed_days)
+                team_net_monthly_dec = team_monthly_api_dec - team_plan_monthly_dec
+                team_annual_dec = _MONTHS_PER_YEAR * team_net_monthly_dec
+                row["team_monthly_api_usd"] = _safe_round_decimal(team_monthly_api_dec, 6)
+                row["team_plan_monthly_usd"] = _safe_round_decimal(team_plan_monthly_dec, 6)
+                row["team_net_monthly_savings_usd"] = _safe_round_decimal(team_net_monthly_dec, 6)
+                row["team_annual_savings_usd"] = _safe_round_decimal(team_annual_dec, 6)
+            else:
+                row["team_monthly_api_usd"] = None
+                row["team_plan_monthly_usd"] = _safe_round_decimal(team_plan_monthly_dec, 6)
+                row["team_net_monthly_savings_usd"] = None
+                row["team_annual_savings_usd"] = None
         plan_entries.append((mult_dec, net_dec, price_dec, src_key, plan_name, row))
 
-    # Determine best_plan_by_source across ALL evaluated plans before sorting/slicing.
+    # Determine best_plan_by_source and best overall team plan across ALL evaluated plans before sorting/slicing.
     best_entry_by_source: Dict[str, Tuple[Decimal, Decimal, Decimal, str, Dict[str, Any]]] = {}
-    for mult_dec, net_dec, price_dec, src_key, plan_name, row in plan_entries:
+    best_overall_entry: Optional[Tuple[Decimal, Decimal, Decimal, str, str, Dict[str, Any]]] = None
+    for entry in plan_entries:
+        mult_dec, net_dec, price_dec, src_key, plan_name, row = entry
         if mult_dec is None or net_dec is None:
             continue
         cur = best_entry_by_source.get(src_key)
@@ -2138,12 +2195,26 @@ def _build_plan_roi_report(
             cur_rank = (-cur[0], -cur[1], cur[2], cur[3].lower(), cur[3])
             if cand_rank < cur_rank:
                 best_entry_by_source[src_key] = (mult_dec, net_dec, price_dec, plan_name, row)
+        overall_rank = (-mult_dec, -net_dec, price_dec, src_key, plan_name.lower(), plan_name)
+        if best_overall_entry is None:
+            best_overall_entry = entry
+        else:
+            cur_overall_rank = (
+                -best_overall_entry[0],
+                -best_overall_entry[1],
+                best_overall_entry[2],
+                best_overall_entry[3],
+                best_overall_entry[4].lower(),
+                best_overall_entry[4],
+            )
+            if overall_rank < cur_overall_rank:
+                best_overall_entry = entry
 
     best_plan_by_source: Dict[str, Dict[str, Any]] = {}
     for src_key in sorted(best_entry_by_source.keys()):
         _m, _n, _p, _nm, best_row = best_entry_by_source[src_key]
         best_row["is_best_for_source"] = True
-        best_plan_by_source[src_key] = {
+        best_entry_payload: Dict[str, Any] = {
             "name": best_row["name"],
             "reference": best_row["reference"],
             "monthly_price_usd": best_row["monthly_price_usd"],
@@ -2152,6 +2223,12 @@ def _build_plan_roi_report(
             "net_savings_usd": best_row["net_savings_usd"],
             "verdict": best_row["verdict"],
         }
+        if is_team:
+            best_entry_payload["team_monthly_api_usd"] = best_row["team_monthly_api_usd"]
+            best_entry_payload["team_plan_monthly_usd"] = best_row["team_plan_monthly_usd"]
+            best_entry_payload["team_net_monthly_savings_usd"] = best_row["team_net_monthly_savings_usd"]
+            best_entry_payload["team_annual_savings_usd"] = best_row["team_annual_savings_usd"]
+        best_plan_by_source[src_key] = best_entry_payload
 
     if sort == "delta":
         plan_entries.sort(
@@ -2184,7 +2261,7 @@ def _build_plan_roi_report(
     if top is not None:
         plan_rows = plan_rows[:top]
 
-    return {
+    report: Dict[str, Any] = {
         "schema": COMPARE_SCHEMA,
         "by": "plan_roi",
         "period": period,
@@ -2224,6 +2301,43 @@ def _build_plan_roi_report(
         "sort": sort,
         "top": top,
     }
+    if is_team:
+        if computed_days > 0 and actual_priced_requests > 0:
+            total_team_api_json: Optional[float] = _safe_round_decimal(
+                (actual_cost_dec * _SUBSCRIPTION_MONTH_DAYS * seats_dec) / Decimal(computed_days), 6
+            )
+        elif computed_days > 0 and requests == 0:
+            total_team_api_json = 0.0
+        else:
+            total_team_api_json = None
+        if best_overall_entry is not None:
+            best_r = best_overall_entry[5]
+            team_summary: Dict[str, Any] = {
+                "seats": seats,
+                "plan": best_r["name"],
+                "source": best_r["source"],
+                "verdict": best_r["verdict"],
+                "team_monthly_api_usd": best_r["team_monthly_api_usd"],
+                "team_plan_monthly_usd": best_r["team_plan_monthly_usd"],
+                "team_net_monthly_savings_usd": best_r["team_net_monthly_savings_usd"],
+                "team_annual_savings_usd": best_r["team_annual_savings_usd"],
+                "total_workload_team_monthly_api_usd": total_team_api_json,
+            }
+        else:
+            team_summary = {
+                "seats": seats,
+                "plan": None,
+                "source": None,
+                "verdict": None,
+                "team_monthly_api_usd": None,
+                "team_plan_monthly_usd": None,
+                "team_net_monthly_savings_usd": None,
+                "team_annual_savings_usd": None,
+                "total_workload_team_monthly_api_usd": total_team_api_json,
+            }
+        report["seats"] = seats
+        report["team_summary"] = team_summary
+    return report
 
 
 def build_compare(
@@ -2241,6 +2355,7 @@ def build_compare(
     ratio: Union[Decimal, int, float, str, None] = None,
     plan_roi: bool = False,
     plans: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
+    seats: int = 1,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
     demo: bool = False,
@@ -2258,8 +2373,11 @@ def build_compare(
         raise ValueError(f"invalid same_vendor: {same_vendor!r}")
     if not isinstance(plan_roi, bool):
         raise ValueError(f"invalid plan_roi: {plan_roi!r}")
+    seats_val = _coerce_seats(seats)
     if plans is not None and not plan_roi:
         raise ValueError("--plan requires --plan-roi")
+    if seats_val != 1 and not plan_roi:
+        raise ValueError("--seats requires --plan-roi")
     parsed_plans: Optional[List[Dict[str, Any]]] = None
     if plan_roi:
         if route is not None:
@@ -2339,6 +2457,7 @@ def build_compare(
         return _build_plan_roi_report(
             matched,
             plan_specs=parsed_plans,
+            seats=seats_val,
             rates_table=rates_table,
             outcomes_mod=outcomes,
             readers_mod=readers,
@@ -2947,6 +3066,30 @@ def _plan_roi_note_lines(report: Dict[str, Any], lang: str) -> Tuple[str, List[s
     return headline, notes
 
 
+def _team_summary_line(report: Dict[str, Any], lang: str) -> Optional[str]:
+    summary = report.get("team_summary")
+    if not isinstance(summary, dict):
+        return None
+    if summary.get("plan") is None or summary.get("team_monthly_api_usd") is None:
+        return None
+    src_raw = summary.get("source")
+    if src_raw == "all" or not src_raw:
+        src_disp = _clean_label(_t(lang, "plan_roi_source_all"))
+    else:
+        src_disp = _clean_label(_source_label(str(src_raw)))
+    return _t(
+        lang,
+        "plan_roi_team_summary",
+        seats=_fmt_int(summary["seats"]),
+        plan=_clean_label(str(summary["plan"])),
+        source=src_disp,
+        api=_fmt_usd(summary["team_monthly_api_usd"]),
+        plan_cost=_fmt_usd(summary["team_plan_monthly_usd"]),
+        net_mo=_fmt_signed_usd(summary["team_net_monthly_savings_usd"]),
+        net_yr=_fmt_signed_usd(summary["team_annual_savings_usd"]),
+    )
+
+
 def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     mode = report.get("by")
     is_tool = mode == "tool"
@@ -2979,6 +3122,8 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
             lines.append(_t(lang, "plan_roi_window_line", days=w_days))
         else:
             lines.append(_t(lang, "plan_roi_window_line_unknown"))
+        if int(report.get("seats", 1)) > 1:
+            lines.append(_t(lang, "seats_line", seats=_fmt_int(report["seats"])))
     if is_route:
         routing = report["routing"]
         lines.append(_t(
@@ -3030,12 +3175,17 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
         return "\n".join(lines)
 
     if report.get("by") == "plan_roi":
+        is_team = int(report.get("seats", 1)) > 1
         headline, notes = _plan_roi_note_lines(report, lang)
         lines.extend(["", f"  {headline}"])
+        if is_team:
+            team_line = _team_summary_line(report, lang)
+            if team_line is not None:
+                lines.append(f"  {team_line}")
         for note in notes:
             lines.append(f"  {note}")
         if report["plans"]:
-            roi_table: List[Tuple[str, str, str, str, str, str, str, str]] = []
+            roi_table: List[Tuple[str, ...]] = []
             for row in report["plans"]:
                 plan_s = _clean_label(row["name"])
                 src_s = _clean_label(row["source_label"] or _t(lang, "plan_roi_source_all"))
@@ -3045,35 +3195,71 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
                 mult_s = f"{row['value_multiplier']:.2f}x" if row["value_multiplier"] is not None else dash
                 net_s = _fmt_signed_usd(row["net_savings_usd"]) if row["net_savings_usd"] is not None else dash
                 verdict_s = _fmt_plan_verdict(row, lang)
-                roi_table.append((plan_s, src_s, price_s, api_w_s, api_m_s, mult_s, net_s, verdict_s))
-            headers_p = (
-                _t(lang, "col_plan"),
-                _t(lang, "col_source"),
-                _t(lang, "col_plan_price"),
-                _t(lang, "col_api_window"),
-                _t(lang, "col_api_30d"),
-                _t(lang, "col_multiple"),
-                _t(lang, "col_net_savings"),
-                _t(lang, "col_verdict"),
-            )
+                if is_team:
+                    t_yr_val = row.get("team_annual_savings_usd")
+                    t_yr_s = _fmt_signed_usd(t_yr_val) if t_yr_val is not None else dash
+                    roi_table.append((plan_s, src_s, price_s, api_w_s, api_m_s, mult_s, net_s, t_yr_s, verdict_s))
+                else:
+                    roi_table.append((plan_s, src_s, price_s, api_w_s, api_m_s, mult_s, net_s, verdict_s))
+            if is_team:
+                headers_p: Tuple[str, ...] = (
+                    _t(lang, "col_plan"),
+                    _t(lang, "col_source"),
+                    _t(lang, "col_plan_price"),
+                    _t(lang, "col_api_window"),
+                    _t(lang, "col_api_30d"),
+                    _t(lang, "col_multiple"),
+                    _t(lang, "col_net_savings"),
+                    _t(lang, "col_team_annual"),
+                    _t(lang, "col_verdict"),
+                )
+            else:
+                headers_p = (
+                    _t(lang, "col_plan"),
+                    _t(lang, "col_source"),
+                    _t(lang, "col_plan_price"),
+                    _t(lang, "col_api_window"),
+                    _t(lang, "col_api_30d"),
+                    _t(lang, "col_multiple"),
+                    _t(lang, "col_net_savings"),
+                    _t(lang, "col_verdict"),
+                )
+            ncols = len(headers_p)
             widths_p = [
                 max([_display_width(headers_p[i])] + [_display_width(r[i]) for r in roi_table])
-                for i in range(8)
+                for i in range(ncols)
             ]
             lines.append("")
-            lines.append(
-                f"  {_pad(headers_p[0], widths_p[0])}  {_pad(headers_p[1], widths_p[1])}  "
-                f"{_rpad(headers_p[2], widths_p[2])}  {_rpad(headers_p[3], widths_p[3])}  "
-                f"{_rpad(headers_p[4], widths_p[4])}  {_rpad(headers_p[5], widths_p[5])}  "
-                f"{_rpad(headers_p[6], widths_p[6])}  {headers_p[7]}"
-            )
-            for r in roi_table:
+            if is_team:
                 lines.append(
-                    f"  {_pad(r[0], widths_p[0])}  {_pad(r[1], widths_p[1])}  "
-                    f"{_rpad(r[2], widths_p[2])}  {_rpad(r[3], widths_p[3])}  "
-                    f"{_rpad(r[4], widths_p[4])}  {_rpad(r[5], widths_p[5])}  "
-                    f"{_rpad(r[6], widths_p[6])}  {r[7]}"
+                    f"  {_pad(headers_p[0], widths_p[0])}  {_pad(headers_p[1], widths_p[1])}  "
+                    f"{_rpad(headers_p[2], widths_p[2])}  {_rpad(headers_p[3], widths_p[3])}  "
+                    f"{_rpad(headers_p[4], widths_p[4])}  {_rpad(headers_p[5], widths_p[5])}  "
+                    f"{_rpad(headers_p[6], widths_p[6])}  {_rpad(headers_p[7], widths_p[7])}  "
+                    f"{headers_p[8]}"
                 )
+                for r in roi_table:
+                    lines.append(
+                        f"  {_pad(r[0], widths_p[0])}  {_pad(r[1], widths_p[1])}  "
+                        f"{_rpad(r[2], widths_p[2])}  {_rpad(r[3], widths_p[3])}  "
+                        f"{_rpad(r[4], widths_p[4])}  {_rpad(r[5], widths_p[5])}  "
+                        f"{_rpad(r[6], widths_p[6])}  {_rpad(r[7], widths_p[7])}  "
+                        f"{r[8]}"
+                    )
+            else:
+                lines.append(
+                    f"  {_pad(headers_p[0], widths_p[0])}  {_pad(headers_p[1], widths_p[1])}  "
+                    f"{_rpad(headers_p[2], widths_p[2])}  {_rpad(headers_p[3], widths_p[3])}  "
+                    f"{_rpad(headers_p[4], widths_p[4])}  {_rpad(headers_p[5], widths_p[5])}  "
+                    f"{_rpad(headers_p[6], widths_p[6])}  {headers_p[7]}"
+                )
+                for r in roi_table:
+                    lines.append(
+                        f"  {_pad(r[0], widths_p[0])}  {_pad(r[1], widths_p[1])}  "
+                        f"{_rpad(r[2], widths_p[2])}  {_rpad(r[3], widths_p[3])}  "
+                        f"{_rpad(r[4], widths_p[4])}  {_rpad(r[5], widths_p[5])}  "
+                        f"{_rpad(r[6], widths_p[6])}  {r[7]}"
+                    )
         footnote_key = "footnote_plan_roi_demo" if report.get("demo") else "footnote_plan_roi"
         lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
@@ -3276,21 +3462,38 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         return "\n".join(lines)
 
     if report.get("by") == "plan_roi":
+        is_team = int(report.get("seats", 1)) > 1
         headline, notes = _plan_roi_note_lines(report, lang)
         lines.append(f"**{_md_cell(headline)}**")
+        if is_team:
+            team_line = _team_summary_line(report, lang)
+            if team_line is not None:
+                lines.append(f"- {_md_cell(team_line)}")
         for note in notes:
             lines.append(f"- {_md_cell(note)}")
         lines.append("")
         if report["plans"]:
-            lines.extend([
-                (
-                    f"| {_t(lang, 'col_plan')} | {_t(lang, 'col_source')} | "
-                    f"{_t(lang, 'col_plan_price')} | {_t(lang, 'col_api_window')} | "
-                    f"{_t(lang, 'col_api_30d')} | {_t(lang, 'col_multiple')} | "
-                    f"{_t(lang, 'col_net_savings')} | {_t(lang, 'col_verdict')} |"
-                ),
-                "|---|---|---:|---:|---:|---:|---:|---|",
-            ])
+            if is_team:
+                lines.extend([
+                    (
+                        f"| {_t(lang, 'col_plan')} | {_t(lang, 'col_source')} | "
+                        f"{_t(lang, 'col_plan_price')} | {_t(lang, 'col_api_window')} | "
+                        f"{_t(lang, 'col_api_30d')} | {_t(lang, 'col_multiple')} | "
+                        f"{_t(lang, 'col_net_savings')} | {_t(lang, 'col_team_annual')} | "
+                        f"{_t(lang, 'col_verdict')} |"
+                    ),
+                    "|---|---|---:|---:|---:|---:|---:|---:|---|",
+                ])
+            else:
+                lines.extend([
+                    (
+                        f"| {_t(lang, 'col_plan')} | {_t(lang, 'col_source')} | "
+                        f"{_t(lang, 'col_plan_price')} | {_t(lang, 'col_api_window')} | "
+                        f"{_t(lang, 'col_api_30d')} | {_t(lang, 'col_multiple')} | "
+                        f"{_t(lang, 'col_net_savings')} | {_t(lang, 'col_verdict')} |"
+                    ),
+                    "|---|---|---:|---:|---:|---:|---:|---|",
+                ])
             for row in report["plans"]:
                 plan_raw = _md_cell(row["name"])
                 plan_s = f"**{plan_raw}**" if row.get("is_best_for_source") else plan_raw
@@ -3304,10 +3507,18 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
                 if row.get("is_best_for_source"):
                     verdict_raw += _t(lang, "best_md_tag")
                 verdict_s = _md_cell(verdict_raw)
-                lines.append(
-                    f"| {plan_s} | {src_s} | {price_s} | {api_w_s} | "
-                    f"{api_m_s} | {mult_s} | {net_s} | {verdict_s} |"
-                )
+                if is_team:
+                    t_yr_val = row.get("team_annual_savings_usd")
+                    t_yr_s = _fmt_signed_usd(t_yr_val) if t_yr_val is not None else dash
+                    lines.append(
+                        f"| {plan_s} | {src_s} | {price_s} | {api_w_s} | "
+                        f"{api_m_s} | {mult_s} | {net_s} | {t_yr_s} | {verdict_s} |"
+                    )
+                else:
+                    lines.append(
+                        f"| {plan_s} | {src_s} | {price_s} | {api_w_s} | "
+                        f"{api_m_s} | {mult_s} | {net_s} | {verdict_s} |"
+                    )
         footnote_key = "footnote_plan_roi_demo" if report.get("demo") else "footnote_plan_roi"
         lines.extend(["", f"> {_t(lang, footnote_key)}"])
         return "\n".join(lines)
@@ -3440,16 +3651,24 @@ def format_csv(report: Dict[str, Any]) -> str:
     writer = csv.writer(buf, lineterminator="\r\n")
     if report.get("by") == "plan_roi":
         meta = report["plan_roi"]
-        writer.writerow([
+        seats_val = int(report.get("seats", 1))
+        is_team = seats_val > 1
+        csv_headers = [
             "source", "source_label", "plan", "reference", "monthly_price_usd",
             "window_days", "calls", "priced_calls", "unpriced_calls",
             "priced_tokens", "unpriced_tokens", "api_spend_usd",
             "monthly_equiv_api_usd", "value_multiplier", "net_savings_usd",
             "verdict", "is_best_for_source",
-        ])
+        ]
+        if is_team:
+            csv_headers.extend([
+                "seats", "team_monthly_api_usd", "team_plan_monthly_usd",
+                "team_net_monthly_savings_usd", "team_annual_savings_usd",
+            ])
+        writer.writerow(csv_headers)
         for row in report["plans"]:
             src_label_out = row["source_label"] or "All tools"
-            writer.writerow([
+            csv_row = [
                 _csv_text_cell(row["source"]),
                 _csv_text_cell(src_label_out),
                 _csv_text_cell(row["name"]),
@@ -3467,7 +3686,16 @@ def format_csv(report: Dict[str, Any]) -> str:
                 _csv_num_cell(row["net_savings_usd"]),
                 _csv_text_cell(row["verdict"]),
                 _csv_num_cell(row["is_best_for_source"]),
-            ])
+            ]
+            if is_team:
+                csv_row.extend([
+                    _csv_num_cell(seats_val),
+                    _csv_num_cell(row.get("team_monthly_api_usd")),
+                    _csv_num_cell(row.get("team_plan_monthly_usd")),
+                    _csv_num_cell(row.get("team_net_monthly_savings_usd")),
+                    _csv_num_cell(row.get("team_annual_savings_usd")),
+                ])
+            writer.writerow(csv_row)
     elif report.get("by") == "optimize":
         opt = report["optimization"]
         writer.writerow([
@@ -3597,6 +3825,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--ratio", metavar="FLOAT", help=_t(lang, "help_ratio"))
     parser.add_argument("--plan-roi", action="store_true", help=_t(lang, "help_plan_roi"))
     parser.add_argument("--plan", metavar="SPEC", action="append", help=_t(lang, "help_plan"))
+    parser.add_argument("--seats", metavar="N", help=_t(lang, "help_seats"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -3642,6 +3871,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "ratio": None,
         "plan_roi": False,
         "plans": None,
+        "seats": 1,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -3652,6 +3882,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     saw_models = False
     saw_period = False
     saw_plans = False
+    saw_seats = False
     saw_json = False
     saw_ratio = False
     format_raw: Optional[str] = None
@@ -3736,6 +3967,14 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if parsed_plan is None:
                 return None, _fail(lang, "err_invalid_plan", value=repr(value))
             collected_plans.append(parsed_plan)
+        elif flag == "--seats":
+            if saw_seats:
+                return None, _fail(lang, "err_duplicate_seats")
+            saw_seats = True
+            parsed_seats = _parse_seats_value(value)
+            if parsed_seats is None:
+                return None, _fail(lang, "err_invalid_seats", value=repr(value))
+            opts["seats"] = parsed_seats
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -3765,6 +4004,8 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
 
     if saw_plans and not opts["plan_roi"]:
         return None, _fail(lang, "err_plan_requires_plan_roi")
+    if saw_seats and not opts["plan_roi"]:
+        return None, _fail(lang, "err_seats_requires_plan_roi")
     if opts["plan_roi"]:
         if opts["route"] is not None:
             return None, _fail(lang, "err_plan_roi_route_conflict")
@@ -3895,6 +4136,7 @@ def run_cli(
             ratio=opts["ratio"],
             plan_roi=opts["plan_roi"],
             plans=opts["plans"],
+            seats=opts["seats"],
             since_override=since_bound,
             until_override=until_bound,
             demo=opts["demo"],
