@@ -27,11 +27,20 @@ import posixpath
 import stat
 import sys
 
-from . import config, readers
+from . import config
 
 # Module-level diagnostics counters (exposed for optional diagnostics/tests).
 MISSING_TIME_COUNT = 0
 ZERO_TOKEN_COUNT = 0
+
+
+def __getattr__(name: str):
+    """Lazily load heavy sibling modules when accessed as module attributes."""
+    if name == "readers":
+        from . import readers as mod
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 EXTRA_CLINE_EDITOR_DIRS = (
     "Kiro",
@@ -463,20 +472,32 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     """
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
+    readers = globals().get("readers") or __getattr__("readers")
+
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
         raise OSError("source file exceeds size limit")
 
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
+            raw = fh.read()
     except OSError:
         raise
+
+    if raw.strip() == "[]":
+        return [], 0
+
+    try:
+        data = json.loads(raw)
     except (json.JSONDecodeError, RecursionError, ValueError):
         raise readers.CorruptSourceFile("cline") from None
 
     if not isinstance(data, list):
         raise readers.CorruptSourceFile("cline")
+
+    if '"api_req_started"' not in raw and "\\u" not in raw:
+        partial = sum(1 for item in data if not isinstance(item, dict))
+        return [], partial
 
     task_id = os.path.basename(os.path.dirname(os.fspath(path))) or None
     records: list[dict] = []
