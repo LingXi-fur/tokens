@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import io
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -81,9 +82,36 @@ _DEFAULT_OPTIMIZE_TOP = 5
 _MIN_ROUTE_RATIO = Decimal("0.1")
 _MAX_ROUTE_RATIO = Decimal("0.9")
 
+# Reference monthly subscription prices (USD/month). Indicative list rates
+# only; pure dollar ROI ignores rolling rate-limit windows and bundled features.
+REFERENCE_PLANS: Dict[str, Tuple[Tuple[str, Decimal], ...]] = {
+    "claude": (
+        ("Claude Pro", Decimal("20")),
+        ("Claude Max 5x", Decimal("100")),
+        ("Claude Max 20x", Decimal("200")),
+    ),
+    "codex": (
+        ("ChatGPT Plus", Decimal("20")),
+        ("ChatGPT Pro", Decimal("200")),
+    ),
+    "gemini": (
+        ("Google AI Pro", Decimal("20")),
+    ),
+}
+
+_SUBSCRIPTION_MONTH_DAYS = Decimal(30)
+_ROI_WIN_THRESHOLD = Decimal("1.15")
+_ROI_LOSE_THRESHOLD = Decimal("0.85")
+_PLAN_PRICE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_PLAN_SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_PLAN_MIN_PRICE_USD = Decimal("0.000001")
+_PLAN_MAX_PRICE_USD = Decimal("1000000")
+_PLAN_MAX_NAME_LEN = 64
+
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
-    "--format", "--sort", "--top", "--route", "--ratio", "--lang", "--timezone",
+    "--format", "--sort", "--top", "--route", "--ratio", "--plan",
+    "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -97,8 +125,21 @@ _TEXT = {
         "title_route_demo": "Hybrid routing simulation ({period}, demo)",
         "title_optimize": "Auto hybrid routing optimizer ({period})",
         "title_optimize_demo": "Auto hybrid routing optimizer ({period}, demo)",
+        "title_plan_roi": "Subscription vs API ROI ({period})",
+        "title_plan_roi_demo": "Subscription vs API ROI ({period}, demo)",
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
+        "plan_roi_window_line": "Scale:    30d monthly equiv. (from {days}d window)",
+        "plan_roi_window_line_unknown": "Scale:    30d monthly equiv. (window length unavailable)",
+        "plan_roi_source_all": "All tools",
+        "plan_roi_headline_win": "Subscription wins: {plan} ({source}, {price}/mo) vs {api}/30d API ({mult}x, saves {savings}/mo).",
+        "plan_roi_headline_even": "Breakeven: {plan} ({source}, {price}/mo) vs {api}/30d API ({mult}x, net {savings}/mo).",
+        "plan_roi_headline_api": "API is cheaper: {plan} ({source}, {price}/mo) vs {api}/30d API ({mult}x, net {savings}/mo).",
+        "plan_roi_headline_unpriced": "No priced API calls available to compute subscription ROI.",
+        "plan_roi_headline_empty": "No built-in reference plans matched active sources in this window.",
+        "plan_roi_note_no_ref": "No built-in reference plan for active source(s): {sources} (pass --plan SOURCE:NAME=USD).",
+        "plan_roi_note_custom": "Evaluating {count} custom plan(s) only; built-in reference plans omitted.",
+        "plan_roi_note_unpriced": "Excluded: {calls} unpriced call(s) ({tokens} tokens) not included in API spend.",
         "source_line": "Sources:  {sources}",
         "sort_line": "Sort:     {sort}",
         "top_line": "Limit:    top {top}",
@@ -160,6 +201,19 @@ _TEXT = {
         "col_baseline": "Baseline",
         "col_hybrid": "Hybrid",
         "col_savings": "Savings",
+        "col_plan": "Plan",
+        "col_source": "Source",
+        "col_plan_price": "Plan/mo",
+        "col_api_window": "API (window)",
+        "col_api_30d": "API/30d",
+        "col_multiple": "Multiple",
+        "col_net_savings": "Net Savings",
+        "col_verdict": "Verdict",
+        "verdict_subscription_wins": "sub wins",
+        "verdict_breakeven": "breakeven",
+        "verdict_api_cheaper": "API cheaper",
+        "verdict_unpriced": "unpriced",
+        "verdict_no_data": "no data",
         "cov_full": "full",
         "cov_partial": "partial ({parts})",
         "cov_unknown": "unknown",
@@ -211,13 +265,23 @@ _TEXT = {
             "Scans locally priced models with positive input or output rates (zero-price entries excluded). "
             "Smart routing keeps calls on their original model when a candidate is not cheaper or lacks a rate bucket."
         ),
+        "footnote_plan_roi": (
+            "Reference subscription prices are indicative USD/month list estimates (verify current vendor pricing). "
+            "Pure dollar math ignores rolling rate-limit windows (e.g. 5h/weekly caps), priority access, and bundled features. "
+            "Thresholds: >=1.15x sub wins, <=0.85x API cheaper, otherwise breakeven."
+        ),
+        "footnote_plan_roi_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Reference subscription prices are indicative USD/month list estimates. "
+            "Pure dollar math ignores rolling rate-limit windows (e.g. 5h/weekly caps), priority access, and bundled features."
+        ),
         "help_desc": (
             "Compare candidate model costs on your workload, simulate hybrid routing savings, "
-            "auto-rank the best lightweight routing targets, or compare tools side by side, "
-            "using offline official reference rates."
+            "auto-rank the best lightweight routing targets, compare subscription vs API ROI, "
+            "or compare tools side by side, using offline official reference rates."
         ),
         "help_by": "comparison mode: model (default, what-if cost simulation) or tool (side-by-side by source tool)",
-        "help_period": "workload window: day (1d), week (7d, default), month (30d), or all",
+        "help_period": "workload window: day (1d), week (7d, default; month with --plan-roi), month (30d), or all",
         "help_since": "inclusive start date (YYYY-MM-DD or relative date)",
         "help_until": "inclusive end date (YYYY-MM-DD or relative date)",
         "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
@@ -233,6 +297,8 @@ _TEXT = {
         "help_optimize": "auto-scan locally priced models and rank top hybrid routing savings (cannot combine with --route, --by tool, or --models)",
         "help_same_vendor": "with --optimize, restrict recommendations to the same vendor as your dominant spend",
         "help_ratio": "fraction of lightest priced calls to route with --route or --optimize (0.1 to 0.9, default: 0.5)",
+        "help_plan_roi": "compare subscription plans vs 30-day normalized API spend (default --period month)",
+        "help_plan": "custom subscription plan for --plan-roi: NAME=USD or SOURCE:NAME=USD (repeatable; replaces reference plans)",
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -242,6 +308,8 @@ _TEXT = {
             "  tokens compare --demo\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
+            "  tokens compare --demo --plan-roi\n"
+            "  tokens compare --demo --plan-roi --plan \"claude:Claude Max=100\" --plan \"All-in-One=60\"\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
@@ -268,6 +336,14 @@ _TEXT = {
         "err_optimize_by_tool_conflict": "--optimize cannot be combined with --by tool",
         "err_optimize_models_conflict": "--optimize cannot be combined with --models",
         "err_same_vendor_requires_optimize": "--same-vendor requires --optimize",
+        "err_invalid_plan": "invalid value for --plan: {value}; expected NAME=USD or SOURCE:NAME=USD with a positive finite ASCII price and valid source",
+        "err_plan_requires_plan_roi": "--plan requires --plan-roi",
+        "err_plan_roi_route_conflict": "--plan-roi cannot be combined with --route",
+        "err_plan_roi_optimize_conflict": "--plan-roi cannot be combined with --optimize",
+        "err_plan_roi_same_vendor_conflict": "--plan-roi cannot be combined with --same-vendor",
+        "err_plan_roi_ratio_conflict": "--plan-roi cannot be combined with --ratio",
+        "err_plan_roi_by_tool_conflict": "--plan-roi cannot be combined with --by tool",
+        "err_plan_roi_models_conflict": "--plan-roi cannot be combined with --models",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
@@ -286,8 +362,21 @@ _TEXT = {
         "title_route_demo": "混合路由省钱模拟（{period}，演示数据）",
         "title_optimize": "自动混合路由优化器（{period}）",
         "title_optimize_demo": "自动混合路由优化器（{period}，演示数据）",
+        "title_plan_roi": "订阅制 vs API 回本 ROI（{period}）",
+        "title_plan_roi_demo": "订阅制 vs API 回本 ROI（{period}，演示数据）",
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
+        "plan_roi_window_line": "折算口径：按 30 天月化（统计窗口：{days} 天）",
+        "plan_roi_window_line_unknown": "折算口径：按 30 天月化（无法确定窗口天数）",
+        "plan_roi_source_all": "全部工具",
+        "plan_roi_headline_win": "订阅划算：{plan}（{source}，{price}/月）对比 {api}/30天 API（{mult}x，月省 {savings}）。",
+        "plan_roi_headline_even": "基本持平：{plan}（{source}，{price}/月）对比 {api}/30天 API（{mult}x，净差 {savings}）。",
+        "plan_roi_headline_api": "API 更省：{plan}（{source}，{price}/月）对比 {api}/30天 API（{mult}x，净差 {savings}）。",
+        "plan_roi_headline_unpriced": "该周期内没有可用于计算订阅 ROI 的已定价 API 调用。",
+        "plan_roi_headline_empty": "该周期内活跃来源无匹配的内置参考套餐。",
+        "plan_roi_note_no_ref": "以下活跃来源无内置参考套餐：{sources}（可通过 --plan 来源:名称=金额 指定）。",
+        "plan_roi_note_custom": "仅评估 {count} 个自定义套餐；已忽略内置参考套餐。",
+        "plan_roi_note_unpriced": "已排除：{calls} 条未定价调用（{tokens} token），未计入 API 等效花费。",
         "source_line": "来源：{sources}",
         "sort_line": "排序：{sort}",
         "top_line": "数量：前 {top}",
@@ -349,6 +438,19 @@ _TEXT = {
         "col_baseline": "原价",
         "col_hybrid": "路由后",
         "col_savings": "节省",
+        "col_plan": "套餐",
+        "col_source": "来源",
+        "col_plan_price": "月费",
+        "col_api_window": "窗口 API",
+        "col_api_30d": "30天等效",
+        "col_multiple": "倍数",
+        "col_net_savings": "净省",
+        "col_verdict": "结论",
+        "verdict_subscription_wins": "订阅划算",
+        "verdict_breakeven": "持平",
+        "verdict_api_cheaper": "API 更省",
+        "verdict_unpriced": "待定价",
+        "verdict_no_data": "无数据",
         "cov_full": "完整",
         "cov_partial": "部分估算（{parts}）",
         "cov_unknown": "未收录",
@@ -398,9 +500,18 @@ _TEXT = {
             "自动扫描本地所有输入或输出费率大于 0 的已定价模型（已过滤 $0 免费/测试项）。"
             "智能路由在候选模型不更便宜或缺少非零 token 对应费率项时保留原模型。"
         ),
-        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、自动推荐最佳混合路由方案、模拟指定目标路由省钱效果或横向对比各来源工具。",
+        "footnote_plan_roi": (
+            "内置参考套餐价为公开 USD/月 估算值（请以各厂商最新官方定价为准）。"
+            "纯金额回本未计入 5 小时/周等滚动速率窗口、优先级及附带功能。"
+            "判定阈值：>=1.15x 订阅划算，<=0.85x API 更省，其余为持平。"
+        ),
+        "footnote_plan_roi_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "内置参考套餐价为公开 USD/月 估算值；纯金额回本未计入滚动速率窗口及附带功能。"
+        ),
+        "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、自动推荐最佳混合路由方案、对比订阅制与 API 按量回本 ROI、模拟指定目标路由省钱效果或横向对比各来源工具。",
         "help_by": "对比维度：model（默认，模型成本模拟）或 tool（按来源工具横向对比）",
-        "help_period": "统计周期：day（1天）、week（7天，默认）、month（30天）或 all（全部）",
+        "help_period": "统计周期：day（1天）、week（7天，默认；--plan-roi 下默认为 month）、month（30天）或 all（全部）",
         "help_since": "起始日期（含，YYYY-MM-DD 或相对日期）",
         "help_until": "结束日期（含，YYYY-MM-DD 或相对日期）",
         "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
@@ -416,6 +527,8 @@ _TEXT = {
         "help_optimize": "自动扫描本地已定价模型并按省钱额排序推荐混合路由方案（不可与 --route、--by tool 或 --models 同时使用）",
         "help_same_vendor": "配合 --optimize 使用，仅推荐与当前最大花费厂商同厂的轻量模型",
         "help_ratio": "配合 --route 或 --optimize 使用的轻量调用切流比例（0.1 到 0.9，默认：0.5）",
+        "help_plan_roi": "对比订阅套餐月费与 30 天月化 API 等效花费（默认 --period month）",
+        "help_plan": "配合 --plan-roi 使用的自定义套餐：NAME=USD 或 SOURCE:NAME=USD（可重复；指定后仅评估自定义套餐）",
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -425,6 +538,8 @@ _TEXT = {
             "  tokens compare --demo\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
+            "  tokens compare --demo --plan-roi\n"
+            "  tokens compare --demo --plan-roi --plan \"claude:Claude Max=100\" --plan \"All-in-One=60\"\n"
             "  tokens compare --demo --route claude-haiku-5.5 --ratio 0.5\n"
             "  tokens compare --route glm-5.3-flash --period month --format markdown\n"
             "  tokens compare --by tool --demo --sort rate\n"
@@ -451,6 +566,14 @@ _TEXT = {
         "err_optimize_by_tool_conflict": "--optimize 不能与 --by tool 同时使用",
         "err_optimize_models_conflict": "--optimize 不能与 --models 同时使用",
         "err_same_vendor_requires_optimize": "--same-vendor 必须与 --optimize 同时使用",
+        "err_invalid_plan": "--plan 的值 {value} 无效；应为 NAME=USD 或 SOURCE:NAME=USD，价格须为正有限 ASCII 十进制数且来源有效",
+        "err_plan_requires_plan_roi": "--plan 必须与 --plan-roi 同时使用",
+        "err_plan_roi_route_conflict": "--plan-roi 不能与 --route 同时使用",
+        "err_plan_roi_optimize_conflict": "--plan-roi 不能与 --optimize 同时使用",
+        "err_plan_roi_same_vendor_conflict": "--plan-roi 不能与 --same-vendor 同时使用",
+        "err_plan_roi_ratio_conflict": "--plan-roi 不能与 --ratio 同时使用",
+        "err_plan_roi_by_tool_conflict": "--plan-roi 不能与 --by tool 同时使用",
+        "err_plan_roi_models_conflict": "--plan-roi 不能与 --models 同时使用",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
@@ -641,6 +764,172 @@ def _coerce_ratio(ratio: Union[Decimal, int, float, str, None]) -> Decimal:
     if not val.is_finite() or val < _MIN_ROUTE_RATIO or val > _MAX_ROUTE_RATIO:
         raise ValueError(f"invalid ratio: {ratio!r}")
     return val
+
+
+def _has_bad_plan_chars(text: str) -> bool:
+    """Reject control, format, line-separator, and fullwidth characters."""
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            return True
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            return True
+        if unicodedata.east_asian_width(ch) == "F":
+            return True
+    return False
+
+
+def _parse_plan_spec(
+    raw: str,
+    valid_sources: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Parse ``NAME=USD`` or ``SOURCE:NAME=USD`` strictly as positive ASCII Decimal."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if _has_bad_plan_chars(raw):
+        return None
+    lhs, sep, price_raw = raw.partition("=")
+    if not sep or not price_raw:
+        return None
+    if not price_raw.isascii() or not _PLAN_PRICE_RE.fullmatch(price_raw):
+        return None
+    try:
+        price_dec = Decimal(price_raw)
+    except InvalidOperation:
+        return None
+    if not price_dec.is_finite() or price_dec <= 0:
+        return None
+    if price_dec < _PLAN_MIN_PRICE_USD or price_dec > _PLAN_MAX_PRICE_USD:
+        return None
+    price_f = float(price_dec)
+    if not math.isfinite(price_f) or round(price_f, 6) <= 0.0:
+        return None
+
+    source: Optional[str] = None
+    name_raw = lhs
+    if ":" in lhs:
+        src_raw, _colon, name_raw = lhs.partition(":")
+        if src_raw != src_raw.strip():
+            return None
+        src_clean = src_raw.lower()
+        if not src_clean or not src_clean.isascii() or not _PLAN_SOURCE_RE.fullmatch(src_clean):
+            return None
+        if valid_sources is not None and src_clean not in valid_sources:
+            return None
+        source = src_clean
+
+    name_clean = name_raw.strip()
+    if not name_clean or len(name_clean) > _PLAN_MAX_NAME_LEN:
+        return None
+
+    return {
+        "source": source,
+        "name": name_clean,
+        "monthly_price_usd": price_dec,
+        "reference": False,
+    }
+
+
+def _coerce_plan_specs(
+    plans: Sequence[Union[str, Dict[str, Any]]],
+    valid_sources: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Validate and deduplicate programmatic plan specifications."""
+    parsed_list: List[Dict[str, Any]] = []
+    seen = set()
+    for item in plans:
+        if isinstance(item, str):
+            parsed = _parse_plan_spec(item, valid_sources=valid_sources)
+            if parsed is None:
+                raise ValueError(f"invalid plan spec: {item!r}")
+        elif isinstance(item, dict):
+            raw_src = item.get("source")
+            if raw_src is None or raw_src == "":
+                src_clean: Optional[str] = None
+            elif isinstance(raw_src, str):
+                if _has_bad_plan_chars(raw_src) or raw_src != raw_src.strip():
+                    raise ValueError(f"invalid plan source: {raw_src!r}")
+                src_clean = raw_src.lower()
+                if not src_clean.isascii() or not _PLAN_SOURCE_RE.fullmatch(src_clean):
+                    raise ValueError(f"invalid plan source: {raw_src!r}")
+                if valid_sources is not None and src_clean not in valid_sources:
+                    raise ValueError(f"invalid plan source: {raw_src!r}")
+            else:
+                raise ValueError(f"invalid plan source: {raw_src!r}")
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or _has_bad_plan_chars(raw_name):
+                raise ValueError(f"invalid plan name: {raw_name!r}")
+            name_clean = raw_name.strip()
+            if not name_clean or len(name_clean) > _PLAN_MAX_NAME_LEN:
+                raise ValueError(f"invalid plan name: {raw_name!r}")
+            raw_price = item.get("monthly_price_usd")
+            if isinstance(raw_price, bool):
+                raise ValueError(f"invalid plan price: {raw_price!r}")
+            if isinstance(raw_price, Decimal):
+                price_dec = raw_price
+            elif isinstance(raw_price, str):
+                if _has_bad_plan_chars(raw_price) or not raw_price.isascii() or not _PLAN_PRICE_RE.fullmatch(raw_price):
+                    raise ValueError(f"invalid plan price: {raw_price!r}")
+                try:
+                    price_dec = Decimal(raw_price)
+                except InvalidOperation as exc:
+                    raise ValueError(f"invalid plan price: {raw_price!r}") from exc
+            elif isinstance(raw_price, (int, float)):
+                if isinstance(raw_price, float) and not math.isfinite(raw_price):
+                    raise ValueError(f"invalid plan price: {raw_price!r}")
+                try:
+                    price_dec = Decimal(str(raw_price))
+                except InvalidOperation as exc:
+                    raise ValueError(f"invalid plan price: {raw_price!r}") from exc
+            else:
+                raise ValueError(f"invalid plan price: {raw_price!r}")
+            if (
+                not price_dec.is_finite()
+                or price_dec <= 0
+                or price_dec < _PLAN_MIN_PRICE_USD
+                or price_dec > _PLAN_MAX_PRICE_USD
+            ):
+                raise ValueError(f"invalid plan price: {raw_price!r}")
+            price_f = float(price_dec)
+            if not math.isfinite(price_f) or round(price_f, 6) <= 0.0:
+                raise ValueError(f"invalid plan price: {raw_price!r}")
+            parsed = {
+                "source": src_clean,
+                "name": name_clean,
+                "monthly_price_usd": price_dec,
+                "reference": bool(item.get("reference", False)),
+            }
+        else:
+            raise ValueError(f"invalid plan spec: {item!r}")
+
+        dedupe_key = (parsed["source"], parsed["name"], parsed["monthly_price_usd"])
+        if dedupe_key not in seen:
+            seen.add(dedupe_key)
+            parsed_list.append(parsed)
+    return parsed_list
+
+
+def _safe_round_decimal(value: Decimal, digits: int) -> Optional[float]:
+    if not value.is_finite():
+        return None
+    try:
+        raw_f = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(raw_f):
+        return None
+    rounded = round(raw_f, digits)
+    if not math.isfinite(rounded):
+        return None
+    return 0.0 if rounded == 0 else rounded
+
+
+def _plan_verdict(multiplier: Decimal) -> str:
+    if multiplier >= _ROI_WIN_THRESHOLD:
+        return "subscription_wins"
+    if multiplier <= _ROI_LOSE_THRESHOLD:
+        return "api_cheaper"
+    return "breakeven"
 
 
 def _parse_date_bound(raw: str, today: date, *, bound: str) -> Optional[str]:
@@ -1655,6 +1944,288 @@ def _build_optimize_report(
     }
 
 
+def _build_plan_roi_report(
+    matched: Sequence[Tuple[Dict[str, Any], str, str]],
+    *,
+    plan_specs: Optional[List[Dict[str, Any]]],
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    outcomes_mod: Any,
+    readers_mod: Any,
+    sort: str,
+    top: Optional[int],
+    period: str,
+    period_start: str,
+    period_end: str,
+    computed_days: int,
+    tz_label: str,
+    demo: bool,
+    allowed_sources: Optional[set],
+) -> Dict[str, Any]:
+    parts_acc = [0, 0, 0, 0, 0]
+    total_tokens = 0
+    requests = 0
+    actual_cost_dec = Decimal(0)
+    actual_priced_requests = 0
+    actual_priced_tokens = 0
+    unpriced_calls = 0
+    unpriced_tokens = 0
+    actual_models_seen = set()
+    source_buckets: Dict[str, Dict[str, Any]] = {}
+
+    for record, source, _rec_day in matched:
+        requests += 1
+        rec_model = str(record.get("model") or "unknown")
+        actual_models_seen.add(rec_model)
+
+        replay_parts, rec_total = _extract_replay_parts(record, readers_mod)
+        for idx in range(5):
+            parts_acc[idx] += replay_parts[idx]
+        total_tokens += rec_total
+
+        bucket = source_buckets.get(source)
+        if bucket is None:
+            bucket = {
+                "calls": 0,
+                "priced_calls": 0,
+                "unpriced_calls": 0,
+                "priced_tokens": 0,
+                "unpriced_tokens": 0,
+                "api_spend_dec": Decimal(0),
+            }
+            source_buckets[source] = bucket
+        bucket["calls"] += 1
+
+        priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
+        if priced_parts is not None and resolved_rates is not None:
+            rec_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            actual_priced_requests += 1
+            actual_priced_tokens += rec_total
+            actual_cost_dec += rec_cost
+            bucket["priced_calls"] += 1
+            bucket["priced_tokens"] += rec_total
+            bucket["api_spend_dec"] += rec_cost
+        else:
+            unpriced_calls += 1
+            unpriced_tokens += rec_total
+            bucket["unpriced_calls"] += 1
+            bucket["unpriced_tokens"] += rec_total
+
+    if actual_priced_requests > 0:
+        actual_cost_json: Optional[float] = _safe_round_decimal(actual_cost_dec, 6)
+    elif requests == 0:
+        actual_cost_json = 0.0
+    else:
+        actual_cost_json = None
+
+    custom_plans_provided = plan_specs is not None
+    effective_specs: List[Dict[str, Any]] = []
+    sources_no_ref: List[str] = []
+    if custom_plans_provided:
+        effective_specs = list(plan_specs or [])
+    else:
+        # Auto-match built-in reference plans only for active sources with usage.
+        active_sources = sorted(s for s, b in source_buckets.items() if b["calls"] > 0)
+        for src in active_sources:
+            if src in REFERENCE_PLANS:
+                for p_name, p_price in REFERENCE_PLANS[src]:
+                    effective_specs.append({
+                        "source": src,
+                        "name": p_name,
+                        "monthly_price_usd": p_price,
+                        "reference": True,
+                    })
+            else:
+                sources_no_ref.append(src)
+
+    plan_entries: List[Tuple[Optional[Decimal], Optional[Decimal], Decimal, str, str, Dict[str, Any]]] = []
+    sources_evaluated_set = set()
+    for spec in effective_specs:
+        raw_src = spec["source"]
+        plan_name = spec["name"]
+        price_dec: Decimal = spec["monthly_price_usd"]
+        is_ref = bool(spec.get("reference", False))
+
+        if raw_src is None:
+            src_key = "all"
+            src_label = ""
+            b_calls = requests
+            b_priced_calls = actual_priced_requests
+            b_unpriced_calls = unpriced_calls
+            b_priced_tokens = actual_priced_tokens
+            b_unpriced_tokens = unpriced_tokens
+            spend_dec = actual_cost_dec
+        else:
+            src_key = raw_src
+            src_label = _source_label(raw_src)
+            b = source_buckets.get(raw_src)
+            if b is None:
+                b_calls = 0
+                b_priced_calls = 0
+                b_unpriced_calls = 0
+                b_priced_tokens = 0
+                b_unpriced_tokens = 0
+                spend_dec = Decimal(0)
+            else:
+                b_calls = b["calls"]
+                b_priced_calls = b["priced_calls"]
+                b_unpriced_calls = b["unpriced_calls"]
+                b_priced_tokens = b["priced_tokens"]
+                b_unpriced_tokens = b["unpriced_tokens"]
+                spend_dec = b["api_spend_dec"]
+
+        sources_evaluated_set.add(src_key)
+
+        mult_dec: Optional[Decimal] = None
+        net_dec: Optional[Decimal] = None
+        monthly_equiv_dec: Optional[Decimal] = None
+        api_spend_json: Optional[float] = None
+        monthly_equiv_json: Optional[float] = None
+        mult_json: Optional[float] = None
+        net_json: Optional[float] = None
+
+        if computed_days <= 0:
+            verdict = "no_data"
+            if b_priced_calls > 0:
+                api_spend_json = _safe_round_decimal(spend_dec, 6)
+            elif b_calls == 0:
+                api_spend_json = 0.0
+        elif b_priced_calls == 0 and b_unpriced_calls > 0:
+            verdict = "unpriced"
+        else:
+            monthly_equiv_dec = spend_dec * _SUBSCRIPTION_MONTH_DAYS / Decimal(computed_days)
+            mult_dec = monthly_equiv_dec / price_dec
+            net_dec = monthly_equiv_dec - price_dec
+            verdict = _plan_verdict(mult_dec)
+            api_spend_json = _safe_round_decimal(spend_dec, 6)
+            monthly_equiv_json = _safe_round_decimal(monthly_equiv_dec, 6)
+            mult_json = _safe_round_decimal(mult_dec, 4)
+            net_json = _safe_round_decimal(net_dec, 6)
+
+        row = {
+            "source": src_key,
+            "source_label": src_label,
+            "name": plan_name,
+            "reference": is_ref,
+            "monthly_price_usd": _safe_round_decimal(price_dec, 6),
+            "calls": b_calls,
+            "priced_calls": b_priced_calls,
+            "unpriced_calls": b_unpriced_calls,
+            "priced_tokens": b_priced_tokens,
+            "unpriced_tokens": b_unpriced_tokens,
+            "api_spend_usd": api_spend_json,
+            "monthly_equiv_api_usd": monthly_equiv_json,
+            "value_multiplier": mult_json,
+            "net_savings_usd": net_json,
+            "verdict": verdict,
+            "is_best_for_source": False,
+        }
+        plan_entries.append((mult_dec, net_dec, price_dec, src_key, plan_name, row))
+
+    # Determine best_plan_by_source across ALL evaluated plans before sorting/slicing.
+    best_entry_by_source: Dict[str, Tuple[Decimal, Decimal, Decimal, str, Dict[str, Any]]] = {}
+    for mult_dec, net_dec, price_dec, src_key, plan_name, row in plan_entries:
+        if mult_dec is None or net_dec is None:
+            continue
+        cur = best_entry_by_source.get(src_key)
+        cand_rank = (-mult_dec, -net_dec, price_dec, plan_name.lower(), plan_name)
+        if cur is None:
+            best_entry_by_source[src_key] = (mult_dec, net_dec, price_dec, plan_name, row)
+        else:
+            cur_rank = (-cur[0], -cur[1], cur[2], cur[3].lower(), cur[3])
+            if cand_rank < cur_rank:
+                best_entry_by_source[src_key] = (mult_dec, net_dec, price_dec, plan_name, row)
+
+    best_plan_by_source: Dict[str, Dict[str, Any]] = {}
+    for src_key in sorted(best_entry_by_source.keys()):
+        _m, _n, _p, _nm, best_row = best_entry_by_source[src_key]
+        best_row["is_best_for_source"] = True
+        best_plan_by_source[src_key] = {
+            "name": best_row["name"],
+            "reference": best_row["reference"],
+            "monthly_price_usd": best_row["monthly_price_usd"],
+            "monthly_equiv_api_usd": best_row["monthly_equiv_api_usd"],
+            "value_multiplier": best_row["value_multiplier"],
+            "net_savings_usd": best_row["net_savings_usd"],
+            "verdict": best_row["verdict"],
+        }
+
+    if sort == "delta":
+        plan_entries.sort(
+            key=lambda e: (
+                0 if e[1] is not None else 1,
+                -(e[1] if e[1] is not None else Decimal(0)),
+                -(e[0] if e[0] is not None else Decimal(0)),
+                e[2],
+                e[3],
+                e[4].lower(),
+                e[4],
+            )
+        )
+    elif sort == "name":
+        plan_entries.sort(key=lambda e: (e[4].lower(), e[4], e[3], e[2]))
+    else:
+        plan_entries.sort(
+            key=lambda e: (
+                0 if e[0] is not None else 1,
+                -(e[0] if e[0] is not None else Decimal(0)),
+                -(e[1] if e[1] is not None else Decimal(0)),
+                e[2],
+                e[3],
+                e[4].lower(),
+                e[4],
+            )
+        )
+
+    plan_rows = [e[5] for e in plan_entries]
+    if top is not None:
+        plan_rows = plan_rows[:top]
+
+    return {
+        "schema": COMPARE_SCHEMA,
+        "by": "plan_roi",
+        "period": period,
+        "period_start": period_start,
+        "period_end": period_end,
+        "days": computed_days,
+        "timezone": tz_label,
+        "demo": bool(demo),
+        "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+        "workload": {
+            "input_tokens": parts_acc[0],
+            "output_tokens": parts_acc[1],
+            "cache_read_tokens": parts_acc[2],
+            "cache_write_tokens": parts_acc[3],
+            "reasoning_tokens": parts_acc[4],
+            "total_tokens": total_tokens,
+            "requests": requests,
+            "actual_cost_usd": actual_cost_json,
+            "actual_priced_tokens": actual_priced_tokens,
+            "actual_unpriced_tokens": unpriced_tokens,
+            "actual_models": sorted(actual_models_seen),
+        },
+        "plan_roi": {
+            "normalization_days": int(_SUBSCRIPTION_MONTH_DAYS),
+            "window_days": computed_days,
+            "custom_plans": custom_plans_provided,
+            "win_threshold": float(_ROI_WIN_THRESHOLD),
+            "lose_threshold": float(_ROI_LOSE_THRESHOLD),
+            "unpriced_calls": unpriced_calls,
+            "unpriced_tokens": unpriced_tokens,
+            "plans_evaluated": len(plan_entries),
+            "sources_evaluated": sorted(sources_evaluated_set),
+            "sources_without_reference_plans": sources_no_ref,
+        },
+        "plans": plan_rows,
+        "best_plan_by_source": best_plan_by_source,
+        "sort": sort,
+        "top": top,
+    }
+
+
 def build_compare(
     records: Sequence[Dict[str, Any]],
     *,
@@ -1668,14 +2239,16 @@ def build_compare(
     optimize: bool = False,
     same_vendor: bool = False,
     ratio: Union[Decimal, int, float, str, None] = None,
+    plan_roi: bool = False,
+    plans: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
     demo: bool = False,
     today: Optional[date] = None,
     tz_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build the structured offline model simulation, tool comparison, hybrid routing, or optimizer payload."""
-    from . import outcomes, pricing_catalog, pricing_overrides, readers
+    """Build the structured offline model simulation, tool comparison, hybrid routing, optimizer, or plan ROI payload."""
+    from . import outcomes, pricing_catalog, pricing_overrides, readers, sources as source_registry
 
     if by not in VALID_BYS:
         raise ValueError(f"invalid by: {by!r}")
@@ -1683,16 +2256,40 @@ def build_compare(
         raise ValueError(f"invalid optimize: {optimize!r}")
     if not isinstance(same_vendor, bool):
         raise ValueError(f"invalid same_vendor: {same_vendor!r}")
-    if same_vendor and not optimize:
+    if not isinstance(plan_roi, bool):
+        raise ValueError(f"invalid plan_roi: {plan_roi!r}")
+    if plans is not None and not plan_roi:
+        raise ValueError("--plan requires --plan-roi")
+    parsed_plans: Optional[List[Dict[str, Any]]] = None
+    if plan_roi:
+        if route is not None:
+            raise ValueError("--plan-roi cannot be combined with --route")
+        if optimize:
+            raise ValueError("--plan-roi cannot be combined with --optimize")
+        if same_vendor:
+            raise ValueError("--plan-roi cannot be combined with --same-vendor")
+        if ratio is not None:
+            raise ValueError("--plan-roi cannot be combined with --ratio")
+        if by == "tool":
+            raise ValueError("--plan-roi cannot be combined with --by tool")
+        if models is not None:
+            raise ValueError("--plan-roi cannot be combined with --models")
+        if plans is not None:
+            parsed_plans = _coerce_plan_specs(plans, valid_sources=sorted(source_registry.NAMES))
+            if not parsed_plans:
+                raise ValueError("--plan requires at least one valid plan specification")
+        route_model: Optional[str] = None
+        ratio_dec = _DEFAULT_ROUTE_RATIO
+    elif same_vendor and not optimize:
         raise ValueError("--same-vendor requires --optimize")
-    if optimize:
+    elif optimize:
         if route is not None:
             raise ValueError("--optimize cannot be combined with --route")
         if by == "tool":
             raise ValueError("--optimize cannot be combined with --by tool")
         if models is not None:
             raise ValueError("--optimize cannot be combined with --models")
-        route_model: Optional[str] = None
+        route_model = None
         ratio_dec = _coerce_ratio(ratio)
     elif route is not None:
         if not isinstance(route, str) or not route.strip():
@@ -1737,6 +2334,24 @@ def build_compare(
     period_start, period_end, computed_days = _compute_period_bounds(
         since, until, days, min_day, max_day, anchor,
     )
+
+    if plan_roi:
+        return _build_plan_roi_report(
+            matched,
+            plan_specs=parsed_plans,
+            rates_table=rates_table,
+            outcomes_mod=outcomes,
+            readers_mod=readers,
+            sort=sort,
+            top=top,
+            period=effective_period,
+            period_start=period_start,
+            period_end=period_end,
+            computed_days=computed_days,
+            tz_label=tz_label,
+            demo=demo,
+            allowed_sources=allowed_sources,
+        )
 
     if optimize:
         builtin_rates = outcomes._builtin_reference_rates()
@@ -2256,11 +2871,88 @@ def _optimize_note_lines(opt: Dict[str, Any], recs: Sequence[Dict[str, Any]], la
     return headline, notes
 
 
+def _fmt_plan_verdict(row: Dict[str, Any], lang: str) -> str:
+    label = _t(lang, f"verdict_{row['verdict']}")
+    if row.get("is_best_for_source"):
+        return label + _t(lang, "best_tag")
+    return label
+
+
+def _plan_roi_note_lines(report: Dict[str, Any], lang: str) -> Tuple[str, List[str]]:
+    meta = report["plan_roi"]
+    plans = report["plans"]
+    priced_rows = [r for r in plans if r["value_multiplier"] is not None and r["net_savings_usd"] is not None]
+    if priced_rows:
+        top_row = max(
+            priced_rows,
+            key=lambda r: (r["value_multiplier"], r["net_savings_usd"], -r["monthly_price_usd"]),
+        )
+        src_disp = _clean_label(top_row["source_label"] or _t(lang, "plan_roi_source_all"))
+        plan_disp = _clean_label(top_row["name"])
+        price_s = _fmt_usd(top_row["monthly_price_usd"])
+        api_s = _fmt_usd(top_row["monthly_equiv_api_usd"])
+        mult_s = f"{top_row['value_multiplier']:.2f}"
+        if top_row["verdict"] == "subscription_wins":
+            headline = _t(
+                lang,
+                "plan_roi_headline_win",
+                plan=plan_disp,
+                source=src_disp,
+                price=price_s,
+                api=api_s,
+                mult=mult_s,
+                savings=_fmt_usd(top_row["net_savings_usd"]),
+            )
+        elif top_row["verdict"] == "api_cheaper":
+            headline = _t(
+                lang,
+                "plan_roi_headline_api",
+                plan=plan_disp,
+                source=src_disp,
+                price=price_s,
+                api=api_s,
+                mult=mult_s,
+                savings=_fmt_signed_usd(top_row["net_savings_usd"]),
+            )
+        else:
+            headline = _t(
+                lang,
+                "plan_roi_headline_even",
+                plan=plan_disp,
+                source=src_disp,
+                price=price_s,
+                api=api_s,
+                mult=mult_s,
+                savings=_fmt_signed_usd(top_row["net_savings_usd"]),
+            )
+    elif meta["unpriced_calls"] > 0:
+        headline = _t(lang, "plan_roi_headline_unpriced")
+    else:
+        headline = _t(lang, "plan_roi_headline_empty")
+
+    notes: List[str] = []
+    if meta.get("custom_plans"):
+        notes.append(_t(lang, "plan_roi_note_custom", count=_fmt_int(meta["plans_evaluated"])))
+    no_ref = meta.get("sources_without_reference_plans") or []
+    if no_ref:
+        sep = "、" if lang == "zh" else ", "
+        notes.append(_t(lang, "plan_roi_note_no_ref", sources=sep.join(_clean_label(s) for s in no_ref)))
+    if meta["unpriced_calls"] > 0:
+        notes.append(_t(
+            lang,
+            "plan_roi_note_unpriced",
+            calls=_fmt_int(meta["unpriced_calls"]),
+            tokens=_fmt_int(meta["unpriced_tokens"]),
+        ))
+    return headline, notes
+
+
 def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     mode = report.get("by")
     is_tool = mode == "tool"
     is_route = mode == "route"
     is_optimize = mode == "optimize"
+    is_plan_roi = mode == "plan_roi"
     period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
     if is_tool:
         title_key = "title_tool_demo" if report.get("demo") else "title_tool"
@@ -2268,6 +2960,8 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
         title_key = "title_route_demo" if report.get("demo") else "title_route"
     elif is_optimize:
         title_key = "title_optimize_demo" if report.get("demo") else "title_optimize"
+    elif is_plan_roi:
+        title_key = "title_plan_roi_demo" if report.get("demo") else "title_plan_roi"
     else:
         title_key = "title_demo" if report.get("demo") else "title"
     lines = [_t(lang, title_key, period=period_label)]
@@ -2279,6 +2973,12 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
         lines.append(_t(lang, "window_line_all", since=report["period_start"], until=report["period_end"]))
     if report.get("sources_filter"):
         lines.append(_t(lang, "source_line", sources=", ".join(report["sources_filter"])))
+    if is_plan_roi:
+        w_days = report["plan_roi"]["window_days"]
+        if w_days > 0:
+            lines.append(_t(lang, "plan_roi_window_line", days=w_days))
+        else:
+            lines.append(_t(lang, "plan_roi_window_line_unknown"))
     if is_route:
         routing = report["routing"]
         lines.append(_t(
@@ -2327,6 +3027,55 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
     w = report["workload"]
     if w["requests"] == 0:
         lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    if report.get("by") == "plan_roi":
+        headline, notes = _plan_roi_note_lines(report, lang)
+        lines.extend(["", f"  {headline}"])
+        for note in notes:
+            lines.append(f"  {note}")
+        if report["plans"]:
+            roi_table: List[Tuple[str, str, str, str, str, str, str, str]] = []
+            for row in report["plans"]:
+                plan_s = _clean_label(row["name"])
+                src_s = _clean_label(row["source_label"] or _t(lang, "plan_roi_source_all"))
+                price_s = _fmt_usd(row["monthly_price_usd"])
+                api_w_s = _fmt_usd(row["api_spend_usd"]) if row["api_spend_usd"] is not None else dash
+                api_m_s = _fmt_usd(row["monthly_equiv_api_usd"]) if row["monthly_equiv_api_usd"] is not None else dash
+                mult_s = f"{row['value_multiplier']:.2f}x" if row["value_multiplier"] is not None else dash
+                net_s = _fmt_signed_usd(row["net_savings_usd"]) if row["net_savings_usd"] is not None else dash
+                verdict_s = _fmt_plan_verdict(row, lang)
+                roi_table.append((plan_s, src_s, price_s, api_w_s, api_m_s, mult_s, net_s, verdict_s))
+            headers_p = (
+                _t(lang, "col_plan"),
+                _t(lang, "col_source"),
+                _t(lang, "col_plan_price"),
+                _t(lang, "col_api_window"),
+                _t(lang, "col_api_30d"),
+                _t(lang, "col_multiple"),
+                _t(lang, "col_net_savings"),
+                _t(lang, "col_verdict"),
+            )
+            widths_p = [
+                max([_display_width(headers_p[i])] + [_display_width(r[i]) for r in roi_table])
+                for i in range(8)
+            ]
+            lines.append("")
+            lines.append(
+                f"  {_pad(headers_p[0], widths_p[0])}  {_pad(headers_p[1], widths_p[1])}  "
+                f"{_rpad(headers_p[2], widths_p[2])}  {_rpad(headers_p[3], widths_p[3])}  "
+                f"{_rpad(headers_p[4], widths_p[4])}  {_rpad(headers_p[5], widths_p[5])}  "
+                f"{_rpad(headers_p[6], widths_p[6])}  {headers_p[7]}"
+            )
+            for r in roi_table:
+                lines.append(
+                    f"  {_pad(r[0], widths_p[0])}  {_pad(r[1], widths_p[1])}  "
+                    f"{_rpad(r[2], widths_p[2])}  {_rpad(r[3], widths_p[3])}  "
+                    f"{_rpad(r[4], widths_p[4])}  {_rpad(r[5], widths_p[5])}  "
+                    f"{_rpad(r[6], widths_p[6])}  {r[7]}"
+                )
+        footnote_key = "footnote_plan_roi_demo" if report.get("demo") else "footnote_plan_roi"
+        lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
 
     if report.get("by") == "optimize":
@@ -2526,6 +3275,43 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         lines.append(_t(lang, "empty"))
         return "\n".join(lines)
 
+    if report.get("by") == "plan_roi":
+        headline, notes = _plan_roi_note_lines(report, lang)
+        lines.append(f"**{_md_cell(headline)}**")
+        for note in notes:
+            lines.append(f"- {_md_cell(note)}")
+        lines.append("")
+        if report["plans"]:
+            lines.extend([
+                (
+                    f"| {_t(lang, 'col_plan')} | {_t(lang, 'col_source')} | "
+                    f"{_t(lang, 'col_plan_price')} | {_t(lang, 'col_api_window')} | "
+                    f"{_t(lang, 'col_api_30d')} | {_t(lang, 'col_multiple')} | "
+                    f"{_t(lang, 'col_net_savings')} | {_t(lang, 'col_verdict')} |"
+                ),
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ])
+            for row in report["plans"]:
+                plan_raw = _md_cell(row["name"])
+                plan_s = f"**{plan_raw}**" if row.get("is_best_for_source") else plan_raw
+                src_s = _md_cell(row["source_label"] or _t(lang, "plan_roi_source_all"))
+                price_s = _fmt_usd(row["monthly_price_usd"])
+                api_w_s = _fmt_usd(row["api_spend_usd"]) if row["api_spend_usd"] is not None else dash
+                api_m_s = _fmt_usd(row["monthly_equiv_api_usd"]) if row["monthly_equiv_api_usd"] is not None else dash
+                mult_s = f"{row['value_multiplier']:.2f}x" if row["value_multiplier"] is not None else dash
+                net_s = _fmt_signed_usd(row["net_savings_usd"]) if row["net_savings_usd"] is not None else dash
+                verdict_raw = _t(lang, f"verdict_{row['verdict']}")
+                if row.get("is_best_for_source"):
+                    verdict_raw += _t(lang, "best_md_tag")
+                verdict_s = _md_cell(verdict_raw)
+                lines.append(
+                    f"| {plan_s} | {src_s} | {price_s} | {api_w_s} | "
+                    f"{api_m_s} | {mult_s} | {net_s} | {verdict_s} |"
+                )
+        footnote_key = "footnote_plan_roi_demo" if report.get("demo") else "footnote_plan_roi"
+        lines.extend(["", f"> {_t(lang, footnote_key)}"])
+        return "\n".join(lines)
+
     if report.get("by") == "optimize":
         opt = report["optimization"]
         recs = report["recommendations"]
@@ -2652,7 +3438,37 @@ def format_csv(report: Dict[str, Any]) -> str:
     """Render RFC 4180 CSV with formula-injection protection on text cells."""
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
-    if report.get("by") == "optimize":
+    if report.get("by") == "plan_roi":
+        meta = report["plan_roi"]
+        writer.writerow([
+            "source", "source_label", "plan", "reference", "monthly_price_usd",
+            "window_days", "calls", "priced_calls", "unpriced_calls",
+            "priced_tokens", "unpriced_tokens", "api_spend_usd",
+            "monthly_equiv_api_usd", "value_multiplier", "net_savings_usd",
+            "verdict", "is_best_for_source",
+        ])
+        for row in report["plans"]:
+            src_label_out = row["source_label"] or "All tools"
+            writer.writerow([
+                _csv_text_cell(row["source"]),
+                _csv_text_cell(src_label_out),
+                _csv_text_cell(row["name"]),
+                _csv_num_cell(row["reference"]),
+                _csv_num_cell(row["monthly_price_usd"]),
+                _csv_num_cell(meta["window_days"]),
+                _csv_num_cell(row["calls"]),
+                _csv_num_cell(row["priced_calls"]),
+                _csv_num_cell(row["unpriced_calls"]),
+                _csv_num_cell(row["priced_tokens"]),
+                _csv_num_cell(row["unpriced_tokens"]),
+                _csv_num_cell(row["api_spend_usd"]),
+                _csv_num_cell(row["monthly_equiv_api_usd"]),
+                _csv_num_cell(row["value_multiplier"]),
+                _csv_num_cell(row["net_savings_usd"]),
+                _csv_text_cell(row["verdict"]),
+                _csv_num_cell(row["is_best_for_source"]),
+            ])
+    elif report.get("by") == "optimize":
         opt = report["optimization"]
         writer.writerow([
             "rank", "model", "vendor", "rate_source", "ratio", "routed_calls",
@@ -2779,6 +3595,8 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--optimize", action="store_true", help=_t(lang, "help_optimize"))
     parser.add_argument("--same-vendor", action="store_true", help=_t(lang, "help_same_vendor"))
     parser.add_argument("--ratio", metavar="FLOAT", help=_t(lang, "help_ratio"))
+    parser.add_argument("--plan-roi", action="store_true", help=_t(lang, "help_plan_roi"))
+    parser.add_argument("--plan", metavar="SPEC", action="append", help=_t(lang, "help_plan"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -2822,13 +3640,18 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "optimize": False,
         "same_vendor": False,
         "ratio": None,
+        "plan_roi": False,
+        "plans": None,
         "demo": False,
         "lang": None,
         "timezone": None,
         "no_cache": False,
     }
     collected_models: List[str] = []
+    collected_plans: List[Dict[str, Any]] = []
     saw_models = False
+    saw_period = False
+    saw_plans = False
     saw_json = False
     saw_ratio = False
     format_raw: Optional[str] = None
@@ -2856,6 +3679,10 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             opts["same_vendor"] = True
             i += 1
             continue
+        if tok == "--plan-roi":
+            opts["plan_roi"] = True
+            i += 1
+            continue
         if tok in _VALUE_FLAGS:
             if i + 1 >= len(tokens):
                 return None, _fail(lang, "err_missing_value", flag=tok)
@@ -2874,6 +3701,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         elif flag == "--period":
             if value not in VALID_PERIODS:
                 return None, _fail(lang, "err_invalid_period", value=repr(value))
+            saw_period = True
             opts["period"] = value
         elif flag == "--since":
             opts["since"] = value
@@ -2902,6 +3730,12 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if parsed_ratio is None:
                 return None, _fail(lang, "err_invalid_ratio", value=repr(value))
             opts["ratio"] = parsed_ratio
+        elif flag == "--plan":
+            saw_plans = True
+            parsed_plan = _parse_plan_spec(value, valid_sources=valid_sources)
+            if parsed_plan is None:
+                return None, _fail(lang, "err_invalid_plan", value=repr(value))
+            collected_plans.append(parsed_plan)
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -2929,19 +3763,39 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
-    if opts["same_vendor"] and not opts["optimize"]:
-        return None, _fail(lang, "err_same_vendor_requires_optimize")
-    if opts["optimize"]:
+    if saw_plans and not opts["plan_roi"]:
+        return None, _fail(lang, "err_plan_requires_plan_roi")
+    if opts["plan_roi"]:
         if opts["route"] is not None:
-            return None, _fail(lang, "err_optimize_route_conflict")
+            return None, _fail(lang, "err_plan_roi_route_conflict")
+        if opts["optimize"]:
+            return None, _fail(lang, "err_plan_roi_optimize_conflict")
+        if opts["same_vendor"]:
+            return None, _fail(lang, "err_plan_roi_same_vendor_conflict")
+        if saw_ratio:
+            return None, _fail(lang, "err_plan_roi_ratio_conflict")
         if opts["by"] == "tool":
-            return None, _fail(lang, "err_optimize_by_tool_conflict")
+            return None, _fail(lang, "err_plan_roi_by_tool_conflict")
         if saw_models:
-            return None, _fail(lang, "err_optimize_models_conflict")
-    if opts["route"] is not None and opts["by"] == "tool":
-        return None, _fail(lang, "err_route_by_tool_conflict")
-    if saw_ratio and opts["route"] is None and not opts["optimize"]:
-        return None, _fail(lang, "err_ratio_requires_route")
+            return None, _fail(lang, "err_plan_roi_models_conflict")
+        if not saw_period:
+            opts["period"] = "month"
+        if saw_plans:
+            opts["plans"] = _coerce_plan_specs(collected_plans, valid_sources=valid_sources)
+    else:
+        if opts["same_vendor"] and not opts["optimize"]:
+            return None, _fail(lang, "err_same_vendor_requires_optimize")
+        if opts["optimize"]:
+            if opts["route"] is not None:
+                return None, _fail(lang, "err_optimize_route_conflict")
+            if opts["by"] == "tool":
+                return None, _fail(lang, "err_optimize_by_tool_conflict")
+            if saw_models:
+                return None, _fail(lang, "err_optimize_models_conflict")
+        if opts["route"] is not None and opts["by"] == "tool":
+            return None, _fail(lang, "err_route_by_tool_conflict")
+        if saw_ratio and opts["route"] is None and not opts["optimize"]:
+            return None, _fail(lang, "err_ratio_requires_route")
 
     valid_sorts = VALID_MODEL_SORTS if opts["by"] == "model" else VALID_TOOL_SORTS
     if opts["sort"] not in valid_sorts:
@@ -3039,6 +3893,8 @@ def run_cli(
             optimize=opts["optimize"],
             same_vendor=opts["same_vendor"],
             ratio=opts["ratio"],
+            plan_roi=opts["plan_roi"],
+            plans=opts["plans"],
             since_override=since_bound,
             until_override=until_bound,
             demo=opts["demo"],

@@ -1979,5 +1979,528 @@ class CompareAutoOptimizerTests(unittest.TestCase):
             self.assertIn("最佳方案", proc.stdout)
 
 
+class ComparePlanRoiTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def test_reference_plans_table_matches_spec(self):
+        expected = {
+            "claude": [
+                ("Claude Pro", Decimal("20")),
+                ("Claude Max 5x", Decimal("100")),
+                ("Claude Max 20x", Decimal("200")),
+            ],
+            "codex": [
+                ("ChatGPT Plus", Decimal("20")),
+                ("ChatGPT Pro", Decimal("200")),
+            ],
+            "gemini": [
+                ("Google AI Pro", Decimal("20")),
+            ],
+        }
+        self.assertEqual(set(compare_cli.REFERENCE_PLANS.keys()), set(expected.keys()))
+        for src, items in expected.items():
+            self.assertEqual(list(compare_cli.REFERENCE_PLANS[src]), items)
+
+    def test_exact_decimal_30d_normalization_and_verdict_boundaries(self):
+        # glm-5.4 has exact rates: input=$1.40/1M, output=$4.40/1M.
+        # 1M input = $1.40 -> 10M input = $14.00.
+        def _rec_with_usd(usd_str: str, day: str = "2026-12-23", source: str = "claude"):
+            # Use glm-5.4 input rate ($1.40/1M): pick exact tokens for desired USD.
+            # Wait: compute tokens via Decimal so api_spend is exact.
+            rate = Decimal("1.40")
+            tokens = int((Decimal(usd_str) * Decimal(1_000_000)) / rate)
+            assert Decimal(tokens) * rate / Decimal(1_000_000) == Decimal(usd_str), (usd_str, tokens)
+            return _make_record(ts=f"{day}T10:00:00Z", model="glm-5.4", source=source, inp=tokens)
+
+        # Window = 7 days, spend = $7.00 -> monthly equiv = 7 * 30 / 7 = $30.00.
+        # Plan = $20 -> 1.5x, net +$10.00, subscription_wins.
+        r_7d = compare_cli.build_compare(
+            [_rec_with_usd("7.00", source="claude")],
+            plan_roi=True,
+            period="week",
+            plans=["claude:Custom Pro=20"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_7d["by"], "plan_roi")
+        self.assertEqual(r_7d["days"], 7)
+        row = r_7d["plans"][0]
+        self.assertEqual(row["source"], "claude")
+        self.assertEqual(row["api_spend_usd"], 7.0)
+        self.assertEqual(row["monthly_equiv_api_usd"], 30.0)
+        self.assertEqual(row["value_multiplier"], 1.5)
+        self.assertEqual(row["net_savings_usd"], 10.0)
+        self.assertEqual(row["verdict"], "subscription_wins")
+        self.assertTrue(row["is_best_for_source"])
+        self.assertFalse(row["reference"])
+
+        # Exact threshold checks using 30-day window and $20 plan (exact USD multiples of $1.40).
+        # 1) Exact 1.15x: spend = $23.00? Use custom plan price so spend=$14.00 is exact!
+        # Actually: with spend = $14.00 over 30 days:
+        #   - plan = $14 / 1.15 (not finite), instead use spend = $16.10 (= 1.15 * 14.00):
+        #     16.10 / 1.40 = 11.5M tokens! Exact!
+        r_win = compare_cli.build_compare(
+            [_rec_with_usd("16.10")],
+            plan_roi=True,
+            period="month",
+            plans=["EdgeWin=14"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_win["plans"][0]["value_multiplier"], 1.15)
+        self.assertEqual(r_win["plans"][0]["verdict"], "subscription_wins")
+
+        # Just below 1.15x (exact Decimal, NOT rounded float):
+        # plan = 14.0001 -> multiplier = 16.10 / 14.0001 = 1.14999178... -> breakeven
+        r_just_under = compare_cli.build_compare(
+            [_rec_with_usd("16.10")],
+            plan_roi=True,
+            period="month",
+            plans=["EdgeJustUnder=14.0001"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_just_under["plans"][0]["verdict"], "breakeven")
+
+        # Exact 0.85x: spend = $11.90 (= 0.85 * 14.00 -> 8.5M tokens) -> api_cheaper
+        r_lose = compare_cli.build_compare(
+            [_rec_with_usd("11.90")],
+            plan_roi=True,
+            period="month",
+            plans=["EdgeLose=14"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_lose["plans"][0]["value_multiplier"], 0.85)
+        self.assertEqual(r_lose["plans"][0]["verdict"], "api_cheaper")
+
+        # Just above 0.85x: plan = 13.9999 -> multiplier = 11.90 / 13.9999 = 0.85000607... -> breakeven
+        r_just_over = compare_cli.build_compare(
+            [_rec_with_usd("11.90")],
+            plan_roi=True,
+            period="month",
+            plans=["EdgeJustOver=13.9999"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_just_over["plans"][0]["verdict"], "breakeven")
+
+        # Custom --since/--until window of 10 days: $7.00 -> 7*30/10 = $21.00/30d
+        r_custom = compare_cli.build_compare(
+            [_rec_with_usd("7.00", day="2026-12-20")],
+            plan_roi=True,
+            since_override="2026-12-14",
+            until_override="2026-12-23",
+            plans=["Custom=20"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_custom["period"], "custom")
+        self.assertEqual(r_custom["plan_roi"]["window_days"], 10)
+        self.assertEqual(r_custom["plans"][0]["monthly_equiv_api_usd"], 21.0)
+        self.assertEqual(r_custom["plans"][0]["value_multiplier"], 1.05)
+        self.assertEqual(r_custom["plans"][0]["verdict"], "breakeven")
+
+        # --period all spanning 3 days (Dec 21..23): $14.00 -> 14*30/3 = $140.00/30d
+        r_all = compare_cli.build_compare(
+            [
+                _rec_with_usd("7.00", day="2026-12-21"),
+                _rec_with_usd("7.00", day="2026-12-23"),
+            ],
+            plan_roi=True,
+            period="all",
+            plans=["AllSpan=100"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_all["plan_roi"]["window_days"], 3)
+        self.assertEqual(r_all["plans"][0]["monthly_equiv_api_usd"], 140.0)
+        self.assertEqual(r_all["plans"][0]["verdict"], "subscription_wins")
+
+    def test_default_period_month_reference_matching_and_custom_override(self):
+        # Default CLI --plan-roi uses --period month (unlike default week for other modes).
+        rc, out, err = _run_cli(["compare", "--plan-roi", "--demo", "--json"], today=self.today)
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["by"], "plan_roi")
+        self.assertEqual(payload["period"], "month")
+        self.assertEqual(payload["plan_roi"]["window_days"], 30)
+        self.assertFalse(payload["plan_roi"]["custom_plans"])
+        self.assertEqual(payload["plan_roi"]["plans_evaluated"], 6)
+        self.assertEqual(set(payload["plan_roi"]["sources_evaluated"]), {"claude", "codex", "gemini"})
+        self.assertEqual(payload["plan_roi"]["sources_without_reference_plans"], ["opencode"])
+        self.assertEqual(set(payload["best_plan_by_source"].keys()), {"claude", "codex", "gemini"})
+        self.assertEqual(payload["best_plan_by_source"]["claude"]["name"], "Claude Pro")
+        self.assertEqual(payload["best_plan_by_source"]["codex"]["name"], "ChatGPT Plus")
+        self.assertEqual(payload["best_plan_by_source"]["gemini"]["name"], "Google AI Pro")
+        self.assertTrue(all(r["reference"] for r in payload["plans"]))
+
+        # Default mode remains week.
+        rc_def, out_def, err_def = _run_cli(["compare", "--demo", "--json"], today=self.today)
+        self.assertEqual(rc_def, 0, err_def)
+        self.assertEqual(json.loads(out_def)["period"], "week")
+
+        # Explicit --period week with --plan-roi overrides default month.
+        rc_wk, out_wk, err_wk = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--period", "week", "--json"],
+            today=self.today,
+        )
+        self.assertEqual(rc_wk, 0, err_wk)
+        pwk = json.loads(out_wk)
+        self.assertEqual(pwk["period"], "week")
+        self.assertEqual(pwk["plan_roi"]["window_days"], 7)
+
+        # Providing --plan evaluates ONLY specified plans (no reference plans mixed in).
+        rc_c, out_c, err_c = _run_cli(
+            [
+                "compare", "--plan-roi", "--demo",
+                "--plan", "All-in-One=50",
+                "--plan", "CLAUDE:Team=30",
+                "--plan", "claude:Team=30",  # exact duplicate deduped
+                "--json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        pc = json.loads(out_c)
+        self.assertTrue(pc["plan_roi"]["custom_plans"])
+        self.assertEqual(pc["plan_roi"]["plans_evaluated"], 2)
+        self.assertEqual(pc["plan_roi"]["sources_without_reference_plans"], [])
+        self.assertTrue(all(not r["reference"] for r in pc["plans"]))
+        by_src = {r["source"]: r for r in pc["plans"]}
+        self.assertEqual(set(by_src.keys()), {"all", "claude"})
+        self.assertGreater(by_src["all"]["api_spend_usd"], by_src["claude"]["api_spend_usd"])
+
+    def test_unpriced_and_empty_window_honesty(self):
+        # Mixed priced + unpriced records.
+        records = [
+            _make_record(ts="2026-12-23T09:00:00Z", model="glm-5.4", source="claude", inp=1_000_000),
+            _make_record(ts="2026-12-23T10:00:00Z", model="mystery-unpriced-x", source="claude", inp=500_000),
+            _make_record(ts="2026-12-23T11:00:00Z", model="mystery-unpriced-y", source="codex", inp=200_000),
+        ]
+        report = compare_cli.build_compare(
+            records,
+            plan_roi=True,
+            period="month",
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(report["plan_roi"]["unpriced_calls"], 2)
+        self.assertEqual(report["plan_roi"]["unpriced_tokens"], 700_000)
+
+        claude_rows = [r for r in report["plans"] if r["source"] == "claude"]
+        self.assertEqual(claude_rows[0]["unpriced_calls"], 1)
+        self.assertEqual(claude_rows[0]["api_spend_usd"], 1.4)
+        self.assertIsNotNone(claude_rows[0]["value_multiplier"])
+
+        # Codex has ONLY unpriced calls -> must NOT pretend $0 / api_cheaper!
+        codex_rows = [r for r in report["plans"] if r["source"] == "codex"]
+        for r in codex_rows:
+            self.assertEqual(r["verdict"], "unpriced")
+            self.assertIsNone(r["api_spend_usd"])
+            self.assertIsNone(r["monthly_equiv_api_usd"])
+            self.assertIsNone(r["value_multiplier"])
+            self.assertIsNone(r["net_savings_usd"])
+            self.assertFalse(r["is_best_for_source"])
+        self.assertIn("claude", report["best_plan_by_source"])
+        self.assertNotIn("codex", report["best_plan_by_source"])
+
+        term_en = compare_cli.format_terminal(report, lang="en")
+        self.assertIn("unpriced", term_en)
+        self.assertIn("Excluded: 2 unpriced call(s) (700,000 tokens)", term_en)
+        term_zh = compare_cli.format_terminal(report, lang="zh")
+        self.assertIn("待定价", term_zh)
+        self.assertIn("已排除：2 条未定价调用（700,000 token）", term_zh)
+
+        # Unpriced-only across whole window.
+        r_unp = compare_cli.build_compare(
+            [_make_record(ts="2026-12-23T10:00:00Z", model="mystery-only", source="claude", inp=500_000)],
+            plan_roi=True,
+            period="month",
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_unp["best_plan_by_source"], {})
+        self.assertIn("No priced API calls", compare_cli.format_terminal(r_unp, lang="en"))
+        self.assertIn("没有可用于计算订阅 ROI", compare_cli.format_terminal(r_unp, lang="zh"))
+
+        # Empty window without --plan.
+        r_empty = compare_cli.build_compare([], plan_roi=True, period="month", today=self.today, tz_name="UTC")
+        self.assertEqual(r_empty["plans"], [])
+        self.assertEqual(r_empty["best_plan_by_source"], {})
+        self.assertIn("No usage records", compare_cli.format_terminal(r_empty, lang="en"))
+
+        # Empty window with --plan and fixed 30d period -> 0 spend, api_cheaper.
+        r_empty_plan = compare_cli.build_compare(
+            [], plan_roi=True, period="month", plans=["Solo=20"], today=self.today, tz_name="UTC",
+        )
+        ep = r_empty_plan["plans"][0]
+        self.assertEqual(ep["api_spend_usd"], 0.0)
+        self.assertEqual(ep["monthly_equiv_api_usd"], 0.0)
+        self.assertEqual(ep["value_multiplier"], 0.0)
+        self.assertEqual(ep["net_savings_usd"], -20.0)
+        self.assertEqual(ep["verdict"], "api_cheaper")
+
+        # Empty window with --period all (window_days=0) -> no_data, no ZeroDivisionError.
+        r_empty_all = compare_cli.build_compare(
+            [], plan_roi=True, period="all", plans=["Solo=20"], today=self.today, tz_name="UTC",
+        )
+        ea = r_empty_all["plans"][0]
+        self.assertEqual(r_empty_all["plan_roi"]["window_days"], 0)
+        self.assertEqual(ea["verdict"], "no_data")
+        self.assertIsNone(ea["value_multiplier"])
+        self.assertIsNone(ea["monthly_equiv_api_usd"])
+
+    def test_sort_and_top_preserve_best_plan_by_source(self):
+        records = [
+            _make_record(ts="2026-12-23T09:00:00Z", model="glm-5.4", source="claude", inp=20_000_000),  # $28
+        ]
+        r_top = compare_cli.build_compare(
+            records,
+            plan_roi=True,
+            period="month",
+            sort="name",
+            top=1,
+            today=self.today,
+            tz_name="UTC",
+        )
+        # Alphabetical first is "Claude Max 20x", NOT the best ROI ("Claude Pro").
+        self.assertEqual(len(r_top["plans"]), 1)
+        self.assertEqual(r_top["plans"][0]["name"], "Claude Max 20x")
+        self.assertFalse(r_top["plans"][0]["is_best_for_source"])
+        # best_plan_by_source must still point to Claude Pro.
+        self.assertEqual(r_top["best_plan_by_source"]["claude"]["name"], "Claude Pro")
+
+        r_delta = compare_cli.build_compare(
+            records, plan_roi=True, period="month", sort="delta", today=self.today, tz_name="UTC",
+        )
+        nets = [r["net_savings_usd"] for r in r_delta["plans"]]
+        self.assertEqual(nets, sorted(nets, reverse=True))
+
+    def test_plan_validation_and_conflicts_single_line_exit2(self):
+        bad_specs = [
+            "",
+            "Pro",
+            "Pro=",
+            "=20",
+            "   =20",
+            "claude:=20",
+            "claude:   =20",
+            ":Pro=20",
+            "bogus:Pro=20",
+            "clau de:Pro=20",
+            "Pro=0",
+            "Pro=0.00",
+            "Pro=-20",
+            "Pro=+20",
+            "Pro=NaN",
+            "Pro=nan",
+            "Pro=Inf",
+            "Pro=inf",
+            "Pro=-inf",
+            "Pro=Infinity",
+            "Pro=1e5",
+            "Pro=1_000",
+            "Pro=.5",
+            "Pro=5.",
+            "Pro= 20",
+            "Pro=20 ",
+            "Pro=1000001",
+            "Pro=0.0000001",
+            "Pro=２０",
+            "Claude＝20",
+            "ｃｌａｕｄｅ:Pro=20",
+            "Pro=1０",
+            "Pro\nBad=20",
+            "Pro\rBad=20",
+            "Pro\tBad=20",
+            "Pro\x00Bad=20",
+            "Pro\u2028Bad=20",
+            "Pro\u200bBad=20",
+            ("A" * 65) + "=20",
+        ]
+        for lang in ("en", "zh"):
+            for spec in bad_specs:
+                with self.subTest(lang=lang, spec=spec):
+                    rc, out, err = _run_cli(
+                        ["compare", "--plan-roi", "--demo", "--plan", spec, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+        # --plan without --plan-roi and all conflict flags.
+        conflict_argvs = [
+            ["compare", "--demo", "--plan", "Pro=20"],
+            ["compare", "--demo", "--plan-roi", "--route", "claude-haiku-5.5"],
+            ["compare", "--demo", "--plan-roi", "--optimize"],
+            ["compare", "--demo", "--plan-roi", "--same-vendor"],
+            ["compare", "--demo", "--plan-roi", "--ratio", "0.5"],
+            ["compare", "--demo", "--plan-roi", "--by", "tool"],
+            ["compare", "--demo", "--plan-roi", "--models", "claude-opus-5.5"],
+            ["compare", "--demo", "--plan-roi", "--sort", "tokens"],
+            ["compare", "--demo", "--plan-roi", "--json", "--format", "table"],
+        ]
+        for lang in ("en", "zh"):
+            for argv in conflict_argvs:
+                with self.subTest(lang=lang, argv=argv):
+                    rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2, (argv, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+        # Programmatic build_compare enforces conflicts too.
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plans=["Pro=20"])
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, route="claude-haiku-5.5")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, optimize=True)
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, same_vendor=True)
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, ratio="0.5")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, by="tool")
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, models=["claude-opus-5.5"])
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=True, plans=["Bad=NaN"])
+
+    def test_formats_escaping_csv_formula_cp1252_privacy_tz_and_help(self):
+        # Hostile plan names exercise Markdown escaping and CSV formula guard.
+        records = [
+            _make_record(
+                ts="2026-12-22T23:00:00Z",
+                model="glm-5.4",
+                source="claude",
+                inp=5_000_000,
+                cwd="/secret/roi-path",
+                session="roi-session-secret",
+                prompt="ROI_PROMPT_CANARY",
+            ),
+        ]
+        hostile_plans = [
+            "+CMD|'/C calc'!A0=10",
+            "claude:Pro|Tier`v1\\x=20",
+        ]
+
+        def _loader(sources=None, use_cache=True):
+            return records
+
+        # EN table cp1252 safety + disclaimer + privacy.
+        rc_t, out_t, err_t = _run_cli(
+            ["compare", "--plan-roi", "--format", "table", "--lang", "en",
+             "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_t, 0, err_t)
+        out_t.encode("cp1252")
+        self.assertIn("indicative USD/month list estimates", out_t)
+        self.assertIn("rate-limit windows", out_t)
+        for canary in ("/secret/roi-path", "roi-session-secret", "ROI_PROMPT_CANARY"):
+            self.assertNotIn(canary, out_t)
+
+        # table == term, markdown == md, --json == --format json.
+        rc_term, out_term, _ = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--format", "term"], today=self.today,
+        )
+        rc_tbl, out_tbl, _ = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--format", "table"], today=self.today,
+        )
+        self.assertEqual((rc_term, rc_tbl, out_term), (0, 0, out_tbl))
+        out_tbl.encode("cp1252")
+
+        rc_md, out_md, err_md = _run_cli(
+            ["compare", "--plan-roi", "--format", "markdown", "--lang", "en",
+             "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_md, 0, err_md)
+        out_md.encode("cp1252")
+        self.assertIn("Pro\\|Tier\\`v1\\\\x", out_md)
+        self.assertIn("> Reference subscription prices", out_md)
+
+        rc_md_alias, out_md_alias, _ = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--format", "md"], today=self.today,
+        )
+        rc_md_demo, out_md_demo, _ = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--format", "markdown"], today=self.today,
+        )
+        self.assertEqual((rc_md_alias, rc_md_demo, out_md_alias), (0, 0, out_md_demo))
+
+        # CSV RFC 4180 + formula-injection neutralization.
+        rc_csv, out_csv, err_csv = _run_cli(
+            ["compare", "--plan-roi", "--format", "csv",
+             "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_csv, 0, err_csv)
+        self.assertIn("\r\n", out_csv)
+        parsed_csv = list(csv.DictReader(io.StringIO(out_csv)))
+        self.assertEqual(len(parsed_csv), 2)
+        plan_names = {row["plan"] for row in parsed_csv}
+        self.assertIn("'+CMD|'/C calc'!A0", plan_names)
+        for canary in ("/secret/roi-path", "roi-session-secret", "ROI_PROMPT_CANARY"):
+            self.assertNotIn(canary, out_csv)
+
+        # JSON allow_nan=False and alias equality.
+        rc_j1, out_j1, _ = _run_cli(["compare", "--plan-roi", "--demo", "--json"], today=self.today)
+        rc_j2, out_j2, _ = _run_cli(["compare", "--plan-roi", "--demo", "--format", "json"], today=self.today)
+        self.assertEqual((rc_j1, rc_j2, json.loads(out_j1)), (0, 0, json.loads(out_j2)))
+
+        # Timezone boundary: 2026-12-22T23:00:00Z is Dec 22 in UTC, Dec 23 in Asia/Shanghai.
+        rc_u, out_u, err_u = _run_cli(
+            ["compare", "--plan-roi", "--period", "day", "--timezone", "UTC", "--json"],
+            records_loader=_loader,
+            today=self.today,
+        )
+        rc_sh, out_sh, err_sh = _run_cli(
+            ["compare", "--plan-roi", "--period", "day", "--timezone", "Asia/Shanghai", "--json"],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual((rc_u, rc_sh), (0, 0), (err_u, err_sh))
+        self.assertEqual(json.loads(out_u)["workload"]["requests"], 0)
+        self.assertEqual(json.loads(out_sh)["workload"]["requests"], 1)
+
+        # Help advertises --plan-roi and --plan in EN and ZH.
+        for lang in ("en", "zh"):
+            rc_h, out_h, err_h = _run_cli(["compare", "--help", "--lang", lang])
+            self.assertEqual(rc_h, 0, err_h)
+            self.assertIn("--plan-roi", out_h)
+            self.assertIn("--plan", out_h)
+
+        # Subprocess UTF-8 smoke test (ZH).
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["USERPROFILE"] = tmp
+            env["PYTHONPATH"] = str(SRC)
+            env["PYTHONIOENCODING"] = "utf-8"
+            proc = subprocess.run(
+                [sys.executable, "-m", "tokens_cli", "compare", "--demo", "--plan-roi", "--lang", "zh"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("订阅制 vs API 回本 ROI", proc.stdout)
+            self.assertIn("内置参考套餐价", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
