@@ -6,7 +6,6 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HOME = os.path.expanduser("~")
 
@@ -325,14 +324,42 @@ def _system_zone_name():
         return None
 
 
+def _zoneinfo_classes():
+    mod_globals = globals()
+    zi = mod_globals.get("ZoneInfo")
+    zi_err = mod_globals.get("ZoneInfoNotFoundError")
+    if zi is None or zi_err is None:
+        from zoneinfo import ZoneInfo as zi, ZoneInfoNotFoundError as zi_err
+        mod_globals["ZoneInfo"] = zi
+        mod_globals["ZoneInfoNotFoundError"] = zi_err
+    return zi, zi_err
+
+
 def _system_timezone():
     configured = os.environ.get("TOKENS_TIMEZONE") or os.environ.get("TZ") or _system_zone_name()
     if configured:
+        zone_info, zone_info_not_found = _zoneinfo_classes()
         try:
-            return ZoneInfo(configured)
-        except ZoneInfoNotFoundError:
+            return zone_info(configured)
+        except zone_info_not_found:
             pass
     return _SYSTEM_LOCAL_TIMEZONE
+
+
+def _current_tz():
+    mod_globals = globals()
+    if "TZ" not in mod_globals:
+        mod_globals["TZ"] = _system_timezone()
+    return mod_globals["TZ"]
+
+
+def __getattr__(name):
+    if name == "TZ":
+        return _current_tz()
+    if name in ("ZoneInfo", "ZoneInfoNotFoundError"):
+        zi, zi_err = _zoneinfo_classes()
+        return zi if name == "ZoneInfo" else zi_err
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
@@ -344,7 +371,6 @@ CACHE_DIR = os.path.join(_cache_root(), "ai-cli-tokens")
 CACHE_FILE = os.path.join(CACHE_DIR, "records-v8.json")
 OUT_DIR = os.path.abspath(os.path.join(os.getcwd(), "out"))
 SESSION_SUMMARY_FILE = os.path.join(OUT_DIR, "session_summaries.json")
-TZ = _system_timezone()
 DEFAULT_SOURCES = ["auto"]
 
 #: Environment variable listing directories whose first-level children are
@@ -434,14 +460,16 @@ def set_output_dir(path):
 
 def set_timezone(name):
     global TZ
+    zone_info, zone_info_not_found = _zoneinfo_classes()
     try:
-        TZ = ZoneInfo(name)
-    except ZoneInfoNotFoundError as exc:
+        TZ = zone_info(name)
+    except zone_info_not_found as exc:
         raise ValueError(f"Unknown timezone: {name}") from exc
 
 
 def timezone_name():
-    return getattr(TZ, "key", str(TZ))
+    tz = _current_tz()
+    return getattr(tz, "key", str(tz))
 
 
 def pretty_model(name):
