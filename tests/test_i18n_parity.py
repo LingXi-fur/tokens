@@ -1207,6 +1207,184 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
         self.assertNotIn('onmouseover="alert(8)"', xss_doc)
         self.assertIn("&lt;script&gt;alert(9)&lt;/script&gt;&quot; onmouseover=&quot;alert(8)", xss_doc)
 
+    @staticmethod
+    def _row(period, total, models=()):
+        return (period, {
+            "total": total, "calls": 1,
+            "by_model": list(models), "by_source": [],
+        })
+
+    def test_mom_delta_capsule_and_insight_strip(self):
+        rows = [
+            self._row("2026-12-16", 1_000_000, [("claude-opus-5.5", 600_000), ("gpt-5", 400_000)]),
+            self._row("2026-12-17", 1_000_000, [("claude-opus-5.5", 700_000), ("gpt-5", 300_000)]),
+            self._row("2026-12-18", 1_184_000, [
+                ("claude-opus-5.5", 810_000), ("claude-opus-5.5", 0), ("gpt-5", 374_000),
+            ]),
+        ]
+        _, en = self._render("day", rows, "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertIn('<span class="delta delta-up"', en)
+        self.assertIn("↑ +18.4% vs prior", en)
+        self.assertIn("Avg/day: 1.1M", en)
+        self.assertIn("Top model: claude-opus-5.5 (68.4%)", en)
+        self.assertIn("Avg/day: 1.1M · Top model: claude-opus-5.5 (68.4%)", en)
+        self.assertEqual(1, en.count('class="insight"'))
+        # capsule lives inside the total KPI card; the insight strip follows the KPI grid.
+        kpis = en.split('<section class="kpis', 1)[1].split("</section>", 1)[0]
+        self.assertIn('class="delta delta-up"', kpis.split('class="kpi"', 2)[1])
+        self.assertLess(en.index("</section>", en.index('<section class="kpis')), en.index('class="insight"'))
+
+        _, zh = self._render("day", rows, "2026-12-18", "今日", ["claude"], lang="zh")
+        self.assertIn("较上期 +18.4%", zh)
+        self.assertIn("日均：106.1万", zh)
+        self.assertIn("主力模型：claude-opus-5.5（68.4%）", zh)
+
+        down = rows[:2] + [self._row("2026-12-18", 879_000, rows[2][1]["by_model"])]
+        _, d_doc = self._render("day", down, "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertIn("↓ -12.1% vs prior", d_doc)
+        self.assertIn('class="delta delta-down"', d_doc)
+
+        flat = rows[:2] + [self._row("2026-12-18", 1_000_000)]
+        _, f_doc = self._render("day", flat, "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertIn("→ 0.0% vs prior", f_doc)
+        self.assertIn('class="delta delta-flat"', f_doc)
+
+        # Weekly / monthly average labels.
+        _, w_doc = self._render("week", rows, "2026-12-18", "Week", ["claude"], lang="en")
+        self.assertIn("Avg/week:", w_doc)
+        _, m_doc = self._render("month", rows, "2026-12-18", "月", ["claude"], lang="zh")
+        self.assertIn("月均：", m_doc)
+
+    def test_mom_delta_silent_and_safe_edge_cases(self):
+        def doc_for(rows, focus="2026-12-18"):
+            return self._render("day", rows, focus, "Today", ["claude"], lang="en")[1]
+
+        bad_priors = [
+            True, False, None, "5", float("nan"), float("inf"), float("-inf"), -5, 0, 0.0,
+        ]
+        for bad in bad_priors:
+            with self.subTest(prior=bad):
+                doc = doc_for([self._row("2026-12-17", bad), self._row("2026-12-18", 500)])
+                self.assertNotIn('<span class="delta', doc)
+        for bad in (True, None, "5", float("nan"), float("inf"), -1):
+            with self.subTest(current=bad):
+                doc = doc_for([self._row("2026-12-17", 500), self._row("2026-12-18", bad)])
+                self.assertNotIn('<span class="delta', doc)
+        # Single period, first period focus and empty rows are silent.
+        self.assertNotIn('<span class="delta', doc_for([self._row("2026-12-18", 500)]))
+        self.assertNotIn(
+            '<span class="delta',
+            doc_for([self._row("2026-12-17", 500), self._row("2026-12-18", 900)], focus="2026-12-17"),
+        )
+        self.assertNotIn('<span class="delta', doc_for([]))
+        self.assertNotIn('class="insight"', doc_for([]))
+
+        # Current zero vs positive prior is a legitimate -100.0%.
+        zero_doc = doc_for([self._row("2026-12-17", 500), self._row("2026-12-18", 0)])
+        self.assertIn("↓ -100.0% vs prior", zero_doc)
+
+        # Huge integers use exact big-int math (no float overflow) and cap absurd growth.
+        huge = 10 ** 400
+        big_doc = doc_for([self._row("2026-12-17", huge), self._row("2026-12-18", huge + huge // 4)])
+        self.assertIn("↑ +25.0% vs prior", big_doc)
+        cap_doc = doc_for([self._row("2026-12-17", 1), self._row("2026-12-18", huge)])
+        self.assertIn("↑ &gt;+9999.9% vs prior", cap_doc)
+        float_doc = doc_for([self._row("2026-12-17", 1e308), self._row("2026-12-18", 1.5e308)])
+        self.assertIn("+50.0% vs prior", float_doc)
+
+        # Direct helper contracts.
+        self.assertIsNone(report_html._delta_info(5, 0))
+        self.assertEqual(("up", "+0.1%"), report_html._delta_info(10_005, 10_000))
+        self.assertEqual(("flat", "0.0%"), report_html._delta_info(100_001, 100_000))
+        self.assertEqual(("down", "-33.3%"), report_html._delta_info(2, 3))
+
+    def test_insight_strip_visibility_and_model_safety(self):
+        # Avg only (>=2 active periods, no models), shown once; no top-model piece.
+        avg_only = self._render(
+            "day", [self._row("2026-12-17", 100), self._row("2026-12-18", 300)],
+            "2026-12-18", "Today", ["claude"], lang="en",
+        )[1]
+        self.assertIn("Avg/day: 200", avg_only)
+        self.assertNotIn("Top model", avg_only)
+
+        # Top model only: single period but two non-zero models.
+        top_only = self._render(
+            "day", [self._row("2026-12-18", 400, [("a", 300), ("b", 100)])],
+            "2026-12-18", "Today", ["claude"], lang="en",
+        )[1]
+        self.assertIn("Top model: a (75.0%)", top_only)
+        self.assertNotIn("Avg/day", top_only)
+
+        # One active period + one non-zero model: no strip at all.
+        for rows in (
+            [self._row("2026-12-18", 400, [("a", 400), ("b", 0)])],
+            [self._row("2026-12-17", 0), self._row("2026-12-18", 400, [("a", 400)])],
+            [],
+        ):
+            doc = self._render("day", rows, "2026-12-18", "Today", ["claude"], lang="en")[1]
+            self.assertNotIn('class="insight"', doc)
+
+        # Names aggregate fully before ranking; invalid model values are ignored.
+        agg = self._render(
+            "day",
+            [self._row("2026-12-18", 0, [
+                ("m1", 30), ("m2", 50), ("m1", 30), ("bad", float("nan")),
+                ("neg", -9), ("flag", True),
+            ])],
+            "2026-12-18", "Today", ["claude"], lang="en",
+        )[1]
+        self.assertIn("Top model: m1 (54.5%)", agg)
+
+        # XSS escape + 40-char truncation (after aggregation, before escaping).
+        evil = '<script>alert(1)</script>"onmouseover="x' + "Z" * 80
+        doc = self._render(
+            "day", [self._row("2026-12-18", 0, [(evil, 900), ("ok", 100)])],
+            "2026-12-18", "Today", ["claude"], lang="en",
+        )[1]
+        strip = doc.split('class="insight"', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn("<script>", strip)
+        self.assertNotIn('"onmouseover="', strip)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", strip)
+        self.assertIn("…", strip)
+        self.assertNotIn("Z" * 10, strip)
+        item = re.search(r'<span class="ins-item">Top model: (.*?) \(90\.0%\)</span>', strip)
+        self.assertIsNotNone(item)
+        import html as _html
+        self.assertLessEqual(len(_html.unescape(item.group(1))), 40)
+
+        # Newlines / control chars in names cannot break layout or attributes.
+        ctrl = self._render(
+            "day", [self._row("2026-12-18", 0, [("a\nb\x00c", 60), ("d", 40)])],
+            "2026-12-18", "Today", ["claude"], lang="en",
+        )[1]
+        self.assertIn("Top model: a b c (60.0%)", ctrl)
+
+    def test_mom_and_insight_css_security_and_print(self):
+        rows = [
+            self._row("2026-12-17", 1_000, [("a", 600), ("b", 400)]),
+            self._row("2026-12-18", 1_500, [("a", 900), ("b", 600)]),
+        ]
+        for lang in ("en", "zh"):
+            _, doc = self._render("day", rows, "2026-12-18", "Today", ["claude"], lang=lang)
+            self.assertIn(f"content=\"{report_html._CSP}\"", doc)
+            self.assertNotIn("<script", doc.lower())
+            self.assertIsNone(re.search(r"\son[a-z]+\s*=", doc))
+            self.assertNotIn("http://", doc)
+            self.assertNotIn("https://", doc)
+            self.assertNotIn("xmlns", doc)
+            self.assertIn("flex-wrap:wrap", doc.split("\n.insight{", 1)[1].split("}", 1)[0])
+            self.assertIn("overflow-wrap:anywhere", doc.split(".ins-item{", 1)[1].split("}", 1)[0])
+            self.assertIn(".insight", doc.split("@supports", 1)[1].split("}", 1)[0])
+            print_block = doc.split("@media print{", 1)[1].split("</style>", 1)[0]
+            self.assertIn(".card,.kpi,.insight{", print_block)
+            self.assertIn("--delta-up-bg:#f0f5fc", print_block)
+            self.assertIn("backdrop-filter:none", print_block)
+            mobile = doc.split("@media (max-width:640px){", 1)[1].split("@media", 1)[0]
+            self.assertIn(".insight{", mobile)
+        # No-prior documents carry no capsule markup (CSS class definitions aside).
+        _, quiet = self._render("day", rows[1:], "2026-12-18", "Today", ["claude"], lang="en")
+        self.assertNotIn('<span class="delta', quiet)
+
     def test_print_pdf_styles_and_theme_reset(self):
         rows = [
             ("2026-12-17", {"total": 50_000, "calls": 5, "cache_read": 25_000, "by_model": [], "by_source": []}),

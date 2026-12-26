@@ -29,6 +29,13 @@ TEXT = {
         "kpi_models": "模型数",
         "kpi_cache": "缓存读取",
         "kpi_cache_sub": "{v} token",
+        "delta_up": "↑ 较上期 {pct}",
+        "delta_down": "↓ 较上期 {pct}",
+        "delta_flat": "→ 较上期 {pct}",
+        "delta_title": "较上期（{prior}）{diff}",
+        "insight_aria": "执行摘要",
+        "insight_avg": {"day": "日均：{v}", "week": "周均：{v}", "month": "月均：{v}"},
+        "insight_top_model": "主力模型：{name}（{pct}）",
         "peak": "峰值：{period} · {value}",
         "trend": "{pt}总 token 趋势",
         "model_mix": "本期模型分布",
@@ -54,6 +61,13 @@ TEXT = {
         "kpi_models": "Models",
         "kpi_cache": "Cache read",
         "kpi_cache_sub": "{v} tokens",
+        "delta_up": "↑ {pct} vs prior",
+        "delta_down": "↓ {pct} vs prior",
+        "delta_flat": "→ {pct} vs prior",
+        "delta_title": "vs prior ({prior}) {diff}",
+        "insight_aria": "Executive summary",
+        "insight_avg": {"day": "Avg/day: {v}", "week": "Avg/week: {v}", "month": "Avg/month: {v}"},
+        "insight_top_model": "Top model: {name} ({pct})",
         "peak": "Peak: {period} · {value}",
         "trend": "{pt} total token trend",
         "model_mix": "Model mix this period",
@@ -247,7 +261,10 @@ def _fmt_label(period, mode, rows):
 
 def _normalize_summary(summary):
     if not isinstance(summary, dict):
-        return {"total": 0, "by_model": [], "by_source": [], "calls": 0, "cache_read_share": None}
+        return {
+            "total": 0, "by_model": [], "by_source": [], "calls": 0,
+            "cache_read_share": None, "total_ok": False,
+        }
     clean_models = []
     for item in summary.get("by_model") or ():
         if isinstance(item, (tuple, list)) and len(item) == 2:
@@ -262,6 +279,7 @@ def _normalize_summary(summary):
         "by_source": clean_sources,
         "calls": _safe_int(summary.get("calls", 0)),
         "cache_read_share": _extract_cache_read_share(summary),
+        "total_ok": _strict_nonneg_num(summary.get("total")) is not None,
     }
 
 
@@ -271,6 +289,119 @@ def _normalize_rows(rows):
         if isinstance(item, (tuple, list)) and len(item) == 2:
             normalized.append((str(item[0]), _normalize_summary(item[1])))
     return normalized
+
+
+# ---------- 环比趋势 & 执行洞察（纯整数运算，异常输入一律静默）----------
+
+_DELTA_CAP_TENTHS = 99_999  # 9999.9%，更大的涨幅以 ">" 前缀封顶，避免超长数字串
+_MODEL_NAME_MAX = 40
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def _to_int(value):
+    """Sanitized non-negative number -> exact int (never overflows, never raises)."""
+    v = _safe_value(value)
+    return v if isinstance(v, int) else int(v)
+
+
+def _tenths_ratio(num, den):
+    """round-half-up(num / den * 1000) with exact integer math; den must be > 0."""
+    return (num * 2000 + den) // (den * 2)
+
+
+def _delta_info(cur, prior):
+    """Return (kind, pct_text) for cur vs prior, or None when not meaningful."""
+    cur = _to_int(cur)
+    prior = _to_int(prior)
+    if prior <= 0:
+        return None
+    diff = cur - prior
+    tenths = _tenths_ratio(abs(diff), prior)
+    capped = tenths > _DELTA_CAP_TENTHS
+    if capped:
+        tenths = _DELTA_CAP_TENTHS
+    body = f"{tenths // 10}.{tenths % 10}%"
+    if tenths == 0:
+        return "flat", body
+    if diff > 0:
+        return "up", (">" if capped else "") + "+" + body
+    return "down", (">" if capped else "") + "-" + body
+
+
+def _delta_pill_html(t, rows, focus_key, units):
+    """Restrained liquid-glass MoM capsule for the total KPI; empty when no valid prior."""
+    idx = None
+    for i, (p, _s) in enumerate(rows):
+        if p == focus_key:
+            idx = i
+            break
+    if idx is None:
+        idx = len(rows) - 1
+    if idx < 1:
+        return ""
+    cur_s, prior_s = rows[idx][1], rows[idx - 1][1]
+    if not cur_s.get("total_ok") or not prior_s.get("total_ok"):
+        return ""
+    info = _delta_info(cur_s["total"], prior_s["total"])
+    if info is None:
+        return ""
+    kind, pct = info
+    text = t["delta_" + kind].format(pct=pct)
+    diff = _to_int(cur_s["total"]) - _to_int(prior_s["total"])
+    diff_txt = ("+" if diff > 0 else "-" if diff < 0 else "") + _human(abs(diff), units)
+    title = t["delta_title"].format(prior=_human(prior_s["total"], units), diff=diff_txt)
+    return (
+        f'<div class="m"><span class="delta delta-{kind}" title="{_esc(title)}">'
+        f'{_esc(text)}</span></div>'
+    )
+
+
+def _clean_model_name(name):
+    text = _CTRL_RE.sub(" ", str(config.pretty_model(name))).strip() or "(unknown)"
+    if len(text) > _MODEL_NAME_MAX:
+        text = text[: _MODEL_NAME_MAX - 1].rstrip() + "…"
+    return text
+
+
+def _top_model_share(by_model):
+    """Aggregate by full model name first, then return (name, tenths_pct) if >= 2 non-zero models."""
+    agg = {}
+    for name, val in by_model or ():
+        key = str(config.pretty_model(name))
+        agg[key] = agg.get(key, 0) + _to_int(val)
+    nonzero = [(n, v) for n, v in agg.items() if v > 0]
+    if len(nonzero) < 2:
+        return None
+    total = sum(v for _, v in nonzero)
+    top_name, top_val = max(nonzero, key=lambda item: (item[1], item[0]))
+    tenths = min(1000, _tenths_ratio(top_val, total))
+    return top_name, tenths
+
+
+def _insight_html(t, mode, bar_rows, focus, units):
+    """Glass info strip: active-period average + top-model concentration; empty if neither applies."""
+    items = []
+    active = [_to_int(v) for _, v in (bar_rows or ()) if _to_int(v) > 0]
+    avg_tpl = t["insight_avg"].get(mode)
+    if len(active) >= 2 and avg_tpl:
+        items.append(avg_tpl.format(v=_human(sum(active) // len(active), units)))
+    top = _top_model_share(focus.get("by_model"))
+    if top is not None:
+        name, tenths = top
+        items.append(
+            t["insight_top_model"].format(
+                name=_clean_model_name(name), pct=f"{tenths // 10}.{tenths % 10}%",
+            )
+        )
+    if not items:
+        return ""
+    spans = '<span class="ins-sep" aria-hidden="true"> · </span>'.join(
+        f'<span class="ins-item">{_esc(it)}</span>' for it in items
+    )
+    return (
+        f'\n<section class="insight" role="note" aria-label="{_esc(t["insight_aria"])}" '
+        f'title="{_esc(" · ".join(items))}">{spans}</section>\n'
+    )
 
 
 # ---------- 柱状图（周/月）----------
@@ -495,6 +626,9 @@ _LIGHT_VARS = """
   --l3:#1d5bc6; --l3-ink:#ffffff;
   --l4:#0e419c; --l4-ink:#ffffff;
   --hm-num:#555c68;
+  --delta-up-ink:#005fc4; --delta-up-bg:rgba(0,95,196,.09); --delta-up-bd:rgba(0,95,196,.20);
+  --delta-down-ink:#9a5200; --delta-down-bg:rgba(212,133,31,.12); --delta-down-bd:rgba(154,82,0,.24);
+  --delta-flat-ink:#515661; --delta-flat-bg:rgba(29,29,31,.05); --delta-flat-bd:rgba(29,29,31,.12);
   color-scheme:light;
 """
 
@@ -534,6 +668,9 @@ _DARK_VARS = """
   --l3:#356ec9; --l3-ink:#ffffff;
   --l4:#69a3ff; --l4-ink:#071326;
   --hm-num:#939aa8;
+  --delta-up-ink:#8fbcff; --delta-up-bg:rgba(110,168,255,.14); --delta-up-bd:rgba(110,168,255,.30);
+  --delta-down-ink:#f3b46a; --delta-down-bg:rgba(243,180,106,.13); --delta-down-bd:rgba(243,180,106,.30);
+  --delta-flat-ink:#a6abb6; --delta-flat-bg:rgba(255,255,255,.06); --delta-flat-bd:rgba(255,255,255,.14);
   color-scheme:dark;
 """
 
@@ -688,7 +825,7 @@ h1{
   transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
 }
 @supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .kpi,.card,.theme-pill{
+  .kpi,.card,.theme-pill,.insight{
     -webkit-backdrop-filter:blur(22px) saturate(170%);
     backdrop-filter:blur(22px) saturate(170%);
     border-color:var(--glass-border);
@@ -731,6 +868,46 @@ h1{
   line-height:1.3;
   overflow-wrap:anywhere;
 }
+.kpi .m:has(.delta){margin-top:8px}
+.delta{
+  display:inline-flex;
+  align-items:center;
+  max-width:100%;
+  padding:3px 10px;
+  border-radius:999px;
+  font-size:11.5px;
+  font-weight:600;
+  font-variant-numeric:tabular-nums;
+  line-height:1.3;
+  letter-spacing:.01em;
+  overflow-wrap:anywhere;
+  color:var(--delta-flat-ink);
+  background-color:var(--delta-flat-bg);
+  background-image:linear-gradient(180deg,var(--pill-sheen),transparent 70%);
+  border:1px solid var(--delta-flat-bd);
+  box-shadow:inset 0 1px 0 var(--pill-sheen);
+}
+.delta-up{color:var(--delta-up-ink);background-color:var(--delta-up-bg);border-color:var(--delta-up-bd)}
+.delta-down{color:var(--delta-down-ink);background-color:var(--delta-down-bg);border-color:var(--delta-down-bd)}
+.insight{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:4px 0;
+  min-width:0;
+  padding:11px 18px;
+  border-radius:16px;
+  font-size:12.5px;
+  font-weight:500;
+  font-variant-numeric:tabular-nums;
+  color:var(--dim);
+  background:var(--glass-tile);
+  border:1px solid var(--edge-line);
+  box-shadow:var(--shadow-kpi);
+  transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
+}
+.ins-item{min-width:0;max-width:100%;overflow-wrap:anywhere;color:var(--ink)}
+.ins-sep{color:var(--faint);white-space:pre}
 .card{
   background:var(--glass);
   border:1px solid var(--edge-line);
@@ -899,6 +1076,8 @@ a{color:var(--accent)}
   .theme-pill{padding:6px 11px;font-size:11.5px}
   .kpis,.kpis.kpis-4{grid-template-columns:1fr;gap:10px}
   .kpi{padding:14px 16px}
+  .insight{padding:10px 14px;border-radius:14px;flex-direction:column;align-items:flex-start;gap:3px}
+  .ins-sep{display:none}
   .kpi .v{margin-top:6px}
   .card{padding:16px 16px;border-radius:18px}
   .legend li{padding:5px 4px}
@@ -936,10 +1115,13 @@ a{color:var(--accent)}
     --l3:#1d5bc6; --l3-ink:#fff;
     --l4:#0e419c; --l4-ink:#fff;
     --hm-num:#374151;
+    --delta-up-ink:#0b4ea2; --delta-up-bg:#f0f5fc; --delta-up-bd:#b7cceb;
+    --delta-down-ink:#8a4a00; --delta-down-bg:#fdf3e4; --delta-down-bd:#e6c28f;
+    --delta-flat-ink:#374151; --delta-flat-bg:#f3f4f6; --delta-flat-bd:#d0d7de;
     color-scheme:light;
   }
   .theme-toggle-input,.theme-pill,.page-bg{display:none!important}
-  body,.wrap,.card,.kpi,.bar,.slice,.pie-hole,.share-fill{transition:none!important}
+  body,.wrap,.card,.kpi,.insight,.bar,.slice,.pie-hole,.share-fill{transition:none!important}
   body{
     background:#fff!important;
     background-image:none!important;
@@ -954,7 +1136,7 @@ a{color:var(--accent)}
   .kpis{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .kpis.kpis-4{grid-template-columns:repeat(4,minmax(0,1fr))}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-  .card,.kpi{
+  .card,.kpi,.insight{
     box-shadow:none;
     -webkit-backdrop-filter:none;
     backdrop-filter:none;
@@ -965,7 +1147,10 @@ a{color:var(--accent)}
     break-inside:avoid;
     page-break-inside:avoid;
   }
-  .peak-pill{break-inside:avoid;page-break-inside:avoid}
+  .insight{padding:8px 14px;border-radius:10px;color:#374151}
+  .ins-item{color:#111827}
+  .delta{background-image:none;box-shadow:none}
+  .peak-pill,.delta{break-inside:avoid;page-break-inside:avoid}
   .share-track,.share-fill{box-shadow:none}
   .share-fill{background-image:none}
   .table-scroll{overflow:visible;margin:0;padding:0}
@@ -1037,7 +1222,7 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     if focus is None:
         focus = clean_rows[-1][1] if clean_rows else {
             "total": 0, "by_model": [], "by_source": [], "calls": 0,
-            "cache_read_share": None,
+            "cache_read_share": None, "total_ok": False,
         }
 
     bar_rows = [(p, s2["total"]) for p, s2 in clean_rows]
@@ -1067,6 +1252,8 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     else:
         cache_kpi_html = ""
         kpis_cls = ""
+    delta_html = _delta_pill_html(t, clean_rows, focus_key, t["units"])
+    insight_html = _insight_html(t, mode, bar_rows, focus, t["units"])
     model_slices = focus["by_model"][:8]
     src_slices = focus["by_source"]
     model_total = _safe_sum(v for _, v in model_slices)
@@ -1139,11 +1326,11 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 </header>
 
 <section class="kpis{kpis_cls}">
- <div class="kpi"><div class="l">{_esc(t['kpi_total'].format(focus=str(focus_label)))}</div><div class="v">{_fmt(focus['total'])}</div></div>
+ <div class="kpi"><div class="l">{_esc(t['kpi_total'].format(focus=str(focus_label)))}</div><div class="v">{_fmt(focus['total'])}</div>{delta_html}</div>
  <div class="kpi"><div class="l">{_esc(t['kpi_calls'])}</div><div class="v">{_fmt(focus['calls'])}</div></div>
  <div class="kpi"><div class="l">{_esc(t['kpi_models'])}</div><div class="v">{_fmt(len(focus['by_model']))}</div></div>{cache_kpi_html}
 </section>
-
+{insight_html}
 <section class="card">
  <div class="card-head">
   <h2>{_esc(trend_title)}</h2>
