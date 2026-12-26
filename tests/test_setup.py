@@ -20,6 +20,7 @@ from tokens_cli import cli, config, doctor, setup_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+_REAL_SHUTIL_WHICH = shutil.which
 
 
 class SetupClaudeStatuslineTests(unittest.TestCase):
@@ -3762,6 +3763,397 @@ class SetupStatusTests(unittest.TestCase):
 
         self.assertEqual(before_home, _snapshot(self.fake_home))
         self.assertEqual(before_canary, _snapshot(canary_dir))
+
+    def _assert_bash_syntax_ok(self, script_text: str) -> None:
+        bash = _REAL_SHUTIL_WHICH("bash")
+        if bash is None:
+            return
+        proc = subprocess.run(
+            [bash, "-n"],
+            input=script_text,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=15,
+        )
+        self.assertEqual(0, proc.returncode, f"bash -n failed: {proc.stderr}\n{script_text}")
+
+    def test_status_export_script_empty_and_syntax(self) -> None:
+        # Default omitted shell -> bash
+        rc_en, out_en, err_en = self._run_cli(["setup", "status", "--export-script", "--lang", "en"])
+        self.assertEqual(0, rc_en, err_en)
+        self.assertEqual("", err_en)
+        self.assertTrue(out_en.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -euo pipefail", out_en)
+        self.assertIn("No matching integrations to migrate.", out_en)
+        self.assertNotIn("\ntokens setup ", out_en)
+        self.assertNotIn("--force", out_en)
+        self._assert_bash_syntax_ok(out_en)
+
+        # list alias + ZH
+        rc_zh, out_zh, err_zh = self._run_cli(["setup", "list", "--export-script", "--lang", "zh"])
+        self.assertEqual(0, rc_zh, err_zh)
+        self.assertTrue(out_zh.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("没有需要迁移的匹配集成项。", out_zh)
+        self._assert_bash_syntax_ok(out_zh)
+
+        # PowerShell empty
+        rc_ps, out_ps, err_ps = self._run_cli(
+            ["setup", "status", "--export-script", "powershell", "--lang", "en"]
+        )
+        self.assertEqual(0, rc_ps, err_ps)
+        self.assertTrue(out_ps.startswith('$ErrorActionPreference = "Stop"\n'))
+        self.assertNotIn("#!/usr/bin/env bash", out_ps)
+        self.assertIn("No matching integrations to migrate.", out_ps)
+        self.assertNotIn("\ntokens setup ", out_ps)
+        self.assertNotIn("--force", out_ps)
+
+        # Strict zero writes on empty fake_home
+        self.assertEqual([], list(self.fake_home.iterdir()))
+
+    def test_status_export_script_default_vs_include_available_conflicts_and_category(self) -> None:
+        # Configured: claude-statusline (statusbar), mcp-claude (mcp)
+        (self.fake_home / ".claude").mkdir(parents=True)
+        self.assertEqual(0, setup_cli.plan_claude_statusline()[0])
+        self.assertEqual(0, setup_cli.plan_mcp_claude()[0])
+
+        # Available: tmux (statusbar), mcp-cursor (mcp)
+        (self.fake_home / ".config" / "tmux").mkdir(parents=True)
+        (self.fake_home / ".cursor").mkdir(parents=True)
+
+        # Conflict: starship (statusbar), mcp-gemini (mcp)
+        (self.fake_home / ".config" / "starship.toml").write_text(
+            '[custom.tokens]\ncommand = "custom-starship-canary"\n',
+            encoding="utf-8",
+        )
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{bad", encoding="utf-8")
+
+        # 1. Default bash export: configured only + conflict comments without --force.
+        rc, out, err = self._run_cli(["setup", "status", "--export-script", "--lang", "en"])
+        self.assertEqual(0, rc, err)
+        self.assertEqual("", err)
+        self.assertTrue(out.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -euo pipefail", out)
+        exec_lines = [ln for ln in out.splitlines() if ln and not ln.startswith("#") and ln != "set -euo pipefail"]
+        self.assertEqual(
+            ["tokens setup claude-statusline", "tokens setup mcp-claude"],
+            exec_lines,
+        )
+        self.assertNotIn("--force", out)
+        self.assertIn("# conflict: tokens setup starship --dry-run", out)
+        self.assertIn("# conflict: tokens setup mcp-gemini --dry-run", out)
+        self.assertNotIn("custom-starship-canary", out)
+        self.assertNotIn("mcp-roo", out)
+        self._assert_bash_syntax_ok(out)
+
+        # 2. --include-available bash export: configured + available, conflicts still commented only.
+        rc_all, out_all, err_all = self._run_cli(
+            ["setup", "status", "--export-script=bash", "--include-available", "--lang", "en"]
+        )
+        self.assertEqual(0, rc_all, err_all)
+        exec_all = [
+            ln for ln in out_all.splitlines()
+            if ln and not ln.startswith("#") and ln != "set -euo pipefail"
+        ]
+        self.assertEqual(
+            [
+                "tokens setup claude-statusline",
+                "tokens setup tmux",
+                "tokens setup mcp-claude",
+                "tokens setup mcp-cursor",
+            ],
+            exec_all,
+        )
+        self.assertIn("# conflict: tokens setup starship --dry-run", out_all)
+        self.assertIn("# conflict: tokens setup mcp-gemini --dry-run", out_all)
+        self.assertNotIn("--force", out_all)
+        self._assert_bash_syntax_ok(out_all)
+
+        # 3. PowerShell + list alias + --include-available + ZH comments.
+        rc_ps, out_ps, err_ps = self._run_cli(
+            ["setup", "list", "--export-script", "powershell", "--include-available", "--lang", "zh"]
+        )
+        self.assertEqual(0, rc_ps, err_ps)
+        self.assertTrue(out_ps.startswith('$ErrorActionPreference = "Stop"\n'))
+        exec_ps = [
+            ln for ln in out_ps.splitlines()
+            if ln and not ln.startswith("#") and ln != '$ErrorActionPreference = "Stop"'
+        ]
+        self.assertEqual(
+            [
+                "tokens setup claude-statusline",
+                "tokens setup tmux",
+                "tokens setup mcp-claude",
+                "tokens setup mcp-cursor",
+            ],
+            exec_ps,
+        )
+        self.assertIn("# 冲突：tokens setup starship --dry-run", out_ps)
+        self.assertIn("# 冲突：tokens setup mcp-gemini --dry-run", out_ps)
+        self.assertNotIn("--force", out_ps)
+
+        # 4. --category linkage (mcp / statusbar).
+        rc_mcp, out_mcp, _ = self._run_cli(
+            ["setup", "status", "--export-script", "--category", "mcp", "--include-available"]
+        )
+        self.assertEqual(0, rc_mcp)
+        exec_mcp = [
+            ln for ln in out_mcp.splitlines()
+            if ln and not ln.startswith("#") and ln != "set -euo pipefail"
+        ]
+        self.assertEqual(["tokens setup mcp-claude", "tokens setup mcp-cursor"], exec_mcp)
+        self.assertIn("mcp-gemini", out_mcp)
+        self.assertNotIn("claude-statusline", out_mcp)
+        self.assertNotIn("starship", out_mcp)
+        self._assert_bash_syntax_ok(out_mcp)
+
+        rc_bar, out_bar, _ = self._run_cli(
+            ["setup", "status", "--export-script=powershell", "--category", "statusbar"]
+        )
+        self.assertEqual(0, rc_bar)
+        exec_bar = [
+            ln for ln in out_bar.splitlines()
+            if ln and not ln.startswith("#") and ln != '$ErrorActionPreference = "Stop"'
+        ]
+        self.assertEqual(["tokens setup claude-statusline"], exec_bar)
+        self.assertIn("starship", out_bar)
+        self.assertNotIn("mcp-claude", out_bar)
+        self.assertNotIn("mcp-gemini", out_bar)
+
+    def test_status_export_script_mutex_invalid_shell_and_target_guards(self) -> None:
+        # Mutual exclusion with --json and --strict (EN/ZH, single-line exit 2).
+        for argv_tail, flag in (
+            (["--export-script", "--json"], "--json"),
+            (["--json", "--export-script=powershell"], "--json"),
+            (["--export-script", "bash", "--strict"], "--strict"),
+            (["--strict", "--export-script"], "--strict"),
+        ):
+            for target in ("status", "list"):
+                with self.subTest(target=target, tail=argv_tail, lang="en"):
+                    rc, out, err = self._run_cli(["setup", target, *argv_tail, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("cannot be used", lines[0])
+                    self.assertIn(flag, lines[0])
+                with self.subTest(target=target, tail=argv_tail, lang="zh"):
+                    rc, out, err = self._run_cli(["setup", target, *argv_tail, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("不能与", lines[0])
+                    self.assertIn(flag, lines[0])
+
+        # Invalid shell names (single-line EN/ZH exit 2, even with newline or Unicode line breaks).
+        for bad_shell in ("zsh", "fish", "", "bad\nshell", "bad\u2028shell", "bad\u2029shell", "bad\u0085shell"):
+            with self.subTest(bad_shell=bad_shell, lang="en"):
+                rc, out, err = self._run_cli(
+                    ["setup", "status", f"--export-script={bad_shell}", "--lang", "en"]
+                )
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn("unsupported shell", err)
+            with self.subTest(bad_shell=bad_shell, lang="zh"):
+                rc, out, err = self._run_cli(
+                    ["setup", "list", "--export-script", bad_shell, "--lang", "zh"]
+                )
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn("不支持的 Shell", err)
+
+        # Mutation flags remain rejected alongside --export-script.
+        for mut in (["--dry-run"], ["--uninstall"], ["--force"], ["--print"], ["--command", "x"]):
+            rc, out, err = self._run_cli(["setup", "status", "--export-script", *mut, "--lang", "en"])
+            self.assertEqual(2, rc)
+            self.assertEqual("", out)
+            self.assertEqual(1, len(err.splitlines()), repr(err))
+            self.assertIn("cannot be used", err)
+
+        # Non-status/list targets reject --export-script and --include-available (EN/ZH exit 2).
+        for target in ("claude-statusline", "starship", "mcp-claude", "waybar"):
+            for flag_args in (
+                ["--export-script"],
+                ["--export-script=bash"],
+                ["--export-script", "powershell"],
+                ["--include-available"],
+            ):
+                with self.subTest(target=target, flags=flag_args, lang="en"):
+                    rc, out, err = self._run_cli(["setup", target, *flag_args, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    self.assertEqual(1, len(err.splitlines()), repr(err))
+                    self.assertIn("only supported", err)
+                with self.subTest(target=target, flags=flag_args, lang="zh"):
+                    rc, out, err = self._run_cli(["setup", target, *flag_args, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    self.assertEqual(1, len(err.splitlines()), repr(err))
+                    self.assertIn("仅支持", err)
+
+        # --command="--export-script" value exemption preserved.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        rc_ex, _, err_ex = self._run_cli(
+            ["setup", "claude-statusline", "--dry-run", "--command=--export-script"]
+        )
+        self.assertNotIn("only supported", err_ex)
+        self.assertEqual(0, rc_ex, err_ex)
+
+        # --help takes precedence.
+        rc_h1, out_h1, err_h1 = self._run_cli(["setup", "status", "--help", "--export-script", "bad"])
+        self.assertEqual(0, rc_h1, err_h1)
+        self.assertIn("--export-script", out_h1)
+        self.assertIn("--include-available", out_h1)
+
+        rc_h2, out_h2, err_h2 = self._run_cli(["setup", "status", "--export-script", "--help", "--lang", "zh"])
+        self.assertEqual(0, rc_h2, err_h2)
+        self.assertIn("--export-script", out_h2)
+        self.assertIn("--include-available", out_h2)
+
+        rc_h3, out_h3, err_h3 = self._run_cli(["setup", "claude-statusline", "--help", "--export-script"])
+        self.assertEqual(0, rc_h3, err_h3)
+        self.assertIn("statusLine", out_h3)
+
+    def test_status_export_script_readonly_privacy_whitelist_and_cp1252(self) -> None:
+        canary_dir = Path(self._tmp.name) / "CANARY_EXPORT_DIR"
+        canary_dir.mkdir()
+        canary_secret = "sk-ant-EXPORT-CANARY-888"
+        canary_sibling = "internal_export_sibling_mcp"
+        canary_cmd = "private-export-cmd --tok EXPSECRET"
+
+        claude_dir = canary_dir / "claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(
+            json.dumps({
+                "statusLine": {"type": "command", "command": canary_cmd},
+                "apiKey": canary_secret,
+            }),
+            encoding="utf-8",
+        )
+        cursor_cfg = canary_dir / "cursor.json"
+        cursor_cfg.write_text(
+            json.dumps({
+                "mcpServers": {
+                    canary_sibling: {"command": "node", "env": {"KEY": canary_secret}},
+                    "tokens": {"command": "tokens", "args": ["mcp"]},
+                }
+            }),
+            encoding="utf-8",
+        )
+        codex_dir = canary_dir / "codex"
+        codex_dir.mkdir()
+
+        def _snapshot(root: Path) -> list[tuple[str, int]]:
+            if not root.exists():
+                return []
+            return [
+                (str(p.relative_to(root)), p.stat().st_mtime_ns)
+                for p in sorted(root.rglob("*"))
+            ]
+
+        before_home = _snapshot(self.fake_home)
+        before_canary = _snapshot(canary_dir)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "TOKENS_CURSOR_MCP_CONFIG": str(cursor_cfg),
+                "CODEX_HOME": str(codex_dir),
+            },
+        ), mock.patch.object(config, "CLAUDE_PROJECTS", str(claude_dir / "projects")):
+            for shell in ("bash", "powershell"):
+                for lang in ("en", "zh"):
+                    rc, stdout, stderr = self._run_cli(
+                        [
+                            "setup", "status",
+                            "--export-script", shell,
+                            "--include-available",
+                            "--lang", lang,
+                        ]
+                    )
+                    self.assertEqual(0, rc, stderr)
+                    self.assertEqual("", stderr)
+                    self.assertIn("tokens setup mcp-cursor", stdout)
+                    self.assertIn("tokens setup mcp-codex", stdout)
+                    self.assertNotIn("--force", stdout)
+                    for leak in (
+                        str(self.fake_home),
+                        str(canary_dir),
+                        "CANARY_EXPORT_DIR",
+                        canary_secret,
+                        canary_sibling,
+                        canary_cmd,
+                        "EXPSECRET",
+                    ):
+                        self.assertNotIn(leak, stdout, f"leaked {leak!r} in {shell}/{lang}")
+                    if shell == "bash":
+                        self._assert_bash_syntax_ok(stdout)
+
+                # Strict cp1252 check for EN output
+                buf = io.BytesIO()
+                cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+                rc_cp = setup_cli.run_cli(
+                    [
+                        "setup", "status",
+                        "--export-script", shell,
+                        "--include-available",
+                        "--lang", "en",
+                    ],
+                    stream=cp_stream,
+                )
+                cp_stream.flush()
+                text = buf.getvalue().decode("cp1252")
+                self.assertEqual(0, rc_cp)
+                self.assertIn("tokens setup mcp-cursor", text)
+                self.assertIn("tokens setup claude-statusline --dry-run", text)
+
+        self.assertEqual(before_home, _snapshot(self.fake_home))
+        self.assertEqual(before_canary, _snapshot(canary_dir))
+
+        # Whitelist guard: untrusted target names are silently dropped.
+        injected = setup_cli.format_setup_export_script(
+            {
+                "targets": [
+                    {"target": "mcp-claude", "state": "configured"},
+                    {"target": "bad; rm -rf /", "state": "configured"},
+                    {"target": "../evil", "state": "conflict"},
+                ]
+            },
+            shell="bash",
+            lang="en",
+        )
+        self.assertIn("tokens setup mcp-claude", injected)
+        self.assertNotIn("rm -rf", injected)
+        self.assertNotIn("../evil", injected)
+        self._assert_bash_syntax_ok(injected)
+
+        # Fresh subprocess: zero heavy imports.
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "try:\n"
+            "    cli.main(['setup', 'status', '--export-script', 'bash'])\n"
+            "except SystemExit as e:\n"
+            "    assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
 
 class SetupMcpEcosystemTests(unittest.TestCase):

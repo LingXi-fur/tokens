@@ -615,5 +615,244 @@ class ReportTermPolishTests(unittest.TestCase):
             self.assertTrue(raw.getvalue().decode("cp1252"))
 
 
+def _render_cp1252(mode, rows, focus_date, focus_label, lang="en"):
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch("sys.stdout", stream):
+            report_term.print_report(mode, rows, focus_date, focus_label, lang=lang)
+    stream.flush()
+    return raw.getvalue().decode("cp1252")
+
+
+class ReportTermDeltaAndPeakTests(unittest.TestCase):
+    def test_delta_badge_up_down_flat_en_and_zh(self):
+        up_rows = [
+            ("2026-11-01", _spark_summary(1000)),
+            ("2026-11-02", _spark_summary(1184)),
+        ]
+        self.assertIn("  vs prior: ↑ +18.4%", _render_report("day", up_rows, "2026-11-02", "Today", lang="en"))
+        self.assertIn("  较上期：↑ +18.4%", _render_report("day", up_rows, "2026-11-02", "今天", lang="zh"))
+
+        down_rows = [
+            ("2026-11-01", _spark_summary(1000)),
+            ("2026-11-02", _spark_summary(879)),
+        ]
+        self.assertIn("  vs prior: ↓ -12.1%", _render_report("day", down_rows, "2026-11-02", "Today", lang="en"))
+        self.assertIn("  较上期：↓ -12.1%", _render_report("day", down_rows, "2026-11-02", "今天", lang="zh"))
+
+        flat_rows = [
+            ("2026-11-01", _spark_summary(500)),
+            ("2026-11-02", _spark_summary(500)),
+        ]
+        self.assertIn("  vs prior: → 0.0%", _render_report("day", flat_rows, "2026-11-02", "Today", lang="en"))
+        self.assertIn("  较上期：→ 0.0%", _render_report("day", flat_rows, "2026-11-02", "今天", lang="zh"))
+
+        # Tiny difference rounding to 0.0% renders honestly as flat.
+        tiny_rows = [
+            ("2026-11-01", _spark_summary(10_000_000_000)),
+            ("2026-11-02", _spark_summary(10_000_000_001)),
+        ]
+        self.assertIn("  vs prior: → 0.0%", _render_report("day", tiny_rows, "2026-11-02", "Today", lang="en"))
+
+    def test_delta_badge_suppressed_for_empty_single_first_and_prior_zero(self):
+        cases = [
+            ([], "2026-11-01"),
+            ([("2026-11-01", _spark_summary(100))], "2026-11-01"),
+            ([("2026-11-01", _spark_summary(100)), ("2026-11-02", _spark_summary(200))], "2026-11-01"),
+            ([("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(200))], "2026-11-02"),
+            ([("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(0))], "2026-11-02"),
+        ]
+        for rows, focus_date in cases:
+            en = _render_report("day", rows, focus_date, "Today", lang="en")
+            zh = _render_report("day", rows, focus_date, "今天", lang="zh")
+            self.assertNotIn("vs prior:", en)
+            self.assertNotIn("较上期：", zh)
+
+    def test_delta_badge_fallback_when_focus_date_missing_from_rows(self):
+        rows = [
+            ("2026-11-01", _spark_summary(100)),
+            ("2026-11-02", _spark_summary(150)),
+        ]
+        en = _render_report("day", rows, "2026-11-05", "Today", lang="en")
+        self.assertIn("  vs prior: ↑ +50.0%", en)
+
+    def test_delta_and_peak_guards_for_huge_ints_bool_nan_inf_negative(self):
+        # Arbitrarily large proportional ints compute exact delta without OverflowError.
+        huge_rows = [
+            ("2026-11-01", {"total": 10**400, "calls": 1, "by_model": []}),
+            ("2026-11-02", {"total": 3 * 10**400, "calls": 1, "by_model": []}),
+        ]
+        self.assertEqual((200.0, "up"), report_term._compute_period_delta(huge_rows, 1))
+        self.assertEqual(3 * 10**400, report_term._find_peak_total(huge_rows))
+
+        # Extreme ratio overflowing IEEE float returns None instead of crashing or inf%.
+        overflow_rows = [
+            ("2026-11-01", {"total": 1, "calls": 1, "by_model": []}),
+            ("2026-11-02", {"total": 10**400, "calls": 1, "by_model": []}),
+        ]
+        self.assertIsNone(report_term._compute_period_delta(overflow_rows, 1))
+        overflow_out = _render_report("day", overflow_rows, "2026-11-02", "Today", lang="en")
+        self.assertNotIn("vs prior:", overflow_out)
+        self.assertNotIn("inf%", overflow_out)
+
+        # bool, float (including NaN/inf/-inf), None, negative int, str, non-dict are rejected.
+        bad_values = [True, False, 100.0, float("nan"), float("inf"), float("-inf"), None, -5, "100"]
+        for bad in bad_values:
+            bad_prev = [("2026-11-01", {"total": bad}), ("2026-11-02", {"total": 100})]
+            bad_curr = [("2026-11-01", {"total": 100}), ("2026-11-02", {"total": bad})]
+            self.assertIsNone(report_term._compute_period_delta(bad_prev, 1))
+            self.assertIsNone(report_term._compute_period_delta(bad_curr, 1))
+            self.assertIsNone(report_term._find_peak_total(bad_prev))
+            self.assertIsNone(report_term._find_peak_total(bad_curr))
+        self.assertIsNone(report_term._extract_int_total("not-a-dict"))
+        self.assertIsNone(report_term._extract_int_total(None))
+
+        # Rendered report with bool / NaN values omits delta badge and peak marker safely.
+        for bad in (True, False, float("nan"), float("inf")):
+            rows = [
+                ("2026-11-01", {"total": bad, "calls": 1, "by_model": []}),
+                ("2026-11-02", {"total": 100, "calls": 1, "by_model": []}),
+            ]
+            out = _render_report("day", rows, "2026-11-02", "Today", lang="en")
+            self.assertNotIn("vs prior:", out)
+            self.assertNotIn("★", out)
+
+    def test_delta_badge_color_tty_matches_plain_when_stripped(self):
+        cases = [
+            ([("2026-11-01", _spark_summary(100)), ("2026-11-02", _spark_summary(125))], "vs prior: ↑ +25.0%"),
+            ([("2026-11-01", _spark_summary(100)), ("2026-11-02", _spark_summary(80))], "vs prior: ↓ -20.0%"),
+            ([("2026-11-01", _spark_summary(100)), ("2026-11-02", _spark_summary(100))], "vs prior: → 0.0%"),
+        ]
+        for rows, needle in cases:
+            colored = _render_report(
+                "day", rows, "2026-11-02", "Today", lang="en",
+                tty=True, env={"TERM": "xterm-256color"},
+            )
+            plain = _render_report("day", rows, "2026-11-02", "Today", lang="en", tty=False)
+            self.assertEqual(plain, _ANSI_RE.sub("", colored))
+            self.assertIn(needle, plain)
+
+    def test_peak_marker_thresholds_and_coexistence_with_now(self):
+        # Fewer than 2 non-zero periods suppress peak marker.
+        no_peak_cases = [
+            [("2026-11-01", _spark_summary(100))],
+            [("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(0))],
+            [("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(100))],
+            [("2026-11-01", _spark_summary(0)), ("2026-11-02", _spark_summary(0)), ("2026-11-03", _spark_summary(100))],
+        ]
+        for rows in no_peak_cases:
+            self.assertNotIn("★", _render_report("day", rows, rows[-1][0], "Today", lang="en"))
+            self.assertNotIn("★", _render_report("day", rows, rows[-1][0], "今天", lang="zh"))
+
+        # Peak on a non-focus row marks only the peak row.
+        rows_sep = [
+            ("2026-11-01", _spark_summary(100)),
+            ("2026-11-02", _spark_summary(300)),
+            ("2026-11-03", _spark_summary(200)),
+        ]
+        en_sep = _render_report("day", rows_sep, "2026-11-03", "Today", lang="en")
+        row1 = next(l for l in en_sep.splitlines() if l.lstrip().startswith("11-01"))
+        row2 = next(l for l in en_sep.splitlines() if l.lstrip().startswith("11-02"))
+        row3 = next(l for l in en_sep.splitlines() if l.lstrip().startswith("11-03"))
+        self.assertNotIn("★", row1)
+        self.assertTrue(row2.endswith("█ ★"))
+        self.assertTrue(row3.endswith("◀ now"))
+        self.assertNotIn("★", row3)
+
+        # Peak on focus row coexists gracefully with ◀ now / ◀ 现在.
+        rows_same = [
+            ("2026-11-01", _spark_summary(100)),
+            ("2026-11-02", _spark_summary(200)),
+            ("2026-11-03", _spark_summary(400)),
+        ]
+        en_same = _render_report("day", rows_same, "2026-11-03", "Today", lang="en")
+        zh_same = _render_report("day", rows_same, "2026-11-03", "今天", lang="zh")
+        en_focus = next(l for l in en_same.splitlines() if l.lstrip().startswith("11-03"))
+        zh_focus = next(l for l in zh_same.splitlines() if l.lstrip().startswith("11-03"))
+        self.assertTrue(en_focus.endswith("◀ now ★"))
+        self.assertTrue(zh_focus.endswith("◀ 现在 ★"))
+
+    def test_peak_marker_preserves_cjk_column_alignment(self):
+        rows = [
+            (
+                "2026-11-09",
+                {
+                    "total": 600,
+                    "calls": 2,
+                    "by_model": [("中文模型", 400), ("ascii-m", 200)],
+                    "by_source": [("本地来源", 600)],
+                },
+            ),
+            (
+                "2026-11-10",
+                {
+                    "total": 1000,
+                    "calls": 3,
+                    "by_model": [("中文模型", 700), ("ascii-m", 300)],
+                    "by_source": [("本地来源", 1000)],
+                },
+            ),
+        ]
+        zh = _render_report("day", rows, "2026-11-10", "今天", lang="zh")
+        lines = zh.splitlines()
+        header = next(l for l in lines if "总 token" in l and "趋势" in l)
+        sep = next(l for l in lines if l.strip().startswith("───"))
+        row_prev = next(l for l in lines if l.lstrip().startswith("11-09"))
+        row_peak_now = next(l for l in lines if l.lstrip().startswith("11-10"))
+        self.assertTrue(row_peak_now.endswith("◀ 现在 ★"))
+        self.assertEqual(report_term._display_width(header), report_term._display_width(sep))
+        self.assertEqual(report_term._display_width(sep), report_term._display_width(row_prev))
+        self.assertEqual(
+            report_term._display_width(sep),
+            report_term._display_width(row_peak_now.split(" ◀")[0]),
+        )
+
+    def test_cp1252_strict_ascii_delta_and_peak_fallbacks(self):
+        up_rows = [
+            ("2026-11-01", _spark_summary(1000)),
+            ("2026-11-02", _spark_summary(1184)),
+        ]
+        up_en = _render_cp1252("day", up_rows, "2026-11-02", "Today", lang="en")
+        self.assertTrue(up_en.isascii())
+        self.assertIn("  vs prior: ^ +18.4%", up_en)
+        up_row2 = next(l for l in up_en.splitlines() if l.lstrip().startswith("11-02"))
+        self.assertTrue(up_row2.endswith("< now *"))
+
+        down_rows = [
+            ("2026-11-01", _spark_summary(1000)),
+            ("2026-11-02", _spark_summary(879)),
+        ]
+        down_en = _render_cp1252("day", down_rows, "2026-11-02", "Today", lang="en")
+        self.assertTrue(down_en.isascii())
+        self.assertIn("  vs prior: v -12.1%", down_en)
+        down_row1 = next(l for l in down_en.splitlines() if l.lstrip().startswith("11-01"))
+        down_row2 = next(l for l in down_en.splitlines() if l.lstrip().startswith("11-02"))
+        self.assertTrue(down_row1.endswith("# *"))
+        self.assertTrue(down_row2.endswith("< now"))
+
+        flat_rows = [
+            ("2026-11-01", _spark_summary(500)),
+            ("2026-11-02", _spark_summary(500)),
+        ]
+        flat_en = _render_cp1252("day", flat_rows, "2026-11-02", "Today", lang="en")
+        self.assertTrue(flat_en.isascii())
+        self.assertIn("  vs prior: = 0.0%", flat_en)
+        for glyph in ("↑", "↓", "→", "★", "◀"):
+            self.assertNotIn(glyph, up_en)
+            self.assertNotIn(glyph, down_en)
+            self.assertNotIn(glyph, flat_en)
+
+        # Narrow encoding lacking only the new glyphs must still fall back.
+        self.assertIn("→", report_term._UNICODE_GLYPHS)
+        self.assertIn("★", report_term._UNICODE_GLYPHS)
+
+        # ZH strict cp1252 must never raise.
+        zh_out = _render_cp1252("day", up_rows, "2026-11-02", "Today", lang="zh")
+        self.assertIn("^ +18.4%", zh_out)
+        self.assertIn("< ", zh_out)
+        self.assertIn("*", zh_out)
+
+
 if __name__ == "__main__":
     unittest.main()

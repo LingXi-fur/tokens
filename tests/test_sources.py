@@ -323,5 +323,214 @@ class AutoSourceTests(unittest.TestCase):
         self.assertIn("gemini", {row["name"] for row in payload["sources_skipped"]})
 
 
+class BenchColdScanTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        script = ROOT / "scripts" / "bench_cold_scan.py"
+        spec = importlib.util.spec_from_file_location("bench_cold_scan_mod", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.bench = module
+
+    def _run_main(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            code = self.bench.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_default_claude_text_mode_is_compatible(self):
+        before_claude = config.CLAUDE_PROJECTS
+        before_cache = config.CACHE_FILE
+        code, stdout, stderr = self._run_main([
+            "--small-files", "2", "--small-lines", "4", "--big-mb", "",
+        ])
+        self.assertEqual(0, code, stderr)
+        self.assertIn("cold:", stdout)
+        self.assertIn("warm:", stdout)
+        self.assertIn("incremental:", stdout)
+        self.assertIn("records=8", stdout)
+        self.assertIn("records=9", stdout)
+        self.assertIn("records_per_sec=", stdout)
+        self.assertIn("top functions (cold, cumulative):", stdout)
+        self.assertEqual(before_claude, config.CLAUDE_PROJECTS)
+        self.assertEqual(before_cache, config.CACHE_FILE)
+
+    def test_all_sources_json_is_strict_and_leak_free(self):
+        before_env = dict(os.environ)
+        before_cfg = {
+            key: getattr(config, key)
+            for key in self.bench._REDIRECTED_CONFIG_KEYS
+        }
+        code, stdout, stderr = self._run_main([
+            "--all-sources", "--small-files", "2", "--small-lines", "4",
+            "--big-mb", "", "--json",
+        ])
+        self.assertEqual(0, code, stderr)
+        payload = json.loads(stdout)
+        # Re-encode strictly to ensure no NaN/Infinity values slipped in.
+        strict = json.dumps(payload, allow_nan=False)
+        self.assertEqual(list(self.bench.SUPPORTED_SOURCES), payload["sources"])
+        self.assertEqual([], payload["params"]["big_mb"])
+        self.assertEqual(56, payload["records"])
+        self.assertEqual(63, payload["incremental_records"])
+        self.assertGreater(payload["tokens"], 0)
+        self.assertGreaterEqual(payload["cold_ms"], 0.0)
+        self.assertGreaterEqual(payload["warm_ms"], 0.0)
+        self.assertGreaterEqual(payload["incremental_ms"], 0.0)
+        self.assertGreaterEqual(payload["records_per_sec"], 0.0)
+        self.assertTrue(payload["budget"]["passed"])
+        self.assertEqual([], payload["budget"]["violations"])
+        for name in self.bench.SUPPORTED_SOURCES:
+            row = payload["per_source"][name]
+            self.assertEqual(8, row["records"], name)
+            self.assertEqual(9, row["incremental_records"], name)
+            self.assertGreater(row["tokens"], 0, name)
+            self.assertGreaterEqual(row["cold_ms"], 0.0, name)
+            self.assertGreaterEqual(row["warm_ms"], 0.0, name)
+            self.assertGreaterEqual(row["incremental_ms"], 0.0, name)
+            self.assertGreaterEqual(row["records_per_sec"], 0.0, name)
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            "tokens-cold-scan-",
+        ):
+            if leak:
+                self.assertNotIn(leak, strict)
+        self.assertEqual(before_env, dict(os.environ))
+        for key, value in before_cfg.items():
+            self.assertEqual(value, getattr(config, key), key)
+
+    def test_subset_sources_and_zero_files_incremental(self):
+        code, stdout, stderr = self._run_main([
+            "--sources", "claude,codex,opencode",
+            "--small-files", "0", "--small-lines", "0", "--big-mb", "", "--json",
+        ])
+        self.assertEqual(0, code, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(["claude", "codex", "opencode"], payload["sources"])
+        self.assertEqual(0, payload["records"])
+        self.assertEqual(3, payload["incremental_records"])
+        for name in ("claude", "codex", "opencode"):
+            self.assertEqual(0, payload["per_source"][name]["records"])
+            self.assertEqual(1, payload["per_source"][name]["incremental_records"])
+
+    def test_windows_resource_fallback_returns_none_peak_rss(self):
+        with mock.patch.object(self.bench, "resource", None):
+            code, stdout, stderr = self._run_main([
+                "--sources", "claude,gemini",
+                "--small-files", "1", "--small-lines", "2", "--big-mb", "", "--json",
+            ])
+            self.assertEqual(0, code, stderr)
+            payload = json.loads(stdout)
+            self.assertIsNone(payload["peak_rss_mb"])
+            self.assertIsNone(payload["phases"]["cold"]["peak_rss_mb"])
+            self.assertIsNone(payload["per_source"]["claude"]["peak_rss_mb"])
+
+            code_txt, out_txt, err_txt = self._run_main([
+                "--small-files", "1", "--small-lines", "2", "--big-mb", "",
+            ])
+            self.assertEqual(0, code_txt, err_txt)
+            self.assertIn("peak_rss_mb=n/a", out_txt)
+
+    def test_budget_gate_pass_and_fail(self):
+        code, stdout, stderr = self._run_main([
+            "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+            "--big-mb", "", "--budget-cold-ms", "1000000", "--budget-warm-ms", "1000000",
+            "--json",
+        ])
+        self.assertEqual(0, code, stderr)
+        self.assertTrue(json.loads(stdout)["budget"]["passed"])
+
+        code, stdout, stderr = self._run_main([
+            "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+            "--big-mb", "", "--budget-cold-ms", "0", "--json",
+        ])
+        self.assertEqual(1, code)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["budget"]["passed"])
+        self.assertEqual("cold_ms", payload["budget"]["violations"][0]["metric"])
+        self.assertIn("budget exceeded: cold_ms", stderr)
+
+        code, stdout, stderr = self._run_main([
+            "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+            "--big-mb", "", "--budget-warm-ms", "0", "--json",
+        ])
+        self.assertEqual(1, code)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["budget"]["passed"])
+        self.assertEqual("warm_ms", payload["budget"]["violations"][0]["metric"])
+        self.assertIn("budget exceeded: warm_ms", stderr)
+
+    def test_invalid_arguments_return_exit_code_2(self):
+        bad_invocations = [
+            ["--sources", "bogus"],
+            ["--sources", ""],
+            ["--sources", "claude,"],
+            ["--sources", "claude,claude"],
+            ["--sources", "claude,codex,claude"],
+            ["--small-files", "-1"],
+            ["--small-lines", "-1"],
+            ["--big-mb", "-2"],
+            ["--big-mb", "abc"],
+            ["--budget-cold-ms", "-1"],
+            ["--budget-cold-ms", "-0"],
+            ["--budget-cold-ms", "-0.0"],
+            ["--budget-cold-ms=-0e2"],
+            ["--budget-cold-ms", "nan"],
+            ["--budget-warm-ms", "-0.0"],
+            ["--budget-warm-ms", "inf"],
+        ]
+        for argv in bad_invocations:
+            with self.subTest(argv=argv):
+                code, _, stderr = self._run_main(argv)
+                self.assertEqual(2, code)
+                self.assertTrue(stderr.strip())
+        argparse_rejects = [
+            ["--budget-cold-ms", "-0e2"],
+            ["--sources", "claude", "--all-sources"],
+            ["--sources", "claude", "--sources", "codex"],
+            ["--all-sources", "--all-sources"],
+            ["--budget-cold-ms", "0", "--budget-cold-ms", "100000"],
+            ["--budget-warm-ms", "0", "--budget-warm-ms", "100000"],
+            ["--small-files", "1", "--small-files", "2"],
+            ["--small-lines", "1", "--small-lines", "2"],
+            ["--big-mb", "", "--big-mb", "1"],
+            ["--json", "--json"],
+            ["--keep", "--keep"],
+        ]
+        for argv in argparse_rejects:
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as ctx:
+                    self.bench.main(argv)
+                self.assertEqual(2, ctx.exception.code)
+                self.assertTrue(stderr.getvalue().strip())
+
+    def test_sandbox_cleaned_and_state_restored_on_error(self):
+        created = []
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def track_mkdtemp(*args, **kwargs):
+            path = orig_mkdtemp(*args, **kwargs)
+            created.append(Path(path))
+            return path
+
+        before_claude = config.CLAUDE_PROJECTS
+        before_env = os.environ.get("TOKENS_QWEN_DIR")
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=track_mkdtemp), \
+                mock.patch.object(self.bench.readers, "read_all", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                self.bench.main([
+                    "--sources", "claude,qwen", "--small-files", "1",
+                    "--small-lines", "1", "--big-mb", "",
+                ])
+        self.assertEqual(1, len(created))
+        self.assertFalse(created[0].exists())
+        self.assertEqual(before_claude, config.CLAUDE_PROJECTS)
+        self.assertEqual(before_env, os.environ.get("TOKENS_QWEN_DIR"))
+
+
 if __name__ == "__main__":
     unittest.main()

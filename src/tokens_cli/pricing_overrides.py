@@ -17,7 +17,7 @@ Hard guarantees:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import json
 import os
 import re
@@ -46,6 +46,7 @@ OVERRIDE_VENDOR = "custom"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DECIMAL_RATE_RE = re.compile(r"^\d+(?:\.\d{1,6})?\Z", re.ASCII)
 _RATE_FIELDS = ("input", "output", "cache_read", "cache_write")
+_DIFF_RATE_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
 
 def _utc_now(now: datetime | None = None) -> str:
@@ -752,3 +753,299 @@ def import_overrides_payload(
     }
     _atomic_write_payload(store_payload, target_path)
     return {**plan, "dry_run": False, "applied": True}
+
+
+_PRESET_PACKS: dict[str, dict[str, Any]] = {
+    "local-lmstudio": {
+        "description": "Common local LM Studio GGUF/MLX models ($0/1M tokens)",
+        "note": "Preset: local-lmstudio (local free)",
+        "models": tuple(
+            sorted(
+                (
+                    "deepseek-r1-distill-qwen-32b",
+                    "lmstudio-community/deepseek-r1-distill-llama-8b",
+                    "lmstudio-community/llama-3.3-70b-instruct-mlx",
+                    "lmstudio-community/qwen2.5-coder-32b-instruct-gguf",
+                    "mlx-community/qwen3-coder-30b-a3b-instruct-4bit",
+                    "qwen2.5-coder-14b-instruct",
+                )
+            )
+        ),
+    },
+    "local-ollama": {
+        "description": "Common local Ollama coding and reasoning models ($0/1M tokens)",
+        "note": "Preset: local-ollama (local free)",
+        "models": tuple(
+            sorted(
+                (
+                    "codellama:34b",
+                    "deepseek-coder-v2",
+                    "deepseek-r1:32b",
+                    "llama3.3:70b",
+                    "qwen2.5-coder:32b",
+                    "qwen3-coder:30b",
+                )
+            )
+        ),
+    },
+    "local-vllm": {
+        "description": "Common self-hosted vLLM open-weights models ($0/1M tokens)",
+        "note": "Preset: local-vllm (self-hosted free)",
+        "models": tuple(
+            sorted(
+                (
+                    "Qwen/Qwen2.5-Coder-32B-Instruct",
+                    "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+                    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                    "deepseek-ai/DeepSeek-V3",
+                    "meta-llama/Llama-3.3-70B-Instruct",
+                    "mistralai/Mistral-Small-24B-Instruct-2501",
+                )
+            )
+        ),
+    },
+    "openrouter-free": {
+        "description": "Common OpenRouter :free community models ($0/1M tokens)",
+        "note": "Preset: openrouter-free (community free)",
+        "models": tuple(
+            sorted(
+                (
+                    "deepseek/deepseek-chat-v3-0324:free",
+                    "deepseek/deepseek-r1:free",
+                    "google/gemini-2.0-flash-exp:free",
+                    "meta-llama/llama-3.3-70b-instruct:free",
+                    "mistralai/mistral-small-3.1-24b-instruct:free",
+                    "qwen/qwen-2.5-coder-32b-instruct:free",
+                )
+            )
+        ),
+    },
+}
+
+
+def list_preset_packs() -> list[dict[str, Any]]:
+    """Return summaries of built-in local free-model pricing preset packs."""
+    packs: list[dict[str, Any]] = []
+    for name in sorted(_PRESET_PACKS.keys()):
+        spec = _PRESET_PACKS[name]
+        models = list(spec["models"])
+        packs.append(
+            {
+                "name": name,
+                "description": spec["description"],
+                "model_count": len(models),
+                "models": models,
+            }
+        )
+    return packs
+
+
+def preset_pack_payload(pack_name: str) -> dict[str, Any]:
+    """Build a deterministic portable overrides payload for a built-in preset pack."""
+    available = ", ".join(sorted(_PRESET_PACKS.keys()))
+    if not isinstance(pack_name, str):
+        raise ValueError(f"unknown preset pack {pack_name!r}; available: {available}")
+    name = pack_name.strip()
+    spec = _PRESET_PACKS.get(name)
+    if spec is None:
+        raise ValueError(f"unknown preset pack {pack_name!r}; available: {available}")
+    note = spec["note"]
+    raw_overrides = {model: free_tier_override(note=note) for model in spec["models"]}
+    return export_overrides_payload({"overrides": raw_overrides})
+
+
+def _parse_discount_pct(discount_pct: Any) -> Decimal:
+    if isinstance(discount_pct, bool) or not isinstance(discount_pct, (int, float, Decimal, str)):
+        raise ValueError("invalid_discount_pct")
+    if isinstance(discount_pct, str):
+        text = discount_pct.strip()
+        if not text or len(text) > _MAX_RAW_RATE_LEN or "_" in text or not text.isascii():
+            raise ValueError("invalid_discount_pct")
+    elif isinstance(discount_pct, float):
+        text = repr(discount_pct)
+    else:
+        text = str(discount_pct)
+    if len(text) > _MAX_RAW_RATE_LEN or not text.isascii():
+        raise ValueError("invalid_discount_pct")
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("invalid_discount_pct") from exc
+    if not dec.is_finite() or dec <= 0 or dec > Decimal("100"):
+        raise ValueError("invalid_discount_pct")
+    return dec
+
+
+def _scale_rate_value(value: float | int | Decimal, factor: Decimal) -> float:
+    dec = _parse_rate_decimal(value)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        scaled = (dec * factor).quantize(_QUANT_6, rounding=ROUND_HALF_UP)
+    num = float(scaled)
+    return 0.0 if num == 0.0 else num
+
+
+def _parse_payload_with_reasoning(payload: Any) -> dict[str, dict[str, Any]]:
+    raw_map = _extract_raw_overrides_map(payload)
+    parsed = _parse_import_payload(payload)
+    raw_by_model: dict[str, dict[str, Any]] = {
+        validate_model_id(raw_model): raw_spec
+        for raw_model, raw_spec in raw_map.items()
+    }
+    result: dict[str, dict[str, Any]] = {}
+    for model in sorted(parsed.keys()):
+        entry = dict(parsed[model])
+        raw_spec = raw_by_model[model]
+        if "reasoning" in raw_spec:
+            reasoning_val = validate_rate(raw_spec["reasoning"], allow_none=True)
+            if entry["free"] and reasoning_val is not None and reasoning_val != 0.0:
+                raise ValueError("free_rate_conflict")
+            entry["reasoning"] = reasoning_val
+        result[model] = entry
+    return result
+
+
+def scale_overrides_payload(
+    payload: Any,
+    *,
+    discount_pct: int | float | Decimal | str,
+) -> dict[str, Any]:
+    """Return a new portable payload with all non-None rates discounted by ``discount_pct``.
+
+    Uses exact ``Decimal`` arithmetic with ``factor = (100 - discount_pct) / 100``,
+    rounds scaled rates to 6 decimal places, normalizes ``-0.0`` to ``0.0``,
+    preserves ``note`` and optional ``reasoning`` rates, validates strictly using
+    the import validator, and never mutates ``payload`` or writes to disk.
+    """
+    discount_dec = _parse_discount_pct(discount_pct)
+    parsed = _parse_payload_with_reasoning(payload)
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        factor = (Decimal("100") - discount_dec) / Decimal("100")
+
+    scaled_overrides: dict[str, dict[str, Any]] = {}
+    for model in sorted(parsed.keys()):
+        entry = parsed[model]
+        scaled_entry: dict[str, Any] = {}
+        for field in _RATE_FIELDS:
+            val = entry[field]
+            scaled_entry[field] = None if val is None else _scale_rate_value(val, factor)
+        scaled_entry["free"] = entry["free"]
+        if "reasoning" in entry:
+            reasoning_val = entry["reasoning"]
+            if reasoning_val is None:
+                scaled_entry["reasoning"] = None
+            else:
+                scaled_entry["reasoning"] = _scale_rate_value(reasoning_val, factor)
+        note = entry.get("note")
+        if note:
+            scaled_entry["note"] = note
+        scaled_overrides[model] = scaled_entry
+
+    return {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "overrides": scaled_overrides,
+    }
+
+
+def batch_api_discount_payload(
+    payload: Any,
+    *,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Return a new portable payload with the standard 50% Batch API discount applied.
+
+    Reuses :func:`scale_overrides_payload` with ``discount_pct=50``, never mutates
+    ``payload``, and never writes to disk. When ``note`` is provided and non-empty
+    after trimming, it is validated and applied to every entry in the returned copy.
+    """
+    clean_note = _validate_note(note) if note is not None else None
+    scaled = scale_overrides_payload(payload, discount_pct=50)
+    if clean_note:
+        for entry in scaled["overrides"].values():
+            entry["note"] = clean_note
+    return scaled
+
+
+def _dec_to_float(value: Decimal) -> float:
+    num = float(value)
+    return 0.0 if num == 0.0 else num
+
+
+def diff_overrides_payloads(
+    current_payload: Any,
+    incoming_payload: Any,
+) -> dict[str, Any]:
+    """Pure read-only semantic diff between two pricing override payloads.
+
+    Compares models and each rate field (``input``, ``output``, ``cache_read``,
+    ``cache_write``, ``reasoning``) using exact ``Decimal`` arithmetic. Returns a
+    deterministically sorted dict strictly serializable with
+    ``json.dumps(..., allow_nan=False)`` and containing no local paths or host
+    metadata. Never mutates input payloads or touches disk.
+    """
+    current_map = _parse_payload_with_reasoning(current_payload)
+    incoming_map = _parse_payload_with_reasoning(incoming_payload)
+
+    current_models = set(current_map.keys())
+    incoming_models = set(incoming_map.keys())
+
+    added = sorted(incoming_models - current_models)
+    removed = sorted(current_models - incoming_models)
+    common = sorted(current_models & incoming_models)
+
+    changed: list[dict[str, Any]] = []
+    unchanged_count = 0
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for model in common:
+            cur_entry = current_map[model]
+            inc_entry = incoming_map[model]
+            field_diffs: dict[str, dict[str, float | None]] = {}
+            for field in _DIFF_RATE_FIELDS:
+                cur_raw = cur_entry.get(field)
+                inc_raw = inc_entry.get(field)
+                cur_dec = None if cur_raw is None else _parse_rate_decimal(cur_raw)
+                inc_dec = None if inc_raw is None else _parse_rate_decimal(inc_raw)
+                if cur_dec == inc_dec:
+                    continue
+                old_val = None if cur_dec is None else _dec_to_float(cur_dec)
+                new_val = None if inc_dec is None else _dec_to_float(inc_dec)
+                if cur_dec is None or inc_dec is None:
+                    delta_val: float | None = None
+                    pct_delta_val: float | None = None
+                else:
+                    delta_dec = (inc_dec - cur_dec).quantize(_QUANT_6, rounding=ROUND_HALF_UP)
+                    delta_val = _dec_to_float(delta_dec)
+                    if cur_dec == 0:
+                        pct_delta_val = None
+                    else:
+                        pct_dec = ((inc_dec - cur_dec) * Decimal("100") / cur_dec).quantize(
+                            _QUANT_6, rounding=ROUND_HALF_UP
+                        )
+                        pct_delta_val = _dec_to_float(pct_dec)
+                field_diffs[field] = {
+                    "old": old_val,
+                    "new": new_val,
+                    "delta": delta_val,
+                    "pct_delta": pct_delta_val,
+                }
+            if field_diffs:
+                changed.append({"model": model, "fields": field_diffs})
+            else:
+                unchanged_count += 1
+
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged_count": unchanged_count,
+        "summary": {
+            "added_count": len(added),
+            "removed_count": len(removed),
+            "changed_count": len(changed),
+            "unchanged_count": unchanged_count,
+        },
+    }
