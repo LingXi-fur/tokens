@@ -8,7 +8,6 @@ requests.
 from __future__ import annotations
 
 import calendar
-import csv
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import io
@@ -17,7 +16,6 @@ import math
 import os
 import re
 import sys
-import tempfile
 
 from . import config, lang as lang_module
 
@@ -633,6 +631,7 @@ def save_budget(cfg, cache_dir=None):
     path = budget_config_path(cache_dir=cache_dir)
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
+    import tempfile
     fd, tmp_path = tempfile.mkstemp(prefix=".budget-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
@@ -2333,6 +2332,7 @@ def format_status_markdown(report, lang="en"):
 
 def format_status_csv(report):
     """Format a budget status dict as RFC 4180 CSV (UTF-8, CRLF, no BOM, formula-safe)."""
+    import csv
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
     suggestion = report.get("suggestion")

@@ -15,7 +15,6 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
-import csv
 from datetime import date, datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import io
@@ -25,7 +24,6 @@ import re
 import sys
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import config, lang as lang_module
 
@@ -681,6 +679,7 @@ def _resolve_tz(tz: Optional[Union[tzinfo, str]] = None) -> Tuple[tzinfo, str]:
         return config.TZ, config.timezone_name()
     if isinstance(tz, tzinfo):
         return tz, getattr(tz, "key", str(tz))
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
     try:
         resolved = ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
@@ -3782,6 +3781,7 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
 
 def format_csv(report: Dict[str, Any]) -> str:
     """Render RFC 4180 CSV with formula-injection protection on text cells."""
+    import csv
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
     if report.get("by") == "plan_roi":

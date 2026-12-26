@@ -38,18 +38,29 @@ import json
 import logging
 import math
 import os
-import platform
 import re
-import shutil
 import stat
-import subprocess
 import sys
-import tempfile
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from . import config, outcomes, sources as source_registry
+from . import config, sources as source_registry
+
+
+def __getattr__(name):
+    if name == "platform":
+        import platform as _mod
+    elif name == "shutil":
+        import shutil as _mod
+    elif name == "subprocess":
+        import subprocess as _mod
+    elif name == "outcomes":
+        from . import outcomes as _mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = _mod
+    return _mod
 
 LOGGER = logging.getLogger("tokens.alerts")
 
@@ -192,12 +203,14 @@ def absolute_threshold():
 
 
 def _rate_table():
-    return outcomes._reference_rates()
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
+    return outcomes_mod._reference_rates()
 
 
 def _record_cost(record, rates):
+    outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
     try:
-        parts, prices = outcomes._model_rates(record, rates)
+        parts, prices = outcomes_mod._model_rates(record, rates)
     except (TypeError, ValueError, KeyError, AttributeError):
         return Decimal(0)
     if parts is None or prices is None:
@@ -367,7 +380,8 @@ def _evaluate_with_stats(records, now, rates=None, absolute=None):
         session = record.get("session")
         if not session:
             continue
-        stamp = outcomes._epoch(record.get("ts"), reasons)
+        outcomes_mod = globals().get("outcomes") or __getattr__("outcomes")
+        stamp = outcomes_mod._epoch(record.get("ts"), reasons)
         if stamp is None or not math.isfinite(stamp):
             continue
         if stamp <= baseline_start or stamp > now_stamp:
@@ -469,7 +483,8 @@ def build_osascript(text, title="tokens"):
 
 def notify_macos(text, runner=None):
     """Display one macOS notification via ``osascript`` with safe escaping."""
-    run = runner or subprocess.run
+    subprocess_mod = globals().get("subprocess") or __getattr__("subprocess")
+    run = runner or subprocess_mod.run
     script = build_osascript(text)
     try:
         completed = run(
@@ -483,17 +498,19 @@ def notify_macos(text, runner=None):
             LOGGER.warning("osascript notification failed (rc=%s)",
                            getattr(completed, "returncode", None))
         return ok
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess_mod.SubprocessError):
         LOGGER.warning("osascript notification failed to launch")
         return False
 
 
 def notify_linux(text, title="tokens", runner=None):
     """Display one Linux notification via ``notify-send`` without a shell."""
-    if not shutil.which("notify-send"):
+    shutil_mod = globals().get("shutil") or __getattr__("shutil")
+    if not shutil_mod.which("notify-send"):
         LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
         return False
-    run = runner or subprocess.run
+    subprocess_mod = globals().get("subprocess") or __getattr__("subprocess")
+    run = runner or subprocess_mod.run
     safe_title = _sanitize_notification_text(title) or "tokens"
     safe_body = _sanitize_notification_text(text)
     try:
@@ -508,17 +525,20 @@ def notify_linux(text, title="tokens", runner=None):
             LOGGER.warning("notify-send notification failed (rc=%s)",
                            getattr(completed, "returncode", None))
         return ok
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess_mod.SubprocessError):
         LOGGER.warning("notify-send notification failed to launch")
         return False
 
 
 def default_notifier(text):
     """Notify via macOS Notification Center or Linux notify-send, else log."""
-    if platform.system() == "Darwin":
+    platform_mod = globals().get("platform") or __getattr__("platform")
+    if platform_mod.system() == "Darwin":
         return notify_macos(text)
-    if sys.platform.startswith("linux") and shutil.which("notify-send"):
-        return notify_linux(text)
+    if sys.platform.startswith("linux"):
+        shutil_mod = globals().get("shutil") or __getattr__("shutil")
+        if shutil_mod.which("notify-send"):
+            return notify_linux(text)
     LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
     return False
 
@@ -723,6 +743,7 @@ def save_state(state, path=None):
     tmp = None
     fd = None
     try:
+        import tempfile
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".alerts-", dir=str(path.parent))
         if hasattr(os, "fchmod"):
