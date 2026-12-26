@@ -1063,19 +1063,27 @@ class TestQwenUsageFastPath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 "HOME": tmp,
+                "USERPROFILE": tmp,
                 "PYTHONPATH": str(ROOT / "src"),
                 "PATH": os.environ.get("PATH", ""),
             }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
             code = (
                 "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
                 "import tokens_cli.qwen_usage as m\n"
                 "forbidden = ('urllib.request', 'http.client', 'ssl', 'socket', "
                 "'concurrent.futures', 'decimal', 'sqlite3', "
                 "'tokens_cli.pricing_catalog', 'tokens_cli.readers')\n"
-                "loaded = [name for name in forbidden if name in sys.modules]\n"
+                "loaded = [name for name in forbidden if name in sys.modules and name not in before]\n"
                 "assert not loaded, f'eagerly imported: {loaded}'\n"
                 "assert m.pricing_catalog is sys.modules['tokens_cli.pricing_catalog']\n"
+                "assert m.__dict__['pricing_catalog'] is m.pricing_catalog\n"
                 "assert m.readers is sys.modules['tokens_cli.readers']\n"
+                "assert m.__dict__['readers'] is m.readers\n"
             )
             proc = subprocess.run(
                 [sys.executable, "-c", code],

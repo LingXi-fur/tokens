@@ -37,16 +37,17 @@ _TOKEN_KEYS = ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
 _BILLING_TOKEN_KEYS = ("input", "output", "cacheRead", "cacheWrite")
 _FRAC_RE = re.compile(r"\.(\d+)")
 _MAX_PARENT_HOPS = 100_000
-_PREFILTER_MIN_LEN = 128
 
 
 def __getattr__(name: str):
     """Lazily load heavy sibling modules when accessed as module attributes."""
     if name == "pricing_catalog":
         from . import pricing_catalog as mod
+        globals()[name] = mod
         return mod
     if name == "readers":
         from . import readers as mod
+        globals()[name] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -433,11 +434,11 @@ def _normalize_model(model_id, provider=None) -> str | None:
     if not cleaned:
         return None
     if "/" in cleaned:
-        from . import pricing_catalog
+        pricing_catalog_mod = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
 
         prefix, sep, tail = cleaned.partition("/")
         lower_prefix = prefix.lower() + sep
-        if lower_prefix in pricing_catalog.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
+        if lower_prefix in pricing_catalog_mod.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
             return tail
         # Reuse pricing_catalog helper for exact canonical match.
         bare = pricing_catalog.first_party_bare_name(cleaned)
@@ -484,7 +485,7 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     """
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
-    from . import readers
+    readers = globals().get("readers") or __getattr__("readers")
 
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
@@ -503,17 +504,6 @@ def parse_state(path: str) -> tuple[list[dict], int]:
         for raw_line in fh:
             line = raw_line.strip()
             if not line:
-                continue
-            if (
-                len(line) >= _PREFILTER_MIN_LEN
-                and line[0] == "{"
-                and line[-1] == "}"
-                and '"usage"' not in line
-                and '"model_change"' not in line
-                and '"parentId"' not in line
-                and '"session"' not in line
-                and "\\u" not in line
-            ):
                 continue
             try:
                 entry = json.loads(line, parse_constant=_reject_json_constant)

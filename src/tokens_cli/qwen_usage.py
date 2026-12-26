@@ -44,9 +44,11 @@ def __getattr__(name: str):
     """Lazily load heavy sibling modules when accessed as module attributes."""
     if name == "pricing_catalog":
         from . import pricing_catalog as mod
+        globals()[name] = mod
         return mod
     if name == "readers":
         from . import readers as mod
+        globals()[name] = mod
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -503,11 +505,11 @@ def _normalize_model(model_id) -> str | None:
     if not cleaned:
         return None
     if "/" in cleaned:
-        from . import pricing_catalog
+        pricing_catalog_mod = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
 
         prefix, sep, tail = cleaned.partition("/")
         lower_prefix = prefix.lower() + sep
-        if lower_prefix in pricing_catalog.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
+        if lower_prefix in pricing_catalog_mod.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
             return tail
         bare = pricing_catalog.first_party_bare_name(cleaned)
         if bare:
@@ -528,7 +530,7 @@ def _parse_session_json_state(path: str) -> tuple[list[dict], int]:
     """Parse one Gemini-CLI-format Qwen ``session-*.json`` file."""
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
-    from . import readers
+    readers = globals().get("readers") or __getattr__("readers")
 
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
@@ -638,7 +640,7 @@ def _parse_usage_jsonl_state(path: str) -> tuple[list[dict], int]:
     """Parse one Qwen monthly ``token-usage-*.jsonl`` file."""
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
-    from . import readers
+    readers = globals().get("readers") or __getattr__("readers")
 
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:

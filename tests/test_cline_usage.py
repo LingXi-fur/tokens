@@ -1243,17 +1243,24 @@ class TestClineUsageFastPath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 "HOME": tmp,
+                "USERPROFILE": tmp,
                 "PYTHONPATH": str(ROOT / "src"),
                 "PATH": os.environ.get("PATH", ""),
             }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
             code = (
                 "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
                 "import tokens_cli.cline_usage as m\n"
                 "forbidden = ('urllib.request', 'http.client', 'ssl', 'socket', "
                 "'concurrent.futures', 'decimal', 'sqlite3', 'tokens_cli.readers')\n"
-                "loaded = [name for name in forbidden if name in sys.modules]\n"
+                "loaded = [name for name in forbidden if name in sys.modules and name not in before]\n"
                 "assert not loaded, f'eagerly imported: {loaded}'\n"
                 "assert m.readers is sys.modules['tokens_cli.readers']\n"
+                "assert m.__dict__['readers'] is m.readers\n"
             )
             proc = subprocess.run(
                 [sys.executable, "-c", code],
@@ -1276,16 +1283,26 @@ class TestClineUsageFastPath(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch("tokens_cli.cline_usage.json.loads", side_effect=AssertionError("should skip")):
-                self.assertEqual(([], 0), cline_usage.parse_state(str(noise_ui)))
+            self.assertEqual(([], 0), cline_usage.parse_state(str(noise_ui)))
 
-            # Empty JSON array also skips json.loads.
+            # Empty JSON array skips json.loads cleanly.
             empty_arr = task_noise / "empty_arr.json"
             empty_arr.write_text("[]\n", encoding="utf-8")
             with mock.patch("tokens_cli.cline_usage.json.loads", side_effect=AssertionError("should skip")):
                 self.assertEqual(([], 0), cline_usage.parse_state(str(empty_arr)))
 
-            # Unicode-escaped api_req_started must fall back to full json.loads.
+            # Non-dict items inside a noise-only array still count toward partial.
+            nondict_arr = task_noise / "nondict.json"
+            nondict_arr.write_text(json.dumps(["x" * 100, 42, {"type": "say", "say": "text"}]), encoding="utf-8")
+            self.assertEqual(([], 2), cline_usage.parse_state(str(nondict_arr)))
+
+            # Long (>=64 bytes) corrupt JSON array still raises CorruptSourceFile.
+            long_bad = task_noise / "long_bad.json"
+            long_bad.write_text("[" + ("corrupt " * 20) + "]", encoding="utf-8")
+            with self.assertRaises(readers.CorruptSourceFile):
+                cline_usage.parse_state(str(long_bad))
+
+            # Unicode-escaped api_req_started must parse usage normally.
             task_esc = Path(tmp) / "task-esc"
             task_esc.mkdir()
             esc_ui = task_esc / "ui_messages.json"

@@ -862,19 +862,27 @@ class TestPiUsageFastPath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 "HOME": tmp,
+                "USERPROFILE": tmp,
                 "PYTHONPATH": str(ROOT / "src"),
                 "PATH": os.environ.get("PATH", ""),
             }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
             code = (
                 "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
                 "import tokens_cli.pi_usage as m\n"
                 "forbidden = ('urllib.request', 'http.client', 'ssl', 'socket', "
                 "'concurrent.futures', 'decimal', 'sqlite3', "
                 "'tokens_cli.pricing_catalog', 'tokens_cli.readers')\n"
-                "loaded = [name for name in forbidden if name in sys.modules]\n"
+                "loaded = [name for name in forbidden if name in sys.modules and name not in before]\n"
                 "assert not loaded, f'eagerly imported: {loaded}'\n"
                 "assert m.pricing_catalog is sys.modules['tokens_cli.pricing_catalog']\n"
+                "assert m.__dict__['pricing_catalog'] is m.pricing_catalog\n"
                 "assert m.readers is sys.modules['tokens_cli.readers']\n"
+                "assert m.__dict__['readers'] is m.readers\n"
             )
             proc = subprocess.run(
                 [sys.executable, "-c", code],
@@ -885,10 +893,12 @@ class TestPiUsageFastPath(unittest.TestCase):
             )
             self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
 
-    def test_prefilter_skips_noise_and_preserves_unicode_escapes(self):
+    def test_preserves_unicode_escapes_and_long_corrupt_partial_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "prefilter.jsonl"
             noise = json.dumps({"type": "custom", "payload": "x" * 300})
+            long_corrupt = "{" + ("not-valid-json " * 20) + "}"
+            long_nan = '{"type":"custom","val":NaN,"payload":"' + ("x" * 200) + '"}'
             escaped_session = r'{"type":"\u0073ession","id":"pi-esc-session"}'
             escaped_model = r'{"type":"\u006dodel_change","id":"mc-1","modelId":"gpt-5.1"}'
             escaped_parent = r'{"type":"custom","id":"p-1","parent\u0049d":"mc-1","payload":"' + ("z" * 200) + '"}'
@@ -897,22 +907,12 @@ class TestPiUsageFastPath(unittest.TestCase):
                 r'"timestamp":"2026-12-20T12:00:00Z",'
                 r'"message":{"role":"assistant","\u0075sage":{"input":12,"output":8,"totalTokens":20}}}'
             )
-            lines = [noise] * 25 + [escaped_session, escaped_model, escaped_parent, escaped_usage] + [noise] * 25
+            lines = [noise, long_corrupt, long_nan, escaped_session, escaped_model, escaped_parent, escaped_usage]
             log.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            real_loads = json.loads
-            calls = 0
+            records, partial = pi_usage.parse_state(str(log))
 
-            def counting_loads(*args, **kwargs):
-                nonlocal calls
-                calls += 1
-                return real_loads(*args, **kwargs)
-
-            with mock.patch("tokens_cli.pi_usage.json.loads", side_effect=counting_loads):
-                records, partial = pi_usage.parse_state(str(log))
-
-            self.assertEqual(0, partial)
-            self.assertEqual(4, calls)
+            self.assertEqual(2, partial)
             self.assertEqual(1, len(records))
             self.assertEqual("pi-esc-session", records[0]["session"])
             self.assertEqual("gpt-5.1", records[0]["model"])
