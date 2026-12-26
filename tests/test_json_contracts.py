@@ -436,6 +436,88 @@ class LazyImportHygieneTests(unittest.TestCase):
                         f"{mod_name} eagerly imported heavy stdlib module(s): {loaded}",
                     )
 
+    def test_subcommand_modules_defer_extra_stdlib_imports(self):
+        import ast
+
+        per_module_forbidden = {
+            "tokens_cli.budget_cli": ("calendar",),
+            "tokens_cli.setup_cli": ("difflib",),
+            "tokens_cli.alerts": ("logging", "hashlib"),
+        }
+        # 1. OS-independent AST guard for top-level imports.
+        for mod_name, forbidden in per_module_forbidden.items():
+            short = mod_name.split(".")[-1]
+            src_path = SRC / "tokens_cli" / f"{short}.py"
+            tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+            top_imports = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_imports.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top_imports.add(node.module.split(".")[0])
+            leaked_ast = sorted(top_imports & set(forbidden))
+            self.assertEqual([], leaked_ast, f"{mod_name} has forbidden top-level import(s): {leaked_ast}")
+
+        # 2. Subprocess transitive guard diffed after config (Windows tzdata safe).
+        probe = (
+            "import importlib, json, sys\n"
+            "mod_name, pre_config = sys.argv[1], sys.argv[2] == '1'\n"
+            "if pre_config:\n"
+            "    importlib.import_module('tokens_cli.config')\n"
+            "before = set(sys.modules)\n"
+            "importlib.import_module(mod_name)\n"
+            "forbidden = sys.argv[3:]\n"
+            "print(json.dumps([m for m in forbidden if m in sys.modules and m not in before]))\n"
+        )
+        no_config_mods = {"tokens_cli.setup_cli"}
+        with tempfile.TemporaryDirectory(prefix="tokens-subcmd-hygiene-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": str(SRC),
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            for mod_name, forbidden in per_module_forbidden.items():
+                with self.subTest(module=mod_name):
+                    pre_config = "0" if mod_name in no_config_mods else "1"
+                    proc = subprocess.run(
+                        [sys.executable, "-c", probe, mod_name, pre_config, *forbidden],
+                        cwd=tmp,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+                    loaded = json.loads(proc.stdout)
+                    self.assertEqual(
+                        [],
+                        loaded,
+                        f"{mod_name} eagerly imported deferred stdlib module(s): {loaded}",
+                    )
+
+        # 3. PEP 562 compatibility: attribute access still resolves lazily.
+        import difflib
+        import hashlib
+        import logging
+        from tokens_cli import alerts, setup_cli
+
+        self.assertIs(setup_cli.difflib, difflib)
+        self.assertIs(alerts.logging, logging)
+        self.assertIs(alerts.hashlib, hashlib)
+        self.assertEqual(alerts.LOGGER.name, "tokens.alerts")
+
 
 if __name__ == "__main__":
     unittest.main()

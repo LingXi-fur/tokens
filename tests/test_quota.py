@@ -2426,3 +2426,18 @@ class QuotaFleetSummaryTests(unittest.TestCase):
         self.assertIn("总览：2 个健康", buf_zh2.getvalue())
         self.assertNotIn("最近重置：", buf_zh2.getvalue())
 
+    def test_median_exact_odd_even_boundaries(self):
+        from decimal import Decimal
+
+        self.assertIsNone(quota._median([]))
+        self.assertEqual(42, quota._median([42]))
+        self.assertIsInstance(quota._median([42]), int)
+        self.assertEqual(200, quota._median([400, 100, 200]))
+        self.assertIsInstance(quota._median([400, 100, 200]), int)
+        self.assertEqual(250.0, quota._median([400, 100, 200, 300]))
+        self.assertIsInstance(quota._median([400, 100, 200, 300]), float)
+        self.assertEqual(0.5, quota._median([0, 1]))
+        self.assertEqual(Decimal("1.65"), quota._median([Decimal("0.1"), Decimal("2.2"), Decimal("1.1"), Decimal("5.0")]))
+        self.assertIsInstance(quota._median([Decimal("1.1"), Decimal("2.2")]), Decimal)
+        self.assertEqual(2.5, quota._median([3.5, 1.5]))
+
