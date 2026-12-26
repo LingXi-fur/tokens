@@ -27,13 +27,20 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 ROOT = Path(__file__).resolve().parents[1]
 
+DEFAULT_COMMANDS: tuple[str, ...] = (
+    "version",
+    "help",
+    "budget_status_demo",
+    "watch_demo_once_oneline",
+)
 COMMAND_PRESETS: dict[str, tuple[str, ...]] = {
     "version": ("--version",),
     "help": ("--help",),
     "budget_status_demo": ("budget", "status", "--demo"),
     "watch_demo_once_oneline": ("watch", "--demo", "--once", "--oneline"),
+    "compare_help": ("compare", "--help"),
+    "setup_status_json": ("setup", "status", "--json"),
 }
-DEFAULT_COMMANDS: tuple[str, ...] = tuple(COMMAND_PRESETS.keys())
 
 _MIN_RUNS = 1
 _MAX_RUNS = 20
@@ -355,7 +362,10 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         action=_OnceAction,
-        help=f"Comma-separated preset subset ({','.join(COMMAND_PRESETS)}); default: all",
+        help=(
+            f"Comma-separated preset subset ({','.join(COMMAND_PRESETS)}); "
+            f"default: {','.join(DEFAULT_COMMANDS)}"
+        ),
     )
     parser.add_argument(
         "--runs",
@@ -392,16 +402,61 @@ def _build_parser() -> argparse.ArgumentParser:
         action=_OnceAction,
         help="Fail (exit 1) if any command peak_rss_mb exceeds MB",
     )
-    parser.add_argument(
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument(
         "--json",
         action=_OnceStoreTrueAction,
         help="Emit strict JSON summary without host paths or usernames",
+    )
+    output_group.add_argument(
+        "--markdown",
+        action=_OnceStoreTrueAction,
+        help="Emit compact Markdown table suitable for GitHub Step Summary",
     )
     return parser
 
 
 def _format_rss(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.3f}"
+
+
+def _format_budget_status(
+    name: str,
+    violations_by_cmd: dict[str, list[str]],
+    has_budget: bool,
+) -> str:
+    if not has_budget:
+        return "no budget"
+    failed = violations_by_cmd.get(name)
+    if failed:
+        return f"FAIL ({', '.join(failed)})"
+    return "PASS"
+
+
+def format_markdown_report(
+    results: list[dict[str, Any]],
+    violations: list[dict[str, Any]],
+    *,
+    has_budget: bool,
+) -> str:
+    """Render a compact GitHub Step Summary Markdown table without host paths."""
+    violations_by_cmd: dict[str, list[str]] = {}
+    for violation in violations:
+        violations_by_cmd.setdefault(violation["command"], []).append(
+            str(violation["metric"])
+        )
+    lines = [
+        "| Command | Median ms | Min–Max ms | Modules | Peak RSS MB | Budget Status |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for item in results:
+        status = _format_budget_status(item["name"], violations_by_cmd, has_budget)
+        lines.append(
+            f"| `{item['name']}` | {item['median_ms']:.3f} | "
+            f"{item['min_ms']:.3f}–{item['max_ms']:.3f} | "
+            f"{item['modules_count']} | {_format_rss(item['peak_rss_mb'])} | {status} |"
+        )
+    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -492,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
                 },
             }
             print(json.dumps(payload, indent=2, allow_nan=False))
+        elif args.markdown:
+            has_budget = any(
+                val is not None for val in (budget_ms, budget_modules, budget_rss_mb)
+            )
+            print(format_markdown_report(results, violations, has_budget=has_budget))
         else:
             for item in results:
                 print(
