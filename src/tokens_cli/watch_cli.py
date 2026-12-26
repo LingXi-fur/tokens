@@ -16,7 +16,10 @@ import math
 import os
 import re
 import shutil
+import stat
+import statistics
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -39,6 +42,10 @@ SPARKLINE_UNICODE = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 SPARKLINE_ASCII = "_.,-:=+*#"
 MAX_HOURLY_BUCKETS = 24
 MAX_DAILY_BUCKETS = 14
+ANOMALY_MIN_HISTORY_BUCKETS = 3
+ANOMALY_SPIKE_MULTIPLIER = 2.5
+ANOMALY_MIN_TOKENS = 50_000
+EXPORT_MARKDOWN_SUFFIXES = (".md", ".markdown")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 _DEMO_HOURLY_WEIGHTS = (
     0, 0, 0, 0, 0, 1, 3, 7, 11, 16, 12,
@@ -90,6 +97,8 @@ _STRINGS = {
         "budget": "Budget",
         "burn": "Burn",
         "est_eod": "Est EOD",
+        "spike_badge": "SPIKE {multiplier}x",
+        "anomaly_label": "Anomaly",
         "velocity": "Velocity",
         "efficiency": "Efficiency",
         "cache_label": "cache",
@@ -107,6 +116,8 @@ _STRINGS = {
         "alert_both_banner": "ALERT: spend {spent} >= {usd_limit} | tokens {used} >= {tok_limit}",
         "err_alert_usd": "error: --alert-usd must be a positive finite USD amount",
         "err_alert_tokens": "error: --alert-tokens must be a positive integer or shorthand (e.g. 500k, 1.5M)",
+        "err_export_path": "error: --export-snapshot requires a safe regular file path",
+        "err_export_write": "error: --export-snapshot failed to write snapshot file",
         "status": "Status",
         "hint": "Hint",
         "unavailable": "Data unavailable",
@@ -126,6 +137,8 @@ _STRINGS = {
         "budget": "预算",
         "burn": "燃烧率",
         "est_eod": "预计当日",
+        "spike_badge": "突增 {multiplier}x",
+        "anomaly_label": "异常",
         "velocity": "吞吐速率",
         "efficiency": "效率",
         "cache_label": "缓存",
@@ -143,6 +156,8 @@ _STRINGS = {
         "alert_both_banner": "告警：花费 {spent} >= {usd_limit} | 用量 {used} >= {tok_limit}",
         "err_alert_usd": "错误：--alert-usd 必须是有限正数美元金额",
         "err_alert_tokens": "错误：--alert-tokens 必须是正整数或简写（如 500k、1.5M）",
+        "err_export_path": "错误：--export-snapshot 需要安全的普通文件路径",
+        "err_export_write": "错误：--export-snapshot 写入快照文件失败",
         "status": "状态",
         "hint": "提示",
         "unavailable": "数据不可用",
@@ -586,6 +601,136 @@ def _compute_tokens_per_hour(snapshot):
     if not math.isfinite(rate):
         return None
     return round(rate, 2)
+
+
+def _bucket_item_number(item):
+    """Extract a finite non-negative non-bool float from a raw bucket or dict."""
+    if isinstance(item, dict):
+        for key in ("tokens", "value", "total", "count"):
+            if key in item:
+                return _non_negative_number(item.get(key))
+        return None
+    return _non_negative_number(item)
+
+
+def _extract_hourly_series_raw(snapshot):
+    """Return the first present hourly series list/tuple from snapshot, else None."""
+    if not _has_snapshot(snapshot):
+        return None
+    for key in ("hourly_tokens", "hourly", "activity_hourly"):
+        series = snapshot.get(key)
+        if isinstance(series, (list, tuple)) and series:
+            return series
+    return None
+
+
+def compute_burn_anomaly(
+    hourly_tokens,
+    rate_tokens_per_hr=None,
+    burn_usd_per_hr=None,
+) -> dict:
+    """Detect burn spikes against the median of >= 3 non-zero historical buckets.
+
+    Evaluates up to the latest 24 hourly buckets excluding the current active
+    bucket. Flags a spike when ``max(current_bucket, rate_tokens_per_hr)`` is at
+    least ``2.5x`` the median baseline and at least ``50_000`` tokens.
+    Safely stays quiet for bool/NaN/Inf/negative values and cold starts.
+    """
+    quiet = {
+        "is_spike": False,
+        "multiplier": None,
+        "baseline_tokens": None,
+        "current_tokens": None,
+    }
+    if not isinstance(hourly_tokens, (list, tuple)) or not hourly_tokens:
+        return quiet
+
+    sliced = (
+        hourly_tokens[-MAX_HOURLY_BUCKETS:]
+        if len(hourly_tokens) > MAX_HOURLY_BUCKETS
+        else hourly_tokens
+    )
+    vals = [_bucket_item_number(item) for item in sliced]
+    last_nz = None
+    for idx, val in enumerate(vals):
+        if val is not None and val > 0.0:
+            last_nz = idx
+    if last_nz is None:
+        return quiet
+
+    # Exclude the current active bucket; for full-day arrays with trailing zero
+    # future hours, treat the last non-zero bucket as active. If doing so leaves
+    # fewer than 3 historical non-zero buckets while a trailing zero exists, fall
+    # back to treating the trailing bucket as the newly started current hour.
+    history_vals = [
+        v for v in vals[:last_nz] if v is not None and v > 0.0
+    ]
+    current_bucket = vals[last_nz]
+    if (
+        len(history_vals) < ANOMALY_MIN_HISTORY_BUCKETS
+        and last_nz < len(vals) - 1
+    ):
+        alt_history = [
+            v for v in vals[:-1] if v is not None and v > 0.0
+        ]
+        if len(alt_history) >= ANOMALY_MIN_HISTORY_BUCKETS:
+            history_vals = alt_history
+            current_bucket = vals[-1] if vals[-1] is not None else 0.0
+
+    if len(history_vals) < ANOMALY_MIN_HISTORY_BUCKETS:
+        return quiet
+
+    try:
+        baseline = float(statistics.median(history_vals))
+    except (OverflowError, statistics.StatisticsError, ValueError):
+        return quiet
+    if not math.isfinite(baseline) or baseline <= 0.0:
+        return quiet
+
+    # Guard optional rate and USD burn inputs strictly (ignore invalid values).
+    rate_val = _non_negative_number(rate_tokens_per_hr)
+    _ = _non_negative_number(burn_usd_per_hr)
+
+    current = current_bucket if current_bucket is not None else 0.0
+    if rate_val is not None and rate_val > current:
+        current = rate_val
+    if not math.isfinite(current) or current < 0.0:
+        return quiet
+
+    try:
+        multiplier = current / baseline
+    except (OverflowError, ZeroDivisionError):
+        return quiet
+    if not math.isfinite(multiplier) or multiplier < 0.0:
+        return quiet
+
+    is_spike = (
+        multiplier >= ANOMALY_SPIKE_MULTIPLIER
+        and current >= ANOMALY_MIN_TOKENS
+    )
+    mult_rounded = round(multiplier, 2)
+    if (
+        not is_spike
+        and multiplier < ANOMALY_SPIKE_MULTIPLIER
+        and mult_rounded >= ANOMALY_SPIKE_MULTIPLIER
+    ):
+        mult_rounded = math.floor(multiplier * 100.0) / 100.0
+    return {
+        "is_spike": bool(is_spike),
+        "multiplier": mult_rounded,
+        "baseline_tokens": round(baseline, 2),
+        "current_tokens": round(current, 2),
+    }
+
+
+def _format_spike_badge(anomaly, strings: dict) -> str:
+    """Format restrained ``SPIKE 3.2x`` / ``突增 3.2x`` badge when spiking."""
+    if not isinstance(anomaly, dict) or not anomaly.get("is_spike"):
+        return ""
+    mult = _positive_number(anomaly.get("multiplier"))
+    if mult is None:
+        return ""
+    return strings["spike_badge"].format(multiplier=f"{mult:.1f}")
 
 
 def _extract_non_negative_field(snapshot, keys):
@@ -1349,6 +1494,427 @@ def _format_top_tool(snapshot) -> str:
     return label
 
 
+def _has_control_chars(text: str) -> bool:
+    """Return True if text contains C0/C1 control characters or bidi overrides."""
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or (0x7F <= code <= 0x9F) or ch in _BIDI_CONTROLS:
+            return True
+    return False
+
+
+def _is_system_symlink_dir(candidate: str, info) -> bool:
+    """Allow OS-standard root-owned top-level directory symlinks on macOS."""
+    if sys.platform != "darwin":
+        return False
+    return info.st_uid == 0 and candidate in ("/var", "/tmp", "/etc")
+
+
+def _split_path_parts(path_str: str):
+    """Split a path string into ``(root, [parts...])`` without resolving links."""
+    drive, rest = os.path.splitdrive(path_str)
+    is_abs = os.path.isabs(path_str)
+    if os.altsep:
+        rest = rest.replace(os.altsep, os.sep)
+    parts = [part for part in rest.split(os.sep) if part]
+    root = (drive + os.sep) if is_abs else ""
+    return root, parts
+
+
+def _has_unsafe_symlink_ancestor(path_str: str) -> bool:
+    """Return True if any non-system ancestor of ``path_str`` is a symlink or non-dir."""
+    parent = os.path.dirname(path_str)
+    if not parent:
+        parent = os.getcwd()
+    elif not os.path.isabs(parent):
+        parent = os.path.join(os.getcwd(), parent)
+    root, parts = _split_path_parts(parent)
+    if not root and not parts:
+        return True
+    cur = root if root else parts[0]
+    start_idx = 0 if root else 1
+    # Walk from root downward so ``link_dir/../real/file`` is caught before collapse.
+    for part in parts[start_idx:]:
+        if part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if part == "..":
+            continue
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            if not _is_system_symlink_dir(cur, info):
+                return True
+        elif not stat.S_ISDIR(info.st_mode):
+            return True
+    return False
+
+
+def validate_export_snapshot_path(raw_path) -> str:
+    """Validate a safe regular file target for ``--export-snapshot``.
+
+    Rejects empty/whitespace paths, control characters, directories, symlinks
+    (target or non-system ancestor directories), and non-regular existing files.
+    Raises ``ValueError("invalid_export_path")`` without exposing host paths.
+    """
+    if not isinstance(raw_path, str):
+        raise ValueError("invalid_export_path")
+    if not raw_path or not raw_path.strip():
+        raise ValueError("invalid_export_path")
+    if _has_control_chars(raw_path):
+        raise ValueError("invalid_export_path")
+    if raw_path.endswith(os.sep) or (os.altsep and raw_path.endswith(os.altsep)):
+        raise ValueError("invalid_export_path")
+
+    basename = os.path.basename(raw_path)
+    if basename in ("", ".", ".."):
+        raise ValueError("invalid_export_path")
+
+    abs_target = raw_path if os.path.isabs(raw_path) else os.path.join(os.getcwd(), raw_path)
+    if _has_unsafe_symlink_ancestor(abs_target):
+        raise ValueError("invalid_export_path")
+
+    try:
+        info = os.lstat(abs_target)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise ValueError("invalid_export_path") from exc
+
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
+            raise ValueError("invalid_export_path")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid_export_path")
+
+    return abs_target
+
+
+def _is_markdown_export_path(path_str: str) -> bool:
+    """Return True if path has a ``.md`` or ``.markdown`` suffix."""
+    return os.path.splitext(path_str)[1].lower() in EXPORT_MARKDOWN_SUFFIXES
+
+
+def _write_snapshot_atomic(target_path: str, content: str) -> None:
+    """Atomically write UTF-8 snapshot content with POSIX ``0600`` mode.
+
+    Re-checks ancestor symlinks and target ``lstat`` / ``O_NOFOLLOW`` before
+    replacing via ``os.replace()``. Raises ``ValueError("invalid_export_path")``
+    on unsafe targets or ``OSError`` on I/O failures.
+    """
+    if _has_unsafe_symlink_ancestor(target_path):
+        raise ValueError("invalid_export_path")
+
+    parent = os.path.dirname(target_path) or os.getcwd()
+    basename = os.path.basename(target_path)
+    if basename in ("", ".", ".."):
+        raise ValueError("invalid_export_path")
+
+    os.makedirs(parent, exist_ok=True)
+    if _has_unsafe_symlink_ancestor(target_path):
+        raise ValueError("invalid_export_path")
+
+    use_dir_fd = (
+        os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.replace in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+    )
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            dir_fd = os.open(parent, dir_flags)
+        except OSError as exc:
+            raise ValueError("invalid_export_path") from exc
+        tmp_name = None
+        fd = None
+        try:
+            try:
+                target_info = os.stat(basename, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                target_info = None
+            if target_info is not None and (
+                stat.S_ISLNK(target_info.st_mode)
+                or stat.S_ISDIR(target_info.st_mode)
+                or not stat.S_ISREG(target_info.st_mode)
+            ):
+                raise ValueError("invalid_export_path")
+
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            for _ in range(16):
+                cand = f".tokens-watch-{os.getpid()}-{os.urandom(6).hex()}.tmp"
+                try:
+                    fd = os.open(cand, open_flags, 0o600, dir_fd=dir_fd)
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd is None or tmp_name is None:
+                raise OSError("failed to allocate temp snapshot file")
+
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                fd = None
+                handle.write(content)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+
+            try:
+                final_info = os.stat(basename, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                final_info = None
+            if final_info is not None and (
+                stat.S_ISLNK(final_info.st_mode)
+                or stat.S_ISDIR(final_info.st_mode)
+                or not stat.S_ISREG(final_info.st_mode)
+            ):
+                raise ValueError("invalid_export_path")
+
+            os.replace(tmp_name, basename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_name = None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        return
+
+    # Non-POSIX fallback (e.g. Windows): lstat + mkstemp + os.replace.
+    try:
+        target_info = os.lstat(target_path)
+    except FileNotFoundError:
+        target_info = None
+    if target_info is not None and (
+        stat.S_ISLNK(target_info.st_mode)
+        or stat.S_ISDIR(target_info.st_mode)
+        or not stat.S_ISREG(target_info.st_mode)
+    ):
+        raise ValueError("invalid_export_path")
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".tokens-watch-", suffix=".tmp", dir=parent)
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = None
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        try:
+            final_info = os.lstat(target_path)
+        except FileNotFoundError:
+            final_info = None
+        if final_info is not None and (
+            stat.S_ISLNK(final_info.st_mode)
+            or stat.S_ISDIR(final_info.st_mode)
+            or not stat.S_ISREG(final_info.st_mode)
+        ):
+            raise ValueError("invalid_export_path")
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def build_snapshot_export_data(payload: dict) -> dict:
+    """Build a privacy-safe, strictly JSON-serializable export dict from payload."""
+    anomaly = payload.get("anomaly")
+    if not isinstance(anomaly, dict):
+        anomaly = compute_burn_anomaly(None, None, None)
+    export = {
+        "schema": 1,
+        "has_snapshot": bool(payload.get("has_snapshot")),
+        "demo": bool(payload.get("demo")),
+        "day": _sanitize_text(payload.get("day")) or None,
+        "timezone": _sanitize_text(payload.get("timezone")) or None,
+        "generated_at": _sanitize_text(payload.get("generated_at")) or None,
+        "tokens": payload.get("tokens"),
+        "cost_usd": payload.get("cost_usd"),
+        "token_rate_per_min": payload.get("token_rate_per_min"),
+        "tokens_per_hour": payload.get("tokens_per_hour"),
+        "cost_rate_usd_per_hour": payload.get("cost_rate_usd_per_hour"),
+        "unpriced_share": payload.get("unpriced_share"),
+        "cache_hit_rate": payload.get("cache_hit_rate"),
+        "effective_usd_per_1m": payload.get("effective_usd_per_1m"),
+        "top_source": _sanitize_text(payload.get("top_source")) or None,
+        "top_source_label": _sanitize_text(payload.get("top_source_label")) or None,
+        "top_share": payload.get("top_share"),
+        "budget": payload.get("budget"),
+        "burn_rate_usd_per_hour": payload.get("burn_rate_usd_per_hour"),
+        "est_eod_usd": payload.get("est_eod_usd"),
+        "efficiency": {
+            "cache_hit_rate": payload.get("cache_hit_rate"),
+            "effective_usd_per_1m": payload.get("effective_usd_per_1m"),
+        },
+        "anomaly": {
+            "is_spike": bool(anomaly.get("is_spike")),
+            "multiplier": _finite_number(anomaly.get("multiplier")),
+            "baseline_tokens": _non_negative_number(anomaly.get("baseline_tokens")),
+            "current_tokens": _non_negative_number(anomaly.get("current_tokens")),
+        },
+        "activity": payload.get("activity_sparkline"),
+        "activity_sparkline": payload.get("activity_sparkline"),
+        "alert_usd": payload.get("alert_usd"),
+        "alert_tokens": payload.get("alert_tokens"),
+        "alert_tokens_triggered": bool(payload.get("alert_tokens_triggered")),
+        "alert_reasons": list(payload.get("alert_reasons") or []),
+        "alert_triggered": bool(payload.get("alert_triggered")),
+    }
+    if not export["has_snapshot"]:
+        export["error"] = _sanitize_text(payload.get("error")) or None
+    return export
+
+
+def render_snapshot_markdown(payload: dict, *, lang: str = "en") -> str:
+    """Render a restrained bilingual privacy-safe Markdown status card."""
+    strings = _strings_for(lang, compact=False)
+    has_snap = bool(payload.get("has_snapshot"))
+    title_parts = [strings["title"]]
+    if has_snap and payload.get("day"):
+        day_text = _sanitize_text(payload.get("day"))
+        if day_text:
+            title_parts.append(day_text)
+    if payload.get("demo"):
+        title_parts.append(strings["demo_banner"])
+
+    lines = [f"# {' | '.join(title_parts)}", ""]
+
+    if not has_snap:
+        err = _sanitize_text(payload.get("error"))
+        status_val = strings["unavailable"]
+        if err:
+            status_val = f"{status_val} ({err})"
+        lines.append(f"- **{strings['status']}**: {status_val}")
+        lines.append(f"- **{strings['hint']}**: {strings['serve_hint']}")
+        return "\n".join(lines) + "\n"
+
+    if payload.get("alert_triggered"):
+        reasons = payload.get("alert_reasons") or []
+        alert_state = {
+            "usd_triggered": "usd" in reasons,
+            "tokens_triggered": "tokens" in reasons,
+            "spent_usd": payload.get("cost_usd"),
+            "limit_usd": payload.get("alert_usd"),
+            "tokens": payload.get("tokens"),
+            "limit_tokens": payload.get("alert_tokens"),
+        }
+        banner = _format_alert_banner(alert_state, strings)
+        if banner:
+            lines.append(f"> {banner}")
+            lines.append("")
+
+    reported_text = _format_reported_at(payload)
+    lines.append(f"- **{strings['reported_at']}**: {reported_text}")
+    lines.append(f"- **{strings['today_tokens']}**: {_format_tokens(payload.get('tokens'))}")
+    lines.append(f"- **{strings['est_cost']}**: {_format_cost(payload.get('cost_usd'))}")
+
+    burn_text = _format_burn_line(
+        payload.get("burn_rate_usd_per_hour"),
+        payload.get("est_eod_usd"),
+        strings,
+        compact=False,
+    )
+    if burn_text:
+        lines.append(f"- **{strings['burn']}**: {burn_text}")
+
+    anomaly = payload.get("anomaly")
+    spike_badge = _format_spike_badge(anomaly, strings)
+    if spike_badge:
+        lines.append(f"- **{strings['anomaly_label']}**: {spike_badge}")
+
+    velocity_text = _format_tokens_per_hour(payload.get("tokens_per_hour"), lang=lang)
+    if velocity_text:
+        lines.append(f"- **{strings['velocity']}**: {velocity_text}")
+
+    eff_text = _format_efficiency_line(
+        payload.get("cache_hit_rate"),
+        payload.get("effective_usd_per_1m"),
+        strings,
+        compact=False,
+    )
+    if eff_text:
+        lines.append(f"- **{strings['efficiency']}**: {eff_text}")
+
+    top_text = _format_top_tool(payload)
+    if top_text and top_text != DASH:
+        lines.append(f"- **{strings['top_tool']}**: {top_text}")
+
+    budget_line = _format_budget_line(payload.get("budget"), strings, compact=False, show_bar=True)
+    if budget_line:
+        lines.append(f"- **{strings['budget']}**: {budget_line}")
+
+    activity = payload.get("activity_sparkline")
+    if isinstance(activity, dict):
+        act_text = _format_activity_line(
+            activity,
+            strings,
+            avail_width=36,
+            unicode_ok=True,
+        )
+        if act_text:
+            lines.append(f"- **{strings['activity']}**: {act_text}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _export_snapshot_file(target_path: str, payload: dict, *, lang: str = "en") -> None:
+    """Serialize ``payload`` as Markdown or strict JSON and write atomically."""
+    if _is_markdown_export_path(target_path):
+        content = render_snapshot_markdown(payload, lang=lang)
+    else:
+        export_data = build_snapshot_export_data(payload)
+        content = json.dumps(
+            export_data,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=2,
+        ) + "\n"
+    _write_snapshot_atomic(target_path, content)
+
+
 def build_payload(
     current,
     previous=None,
@@ -1371,6 +1937,11 @@ def build_payload(
         activity_sparkline = _extract_activity_sparkline(
             current, no_sparkline=no_sparkline
         )
+        anomaly = compute_burn_anomaly(
+            _extract_hourly_series_raw(current),
+            tokens_per_hour,
+            burn_rate,
+        )
         resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
         raw_tokens = current.get("tokens")
         if not isinstance(raw_tokens, bool) and isinstance(raw_tokens, int) and raw_tokens >= 0:
@@ -1384,6 +1955,7 @@ def build_payload(
         cache_hit_rate = None
         effective_usd_per_1m = None
         activity_sparkline = None
+        anomaly = compute_burn_anomaly(None, None, None)
         resolved_budget = None
         tokens_val = None
 
@@ -1408,6 +1980,7 @@ def build_payload(
         "budget": resolved_budget,
         "burn_rate_usd_per_hour": burn_rate,
         "est_eod_usd": est_eod,
+        "anomaly": anomaly,
         "activity_sparkline": activity_sparkline,
         "alert_usd": alert_state["limit_usd"],
         "alert_tokens": alert_state["limit_tokens"],
@@ -1517,10 +2090,22 @@ def render_frame(
 
         burn_rate, est_eod = _compute_burn_rate(current)
         burn_text = _format_burn_line(burn_rate, est_eod, strings, compact=is_compact)
-        if burn_text:
-            rows.append((strings["burn"], burn_text))
-
         tokens_per_hour = _compute_tokens_per_hour(current)
+        anomaly = compute_burn_anomaly(
+            _extract_hourly_series_raw(current),
+            tokens_per_hour,
+            burn_rate,
+        )
+        spike_badge = _format_spike_badge(anomaly, strings)
+        if burn_text and spike_badge:
+            sep = " | " if is_compact else " \u00b7 "
+            combined_burn = f"{burn_text}{sep}{spike_badge}"
+            rows.append((strings["burn"], combined_burn))
+        elif burn_text:
+            rows.append((strings["burn"], burn_text))
+        elif spike_badge:
+            rows.append((strings["burn"], spike_badge))
+
         velocity_text = _format_tokens_per_hour(tokens_per_hour, lang=lang)
         if velocity_text:
             rows.append((strings["velocity"], velocity_text))
@@ -1557,6 +2142,17 @@ def render_frame(
             if not activity_text:
                 continue
             value = activity_text
+        if (
+            is_compact
+            and _has_snapshot(current)
+            and label == strings["burn"]
+            and burn_text
+            and spike_badge
+            and _display_width(value) > avail_val_width
+        ):
+            lines.append(_truncate_line(f"{_pad_right(label, label_width)}: {burn_text}", cols))
+            lines.append(_truncate_line(f"{' ' * (label_width + 2)}{spike_badge}", cols))
+            continue
         if label:
             row_text = f"{_pad_right(label, label_width)}: {value}"
         else:
@@ -1746,6 +2342,7 @@ def _run_live_tty(
     bell: bool = False,
     compact: bool = False,
     no_sparkline: bool = False,
+    export_snapshot=None,
 ) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
@@ -1814,6 +2411,24 @@ def _run_live_tty(
                 no_sparkline=no_sparkline,
                 unicode_ok=unicode_ok,
             )
+            if export_snapshot is not None:
+                payload = build_payload(
+                    current,
+                    previous if ok else None,
+                    budget_cfg=budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                    alert_tokens=alert_tokens,
+                    no_sparkline=no_sparkline,
+                )
+                try:
+                    _export_snapshot_file(export_snapshot, payload, lang=lang)
+                except ValueError:
+                    _safe_write(sys.stderr, strings["err_export_path"] + "\n")
+                    return 2
+                except OSError:
+                    _safe_write(sys.stderr, strings["err_export_write"] + "\n")
+                    return 1
             previous = current if ok else None
             footer = _truncate_line(strings["quit_hint"], cols)
             _safe_write(stdout, bell_prefix + _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
@@ -1935,6 +2550,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Hide the activity sparkline and peak indicator.",
     )
     parser.add_argument(
+        "--export-snapshot",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Atomically write a privacy-safe JSON or Markdown (.md/.markdown) snapshot.",
+    )
+    parser.add_argument(
         "--lang",
         choices=("en", "zh"),
         default="en",
@@ -2012,6 +2634,15 @@ def run_cli(raw_argv=None) -> int:
             _safe_write(sys.stderr, _STRINGS[err_lang]["err_alert_tokens"] + "\n")
             return 2
 
+    export_snapshot = None
+    if args.export_snapshot is not None:
+        try:
+            export_snapshot = validate_export_snapshot_path(args.export_snapshot)
+        except ValueError:
+            err_lang = args.lang if args.lang in _STRINGS else lang_hint
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_path"] + "\n")
+            return 2
+
     interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
     if args.json or args.once or not interactive:
         current, ok = _poll_snapshot(
@@ -2024,7 +2655,8 @@ def run_cli(raw_argv=None) -> int:
         if not args.demo and not args.no_budget:
             budget_cfg = _load_readonly_budget_config()
 
-        if args.json:
+        payload = None
+        if args.json or export_snapshot is not None:
             payload = build_payload(
                 current,
                 None,
@@ -2034,6 +2666,20 @@ def run_cli(raw_argv=None) -> int:
                 alert_tokens=alert_tokens,
                 no_sparkline=args.no_sparkline,
             )
+
+        if export_snapshot is not None:
+            try:
+                _export_snapshot_file(export_snapshot, payload, lang=args.lang)
+            except ValueError:
+                err_lang = args.lang if args.lang in _STRINGS else lang_hint
+                _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_path"] + "\n")
+                return 2
+            except OSError:
+                err_lang = args.lang if args.lang in _STRINGS else lang_hint
+                _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_write"] + "\n")
+                return 1
+
+        if args.json:
             _safe_write(
                 sys.stdout,
                 json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
@@ -2076,6 +2722,7 @@ def run_cli(raw_argv=None) -> int:
         bell=args.bell,
         compact=args.compact,
         no_sparkline=args.no_sparkline,
+        export_snapshot=export_snapshot,
     )
 
 

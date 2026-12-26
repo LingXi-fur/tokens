@@ -8,7 +8,9 @@ import io
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import unittest
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
@@ -1673,6 +1675,407 @@ class WatchCliTests(unittest.TestCase):
         self.assertFalse(err_data["alert_tokens_triggered"])
         self.assertEqual(err_data["alert_reasons"], [])
         self.assertFalse(err_data["alert_triggered"])
+        self.assertEqual(
+            err_data["anomaly"],
+            {
+                "is_spike": False,
+                "multiplier": None,
+                "baseline_tokens": None,
+                "current_tokens": None,
+            },
+        )
+
+    def test_compute_burn_anomaly_detection_and_noise_floor(self) -> None:
+        quiet = {
+            "is_spike": False,
+            "multiplier": None,
+            "baseline_tokens": None,
+            "current_tokens": None,
+        }
+        # Cold start & insufficient non-zero historical buckets
+        for series in (
+            None,
+            [],
+            [0] * 24,
+            [100_000],
+            [10_000, 100_000],
+            [10_000, 10_000, 100_000],
+            [0] * 21 + [10_000, 10_000, 100_000],
+        ):
+            with self.subTest(cold_series=series):
+                self.assertEqual(
+                    watch_cli.compute_burn_anomaly(series, None, None), quiet
+                )
+
+        # Below noise floor (< 50,000) even with 40x multiplier
+        below_floor = watch_cli.compute_burn_anomaly(
+            [1_000, 1_000, 1_000, 40_000], None, None
+        )
+        self.assertFalse(below_floor["is_spike"])
+        self.assertEqual(below_floor["multiplier"], 40.0)
+        self.assertEqual(below_floor["baseline_tokens"], 1_000.0)
+        self.assertEqual(below_floor["current_tokens"], 40_000.0)
+
+        # Below multiplier threshold (< 2.5x) even above 50,000 tokens
+        below_mult = watch_cli.compute_burn_anomaly(
+            [40_000, 40_000, 40_000, 99_999], None, None
+        )
+        self.assertFalse(below_mult["is_spike"])
+        self.assertLess(below_mult["multiplier"], 2.5)
+
+        # Exact threshold boundary: >= 2.5x AND >= 50,000
+        exact = watch_cli.compute_burn_anomaly(
+            [20_000, 20_000, 20_000, 50_000], None, None
+        )
+        self.assertTrue(exact["is_spike"])
+        self.assertEqual(exact["multiplier"], 2.5)
+        self.assertEqual(exact["baseline_tokens"], 20_000.0)
+        self.assertEqual(exact["current_tokens"], 50_000.0)
+
+        # Full-day 24h array with trailing future zeros (demo-like shape)
+        day_series = [0] * 5 + [10_000, 12_000, 11_000, 80_000] + [0] * 15
+        day_spike = watch_cli.compute_burn_anomaly(day_series, 15_000, 0.5)
+        self.assertTrue(day_spike["is_spike"])
+        self.assertEqual(day_spike["baseline_tokens"], 11_000.0)
+        self.assertEqual(day_spike["current_tokens"], 80_000.0)
+        self.assertAlmostEqual(day_spike["multiplier"], 7.27, places=2)
+
+        # Spike triggered by hourly rate when trailing bucket is 0
+        rate_spike = watch_cli.compute_burn_anomaly(
+            [10_000, 10_000, 10_000, 0], 64_000, 1.2
+        )
+        self.assertTrue(rate_spike["is_spike"])
+        self.assertEqual(rate_spike["multiplier"], 6.4)
+        self.assertEqual(rate_spike["current_tokens"], 64_000.0)
+
+        # Dict bucket entries supported
+        dict_series = [
+            {"hour": 6, "tokens": 20_000},
+            {"hour": 7, "tokens": 20_000},
+            {"hour": 8, "tokens": 20_000},
+            {"hour": 9, "tokens": 64_000},
+        ]
+        dict_spike = watch_cli.compute_burn_anomaly(dict_series, None, None)
+        self.assertTrue(dict_spike["is_spike"])
+        self.assertEqual(dict_spike["multiplier"], 3.2)
+
+        # Malformed values (bool, NaN, Inf, negative, string, overflow) stay safe
+        bad_series = [
+            True,
+            False,
+            -50_000,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "bad",
+            None,
+            10_000,
+            10_000,
+            10_000,
+            10_000,
+        ]
+        for bad_rate, bad_usd in (
+            (True, False),
+            (float("nan"), float("nan")),
+            (float("inf"), float("-inf")),
+            (-999_999, -5.0),
+            ("bad", None),
+        ):
+            with self.subTest(bad_rate=bad_rate, bad_usd=bad_usd):
+                res = watch_cli.compute_burn_anomaly(bad_series, bad_rate, bad_usd)
+                self.assertFalse(res["is_spike"])
+                json.dumps(res, allow_nan=False)
+
+        overflow_res = watch_cli.compute_burn_anomaly(
+            [1e308, 1e308, 1e308, 1e308, 1e308], 1e308, 1e308
+        )
+        self.assertFalse(overflow_res["is_spike"])
+        json.dumps(overflow_res, allow_nan=False)
+
+    def test_anomaly_hud_bilingual_compact_cp1252_and_payload(self) -> None:
+        # Baseline median = 20,000, current active bucket = 64,000 -> 3.2x spike
+        hourly = [0] * 6 + [20_000, 20_000, 20_000, 64_000] + [0] * 14
+        snap = _make_snapshot(
+            day="2026-12-26",
+            generated_at="2026-12-26T10:00:00+00:00",
+            tokens=124_000,
+            cost_usd=1.62,
+            hourly_tokens=hourly,
+        )
+        payload = watch_cli.build_payload(snap)
+        self.assertTrue(payload["anomaly"]["is_spike"])
+        self.assertEqual(payload["anomaly"]["multiplier"], 3.2)
+        self.assertEqual(payload["anomaly"]["baseline_tokens"], 20_000.0)
+        self.assertEqual(payload["anomaly"]["current_tokens"], 64_000.0)
+        json.dumps(payload, allow_nan=False)
+
+        frame_en = watch_cli.render_frame(snap, None, width=80, lang="en")
+        frame_en_ascii = watch_cli.render_frame(
+            snap, None, width=80, lang="en", unicode_ok=False
+        )
+        frame_zh = watch_cli.render_frame(snap, None, width=80, lang="zh")
+        self.assertIn("SPIKE 3.2x", frame_en)
+        self.assertIn("突增 3.2x", frame_zh)
+        burn_line_en = next(l for l in frame_en.splitlines() if l.startswith("Burn"))
+        burn_line_en.encode("cp1252")
+        frame_en_ascii.encode("cp1252")
+        self._assert_no_control_chars(frame_en)
+        self._assert_no_control_chars(frame_zh)
+
+        # Compact narrow pane with large dollar amounts wraps without truncating spike
+        big_snap = _make_snapshot(
+            day="2026-12-26",
+            generated_at="2026-12-26T10:00:00+00:00",
+            tokens=124_000,
+            cost_usd=123.40,
+            hourly_tokens=hourly,
+        )
+        for width in (56, 40):
+            comp_en = watch_cli.render_frame(
+                big_snap, None, width=width, lang="en", compact=True
+            )
+            comp_zh = watch_cli.render_frame(
+                big_snap, None, width=width, lang="zh", compact=True
+            )
+            self.assertIn("SPIKE 3.2x", comp_en)
+            self.assertIn("突增 3.2x", comp_zh)
+            comp_en.encode("ascii")
+            comp_en.encode("cp1252")
+            for line in comp_en.splitlines():
+                self.assertLessEqual(watch_cli._display_width(line), width)
+            for line in comp_zh.splitlines():
+                self.assertLessEqual(watch_cli._display_width(line), width)
+
+        # Spike remains visible even when cost_usd is missing (None)
+        no_cost_snap = _make_snapshot(cost_usd=None, hourly_tokens=hourly)
+        self.assertIn("SPIKE 3.2x", watch_cli.render_frame(no_cost_snap, None, lang="en"))
+        self.assertIn("突增 3.2x", watch_cli.render_frame(no_cost_snap, None, lang="zh"))
+
+        # Demo mode stays calm (no false spike banner)
+        code_d, out_d, _ = _invoke_watch_non_tty(["--demo", "--once", "--lang", "en"])
+        self.assertEqual(code_d, 0)
+        self.assertNotIn("SPIKE", out_d)
+        code_dj, out_dj, _ = _invoke_watch_non_tty(["--demo", "--once", "--json"])
+        self.assertEqual(code_dj, 0)
+        demo_payload = json.loads(out_dj)
+        self.assertFalse(demo_payload["anomaly"]["is_spike"])
+
+    def test_export_snapshot_validation_rejects_unsafe_paths_exit_two(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="watch-export-val-") as tmp:
+            real_dir = os.path.join(tmp, "real_dir")
+            os.makedirs(real_dir)
+            real_file = os.path.join(real_dir, "target.json")
+            with open(real_file, "w", encoding="utf-8") as handle:
+                handle.write("original")
+
+            link_file = os.path.join(tmp, "link.json")
+            dangling_link = os.path.join(tmp, "dangling.json")
+            link_dir = os.path.join(tmp, "link_dir")
+            os.symlink(real_file, link_file)
+            os.symlink(os.path.join(tmp, "missing.json"), dangling_link)
+            os.symlink(real_dir, link_dir)
+
+            bad_paths = [
+                "",
+                "   ",
+                "bad\x00.json",
+                "bad\n.json",
+                "bad\r.json",
+                "bad\x1b[31m.json",
+                "bad\u202e.json",
+                tmp + os.sep,
+                real_dir,
+                link_file,
+                dangling_link,
+                os.path.join(link_dir, "out.json"),
+                os.path.join(link_dir, "..", "real_dir", "out.json"),
+            ]
+            for bad in bad_paths:
+                for lang in ("en", "zh"):
+                    with self.subTest(bad=bad, lang=lang):
+                        code, stdout, stderr = _invoke_watch_non_tty(
+                            ["--demo", "--once", "--export-snapshot", bad, "--lang", lang]
+                        )
+                        self.assertEqual(
+                            code, 2, f"bad={bad!r} stdout={stdout!r} stderr={stderr!r}"
+                        )
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(len(stderr.strip().splitlines()), 1)
+                        self.assertIn("--export-snapshot", stderr)
+                        self.assertNotIn(tmp, stderr)
+                        self.assertNotIn("real_dir", stderr)
+                        if lang == "zh":
+                            self.assertIsNotNone(_CJK_RE.search(stderr))
+                        else:
+                            self.assertIsNone(_CJK_RE.search(stderr))
+
+            # Target file must remain completely untouched
+            with open(real_file, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "original")
+
+    def test_export_snapshot_json_markdown_atomic_perms_and_privacy(self) -> None:
+        hourly = [0] * 6 + [20_000, 20_000, 20_000, 64_000] + [0] * 14
+        secret_snap = _make_snapshot(
+            day="2026-12-26",
+            generated_at="2026-12-26T10:00:00+00:00",
+            tokens=124_000,
+            cost_usd=1.62,
+            unpriced_share=0.0,
+            cache_hit_rate=0.842,
+            hourly_tokens=hourly,
+            path="/Users/alice/secret/log.jsonl",
+            cwd="/Users/alice/private-repo",
+            username="alice",
+            session_id="sess-secret-123",
+            prompt="top secret prompt body",
+        )
+        raw_cfg = {
+            "monthly_usd": 100.0,
+            "daily_usd": 10.0,
+            "warn_percent": 80.0,
+            "path": "/Users/alice/.cache/budget-v1.json",
+        }
+        with tempfile.TemporaryDirectory(prefix="watch-export-ok-") as tmp:
+            json_path = os.path.join(tmp, "nested", "status.json")
+            txt_path = os.path.join(tmp, "status.out")
+            md_en_path = os.path.join(tmp, "card_en.md")
+            md_zh_path = os.path.join(tmp, "card_zh.MARKDOWN")
+
+            with _patch_fetch_line(mock.Mock(return_value=(secret_snap, None))), \
+                    mock.patch.object(budget_cli, "load_budget", return_value=raw_cfg):
+                for out_path, lang in (
+                    (json_path, "en"),
+                    (txt_path, "en"),
+                    (md_en_path, "en"),
+                    (md_zh_path, "zh"),
+                ):
+                    code, _, err = _invoke_watch_non_tty(
+                        [
+                            "--once",
+                            "--alert-usd", "1.00",
+                            "--export-snapshot", out_path,
+                            "--lang", lang,
+                        ]
+                    )
+                    self.assertEqual(code, 0, f"path={out_path} err={err!r}")
+
+            # Verify POSIX 0600 permissions and no leftover temp files
+            if os.name == "posix":
+                for p in (json_path, txt_path, md_en_path, md_zh_path):
+                    mode = stat.S_IMODE(os.lstat(p).st_mode)
+                    self.assertEqual(mode, 0o600, f"{p}: expected 0600, got {oct(mode)}")
+            for root, _dirs, files in os.walk(tmp):
+                self.assertFalse(
+                    any(name.endswith(".tmp") for name in files),
+                    f"Leftover temp file in {root}: {files}",
+                )
+
+            # Verify strict JSON contents and zero privacy leakage
+            for p in (json_path, txt_path):
+                with open(p, "r", encoding="utf-8") as handle:
+                    raw_text = handle.read()
+                self.assertIsNone(_NAN_INF_RE.search(raw_text))
+                for forbidden in (
+                    "/Users/alice",
+                    "private-repo",
+                    "sess-secret-123",
+                    "top secret prompt body",
+                    "budget-v1.json",
+                    tmp,
+                ):
+                    self.assertNotIn(forbidden, raw_text)
+                data = json.loads(raw_text)
+                json.dumps(data, allow_nan=False)
+                self.assertEqual(data["schema"], 1)
+                self.assertTrue(data["anomaly"]["is_spike"])
+                self.assertEqual(data["anomaly"]["multiplier"], 3.2)
+                self.assertEqual(data["budget"]["status"], "ok")
+                self.assertEqual(data["efficiency"]["cache_hit_rate"], 0.842)
+                self.assertIsNotNone(data["activity"])
+                self.assertTrue(data["alert_triggered"])
+
+            # Verify bilingual Markdown status cards
+            with open(md_en_path, "r", encoding="utf-8") as handle:
+                md_en = handle.read()
+            with open(md_zh_path, "r", encoding="utf-8") as handle:
+                md_zh = handle.read()
+            self.assertIn("# tokens watch", md_en)
+            self.assertIn("SPIKE 3.2x", md_en)
+            self.assertIn("ALERT: spend", md_en)
+            self.assertIn("cache 84.2%", md_en)
+            self.assertIn("突增 3.2x", md_zh)
+            self.assertIn("告警：花费", md_zh)
+            self.assertIn("缓存 84.2%", md_zh)
+            for forbidden in ("/Users/alice", "sess-secret-123", "top secret prompt body", tmp):
+                self.assertNotIn(forbidden, md_en)
+                self.assertNotIn(forbidden, md_zh)
+
+            # Unavailable snapshot updates file cleanly and returns exit 1
+            unavail_path = os.path.join(tmp, "unavail.json")
+            with _patch_fetch_line(mock.Mock(return_value=(None, "unavailable"))), \
+                    mock.patch.object(budget_cli, "load_budget", return_value=None):
+                u_code, _, _ = _invoke_watch_non_tty(
+                    ["--once", "--export-snapshot", unavail_path]
+                )
+            self.assertEqual(u_code, 1)
+            with open(unavail_path, "r", encoding="utf-8") as handle:
+                u_data = json.loads(handle.read())
+            self.assertFalse(u_data["has_snapshot"])
+            self.assertFalse(u_data["anomaly"]["is_spike"])
+
+    def test_export_snapshot_live_tty_updates_and_blocks_symlink_swap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="watch-export-tty-") as tmp:
+            out_path = os.path.join(tmp, "live.json")
+            snaps = [
+                (_make_snapshot(tokens=10_000, cost_usd=0.50), True),
+                (_make_snapshot(tokens=25_000, cost_usd=1.25), True),
+            ]
+            poll_iter = iter(snaps)
+            quit_answers = iter([False, True])
+            stdout_buf = _NonTtyStringIO()
+            stdin_buf = _NonTtyStringIO()
+            with mock.patch.object(sys, "stdout", stdout_buf), \
+                    mock.patch.object(sys, "stdin", stdin_buf), \
+                    mock.patch.object(watch_cli, "_poll_snapshot", side_effect=lambda *a, **k: next(poll_iter)), \
+                    mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                    mock.patch.object(watch_cli, "_wait_or_quit_posix", side_effect=lambda *a, **k: next(quit_answers)), \
+                    mock.patch.object(watch_cli, "_wait_or_quit_windows", side_effect=lambda *a, **k: next(quit_answers)):
+                code = watch_cli._run_live_tty(
+                    port=8765,
+                    interval=1.0,
+                    lang="en",
+                    demo=False,
+                    export_snapshot=out_path,
+                )
+            self.assertEqual(code, 0)
+            with open(out_path, "r", encoding="utf-8") as handle:
+                data = json.loads(handle.read())
+            self.assertEqual(data["tokens"], 25_000)
+            self.assertEqual(data["cost_usd"], 1.25)
+
+            # Swap target to symlink mid-run -> aborts with exit 2 and single-line error
+            os.unlink(out_path)
+            decoy = os.path.join(tmp, "decoy.json")
+            with open(decoy, "w", encoding="utf-8") as handle:
+                handle.write("untouched")
+            os.symlink(decoy, out_path)
+            stderr_buf = _NonTtyStringIO()
+            with mock.patch.object(sys, "stdout", _NonTtyStringIO()), \
+                    mock.patch.object(sys, "stdin", _NonTtyStringIO()), \
+                    mock.patch.object(sys, "stderr", stderr_buf), \
+                    mock.patch.object(watch_cli, "_poll_snapshot", return_value=(snaps[0][0], True)), \
+                    mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None):
+                swap_code = watch_cli._run_live_tty(
+                    port=8765,
+                    interval=1.0,
+                    lang="en",
+                    demo=False,
+                    export_snapshot=out_path,
+                )
+            self.assertEqual(swap_code, 2)
+            self.assertNotIn(tmp, stderr_buf.getvalue())
+            with open(decoy, "r", encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "untouched")
 
 
 if __name__ == "__main__":
