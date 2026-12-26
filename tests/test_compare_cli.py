@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -2500,6 +2501,403 @@ class ComparePlanRoiTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("订阅制 vs API 回本 ROI", proc.stdout)
             self.assertIn("内置参考套餐价", proc.stdout)
+
+
+class CompareTeamSeatsTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    @staticmethod
+    def _rec_with_usd(usd_str: str, day: str = "2026-12-23", source: str = "claude"):
+        rate = Decimal("1.40")
+        tokens = int((Decimal(usd_str) * Decimal(1_000_000)) / rate)
+        assert Decimal(tokens) * rate / Decimal(1_000_000) == Decimal(usd_str), (usd_str, tokens)
+        return _make_record(ts=f"{day}T10:00:00Z", model="glm-5.4", source=source, inp=tokens)
+
+    def test_seats_one_is_byte_compatible_with_default_plan_roi(self):
+        for fmt in ("table", "json", "markdown", "csv"):
+            with self.subTest(fmt=fmt):
+                rc_def, out_def, err_def = _run_cli(
+                    ["compare", "--plan-roi", "--demo", "--format", fmt],
+                    today=self.today,
+                )
+                rc_one, out_one, err_one = _run_cli(
+                    ["compare", "--plan-roi", "--demo", "--seats", "1", "--format", fmt],
+                    today=self.today,
+                )
+                self.assertEqual((rc_def, rc_one), (0, 0), (err_def, err_one))
+                self.assertEqual(out_def, out_one)
+                if fmt == "json":
+                    payload = json.loads(out_one)
+                    self.assertNotIn("seats", payload)
+                    self.assertNotIn("team_summary", payload)
+                    for row in payload["plans"]:
+                        self.assertNotIn("team_monthly_api_usd", row)
+                        self.assertNotIn("team_plan_monthly_usd", row)
+                        self.assertNotIn("team_net_monthly_savings_usd", row)
+                        self.assertNotIn("team_annual_savings_usd", row)
+                elif fmt == "csv":
+                    header = next(csv.reader(io.StringIO(out_one)))
+                    self.assertNotIn("seats", header)
+                    self.assertNotIn("team_annual_savings_usd", header)
+                else:
+                    self.assertNotIn("Team/yr", out_one)
+                    self.assertNotIn("Seats:", out_one)
+
+    def test_exact_decimal_team_scaling_and_annual_formula(self):
+        # 7d window, $7.00 spend -> monthly equiv = $30.00/seat.
+        # Plan = $20/seat -> net = +$10/seat, 1.5x, subscription_wins.
+        # With 10 seats -> team API $300/mo, team plan $200/mo, team net +$100/mo, annual +$1,200/yr.
+        r_single = compare_cli.build_compare(
+            [self._rec_with_usd("7.00", source="claude")],
+            plan_roi=True,
+            period="week",
+            plans=["claude:Custom Pro=20"],
+            today=self.today,
+            tz_name="UTC",
+        )
+        r_team = compare_cli.build_compare(
+            [self._rec_with_usd("7.00", source="claude")],
+            plan_roi=True,
+            period="week",
+            plans=["claude:Custom Pro=20"],
+            seats=10,
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_team["seats"], 10)
+        row = r_team["plans"][0]
+        self.assertEqual(row["value_multiplier"], r_single["plans"][0]["value_multiplier"])
+        self.assertEqual(row["verdict"], r_single["plans"][0]["verdict"])
+        self.assertEqual(row["team_monthly_api_usd"], 300.0)
+        self.assertEqual(row["team_plan_monthly_usd"], 200.0)
+        self.assertEqual(row["team_net_monthly_savings_usd"], 100.0)
+        self.assertEqual(row["team_annual_savings_usd"], 1200.0)
+
+        best = r_team["best_plan_by_source"]["claude"]
+        self.assertEqual(best["team_monthly_api_usd"], 300.0)
+        self.assertEqual(best["team_plan_monthly_usd"], 200.0)
+        self.assertEqual(best["team_net_monthly_savings_usd"], 100.0)
+        self.assertEqual(best["team_annual_savings_usd"], 1200.0)
+
+        ts = r_team["team_summary"]
+        self.assertEqual(ts["seats"], 10)
+        self.assertEqual(ts["plan"], "Custom Pro")
+        self.assertEqual(ts["source"], "claude")
+        self.assertEqual(ts["verdict"], "subscription_wins")
+        self.assertEqual(ts["team_monthly_api_usd"], 300.0)
+        self.assertEqual(ts["team_plan_monthly_usd"], 200.0)
+        self.assertEqual(ts["team_net_monthly_savings_usd"], 100.0)
+        self.assertEqual(ts["team_annual_savings_usd"], 1200.0)
+        self.assertEqual(ts["total_workload_team_monthly_api_usd"], 300.0)
+
+        # Repeating-decimal precision check:
+        # 9d custom window, $1.40 spend, 9 seats -> (1.40 * 30 * 9) / 9 = EXACTLY $42.00
+        # (pre-rounding monthly_equiv 4.666667 * 9 would drift to 42.000003).
+        r_repeat = compare_cli.build_compare(
+            [self._rec_with_usd("1.40", day="2026-12-20")],
+            plan_roi=True,
+            since_override="2026-12-15",
+            until_override="2026-12-23",
+            plans=["Repeat=5"],
+            seats=9,
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertEqual(r_repeat["plan_roi"]["window_days"], 9)
+        rr = r_repeat["plans"][0]
+        self.assertEqual(rr["team_monthly_api_usd"], 42.0)
+        self.assertEqual(rr["team_plan_monthly_usd"], 45.0)
+        self.assertEqual(rr["team_net_monthly_savings_usd"], -3.0)
+        self.assertEqual(rr["team_annual_savings_usd"], -36.0)
+        self.assertEqual(rr["verdict"], "breakeven")
+
+        # Upper boundary MAX_SEATS = 10000 + api_cheaper negative annual savings.
+        r_max = compare_cli.build_compare(
+            [self._rec_with_usd("14.00", source="claude")],
+            plan_roi=True,
+            period="month",
+            plans=["Enterprise=20"],
+            seats=10_000,
+            today=self.today,
+            tz_name="UTC",
+        )
+        rm = r_max["plans"][0]
+        self.assertEqual(rm["verdict"], "api_cheaper")
+        self.assertEqual(rm["team_monthly_api_usd"], 140_000.0)
+        self.assertEqual(rm["team_plan_monthly_usd"], 200_000.0)
+        self.assertEqual(rm["team_net_monthly_savings_usd"], -60_000.0)
+        self.assertEqual(rm["team_annual_savings_usd"], -720_000.0)
+
+    def test_unpriced_empty_and_top_slicing_honesty(self):
+        # Mixed priced claude + unpriced-only codex.
+        records = [
+            _make_record(ts="2026-12-23T09:00:00Z", model="glm-5.4", source="claude", inp=20_000_000),  # $28
+            _make_record(ts="2026-12-23T11:00:00Z", model="mystery-unpriced-z", source="codex", inp=200_000),
+        ]
+        r_mix = compare_cli.build_compare(
+            records,
+            plan_roi=True,
+            period="month",
+            seats=5,
+            sort="name",
+            top=1,
+            today=self.today,
+            tz_name="UTC",
+        )
+        # Alphabetical first is "ChatGPT Plus" (codex, unpriced) - must NOT pollute team_summary!
+        self.assertEqual(len(r_mix["plans"]), 1)
+        codex_row = r_mix["plans"][0]
+        self.assertEqual(codex_row["source"], "codex")
+        self.assertEqual(codex_row["verdict"], "unpriced")
+        self.assertEqual(codex_row["team_plan_monthly_usd"], 100.0)
+        self.assertIsNone(codex_row["team_monthly_api_usd"])
+        self.assertIsNone(codex_row["team_net_monthly_savings_usd"])
+        self.assertIsNone(codex_row["team_annual_savings_usd"])
+        # team_summary still points to Claude Pro across ALL evaluated plans.
+        self.assertEqual(r_mix["team_summary"]["source"], "claude")
+        self.assertEqual(r_mix["team_summary"]["plan"], "Claude Pro")
+        self.assertEqual(r_mix["team_summary"]["team_monthly_api_usd"], 140.0)
+        self.assertEqual(r_mix["team_summary"]["team_plan_monthly_usd"], 100.0)
+        self.assertEqual(r_mix["team_summary"]["team_net_monthly_savings_usd"], 40.0)
+        self.assertEqual(r_mix["team_summary"]["team_annual_savings_usd"], 480.0)
+        self.assertEqual(r_mix["team_summary"]["total_workload_team_monthly_api_usd"], 140.0)
+
+        # Unpriced-only window -> no fake $0.00 team summary line.
+        r_unp = compare_cli.build_compare(
+            [_make_record(ts="2026-12-23T10:00:00Z", model="mystery-only", source="claude", inp=500_000)],
+            plan_roi=True,
+            period="month",
+            seats=8,
+            today=self.today,
+            tz_name="UTC",
+        )
+        self.assertIsNone(r_unp["team_summary"]["plan"])
+        self.assertIsNone(r_unp["team_summary"]["team_annual_savings_usd"])
+        self.assertIsNone(r_unp["team_summary"]["total_workload_team_monthly_api_usd"])
+        self.assertNotIn("Team (8 seats):", compare_cli.format_terminal(r_unp, lang="en"))
+        self.assertNotIn("团队汇总", compare_cli.format_markdown(r_unp, lang="zh"))
+
+        # Empty window with fixed 30d period and custom plan -> exact negative team cost.
+        r_empty_month = compare_cli.build_compare(
+            [], plan_roi=True, period="month", plans=["Solo=20"], seats=5,
+            today=self.today, tz_name="UTC",
+        )
+        em = r_empty_month["plans"][0]
+        self.assertEqual(em["team_monthly_api_usd"], 0.0)
+        self.assertEqual(em["team_plan_monthly_usd"], 100.0)
+        self.assertEqual(em["team_net_monthly_savings_usd"], -100.0)
+        self.assertEqual(em["team_annual_savings_usd"], -1200.0)
+        self.assertEqual(r_empty_month["team_summary"]["total_workload_team_monthly_api_usd"], 0.0)
+
+        # Empty window with --period all (window_days=0) -> no_data, no ZeroDivisionError.
+        r_empty_all = compare_cli.build_compare(
+            [], plan_roi=True, period="all", plans=["Solo=20"], seats=5,
+            today=self.today, tz_name="UTC",
+        )
+        ea = r_empty_all["plans"][0]
+        self.assertEqual(ea["verdict"], "no_data")
+        self.assertEqual(ea["team_plan_monthly_usd"], 100.0)
+        self.assertIsNone(ea["team_monthly_api_usd"])
+        self.assertIsNone(ea["team_net_monthly_savings_usd"])
+        self.assertIsNone(ea["team_annual_savings_usd"])
+        self.assertIsNone(r_empty_all["team_summary"]["plan"])
+
+    def test_seats_validation_duplicates_conflicts_and_help(self):
+        bad_seats = [
+            "", "0", "00", "-1", "+5", "1.0", "2.5", "1e2", "1_000",
+            "true", "False", " 5", "5 ", "10001", "５", "abc", "2\n3",
+        ]
+        for lang in ("en", "zh"):
+            for raw in bad_seats:
+                with self.subTest(lang=lang, seats=raw):
+                    rc, out, err = _run_cli(
+                        ["compare", "--plan-roi", "--demo", "--seats", raw, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+        conflict_argvs = [
+            ["compare", "--demo", "--seats", "1"],
+            ["compare", "--demo", "--seats", "5"],
+            ["compare", "--demo", "--seats=5"],
+            ["compare", "--demo", "--plan-roi", "--seats"],
+            ["compare", "--demo", "--plan-roi", "--seats", "2", "--seats", "3"],
+            ["compare", "--demo", "--plan-roi", "--seats", "2", "--seats=2"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--route", "claude-haiku-5.5"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--optimize"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--same-vendor"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--ratio", "0.5"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--by", "tool"],
+            ["compare", "--demo", "--plan-roi", "--seats", "5", "--models", "claude-opus-5.5"],
+            ["compare", "--demo", "--seats", "5", "--route", "claude-haiku-5.5"],
+            ["compare", "--demo", "--seats", "5", "--optimize"],
+            ["compare", "--demo", "--seats", "5", "--same-vendor"],
+            ["compare", "--demo", "--seats", "5", "--ratio", "0.5"],
+            ["compare", "--demo", "--seats", "5", "--by", "tool"],
+            ["compare", "--demo", "--seats", "5", "--models", "claude-opus-5.5"],
+        ]
+        for lang in ("en", "zh"):
+            for argv in conflict_argvs:
+                with self.subTest(lang=lang, argv=argv):
+                    rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2, (argv, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+        # Programmatic validation.
+        for bad_val in (0, -1, 10_001, True, False, 2.5, "5", None):
+            with self.subTest(programmatic_seats=bad_val):
+                with self.assertRaises(ValueError):
+                    compare_cli.build_compare([], plan_roi=True, seats=bad_val)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], plan_roi=False, seats=5)
+
+        # --help takes priority even with invalid --seats.
+        for lang in ("en", "zh"):
+            rc_h, out_h, err_h = _run_cli(["compare", "--seats", "bogus", "--help", "--lang", lang])
+            self.assertEqual(rc_h, 0, err_h)
+            self.assertIn("--seats", out_h)
+
+    def test_formats_csv_formula_cp1252_privacy_tz_i18n_and_zh_smoke(self):
+        # EN/ZH _TEXT keys and placeholders match exactly, and EN is pure ASCII.
+        en_text = compare_cli._TEXT["en"]
+        zh_text = compare_cli._TEXT["zh"]
+        self.assertEqual(set(en_text.keys()), set(zh_text.keys()))
+        placeholder_re = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+        for key in en_text:
+            self.assertEqual(
+                set(placeholder_re.findall(en_text[key])),
+                set(placeholder_re.findall(zh_text[key])),
+                key,
+            )
+            if key != "dash":
+                en_text[key].encode("ascii")
+
+        records = [
+            _make_record(
+                ts="2026-12-22T23:00:00Z",
+                model="glm-5.4",
+                source="claude",
+                inp=20_000_000,  # $28
+                cwd="/secret/team-path",
+                session="team-session-secret",
+                prompt="TEAM_PROMPT_CANARY",
+            ),
+        ]
+        hostile_plans = [
+            "+CMD|'/C calc'!A0=10",
+            "claude:Team|Pro`v1\\x=20",
+        ]
+
+        def _loader(sources=None, use_cache=True):
+            return records
+
+        # EN table: cp1252 safe, team summary line + Team/yr column, no canary leak.
+        rc_t, out_t, err_t = _run_cli(
+            ["compare", "--plan-roi", "--seats", "10", "--period", "month", "--format", "table",
+             "--lang", "en", "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_t, 0, err_t)
+        out_t.encode("cp1252")
+        self.assertIn("Seats:    10", out_t)
+        self.assertIn("Team (10 seats):", out_t)
+        self.assertIn("Team/yr", out_t)
+        for canary in ("/secret/team-path", "team-session-secret", "TEAM_PROMPT_CANARY"):
+            self.assertNotIn(canary, out_t)
+
+        # EN markdown: cp1252 safe, escaped hostile plan name, Team/yr column.
+        rc_md, out_md, err_md = _run_cli(
+            ["compare", "--plan-roi", "--seats", "10", "--period", "month", "--format", "markdown",
+             "--lang", "en", "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_md, 0, err_md)
+        out_md.encode("cp1252")
+        self.assertIn("Team/yr", out_md)
+        self.assertIn("Team\\|Pro\\`v1\\\\x", out_md)
+        for canary in ("/secret/team-path", "team-session-secret", "TEAM_PROMPT_CANARY"):
+            self.assertNotIn(canary, out_md)
+
+        # CSV: RFC 4180 + formula guard + 5 team columns.
+        rc_csv, out_csv, err_csv = _run_cli(
+            ["compare", "--plan-roi", "--seats", "10", "--period", "month", "--format", "csv",
+             "--plan", hostile_plans[0], "--plan", hostile_plans[1]],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual(rc_csv, 0, err_csv)
+        self.assertIn("\r\n", out_csv)
+        parsed = list(csv.DictReader(io.StringIO(out_csv)))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual({r["plan"] for r in parsed}, {"'+CMD|'/C calc'!A0", "Team|Pro`v1\\x"})
+        for r in parsed:
+            self.assertEqual(r["seats"], "10")
+            self.assertEqual(r["team_monthly_api_usd"], "280.0")
+        self.assertEqual({r["plan"]: r["team_annual_savings_usd"] for r in parsed}["Team|Pro`v1\\x"], "960.0")
+        for canary in ("/secret/team-path", "team-session-secret", "TEAM_PROMPT_CANARY"):
+            self.assertNotIn(canary, out_csv)
+
+        # JSON: allow_nan=False, --json == --format json.
+        rc_j1, out_j1, err_j1 = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--seats", "10", "--json"], today=self.today,
+        )
+        rc_j2, out_j2, err_j2 = _run_cli(
+            ["compare", "--plan-roi", "--demo", "--seats=10", "--format", "json"], today=self.today,
+        )
+        self.assertEqual((rc_j1, rc_j2), (0, 0), (err_j1, err_j2))
+        j1 = json.loads(out_j1)
+        j2 = json.loads(out_j2)
+        self.assertEqual(j1, j2)
+        self.assertEqual(j1["seats"], 10)
+        self.assertEqual(j1["team_summary"]["seats"], 10)
+        json.dumps(j1, allow_nan=False)
+
+        # Timezone boundary.
+        rc_u, out_u, err_u = _run_cli(
+            ["compare", "--plan-roi", "--seats", "4", "--period", "day", "--timezone", "UTC", "--json"],
+            records_loader=_loader,
+            today=self.today,
+        )
+        rc_sh, out_sh, err_sh = _run_cli(
+            ["compare", "--plan-roi", "--seats", "4", "--period", "day", "--timezone", "Asia/Shanghai", "--json"],
+            records_loader=_loader,
+            today=self.today,
+        )
+        self.assertEqual((rc_u, rc_sh), (0, 0), (err_u, err_sh))
+        self.assertEqual(json.loads(out_u)["workload"]["requests"], 0)
+        self.assertEqual(json.loads(out_sh)["workload"]["requests"], 1)
+
+        # ZH subprocess UTF-8 smoke test.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["USERPROFILE"] = tmp
+            env["PYTHONPATH"] = str(SRC)
+            env["PYTHONIOENCODING"] = "utf-8"
+            proc = subprocess.run(
+                [sys.executable, "-m", "tokens_cli", "compare", "--demo", "--plan-roi", "--seats", "10", "--lang", "zh"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("席位：10 个", proc.stdout)
+            self.assertIn("团队汇总（10 席位）", proc.stdout)
+            self.assertIn("团队年省", proc.stdout)
 
 
 if __name__ == "__main__":
