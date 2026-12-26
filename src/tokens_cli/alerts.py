@@ -38,7 +38,6 @@ import json
 import logging
 import math
 import os
-import platform
 import re
 import stat
 import sys
@@ -50,7 +49,9 @@ from . import config, sources as source_registry
 
 
 def __getattr__(name):
-    if name == "shutil":
+    if name == "platform":
+        import platform as _mod
+    elif name == "shutil":
         import shutil as _mod
     elif name == "subprocess":
         import subprocess as _mod
@@ -531,7 +532,8 @@ def notify_linux(text, title="tokens", runner=None):
 
 def default_notifier(text):
     """Notify via macOS Notification Center or Linux notify-send, else log."""
-    if platform.system() == "Darwin":
+    platform_mod = globals().get("platform") or __getattr__("platform")
+    if platform_mod.system() == "Darwin":
         return notify_macos(text)
     if sys.platform.startswith("linux"):
         shutil_mod = globals().get("shutil") or __getattr__("shutil")

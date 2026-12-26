@@ -11,7 +11,6 @@ from __future__ import annotations
 import collections
 from decimal import Decimal
 import os
-import platform
 import sys
 from datetime import date, datetime, timedelta
 
@@ -19,7 +18,9 @@ from . import config
 
 
 def __getattr__(name):
-    if name == "shutil":
+    if name == "platform":
+        import platform as _mod
+    elif name == "shutil":
         import shutil as _mod
     elif name == "subprocess":
         import subprocess as _mod
@@ -385,7 +386,9 @@ def build_digest(records, since, until, lang="en", anonymize=False, now=None,
 
 def copy_to_clipboard(text, system=None):
     """Copy ``text`` with the platform clipboard tool; False when unavailable."""
-    system = system or platform.system()
+    if not system:
+        platform_mod = globals().get("platform") or __getattr__("platform")
+        system = platform_mod.system()
     if system == "Darwin":
         candidates = [["pbcopy"]]
     elif system.startswith("Windows"):

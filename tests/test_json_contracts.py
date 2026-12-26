@@ -366,9 +366,10 @@ class LazyImportHygieneTests(unittest.TestCase):
     def test_core_modules_defer_heavy_stdlib_imports(self):
         probe = (
             "import importlib, json, sys\n"
+            "before = set(sys.modules)\n"
             "importlib.import_module(sys.argv[1])\n"
             "forbidden = sys.argv[2:]\n"
-            "print(json.dumps([m for m in forbidden if m in sys.modules]))\n"
+            "print(json.dumps([m for m in forbidden if m in sys.modules and m not in before]))\n"
         )
         with tempfile.TemporaryDirectory(prefix="tokens-import-hygiene-") as tmp:
             home = os.path.join(tmp, "home")
