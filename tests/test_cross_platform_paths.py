@@ -582,5 +582,179 @@ class ClineForksPathsAndRootsTests(unittest.TestCase):
         )
 
 
+class StartupBenchScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        from pathlib import Path
+
+        cls.root = Path(__file__).resolve().parents[1]
+        cls.script = cls.root / "scripts" / "bench_startup.py"
+        spec = importlib.util.spec_from_file_location("bench_startup_mod", cls.script)
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def _run_cli(self, *args, env_extra=None):
+        import subprocess
+
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(self.script), *args],
+            cwd=str(self.root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+
+    def test_runs_one_json_and_zero_host_path_leakage(self):
+        import json
+        import re
+
+        canary_user = "canary_startup_user_991"
+        canary_home = f"/canary_root_991/{canary_user}"
+        proc = self._run_cli(
+            "--commands", "version",
+            "--runs", "1",
+            "--top-imports", "3",
+            "--json",
+            env_extra={
+                "HOME": canary_home,
+                "USER": canary_user,
+                "LOGNAME": canary_user,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["runs"], 1)
+        self.assertEqual(payload["top_imports_limit"], 3)
+        self.assertTrue(payload["budget"]["passed"])
+        self.assertEqual(len(payload["commands"]), 1)
+
+        entry = payload["commands"][0]
+        self.assertEqual(entry["name"], "version")
+        self.assertEqual(entry["args"], ["--version"])
+        self.assertEqual(entry["exit_code"], 0)
+        self.assertEqual(len(entry["runs_ms"]), 1)
+        self.assertGreaterEqual(entry["median_ms"], 0.0)
+        self.assertLessEqual(entry["min_ms"], entry["median_ms"])
+        self.assertLessEqual(entry["median_ms"], entry["max_ms"])
+        self.assertGreater(entry["modules_count"], 0)
+        self.assertLessEqual(len(entry["top_imports"]), 3)
+        if sys.platform == "win32":
+            self.assertIsNone(entry["peak_rss_mb"])
+        else:
+            self.assertIsInstance(entry["peak_rss_mb"], (int, float))
+            self.assertGreater(entry["peak_rss_mb"], 0.0)
+
+        raw = proc.stdout + proc.stderr
+        for forbidden in (
+            str(self.root),
+            os.path.expanduser("~"),
+            sys.executable,
+            canary_home,
+            canary_user,
+            "tokens-startup-bench-",
+        ):
+            if forbidden:
+                self.assertNotIn(forbidden, raw)
+        real_user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        if real_user:
+            self.assertIsNone(
+                re.search(rf"[/\\]{re.escape(real_user)}(?:[/\\]|$)", raw)
+            )
+
+    def test_budget_exceeded_exits_one(self):
+        import json
+
+        flags = ["--budget-ms", "0", "--budget-modules", "0"]
+        if sys.platform != "win32":
+            flags.extend(["--budget-rss-mb", "0"])
+        proc = self._run_cli("--commands", "version", "--runs", "1", "--json", *flags)
+        self.assertEqual(proc.returncode, 1)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["budget"]["passed"])
+        metrics = {item["metric"] for item in payload["budget"]["violations"]}
+        self.assertIn("median_ms", metrics)
+        self.assertIn("modules_count", metrics)
+        if sys.platform != "win32":
+            self.assertIn("peak_rss_mb", metrics)
+        self.assertIn("budget exceeded:", proc.stderr)
+
+    def test_invalid_and_duplicate_args_exit_two(self):
+        bad_cases = (
+            ("--runs", "0"),
+            ("--runs", "21"),
+            ("--runs", "-0"),
+            ("--runs", "1.5"),
+            ("--runs", "1", "--runs", "2"),
+            ("--json", "--json"),
+            ("--commands", ""),
+            ("--commands", "nonexistent"),
+            ("--commands", "version,version"),
+            ("--top-imports", "-1"),
+            ("--top-imports", "51"),
+            ("--budget-ms", "-1"),
+            ("--budget-ms", "-0"),
+            ("--budget-ms", "-0.0"),
+            ("--budget-ms", "nan"),
+            ("--budget-ms", "inf"),
+            ("--budget-ms=-inf",),
+            ("--budget-ms", "10", "--budget-ms", "20"),
+            ("--budget-modules", "-0"),
+            ("--budget-modules", "-1"),
+            ("--budget-modules", "1.5"),
+            ("--budget-modules", "nan"),
+            ("--budget-modules", "inf"),
+            ("--budget-rss-mb", "-0.0"),
+            ("--budget-rss-mb", "-1"),
+            ("--budget-rss-mb", "nan"),
+            ("--budget-rss-mb", "inf"),
+        )
+        for args in bad_cases:
+            with self.subTest(args=args):
+                proc = self._run_cli(*args)
+                self.assertEqual(proc.returncode, 2, msg=(args, proc.stdout, proc.stderr))
+
+    def test_rss_unit_conversion_and_windows_fallback(self):
+        self.assertEqual(self.mod.ru_maxrss_to_mb(1048576, platform="darwin"), 1.0)
+        self.assertEqual(self.mod.ru_maxrss_to_mb(2621440, platform="darwin"), 2.5)
+        self.assertEqual(self.mod.ru_maxrss_to_mb(1024, platform="linux"), 1.0)
+        self.assertEqual(self.mod.ru_maxrss_to_mb(2048, platform="linux"), 2.0)
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(1024, platform="win32"))
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(None, platform="linux"))
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(-1, platform="darwin"))
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(float("nan"), platform="linux"))
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(float("inf"), platform="linux"))
+        self.assertIsNone(self.mod.ru_maxrss_to_mb(True, platform="linux"))
+
+        with mock.patch.object(self.mod, "resource", None):
+            self.assertIsNone(self.mod._peak_rss_mb_from_probe("1048576"))
+
+        stderr = "\n".join([
+            "import time: self [us] | cumulative | imported package",
+            "import time:        100 |       1200 |   alpha.mod",
+            "import time:        500 |       3500 | beta.mod",
+            "import time:        200 |       9000 | /abs/path/leak.py",
+            "__TOKENS_STARTUP_PROBE_END__",
+            "import time:        999 |      99999 | resource",
+        ])
+        parsed = self.mod.parse_importtime(stderr, limit=5)
+        self.assertEqual(
+            parsed,
+            [
+                {"module": "beta.mod", "cumulative_ms": 3.5, "self_ms": 0.5},
+                {"module": "alpha.mod", "cumulative_ms": 1.2, "self_ms": 0.1},
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
