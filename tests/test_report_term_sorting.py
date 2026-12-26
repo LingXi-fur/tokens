@@ -1,8 +1,12 @@
 from tests import _hermetic  # noqa: F401
+import ast
 import io
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1104,6 +1108,365 @@ class ReportTermInsightsTests(unittest.TestCase):
 
         zh_cp1252 = _render_cp1252("day", rows, "2026-11-02", "Today", lang="zh")
         self.assertIn("claude-opus-5.5", zh_cp1252)
+
+
+def _split_md_row(line):
+    cells = []
+    cur = []
+    bs = 0
+    for ch in line:
+        if ch == "\\":
+            bs += 1
+            cur.append(ch)
+        elif ch == "|" and bs % 2 == 0:
+            cells.append("".join(cur))
+            cur = []
+            bs = 0
+        else:
+            bs = 0
+            cur.append(ch)
+    cells.append("".join(cur))
+    return cells
+
+
+def _extract_md_tables(markdown):
+    tables = []
+    current = []
+    for line in markdown.splitlines():
+        if line.startswith("|"):
+            current.append(line)
+        elif current:
+            tables.append(current)
+            current = []
+    if current:
+        tables.append(current)
+    return tables
+
+
+def _isolated_python_env(home_dir):
+    env = {
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "PYTHONNOUSERSITE": "1",
+    }
+    for key in ("SystemRoot", "PATHEXT", "TZ"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
+class ReportTermLazyAggregateTests(unittest.TestCase):
+    def test_ast_has_no_top_level_aggregate_import_and_defines_getattr(self):
+        source_path = SRC / "tokens_cli" / "report_term.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        has_getattr = False
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn("aggregate", alias.name.split("."))
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and "aggregate" in node.module.split("."):
+                    self.fail(f"unexpected top-level import from {node.module}")
+                for alias in node.names:
+                    self.assertNotEqual("aggregate", alias.name)
+            elif isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+                has_getattr = True
+        self.assertTrue(has_getattr)
+
+    def test_subprocess_cold_import_skips_aggregate_and_caches_on_access(self):
+        script = (
+            "import json, sys; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "before = set(sys.modules); "
+            "import tokens_cli.report_term as rt; "
+            "after_import = set(sys.modules) - before; "
+            "rows = ["
+            "('2026-11-01', {'total': 100, 'calls': 1, 'by_model': [('m', 100)]}), "
+            "('2026-11-02', {'total': 200, 'calls': 2, 'by_model': [('m', 200)]}), "
+            "('2026-11-03', {'total': 300, 'calls': 3, 'by_model': [('m', 300)]}), "
+            "]; "
+            "md = rt.render_markdown('day', rows, focus_date='2026-11-03', lang='en'); "
+            "after_render = set(sys.modules) - before; "
+            "in_dict_before = 'aggregate' in rt.__dict__; "
+            "agg1 = rt.aggregate; "
+            "in_dict_after = 'aggregate' in rt.__dict__; "
+            "agg2 = rt.aggregate; "
+            "missing_ok = False; "
+            "\ntry:\n _ = rt.definitely_missing_attr_xyz\nexcept AttributeError:\n missing_ok = True\n"
+            "print(json.dumps({"
+            "'agg_after_import': 'tokens_cli.aggregate' in after_import, "
+            "'agg_after_render': 'tokens_cli.aggregate' in after_render, "
+            "'in_dict_before': in_dict_before, "
+            "'in_dict_after': in_dict_after, "
+            "'cached_same': agg1 is agg2 and rt.__dict__['aggregate'] is agg1, "
+            "'missing_ok': missing_ok, "
+            "'has_spark': 'Last 3 days' in md, "
+            "}))"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", script, str(SRC)],
+                env=_isolated_python_env(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
+            payload = json.loads(proc.stdout.strip())
+            self.assertFalse(payload["agg_after_import"])
+            self.assertFalse(payload["agg_after_render"])
+            self.assertFalse(payload["in_dict_before"])
+            self.assertTrue(payload["in_dict_after"])
+            self.assertTrue(payload["cached_same"])
+            self.assertTrue(payload["missing_ok"])
+            self.assertTrue(payload["has_spark"])
+
+    def test_subprocess_month_sparkline_lazy_loads_aggregate(self):
+        script = (
+            "import json, sys; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "before = set(sys.modules); "
+            "import tokens_cli.report_term as rt; "
+            "rows = ["
+            "('2026-07-01', {'total': 100, 'calls': 1, 'by_model': [('m', 100)]}), "
+            "('2026-08-01', {'total': 200, 'calls': 1, 'by_model': [('m', 200)]}), "
+            "('2026-10-01', {'total': 400, 'calls': 1, 'by_model': [('m', 400)]}), "
+            "]; "
+            "md = rt.render_markdown('month', rows, focus_date='2026-10-01', lang='zh'); "
+            "after = set(sys.modules) - before; "
+            "print(json.dumps({'agg_loaded': 'tokens_cli.aggregate' in after, 'md': md}))"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", script, str(SRC)],
+                env=_isolated_python_env(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
+            payload = json.loads(proc.stdout.strip())
+            self.assertTrue(payload["agg_loaded"])
+            self.assertIn("最近 4 个月  ▃▅·█  峰值 400", payload["md"])
+            self.assertIn("| 2026-10 |", payload["md"])
+
+
+class ReportTermMarkdownTests(unittest.TestCase):
+    def test_empty_and_malformed_rows_bilingual(self):
+        self.assertEqual("范围内无数据\n", report_term.render_markdown("day", [], lang="zh"))
+        self.assertEqual("No data in range\n", report_term.render_markdown("day", [], lang="en"))
+        self.assertEqual(
+            "## Today\n\nNo data in range\n",
+            report_term.render_markdown("day", [], focus_label="Today", lang="en"),
+        )
+        self.assertEqual(
+            "范围内无数据\n",
+            report_term.render_markdown("day", [None, "bad", ("2026-11-01", "not-dict")], lang="zh"),
+        )
+
+    def test_single_period_omits_spark_delta_and_peak(self):
+        rows = [
+            (
+                "2026-11-10",
+                {
+                    "total": 1200,
+                    "calls": 3,
+                    "by_model": [("claude-opus-5.5", 1200)],
+                    "by_source": [("claude", 1200)],
+                    "cache_read": 300,
+                },
+            ),
+        ]
+        en = report_term.render_markdown("day", rows, focus_date="2026-11-10", focus_label="Today", lang="en")
+        self.assertIn("## Today: 11-10", en)
+        self.assertIn("- **Total tokens: 1,200** (3 calls)", en)
+        self.assertIn("- Cache read: 300 (25.0% of total)", en)
+        self.assertNotIn("Last ", en)
+        self.assertNotIn("vs prior:", en)
+        self.assertNotIn("★", en)
+        self.assertIn("◀ now", en)
+        self.assertIn("### By model", en)
+        self.assertIn("### By source", en)
+        self.assertIn("### Trend history (Date)", en)
+
+        zh = report_term.render_markdown("day", rows, focus_date="2026-11-10", focus_label="今天", lang="zh")
+        self.assertIn("## 今天：11-10", zh)
+        self.assertIn("- **总 token：1,200** (3 次调用)", zh)
+        self.assertIn("- 缓存读取：300（占总 token 25.0%）", zh)
+        self.assertIn("◀ 现在", zh)
+        self.assertNotIn("★", zh)
+
+    def test_multi_period_bilingual_full_features_and_peak_star(self):
+        rows = [
+            (
+                "2026-11-01",
+                {
+                    "total": 900,
+                    "calls": 2,
+                    "by_model": [("claude-opus-5.5", 600), ("deepseek-v4-pro", 300)],
+                    "by_source": [("claude", 600), ("opencode", 300)],
+                },
+            ),
+            (
+                "2026-11-02",
+                {
+                    "total": 1800,
+                    "calls": 4,
+                    "by_model": [("claude-opus-5.5", 1200), ("deepseek-v4-pro", 600)],
+                    "by_source": [("claude", 1200), ("opencode", 600)],
+                    "cache_read": 450,
+                },
+            ),
+            (
+                "2026-11-03",
+                {
+                    "total": 1200,
+                    "calls": 3,
+                    "by_model": [("claude-opus-5.5", 900), ("deepseek-v4-pro", 300)],
+                    "by_source": [("claude", 900), ("opencode", 300)],
+                    "cache_read": 300,
+                },
+            ),
+        ]
+        en = report_term.render_markdown("day", rows, focus_date="2026-11-03", focus_label="Today", lang="en")
+        self.assertIn("## Today: 11-03", en)
+        self.assertIn("- **Total tokens: 1,200** (3 calls)", en)
+        self.assertIn("Last 3 days  ▅█▆  Peak 1.8K · vs yesterday ↓33%", en)
+        self.assertIn("- Cache read: 300 (25.0% of total)", en)
+        self.assertIn("- vs prior: ↓ -33.3%", en)
+        self.assertIn("- Avg/day: 1.3K tok - Top model: claude-opus-5.5 (75.0%)", en)
+        row_1102 = next(line for line in en.splitlines() if line.startswith("| 11-02 |"))
+        row_1103 = next(line for line in en.splitlines() if line.startswith("| 11-03 |"))
+        self.assertIn("★", row_1102)
+        self.assertNotIn("◀ now", row_1102)
+        self.assertIn("◀ now", row_1103)
+        self.assertNotIn("★", row_1103)
+
+        zh = report_term.render_markdown("day", rows, focus_date="2026-11-02", focus_label=None, lang="zh")
+        self.assertTrue(zh.startswith("## 11-02\n"))
+        self.assertIn("最近 3 天  ▅█▆  峰值 1800 · 较昨日 ↑100%", zh)
+        self.assertIn("- 较上期：↑ +100.0%", zh)
+        self.assertIn("日均：1300 tok · 主力模型：claude-opus-5.5（66.7%）", zh)
+        zh_focus = next(line for line in zh.splitlines() if line.startswith("| 11-02 |"))
+        self.assertIn("◀ 现在 ★", zh_focus)
+
+        # Every table has consistent column count across header, separator, and data rows.
+        tables = _extract_md_tables(en)
+        self.assertEqual(3, len(tables))
+        for table in tables:
+            widths = {len(_split_md_row(line)) for line in table}
+            self.assertEqual(1, len(widths))
+
+    def test_sanitizes_ansi_osc_bidi_controls_and_escapes_table_delimiters(self):
+        evil_model = "\x1b[31m\x1b]0;spoof\x07\x1b]8;;https://evil\x1b\\\u202e\u2066evil|col\\m\r\n\t\u2028\u2029z"
+        evil_source = "\x1b[32msrc|inject\\x\n\u202e\x07"
+        evil_focus = "\x1b[1mTitle\x1b]0;x\x07\n# injected|head\\end\u202e"
+        evil_period = "2026-11-01\x1b[0m|p\\q\u202e\n"
+        rows = [
+            (
+                evil_period,
+                {
+                    "total": 1000,
+                    "calls": 2,
+                    "by_model": [(evil_model, 700), ("safe-model", 300)],
+                    "by_source": [(evil_source, 1000)],
+                },
+            ),
+        ]
+        md = report_term.render_markdown(
+            "day", rows, focus_date=evil_period, focus_label=evil_focus, lang="en"
+        )
+        # No raw escape, BEL, bidi, or Unicode line separators anywhere.
+        for bad in ("\x1b", "\x07", "\u202e", "\u2066", "\u2028", "\u2029", "\r"):
+            self.assertNotIn(bad, md)
+        # Headings and injected Markdown line breaks stay flattened onto a single heading line.
+        self.assertFalse(any(line.startswith("# injected") for line in md.splitlines()))
+        self.assertIn(r"evil\|col\\mz", md)
+        self.assertIn(r"src\|inject\\x", md)
+        self.assertIn(r"11-01\|p\\q", md)
+        self.assertIn(r"Title# injected\|head\\end", md)
+
+        # Strict column count check across all Markdown tables.
+        tables = _extract_md_tables(md)
+        self.assertEqual(3, len(tables))
+        self.assertEqual(5, len(_split_md_row(tables[0][0])))  # | name | total | share | -> 5 splits
+        self.assertEqual(5, len(_split_md_row(tables[1][0])))
+        for table in tables:
+            counts = {len(_split_md_row(line)) for line in table}
+            self.assertEqual(1, len(counts), msg=table)
+
+    def test_max_models_boundaries(self):
+        rows = [
+            (
+                "2026-11-01",
+                _summary(("m-a", 400), ("m-b", 300), ("m-c", 200), ("m-d", 100)),
+            ),
+        ]
+        md_zero = report_term.render_markdown("day", rows, focus_date="2026-11-01", lang="en", max_models=0)
+        trend_zero = _extract_md_tables(md_zero)[-1]
+        self.assertEqual(["", " Date ", " Total tokens ", " Note ", ""], _split_md_row(trend_zero[0]))
+
+        md_neg = report_term.render_markdown("day", rows, focus_date="2026-11-01", lang="en", max_models=-2)
+        trend_neg = _extract_md_tables(md_neg)[-1]
+        self.assertEqual(trend_zero, trend_neg)
+
+        md_bool = report_term.render_markdown("day", rows, focus_date="2026-11-01", lang="en", max_models=False)
+        self.assertEqual(trend_zero, _extract_md_tables(md_bool)[-1])
+
+        md_one = report_term.render_markdown("day", rows, focus_date="2026-11-01", lang="en", max_models=1)
+        trend_one = _extract_md_tables(md_one)[-1]
+        self.assertEqual(["", " Date ", " Total tokens ", " m-a ", " Note ", ""], _split_md_row(trend_one[0]))
+
+        md_three = report_term.render_markdown("day", rows, focus_date="2026-11-01", lang="en", max_models=3)
+        trend_three = _extract_md_tables(md_three)[-1]
+        self.assertEqual(
+            ["", " Date ", " Total tokens ", " m-a ", " m-b ", " m-c ", " Note ", ""],
+            _split_md_row(trend_three[0]),
+        )
+        self.assertNotIn(" m-d ", trend_three[0])
+
+    def test_nan_negative_none_graceful_degradation_and_no_path_leak(self):
+        record = {
+            "source": "opencode",
+            "date": "2026-11-10",
+            "model": "deepseek-v4.1-flash",
+            "input": 10,
+            "output": 20,
+            "cache_read": 3,
+            "cache_write": 2,
+            "total": 35,
+            "session": "secret-session-id",
+            "cwd": "/synthetic/private-project",
+        }
+        clean_rows = [("2026-11-10", aggregate.summarize([record]))]
+        clean_md = report_term.render_markdown("day", clean_rows, focus_date="2026-11-10", lang="en")
+        self.assertNotIn("/synthetic/private-project", clean_md)
+        self.assertNotIn("secret-session-id", clean_md)
+        self.assertIn("deepseek-v4.1-flash", clean_md)
+
+        dirty_rows = [
+            (
+                "2026-11-09",
+                {"total": float("nan"), "calls": -1, "by_model": [("m-a", float("nan"))], "by_source": [("s", -5)]},
+            ),
+            (
+                "2026-11-10",
+                {"total": 0, "calls": None, "by_model": [("m-a", 0)], "by_source": [("s", None)], "cache_read": 10},
+            ),
+            (
+                "2026-11-11",
+                {"total": -50, "calls": True, "by_model": [("m-a", float("inf"))], "cache_read": float("nan")},
+            ),
+        ]
+        dirty_md = report_term.render_markdown("day", dirty_rows, focus_date="2026-11-10", lang="en")
+        self.assertNotIn("nan", dirty_md.lower())
+        self.assertNotIn("inf%", dirty_md.lower())
+        self.assertNotIn("Cache read:", dirty_md)
+        self.assertIn("| 11-09 | — |", dirty_md)
+        self.assertIn("| 11-10 | 0 |", dirty_md)
+        self.assertIn("| 11-11 | — |", dirty_md)
+        self.assertIn("| m-a | 0 | 0.0% |", dirty_md)
+        self.assertIn("| s | — | 0.0% |", dirty_md)
 
 
 if __name__ == "__main__":
