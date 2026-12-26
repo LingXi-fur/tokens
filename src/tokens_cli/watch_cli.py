@@ -32,6 +32,7 @@ MAX_RATE_WINDOW_SECONDS = 86400.0
 MIN_BURN_ELAPSED_HOURS = 0.25
 DEFAULT_WARN_PERCENT = 80.0
 MAX_ALERT_USD = Decimal("1000000000")
+MAX_ALERT_TOKENS = 1_000_000_000_000
 BUDGET_BAR_WIDTH = 10
 COMPACT_BAR_WIDTH = 8
 SPARKLINE_UNICODE = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
@@ -52,6 +53,13 @@ _SCREEN_HOME_CLEAR = "\x1b[H\x1b[2J"
 # Strict ASCII positive decimal (rejects signs, fullwidth digits, underscores,
 # scientific notation, whitespace, NaN/Inf, currency symbols, trailing/bare dots).
 _ASCII_DECIMAL_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\Z")
+
+# Strict ASCII positive integer or decimal shorthand with k/m/b suffix.
+_ASCII_TOKEN_INT_RE = re.compile(r"^([0-9]+)\Z")
+_ASCII_TOKEN_SCALED_RE = re.compile(
+    r"^((?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))([kKmMbB])\Z"
+)
+_TOKEN_SUFFIX_EXP = {"k": 3, "m": 6, "b": 9}
 
 # Strip ANSI CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC sequences, and 8-bit CSI.
 _ANSI_ESCAPE_RE = re.compile(
@@ -83,6 +91,9 @@ _STRINGS = {
         "burn": "Burn",
         "est_eod": "Est EOD",
         "velocity": "Velocity",
+        "efficiency": "Efficiency",
+        "cache_label": "cache",
+        "per_1m": "/1M",
         "activity": "Activity",
         "peak": "Peak",
         "month": "Month",
@@ -92,7 +103,10 @@ _STRINGS = {
         "status_warn": "[WARN]",
         "status_over": "[OVER]",
         "alert_banner": "ALERT: spend {spent} reached limit {limit}",
+        "alert_tokens_banner": "ALERT: tokens {used} reached limit {limit}",
+        "alert_both_banner": "ALERT: spend {spent} >= {usd_limit} | tokens {used} >= {tok_limit}",
         "err_alert_usd": "error: --alert-usd must be a positive finite USD amount",
+        "err_alert_tokens": "error: --alert-tokens must be a positive integer or shorthand (e.g. 500k, 1.5M)",
         "status": "Status",
         "hint": "Hint",
         "unavailable": "Data unavailable",
@@ -113,6 +127,9 @@ _STRINGS = {
         "burn": "燃烧率",
         "est_eod": "预计当日",
         "velocity": "吞吐速率",
+        "efficiency": "效率",
+        "cache_label": "缓存",
+        "per_1m": "/百万",
         "activity": "活跃走势",
         "peak": "峰值",
         "month": "月度",
@@ -122,7 +139,10 @@ _STRINGS = {
         "status_warn": "[WARN]",
         "status_over": "[OVER]",
         "alert_banner": "告警：花费 {spent} 已达到上限 {limit}",
+        "alert_tokens_banner": "告警：用量 {used} 已达到上限 {limit}",
+        "alert_both_banner": "告警：花费 {spent} >= {usd_limit} | 用量 {used} >= {tok_limit}",
         "err_alert_usd": "错误：--alert-usd 必须是有限正数美元金额",
+        "err_alert_tokens": "错误：--alert-tokens 必须是正整数或简写（如 500k、1.5M）",
         "status": "状态",
         "hint": "提示",
         "unavailable": "数据不可用",
@@ -145,11 +165,14 @@ _COMPACT_OVERRIDES = {
         "burn": "Burn",
         "est_eod": "EOD",
         "velocity": "Vel",
+        "efficiency": "Eff",
         "activity": "Act",
         "peak": "Pk",
         "month": "M",
         "day": "D",
         "alert_banner": "ALERT {spent}>={limit}",
+        "alert_tokens_banner": "ALERT {used}>={limit}",
+        "alert_both_banner": "ALERT {spent}>={usd_limit} | {used}>={tok_limit}",
         "status": "Stat",
         "hint": "Hint",
         "serve_hint": "Run 'tokens serve' first.",
@@ -168,11 +191,14 @@ _COMPACT_OVERRIDES = {
         "burn": "燃烧",
         "est_eod": "预估",
         "velocity": "吞吐",
+        "efficiency": "效率",
         "activity": "活跃",
         "peak": "峰",
         "month": "月",
         "day": "日",
         "alert_banner": "告警 {spent}>={limit}",
+        "alert_tokens_banner": "告警 {used}>={limit}",
+        "alert_both_banner": "告警 {spent}>={usd_limit} | {used}>={tok_limit}",
         "status": "状态",
         "hint": "提示",
         "serve_hint": "请先启动 tokens serve。",
@@ -315,6 +341,46 @@ def parse_alert_usd(value) -> Decimal:
         raise ValueError("invalid_alert_usd") from exc
     if not amount.is_finite() or amount <= 0 or amount > MAX_ALERT_USD:
         raise ValueError("invalid_alert_usd")
+    return amount
+
+
+def parse_alert_tokens(value) -> int:
+    """Validate a strict positive ASCII integer or k/m/b shorthand token threshold.
+
+    Accepts exact ASCII digits (e.g. ``500000``) or an ASCII decimal with a
+    case-insensitive ``k``/``m``/``b`` suffix (e.g. ``500k``, ``1.5M``) whose
+    scaled value is a positive integer within ``[1, MAX_ALERT_TOKENS]``.
+    Raises ValueError on invalid, zero, negative, non-ASCII, fractional,
+    non-finite, or overflowing input.
+    """
+    if not isinstance(value, str) or not value or len(value) > 64:
+        raise ValueError("invalid_alert_tokens")
+    max_digits = len(str(MAX_ALERT_TOKENS))
+    int_match = _ASCII_TOKEN_INT_RE.match(value)
+    if int_match:
+        digits = int_match.group(1).lstrip("0")
+        if not digits or len(digits) > max_digits:
+            raise ValueError("invalid_alert_tokens")
+        amount = int(digits)
+        if amount <= 0 or amount > MAX_ALERT_TOKENS:
+            raise ValueError("invalid_alert_tokens")
+        return amount
+
+    scaled_match = _ASCII_TOKEN_SCALED_RE.match(value)
+    if not scaled_match:
+        raise ValueError("invalid_alert_tokens")
+    num_text, suffix = scaled_match.group(1), scaled_match.group(2).lower()
+    exp = _TOKEN_SUFFIX_EXP[suffix]
+    int_part, _, frac_part = num_text.partition(".")
+    int_clean = int_part.lstrip("0")
+    frac_clean = frac_part.rstrip("0")
+    if len(int_clean) > max_digits or len(frac_clean) > exp:
+        raise ValueError("invalid_alert_tokens")
+    whole = int(int_clean) * (10 ** exp) if int_clean else 0
+    frac = int(frac_clean) * (10 ** (exp - len(frac_clean))) if frac_clean else 0
+    amount = whole + frac
+    if amount <= 0 or amount > MAX_ALERT_TOKENS:
+        raise ValueError("invalid_alert_tokens")
     return amount
 
 
@@ -522,6 +588,85 @@ def _compute_tokens_per_hour(snapshot):
     return round(rate, 2)
 
 
+def _extract_non_negative_field(snapshot, keys):
+    """Return ``(present, is_none, value)`` for the first present key in ``keys``."""
+    for key in keys:
+        if key in snapshot:
+            raw = snapshot.get(key)
+            if raw is None:
+                return True, True, None
+            return True, False, _non_negative_number(raw)
+    return False, True, None
+
+
+def _compute_cache_hit_rate(snapshot):
+    """Compute today's cache hit rate in [0.0, 1.0], or None if unavailable/invalid.
+
+    Uses an explicit ``cache_hit_rate`` field when present, rejecting bool,
+    NaN, Inf, or out-of-range values. Otherwise derives
+    ``cache_read / (input + cache_read + cache_write)`` from token breakdown
+    fields when valid counts are available.
+    """
+    if not _has_snapshot(snapshot):
+        return None
+    if "cache_hit_rate" in snapshot and snapshot.get("cache_hit_rate") is not None:
+        rate = _finite_number(snapshot.get("cache_hit_rate"))
+        if rate is None or not (0.0 <= rate <= 1.0):
+            return None
+        return round(rate, 6)
+
+    has_inp, _, inp = _extract_non_negative_field(snapshot, ("input_tokens", "input"))
+    has_cr, _, cache_read = _extract_non_negative_field(
+        snapshot, ("cache_read_tokens", "cache_read")
+    )
+    if not has_inp or not has_cr or inp is None or cache_read is None:
+        return None
+    has_cw, cw_is_none, cache_write = _extract_non_negative_field(
+        snapshot, ("cache_write_tokens", "cache_write")
+    )
+    if has_cw and not cw_is_none and cache_write is None:
+        return None
+    if cache_write is None:
+        cache_write = 0.0
+
+    denom = inp + cache_read + cache_write
+    if not math.isfinite(denom) or denom <= 0.0:
+        return None
+    rate = cache_read / denom
+    if not math.isfinite(rate) or not (0.0 <= rate <= 1.0):
+        return None
+    return round(rate, 6)
+
+
+def _compute_effective_usd_per_1m(snapshot):
+    """Compute effective USD per 1M tokens when tokens > 0 and cost is priced.
+
+    Returns ``None`` when snapshot is missing, ``tokens <= 0``, cost is missing,
+    negative, or non-finite, or ``unpriced_share`` indicates incomplete/invalid
+    pricing coverage.
+    """
+    if not _has_snapshot(snapshot):
+        return None
+    tokens = _positive_number(snapshot.get("tokens"))
+    if tokens is None:
+        return None
+    cost_usd = _non_negative_number(snapshot.get("cost_usd"))
+    if cost_usd is None:
+        return None
+    if "unpriced_share" in snapshot and snapshot.get("unpriced_share") is not None:
+        unpriced = _finite_number(snapshot.get("unpriced_share"))
+        if unpriced is None or unpriced != 0.0:
+            return None
+    try:
+        rate = (Decimal(str(cost_usd)) * Decimal(1_000_000)) / Decimal(str(tokens))
+    except (InvalidOperation, ZeroDivisionError, OverflowError):
+        return None
+    val = _decimal_to_float(rate)
+    if val is None or val < 0.0:
+        return None
+    return round(val, 4)
+
+
 def _short_date_label(raw_label) -> str:
     """Shorten an ISO date string to MM-DD, or sanitize arbitrary text."""
     text = _sanitize_text(raw_label)
@@ -714,17 +859,63 @@ def _stream_supports_unicode_sparkline(stream, *, lang: str = "en", compact: boo
         return False
 
 
-def _evaluate_alert(snapshot, alert_usd) -> dict:
-    """Evaluate whether snapshot spend meets or exceeds ``alert_usd``."""
-    limit = alert_usd if isinstance(alert_usd, Decimal) and alert_usd.is_finite() and alert_usd > 0 else None
-    limit_float = _decimal_to_float(limit)
-    if limit is None or not _has_snapshot(snapshot):
-        return {"triggered": False, "spent_usd": None, "limit_usd": limit_float}
-    spent = _non_negative_number(snapshot.get("cost_usd"))
-    if spent is None:
-        return {"triggered": False, "spent_usd": None, "limit_usd": limit_float}
-    triggered = Decimal(str(spent)) >= limit
-    return {"triggered": triggered, "spent_usd": spent, "limit_usd": limit_float}
+def _evaluate_alert(snapshot, alert_usd, alert_tokens=None) -> dict:
+    """Evaluate USD spend and/or token usage alert thresholds against snapshot."""
+    usd_limit = (
+        alert_usd
+        if isinstance(alert_usd, Decimal) and alert_usd.is_finite() and alert_usd > 0
+        else None
+    )
+    usd_limit_float = _decimal_to_float(usd_limit)
+    tok_limit = (
+        alert_tokens
+        if not isinstance(alert_tokens, bool)
+        and isinstance(alert_tokens, int)
+        and alert_tokens > 0
+        else None
+    )
+
+    spent_usd = None
+    usd_triggered = False
+    used_tokens = None
+    tokens_triggered = False
+
+    if _has_snapshot(snapshot):
+        if usd_limit is not None:
+            spent_usd = _non_negative_number(snapshot.get("cost_usd"))
+            if spent_usd is not None:
+                usd_triggered = Decimal(str(spent_usd)) >= usd_limit
+        if tok_limit is not None:
+            raw_tokens = snapshot.get("tokens")
+            if (
+                not isinstance(raw_tokens, bool)
+                and isinstance(raw_tokens, int)
+                and raw_tokens >= 0
+            ):
+                used_tokens = raw_tokens
+                tokens_triggered = used_tokens >= tok_limit
+            else:
+                tok_num = _non_negative_number(raw_tokens)
+                if tok_num is not None:
+                    used_tokens = tok_num
+                    tokens_triggered = Decimal(str(tok_num)) >= Decimal(tok_limit)
+
+    reasons = []
+    if usd_triggered:
+        reasons.append("usd")
+    if tokens_triggered:
+        reasons.append("tokens")
+
+    return {
+        "triggered": usd_triggered or tokens_triggered,
+        "spent_usd": spent_usd,
+        "limit_usd": usd_limit_float,
+        "usd_triggered": usd_triggered,
+        "tokens": used_tokens,
+        "limit_tokens": tok_limit,
+        "tokens_triggered": tokens_triggered,
+        "reasons": reasons,
+    }
 
 
 class _BellTracker:
@@ -1059,6 +1250,51 @@ def _format_tokens_per_hour(rate, *, lang: str = "en") -> str:
     return f"{int(round(val)):,} tok/h"
 
 
+def _format_efficiency_line(
+    cache_hit_rate,
+    effective_usd_per_1m,
+    strings,
+    *,
+    compact: bool = False,
+) -> str:
+    """Format cache hit rate and effective USD per 1M tokens when available."""
+    parts = []
+    hit = _finite_number(cache_hit_rate)
+    if hit is not None and 0.0 <= hit <= 1.0:
+        parts.append(f"{strings['cache_label']} {hit * 100.0:.1f}%")
+    eff = _non_negative_number(effective_usd_per_1m)
+    if eff is not None:
+        parts.append(f"{_format_cost(eff)}{strings['per_1m']}")
+    if not parts:
+        return ""
+    sep = " | " if compact else " \u00b7 "
+    return sep.join(parts)
+
+
+def _format_alert_banner(alert_state: dict, strings: dict) -> str:
+    """Format single or combined USD/token alert banner text."""
+    usd_hit = bool(alert_state.get("usd_triggered"))
+    tok_hit = bool(alert_state.get("tokens_triggered"))
+    if usd_hit and tok_hit:
+        return strings["alert_both_banner"].format(
+            spent=_format_cost(alert_state.get("spent_usd")),
+            usd_limit=_format_cost(alert_state.get("limit_usd")),
+            used=_format_tokens(alert_state.get("tokens")),
+            tok_limit=_format_tokens(alert_state.get("limit_tokens")),
+        )
+    if tok_hit:
+        return strings["alert_tokens_banner"].format(
+            used=_format_tokens(alert_state.get("tokens")),
+            limit=_format_tokens(alert_state.get("limit_tokens")),
+        )
+    if usd_hit:
+        return strings["alert_banner"].format(
+            spent=_format_cost(alert_state.get("spent_usd")),
+            limit=_format_cost(alert_state.get("limit_usd")),
+        )
+    return ""
+
+
 def _format_activity_line(
     activity,
     strings,
@@ -1121,6 +1357,7 @@ def build_payload(
     budget_cfg=None,
     no_budget: bool = False,
     alert_usd=None,
+    alert_tokens=None,
     no_sparkline: bool = False,
 ) -> dict:
     """Build a JSON-serializable, path-free snapshot payload with derived metrics."""
@@ -1130,6 +1367,8 @@ def build_payload(
         tokens_per_min, usd_per_hour = _compute_rates(current, previous)
         burn_rate, est_eod = _compute_burn_rate(current)
         tokens_per_hour = _compute_tokens_per_hour(current)
+        cache_hit_rate = _compute_cache_hit_rate(current)
+        effective_usd_per_1m = _compute_effective_usd_per_1m(current)
         activity_sparkline = _extract_activity_sparkline(
             current, no_sparkline=no_sparkline
         )
@@ -1143,11 +1382,13 @@ def build_payload(
         tokens_per_min, usd_per_hour = None, None
         burn_rate, est_eod = None, None
         tokens_per_hour = None
+        cache_hit_rate = None
+        effective_usd_per_1m = None
         activity_sparkline = None
         resolved_budget = None
         tokens_val = None
 
-    alert_state = _evaluate_alert(current, alert_usd)
+    alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
     payload = {
         "has_snapshot": has_snap,
         "demo": is_demo,
@@ -1160,6 +1401,8 @@ def build_payload(
         "tokens_per_hour": tokens_per_hour,
         "cost_rate_usd_per_hour": _safe_round(usd_per_hour, 6),
         "unpriced_share": _non_negative_number(current.get("unpriced_share")) if has_snap else None,
+        "cache_hit_rate": cache_hit_rate,
+        "effective_usd_per_1m": effective_usd_per_1m,
         "top_source": (_sanitize_text(current.get("top_source")) or None) if has_snap else None,
         "top_source_label": (_sanitize_text(current.get("top_source_label")) or None) if has_snap else None,
         "top_share": _non_negative_number(current.get("top_share")) if has_snap else None,
@@ -1168,6 +1411,9 @@ def build_payload(
         "est_eod_usd": est_eod,
         "activity_sparkline": activity_sparkline,
         "alert_usd": alert_state["limit_usd"],
+        "alert_tokens": alert_state["limit_tokens"],
+        "alert_tokens_triggered": bool(alert_state["tokens_triggered"]),
+        "alert_reasons": list(alert_state["reasons"]),
         "alert_triggered": bool(alert_state["triggered"]),
     }
     if not has_snap:
@@ -1185,6 +1431,7 @@ def render_frame(
     budget_cfg=None,
     no_budget=False,
     alert_usd=None,
+    alert_tokens=None,
     compact=False,
     no_sparkline=False,
     unicode_ok=None,
@@ -1238,12 +1485,9 @@ def render_frame(
             (strings["hint"], strings["serve_hint"]),
         ]
     else:
-        alert_state = _evaluate_alert(current, alert_usd)
+        alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
         if alert_state["triggered"]:
-            banner = strings["alert_banner"].format(
-                spent=_format_cost(alert_state["spent_usd"]),
-                limit=_format_cost(alert_state["limit_usd"]),
-            )
+            banner = _format_alert_banner(alert_state, strings)
             lines.append(_truncate_line(banner, cols))
             lines.append(light_rule)
 
@@ -1281,6 +1525,17 @@ def render_frame(
         velocity_text = _format_tokens_per_hour(tokens_per_hour, lang=lang)
         if velocity_text:
             rows.append((strings["velocity"], velocity_text))
+
+        cache_hit_rate = _compute_cache_hit_rate(current)
+        effective_usd_per_1m = _compute_effective_usd_per_1m(current)
+        efficiency_text = _format_efficiency_line(
+            cache_hit_rate,
+            effective_usd_per_1m,
+            strings,
+            compact=is_compact,
+        )
+        if efficiency_text:
+            rows.append((strings["efficiency"], efficiency_text))
 
         activity_data = _extract_activity_sparkline(current, no_sparkline=no_sparkline)
         if activity_data is not None:
@@ -1337,6 +1592,9 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
     cost_usd = round(1.62 + step * 0.012, 4)
     month_spent = round(42.50 + step * 0.012, 2)
     monthly_limit = 100.0
+    input_tokens = int(tokens * 0.10)
+    cache_write_tokens = int(tokens * 0.04)
+    cache_read_tokens = int(tokens * 0.76)
     hourly_tokens = _build_demo_hourly_tokens(tokens, cur_dt.hour)
     return {
         "has_snapshot": True,
@@ -1346,6 +1604,9 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
         "cost_usd": cost_usd,
         "month_cost_usd": month_spent,
         "tokens": tokens,
+        "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
         "hourly_tokens": hourly_tokens,
         "top_source": "claude_code",
         "top_source_label": "Claude Code",
@@ -1482,6 +1743,7 @@ def _run_live_tty(
     *,
     no_budget: bool = False,
     alert_usd=None,
+    alert_tokens=None,
     bell: bool = False,
     compact: bool = False,
     no_sparkline: bool = False,
@@ -1532,7 +1794,7 @@ def _run_live_tty(
             if not demo and not no_budget:
                 budget_cfg = _load_readonly_budget_config()
 
-            alert_state = _evaluate_alert(current, alert_usd)
+            alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
             bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
 
             raw_cols = _terminal_width()
@@ -1548,6 +1810,7 @@ def _run_live_tty(
                 budget_cfg=budget_cfg,
                 no_budget=no_budget,
                 alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
                 compact=compact,
                 no_sparkline=no_sparkline,
                 unicode_ok=unicode_ok,
@@ -1651,9 +1914,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Highlight alert banner when estimated daily spend >= AMOUNT USD.",
     )
     parser.add_argument(
+        "--alert-tokens",
+        type=str,
+        default=None,
+        metavar="LIMIT",
+        help="Highlight alert banner when today's tokens >= LIMIT (e.g. 500k, 1.5M).",
+    )
+    parser.add_argument(
         "--bell",
         action="store_true",
-        help="Emit a single terminal bell when --alert-usd threshold is first crossed.",
+        help="Emit a single terminal bell when --alert-usd or --alert-tokens threshold is first crossed.",
     )
     parser.add_argument(
         "--compact",
@@ -1704,6 +1974,15 @@ def run_cli(raw_argv=None) -> int:
             _safe_write(sys.stderr, _STRINGS[err_lang]["err_alert_usd"] + "\n")
             return 2
 
+    alert_tokens = None
+    if args.alert_tokens is not None:
+        try:
+            alert_tokens = parse_alert_tokens(args.alert_tokens)
+        except ValueError:
+            err_lang = args.lang if args.lang in _STRINGS else lang_hint
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_alert_tokens"] + "\n")
+            return 2
+
     interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
     if args.json or args.once or not interactive:
         current, ok = _poll_snapshot(
@@ -1723,6 +2002,7 @@ def run_cli(raw_argv=None) -> int:
                 budget_cfg=budget_cfg,
                 no_budget=args.no_budget,
                 alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
                 no_sparkline=args.no_sparkline,
             )
             _safe_write(
@@ -1745,11 +2025,12 @@ def run_cli(raw_argv=None) -> int:
             budget_cfg=budget_cfg,
             no_budget=args.no_budget,
             alert_usd=alert_usd,
+            alert_tokens=alert_tokens,
             compact=args.compact,
             no_sparkline=args.no_sparkline,
             unicode_ok=unicode_ok,
         )
-        alert_state = _evaluate_alert(current, alert_usd)
+        alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
         bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
         _safe_write(sys.stdout, bell_prefix + frame + "\n")
         sys.stdout.flush()
@@ -1762,6 +2043,7 @@ def run_cli(raw_argv=None) -> int:
         demo=args.demo,
         no_budget=args.no_budget,
         alert_usd=alert_usd,
+        alert_tokens=alert_tokens,
         bell=args.bell,
         compact=args.compact,
         no_sparkline=args.no_sparkline,
