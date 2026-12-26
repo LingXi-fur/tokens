@@ -468,12 +468,18 @@ class BenchColdScanTests(unittest.TestCase):
             ["--sources", "bogus"],
             ["--sources", ""],
             ["--sources", "claude,"],
+            ["--sources", "claude,claude"],
+            ["--sources", "claude,codex,claude"],
             ["--small-files", "-1"],
             ["--small-lines", "-1"],
             ["--big-mb", "-2"],
             ["--big-mb", "abc"],
             ["--budget-cold-ms", "-1"],
+            ["--budget-cold-ms", "-0"],
+            ["--budget-cold-ms", "-0.0"],
+            ["--budget-cold-ms=-0e2"],
             ["--budget-cold-ms", "nan"],
+            ["--budget-warm-ms", "-0.0"],
             ["--budget-warm-ms", "inf"],
         ]
         for argv in bad_invocations:
@@ -481,10 +487,26 @@ class BenchColdScanTests(unittest.TestCase):
                 code, _, stderr = self._run_main(argv)
                 self.assertEqual(2, code)
                 self.assertTrue(stderr.strip())
-        with self.subTest(argv=["--sources", "claude", "--all-sources"]):
-            with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ctx:
-                self.bench.main(["--sources", "claude", "--all-sources"])
-            self.assertEqual(2, ctx.exception.code)
+        argparse_rejects = [
+            ["--budget-cold-ms", "-0e2"],
+            ["--sources", "claude", "--all-sources"],
+            ["--sources", "claude", "--sources", "codex"],
+            ["--all-sources", "--all-sources"],
+            ["--budget-cold-ms", "0", "--budget-cold-ms", "100000"],
+            ["--budget-warm-ms", "0", "--budget-warm-ms", "100000"],
+            ["--small-files", "1", "--small-files", "2"],
+            ["--small-lines", "1", "--small-lines", "2"],
+            ["--big-mb", "", "--big-mb", "1"],
+            ["--json", "--json"],
+            ["--keep", "--keep"],
+        ]
+        for argv in argparse_rejects:
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as ctx:
+                    self.bench.main(argv)
+                self.assertEqual(2, ctx.exception.code)
+                self.assertTrue(stderr.getvalue().strip())
 
     def test_sandbox_cleaned_and_state_restored_on_error(self):
         created = []

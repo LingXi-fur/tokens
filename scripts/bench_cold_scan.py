@@ -605,9 +605,10 @@ def _parse_sources_arg(raw: str) -> list[str]:
             raise ValueError(
                 f"unknown source '{part}'; choose from {', '.join(SUPPORTED_SOURCES)}"
             )
-        if part not in seen:
-            seen.add(part)
-            selected.append(part)
+        if part in seen:
+            raise ValueError(f"duplicate source '{part}' in --sources")
+        seen.add(part)
+        selected.append(part)
     return selected
 
 
@@ -639,7 +640,9 @@ def _parse_budget(raw: str | None, flag: str) -> float | None:
         value = float(raw)
     except ValueError as exc:
         raise ValueError(f"invalid {flag} value: '{raw}'") from exc
-    if not math.isfinite(value) or value < 0.0:
+    if not math.isfinite(value) or value < 0.0 or (
+        value == 0.0 and math.copysign(1.0, value) < 0.0
+    ):
         raise ValueError(f"{flag} must be a finite number >= 0")
     return value
 
@@ -648,27 +651,61 @@ def _format_rss(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1f}"
 
 
+class _OnceAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = getattr(namespace, "_seen_flags", None)
+        if seen is None:
+            seen = set()
+            setattr(namespace, "_seen_flags", seen)
+        if self.dest in seen:
+            parser.error(f"duplicate option: {option_string or self.dest}")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+class _OnceStoreTrueAction(argparse.Action):
+    def __init__(self, option_strings, dest, default=False, **kwargs):
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            nargs=0,
+            default=default,
+            **kwargs,
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = getattr(namespace, "_seen_flags", None)
+        if seen is None:
+            seen = set()
+            setattr(namespace, "_seen_flags", seen)
+        if self.dest in seen:
+            parser.error(f"duplicate option: {option_string or self.dest}")
+        seen.add(self.dest)
+        setattr(namespace, self.dest, True)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--small-files", type=int, default=3000)
-    parser.add_argument("--small-lines", type=int, default=20)
-    parser.add_argument("--big-mb", type=str, nargs="*", default=["30", "60", "120"])
+    parser.add_argument("--small-files", type=int, default=3000, action=_OnceAction)
+    parser.add_argument("--small-lines", type=int, default=20, action=_OnceAction)
+    parser.add_argument("--big-mb", type=str, nargs="*", default=["30", "60", "120"], action=_OnceAction)
     source_group = parser.add_mutually_exclusive_group()
     source_group.add_argument(
         "--sources",
         type=str,
         default=None,
+        action=_OnceAction,
         help=f"Comma-separated sources ({','.join(SUPPORTED_SOURCES)}); default: claude",
     )
     source_group.add_argument(
         "--all-sources",
-        action="store_true",
+        action=_OnceStoreTrueAction,
         help="Benchmark all supported synthetic sources",
     )
-    parser.add_argument("--json", action="store_true", help="Emit strict JSON summary without host paths")
-    parser.add_argument("--budget-cold-ms", type=str, default=None, help="Fail (exit 1) if cold_ms exceeds MS")
-    parser.add_argument("--budget-warm-ms", type=str, default=None, help="Fail (exit 1) if warm_ms exceeds MS")
-    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--json", action=_OnceStoreTrueAction, help="Emit strict JSON summary without host paths")
+    parser.add_argument("--budget-cold-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if cold_ms exceeds MS")
+    parser.add_argument("--budget-warm-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if warm_ms exceeds MS")
+    parser.add_argument("--keep", action=_OnceStoreTrueAction)
     return parser
 
 
