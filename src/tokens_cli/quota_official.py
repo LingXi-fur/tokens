@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import datetime, timezone
 
 CLAUDE_QUOTA_CACHE_SCHEMA = 1
@@ -20,6 +21,45 @@ CLAUDE_OFFICIAL_WINDOWS = (
 )
 MIN_PACE_ELAPSED_PCT = 5.0
 MAX_PROJECTED_UTILIZATION_PCT = 999.9
+
+_WINDOW_DEFAULTS = {
+    "five_hour": ("5h", SHORT_WINDOW_MINUTES * 60),
+    "seven_day": ("week", WEEK_WINDOW_MINUTES * 60),
+    "extra_usage": ("extra", None),
+}
+_KNOWN_WINDOW_ORDER = ("five_hour", "seven_day", "extra_usage")
+
+_MD_ANSI_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[@-Z\\-_]"
+    r")"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+_MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
+_MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MD_PATH_RE = re.compile(
+    r"(?:"
+    r"file://[^\s|]+"
+    r"|[A-Za-z]:[\\/][^\s|]+"
+    r"|(?<![\w/])~[\\/][^\s|]+"
+    r"|(?<![\w/])/(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*)?"
+    r"|(?<![\w/])/(?:[A-Za-z._-][^/\s|]*/)+[^\s|]*"
+    r")"
+)
+_MD_WS_RE = re.compile(r"\s+")
+
+_STATUS_LABELS_ZH = {
+    "safe": "安全",
+    "caution": "谨慎",
+    "high": "高风险",
+    "exhausted": "已耗尽",
+    "expired": "已过期",
+    "stale": "已过期",
+    "unknown": "未知",
+}
 
 
 def _epoch(value):
@@ -209,3 +249,372 @@ def summarize_claude_official(official_cache, now, *, tz=timezone.utc):
             "pace": pace,
         })
     return windows
+
+
+def _extract_utilization(window_summary):
+    """Return validated utilization percentage in [0.0, 100.0] or None."""
+    raw = None
+    for key in ("utilization", "used_percent", "used_percentage"):
+        if key in window_summary:
+            raw = window_summary.get(key)
+            break
+    value = _number(raw)
+    if value is None or value < 0.0 or value > 100.0:
+        return None
+    return value
+
+
+def _extract_window_seconds(window_summary):
+    """Return validated positive window duration in seconds or None."""
+    seconds = _number(window_summary.get("window_seconds"))
+    if seconds is not None and seconds > 0.0:
+        return seconds
+    minutes = _number(window_summary.get("window_minutes"))
+    if minutes is not None and minutes > 0.0:
+        total = minutes * 60.0
+        if math.isfinite(total) and total > 0.0:
+            return total
+    return None
+
+
+def _zero_norm(value):
+    return 0.0 if value == 0.0 else value
+
+
+def _unknown_headroom():
+    return {
+        "remaining_pct": None,
+        "remaining_hours": None,
+        "safe_hourly_pct": None,
+        "projected_end_pct": None,
+        "risk_level": "unknown",
+    }
+
+
+def forecast_window_headroom(window_summary, *, now=None):
+    """Compute safe hourly headroom and risk classification for a quota window.
+
+    Pure read-only helper with zero I/O. Strictly rejects ``bool``, ``NaN``,
+    ``Inf``, negative, and out-of-range values so the returned mapping is always
+    safe for ``json.dumps(..., allow_nan=False)``.
+    """
+    if not isinstance(window_summary, dict):
+        return _unknown_headroom()
+
+    status = window_summary.get("status")
+    status_norm = status.strip().lower() if isinstance(status, str) else ""
+    marked_stale = status_norm in ("expired", "stale")
+
+    used = None if marked_stale else _extract_utilization(window_summary)
+    remaining_pct = None
+    if used is not None:
+        rem = max(0.0, min(100.0, 100.0 - used))
+        if math.isfinite(rem):
+            remaining_pct = _zero_norm(round(rem, 1))
+
+    now_ts = (
+        datetime.now(timezone.utc).timestamp()
+        if now is None
+        else _to_epoch(now)
+    )
+    if now_ts is not None and not math.isfinite(now_ts):
+        now_ts = None
+
+    reset_ts = _to_epoch(window_summary.get("resets_at"))
+    if reset_ts is not None and not math.isfinite(reset_ts):
+        reset_ts = None
+
+    remaining_seconds = None
+    remaining_hours = None
+    past_reset = False
+    if reset_ts is not None and now_ts is not None:
+        diff = reset_ts - now_ts
+        if math.isfinite(diff):
+            remaining_seconds = diff
+            if diff <= 0.0:
+                past_reset = True
+                remaining_hours = 0.0
+            else:
+                raw_hours = diff / 3600.0
+                if math.isfinite(raw_hours) and raw_hours >= 0.0:
+                    remaining_hours = _zero_norm(round(raw_hours, 2))
+
+    safe_hourly_pct = None
+    if (
+        not marked_stale
+        and not past_reset
+        and remaining_pct is not None
+        and remaining_seconds is not None
+        and remaining_seconds > 0.0
+    ):
+        raw_hours = remaining_seconds / 3600.0
+        if math.isfinite(raw_hours) and raw_hours > 0.0:
+            rate = remaining_pct / raw_hours
+            if math.isfinite(rate) and rate >= 0.0:
+                safe_hourly_pct = _zero_norm(round(rate, 2))
+
+    projected_end_pct = None
+    pace_status = None
+    eta_minutes = None
+    if not marked_stale and not past_reset and used is not None:
+        raw_pace = window_summary.get("pace")
+        if isinstance(raw_pace, dict):
+            raw_proj = _number(raw_pace.get("projected_utilization_pct"))
+            if raw_proj is not None and raw_proj >= 0.0:
+                projected_end_pct = _zero_norm(
+                    round(min(MAX_PROJECTED_UTILIZATION_PCT, raw_proj), 1)
+                )
+            raw_status = raw_pace.get("status_level")
+            if isinstance(raw_status, str):
+                pace_status = raw_status.strip().lower()
+            raw_eta = _number(raw_pace.get("eta_to_limit_minutes"))
+            if raw_eta is not None and raw_eta > 0.0:
+                eta_minutes = raw_eta
+        else:
+            window_seconds = _extract_window_seconds(window_summary)
+            if window_seconds is not None and reset_ts is not None and now_ts is not None:
+                computed = compute_window_pace(used, reset_ts, window_seconds, now_ts)
+                if isinstance(computed, dict):
+                    raw_proj = _number(computed.get("projected_utilization_pct"))
+                    if raw_proj is not None and raw_proj >= 0.0:
+                        projected_end_pct = _zero_norm(
+                            round(min(MAX_PROJECTED_UTILIZATION_PCT, raw_proj), 1)
+                        )
+                    raw_status = computed.get("status_level")
+                    if isinstance(raw_status, str):
+                        pace_status = raw_status.strip().lower()
+                    raw_eta = _number(computed.get("eta_to_limit_minutes"))
+                    if raw_eta is not None and raw_eta > 0.0:
+                        eta_minutes = raw_eta
+
+    if marked_stale or past_reset or used is None:
+        risk_level = "unknown"
+    elif used >= 100.0:
+        risk_level = "exhausted"
+    elif (
+        used >= 90.0
+        or pace_status == "critical"
+        or (projected_end_pct is not None and projected_end_pct >= 120.0)
+        or (eta_minutes is not None and eta_minutes <= 60.0)
+    ):
+        risk_level = "high"
+    elif (
+        used >= 75.0
+        or pace_status == "warn"
+        or (projected_end_pct is not None and projected_end_pct >= 100.0)
+    ):
+        risk_level = "caution"
+    else:
+        risk_level = "safe"
+
+    return {
+        "remaining_pct": remaining_pct,
+        "remaining_hours": remaining_hours,
+        "safe_hourly_pct": safe_hourly_pct,
+        "projected_end_pct": projected_end_pct,
+        "risk_level": risk_level,
+    }
+
+
+def _md_cell(value, *, fallback="\u2014"):
+    """Sanitize untrusted text for safe single-cell Markdown table output."""
+    if value is None:
+        return fallback
+    text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_BIDI_RE.sub("", text)
+    text = _MD_CTRL_RE.sub(" ", text)
+    text = _MD_PATH_RE.sub("", text)
+    text = _MD_WS_RE.sub(" ", text).strip()
+    if not text:
+        return fallback
+    # Escape backslashes before pipes so `\|` cannot escape the cell separator.
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _fmt_pct(value):
+    num = _number(value)
+    if num is None:
+        return "\u2014"
+    return f"{_zero_norm(round(num, 1)):.1f}%"
+
+
+def _fmt_rate(value):
+    num = _number(value)
+    if num is None:
+        return "\u2014"
+    return f"{_zero_norm(round(num, 2)):.2f}%/h"
+
+
+def _normalize_window_item(item, *, default_label=None, default_seconds=None):
+    if not isinstance(item, dict):
+        return None
+    normalized = dict(item)
+    if default_label is not None and not normalized.get("window"):
+        normalized["window"] = default_label
+    if (
+        default_seconds is not None
+        and _extract_window_seconds(normalized) is None
+    ):
+        normalized["window_seconds"] = default_seconds
+    return normalized
+
+
+def _extract_official_windows(summary):
+    """Extract normalized window dicts and top-level stale hint from ``summary``."""
+    top_stale = False
+    if isinstance(summary, (list, tuple)):
+        return [dict(item) for item in summary if isinstance(item, dict)], top_stale
+    if not isinstance(summary, dict):
+        return [], False
+
+    status = summary.get("status")
+    if isinstance(status, str) and status.strip().lower() in ("expired", "stale"):
+        top_stale = True
+    if summary.get("stale") is True:
+        top_stale = True
+    expired_reason = summary.get("expired_reason")
+    if isinstance(expired_reason, str) and expired_reason.strip().lower() in ("stale", "past_reset"):
+        top_stale = True
+
+    raw_windows = summary.get("windows")
+    result = []
+    if isinstance(raw_windows, (list, tuple)):
+        for item in raw_windows:
+            norm = _normalize_window_item(item)
+            if norm is not None:
+                result.append(norm)
+        return result, top_stale
+
+    if isinstance(raw_windows, dict):
+        ordered_keys = [k for k in _KNOWN_WINDOW_ORDER if k in raw_windows]
+        extra_keys = sorted(
+            str(k) for k in raw_windows.keys() if k not in _WINDOW_DEFAULTS
+        )
+        for key in ordered_keys + extra_keys:
+            default_label, default_seconds = _WINDOW_DEFAULTS.get(key, (str(key), None))
+            norm = _normalize_window_item(
+                raw_windows.get(key),
+                default_label=default_label,
+                default_seconds=default_seconds,
+            )
+            if norm is not None:
+                if "window_key" not in norm:
+                    norm["window_key"] = str(key)
+                result.append(norm)
+        return result, top_stale
+
+    for key in _KNOWN_WINDOW_ORDER:
+        if key in summary:
+            default_label, default_seconds = _WINDOW_DEFAULTS[key]
+            norm = _normalize_window_item(
+                summary.get(key),
+                default_label=default_label,
+                default_seconds=default_seconds,
+            )
+            if norm is not None:
+                if "window_key" not in norm:
+                    norm["window_key"] = key
+                result.append(norm)
+    return result, top_stale
+
+
+def render_official_quota_markdown(summary, *, lang="en", now=None):
+    """Render a compact bilingual Markdown pace card for official quota windows.
+
+    Never invents missing official values and sanitizes ANSI/OSC/bidi/control
+    sequences, local paths, and Markdown table metacharacters.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    title = "### 官方配额节奏" if is_zh else "### Official Quota Pace"
+    header = (
+        "| 窗口 | 已用 | 剩余 | 安全速率/小时 | 预计结束 | 状态 |"
+        if is_zh
+        else "| Window | Used | Remaining | Safe Pace/hr | Projected | Status |"
+    )
+    separator = "| --- | --- | --- | --- | --- | --- |"
+
+    windows, top_stale = _extract_official_windows(summary)
+    if not windows:
+        if top_stale:
+            note = (
+                "缓存的官方配额数据已过期或陈旧，暂无有效数值。"
+                if is_zh
+                else "Cached official quota data is expired or stale; no current figures are available."
+            )
+        else:
+            note = (
+                "暂无官方配额缓存数据。"
+                if is_zh
+                else "No official quota data cached yet."
+            )
+        return "\n".join((title, "", note))
+
+    now_ts = (
+        datetime.now(timezone.utc).timestamp()
+        if now is None
+        else _to_epoch(now)
+    )
+
+    rows = []
+    stale_count = 0
+    for item in windows:
+        if top_stale and not item.get("status"):
+            item = dict(item, status="stale")
+        status_raw = item.get("status")
+        status_norm = status_raw.strip().lower() if isinstance(status_raw, str) else ""
+        reason_raw = item.get("expired_reason")
+        reason_norm = reason_raw.strip().lower() if isinstance(reason_raw, str) else ""
+
+        reset_ts = _to_epoch(item.get("resets_at"))
+        past_reset = (
+            reset_ts is not None
+            and now_ts is not None
+            and math.isfinite(reset_ts)
+            and math.isfinite(now_ts)
+            and reset_ts <= now_ts
+        )
+        is_expired = status_norm in ("expired", "stale") or past_reset
+
+        label_src = item.get("window") or item.get("window_key") or item.get("label")
+        label = _md_cell(label_src)
+
+        if is_expired:
+            stale_count += 1
+            status_key = "stale" if (status_norm == "stale" or reason_norm == "stale") else "expired"
+            status_text = _STATUS_LABELS_ZH[status_key] if is_zh else status_key
+            rows.append(f"| {label} | \u2014 | \u2014 | \u2014 | \u2014 | {status_text} |")
+            continue
+
+        used = _extract_utilization(item)
+        headroom = forecast_window_headroom(item, now=now_ts if now_ts is not None else now)
+        status_key = headroom["risk_level"]
+        status_text = (
+            _STATUS_LABELS_ZH.get(status_key, _STATUS_LABELS_ZH["unknown"])
+            if is_zh
+            else status_key
+        )
+        rows.append(
+            f"| {label} | {_fmt_pct(used)} | {_fmt_pct(headroom['remaining_pct'])} "
+            f"| {_fmt_rate(headroom['safe_hourly_pct'])} | {_fmt_pct(headroom['projected_end_pct'])} "
+            f"| {_md_cell(status_text)} |"
+        )
+
+    lines = [title, "", header, separator]
+    lines.extend(rows)
+
+    if stale_count == len(windows):
+        note = (
+            "> 提示：缓存的官方配额数据已过期或陈旧，已省略过期数值。"
+            if is_zh
+            else "> Note: Cached official quota data is expired or stale; figures are omitted."
+        )
+        lines.extend(["", note])
+    elif stale_count > 0:
+        note = (
+            "> 提示：部分缓存窗口已过期或陈旧，未展示过期数值。"
+            if is_zh
+            else "> Note: Some cached windows are expired or stale and are shown without figures."
+        )
+        lines.extend(["", note])
+
+    return "\n".join(lines)

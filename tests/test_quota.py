@@ -2441,3 +2441,496 @@ class QuotaFleetSummaryTests(unittest.TestCase):
         self.assertIsInstance(quota._median([Decimal("1.1"), Decimal("2.2")]), Decimal)
         self.assertEqual(2.5, quota._median([3.5, 1.5]))
 
+
+class OfficialQuotaHeadroomAndMarkdownTests(unittest.TestCase):
+    """Contracts for quota_official.forecast_window_headroom and render_official_quota_markdown."""
+
+    def test_forecast_window_headroom_risk_levels_and_math(self):
+        from tokens_cli import quota_official
+
+        # Safe: 5h window, 2.5h elapsed (50%), 25% used -> 75% left, 30%/h safe, 50% projected.
+        safe = quota_official.forecast_window_headroom(
+            {
+                "utilization": 25.0,
+                "resets_at": (NOW + timedelta(hours=2, minutes=30)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(75.0, safe["remaining_pct"])
+        self.assertEqual(2.5, safe["remaining_hours"])
+        self.assertEqual(30.0, safe["safe_hourly_pct"])
+        self.assertEqual(50.0, safe["projected_end_pct"])
+        self.assertEqual("safe", safe["risk_level"])
+
+        # Zero usage at 50% elapsed -> 100% left, projected 0.0%, safe.
+        zero = quota_official.forecast_window_headroom(
+            {
+                "utilization": 0.0,
+                "resets_at": (NOW + timedelta(hours=2, minutes=30)).timestamp(),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(100.0, zero["remaining_pct"])
+        self.assertEqual(40.0, zero["safe_hourly_pct"])
+        self.assertEqual(0.0, zero["projected_end_pct"])
+        self.assertEqual("safe", zero["risk_level"])
+
+        # Caution via projection (100%..119.9%): 5h window, 2h elapsed (40%), 42% used -> 105% projected.
+        caution_proj = quota_official.forecast_window_headroom(
+            {
+                "utilization": 42.0,
+                "resets_at": NOW + timedelta(hours=3),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(58.0, caution_proj["remaining_pct"])
+        self.assertEqual(3.0, caution_proj["remaining_hours"])
+        self.assertEqual(19.33, caution_proj["safe_hourly_pct"])
+        self.assertEqual(105.0, caution_proj["projected_end_pct"])
+        self.assertEqual("caution", caution_proj["risk_level"])
+
+        # Caution via high utilization (>= 75% but projected < 100%).
+        caution_used = quota_official.forecast_window_headroom(
+            {
+                "utilization": 76.0,
+                "resets_at": NOW + timedelta(hours=1),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(24.0, caution_used["remaining_pct"])
+        self.assertEqual(24.0, caution_used["safe_hourly_pct"])
+        self.assertEqual(95.0, caution_used["projected_end_pct"])
+        self.assertEqual("caution", caution_used["risk_level"])
+
+        # High via projected >= 120% (5h window, 40% elapsed, 56% used -> 140% projected).
+        high_proj = quota_official.forecast_window_headroom(
+            {
+                "utilization": 56.0,
+                "resets_at": NOW + timedelta(hours=3),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(44.0, high_proj["remaining_pct"])
+        self.assertEqual(14.67, high_proj["safe_hourly_pct"])
+        self.assertEqual(140.0, high_proj["projected_end_pct"])
+        self.assertEqual("high", high_proj["risk_level"])
+
+        # High via used >= 90%.
+        high_used = quota_official.forecast_window_headroom(
+            {
+                "utilization": 91.0,
+                "resets_at": NOW + timedelta(minutes=30),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(9.0, high_used["remaining_pct"])
+        self.assertEqual(0.5, high_used["remaining_hours"])
+        self.assertEqual(18.0, high_used["safe_hourly_pct"])
+        self.assertEqual("high", high_used["risk_level"])
+
+        # Exhausted: 100% used with future reset -> 0.0% remaining, 0.0%/h safe pace.
+        exhausted = quota_official.forecast_window_headroom(
+            {
+                "utilization": 100.0,
+                "resets_at": NOW + timedelta(hours=2),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(0.0, exhausted["remaining_pct"])
+        self.assertEqual(2.0, exhausted["remaining_hours"])
+        self.assertEqual(0.0, exhausted["safe_hourly_pct"])
+        self.assertEqual("exhausted", exhausted["risk_level"])
+
+        # Very near 100% (99.96%) must stay "high", not "exhausted".
+        near_full = quota_official.forecast_window_headroom(
+            {
+                "utilization": 99.96,
+                "resets_at": NOW + timedelta(hours=1),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual("high", near_full["risk_level"])
+
+        for result in (safe, zero, caution_proj, caution_used, high_proj, high_used, exhausted, near_full):
+            raw = json.dumps(result, allow_nan=False)
+            self.assertNotIn("NaN", raw)
+            self.assertNotIn("Infinity", raw)
+            self.assertNotIn("-0.0", raw)
+
+    def test_forecast_window_headroom_early_reset_expired_and_pace_override(self):
+        from tokens_cli import quota_official
+
+        # Just reset (4m elapsed = 1.3% < 5%): projected_end_pct stays None, safe_hourly_pct computed.
+        early = quota_official.forecast_window_headroom(
+            {
+                "utilization": 10.0,
+                "resets_at": NOW + timedelta(seconds=5 * 3600 - 4 * 60),
+                "window_seconds": 5 * 3600,
+            },
+            now=NOW,
+        )
+        self.assertEqual(90.0, early["remaining_pct"])
+        self.assertIsNotNone(early["safe_hourly_pct"])
+        self.assertIsNone(early["projected_end_pct"])
+        self.assertEqual("safe", early["risk_level"])
+
+        # Exact reset (remaining == 0) and past reset: no div-by-zero / Inf, safe_hourly_pct None.
+        for delta in (timedelta(seconds=0), timedelta(minutes=-5)):
+            expired = quota_official.forecast_window_headroom(
+                {
+                    "utilization": 40.0,
+                    "resets_at": NOW + delta,
+                    "window_seconds": 5 * 3600,
+                },
+                now=NOW,
+            )
+            self.assertEqual(60.0, expired["remaining_pct"])
+            self.assertEqual(0.0, expired["remaining_hours"])
+            self.assertIsNone(expired["safe_hourly_pct"])
+            self.assertIsNone(expired["projected_end_pct"])
+            self.assertEqual("unknown", expired["risk_level"])
+            json.dumps(expired, allow_nan=False)
+
+        # Explicit status="expired" or "stale" omits utilization-derived metrics.
+        for st in ("expired", "stale"):
+            res = quota_official.forecast_window_headroom(
+                {
+                    "used_percent": 50.0,
+                    "status": st,
+                    "resets_at": NOW + timedelta(hours=2),
+                    "window_minutes": 300,
+                },
+                now=NOW,
+            )
+            self.assertIsNone(res["remaining_pct"])
+            self.assertIsNone(res["safe_hourly_pct"])
+            self.assertIsNone(res["projected_end_pct"])
+            self.assertEqual("unknown", res["risk_level"])
+
+        # Pre-computed pace dict with projected=None is respected honestly.
+        paced_none = quota_official.forecast_window_headroom(
+            {
+                "utilization": 20.0,
+                "resets_at": NOW + timedelta(hours=2),
+                "window_seconds": 5 * 3600,
+                "pace": {
+                    "projected_utilization_pct": None,
+                    "status_level": "ok",
+                    "eta_to_limit_minutes": None,
+                },
+            },
+            now=NOW,
+        )
+        self.assertIsNone(paced_none["projected_end_pct"])
+        self.assertEqual("safe", paced_none["risk_level"])
+
+        # Pre-computed pace dict with malformed NaN/bool does not leak or crash.
+        paced_bad = quota_official.forecast_window_headroom(
+            {
+                "utilization": 20.0,
+                "resets_at": NOW + timedelta(hours=2),
+                "window_seconds": 5 * 3600,
+                "pace": {
+                    "projected_utilization_pct": float("nan"),
+                    "status_level": "critical",
+                    "eta_to_limit_minutes": True,
+                },
+            },
+            now=NOW,
+        )
+        self.assertIsNone(paced_bad["projected_end_pct"])
+        self.assertEqual("high", paced_bad["risk_level"])
+        json.dumps(paced_bad, allow_nan=False)
+
+        # Direct summarize_claude_official() output feeds straight in.
+        cache = {
+            "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+            "windows": {
+                "five_hour": {
+                    "used_percentage": 30.0,
+                    "resets_at": (NOW + timedelta(hours=2, minutes=30)).timestamp(),
+                    "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                },
+                "seven_day": {
+                    "used_percentage": 50.0,
+                    "resets_at": (NOW + timedelta(days=3, hours=12)).timestamp(),
+                    "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                },
+            },
+        }
+        summarized = quota_official.summarize_claude_official(cache, NOW, tz=TZ)
+        h5 = quota_official.forecast_window_headroom(summarized[0], now=NOW)
+        h7 = quota_official.forecast_window_headroom(summarized[1], now=NOW)
+        self.assertEqual(70.0, h5["remaining_pct"])
+        self.assertEqual(28.0, h5["safe_hourly_pct"])
+        self.assertEqual(60.0, h5["projected_end_pct"])
+        self.assertEqual("safe", h5["risk_level"])
+        self.assertEqual(50.0, h7["remaining_pct"])
+        self.assertEqual(84.0, h7["remaining_hours"])
+        self.assertEqual(0.6, h7["safe_hourly_pct"])
+        self.assertEqual(100.0, h7["projected_end_pct"])
+        self.assertEqual("caution", h7["risk_level"])
+
+    def test_forecast_window_headroom_rejects_bool_nan_inf_negative_and_overflow(self):
+        from tokens_cli import quota_official
+
+        for bad_input in (None, [], "bad", 42, True):
+            self.assertEqual(
+                {
+                    "remaining_pct": None,
+                    "remaining_hours": None,
+                    "safe_hourly_pct": None,
+                    "projected_end_pct": None,
+                    "risk_level": "unknown",
+                },
+                quota_official.forecast_window_headroom(bad_input, now=NOW),
+            )
+
+        for bad_used in (True, False, float("nan"), float("inf"), float("-inf"), -0.1, 100.1, 150.0, "40", None):
+            res = quota_official.forecast_window_headroom(
+                {
+                    "utilization": bad_used,
+                    "resets_at": NOW + timedelta(hours=2),
+                    "window_seconds": 5 * 3600,
+                },
+                now=NOW,
+            )
+            self.assertIsNone(res["remaining_pct"], msg=f"bad_used={bad_used!r}")
+            self.assertIsNone(res["safe_hourly_pct"], msg=f"bad_used={bad_used!r}")
+            self.assertIsNone(res["projected_end_pct"], msg=f"bad_used={bad_used!r}")
+            self.assertEqual("unknown", res["risk_level"], msg=f"bad_used={bad_used!r}")
+            json.dumps(res, allow_nan=False)
+
+        # Malformed utilization must not silently fall back to used_percent.
+        masked = quota_official.forecast_window_headroom(
+            {"utilization": float("nan"), "used_percent": 20.0, "resets_at": NOW + timedelta(hours=2)},
+            now=NOW,
+        )
+        self.assertIsNone(masked["remaining_pct"])
+        self.assertEqual("unknown", masked["risk_level"])
+
+        # Bad resets_at / window_seconds / now never raise or emit NaN/Inf.
+        for bad_reset in (True, float("nan"), float("inf"), float("-inf"), "invalid"):
+            res = quota_official.forecast_window_headroom(
+                {"utilization": 30.0, "resets_at": bad_reset, "window_seconds": 5 * 3600},
+                now=NOW,
+            )
+            self.assertEqual(70.0, res["remaining_pct"])
+            self.assertIsNone(res["remaining_hours"])
+            self.assertIsNone(res["safe_hourly_pct"])
+            self.assertIsNone(res["projected_end_pct"])
+            json.dumps(res, allow_nan=False)
+
+        overflow = quota_official.forecast_window_headroom(
+            {"utilization": 30.0, "resets_at": 1e20, "window_seconds": 5 * 3600},
+            now=NOW,
+        )
+        self.assertEqual(70.0, overflow["remaining_pct"])
+        json.dumps(overflow, allow_nan=False)
+
+        bad_now = quota_official.forecast_window_headroom(
+            {"utilization": 30.0, "resets_at": NOW + timedelta(hours=2), "window_seconds": 5 * 3600},
+            now=float("nan"),
+        )
+        self.assertEqual(70.0, bad_now["remaining_pct"])
+        self.assertIsNone(bad_now["remaining_hours"])
+        json.dumps(bad_now, allow_nan=False)
+
+    def test_render_official_quota_markdown_en_zh_and_multi_window_shapes(self):
+        from tokens_cli import quota_official
+
+        cache = {
+            "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+            "windows": {
+                "five_hour": {
+                    "used_percentage": 42.0,
+                    "resets_at": (NOW + timedelta(hours=2)).timestamp(),
+                    "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                },
+                "seven_day": {
+                    "used_percentage": 80.0,
+                    "resets_at": (NOW + timedelta(days=2)).timestamp(),
+                    "observed_at": (NOW - timedelta(minutes=2)).timestamp(),
+                },
+            },
+        }
+        summarized = quota_official.summarize_claude_official(cache, NOW, tz=TZ)
+        md_en = quota_official.render_official_quota_markdown(summarized, lang="en", now=NOW)
+        self.assertIn("| Window | Used | Remaining | Safe Pace/hr | Projected | Status |", md_en)
+        self.assertIn("| 5h | 42.0% | 58.0% | 29.00%/h | 70.0% | safe |", md_en)
+        self.assertIn("| week | 80.0% | 20.0% | 0.42%/h | 112.0% | caution |", md_en)
+
+        md_zh = quota_official.render_official_quota_markdown(summarized, lang="zh", now=NOW)
+        self.assertIn("| 窗口 | 已用 | 剩余 | 安全速率/小时 | 预计结束 | 状态 |", md_zh)
+        self.assertIn("安全", md_zh)
+        self.assertIn("谨慎", md_zh)
+
+        # Multi-window dict including extra_usage without resets_at stays honest.
+        multi = {
+            "windows": {
+                "five_hour": {
+                    "utilization": 25.0,
+                    "resets_at": (NOW + timedelta(hours=2, minutes=30)).isoformat(),
+                },
+                "seven_day": {
+                    "utilization": 92.0,
+                    "resets_at": (NOW + timedelta(days=1)).isoformat(),
+                },
+                "extra_usage": {
+                    "used_percentage": 15.0,
+                },
+            }
+        }
+        snapshot_copy = json.dumps(multi, sort_keys=True)
+        md_multi = quota_official.render_official_quota_markdown(multi, lang="en", now=NOW)
+        self.assertEqual(snapshot_copy, json.dumps(multi, sort_keys=True))
+        self.assertIn("| 5h |", md_multi)
+        self.assertIn("| week |", md_multi)
+        self.assertIn("| extra | 15.0% | 85.0% | \u2014 | \u2014 | safe |", md_multi)
+        self.assertIn("| week | 92.0% | 8.0% | 0.33%/h | 107.3% | high |", md_multi)
+        # Ensure deterministic ordering: 5h -> week -> extra.
+        self.assertLess(md_multi.index("| 5h |"), md_multi.index("| week |"))
+        self.assertLess(md_multi.index("| week |"), md_multi.index("| extra |"))
+
+        # Top-level window keys dict also supported.
+        top_level = {
+            "five_hour": {"used_percentage": 100.0, "resets_at": (NOW + timedelta(hours=1)).isoformat()},
+        }
+        md_top = quota_official.render_official_quota_markdown(top_level, lang="zh-CN", now=NOW)
+        self.assertIn("已耗尽", md_top)
+        self.assertIn("0.00%/h", md_top)
+
+    def test_render_official_quota_markdown_missing_stale_and_expired_honesty(self):
+        from tokens_cli import quota_official
+
+        for empty in (None, {}, [], "not-a-dict", 123, {"windows": "bad"}):
+            en = quota_official.render_official_quota_markdown(empty, lang="en", now=NOW)
+            zh = quota_official.render_official_quota_markdown(empty, lang="zh", now=NOW)
+            self.assertIn("No official quota data cached yet.", en)
+            self.assertIn("暂无官方配额缓存数据。", zh)
+
+        # All expired/stale windows omit numeric percentages and show honest notice.
+        stale_all = {
+            "windows": [
+                {
+                    "window": "5h",
+                    "status": "expired",
+                    "expired_reason": "stale",
+                    "used_percent": 88.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                    "window_minutes": 300,
+                },
+                {
+                    "window": "week",
+                    "status": "current",
+                    "used_percent": 77.0,
+                    "resets_at": (NOW - timedelta(minutes=1)).isoformat(),
+                    "window_minutes": 10080,
+                },
+            ]
+        }
+        en_stale = quota_official.render_official_quota_markdown(stale_all, lang="en", now=NOW)
+        zh_stale = quota_official.render_official_quota_markdown(stale_all, lang="zh", now=NOW)
+        self.assertNotIn("88.0%", en_stale)
+        self.assertNotIn("77.0%", en_stale)
+        self.assertIn("stale", en_stale)
+        self.assertIn("expired", en_stale)
+        self.assertIn("figures are omitted", en_stale)
+        self.assertIn("已过期", zh_stale)
+        self.assertIn("已省略过期数值", zh_stale)
+
+        # Partial stale keeps fresh row intact and omits expired row's numbers.
+        partial = [
+            {
+                "window": "5h",
+                "status": "current",
+                "used_percent": 30.0,
+                "resets_at": (NOW + timedelta(hours=2, minutes=30)).isoformat(),
+                "window_minutes": 300,
+            },
+            {
+                "window": "week",
+                "status": "expired",
+                "expired_reason": "stale",
+                "used_percent": 99.0,
+                "resets_at": (NOW + timedelta(days=2)).isoformat(),
+                "window_minutes": 10080,
+            },
+        ]
+        md_partial = quota_official.render_official_quota_markdown(partial, lang="en", now=NOW)
+        self.assertIn("30.0%", md_partial)
+        self.assertNotIn("99.0%", md_partial)
+        self.assertIn("Some cached windows are expired or stale", md_partial)
+
+        # Top-level stale with empty windows shows stale notice instead of missing.
+        md_top_stale = quota_official.render_official_quota_markdown({"stale": True, "windows": []}, lang="en", now=NOW)
+        self.assertIn("expired or stale", md_top_stale)
+
+    def test_render_official_quota_markdown_sanitizes_ansi_bidi_paths_and_table_injection(self):
+        from tokens_cli import quota_official
+
+        evil = [
+            {
+                "window": (
+                    "5h\x1b[31m\x1b]8;;file:///Users/alice/secret\x07\x1b]0;bad\x1b\\"
+                    "\x9b1m\u202e\u2066\u200b\ufeff\r\n"
+                    "/Users/alice/private/repo /home/bob/x C:\\Users\\bob\\f.json "
+                    "~/secret/cache file:///tmp/leak.json \\| injected"
+                ),
+                "utilization": 20.0,
+                "resets_at": (NOW + timedelta(hours=2, minutes=30)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            {
+                "window": "\x1b[31m\u202e/Users/alice/only_path",
+                "utilization": float("nan"),
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            "not-a-dict-row",
+            {"window": "bool_row", "utilization": True, "resets_at": float("inf")},
+        ]
+        md = quota_official.render_official_quota_markdown(evil, lang=None, now=NOW)
+        for forbidden in (
+            "\x1b",
+            "\x9b",
+            "\x07",
+            "\u202e",
+            "\u2066",
+            "\u200b",
+            "\ufeff",
+            "/Users/alice",
+            "/home/bob",
+            "C:\\Users\\bob",
+            "~/secret",
+            "file:///tmp/leak.json",
+            "NaN",
+            "Infinity",
+        ):
+            self.assertNotIn(forbidden, md)
+        # Escaped backslash followed by escaped pipe keeps exact 6 columns (7 unescaped pipes).
+        self.assertIn("\\\\\\| injected", md)
+        row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+        self.assertEqual(4, len(row_lines))  # header + 3 valid dict rows
+        for line in row_lines:
+            # Verify no raw newlines broke the row and unescaped pipe count is 7.
+            unescaped_pipes = 0
+            i = 0
+            while i < len(line):
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == "|":
+                    unescaped_pipes += 1
+                i += 1
+            self.assertEqual(7, unescaped_pipes, msg=f"bad column count in: {line!r}")
+
+
