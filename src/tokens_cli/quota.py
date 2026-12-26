@@ -1068,8 +1068,12 @@ def summarize_codex(snapshots, now):
 def _median(values):
     if not values:
         return None
-    import statistics
-    return statistics.median(values)
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
 
 
 def _dedupe_events(events):

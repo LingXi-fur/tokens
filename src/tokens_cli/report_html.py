@@ -42,6 +42,7 @@ TEXT = {
         "model_mix": "本期模型分布",
         "source_mix": "本期来源分布",
         "legend_more": "展开其余 {n} 项",
+        "table_more": "展开更早的 {n} 期",
         "details": "明细",
         "total": "总 token",
         "calls": "调用",
@@ -75,6 +76,7 @@ TEXT = {
         "model_mix": "Model mix this period",
         "source_mix": "Source mix this period",
         "legend_more": "Show {n} more",
+        "table_more": "Show {n} earlier periods",
         "details": "Details",
         "total": "Total tokens",
         "calls": "Calls",
@@ -104,6 +106,7 @@ SOURCE_PATHS = {source.name: source.docs_path for source in sources.SOURCES}
 _CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _LEGEND_LIMIT = 8
+_TABLE_LIMIT = 14
 _CSS_KEEP_VARS = frozenset({"--bg", "--ink", "--delta-up-bg"})
 _CSS_TOKEN_RE = re.compile(r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|/\*.*?\*/)", re.S)
 _CSS_VAR_RE = re.compile(r"--[a-z][a-z0-9-]*")
@@ -955,7 +958,7 @@ h1{
   transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
 }
 @supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .kpi,.card,.theme-pill,.insight,.legend-more summary{
+  .kpi,.card,.theme-pill,.insight,.legend-more summary,.table-more summary{
     -webkit-backdrop-filter:blur(22px) saturate(170%);
     backdrop-filter:blur(22px) saturate(170%);
     border-color:var(--glass-border);
@@ -1130,7 +1133,8 @@ h1{
   font-size:12px;
 }
 .legend-more{margin-top:8px}
-.legend-more summary{
+.table-more{margin-top:12px}
+.legend-more summary,.table-more summary{
   display:inline-flex;
   align-items:center;
   gap:6px;
@@ -1152,12 +1156,12 @@ h1{
   overflow-wrap:anywhere;
   transition:color .18s ease,background-color .2s ease,border-color .2s ease;
 }
-.legend-more summary::-webkit-details-marker{display:none}
-.legend-more summary::before{content:"+";font-size:12px;font-weight:700;line-height:1;color:var(--accent)}
-.legend-more[open] summary::before{content:"−"}
-.legend-more summary:hover{color:var(--ink);background-color:var(--glass-strong);border-color:var(--edge-strong)}
-.legend-more summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.legend-more .legend-rest{margin-top:8px}
+.legend-more summary::-webkit-details-marker,.table-more summary::-webkit-details-marker{display:none}
+.legend-more summary::before,.table-more summary::before{content:"+";font-size:12px;font-weight:700;line-height:1;color:var(--accent)}
+.legend-more[open] summary::before,.table-more[open] summary::before{content:"−"}
+.legend-more summary:hover,.table-more summary:hover{color:var(--ink);background-color:var(--glass-strong);border-color:var(--edge-strong)}
+.legend-more summary:focus-visible,.table-more summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.legend-more .legend-rest,.table-more .table-scroll{margin-top:8px}
 .dot{display:inline-block;width:9px;height:9px;border-radius:3px;flex:0 0 auto}
 .share-track{
   width:100%;
@@ -1306,11 +1310,15 @@ a{color:var(--accent)}
   .peak-pill,.delta{break-inside:avoid;page-break-inside:avoid}
   .share-track,.share-fill{box-shadow:none}
   .share-fill{background-image:none}
-  .legend-more summary{box-shadow:none;background-image:none;border-color:#d0d7de;color:#374151}
+  .legend-more summary,.table-more summary{box-shadow:none;background-image:none;border-color:#d0d7de;color:#374151;-webkit-backdrop-filter:none;backdrop-filter:none}
   @supports selector(::details-content){
     .legend-more::details-content{content-visibility:visible!important;display:block!important}
+    .table-more::details-content{content-visibility:visible!important;display:block!important}
     .legend-more summary{display:none}
+    .table-more summary{display:none}
   }
+  .card.details-long{break-inside:auto;page-break-inside:auto}
+  .chart,.pie{break-inside:avoid;page-break-inside:avoid}
   .table-scroll{overflow:visible;margin:0;padding:0}
   table{min-width:0;width:100%;font-size:11.5px}
   thead{display:table-header-group}
@@ -1386,6 +1394,34 @@ def _legend_html(slices, total_value, label_fn, no_data, more_label=None):
     )
 
 
+def _details_table_html(table_rows, thead_html, no_data, colspan, more_label=None):
+    """Render breakdown table; fold rows beyond the most recent _TABLE_LIMIT into <details>."""
+    rows = list(table_rows or ())
+    if not rows:
+        tbody_html = f'<tr><td colspan="{colspan}" class="hint">{_esc(no_data)}</td></tr>'
+        return f'<div class="table-scroll"><table>{thead_html}<tbody>{tbody_html}</tbody></table></div>', False
+    if len(rows) <= _TABLE_LIMIT:
+        return (
+            f'<div class="table-scroll"><table>{thead_html}'
+            f'<tbody>{"".join(rows)}</tbody></table></div>',
+            False,
+        )
+    recent = rows[-_TABLE_LIMIT:]
+    earlier = rows[:-_TABLE_LIMIT]
+    tpl = more_label if more_label is not None else TEXT["zh"]["table_more"]
+    summary = _esc(tpl.format(n=len(earlier)))
+    return (
+        f'<div class="table-scroll"><table>{thead_html}'
+        f'<tbody>{"".join(recent)}</tbody></table></div>'
+        f'<details class="table-more">'
+        f'<summary>{summary}</summary>'
+        f'<div class="table-scroll"><table>{thead_html}'
+        f'<tbody>{"".join(earlier)}</tbody></table></div>'
+        f'</details>',
+        True,
+    )
+
+
 def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", discovery=None):
     """rows: [(period, summarize)]; all_sources: 本次扫描命中的 source 列表。"""
     t = TEXT.get(lang, TEXT["zh"])
@@ -1440,24 +1476,29 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     col_name = {m: config.pretty_model(m) for m in cols}
     model_th = "".join(f'<th class="num">{_esc(col_name[m])}</th>' for m in cols)
 
-    if clean_rows:
-        table_rows = []
-        for p, s2 in clean_rows:
-            mmap = dict(s2["by_model"])
-            mark = " ◀" if p == focus_key else ""
-            cells = "".join(f'<td class="num">{_fmt(mmap.get(m, 0))}</td>' for m in cols)
-            tr_cls = ' class="now"' if p == focus_key else ""
-            table_rows.append(
-                f"<tr{tr_cls}>"
-                f"<td>{_esc(_fmt_label(p, mode, clean_rows))}{mark}</td>"
-                f'<td class="num">{_fmt(s2["total"])}</td>'
-                f"{cells}"
-                f'<td class="num">{_fmt(s2["calls"])}</td></tr>'
-            )
-        tbody_html = "".join(table_rows)
-    else:
-        colspan = 3 + len(cols)
-        tbody_html = f'<tr><td colspan="{colspan}" class="hint">{_esc(t["no_data"])}</td></tr>'
+    table_rows = []
+    for p, s2 in clean_rows:
+        mmap = dict(s2["by_model"])
+        mark = " ◀" if p == focus_key else ""
+        cells = "".join(f'<td class="num">{_fmt(mmap.get(m, 0))}</td>' for m in cols)
+        tr_cls = ' class="now"' if p == focus_key else ""
+        table_rows.append(
+            f"<tr{tr_cls}>"
+            f"<td>{_esc(_fmt_label(p, mode, clean_rows))}{mark}</td>"
+            f'<td class="num">{_fmt(s2["total"])}</td>'
+            f"{cells}"
+            f'<td class="num">{_fmt(s2["calls"])}</td></tr>'
+        )
+    pt = t["period_title"].get(mode, "")
+    period_col = (pt + t["period_col"] if t is TEXT["zh"] else t["period_col"])
+    thead_html = (
+        f'<thead><tr><th>{_esc(period_col)}</th><th class="num">{_esc(t["total"])}</th>'
+        f'{model_th}<th class="num">{_esc(t["calls"])}</th></tr></thead>'
+    )
+    details_body_html, details_folded = _details_table_html(
+        table_rows, thead_html, t["no_data"], 3 + len(cols), more_label=t["table_more"],
+    )
+    details_card_cls = "card details-long" if details_folded else "card"
 
     legend_models = _legend_html(
         model_slices, model_total, config.pretty_model, t["no_data"], more_label=t["legend_more"],
@@ -1466,7 +1507,6 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
         src_slices, src_total, lambda s: s, t["no_data"], more_label=t["legend_more"],
     )
 
-    pt = t["period_title"].get(mode, "")
     trend_title = t["trend"].format(pt=pt)
     trend_body = _svg_bar_chart(bar_rows, mode, units=t["units"], no_data=t["no_data"])
 
@@ -1479,7 +1519,6 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     if discovery:
         sub += " · " + str(discovery)
     footer = t["footer"].format(paths=_esc(_footer_paths(safe_sources)))
-    period_col = (pt + t["period_col"] if t is TEXT["zh"] else t["period_col"])
 
     theme_aria = _esc(t["theme_toggle_aria"])
     theme_pill = (
@@ -1533,12 +1572,9 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
  </div>
 </section>
 
-<section class="card">
+<section class="{details_card_cls}">
  <h2>{_esc(t['details'])}</h2>
- <div class="table-scroll">
- <table><thead><tr><th>{_esc(period_col)}</th><th class="num">{_esc(t['total'])}</th>{model_th}<th class="num">{_esc(t['calls'])}</th></tr></thead>
- <tbody>{tbody_html}</tbody></table>
- </div>
+ {details_body_html}
 </section>
 
 <footer>{footer}</footer>

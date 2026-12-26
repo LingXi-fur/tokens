@@ -7,7 +7,6 @@ requests.
 """
 from __future__ import annotations
 
-import calendar
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import io
@@ -29,6 +28,17 @@ MAX_HISTORY_MONTHS = 12
 HISTORY_BAR_WIDTH = 8
 DEFAULT_SUGGEST_BUFFER_PERCENT = 20
 MAX_SUGGEST_BUFFER_PERCENT = 100
+
+_MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def _days_in_month(year: int, month: int) -> int:
+    """Return the number of days in ``(year, month)`` without importing ``calendar``."""
+    if not 1 <= month <= 12:
+        raise ValueError(f"bad month number {month}; must be 1-12")
+    if month == 2 and (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+        return 29
+    return _MONTH_DAYS[month - 1]
 
 _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
@@ -870,7 +880,7 @@ def _compute_forecast(
     month_spent_usd,
 ):
     """Compute Decimal-exact safe daily runway, 7d pace trend, and weekday-weighted forecast."""
-    days_in_month = calendar.monthrange(today.year, today.month)[1]
+    days_in_month = _days_in_month(today.year, today.month)
     # Excludes already-completed past days; includes today so last day of month is 1 (never 0).
     remaining_days = max(1, days_in_month - today.day + 1)
 
@@ -1735,7 +1745,7 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     month_str = today.strftime("%Y-%m")
     today_str = today.isoformat()
     month_start = f"{month_str}-01"
-    days_in_month = calendar.monthrange(today.year, today.month)[1]
+    days_in_month = _days_in_month(today.year, today.month)
     days_elapsed = max(1, today.day)
     days_left = max(0, days_in_month - today.day)
 
@@ -2539,7 +2549,7 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         suggest_buffer = _validate_buffer_percent(suggest_buffer)
     month_str = today.strftime("%Y-%m")
     today_str = today.isoformat()
-    days_in_month = calendar.monthrange(today.year, today.month)[1]
+    days_in_month = _days_in_month(today.year, today.month)
     days_elapsed = max(1, today.day)
     days_left = max(0, days_in_month - today.day)
 
@@ -3332,18 +3342,51 @@ def _parse_check_format(raw_list, lang, parser):
     return raw
 
 
+def _terminal_width(default=80):
+    cols_env = os.environ.get("COLUMNS")
+    if cols_env:
+        try:
+            cols = int(cols_env)
+            if cols > 0:
+                return cols
+        except ValueError:
+            pass
+    for stream in (sys.__stdout__, sys.stdout):
+        if stream is None:
+            continue
+        try:
+            cols = os.get_terminal_size(stream.fileno()).columns
+            if cols > 0:
+                return cols
+        except (AttributeError, OSError, ValueError):
+            continue
+    return default
+
+
 def build_parser(lang="en"):
     import argparse
     from . import sources as source_registry
     from .cli import parser_class
 
+    class _FastRawDescriptionHelpFormatter(argparse.RawDescriptionHelpFormatter):
+        def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+            if width is None:
+                width = _terminal_width() - 2
+            super().__init__(
+                prog,
+                indent_increment=indent_increment,
+                max_help_position=max_help_position,
+                width=width,
+            )
+
+    formatter_cls = _FastRawDescriptionHelpFormatter
     text = lambda key: _help(lang, key)  # noqa: E731
     parser = parser_class(lang)(
         prog="tokens budget",
         description=text("description"),
         epilog=text("ex_budget"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, default=None, help=text("lang"))
     parser.add_argument("-h", "--help", action="help", help=text("help"))
@@ -3355,7 +3398,7 @@ def build_parser(lang="en"):
         description=text("status_help"),
         epilog=text("ex_status"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     p_status.add_argument("--source", action="append",
                           choices=sorted(source_registry.NAMES) + ["auto"],
@@ -3380,7 +3423,7 @@ def build_parser(lang="en"):
         description=text("set_help"),
         epilog=text("ex_set"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     p_set.add_argument("--monthly", type=_parse_positive_usd_arg, default=None,
                        metavar="USD", help=text("monthly"))
@@ -3403,7 +3446,7 @@ def build_parser(lang="en"):
         description=text("clear_help"),
         epilog=text("ex_clear"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     p_clear.add_argument("--json", action="store_true", help=text("json"))
     p_clear.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
@@ -3416,7 +3459,7 @@ def build_parser(lang="en"):
         description=text("check_help"),
         epilog=text("ex_check"),
         add_help=False,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=formatter_cls,
     )
     p_check.add_argument("--fail-on", choices=_CHECK_FAIL_ON, default="over",
                          help=text("fail_on"))
@@ -3713,7 +3756,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 demo=False,
             )
             if effective_cfg is None:
-                days_in_month = calendar.monthrange(today.year, today.month)[1]
+                days_in_month = _days_in_month(today.year, today.month)
                 status_report = {
                     "schema": BUDGET_SCHEMA,
                     "configured": False,
