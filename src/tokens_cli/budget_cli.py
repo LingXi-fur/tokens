@@ -29,6 +29,8 @@ PROGRESS_WIDTH = 20
 DEFAULT_HISTORY_MONTHS = 6
 MAX_HISTORY_MONTHS = 12
 HISTORY_BAR_WIDTH = 8
+DEFAULT_SUGGEST_BUFFER_PERCENT = 20
+MAX_SUGGEST_BUFFER_PERCENT = 100
 
 _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
@@ -129,6 +131,28 @@ _BUDGET_TEXT = {
         "err_history_months": "invalid --history value {value!r}; expected an ASCII integer between 1 and {max_months}",
         "err_incomplete": "Local log collection is incomplete; budget spend could not be computed.",
         "err_format_conflict": "--json cannot be combined with --format {fmt}",
+        "err_buffer_percent": "invalid --buffer value {value!r}; expected an ASCII integer between 0 and {max_pct}",
+        "err_buffer_requires_suggest": "--buffer can only be used together with --suggest",
+        "err_buffer_duplicate": "--buffer cannot be specified more than once",
+        "suggest_basis_current_month_pace": "current month pace",
+        "suggest_basis_recent_14d": "recent 14d",
+        "suggest_heading": "  Suggested budget (+{buffer_pct}% buffer, {basis}):",
+        "suggest_heading_empty": "  Suggested budget (+{buffer_pct}% buffer):",
+        "suggest_no_data": "    No priced spend observed yet; no budget limits recommended.",
+        "suggest_daily_line": "    Daily:    {limit} (observed {observed}/day)",
+        "suggest_monthly_line": "    Monthly:  {limit} (projected {observed}/mo)",
+        "suggest_tools_line": "    Tools:    {items}",
+        "suggest_tool_item": "{label} {limit}/mo",
+        "suggest_apply_line": "    Apply:    {cmd}",
+        "suggest_md_heading": "#### Suggested budget (+{buffer_pct}% buffer, {basis})",
+        "suggest_md_heading_empty": "#### Suggested budget (+{buffer_pct}% buffer)",
+        "suggest_md_no_data": "No priced spend observed yet; no budget limits recommended.",
+        "suggest_md_headers": "| Scope | Observed | Suggested |",
+        "suggest_md_sep": "| --- | ---: | ---: |",
+        "suggest_md_daily_row": "| Daily | {observed}/day | {limit} |",
+        "suggest_md_monthly_row": "| Monthly | {observed}/mo | {limit} |",
+        "suggest_md_tool_row": "| Tool: {label} | — | {limit}/mo |",
+        "suggest_md_apply": "- Apply: `{cmd}`",
         "history_heading": "  Monthly history (last {months} months):",
         "history_heading_one": "  Monthly history (last {months} month):",
         "history_streak": "Under-budget streak: {streak} months",
@@ -225,6 +249,28 @@ _BUDGET_TEXT = {
         "err_history_months": "无效的 --history 参数 {value!r}；请输入 1 到 {max_months} 之间的 ASCII 整数",
         "err_incomplete": "本地日志读取不完整，无法计算当前预算花费。",
         "err_format_conflict": "--json 不能与 --format {fmt} 同时使用",
+        "err_buffer_percent": "无效的 --buffer 参数 {value!r}；请输入 0 到 {max_pct} 之间的 ASCII 整数",
+        "err_buffer_requires_suggest": "--buffer 只能与 --suggest 同时使用",
+        "err_buffer_duplicate": "--buffer 不能重复指定",
+        "suggest_basis_current_month_pace": "本月节奏",
+        "suggest_basis_recent_14d": "近 14 日花费",
+        "suggest_heading": "  智能推荐预算（含 {buffer_pct}% 安全余量，基于{basis}）：",
+        "suggest_heading_empty": "  智能推荐预算（含 {buffer_pct}% 安全余量）：",
+        "suggest_no_data": "    暂无已计价消费记录，暂不生成预算推荐。",
+        "suggest_daily_line": "    每日：{limit}（当前日均 {observed}/天）",
+        "suggest_monthly_line": "    月度：{limit}（预计月末 {observed}/月）",
+        "suggest_tools_line": "    工具：{items}",
+        "suggest_tool_item": "{label} {limit}/月",
+        "suggest_apply_line": "    应用：{cmd}",
+        "suggest_md_heading": "#### 智能推荐预算（含 {buffer_pct}% 安全余量，基于{basis}）",
+        "suggest_md_heading_empty": "#### 智能推荐预算（含 {buffer_pct}% 安全余量）",
+        "suggest_md_no_data": "暂无已计价消费记录，暂不生成预算推荐。",
+        "suggest_md_headers": "| 范围 | 当前参考 | 推荐上限 |",
+        "suggest_md_sep": "| --- | ---: | ---: |",
+        "suggest_md_daily_row": "| 每日 | {observed}/天 | {limit} |",
+        "suggest_md_monthly_row": "| 月度 | {observed}/月 | {limit} |",
+        "suggest_md_tool_row": "| 工具：{label} | — | {limit}/月 |",
+        "suggest_md_apply": "- 应用：`{cmd}`",
         "history_heading": "  近 {months} 个月预算历史：",
         "history_heading_one": "  近 {months} 个月预算历史：",
         "history_streak": "连续达标：{streak} 个月",
@@ -308,6 +354,8 @@ _BUDGET_HELP = {
         "status_format": "output format: term, json, markdown (alias: md), or csv (default: term)",
         "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
         "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
+        "suggest": "recommend daily, monthly, and per-tool budgets from recent spend (read-only)",
+        "buffer": "safety margin percentage for --suggest (ASCII integer 0..100, default: 20)",
         "demo": "use deterministic synthetic demo data without reading local logs or config",
         "json": "print machine-readable JSON",
         "lang": "output language (en or zh)",
@@ -323,6 +371,7 @@ _BUDGET_HELP = {
         "ex_status": (
             "Examples:\n"
             "  tokens budget status\n"
+            "  tokens budget status --suggest --buffer 20\n"
             "  tokens budget status --history\n"
             "  tokens budget status --demo --history 12 --format markdown\n"
             "  tokens budget status --demo --history 6 --format csv\n"
@@ -375,6 +424,8 @@ _BUDGET_HELP = {
         "status_format": "输出格式：term、json、markdown（别名 md）或 csv（默认：term）",
         "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
         "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
+        "suggest": "基于近期花费只读推荐每日、月度及按工具预算上限",
+        "buffer": "配合 --suggest 使用的安全余量百分比（0..100 ASCII 整数，默认：20）",
         "demo": "使用确定性示例数据，不读取本地日志或预算配置",
         "json": "输出机器可读 JSON",
         "lang": "输出语言（en 或 zh）",
@@ -390,6 +441,7 @@ _BUDGET_HELP = {
         "ex_status": (
             "示例：\n"
             "  tokens budget status\n"
+            "  tokens budget status --suggest --buffer 20\n"
             "  tokens budget status --history\n"
             "  tokens budget status --demo --history 12 --format markdown\n"
             "  tokens budget status --demo --history 6 --format csv\n"
@@ -1241,6 +1293,314 @@ def _format_history_lines(history, history_summary, *, lang="en", stream=None):
     return lines
 
 
+_SUGGEST_SMALL_TIERS = (
+    Decimal(1), Decimal(2), Decimal(5),
+    Decimal(10), Decimal(15), Decimal(20), Decimal(25),
+    Decimal(30), Decimal(40), Decimal(50), Decimal(60),
+    Decimal(75), Decimal(80), Decimal(100),
+)
+_SUGGEST_SCALE_MULTIPLIERS = (
+    Decimal("1"),
+    Decimal("1.25"),
+    Decimal("1.5"),
+    Decimal("2"),
+    Decimal("2.5"),
+    Decimal("3"),
+    Decimal("4"),
+    Decimal("5"),
+    Decimal("6"),
+    Decimal("7.5"),
+    Decimal("8"),
+    Decimal("10"),
+)
+_SAFE_TOOL_NAME_RE = re.compile(r"^[a-z0-9_-]+\Z", re.ASCII)
+
+
+def _validate_buffer_percent(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("invalid_buffer_percent")
+    if not (0 <= value <= MAX_SUGGEST_BUFFER_PERCENT):
+        raise ValueError("invalid_buffer_percent")
+    return value
+
+
+def _round_up_tier(value):
+    """Round a positive Decimal up to a human-friendly integer USD tier."""
+    if not isinstance(value, Decimal) or not value.is_finite() or value <= _ZERO:
+        return None
+    max_int = int(MAX_BUDGET_USD)
+    if value >= Decimal(max_int):
+        return max_int
+    for tier in _SUGGEST_SMALL_TIERS:
+        if value <= tier:
+            return int(tier)
+    scale = Decimal(100)
+    while value > scale * Decimal(10):
+        scale *= Decimal(10)
+    for mult in _SUGGEST_SCALE_MULTIPLIERS:
+        candidate = mult * scale
+        if candidate >= value:
+            result = int(candidate)
+            return max_int if result > max_int else result
+    result = int(scale * Decimal(10))
+    return max_int if result > max_int else result
+
+
+def _build_suggest_command(daily_usd, monthly_usd, tool_monthly_usd):
+    """Build a strictly whitelisted copy-pasteable ``tokens budget set`` command."""
+    if daily_usd is None and monthly_usd is None and not tool_monthly_usd:
+        return None
+    from . import sources as source_registry
+
+    max_int = int(MAX_BUDGET_USD)
+    parts = ["tokens", "budget", "set"]
+    if not isinstance(daily_usd, bool) and isinstance(daily_usd, int) and 1 <= daily_usd <= max_int:
+        parts.extend(["--daily", str(daily_usd)])
+    if not isinstance(monthly_usd, bool) and isinstance(monthly_usd, int) and 1 <= monthly_usd <= max_int:
+        parts.extend(["--monthly", str(monthly_usd)])
+    if isinstance(tool_monthly_usd, dict):
+        for src in sorted(tool_monthly_usd):
+            if (
+                isinstance(src, str)
+                and src in source_registry.NAMES
+                and _SAFE_TOOL_NAME_RE.match(src)
+            ):
+                limit_val = tool_monthly_usd[src]
+                if not isinstance(limit_val, bool) and isinstance(limit_val, int) and 1 <= limit_val <= max_int:
+                    parts.extend(["--tool", f"{src}={limit_val}"])
+    if len(parts) == 3:
+        return None
+    return " ".join(parts)
+
+
+def _compute_suggestion(
+    *,
+    month_cost,
+    days_elapsed,
+    days_in_month,
+    source_buckets,
+    recent_14d_cost=_ZERO,
+    recent_source_costs=None,
+    buffer_percent=DEFAULT_SUGGEST_BUFFER_PERCENT,
+):
+    """Compute Decimal-exact read-only budget recommendations from observed spend."""
+    from . import sources as source_registry
+
+    buffer_pct = _validate_buffer_percent(buffer_percent)
+    m_cost = month_cost if isinstance(month_cost, Decimal) and month_cost.is_finite() else _ZERO
+    r_cost = (
+        recent_14d_cost
+        if isinstance(recent_14d_cost, Decimal) and recent_14d_cost.is_finite()
+        else _ZERO
+    )
+
+    if m_cost > _ZERO:
+        basis = "current_month_pace"
+        window_days = max(1, int(days_elapsed))
+        base_total = m_cost
+        tool_costs = {
+            src: bucket["cost"]
+            for src, bucket in (source_buckets or {}).items()
+            if isinstance(bucket, dict)
+            and isinstance(bucket.get("cost"), Decimal)
+            and bucket["cost"].is_finite()
+            and bucket["cost"] > _ZERO
+        }
+    elif r_cost > _ZERO:
+        basis = "recent_14d"
+        window_days = 14
+        base_total = r_cost
+        tool_costs = {
+            src: cost
+            for src, cost in (recent_source_costs or {}).items()
+            if isinstance(cost, Decimal) and cost.is_finite() and cost > _ZERO
+        }
+    else:
+        return {
+            "has_data": False,
+            "basis": "no_spend",
+            "window_days": 0,
+            "buffer_percent": buffer_pct,
+            "observed_daily_usd": 0.0,
+            "observed_monthly_usd": 0.0,
+            "daily_usd": None,
+            "monthly_usd": None,
+            "tool_monthly_usd": {},
+            "command": None,
+        }
+
+    dim = max(1, int(days_in_month))
+    base_daily = base_total / Decimal(window_days)
+    base_monthly = base_total * Decimal(dim) / Decimal(window_days)
+    multiplier = Decimal(1) + Decimal(buffer_pct) / Decimal(100)
+
+    daily_usd = _round_up_tier(base_daily * multiplier)
+    monthly_usd = _round_up_tier(base_monthly * multiplier)
+
+    tool_monthly_usd = {}
+    for src in sorted(tool_costs):
+        if not isinstance(src, str) or src not in source_registry.NAMES or not _SAFE_TOOL_NAME_RE.match(src):
+            continue
+        share = tool_costs[src] / base_total
+        tool_limit = _round_up_tier(base_monthly * share * multiplier)
+        if tool_limit is not None:
+            tool_monthly_usd[src] = tool_limit
+
+    return {
+        "has_data": True,
+        "basis": basis,
+        "window_days": window_days,
+        "buffer_percent": buffer_pct,
+        "observed_daily_usd": _round_dec(base_daily, 6),
+        "observed_monthly_usd": _round_dec(base_monthly, 6),
+        "daily_usd": daily_usd,
+        "monthly_usd": monthly_usd,
+        "tool_monthly_usd": tool_monthly_usd,
+        "command": _build_suggest_command(daily_usd, monthly_usd, tool_monthly_usd),
+    }
+
+
+def _safe_md_inline_code(value):
+    cleaned = re.sub(r"[\x00-\x1f\x7f\r\n`]+", " ", str(value)).strip()
+    return cleaned
+
+
+def _format_suggestion_lines(suggestion, *, lang="en", stream=None):
+    if not isinstance(suggestion, dict):
+        return []
+    raw_buf = suggestion.get("buffer_percent", DEFAULT_SUGGEST_BUFFER_PERCENT)
+    buffer_pct = (
+        raw_buf
+        if not isinstance(raw_buf, bool) and isinstance(raw_buf, int) and 0 <= raw_buf <= MAX_SUGGEST_BUFFER_PERCENT
+        else DEFAULT_SUGGEST_BUFFER_PERCENT
+    )
+    if not suggestion.get("has_data"):
+        return [
+            _text(lang, "suggest_heading_empty", buffer_pct=buffer_pct),
+            _text(lang, "suggest_no_data"),
+        ]
+
+    basis_key = suggestion.get("basis")
+    if basis_key not in ("current_month_pace", "recent_14d"):
+        basis_key = "current_month_pace"
+    basis_label = _text(lang, f"suggest_basis_{basis_key}")
+    sep = _stream_separator(stream)
+    lines = [_text(lang, "suggest_heading", buffer_pct=buffer_pct, basis=basis_label)]
+
+    daily_lim = suggestion.get("daily_usd")
+    if _is_finite_number(daily_lim) and float(daily_lim) > 0.0:
+        obs_d = suggestion.get("observed_daily_usd")
+        obs_d_val = float(obs_d) if _is_finite_number(obs_d) else 0.0
+        lines.append(_text(
+            lang,
+            "suggest_daily_line",
+            limit=_format_usd(float(daily_lim), trim_whole=True),
+            observed=_format_usd(obs_d_val),
+        ))
+
+    monthly_lim = suggestion.get("monthly_usd")
+    if _is_finite_number(monthly_lim) and float(monthly_lim) > 0.0:
+        obs_m = suggestion.get("observed_monthly_usd")
+        obs_m_val = float(obs_m) if _is_finite_number(obs_m) else 0.0
+        lines.append(_text(
+            lang,
+            "suggest_monthly_line",
+            limit=_format_usd(float(monthly_lim), trim_whole=True),
+            observed=_format_usd(obs_m_val),
+        ))
+
+    tool_map = suggestion.get("tool_monthly_usd")
+    if isinstance(tool_map, dict) and tool_map:
+        items = []
+        for src in sorted(tool_map):
+            val = tool_map[src]
+            if not _is_finite_number(val) or float(val) <= 0.0:
+                continue
+            items.append(_text(
+                lang,
+                "suggest_tool_item",
+                label=_source_label(str(src)),
+                limit=_format_usd(float(val), trim_whole=True),
+            ))
+        if items:
+            lines.append(_text(lang, "suggest_tools_line", items=f" {sep} ".join(items)))
+
+    cmd = suggestion.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        lines.append(_text(lang, "suggest_apply_line", cmd=_clean_text(cmd, 512)))
+    return lines
+
+
+def _format_suggestion_markdown(suggestion, *, lang="en"):
+    if not isinstance(suggestion, dict):
+        return []
+    raw_buf = suggestion.get("buffer_percent", DEFAULT_SUGGEST_BUFFER_PERCENT)
+    buffer_pct = (
+        raw_buf
+        if not isinstance(raw_buf, bool) and isinstance(raw_buf, int) and 0 <= raw_buf <= MAX_SUGGEST_BUFFER_PERCENT
+        else DEFAULT_SUGGEST_BUFFER_PERCENT
+    )
+    if not suggestion.get("has_data"):
+        return [
+            "",
+            _text(lang, "suggest_md_heading_empty", buffer_pct=buffer_pct),
+            "",
+            _text(lang, "suggest_md_no_data"),
+        ]
+
+    basis_key = suggestion.get("basis")
+    if basis_key not in ("current_month_pace", "recent_14d"):
+        basis_key = "current_month_pace"
+    basis_label = _text(lang, f"suggest_basis_{basis_key}")
+    lines = [
+        "",
+        _text(lang, "suggest_md_heading", buffer_pct=buffer_pct, basis=basis_label),
+        "",
+        _text(lang, "suggest_md_headers"),
+        _text(lang, "suggest_md_sep"),
+    ]
+
+    daily_lim = suggestion.get("daily_usd")
+    if _is_finite_number(daily_lim) and float(daily_lim) > 0.0:
+        obs_d = suggestion.get("observed_daily_usd")
+        obs_d_val = float(obs_d) if _is_finite_number(obs_d) else 0.0
+        lines.append(_text(
+            lang,
+            "suggest_md_daily_row",
+            observed=_md_cell(_format_usd(obs_d_val)),
+            limit=_md_cell(_format_usd(float(daily_lim), trim_whole=True)),
+        ))
+
+    monthly_lim = suggestion.get("monthly_usd")
+    if _is_finite_number(monthly_lim) and float(monthly_lim) > 0.0:
+        obs_m = suggestion.get("observed_monthly_usd")
+        obs_m_val = float(obs_m) if _is_finite_number(obs_m) else 0.0
+        lines.append(_text(
+            lang,
+            "suggest_md_monthly_row",
+            observed=_md_cell(_format_usd(obs_m_val)),
+            limit=_md_cell(_format_usd(float(monthly_lim), trim_whole=True)),
+        ))
+
+    tool_map = suggestion.get("tool_monthly_usd")
+    if isinstance(tool_map, dict):
+        for src in sorted(tool_map):
+            val = tool_map[src]
+            if not _is_finite_number(val) or float(val) <= 0.0:
+                continue
+            lines.append(_text(
+                lang,
+                "suggest_md_tool_row",
+                label=_md_cell(_source_label(str(src))),
+                limit=_md_cell(_format_usd(float(val), trim_whole=True)),
+            ))
+
+    cmd = suggestion.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        lines.extend(["", _text(lang, "suggest_md_apply", cmd=_safe_md_inline_code(cmd))])
+    return lines
+
+
 def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT,
                           escape_fn=None):
     rows = [
@@ -1323,9 +1683,12 @@ def _format_reason_text(code, lang="en"):
 
 
 def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=None,
-                   sources_filter=None, history_months=None):
+                   sources_filter=None, history_months=None, suggest_buffer=None):
     """Compute current month & today estimated spend, burn rate, attribution, and projection."""
     from . import outcomes
+
+    if suggest_buffer is not None:
+        suggest_buffer = _validate_buffer_percent(suggest_buffer)
 
     rates_table = outcomes._reference_rates()
     month_str = today.strftime("%Y-%m")
@@ -1342,6 +1705,8 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
     today_priced_tokens = 0
     today_unpriced_tokens = 0
     source_buckets = {}
+    recent_14d_cost = _ZERO
+    recent_source_costs = {} if suggest_buffer is not None else None
     daily_totals = {}
     window_start = (today - timedelta(days=13)).isoformat()
     earliest_day = month_start if month_start < window_start else window_start
@@ -1402,6 +1767,13 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
             month_totals[month_key] += row_usd
         if in_trend_window or in_month:
             daily_totals[day] = daily_totals.get(day, _ZERO) + row_usd
+        if in_trend_window and recent_source_costs is not None:
+            raw_source = record.get("source")
+            r_source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
+            if not r_source_name:
+                r_source_name = "unknown"
+            recent_14d_cost += row_usd
+            recent_source_costs[r_source_name] = recent_source_costs.get(r_source_name, _ZERO) + row_usd
         if in_month:
             raw_source = record.get("source")
             source_name = _clean_text(raw_source, 64) if isinstance(raw_source, str) else ""
@@ -1526,6 +1898,16 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
         )
         report["history"] = history
         report["history_summary"] = history_summary
+    if suggest_buffer is not None:
+        report["suggestion"] = _compute_suggestion(
+            month_cost=month_cost,
+            days_elapsed=days_elapsed,
+            days_in_month=days_in_month,
+            source_buckets=source_buckets,
+            recent_14d_cost=recent_14d_cost,
+            recent_source_costs=recent_source_costs,
+            buffer_percent=suggest_buffer,
+        )
     return report
 
 
@@ -1544,6 +1926,17 @@ def format_status(report, lang="en", stream=None):
         )
         if history_lines:
             lines.extend(history_lines)
+        suggestion_lines = _format_suggestion_lines(
+            report.get("suggestion"),
+            lang=lang,
+            stream=stream,
+        )
+        if suggestion_lines:
+            lines.extend(suggestion_lines)
+        if history_lines or suggestion_lines:
+            raw_unpriced = report.get("unpriced_tokens")
+            if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0:
+                lines.append(_text(lang, "unpriced_note", tokens=raw_unpriced))
             lines.append(_text(lang, "estimate_note"))
         return "\n".join(lines)
 
@@ -1610,6 +2003,11 @@ def format_status(report, lang="en", stream=None):
     lines.extend(_format_history_lines(
         report.get("history"),
         report.get("history_summary"),
+        lang=lang,
+        stream=stream,
+    ))
+    lines.extend(_format_suggestion_lines(
+        report.get("suggestion"),
         lang=lang,
         stream=stream,
     ))
@@ -1871,6 +2269,10 @@ def format_status_markdown(report, lang="en"):
         report.get("history_summary"),
         lang=lang,
     ))
+    lines.extend(_format_suggestion_markdown(
+        report.get("suggestion"),
+        lang=lang,
+    ))
 
     raw_unpriced = report.get("unpriced_tokens")
     unpriced_tokens = (
@@ -1891,6 +2293,50 @@ def format_status_csv(report):
     """Format a budget status dict as RFC 4180 CSV (UTF-8, CRLF, no BOM, formula-safe)."""
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
+    suggestion = report.get("suggestion")
+    if isinstance(suggestion, dict):
+        writer.writerow([
+            "scope", "observed_usd", "suggested_usd",
+            "buffer_percent", "basis", "has_data",
+        ])
+        raw_buf = suggestion.get("buffer_percent", DEFAULT_SUGGEST_BUFFER_PERCENT)
+        buf_cell = (
+            str(raw_buf)
+            if not isinstance(raw_buf, bool) and isinstance(raw_buf, int)
+            else ""
+        )
+        basis_val = suggestion.get("basis")
+        basis_cell = _csv_text_cell(basis_val if isinstance(basis_val, str) and basis_val else "no_spend")
+        has_data_cell = "true" if bool(suggestion.get("has_data")) else "false"
+        writer.writerow([
+            "daily",
+            _csv_num_cell(suggestion.get("observed_daily_usd")),
+            _csv_num_cell(suggestion.get("daily_usd")),
+            buf_cell,
+            basis_cell,
+            has_data_cell,
+        ])
+        writer.writerow([
+            "monthly",
+            _csv_num_cell(suggestion.get("observed_monthly_usd")),
+            _csv_num_cell(suggestion.get("monthly_usd")),
+            buf_cell,
+            basis_cell,
+            has_data_cell,
+        ])
+        tool_map = suggestion.get("tool_monthly_usd")
+        if isinstance(tool_map, dict):
+            for src in sorted(tool_map):
+                writer.writerow([
+                    _csv_text_cell(f"tool:{src}"),
+                    "",
+                    _csv_num_cell(tool_map[src]),
+                    buf_cell,
+                    basis_cell,
+                    has_data_cell,
+                ])
+        return buf.getvalue()
+
     if "history" in report and isinstance(report.get("history"), list):
         writer.writerow([
             "month", "spend_usd", "limit_usd", "percent",
@@ -2045,8 +2491,10 @@ def resolve_effective_budget(
 
 
 def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=None,
-                      history_months=None):
+                      history_months=None, suggest_buffer=None):
     """Build a deterministic offline demo spend status without reading logs or cache."""
+    if suggest_buffer is not None:
+        suggest_buffer = _validate_buffer_percent(suggest_buffer)
     month_str = today.strftime("%Y-%m")
     today_str = today.isoformat()
     days_in_month = calendar.monthrange(today.year, today.month)[1]
@@ -2156,6 +2604,26 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         )
         report["history"] = history
         report["history_summary"] = history_summary
+    if suggest_buffer is not None:
+        if sources_filter is None:
+            suggest_buckets = demo_buckets
+            suggest_month_cost = demo_total
+        else:
+            allowed_src = set(sources_filter)
+            suggest_buckets = {
+                src: bucket for src, bucket in demo_buckets.items() if src in allowed_src
+            }
+            suggest_month_cost = sum(
+                (bucket["cost"] for bucket in suggest_buckets.values()),
+                _ZERO,
+            )
+        report["suggestion"] = _compute_suggestion(
+            month_cost=suggest_month_cost,
+            days_elapsed=days_elapsed,
+            days_in_month=days_in_month,
+            source_buckets=suggest_buckets,
+            buffer_percent=suggest_buffer,
+        )
     return report
 
 
@@ -2546,6 +3014,27 @@ def _parse_positive_usd_arg(value):
     return num
 
 
+def _parse_buffer_percent_value(raw_list, suggest_enabled, lang, parser):
+    """Validate ``--buffer PCT`` strictly (requires ``--suggest``, no repeats, ASCII int 0..100)."""
+    if not raw_list:
+        return DEFAULT_SUGGEST_BUFFER_PERCENT if suggest_enabled else None
+    if len(raw_list) > 1:
+        parser.error(_text(lang, "err_buffer_duplicate"))
+    if not suggest_enabled:
+        parser.error(_text(lang, "err_buffer_requires_suggest"))
+    raw = raw_list[0]
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if 0 <= raw <= MAX_SUGGEST_BUFFER_PERCENT:
+            return raw
+        parser.error(_text(lang, "err_buffer_percent", value=raw, max_pct=MAX_SUGGEST_BUFFER_PERCENT))
+    if not isinstance(raw, str) or not _ASCII_UINT_RE.match(raw):
+        parser.error(_text(lang, "err_buffer_percent", value=raw, max_pct=MAX_SUGGEST_BUFFER_PERCENT))
+    num = int(raw)
+    if not (0 <= num <= MAX_SUGGEST_BUFFER_PERCENT):
+        parser.error(_text(lang, "err_buffer_percent", value=raw, max_pct=MAX_SUGGEST_BUFFER_PERCENT))
+    return num
+
+
 def _parse_history_months_value(raw, lang, parser):
     """Validate ``--history [MONTHS]`` strictly as an ASCII integer in 1..12."""
     if raw is None:
@@ -2605,6 +3094,9 @@ def build_parser(lang="en"):
     p_status.add_argument("--timezone", metavar="ZONE", help=text("timezone"))
     p_status.add_argument("--history", nargs="?", const=str(DEFAULT_HISTORY_MONTHS),
                           default=None, metavar="MONTHS", type=str, help=text("history"))
+    p_status.add_argument("--suggest", action="store_true", help=text("suggest"))
+    p_status.add_argument("--buffer", action="append", default=[],
+                          metavar="PCT", type=str, help=text("buffer"))
     p_status.add_argument("--format", choices=_STATUS_FORMATS, default=None,
                           help=text("status_format"))
     p_status.add_argument("--demo", action="store_true", help=text("demo"))
@@ -2728,10 +3220,10 @@ def _default_status_action(stripped):
             saw_help = True
             i += 1
             continue
-        if tok in ("--lang", "--source", "--timezone", "--format") and i + 1 < n:
+        if tok in ("--lang", "--source", "--timezone", "--format", "--buffer") and i + 1 < n:
             i += 2
             continue
-        if tok.startswith(("--lang=", "--source=", "--timezone=", "--history=", "--format=")):
+        if tok.startswith(("--lang=", "--source=", "--timezone=", "--history=", "--format=", "--buffer=")):
             i += 1
             continue
         if tok == "--history":
@@ -2829,6 +3321,9 @@ def run_cli(argv, *, stream=None, err_stream=None):
         if output_format == "md":
             output_format = "markdown"
         history_months = _parse_history_months_value(args.history, resolved_lang, parser)
+        suggest_buffer = _parse_buffer_percent_value(
+            args.buffer, args.suggest, resolved_lang, parser
+        )
         if args.timezone:
             try:
                 config.set_timezone(args.timezone)
@@ -2850,6 +3345,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 budget_cfg=effective_cfg,
                 sources_filter=demo_sources_filter,
                 history_months=history_months,
+                suggest_buffer=suggest_buffer,
             )
             if output_format == "json":
                 out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
@@ -2861,7 +3357,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
             return 0
         cfg = load_budget()
-        if cfg is None and output_format == "term" and history_months is None:
+        if cfg is None and output_format == "term" and history_months is None and suggest_buffer is None:
             out.write(format_status(compute_status([], today=today, tz_name=tz_name, budget_cfg=None),
                                     lang=resolved_lang) + "\n")
             return 0
@@ -2870,7 +3366,11 @@ def run_cli(argv, *, stream=None, err_stream=None):
             args.source or config.DEFAULT_SOURCES)
         if selected_sources:
             try:
-                records = readers.read_all(sources=selected_sources, use_cache=True)
+                # --suggest is strictly read-only: never load or write the scan cache.
+                records = readers.read_all(
+                    sources=selected_sources,
+                    use_cache=(suggest_buffer is None),
+                )
             except readers.CollectionIncompleteError:
                 err.write(_text(resolved_lang, "err_incomplete") + "\n")
                 return 1
@@ -2883,6 +3383,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             budget_cfg=cfg,
             sources_filter=None if _auto else selected_sources,
             history_months=history_months,
+            suggest_buffer=suggest_buffer,
         )
         if output_format == "json":
             out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
