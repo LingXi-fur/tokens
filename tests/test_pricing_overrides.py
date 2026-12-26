@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from tests import _hermetic  # noqa: F401
 
+import copy
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import io
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -967,6 +969,360 @@ class PricingOverridesPortableIOTests(unittest.TestCase):
         self.assertFalse(reimported["has_changes"])
         self.assertFalse(reimported["applied"])
         self.assertEqual(reimported["unchanged"], ["ollama/llama3:8b", "vllm/qwen"])
+
+
+class PricingPresetPacksAndDiscountTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-ov-preset-")
+        self.cache_dir = self._tmp.name
+        self._orig_cache_dir = config.CACHE_DIR
+        self._orig_env = os.environ.get(pricing_overrides.ENV_OVERRIDES_FILE)
+        config.CACHE_DIR = self.cache_dir
+        os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+
+    def tearDown(self) -> None:
+        config.CACHE_DIR = self._orig_cache_dir
+        if self._orig_env is None:
+            os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+        else:
+            os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = self._orig_env
+        self._tmp.cleanup()
+
+    def test_list_preset_packs_deterministic_and_immutable(self) -> None:
+        packs = pricing_overrides.list_preset_packs()
+        names = [p["name"] for p in packs]
+        self.assertEqual(names, ["local-lmstudio", "local-ollama", "local-vllm"])
+        for pack in packs:
+            self.assertEqual(set(pack.keys()), {"name", "description", "model_count", "models"})
+            self.assertTrue(pack["description"])
+            self.assertEqual(pack["model_count"], len(pack["models"]))
+            self.assertEqual(pack["models"], sorted(pack["models"]))
+            self.assertGreater(pack["model_count"], 0)
+
+        ollama = next(p for p in packs if p["name"] == "local-ollama")
+        for expected_model in (
+            "qwen2.5-coder:32b",
+            "qwen3-coder:30b",
+            "deepseek-r1:32b",
+            "deepseek-coder-v2",
+            "codellama:34b",
+            "llama3.3:70b",
+        ):
+            self.assertIn(expected_model, ollama["models"])
+
+        # Mutating returned summaries must not mutate module state.
+        packs[0]["models"].append("evil-model")
+        packs[0]["name"] = "tampered"
+        packs.clear()
+        fresh = pricing_overrides.list_preset_packs()
+        self.assertEqual([p["name"] for p in fresh], ["local-lmstudio", "local-ollama", "local-vllm"])
+        self.assertNotIn("evil-model", fresh[0]["models"])
+
+    def test_preset_pack_payload_format_and_invalid_names(self) -> None:
+        for pack in pricing_overrides.list_preset_packs():
+            name = pack["name"]
+            payload = pricing_overrides.preset_pack_payload(name)
+            self.assertEqual(payload["schema_version"], pricing_overrides.EXPORT_SCHEMA_VERSION)
+            self.assertEqual(list(payload["overrides"].keys()), pack["models"])
+            self.assertEqual(payload, pricing_overrides.export_overrides_payload(payload))
+            serialized = json.dumps(payload, allow_nan=False, separators=(",", ":"))
+            self.assertNotIn("updated_at", serialized)
+            self.assertNotIn("/Users/", serialized)
+            for model, entry in payload["overrides"].items():
+                with self.subTest(pack=name, model=model):
+                    self.assertEqual(entry["input"], 0.0)
+                    self.assertEqual(entry["output"], 0.0)
+                    self.assertEqual(entry["cache_read"], 0.0)
+                    self.assertEqual(entry["cache_write"], 0.0)
+                    self.assertTrue(entry["free"])
+                    self.assertTrue(entry.get("note"))
+
+        # Whitespace trimming allowed; mutating result does not leak.
+        p1 = pricing_overrides.preset_pack_payload("  local-ollama  ")
+        p1["overrides"]["codellama:34b"]["input"] = 999.0
+        p2 = pricing_overrides.preset_pack_payload("local-ollama")
+        self.assertEqual(p2["overrides"]["codellama:34b"]["input"], 0.0)
+
+        for bad_name in ("", "   ", "unknown", "LOCAL-OLLAMA", "../etc/passwd", None, 123):
+            with self.subTest(bad_name=repr(bad_name)):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.preset_pack_payload(bad_name)  # type: ignore[arg-type]
+                msg = str(ctx.exception)
+                self.assertIn("local-ollama", msg)
+                self.assertIn("local-lmstudio", msg)
+                self.assertIn("local-vllm", msg)
+
+    def test_preset_pack_end_to_end_plan_import_0600_and_idempotent(self) -> None:
+        target = Path(self.cache_dir) / "nested" / "presets.json"
+        ollama_payload = pricing_overrides.preset_pack_payload("local-ollama")
+        lmstudio_payload = pricing_overrides.preset_pack_payload("local-lmstudio")
+
+        plan = pricing_overrides.plan_overrides_import(ollama_payload, existing=None, merge=True)
+        self.assertTrue(plan["has_changes"])
+        self.assertEqual(plan["added"], sorted(ollama_payload["overrides"].keys()))
+        self.assertEqual(plan["updated"], [])
+        self.assertEqual(plan["removed"], [])
+        self.assertEqual(plan["resulting_count"], len(ollama_payload["overrides"]))
+
+        dry = pricing_overrides.import_overrides_payload(
+            ollama_payload, path=target, merge=True, dry_run=True
+        )
+        self.assertTrue(dry["dry_run"])
+        self.assertFalse(dry["applied"])
+        self.assertFalse(target.exists())
+        self.assertFalse(target.parent.exists())
+
+        applied = pricing_overrides.import_overrides_payload(
+            ollama_payload, path=target, merge=True, dry_run=False
+        )
+        self.assertTrue(applied["applied"])
+        self.assertFalse(applied["dry_run"])
+        self.assertTrue(target.is_file())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        before_bytes = target.read_bytes()
+        before_mtime = os.stat(target).st_mtime_ns
+        noop = pricing_overrides.import_overrides_payload(
+            ollama_payload, path=target, merge=True, dry_run=False
+        )
+        self.assertFalse(noop["has_changes"])
+        self.assertFalse(noop["applied"])
+        self.assertEqual(noop["unchanged"], sorted(ollama_payload["overrides"].keys()))
+        self.assertEqual(target.read_bytes(), before_bytes)
+        self.assertEqual(os.stat(target).st_mtime_ns, before_mtime)
+
+        # Merge a second preset pack cleanly without dropping the first.
+        merged = pricing_overrides.import_overrides_payload(
+            lmstudio_payload, path=target, merge=True, dry_run=False
+        )
+        self.assertTrue(merged["applied"])
+        self.assertEqual(
+            merged["resulting_count"],
+            len(ollama_payload["overrides"]) + len(lmstudio_payload["overrides"]),
+        )
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = str(target)
+        dec_rates = pricing_overrides.to_decimal_rates()
+        self.assertEqual(
+            dec_rates["qwen2.5-coder:32b"],
+            [Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        )
+        cat = pricing_overrides.to_catalog_entries()
+        self.assertEqual(cat["qwen2.5-coder:32b"]["tier"], "User override (free)")
+        self.assertEqual(cat["qwen2.5-coder:32b"]["rates"], ["0", "0", "0", "0", "0"])
+
+    def test_scale_overrides_payload_exact_decimal_discounts_and_immutability(self) -> None:
+        source = {
+            "schema_version": 1,
+            "host": "private-box.local",
+            "updated_at": "2026-12-20T00:00:00Z",
+            "overrides": {
+                "z-enterprise": {
+                    "input": 3.0,
+                    "output": 15.0,
+                    "cache_read": 0.3,
+                    "cache_write": 3.75,
+                    "reasoning": 10.0,
+                    "free": False,
+                    "note": "Enterprise contract",
+                    "source_path": "/secret/path.json",
+                },
+                "a-float-trap": {
+                    "input": "1.15",
+                    "output": 0.1,
+                    "cache_read": None,
+                    "cache_write": None,
+                    "reasoning": None,
+                    "free": False,
+                    "note": "Float trap check",
+                },
+                "m-round": {
+                    "input": "0.000001",
+                    "output": "1.234565",
+                    "cache_read": 0,
+                    "free": False,
+                },
+                "f-local": pricing_overrides.free_tier_override(note="Local free"),
+            },
+        }
+        snapshot = copy.deepcopy(source)
+        missing_target = Path(self.cache_dir) / "should-not-exist.json"
+        os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = str(missing_target)
+
+        # 15% discount (Decimal exact: 1.15 * 0.85 == 0.9775, not 0.9774999999999999)
+        d15 = pricing_overrides.scale_overrides_payload(source, discount_pct=15)
+        self.assertEqual(d15["schema_version"], pricing_overrides.EXPORT_SCHEMA_VERSION)
+        self.assertEqual(
+            list(d15["overrides"].keys()),
+            ["a-float-trap", "f-local", "m-round", "z-enterprise"],
+        )
+        self.assertEqual(d15["overrides"]["z-enterprise"]["input"], 2.55)
+        self.assertEqual(d15["overrides"]["z-enterprise"]["output"], 12.75)
+        self.assertEqual(d15["overrides"]["z-enterprise"]["cache_read"], 0.255)
+        self.assertEqual(d15["overrides"]["z-enterprise"]["cache_write"], 3.1875)
+        self.assertEqual(d15["overrides"]["z-enterprise"]["reasoning"], 8.5)
+        self.assertFalse(d15["overrides"]["z-enterprise"]["free"])
+        self.assertEqual(d15["overrides"]["z-enterprise"]["note"], "Enterprise contract")
+
+        self.assertEqual(d15["overrides"]["a-float-trap"]["input"], 0.9775)
+        self.assertEqual(d15["overrides"]["a-float-trap"]["output"], 0.085)
+        self.assertIsNone(d15["overrides"]["a-float-trap"]["cache_read"])
+        self.assertIsNone(d15["overrides"]["a-float-trap"]["cache_write"])
+        self.assertIsNone(d15["overrides"]["a-float-trap"]["reasoning"])
+        self.assertEqual(d15["overrides"]["a-float-trap"]["note"], "Float trap check")
+
+        # Entry without reasoning must not gain a spurious reasoning key.
+        self.assertNotIn("reasoning", d15["overrides"]["m-round"])
+        self.assertNotIn("reasoning", d15["overrides"]["f-local"])
+        self.assertEqual(d15["overrides"]["f-local"]["input"], 0.0)
+        self.assertTrue(d15["overrides"]["f-local"]["free"])
+        self.assertEqual(d15["overrides"]["f-local"]["note"], "Local free")
+
+        # Metadata stripped and allow_nan=False JSON serializable.
+        d15_json = json.dumps(d15, allow_nan=False, separators=(",", ":"))
+        for forbidden in ("private-box.local", "updated_at", "source_path", "/secret/path.json"):
+            self.assertNotIn(forbidden, d15_json)
+
+        # Equivalent discount_pct input representations produce identical output.
+        for eq_pct in (15.0, Decimal("15.00"), " 15 "):
+            with self.subTest(discount_pct=repr(eq_pct)):
+                self.assertEqual(
+                    pricing_overrides.scale_overrides_payload(source, discount_pct=eq_pct),
+                    d15,
+                )
+
+        # 30% discount (Decimal exact: 0.1 * 0.7 == 0.07, not 0.06999999999999999)
+        d30 = pricing_overrides.scale_overrides_payload(source, discount_pct="30")
+        self.assertEqual(d30["overrides"]["a-float-trap"]["output"], 0.07)
+        self.assertEqual(d30["overrides"]["z-enterprise"]["input"], 2.1)
+        self.assertEqual(d30["overrides"]["z-enterprise"]["output"], 10.5)
+        self.assertEqual(d30["overrides"]["z-enterprise"]["cache_read"], 0.21)
+        self.assertEqual(d30["overrides"]["z-enterprise"]["cache_write"], 2.625)
+        self.assertEqual(d30["overrides"]["z-enterprise"]["reasoning"], 7.0)
+
+        # 50% discount rounding to 6 decimal places (ROUND_HALF_UP).
+        d50 = pricing_overrides.scale_overrides_payload(source, discount_pct=50)
+        self.assertEqual(d50["overrides"]["m-round"]["input"], 0.000001)
+        self.assertEqual(d50["overrides"]["m-round"]["output"], 0.617283)
+
+        # 100% discount zeros all non-None rates, normalizes -0.0, preserves None/free/note.
+        for full_pct in (100, 100.0, Decimal("100"), "1e2"):
+            with self.subTest(full_pct=repr(full_pct)):
+                d100 = pricing_overrides.scale_overrides_payload(source, discount_pct=full_pct)
+                ent = d100["overrides"]["z-enterprise"]
+                for field in ("input", "output", "cache_read", "cache_write", "reasoning"):
+                    self.assertEqual(ent[field], 0.0)
+                    self.assertEqual(math.copysign(1.0, ent[field]), 1.0)
+                self.assertFalse(ent["free"])
+                self.assertEqual(ent["note"], "Enterprise contract")
+                trap = d100["overrides"]["a-float-trap"]
+                self.assertEqual(trap["input"], 0.0)
+                self.assertEqual(trap["output"], 0.0)
+                self.assertIsNone(trap["cache_read"])
+                self.assertIsNone(trap["cache_write"])
+                self.assertIsNone(trap["reasoning"])
+                self.assertTrue(d100["overrides"]["f-local"]["free"])
+                json.dumps(d100, allow_nan=False)
+
+        # Tiny remaining fraction rounds cleanly to +0.0.
+        tiny = pricing_overrides.scale_overrides_payload(
+            {"m": {"input": 1, "output": 1}},
+            discount_pct="99.999999",
+        )
+        self.assertEqual(tiny["overrides"]["m"]["input"], 0.0)
+        self.assertEqual(math.copysign(1.0, tiny["overrides"]["m"]["input"]), 1.0)
+
+        # Preset pack round-trip through scale_overrides_payload remains identical.
+        ollama = pricing_overrides.preset_pack_payload("local-ollama")
+        self.assertEqual(pricing_overrides.scale_overrides_payload(ollama, discount_pct=20), ollama)
+
+        # All 4 wrapper shapes work identically.
+        bare = {"m": {"input": 10, "output": 20, "note": "Bare"}}
+        expected_bare = pricing_overrides.scale_overrides_payload(bare, discount_pct=10)
+        self.assertEqual(
+            pricing_overrides.scale_overrides_payload({"models": bare}, discount_pct=10),
+            expected_bare,
+        )
+        self.assertEqual(
+            pricing_overrides.scale_overrides_payload({"schema": 1, "overrides": bare}, discount_pct=10),
+            expected_bare,
+        )
+
+        # Input immutability and zero disk writes verified.
+        self.assertEqual(source, snapshot)
+        self.assertFalse(missing_target.exists())
+
+        # Scaled payload integrates cleanly with plan/import (0600) and export.
+        out_path = Path(self.cache_dir) / "scaled.json"
+        plan = pricing_overrides.plan_overrides_import(d15, existing=None, merge=True)
+        self.assertEqual(plan["added"], ["a-float-trap", "f-local", "m-round", "z-enterprise"])
+        imported = pricing_overrides.import_overrides_payload(d15, path=out_path, merge=True)
+        self.assertTrue(imported["applied"])
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(out_path).st_mode), 0o600)
+        reexported = pricing_overrides.export_overrides_payload(path=out_path)
+        self.assertEqual(reexported["overrides"]["z-enterprise"]["input"], 2.55)
+        self.assertEqual(reexported["overrides"]["z-enterprise"]["note"], "Enterprise contract")
+
+    def test_scale_overrides_payload_rejects_bad_discounts_and_payloads(self) -> None:
+        valid = {"m1": {"input": 1.0, "output": 2.0}}
+        bad_discounts = [
+            0,
+            0.0,
+            -0.0,
+            -1,
+            -15.5,
+            100.000001,
+            101,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "sNaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            True,
+            False,
+            None,
+            "",
+            "   ",
+            "1_5",
+            "١٥",
+            "１５",
+            "abc",
+            [15],
+            {"pct": 15},
+        ]
+        for bad in bad_discounts:
+            with self.subTest(discount_pct=repr(bad)):
+                with self.assertRaises(ValueError) as ctx:
+                    pricing_overrides.scale_overrides_payload(valid, discount_pct=bad)  # type: ignore[arg-type]
+                self.assertEqual(str(ctx.exception), "invalid_discount_pct")
+
+        bad_payloads = [
+            None,
+            [],
+            "bad",
+            {"schema_version": 2, "overrides": {}},
+            {"overrides": {}, "models": {}},
+            {"m1": {"input": float("nan"), "output": 1}},
+            {"m1": {"input": -1, "output": 1}},
+            {"m1": {"input": 1, "output": 2, "reasoning": -0.5}},
+            {"m1": {"input": 1, "output": 2, "reasoning": True}},
+            {"m1": {"input": 1, "output": 2, "reasoning": float("nan")}},
+            {"m1": {"input": 1, "output": 2, "reasoning": "1.1234567"}},
+            {"m1": {"free": True, "reasoning": 1.0}},
+            {"m1": {"input": 1}},
+            {"dup": {"input": 1, "output": 2}, " dup ": {"input": 1, "output": 2}},
+        ]
+        for idx, bad in enumerate(bad_payloads):
+            with self.subTest(payload_case=idx):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.scale_overrides_payload(bad, discount_pct=10)
 
 
 if __name__ == "__main__":

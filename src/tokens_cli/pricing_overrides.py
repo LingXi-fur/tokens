@@ -17,7 +17,7 @@ Hard guarantees:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import json
 import os
 import re
@@ -752,3 +752,169 @@ def import_overrides_payload(
     }
     _atomic_write_payload(store_payload, target_path)
     return {**plan, "dry_run": False, "applied": True}
+
+
+_PRESET_PACKS: dict[str, dict[str, Any]] = {
+    "local-lmstudio": {
+        "description": "Common local LM Studio GGUF/MLX models ($0/1M tokens)",
+        "note": "Preset: local-lmstudio (local free)",
+        "models": tuple(
+            sorted(
+                (
+                    "deepseek-r1-distill-qwen-32b",
+                    "lmstudio-community/deepseek-r1-distill-llama-8b",
+                    "lmstudio-community/llama-3.3-70b-instruct-mlx",
+                    "lmstudio-community/qwen2.5-coder-32b-instruct-gguf",
+                    "mlx-community/qwen3-coder-30b-a3b-instruct-4bit",
+                    "qwen2.5-coder-14b-instruct",
+                )
+            )
+        ),
+    },
+    "local-ollama": {
+        "description": "Common local Ollama coding and reasoning models ($0/1M tokens)",
+        "note": "Preset: local-ollama (local free)",
+        "models": tuple(
+            sorted(
+                (
+                    "codellama:34b",
+                    "deepseek-coder-v2",
+                    "deepseek-r1:32b",
+                    "llama3.3:70b",
+                    "qwen2.5-coder:32b",
+                    "qwen3-coder:30b",
+                )
+            )
+        ),
+    },
+    "local-vllm": {
+        "description": "Common self-hosted vLLM open-weights models ($0/1M tokens)",
+        "note": "Preset: local-vllm (self-hosted free)",
+        "models": tuple(
+            sorted(
+                (
+                    "Qwen/Qwen2.5-Coder-32B-Instruct",
+                    "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+                    "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+                    "deepseek-ai/DeepSeek-V3",
+                    "meta-llama/Llama-3.3-70B-Instruct",
+                    "mistralai/Mistral-Small-24B-Instruct-2501",
+                )
+            )
+        ),
+    },
+}
+
+
+def list_preset_packs() -> list[dict[str, Any]]:
+    """Return summaries of built-in local free-model pricing preset packs."""
+    packs: list[dict[str, Any]] = []
+    for name in sorted(_PRESET_PACKS.keys()):
+        spec = _PRESET_PACKS[name]
+        models = list(spec["models"])
+        packs.append(
+            {
+                "name": name,
+                "description": spec["description"],
+                "model_count": len(models),
+                "models": models,
+            }
+        )
+    return packs
+
+
+def preset_pack_payload(pack_name: str) -> dict[str, Any]:
+    """Build a deterministic portable overrides payload for a built-in preset pack."""
+    available = ", ".join(sorted(_PRESET_PACKS.keys()))
+    if not isinstance(pack_name, str):
+        raise ValueError(f"unknown preset pack {pack_name!r}; available: {available}")
+    name = pack_name.strip()
+    spec = _PRESET_PACKS.get(name)
+    if spec is None:
+        raise ValueError(f"unknown preset pack {pack_name!r}; available: {available}")
+    note = spec["note"]
+    raw_overrides = {model: free_tier_override(note=note) for model in spec["models"]}
+    return export_overrides_payload({"overrides": raw_overrides})
+
+
+def _parse_discount_pct(discount_pct: Any) -> Decimal:
+    if isinstance(discount_pct, bool) or not isinstance(discount_pct, (int, float, Decimal, str)):
+        raise ValueError("invalid_discount_pct")
+    if isinstance(discount_pct, str):
+        text = discount_pct.strip()
+        if not text or len(text) > _MAX_RAW_RATE_LEN or "_" in text or not text.isascii():
+            raise ValueError("invalid_discount_pct")
+    elif isinstance(discount_pct, float):
+        text = repr(discount_pct)
+    else:
+        text = str(discount_pct)
+    if len(text) > _MAX_RAW_RATE_LEN or not text.isascii():
+        raise ValueError("invalid_discount_pct")
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("invalid_discount_pct") from exc
+    if not dec.is_finite() or dec <= 0 or dec > Decimal("100"):
+        raise ValueError("invalid_discount_pct")
+    return dec
+
+
+def _scale_rate_value(value: float | int | Decimal, factor: Decimal) -> float:
+    dec = _parse_rate_decimal(value)
+    with localcontext() as ctx:
+        ctx.prec = 50
+        scaled = (dec * factor).quantize(_QUANT_6, rounding=ROUND_HALF_UP)
+    num = float(scaled)
+    return 0.0 if num == 0.0 else num
+
+
+def scale_overrides_payload(
+    payload: Any,
+    *,
+    discount_pct: int | float | Decimal | str,
+) -> dict[str, Any]:
+    """Return a new portable payload with all non-None rates discounted by ``discount_pct``.
+
+    Uses exact ``Decimal`` arithmetic with ``factor = (100 - discount_pct) / 100``,
+    rounds scaled rates to 6 decimal places, normalizes ``-0.0`` to ``0.0``,
+    preserves ``note`` and optional ``reasoning`` rates, validates strictly using
+    the import validator, and never mutates ``payload`` or writes to disk.
+    """
+    discount_dec = _parse_discount_pct(discount_pct)
+    raw_map = _extract_raw_overrides_map(payload)
+    parsed = _parse_import_payload(payload)
+    raw_by_model: dict[str, dict[str, Any]] = {
+        validate_model_id(raw_model): raw_spec
+        for raw_model, raw_spec in raw_map.items()
+    }
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        factor = (Decimal("100") - discount_dec) / Decimal("100")
+
+    scaled_overrides: dict[str, dict[str, Any]] = {}
+    for model in sorted(parsed.keys()):
+        entry = parsed[model]
+        raw_spec = raw_by_model[model]
+        scaled_entry: dict[str, Any] = {}
+        for field in _RATE_FIELDS:
+            val = entry[field]
+            scaled_entry[field] = None if val is None else _scale_rate_value(val, factor)
+        scaled_entry["free"] = entry["free"]
+        if "reasoning" in raw_spec:
+            reasoning_val = validate_rate(raw_spec["reasoning"], allow_none=True)
+            if entry["free"] and reasoning_val is not None and reasoning_val != 0.0:
+                raise ValueError("free_rate_conflict")
+            if reasoning_val is None:
+                scaled_entry["reasoning"] = None
+            else:
+                scaled_entry["reasoning"] = _scale_rate_value(reasoning_val, factor)
+        note = entry.get("note")
+        if note:
+            scaled_entry["note"] = note
+        scaled_overrides[model] = scaled_entry
+
+    return {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "overrides": scaled_overrides,
+    }

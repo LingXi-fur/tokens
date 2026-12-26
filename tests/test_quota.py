@@ -1873,3 +1873,267 @@ class QuotaRecommendationTests(unittest.TestCase):
         self.assertIsNotNone(block)
         self.assertNotIn("recommendation", block)
         live_snapshot._quota_shape(block, ["claude", "codex", "cline"], {"name": "Asia/Shanghai"})
+
+
+class QuotaRunwayTests(unittest.TestCase):
+    """Deterministic safe burn-rate runway and countdown planner tests."""
+
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_compute_window_runway_5h_and_7d_and_boundaries(self):
+        # 5h window matching spec example: 46% used, 5h left -> 10.8%/h.
+        five_h = quota.compute_window_runway(
+            46.0, NOW + timedelta(hours=5), 5 * 3600, NOW)
+        self.assertEqual({
+            "remaining_pct": 54.0,
+            "remaining_seconds": 18000,
+            "remaining_minutes": 300,
+            "safe_pct_per_hour": 10.8,
+            "safe_pct_per_day": None,
+        }, five_h)
+
+        # 7d window matching spec example: 25% used, 7d left -> 10.7%/d.
+        week = quota.compute_window_runway(
+            25.0, NOW + timedelta(days=7), 7 * 86400, NOW)
+        self.assertEqual({
+            "remaining_pct": 75.0,
+            "remaining_seconds": 604800,
+            "remaining_minutes": 10080,
+            "safe_pct_per_hour": 0.4,
+            "safe_pct_per_day": 10.7,
+        }, week)
+
+        # 24h window computes both hourly and daily rates.
+        daily = quota.compute_window_runway(
+            40.0, NOW + timedelta(hours=12), 86400, NOW)
+        self.assertEqual(60.0, daily["remaining_pct"])
+        self.assertEqual(5.0, daily["safe_pct_per_hour"])
+        self.assertEqual(120.0, daily["safe_pct_per_day"])
+
+        # Clamp <5m on 5h window (299s -> safe_pct_per_hour is None); 300s is allowed.
+        clamped_5m = quota.compute_window_runway(
+            50.0, NOW + timedelta(seconds=299), 5 * 3600, NOW)
+        self.assertEqual(299, clamped_5m["remaining_seconds"])
+        self.assertEqual(5, clamped_5m["remaining_minutes"])
+        self.assertIsNone(clamped_5m["safe_pct_per_hour"])
+        self.assertIsNone(clamped_5m["safe_pct_per_day"])
+
+        exact_5m = quota.compute_window_runway(
+            50.0, NOW + timedelta(seconds=300), 5 * 3600, NOW)
+        self.assertEqual(600.0, exact_5m["safe_pct_per_hour"])
+
+        # Clamp <1h on 7d window (3599s -> safe_pct_per_day is None).
+        clamped_1h = quota.compute_window_runway(
+            75.0, NOW + timedelta(seconds=3599), 7 * 86400, NOW)
+        self.assertIsNone(clamped_1h["safe_pct_per_day"])
+        self.assertEqual(25.0, clamped_1h["safe_pct_per_hour"])
+
+        exact_1h = quota.compute_window_runway(
+            75.0, NOW + timedelta(seconds=3600), 7 * 86400, NOW)
+        self.assertEqual(600.0, exact_1h["safe_pct_per_day"])
+        self.assertEqual(25.0, exact_1h["safe_pct_per_hour"])
+
+        # Tiny positive remaining time clamps remaining_seconds/minutes >= 1.
+        tiny = quota.compute_window_runway(
+            20.0, NOW + timedelta(seconds=20), 5 * 3600, NOW)
+        self.assertEqual(20, tiny["remaining_seconds"])
+        self.assertEqual(1, tiny["remaining_minutes"])
+        self.assertIsNone(tiny["safe_pct_per_hour"])
+
+        # Exhausted / over-100 clamps remaining_pct to 0.0 (never negative).
+        exhausted = quota.compute_window_runway(
+            100.0, NOW + timedelta(hours=2), 5 * 3600, NOW)
+        self.assertEqual(0.0, exhausted["remaining_pct"])
+        self.assertEqual(0.0, exhausted["safe_pct_per_hour"])
+
+        over = quota.compute_window_runway(
+            125.0, NOW + timedelta(days=2), 7 * 86400, NOW)
+        self.assertEqual(0.0, over["remaining_pct"])
+        self.assertEqual(0.0, over["safe_pct_per_day"])
+
+        # Accepts ISO string and epoch timestamps equally.
+        iso_res = quota.compute_window_runway(
+            46.0, (NOW + timedelta(hours=5)).isoformat(), 5 * 3600, NOW.timestamp())
+        self.assertEqual(five_h, iso_res)
+        json.dumps(five_h, allow_nan=False)
+
+    def test_compute_window_runway_rejects_invalid_and_expired_inputs(self):
+        future = NOW + timedelta(hours=2)
+        for bad_used in (True, False, -0.1, float("nan"), float("inf"), float("-inf"), "50", None):
+            self.assertIsNone(quota.compute_window_runway(bad_used, future, 18000, NOW))
+        for bad_window in (0, -300, True, False, float("nan"), float("inf"), "18000", None):
+            self.assertIsNone(quota.compute_window_runway(20.0, future, bad_window, NOW))
+        for bad_reset in (NOW, NOW - timedelta(seconds=1), None, "not-a-date", True, float("nan")):
+            self.assertIsNone(quota.compute_window_runway(20.0, bad_reset, 18000, NOW))
+        for bad_now in (None, "not-a-date", True, float("inf")):
+            self.assertIsNone(quota.compute_window_runway(20.0, future, 18000, bad_now))
+
+    def test_runway_attached_across_sources_and_omitted_on_no_signal_or_dashboard(self):
+        from tokens_cli import live_snapshot
+
+        scan = {
+            "claude_events": [],
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 46.0,
+                        "resets_at": (NOW + timedelta(hours=5)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                    "seven_day": {
+                        "used_percentage": 25.0,
+                        "resets_at": (NOW + timedelta(days=7)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW, 46.0, minutes=300, resets=NOW + timedelta(hours=5)),
+                snapshot(NOW - timedelta(minutes=10), 99.0, minutes=10080,
+                         resets=NOW - timedelta(minutes=1)),
+            ],
+            "opencode_events": [],
+            "antigravity": {
+                "kind": "official",
+                "available": True,
+                "reason": None,
+                "observed_at": NOW.isoformat(),
+                "cached": False,
+                "windows": [
+                    {
+                        "group": "Gemini",
+                        "window": "week",
+                        "window_minutes": 10080,
+                        "status": "current",
+                        "used_percent": 25.0,
+                        "resets_at": (NOW + timedelta(days=7)).isoformat(),
+                        "observed_at": NOW.isoformat(),
+                        "signal": "official",
+                    },
+                    {
+                        "group": "Unknown",
+                        "window": None,
+                        "window_minutes": None,
+                        "status": "current",
+                        "used_percent": 30.0,
+                        "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                        "observed_at": NOW.isoformat(),
+                        "signal": "official",
+                    },
+                ],
+            },
+            "claude_files": 0,
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        report = quota.summarize_sources(
+            ["claude", "codex", "antigravity", "cline", "gemini"], scan, [], NOW)
+        raw_json = json.dumps(report, allow_nan=False)
+        parsed = json.loads(raw_json)
+
+        # Official Claude windows.
+        self.assertEqual(10.8, parsed["claude"]["windows"][0]["runway"]["safe_pct_per_hour"])
+        self.assertEqual(10.7, parsed["claude"]["windows"][1]["runway"]["safe_pct_per_day"])
+        # Codex current vs expired window.
+        codex_windows = {w["window"]: w for w in parsed["codex"]["plans"][0]["limits"][0]["windows"]}
+        self.assertEqual(10.8, codex_windows["5h"]["runway"]["safe_pct_per_hour"])
+        self.assertIsNone(codex_windows["week"]["runway"])
+        # Antigravity valid vs missing window_minutes.
+        self.assertEqual(10.7, parsed["antigravity"]["windows"][0]["runway"]["safe_pct_per_day"])
+        self.assertIsNone(parsed["antigravity"]["windows"][1]["runway"])
+
+        # Entries omit "runway" when None (preserves exact dict shape for cline/gemini/expired).
+        by_src_win = {(e["source"], e["window"]): e for e in parsed["entries"]}
+        self.assertEqual(10.8, by_src_win[("claude", "5h")]["runway"]["safe_pct_per_hour"])
+        self.assertEqual(10.7, by_src_win[("claude", "week")]["runway"]["safe_pct_per_day"])
+        self.assertEqual(10.8, by_src_win[("codex", "5h")]["runway"]["safe_pct_per_hour"])
+        self.assertNotIn("runway", by_src_win[("codex", "week")])
+        self.assertEqual(10.7, by_src_win[("antigravity", "week")]["runway"]["safe_pct_per_day"])
+        self.assertNotIn("runway", by_src_win[("antigravity", None)])
+        self.assertNotIn("runway", by_src_win[("cline", None)])
+        self.assertNotIn("runway", by_src_win[("gemini", None)])
+
+        # dashboard_snapshot strictly strips "runway" everywhere.
+        block = quota.dashboard_snapshot(
+            {"claude", "codex", "antigravity", "cline", "gemini"}, scan, [], NOW)
+        self.assertIsNotNone(block)
+        live_snapshot._quota_shape(
+            block, ["claude", "codex", "antigravity", "cline", "gemini"], {"name": "Asia/Shanghai"})
+        for entry in block["entries"]:
+            self.assertNotIn("runway", entry)
+        for row in block["codex"]:
+            self.assertNotIn("runway", row)
+        self.assertNotIn("runway", block["claude"])
+
+    def test_claude_estimate_current_attaches_runway_unless_hit_or_no_capacity(self):
+        direct = [
+            {"at": (NOW - timedelta(hours=12)).timestamp(), "total": 1000},
+            {"at": (NOW - timedelta(hours=1)).timestamp(), "total": 200},
+        ]
+        summary_floor = quota.summarize_claude([], direct, NOW)
+        current = summary_floor["current"]
+        self.assertIsNotNone(current["runway"])
+        self.assertEqual(80.0, current["runway"]["remaining_pct"])
+
+        no_cap = quota.summarize_claude([], [{"at": (NOW - timedelta(hours=1)).timestamp(), "total": 200}], NOW)
+        self.assertIsNone(no_cap["current"]["runway"])
+
+        hit_events = [{"at": (NOW - timedelta(minutes=10)).timestamp(), "type": "five_hour",
+                       "resets_at": (NOW + timedelta(hours=4)).timestamp()}]
+        hit_summary = quota.summarize_claude(hit_events, direct, NOW)
+        self.assertIsNone(hit_summary["current"]["runway"])
+
+    def test_print_report_renders_runway_hints_en_zh_cp1252_and_silences_exhausted(self):
+        scan = {
+            "claude_events": [],
+            "claude_official": {
+                "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                "windows": {
+                    "five_hour": {
+                        "used_percentage": 46.0,
+                        "resets_at": (NOW + timedelta(hours=5)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                    "seven_day": {
+                        "used_percentage": 25.0,
+                        "resets_at": (NOW + timedelta(days=7)).timestamp(),
+                        "observed_at": (NOW - timedelta(minutes=5)).timestamp(),
+                    },
+                },
+            },
+            "codex_snapshots": [
+                snapshot(NOW, 100.0, minutes=300, resets=NOW + timedelta(hours=2)),
+                snapshot(NOW, 50.0, minutes=10080, resets=NOW + timedelta(seconds=200)),
+            ],
+            "opencode_events": [],
+            "antigravity": None,
+            "claude_files": 0,
+            "codex_files": 1,
+            "parsed_files": 1,
+        }
+        report = quota.summarize_sources(["claude", "codex"], scan, [], NOW)
+
+        out_en = io.StringIO()
+        with mock.patch("sys.stdout", out_en):
+            quota.print_report(report, lang="en")
+        en_text = out_en.getvalue()
+        for needle in ("safe 10.8%/h left", "safe 10.7%/d left"):
+            self.assertIn(needle, en_text)
+            needle.encode("cp1252")
+        self.assertNotIn("safe 0%/h left", en_text)
+        self.assertNotIn("safe 0%/d left", en_text)
+        codex_section = en_text.split("Codex · plus", 1)[1]
+        self.assertNotIn("safe ", codex_section)
+
+        out_zh = io.StringIO()
+        with mock.patch("sys.stdout", out_zh):
+            quota.print_report(report, lang="zh")
+        zh_text = out_zh.getvalue()
+        self.assertIn("安全速率 10.8%/时", zh_text)
+        self.assertIn("安全速率 10.7%/天", zh_text)
+        codex_section_zh = zh_text.split("Codex · plus", 1)[1]
+        self.assertNotIn("安全速率", codex_section_zh)

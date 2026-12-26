@@ -44,6 +44,9 @@ SHORT_WINDOW_MINUTES = quota_official.SHORT_WINDOW_MINUTES
 VELOCITY_WINDOW_SECONDS = 60 * 60
 MIN_VELOCITY_SPAN_SECONDS = 5 * 60
 MIN_WINDOW_AGE_SECONDS = 15 * 60
+MIN_RUNWAY_HOUR_SECONDS = 5 * 60
+MIN_RUNWAY_DAY_SECONDS = 60 * 60
+DAY_WINDOW_SECONDS = 24 * 60 * 60
 RECENT_EVENTS = 5
 CACHE_SCHEMA = 2
 
@@ -867,6 +870,61 @@ def _velocity(rows, latest, now_ts):
     }
 
 
+def _to_epoch(value):
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return _epoch(value)
+
+
+def compute_window_runway(used_percent, resets_at, window_seconds, now):
+    """Compute safe burn-rate runway and countdown metrics for one quota window.
+
+    Returns ``None`` when ``used_percent`` is invalid/negative, ``window_seconds``
+    is non-positive, timestamps are invalid, or ``resets_at <= now``.
+    """
+    used = _number(used_percent)
+    if used is None or used < 0.0:
+        return None
+    duration = _number(window_seconds)
+    if duration is None or duration <= 0.0:
+        return None
+    reset_ts = _to_epoch(resets_at)
+    if reset_ts is None:
+        return None
+    now_ts = _to_epoch(now)
+    if now_ts is None:
+        return None
+    remaining_raw = reset_ts - now_ts
+    if not math.isfinite(remaining_raw) or remaining_raw <= 0.0:
+        return None
+
+    remaining_pct_raw = max(0.0, 100.0 - used)
+    remaining_pct = round(remaining_pct_raw, 1)
+    remaining_seconds = max(1, int(round(remaining_raw)))
+    remaining_minutes = max(1, int(round(remaining_raw / 60.0)))
+
+    safe_pct_per_hour = None
+    if remaining_raw >= MIN_RUNWAY_HOUR_SECONDS:
+        rate_h = remaining_pct_raw / (remaining_raw / 3600.0)
+        if math.isfinite(rate_h):
+            safe_pct_per_hour = round(rate_h, 1)
+
+    safe_pct_per_day = None
+    if duration >= DAY_WINDOW_SECONDS and remaining_raw >= MIN_RUNWAY_DAY_SECONDS:
+        rate_d = remaining_pct_raw / (remaining_raw / 86400.0)
+        if math.isfinite(rate_d):
+            safe_pct_per_day = round(rate_d, 1)
+
+    return {
+        "remaining_pct": remaining_pct,
+        "remaining_seconds": remaining_seconds,
+        "remaining_minutes": remaining_minutes,
+        "safe_pct_per_hour": safe_pct_per_hour,
+        "safe_pct_per_day": safe_pct_per_day,
+    }
+
+
 def _window_pace(used_percent, resets_at, window_minutes, status, now_ts):
     if status == "expired" or used_percent is None or resets_at is None:
         return None
@@ -875,6 +933,17 @@ def _window_pace(used_percent, resets_at, window_minutes, status, now_ts):
             or window_minutes <= 0):
         return None
     return quota_official.compute_window_pace(
+        used_percent, resets_at, window_minutes * 60, now_ts)
+
+
+def _window_runway(used_percent, resets_at, window_minutes, status, now_ts):
+    if status == "expired" or used_percent is None or resets_at is None:
+        return None
+    if (isinstance(window_minutes, bool)
+            or not isinstance(window_minutes, (int, float))
+            or window_minutes <= 0):
+        return None
+    return compute_window_runway(
         used_percent, resets_at, window_minutes * 60, now_ts)
 
 
@@ -955,6 +1024,7 @@ def summarize_codex(snapshots, now):
                     "projected_at": _iso(projection["projected_at"]),
                 },
                 "pace": _window_pace(used, resets_at, minutes, status, now_ts),
+                "runway": _window_runway(used, resets_at, minutes, status, now_ts),
             })
         plans.setdefault(plan_type, []).append({
             "limit_id": limit_id,
@@ -1170,6 +1240,10 @@ def _claude_current(direct, capacity, events, now_ts, basis):
         None if has_hit
         else _window_pace(percent, end, SHORT_WINDOW_MINUTES, "current", now_ts)
     )
+    runway = (
+        None if has_hit
+        else _window_runway(percent, end, SHORT_WINDOW_MINUTES, "current", now_ts)
+    )
     return {
         "start": _iso(start),
         "end": _iso(end),
@@ -1184,6 +1258,7 @@ def _claude_current(direct, capacity, events, now_ts, basis):
             "projected_at": _iso(projection["projected_at"]),
         },
         "pace": pace,
+        "runway": runway,
     }
 
 
@@ -1211,13 +1286,24 @@ def summarize_claude(events, direct, now, official_cache=None):
 
     official_windows = summarize_claude_official(official_cache, now)
     if official_windows:
-        obs_epochs = [ep for ep in (_epoch(w.get("observed_at")) for w in official_windows) if ep is not None]
+        enriched_windows = []
+        for win in official_windows:
+            row = dict(win)
+            row["runway"] = _window_runway(
+                row.get("used_percent"),
+                row.get("resets_at"),
+                row.get("window_minutes"),
+                row.get("status"),
+                now_ts,
+            )
+            enriched_windows.append(row)
+        obs_epochs = [ep for ep in (_epoch(w.get("observed_at")) for w in enriched_windows) if ep is not None]
         latest_obs = max(obs_epochs) if obs_epochs else _epoch(official_cache.get("observed_at"))
         return {
             "kind": "official",
             "signal": "official",
             "observed_at": _iso(latest_obs),
-            "windows": official_windows,
+            "windows": enriched_windows,
             "samples": capacity,
             "current": current,
             "events": formatted_events,
@@ -1420,7 +1506,8 @@ def recommend_best_tool(report):
 
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
-           status="unavailable", observed_at=None, reason=None, pace=None):
+           status="unavailable", observed_at=None, reason=None, pace=None,
+           runway=None):
     row = {
         "source": source,
         "group": group,
@@ -1435,6 +1522,8 @@ def _entry(source, *, group=None, window=None, window_minutes=None,
     }
     if pace is not None:
         row["pace"] = pace
+    if runway is not None:
+        row["runway"] = runway
     return row
 
 
@@ -1458,6 +1547,11 @@ def build_entries(report, now):
                         pace = _window_pace(
                             win.get("used_percent"), win.get("resets_at"),
                             win.get("window_minutes"), win_status, now_ts)
+                    runway = win.get("runway")
+                    if runway is None and win_status != "expired":
+                        runway = _window_runway(
+                            win.get("used_percent"), win.get("resets_at"),
+                            win.get("window_minutes"), win_status, now_ts)
                     entries.append(_entry(
                         "claude",
                         window=win.get("window"),
@@ -1469,6 +1563,7 @@ def build_entries(report, now):
                         observed_at=win.get("observed_at"),
                         reason=win.get("expired_reason"),
                         pace=pace,
+                        runway=runway,
                     ))
             elif claude.get("current"):
                 cur = claude["current"]
@@ -1476,6 +1571,11 @@ def build_entries(report, now):
                 pace = cur.get("pace")
                 if pace is None and not cur.get("has_hit"):
                     pace = _window_pace(
+                        cur.get("estimated_percent"), cur.get("end"),
+                        SHORT_WINDOW_MINUTES, cur_status, now_ts)
+                runway = cur.get("runway")
+                if runway is None and not cur.get("has_hit"):
+                    runway = _window_runway(
                         cur.get("estimated_percent"), cur.get("end"),
                         SHORT_WINDOW_MINUTES, cur_status, now_ts)
                 entries.append(_entry(
@@ -1489,6 +1589,7 @@ def build_entries(report, now):
                     observed_at=report.get("generated_at"),
                     reason=(claude.get("samples") or {}).get("basis"),
                     pace=pace,
+                    runway=runway,
                 ))
             elif claude.get("events"):
                 latest = claude["events"][0]
@@ -1539,6 +1640,11 @@ def build_entries(report, now):
                             pace = _window_pace(
                                 win.get("used_percent"), win.get("resets_at"),
                                 win.get("window_minutes"), win_status, now_ts)
+                        runway = win.get("runway")
+                        if runway is None and win_status != "expired":
+                            runway = _window_runway(
+                                win.get("used_percent"), win.get("resets_at"),
+                                win.get("window_minutes"), win_status, now_ts)
                         entries.append(_entry(
                             "codex",
                             group=group,
@@ -1550,6 +1656,7 @@ def build_entries(report, now):
                             status=win_status,
                             observed_at=win.get("observed_at"),
                             pace=pace,
+                            runway=runway,
                         ))
             if not added:
                 entries.append(_entry(
@@ -1570,6 +1677,11 @@ def build_entries(report, now):
                         pace = _window_pace(
                             win.get("used_percent"), win.get("resets_at"),
                             win.get("window_minutes"), win_status, now_ts)
+                    runway = win.get("runway")
+                    if runway is None and win_status != "expired":
+                        runway = _window_runway(
+                            win.get("used_percent"), win.get("resets_at"),
+                            win.get("window_minutes"), win_status, now_ts)
                     entries.append(_entry(
                         "antigravity",
                         group=win.get("group"),
@@ -1581,6 +1693,7 @@ def build_entries(report, now):
                         status=win_status,
                         observed_at=win.get("observed_at") or agy.get("observed_at"),
                         pace=pace,
+                        runway=runway,
                     ))
             else:
                 entries.append(_entry(
@@ -1692,6 +1805,13 @@ def summarize_sources(sources, scan, records, now):
                     continue
                 row = dict(win)
                 row["pace"] = _window_pace(
+                    row.get("used_percent"),
+                    row.get("resets_at"),
+                    row.get("window_minutes"),
+                    row.get("status"),
+                    now_ts,
+                )
+                row["runway"] = _window_runway(
                     row.get("used_percent"),
                     row.get("resets_at"),
                     row.get("window_minutes"),
@@ -1915,6 +2035,8 @@ _TEXT = {
         "pace_eta": "pace {ratio}x \u00b7 est. full in {eta}",
         "pace_headroom": "on pace \u00b7 ~{headroom}% headroom",
         "pace_ratio_only": "pace {ratio}x",
+        "runway_hour": "safe {rate}%/h left",
+        "runway_day": "safe {rate}%/d left",
         "claude_official": "Claude Code (official, via statusLine cache)",
         "claude": "Claude (estimate, based on {count} rate-limit windows)",
         "claude_floor": "Claude (estimate, capacity floor from {safe} safe windows)",
@@ -1984,6 +2106,8 @@ _TEXT = {
         "pace_eta": "节奏 {ratio}x \u00b7 预计 {eta}后触顶",
         "pace_headroom": "节奏平稳 \u00b7 预计余量 {headroom}%",
         "pace_ratio_only": "节奏 {ratio}x",
+        "runway_hour": "安全速率 {rate}%/时",
+        "runway_day": "安全速率 {rate}%/天",
         "claude_official": "Claude Code（官方，来自 statusLine 缓存）",
         "claude": "Claude（估算，依据 {count} 个撞线窗口）",
         "claude_floor": "Claude（估算，容量下限来自 {safe} 个安全窗口）",
@@ -2080,6 +2204,21 @@ def _pace_hint(pace, text, lang):
         return text["pace_headroom"].format(headroom=headroom)
     if ratio is not None:
         return text["pace_ratio_only"].format(ratio=_fmt_ratio(ratio))
+    return ""
+
+
+def _runway_hint(runway, text):
+    if not isinstance(runway, dict):
+        return ""
+    remaining_pct = _number(runway.get("remaining_pct"))
+    if remaining_pct is None or remaining_pct <= 0.0:
+        return ""
+    rate_day = _number(runway.get("safe_pct_per_day"))
+    if rate_day is not None:
+        return text["runway_day"].format(rate=_fmt_number(rate_day))
+    rate_hour = _number(runway.get("safe_pct_per_hour"))
+    if rate_hour is not None:
+        return text["runway_hour"].format(rate=_fmt_number(rate_hour))
     return ""
 
 
@@ -2190,6 +2329,10 @@ def _print_codex(report, text, lang, now):
                 hint = _pace_hint(window.get("pace"), text, lang)
                 if hint:
                     line += f"  {hint}"
+                if used is None or used < 100:
+                    runway_text = _runway_hint(window.get("runway"), text)
+                    if runway_text:
+                        line += f"  {runway_text}"
                 print(line)
 
 
@@ -2220,6 +2363,9 @@ def _print_claude(report, text, lang, now):
                 hint = _pace_hint(win.get("pace"), text, lang)
                 if hint:
                     line += f"  {hint}"
+                runway_text = _runway_hint(win.get("runway"), text)
+                if runway_text:
+                    line += f"  {runway_text}"
             print(line)
     else:
         samples = claude["samples"]
@@ -2256,9 +2402,16 @@ def _print_claude(report, text, lang, now):
                     start=start, end=end, used=human(current["direct_tokens"])))
             velocity = current.get("velocity_per_hour")
             projection = current["projection"]
+            runway_text = (
+                "" if (current.get("has_hit") or projection["status"] == "beyond_estimate")
+                else _runway_hint(current.get("runway"), text)
+            )
             if velocity is None:
-                print("  " + (text["insufficient_new"] if current.get("window_too_new")
-                              else text["no_velocity"]))
+                status_line = "  " + (text["insufficient_new"] if current.get("window_too_new")
+                                      else text["no_velocity"])
+                if runway_text:
+                    status_line += f"  {runway_text}"
+                print(status_line)
                 if projection["status"] == "hit":
                     print("  " + text["hit"].format(
                         time=_fmt_time(_epoch(projection["projected_at"]), now, text)))
@@ -2281,6 +2434,8 @@ def _print_claude(report, text, lang, now):
                     line += "  " + text["no_velocity"]
                 elif projection["status"] == "beyond_estimate":
                     line += "  " + text["beyond_estimate"]
+                if runway_text:
+                    line += f"  {runway_text}"
                 print(line)
         print(f"  {text['claude_official_hint']}")
     events = claude.get("events") or []
@@ -2325,6 +2480,9 @@ def _print_antigravity(report, text, now, lang="en"):
                 hint = _pace_hint(win.get("pace"), text, lang)
                 if hint:
                     line += f"  {hint}"
+                runway_text = _runway_hint(win.get("runway"), text)
+                if runway_text:
+                    line += f"  {runway_text}"
             print(line)
         return
     reason = agy.get("reason")

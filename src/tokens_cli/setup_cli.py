@@ -53,7 +53,28 @@ STATUS_STATE_NOT_DETECTED = "not_detected"
 STATUS_CATEGORY_STATUSBAR = "statusbar"
 STATUS_CATEGORY_MCP = "mcp"
 _STATUS_FORBIDDEN_FLAGS = ("--dry-run", "--uninstall", "--force", "--print", "--command")
-_STATUS_ONLY_FLAGS = ("--fix-hints", "--strict")
+_STATUS_ONLY_FLAGS = ("--fix-hints", "--strict", "--export-script", "--include-available")
+EXPORT_SHELL_BASH = "bash"
+EXPORT_SHELL_POWERSHELL = "powershell"
+EXPORT_SCRIPT_SHELLS = (EXPORT_SHELL_BASH, EXPORT_SHELL_POWERSHELL)
+_EXPORT_SAFE_TARGETS = frozenset({
+    TARGET_CLAUDE_STATUSLINE,
+    TARGET_STARSHIP,
+    TARGET_TMUX,
+    TARGET_SWIFTBAR,
+    TARGET_RAYCAST,
+    TARGET_SKETCHYBAR,
+    TARGET_WAYBAR,
+    TARGET_MCP_CLAUDE,
+    TARGET_MCP_CURSOR,
+    TARGET_MCP_CODEX,
+    TARGET_MCP_GEMINI,
+    TARGET_MCP_WINDSURF,
+    TARGET_MCP_CLAUDE_DESKTOP,
+    TARGET_MCP_OPENCODE,
+    TARGET_MCP_CLINE,
+    TARGET_MCP_ROO,
+})
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
 STARSHIP_MARKER_END = "# <<< tokens-managed starship <<<"
@@ -291,6 +312,21 @@ _SETUP_TEXT = {
         "status_strict_failed": (
             "Strict check failed: {conflict} conflict(s) detected."
         ),
+        "status_export_mutex": (
+            "error: --export-script cannot be used with {flag}"
+        ),
+        "status_export_invalid_shell": (
+            "error: unsupported shell for --export-script: {shell} (expected bash or powershell)"
+        ),
+        "export_header_title": "Portable tokens dotfiles bootstrap script (read-only export)",
+        "export_header_scope_configured": "Scope: currently configured integrations only",
+        "export_header_scope_all": "Scope: configured and available integrations",
+        "export_header_safety": "Safety: contains only target names; no local paths, secrets, or forced overwrites.",
+        "export_header_usage_bash": "Review before running: bash bootstrap-tokens.sh",
+        "export_header_usage_pwsh": "Review before running: pwsh -File bootstrap-tokens.ps1",
+        "export_empty": "No matching integrations to migrate.",
+        "export_conflicts_heading": "Skipped conflicts (inspect manually first; never auto-overwritten):",
+        "export_conflict_item": "conflict: tokens setup {target} --dry-run",
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -475,6 +511,21 @@ _SETUP_TEXT = {
         "status_strict_failed": (
             "严格检查未通过：检测到 {conflict} 项冲突。"
         ),
+        "status_export_mutex": (
+            "参数错误：--export-script 不能与 {flag} 同时使用"
+        ),
+        "status_export_invalid_shell": (
+            "参数错误：--export-script 不支持的 Shell：{shell}（仅支持 bash 或 powershell）"
+        ),
+        "export_header_title": "可移植的 tokens dotfiles 引导脚本（只读导出）",
+        "export_header_scope_configured": "范围：仅包含已配置的集成",
+        "export_header_scope_all": "范围：包含已配置和可配置的集成",
+        "export_header_safety": "安全性：仅含集成目标名，不包含本机路径、密钥或强制覆盖。",
+        "export_header_usage_bash": "运行前请先审阅：bash bootstrap-tokens.sh",
+        "export_header_usage_pwsh": "运行前请先审阅：pwsh -File bootstrap-tokens.ps1",
+        "export_empty": "没有需要迁移的匹配集成项。",
+        "export_conflicts_heading": "已跳过的冲突项（请先手动核查，绝不自动覆盖）：",
+        "export_conflict_item": "冲突：tokens setup {target} --dry-run",
     },
 }
 
@@ -489,11 +540,15 @@ _SETUP_HELP = {
             "secrets, or unrelated config entries, and classifies each target as "
             "configured, available, conflict, or not_detected. Optionally filter "
             "with --category statusbar|mcp, print copyable next steps with "
-            "--fix-hints, or gate on conflicts with --strict (exit 1)."
+            "--fix-hints, gate on conflicts with --strict (exit 1), or export a "
+            "portable dotfiles bootstrap script with --export-script [bash|powershell] "
+            "(optionally with --include-available)."
         ),
         "status_category": "filter integrations by category (statusbar or mcp)",
         "status_fix_hints": "show copyable setup/dry-run commands for available and conflict targets",
         "status_strict": "exit with status 1 if any detected target has a conflict",
+        "status_export_script": "export a portable bootstrap script (bash or powershell; default: bash)",
+        "status_include_available": "include available integrations when used with --export-script",
         "claude_help": "configure Claude Code statusLine to run `tokens line --stdin-session`",
         "claude_desc": (
             "Safely add or remove the tokens-managed `statusLine` entry in "
@@ -660,6 +715,8 @@ _SETUP_HELP = {
             "  tokens setup status --category mcp\n"
             "  tokens setup status --fix-hints\n"
             "  tokens setup status --strict\n"
+            "  tokens setup status --export-script\n"
+            "  tokens setup status --export-script powershell --include-available\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -783,11 +840,14 @@ _SETUP_HELP = {
             "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
             "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
             "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选、"
-            "--fix-hints 输出可复制修复建议，以及 --strict 冲突门禁（有冲突时退出码 1）。"
+            "--fix-hints 输出可复制修复建议、--strict 冲突门禁（有冲突时退出码 1），"
+            "以及 --export-script [bash|powershell] 导出可移植的 dotfiles 引导脚本（可联动 --include-available）。"
         ),
         "status_category": "按分类筛选集成（statusbar 或 mcp）",
         "status_fix_hints": "输出可复制的配置或演练命令建议（仅针对可配置与冲突项）",
         "status_strict": "若筛选范围内存在任意冲突项则返回退出码 1",
+        "status_export_script": "导出可移植的一键引导脚本（bash 或 powershell；默认：bash）",
+        "status_include_available": "与 --export-script 联动时同时包含可配置的集成",
         "claude_help": "配置 Claude Code statusLine 以运行 `tokens line --stdin-session`",
         "claude_desc": (
             "安全地向 ~/.claude/settings.json 添加或移除由 tokens 管理的 `statusLine` 配置"
@@ -933,6 +993,8 @@ _SETUP_HELP = {
             "  tokens setup status --category mcp\n"
             "  tokens setup status --fix-hints\n"
             "  tokens setup status --strict\n"
+            "  tokens setup status --export-script\n"
+            "  tokens setup status --export-script powershell --include-available\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -4687,6 +4749,80 @@ def format_setup_status(report, *, lang="en", unicode_ok=True, fix_hints=False, 
     return "\n".join(lines) + "\n"
 
 
+def _sanitize_single_line(value):
+    return "".join(
+        " " if (ch < " " or "\x7f" <= ch <= "\x9f" or ch in ("\u2028", "\u2029")) else ch
+        for ch in str(value)
+    )
+
+
+def format_setup_export_script(
+    report,
+    *,
+    shell=EXPORT_SHELL_BASH,
+    lang="en",
+    include_available=False,
+):
+    """Render a portable, read-only bootstrap script with zero local paths or secrets."""
+    if shell not in EXPORT_SCRIPT_SHELLS:
+        raise ValueError(f"unsupported export shell: {shell!r}")
+    allowed_states = (
+        (STATUS_STATE_CONFIGURED, STATUS_STATE_AVAILABLE)
+        if include_available
+        else (STATUS_STATE_CONFIGURED,)
+    )
+    selected = []
+    conflicts = []
+    for item in report.get("targets", ()):
+        target = item.get("target")
+        if target not in _EXPORT_SAFE_TARGETS:
+            continue
+        state = item.get("state")
+        if state in allowed_states:
+            selected.append(target)
+        elif state == STATUS_STATE_CONFLICT:
+            conflicts.append(target)
+
+    scope_key = (
+        "export_header_scope_all"
+        if include_available
+        else "export_header_scope_configured"
+    )
+    if shell == EXPORT_SHELL_BASH:
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            f"# {_text(lang, 'export_header_title')}",
+            f"# {_text(lang, scope_key)}",
+            f"# {_text(lang, 'export_header_safety')}",
+            f"# {_text(lang, 'export_header_usage_bash')}",
+            "",
+        ]
+    else:
+        lines = [
+            '$ErrorActionPreference = "Stop"',
+            f"# {_text(lang, 'export_header_title')}",
+            f"# {_text(lang, scope_key)}",
+            f"# {_text(lang, 'export_header_safety')}",
+            f"# {_text(lang, 'export_header_usage_pwsh')}",
+            "",
+        ]
+
+    if selected:
+        for target in selected:
+            lines.append(f"tokens setup {target}")
+    else:
+        lines.append(f"# {_text(lang, 'export_empty')}")
+
+    if conflicts:
+        lines.append("")
+        lines.append(f"# {_text(lang, 'export_conflicts_heading')}")
+        for target in conflicts:
+            lines.append(f"# {_text(lang, 'export_conflict_item', target=target)}")
+
+    return "\n".join(lines) + "\n"
+
+
 def _emit_status(
     report,
     *,
@@ -4921,6 +5057,19 @@ def build_parser(lang="en"):
     )
     p_status.add_argument("--fix-hints", action="store_true", help=text("status_fix_hints"))
     p_status.add_argument("--strict", action="store_true", help=text("status_strict"))
+    p_status.add_argument(
+        "--export-script",
+        nargs="?",
+        const=EXPORT_SHELL_BASH,
+        default=None,
+        metavar="SHELL",
+        help=text("status_export_script"),
+    )
+    p_status.add_argument(
+        "--include-available",
+        action="store_true",
+        help=text("status_include_available"),
+    )
     p_status.add_argument("--json", action="store_true", help=text("json"))
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                           help=text("lang"))
@@ -5190,6 +5339,35 @@ def run_cli(argv, *, stream=None, err_stream=None):
         parser.error(str(exc))
 
     if args.target in (TARGET_STATUS, TARGET_LIST):
+        if args.export_script is not None:
+            err = sys.stderr if err_stream is None else err_stream
+            if args.json:
+                err.write(_text(resolved_lang, "status_export_mutex", flag="--json") + "\n")
+                return 2
+            if args.strict:
+                err.write(_text(resolved_lang, "status_export_mutex", flag="--strict") + "\n")
+                return 2
+            if args.export_script not in EXPORT_SCRIPT_SHELLS:
+                err.write(
+                    _text(
+                        resolved_lang,
+                        "status_export_invalid_shell",
+                        shell=_sanitize_single_line(args.export_script),
+                    )
+                    + "\n"
+                )
+                return 2
+            report = inspect_setup_status(category=args.category, fix_hints=False)
+            out = sys.stdout if stream is None else stream
+            out.write(
+                format_setup_export_script(
+                    report,
+                    shell=args.export_script,
+                    lang=resolved_lang,
+                    include_available=args.include_available,
+                )
+            )
+            return 0
         report = inspect_setup_status(category=args.category, fix_hints=args.fix_hints)
         return _emit_status(
             report,
