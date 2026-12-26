@@ -612,5 +612,249 @@ class PiParseAndPrivacyTests(unittest.TestCase):
         self.assertTrue(f_ok.exists())
 
 
+class PiRootInspectorTests(unittest.TestCase):
+    def test_empty_defaults_and_privacy_contract_all_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "synthetic-alice"
+            for plat, env in (
+                ("darwin", {}),
+                ("linux", {}),
+                ("win32", {}),
+            ):
+                home_arg = r"C:\SyntheticUser" if plat == "win32" else str(fake_home)
+                report = pi_usage.inspect_pi_roots(
+                    home=home_arg,
+                    env=env,
+                    platform_name=plat,
+                )
+                self.assertEqual(
+                    {"source", "configured_override", "roots", "summary"},
+                    set(report.keys()),
+                )
+                self.assertEqual("pi", report["source"])
+                self.assertFalse(report["configured_override"])
+                self.assertEqual(1, len(report["roots"]))
+                self.assertEqual(
+                    {
+                        "total_candidates": 1,
+                        "existing_roots": 0,
+                        "unique_active_roots": 0,
+                        "deduped_roots": 0,
+                        "total_session_files": 0,
+                    },
+                    report["summary"],
+                )
+                row = report["roots"][0]
+                self.assertEqual(
+                    {"source_kind", "exists", "session_file_count", "deduped_duplicate"},
+                    set(row.keys()),
+                )
+                self.assertEqual("default", row["source_kind"])
+                self.assertFalse(row["exists"])
+                self.assertEqual(0, row["session_file_count"])
+                self.assertFalse(row["deduped_duplicate"])
+
+                serialized = json.dumps(report, allow_nan=False)
+                for forbidden in (
+                    str(fake_home),
+                    "synthetic-alice",
+                    "SyntheticUser",
+                    "/Users/",
+                    "/home/",
+                    "C:\\",
+                    ".pi",
+                ):
+                    self.assertNotIn(forbidden, serialized)
+
+    def test_deterministic_order_env_override_and_dedup_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home-private"
+            default_sessions = fake_home / ".pi" / "agent" / "sessions"
+            custom_dir = root / "env-custom-secret"
+
+            _write_jsonl(default_sessions / "--proj--" / "s1.jsonl", [])
+            f_custom = _write_jsonl(custom_dir / "sessions" / "--p--" / "c1.jsonl", [])
+            _write_jsonl(custom_dir / "direct.jsonl", [])
+            (custom_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+
+            outside = root / "outside-secret.jsonl"
+            outside.write_text("{}\n", encoding="utf-8")
+
+            # Hardlink of c1.jsonl inside default_sessions must NOT double-count.
+            hl_ok = False
+            hl_target = default_sessions / "--proj--" / "hardlink-c1.jsonl"
+            try:
+                os.link(f_custom, hl_target)
+                hl_ok = True
+            except (OSError, NotImplementedError):
+                hl_ok = False
+
+            # Escaping symlink & self-loop symlink inside custom_dir must be skipped.
+            try:
+                os.symlink(outside, custom_dir / "escape.jsonl")
+                os.symlink(custom_dir, custom_dir / "self-loop")
+            except (OSError, NotImplementedError):
+                pass
+
+            # Symlinked alias root pointing to custom_dir must be flagged deduped_duplicate.
+            alias_root = root / "alias-pi"
+            symlink_ok = False
+            try:
+                os.symlink(custom_dir, alias_root)
+                symlink_ok = True
+            except (OSError, NotImplementedError):
+                symlink_ok = False
+
+            is_win = sys.platform == "win32"
+            test_platform = "win32" if is_win else "linux"
+            env_sep = ";" if is_win else ":"
+            override_entries = [str(custom_dir)]
+            if symlink_ok:
+                override_entries.append(str(alias_root))
+            override_entries.append(str(default_sessions))
+            env_map = {"PI_CODING_AGENT_DIR": env_sep.join(override_entries)}
+
+            with mock.patch("builtins.open", side_effect=AssertionError("inspect_pi_roots must never open files")):
+                report = pi_usage.inspect_pi_roots(
+                    home=str(fake_home),
+                    env=env_map,
+                    platform_name=test_platform,
+                )
+
+            self.assertEqual("pi", report["source"])
+            self.assertTrue(report["configured_override"])
+            expected_env_count = len(override_entries)
+            expected_total = expected_env_count + 1
+            self.assertEqual(expected_total, len(report["roots"]))
+            self.assertEqual(
+                ["env"] * expected_env_count + ["default"],
+                [r["source_kind"] for r in report["roots"]],
+            )
+
+            # Entry 0 owns custom_dir (2 jsonl files: c1.jsonl + direct.jsonl).
+            self.assertTrue(report["roots"][0]["exists"])
+            self.assertEqual(2, report["roots"][0]["session_file_count"])
+            self.assertFalse(report["roots"][0]["deduped_duplicate"])
+
+            if symlink_ok:
+                self.assertTrue(report["roots"][1]["exists"])
+                self.assertTrue(report["roots"][1]["deduped_duplicate"])
+                self.assertEqual(0, report["roots"][1]["session_file_count"])
+
+            # Explicit env entry for default_sessions owns s1.jsonl (hardlink deduped).
+            default_env_row = report["roots"][expected_env_count - 1]
+            self.assertTrue(default_env_row["exists"])
+            self.assertFalse(default_env_row["deduped_duplicate"])
+            self.assertEqual(1, default_env_row["session_file_count"])
+
+            # Trailing default row is deduped against the earlier env entry.
+            default_row = report["roots"][-1]
+            self.assertTrue(default_row["exists"])
+            self.assertTrue(default_row["deduped_duplicate"])
+            self.assertEqual(0, default_row["session_file_count"])
+
+            summary = report["summary"]
+            self.assertEqual(expected_total, summary["total_candidates"])
+            self.assertEqual(3, summary["total_session_files"])
+            self.assertEqual(
+                summary["existing_roots"],
+                summary["unique_active_roots"] + summary["deduped_roots"],
+            )
+            if hl_ok:
+                self.assertEqual(3, summary["total_session_files"])
+
+            serialized = json.dumps(report, allow_nan=False)
+            for forbidden in (
+                str(root),
+                "home-private",
+                "env-custom-secret",
+                "alias-pi",
+                "outside-secret",
+                "/Users/",
+                "/home/",
+                "C:\\",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+    def test_symlink_loop_dangling_nul_and_permission_errors_degrade_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_a = root / "loop-a"
+            loop_b = root / "loop-b"
+            dangling = root / "dangling"
+            denied = root / "denied"
+            denied.mkdir()
+            reg_file = root / "not-a-dir"
+            reg_file.write_text("x", encoding="utf-8")
+
+            try:
+                os.symlink(loop_b, loop_a)
+                os.symlink(loop_a, loop_b)
+                os.symlink(root / "does-not-exist", dangling)
+            except (OSError, NotImplementedError):
+                pass
+
+            env_val = os.pathsep.join(
+                [str(loop_a), str(dangling), str(denied), str(reg_file), "bad\x00path"]
+            )
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.fspath(path) == str(denied):
+                    raise PermissionError("access denied")
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir), \
+                    mock.patch("builtins.open", side_effect=AssertionError("must never open files")):
+                report = pi_usage.inspect_pi_roots(
+                    home=str(root / "empty-home"),
+                    env={"PI_CODING_AGENT_DIR": env_val},
+                )
+
+            self.assertTrue(report["configured_override"])
+            env_rows = [r for r in report["roots"] if r["source_kind"] == "env"]
+            self.assertEqual(5, len(env_rows))
+            for idx in (0, 1, 3, 4):
+                self.assertFalse(env_rows[idx]["exists"])
+                self.assertEqual(0, env_rows[idx]["session_file_count"])
+                self.assertFalse(env_rows[idx]["deduped_duplicate"])
+            self.assertTrue(env_rows[2]["exists"])
+            self.assertEqual(0, env_rows[2]["session_file_count"])
+            self.assertFalse(env_rows[2]["deduped_duplicate"])
+            self.assertEqual(
+                report["summary"]["existing_roots"],
+                report["summary"]["unique_active_roots"] + report["summary"]["deduped_roots"],
+            )
+
+            serialized = json.dumps(report, allow_nan=False)
+            self.assertNotIn(str(root), serialized)
+            self.assertNotIn("loop-a", serialized)
+            self.assertNotIn("dangling", serialized)
+            self.assertNotIn("bad", serialized)
+
+    def test_windows_override_separator_and_separator_only(self):
+        sep_only = pi_usage.inspect_pi_roots(
+            home=r"C:\SyntheticUser",
+            env={"PI_CODING_AGENT_DIR": ";;;   ;"},
+            platform_name="win32",
+        )
+        self.assertFalse(sep_only["configured_override"])
+        self.assertEqual(1, sep_only["summary"]["total_candidates"])
+
+        multi = pi_usage.inspect_pi_roots(
+            home=r"C:\SyntheticUser",
+            env={"PI_CODING_AGENT_DIR": r"D:\one;D:\two;   "},
+            platform_name="win32",
+        )
+        self.assertTrue(multi["configured_override"])
+        self.assertEqual(3, multi["summary"]["total_candidates"])
+        self.assertEqual(["env", "env", "default"], [r["source_kind"] for r in multi["roots"]])
+        serialized = json.dumps(multi, allow_nan=False)
+        self.assertNotIn(r"D:\one", serialized)
+        self.assertNotIn(r"D:\two", serialized)
+        self.assertNotIn(r"C:\SyntheticUser", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()
