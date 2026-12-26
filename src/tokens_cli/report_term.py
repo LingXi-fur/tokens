@@ -12,7 +12,16 @@ import sys
 import unicodedata
 from datetime import date, timedelta
 
-from . import aggregate, config
+from . import config
+
+
+def __getattr__(name):
+    if name == "aggregate":
+        from . import aggregate as _mod
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = _mod
+    return _mod
 
 BOLD = "\033[1m"
 DIM = "\033[2m"
@@ -74,6 +83,10 @@ TEXT = {
         "avg_label_fallback": "期均：{v} tok",
         "top_model_share": "主力模型：{model}（{pct:.1f}%）",
         "insight_sep": " · ",
+        "model_col": "模型",
+        "source_col": "来源",
+        "share_col": "占比",
+        "note_col": "标记",
         "units": (("亿", 1_0000_0000), ("万", 1_0000)),
     },
     "en": {
@@ -115,6 +128,10 @@ TEXT = {
         "avg_label_fallback": "Avg/period: {v} tok",
         "top_model_share": "Top model: {model} ({pct:.1f}%)",
         "insight_sep": " - ",
+        "model_col": "Model",
+        "source_col": "Source",
+        "share_col": "Share",
+        "note_col": "Note",
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
 }
@@ -265,15 +282,24 @@ def _extract_cache_read_share(summary):
 
 def _top_model_columns(rows, limit=3):
     """从所有期里挑总 token 最高的 N 个模型。"""
+    if limit is None or isinstance(limit, bool) or limit <= 0:
+        return []
     totals = {}
     for _, s in rows:
-        for m, v in s["by_model"]:
+        if not isinstance(s, dict):
+            continue
+        for entry in s.get("by_model") or ():
+            if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                continue
+            m, v = entry[0], entry[1]
+            if _is_missing(v):
+                continue
             totals[m] = totals.get(m, 0) + v
     return [
         model
         for model, _ in sorted(
             totals.items(),
-            key=lambda item: (-item[1], item[0]),
+            key=lambda item: (-item[1], str(item[0])),
         )[:limit]
     ]
 
@@ -511,13 +537,14 @@ def _sparkline_slots(mode, rows, max_periods=SPARK_MAX_PERIODS):
                     cur += timedelta(weeks=1)
                 return slots
             if mode == "month" and all(d.day == 1 for d in parsed):
-                start_d = max(first_d, aggregate.add_months(last_d, -(max_periods - 1)))
+                aggregate_mod = globals().get("aggregate") or __getattr__("aggregate")
+                start_d = max(first_d, aggregate_mod.add_months(last_d, -(max_periods - 1)))
                 slots = []
                 cur = start_d
                 while cur <= last_d:
                     key = cur.isoformat()
                     slots.append((key, by_period.get(key)))
-                    cur = aggregate.add_months(cur, 1)
+                    cur = aggregate_mod.add_months(cur, 1)
                 return slots
 
     return [(p, _extract_total(s)) for p, s in rows[-max_periods:]]
@@ -595,6 +622,235 @@ def _share_row_line(label, value, total, label_width, color, dim, reset, unicode
     )
 
 
+def _select_focus(rows, focus_date):
+    """Return (focus_idx, (period, summary)) matching focus_date, else the last row."""
+    for idx, (p, s) in enumerate(rows):
+        if p == focus_date:
+            return idx, (p, s)
+    return len(rows) - 1, rows[-1]
+
+
+def _md_escape(value, *, pretty_model=False, fallback="(unknown)") -> str:
+    """Strip ANSI (CSI/OSC), bidi/control/line-sep chars, and escape Markdown table delimiters."""
+    if value is None:
+        text = ""
+    else:
+        raw = config.pretty_model(value) if pretty_model else value
+        text = raw if isinstance(raw, str) else str(raw)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch)[0] != "C" and ch not in ("\u2028", "\u2029")
+    ).strip()
+    if not text:
+        text = fallback
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _fmt_md_value(value) -> str:
+    """Format a non-negative finite number with thousands separators, or em-dash when missing."""
+    if _is_missing(value):
+        return "—"
+    if isinstance(value, int):
+        return fmt(value)
+    try:
+        return fmt(int(value))
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+
+
+def _md_breakdown_table(heading, name_col, entries, total, t, *, pretty_model=False):
+    valid_entries = []
+    for entry in entries:
+        if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+            continue
+        valid_entries.append((entry[0], entry[1]))
+    if not valid_entries:
+        return []
+    valid_total = (not _is_missing(total)) and total > 0
+    lines = [
+        f"### {heading}",
+        "",
+        f"| {name_col} | {t['total']} | {t['share_col']} |",
+        "| :--- | ---: | ---: |",
+    ]
+    for raw_label, value in valid_entries:
+        safe_label = _md_escape(raw_label, pretty_model=pretty_model)
+        val_text = _fmt_md_value(value)
+        if valid_total and not _is_missing(value):
+            pct = value / total * 100.0
+        else:
+            pct = 0.0
+        lines.append(f"| {safe_label} | {val_text} | {pct:.1f}% |")
+    return lines
+
+
+def render_markdown(mode, rows, *, focus_date=None, focus_label=None, lang="zh", max_models=3) -> str:
+    """Render a pure, read-only bilingual Markdown report safe for GitHub Issues/PRs/Summaries."""
+    t = TEXT.get(lang, TEXT["zh"])
+    clean_rows = []
+    for item in rows or ():
+        if not isinstance(item, (tuple, list)) or len(item) < 2:
+            continue
+        period, summary = item[0], item[1]
+        if not isinstance(summary, dict):
+            continue
+        clean_rows.append((period, summary))
+
+    if not clean_rows:
+        if focus_label is not None:
+            safe_label = _md_escape(focus_label, fallback="")
+            if safe_label:
+                return f"## {safe_label}\n\n{t['empty']}\n"
+        return f"{t['empty']}\n"
+
+    focus_idx, focus = _select_focus(clean_rows, focus_date)
+    p, s = focus
+    safe_period = _md_escape(fmt_period(p, mode, clean_rows), fallback="")
+    if focus_label is not None:
+        safe_focus_label = _md_escape(focus_label, fallback="")
+        heading = (
+            f"{safe_focus_label}{t['focus_sep']}{safe_period}"
+            if safe_focus_label
+            else safe_period
+        )
+    else:
+        heading = safe_period
+
+    focus_total = s.get("total")
+    raw_calls = s.get("calls")
+    safe_calls = 0 if _is_missing(raw_calls) else raw_calls
+    if isinstance(safe_calls, float):
+        try:
+            safe_calls = int(safe_calls)
+        except (ValueError, OverflowError):
+            safe_calls = 0
+
+    lines = [
+        f"## {heading}",
+        "",
+        f"- **{t['total']}{t['focus_sep']}{_fmt_md_value(focus_total)}** ({t['calls'].format(c=safe_calls)})",
+    ]
+
+    spark_line = _format_sparkline_line(
+        mode, clean_rows, focus_date, p, t, "", "", "", unicode_ok=True
+    )
+    if spark_line:
+        lines.append(f"- {spark_line.strip()}")
+
+    cache_share = _extract_cache_read_share(s)
+    if cache_share is not None:
+        cache_read, cache_pct = cache_share
+        lines.append(f"- {t['cache_read'].format(v=_fmt_md_value(cache_read), pct=cache_pct)}")
+
+    delta_line = _format_delta_line(
+        clean_rows, focus_idx, t, "", "", "", "", unicode_ok=True
+    )
+    if delta_line:
+        lines.append(f"- {delta_line.strip()}")
+
+    insights = _compute_report_insights(clean_rows, mode, focus)
+    if insights is not None:
+        insight_parts = []
+        avg_tokens = insights["avg_tokens"]
+        if avg_tokens is not None:
+            avg_tpl = t["avg_label"].get(mode, t["avg_label_fallback"])
+            insight_parts.append(avg_tpl.format(v=_format_compact_tokens(avg_tokens, t["units"])))
+        top_model = insights["top_model"]
+        top_pct = insights["top_model_share_pct"]
+        if top_model is not None and top_pct is not None:
+            safe_top = top_model.replace("\\", "\\\\").replace("|", "\\|")
+            insight_parts.append(t["top_model_share"].format(model=safe_top, pct=top_pct))
+        if insight_parts:
+            lines.append(f"- {t['insight_sep'].join(insight_parts)}")
+
+    by_model_lines = _md_breakdown_table(
+        t["by_model"].rstrip(":："),
+        t["model_col"],
+        list(s.get("by_model") or ()),
+        focus_total,
+        t,
+        pretty_model=True,
+    )
+    if by_model_lines:
+        lines.append("")
+        lines.extend(by_model_lines)
+
+    by_source_lines = _md_breakdown_table(
+        t["by_source"].rstrip(":："),
+        t["source_col"],
+        list(s.get("by_source") or ()),
+        focus_total,
+        t,
+        pretty_model=False,
+    )
+    if by_source_lines:
+        lines.append("")
+        lines.extend(by_source_lines)
+
+    # 趋势表 —— 按模型拆列
+    if isinstance(max_models, bool):
+        model_limit = 0
+    else:
+        try:
+            model_limit = max(0, int(max_models))
+        except (TypeError, ValueError):
+            model_limit = 3
+
+    label = t["period"].get(mode, t["period_fallback"])
+    cols = _top_model_columns(clean_rows, limit=model_limit) if model_limit > 0 else []
+    peak_total = _find_peak_total(clean_rows)
+    has_marks = any(
+        (rp == focus_date)
+        or (peak_total is not None and _extract_int_total(rs) == peak_total)
+        for rp, rs in clean_rows
+    )
+
+    lines.append("")
+    lines.append(f"### {t['history'].format(label=label)}")
+    lines.append("")
+
+    header_cells = [label, t["total"]]
+    align_cells = [":---", "---:"]
+    for m in cols:
+        header_cells.append(_md_escape(m, pretty_model=True))
+        align_cells.append("---:")
+    if has_marks:
+        header_cells.append(t["note_col"])
+        align_cells.append(":---")
+
+    lines.append("| " + " | ".join(header_cells) + " |")
+    lines.append("| " + " | ".join(align_cells) + " |")
+
+    for rp, rs in clean_rows:
+        mmap = {}
+        for entry in rs.get("by_model") or ():
+            if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                continue
+            m_key, m_val = entry[0], entry[1]
+            if _is_missing(m_val):
+                continue
+            mmap[m_key] = mmap.get(m_key, 0) + m_val
+        row_cells = [
+            _md_escape(fmt_period(rp, mode, clean_rows), fallback=""),
+            _fmt_md_value(rs.get("total")),
+        ]
+        for m in cols:
+            v = mmap.get(m, 0)
+            row_cells.append(_fmt_md_value(v) if v else "·")
+        if has_marks:
+            marks = []
+            if rp == focus_date:
+                marks.append(t["now"])
+            row_int_total = _extract_int_total(rs)
+            if peak_total is not None and row_int_total == peak_total:
+                marks.append("★")
+            row_cells.append(" ".join(marks))
+        lines.append("| " + " | ".join(row_cells) + " |")
+
+    return "\n".join(lines) + "\n"
+
+
 def print_report(mode, rows, focus_date, focus_label, lang="zh"):
     """rows: [(period_str, summarize_dict), ...]，已排序。"""
     t = TEXT.get(lang, TEXT["zh"])
@@ -618,15 +874,7 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
         return
 
     # 头条：关注期
-    focus = None
-    focus_idx = len(rows) - 1
-    for idx, (p, s) in enumerate(rows):
-        if p == focus_date:
-            focus = (p, s)
-            focus_idx = idx
-            break
-    if focus is None:
-        focus = rows[-1]
+    focus_idx, focus = _select_focus(rows, focus_date)
 
     p, s = focus
     _safe_print("", out)
