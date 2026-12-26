@@ -8,8 +8,10 @@ requests.
 from __future__ import annotations
 
 import calendar
+import csv
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import io
 import json
 import math
 import os
@@ -36,6 +38,10 @@ _VALUE_FLAGS_BEFORE_BUDGET = frozenset({
 _ACTIONS = ("status", "set", "clear", "check")
 _CHECK_FAIL_ON = ("over", "warn")
 _CHECK_FORMATS = ("term", "json", "github-summary")
+_STATUS_FORMATS = ("term", "json", "markdown", "md", "csv")
+_CSV_FORMULA_RE = re.compile(
+    r"^[ \t\r\n\x00-\x1f\x7f\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f\u3000\ufeff]*[=+\-@]"
+)
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_WARN = 10
@@ -168,6 +174,14 @@ _BUDGET_TEXT = {
         "gh_unpriced": "- Note: {tokens:,} tokens this month have no official reference price and are excluded from USD totals.",
         "gh_estimate": "- Estimated with official reference prices, not actual billing.",
         "gh_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100` or pass `--monthly` / `--daily` / `--tool SOURCE=USD`.",
+        "status_md_title": "### tokens budget status ({month}, {days_elapsed}/{days_in_month} days, {days_left} left)",
+        "status_md_unconfigured_title": "### tokens budget status — UNCONFIGURED",
+        "status_md_unconfigured": "No budget limits are configured. Run `tokens budget set --monthly 100`.",
+        "status_md_history_heading": "#### Monthly history (last {months} months)",
+        "status_md_history_heading_one": "#### Monthly history (last {months} month)",
+        "status_md_history_headers": "| Month | Spent | Limit | Utilization | MoM | Unpriced Tokens | Status |",
+        "status_md_history_sep": "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "status_md_warn": "- Status: At or above {warn_pct}% warning threshold",
     },
     "zh": {
         "not_configured": "尚未设置预算。",
@@ -256,6 +270,14 @@ _BUDGET_TEXT = {
         "gh_unpriced": "- 说明：本月另有 {tokens:,} token 缺少官方参考价，未计入美元金额。",
         "gh_estimate": "- 金额按官方参考价估算，不是实际扣费。",
         "gh_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100` 或传入 `--monthly` / `--daily` / `--tool SOURCE=USD`。",
+        "status_md_title": "### 花费预算（{month}，已过 {days_elapsed}/{days_in_month} 天，剩余 {days_left} 天）",
+        "status_md_unconfigured_title": "### 花费预算 — 未配置",
+        "status_md_unconfigured": "尚未配置预算上限。请运行 `tokens budget set --monthly 100`。",
+        "status_md_history_heading": "#### 近 {months} 个月预算历史",
+        "status_md_history_heading_one": "#### 近 {months} 个月预算历史",
+        "status_md_history_headers": "| 月份 | 花费 | 上限 | 占比 | 环比 | 未定价 token | 状态 |",
+        "status_md_history_sep": "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "status_md_warn": "- 状态：已达到或超过 {warn_pct}% 提醒阈值",
     },
 }
 
@@ -283,6 +305,7 @@ _BUDGET_HELP = {
         "tool_limit_override": "ephemeral per-tool monthly limit as SOURCE=USD (not saved); repeatable",
         "fail_on": "exit nonzero on over (exit 11) or warn (exit 10; default: over)",
         "format": "output format: term, json, or github-summary (default: term)",
+        "status_format": "output format: term, json, markdown (alias: md), or csv (default: term)",
         "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
         "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
         "demo": "use deterministic synthetic demo data without reading local logs or config",
@@ -301,7 +324,8 @@ _BUDGET_HELP = {
             "Examples:\n"
             "  tokens budget status\n"
             "  tokens budget status --history\n"
-            "  tokens budget status --demo --history 12\n"
+            "  tokens budget status --demo --history 12 --format markdown\n"
+            "  tokens budget status --demo --history 6 --format csv\n"
             "  tokens budget status --source claude --json"
         ),
         "ex_set": (
@@ -348,6 +372,7 @@ _BUDGET_HELP = {
         "tool_limit_override": "仅本次检查生效的临时工具月度上限（SOURCE=USD，不写入磁盘，可重复指定）",
         "fail_on": "失败策略：over（超限退出 11）或 warn（告警退出 10，默认：over）",
         "format": "输出格式：term、json 或 github-summary（默认：term）",
+        "status_format": "输出格式：term、json、markdown（别名 md）或 csv（默认：term）",
         "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
         "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
         "demo": "使用确定性示例数据，不读取本地日志或预算配置",
@@ -366,7 +391,8 @@ _BUDGET_HELP = {
             "示例：\n"
             "  tokens budget status\n"
             "  tokens budget status --history\n"
-            "  tokens budget status --demo --history 12\n"
+            "  tokens budget status --demo --history 12 --format markdown\n"
+            "  tokens budget status --demo --history 6 --format csv\n"
             "  tokens budget status --source claude --json"
         ),
         "ex_set": (
@@ -618,6 +644,63 @@ def _source_label(source_name):
 def _escape_md(text):
     cleaned = re.sub(r"[\x00-\x1f\x7f\r\n]+", " ", str(text)).strip()
     return _MD_ESCAPE_RE.sub(r"\\\1", cleaned)
+
+
+def _md_cell(value):
+    if value is None:
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f\r\n\u0085\u2028\u2029]+", " ", str(value)).strip()
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
+def _csv_text_cell(value):
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "")
+    if text and (text[0] in ("\t", "\r") or _CSV_FORMULA_RE.match(text)):
+        return "'" + text
+    return text
+
+
+def _csv_num_cell(value):
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return ""
+        num = float(value)
+        if not math.isfinite(num):
+            return ""
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        num = value
+    else:
+        return ""
+    if num == 0.0:
+        return "0.0"
+    text = repr(num)
+    if "e" in text or "E" in text:
+        text = f"{num:.6f}".rstrip("0")
+        if text.endswith("."):
+            text += "0"
+        if text in ("-0.0", "-0"):
+            return "0.0"
+    return text
+
+
+def _budget_row_status(limit_usd, spent_usd, percent, warn_percent):
+    if not _is_finite_number(limit_usd) or float(limit_usd) <= 0.0:
+        return "unconfigured"
+    spent_val = float(spent_usd) if _is_finite_number(spent_usd) else 0.0
+    if spent_val >= float(limit_usd):
+        return "over"
+    warn_val = float(warn_percent) if _is_finite_number(warn_percent) else float(DEFAULT_WARN_PERCENT)
+    if _is_finite_number(percent) and float(percent) >= warn_val:
+        return "warn"
+    return "ok"
 
 
 def _stream_separator(stream=None):
@@ -1158,20 +1241,24 @@ def _format_history_lines(history, history_summary, *, lang="en", stream=None):
     return lines
 
 
-def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT):
+def _format_sources_items(by_source, *, sep="·", markdown=False, limit=_TOP_SOURCES_DISPLAY_LIMIT,
+                          escape_fn=None):
     rows = [
         row for row in (by_source or ())
-        if isinstance(row, dict) and float(row.get("spent_usd") or 0.0) > 0.0
+        if isinstance(row, dict) and _is_finite_number(row.get("spent_usd")) and float(row.get("spent_usd")) > 0.0
     ][:limit]
     if not rows:
         return ""
     parts = []
     for row in rows:
         label = _source_label(str(row.get("source") or "unknown"))
-        if markdown:
+        if escape_fn is not None:
+            label = escape_fn(label)
+        elif markdown:
             label = _escape_md(label)
         spent = _format_usd(float(row.get("spent_usd") or 0.0))
-        share = float(row.get("share_pct") or 0.0)
+        raw_share = row.get("share_pct")
+        share = float(raw_share) if _is_finite_number(raw_share) else 0.0
         parts.append(f"{label} {spent} ({share:.1f}%)")
     return f" {sep} ".join(parts)
 
@@ -1530,6 +1617,371 @@ def format_status(report, lang="en", stream=None):
         lines.append(_text(lang, "unpriced_note", tokens=report["unpriced_tokens"]))
     lines.append(_text(lang, "estimate_note"))
     return "\n".join(lines)
+
+
+def _format_status_history_markdown(history, history_summary, *, lang="en"):
+    if not isinstance(history, list) or not history:
+        return []
+    months_n = len(history)
+    if isinstance(history_summary, dict):
+        raw_n = history_summary.get("months_requested")
+        if not isinstance(raw_n, bool) and isinstance(raw_n, int) and raw_n >= 1:
+            months_n = raw_n
+    heading_key = "status_md_history_heading_one" if months_n == 1 else "status_md_history_heading"
+    lines = [
+        "",
+        _text(lang, heading_key, months=months_n),
+        "",
+        _text(lang, "status_md_history_headers"),
+        _text(lang, "status_md_history_sep"),
+    ]
+    for row in history:
+        if not isinstance(row, dict):
+            continue
+        raw_month = str(row.get("month") or "")
+        is_cur = bool(row.get("is_current_month"))
+        month_cell = _md_cell(f"{raw_month}*" if is_cur else raw_month)
+
+        raw_spend = row.get("spend_usd")
+        spend_val = float(raw_spend) if _is_finite_number(raw_spend) else 0.0
+        spend_cell = _md_cell(_format_usd(spend_val))
+
+        raw_limit = row.get("limit_usd")
+        limit_cell = _md_cell(_format_usd(float(raw_limit), trim_whole=True) if _is_finite_number(raw_limit) else "—")
+
+        raw_pct = row.get("percent")
+        pct_cell = _md_cell(f"{float(raw_pct):.1f}%" if _is_finite_number(raw_pct) else "—")
+
+        raw_mom = row.get("mom_delta_pct")
+        if _is_finite_number(raw_mom):
+            mom_val = float(raw_mom)
+            if mom_val == 0.0:
+                mom_val = 0.0
+            mom_cell = _md_cell(f"{mom_val:+.1f}%")
+        else:
+            mom_cell = "—"
+
+        raw_u = row.get("unpriced_tokens")
+        unpriced_val = (
+            raw_u
+            if not isinstance(raw_u, bool) and isinstance(raw_u, int) and raw_u >= 0
+            else 0
+        )
+        unpriced_cell = _md_cell(f"{unpriced_val:,}")
+
+        raw_status = row.get("status")
+        status_cell = _md_cell(raw_status.upper() if raw_status in ("ok", "warn", "over") else "—")
+        lines.append(
+            f"| {month_cell} | {spend_cell} | {limit_cell} | {pct_cell} | {mom_cell} | {unpriced_cell} | {status_cell} |"
+        )
+
+    if isinstance(history_summary, dict):
+        parts = []
+        streak = history_summary.get("under_budget_streak_months")
+        variance = history_summary.get("net_variance_usd")
+        total_spend = history_summary.get("total_spend_usd")
+        avg_spend = history_summary.get("avg_monthly_usd")
+
+        if not isinstance(streak, bool) and isinstance(streak, int) and streak >= 0:
+            s_key = "history_streak_one" if streak == 1 else "history_streak"
+            parts.append(_text(lang, s_key, streak=streak))
+        elif _is_finite_number(total_spend):
+            parts.append(_text(lang, "history_total", amount=_format_usd(float(total_spend))))
+
+        if _is_finite_number(variance):
+            var_val = float(variance)
+            if var_val < 0.0:
+                amt = "-" + _format_usd(abs(var_val))
+                parts.append(_text(lang, "history_variance_over", amount=amt))
+            else:
+                amt = "+" + _format_usd(0.0 if var_val == 0.0 else var_val)
+                parts.append(_text(lang, "history_variance_headroom", amount=amt))
+
+        if _is_finite_number(avg_spend):
+            parts.append(_text(lang, "history_avg", amount=_format_usd(float(avg_spend))))
+
+        if parts:
+            lines.extend(["", f"- {' · '.join(parts)}"])
+    return lines
+
+
+def format_status_markdown(report, lang="en"):
+    """Format a budget status dict as clean GFM Markdown (cp1252-safe in EN, no local paths)."""
+    configured = bool(report.get("configured"))
+    raw_warn_pct = report.get("warn_percent")
+    warn_pct = (
+        raw_warn_pct
+        if not isinstance(raw_warn_pct, bool) and isinstance(raw_warn_pct, int)
+        else DEFAULT_WARN_PERCENT
+    )
+    month_str = _md_cell(report.get("month") or "")
+    today_str = _md_cell(report.get("today") or "")
+    raw_days_elapsed = report.get("days_elapsed")
+    days_elapsed = (
+        raw_days_elapsed
+        if not isinstance(raw_days_elapsed, bool) and isinstance(raw_days_elapsed, int)
+        else 1
+    )
+    raw_days_in_month = report.get("days_in_month")
+    days_in_month = (
+        raw_days_in_month
+        if not isinstance(raw_days_in_month, bool) and isinstance(raw_days_in_month, int)
+        else 30
+    )
+    raw_days_left = report.get("days_left")
+    days_left = (
+        raw_days_left
+        if not isinstance(raw_days_left, bool) and isinstance(raw_days_left, int)
+        else 0
+    )
+
+    raw_month_limit = report.get("monthly_usd")
+    month_limit = float(raw_month_limit) if _is_finite_number(raw_month_limit) else None
+    raw_month_spent = report.get("month_spent_usd")
+    month_spent = float(raw_month_spent) if _is_finite_number(raw_month_spent) else 0.0
+    raw_month_pct = report.get("month_percent")
+    month_pct = float(raw_month_pct) if _is_finite_number(raw_month_pct) else None
+
+    raw_daily_limit = report.get("daily_usd")
+    daily_limit = float(raw_daily_limit) if _is_finite_number(raw_daily_limit) else None
+    raw_today_spent = report.get("today_spent_usd")
+    today_spent = float(raw_today_spent) if _is_finite_number(raw_today_spent) else 0.0
+    raw_daily_pct = report.get("daily_percent")
+    daily_pct = float(raw_daily_pct) if _is_finite_number(raw_daily_pct) else None
+
+    if not configured:
+        lines = [
+            _text(lang, "status_md_unconfigured_title"),
+            "",
+            _text(lang, "status_md_unconfigured"),
+            "",
+            _text(lang, "gh_headers"),
+            _text(lang, "gh_sep"),
+            _text(
+                lang,
+                "gh_monthly_row",
+                month=month_str,
+                spent=_md_cell(_format_usd(month_spent)),
+                limit="—",
+                pct="—",
+                status="UNCONFIGURED",
+            ),
+            _text(
+                lang,
+                "gh_daily_row",
+                day=today_str,
+                spent=_md_cell(_format_usd(today_spent)),
+                limit="—",
+                pct="—",
+                status="UNCONFIGURED",
+            ),
+        ]
+    else:
+        m_status_code = _budget_row_status(month_limit, month_spent, month_pct, warn_pct)
+        m_status = m_status_code.upper() if m_status_code in ("ok", "warn", "over") else "—"
+        d_status_code = _budget_row_status(daily_limit, today_spent, daily_pct, warn_pct)
+        d_status = d_status_code.upper() if d_status_code in ("ok", "warn", "over") else "—"
+        lines = [
+            _text(
+                lang,
+                "status_md_title",
+                month=month_str,
+                days_elapsed=days_elapsed,
+                days_in_month=days_in_month,
+                days_left=days_left,
+            ),
+            "",
+            _text(lang, "gh_headers"),
+            _text(lang, "gh_sep"),
+            _text(
+                lang,
+                "gh_monthly_row",
+                month=month_str,
+                spent=_md_cell(_format_usd(month_spent)),
+                limit=_md_cell(_format_usd(month_limit, trim_whole=True) if month_limit is not None else "—"),
+                pct=_md_cell(f"{month_pct:.1f}%" if month_pct is not None else "—"),
+                status=_md_cell(m_status),
+            ),
+            _text(
+                lang,
+                "gh_daily_row",
+                day=today_str,
+                spent=_md_cell(_format_usd(today_spent)),
+                limit=_md_cell(_format_usd(daily_limit, trim_whole=True) if daily_limit is not None else "—"),
+                pct=_md_cell(f"{daily_pct:.1f}%" if daily_pct is not None else "—"),
+                status=_md_cell(d_status),
+            ),
+        ]
+        for row in report.get("tool_budgets") or ():
+            if not isinstance(row, dict):
+                continue
+            t_label = _md_cell(_source_label(str(row.get("source") or "unknown")))
+            t_raw_limit = row.get("limit_usd")
+            t_limit = _md_cell(_format_usd(float(t_raw_limit), trim_whole=True) if _is_finite_number(t_raw_limit) else "—")
+            t_raw_spent = row.get("spent_usd")
+            t_spent = _md_cell(_format_usd(float(t_raw_spent) if _is_finite_number(t_raw_spent) else 0.0))
+            t_raw_pct = row.get("percent")
+            t_pct = _md_cell(f"{float(t_raw_pct):.1f}%" if _is_finite_number(t_raw_pct) else "—")
+            t_status = (
+                "OVER" if row.get("over")
+                else ("WARN" if row.get("warn") else "OK")
+            )
+            lines.append(_text(
+                lang,
+                "gh_tool_row",
+                label=t_label,
+                month=month_str,
+                spent=t_spent,
+                limit=t_limit,
+                pct=t_pct,
+                status=_md_cell(t_status),
+            ))
+
+        raw_burn = report.get("daily_burn_usd")
+        burn_val = float(raw_burn) if _is_finite_number(raw_burn) else 0.0
+        raw_proj = report.get("projected_month_usd")
+        proj_val = float(raw_proj) if _is_finite_number(raw_proj) else 0.0
+        lines.extend([
+            "",
+            _text(
+                lang,
+                "gh_pace",
+                burn=_md_cell(_format_usd(burn_val)),
+                projected=_md_cell(_format_usd(proj_val)),
+                days_elapsed=days_elapsed,
+                days_in_month=days_in_month,
+                days_left=days_left,
+            ) + _format_cap_hit_suffix(
+                report.get("projected_cap_day"),
+                report.get("days_until_cap"),
+                lang=lang,
+                markdown=True,
+            ),
+        ])
+        lines.extend(_format_forecast_lines(report.get("forecast"), lang=lang, markdown=True))
+        sources_items = _format_sources_items(report.get("by_source"), escape_fn=_md_cell)
+        if sources_items:
+            lines.append(_text(lang, "gh_sources", items=sources_items))
+        if report.get("warn"):
+            lines.append(_text(lang, "status_md_warn", warn_pct=warn_pct))
+        lines.append(_text(lang, "gh_warn_pct", warn_pct=warn_pct))
+
+    lines.extend(_format_status_history_markdown(
+        report.get("history"),
+        report.get("history_summary"),
+        lang=lang,
+    ))
+
+    raw_unpriced = report.get("unpriced_tokens")
+    unpriced_tokens = (
+        raw_unpriced
+        if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0
+        else 0
+    )
+    footer = []
+    if unpriced_tokens > 0:
+        footer.append(_text(lang, "gh_unpriced", tokens=unpriced_tokens))
+    footer.append(_text(lang, "gh_estimate"))
+    lines.append("")
+    lines.extend(footer)
+    return "\n".join(lines)
+
+
+def format_status_csv(report):
+    """Format a budget status dict as RFC 4180 CSV (UTF-8, CRLF, no BOM, formula-safe)."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
+    if "history" in report and isinstance(report.get("history"), list):
+        writer.writerow([
+            "month", "spend_usd", "limit_usd", "percent",
+            "status", "mom_delta_pct", "unpriced_tokens", "is_current_month",
+        ])
+        for row in report["history"]:
+            if not isinstance(row, dict):
+                continue
+            status_val = row.get("status")
+            clean_status = status_val if isinstance(status_val, str) and status_val else "unconfigured"
+            raw_u = row.get("unpriced_tokens")
+            unpriced_cell = (
+                str(raw_u)
+                if not isinstance(raw_u, bool) and isinstance(raw_u, int) and raw_u >= 0
+                else ""
+            )
+            writer.writerow([
+                _csv_text_cell(row.get("month") or ""),
+                _csv_num_cell(row.get("spend_usd")),
+                _csv_num_cell(row.get("limit_usd")),
+                _csv_num_cell(row.get("percent")),
+                _csv_text_cell(clean_status),
+                _csv_num_cell(row.get("mom_delta_pct")),
+                unpriced_cell,
+                "true" if bool(row.get("is_current_month")) else "false",
+            ])
+        return buf.getvalue()
+
+    writer.writerow(["scope", "period", "spend_usd", "limit_usd", "percent", "status"])
+    raw_warn_pct = report.get("warn_percent")
+    warn_pct = (
+        raw_warn_pct
+        if not isinstance(raw_warn_pct, bool) and isinstance(raw_warn_pct, int)
+        else DEFAULT_WARN_PERCENT
+    )
+    month_str = report.get("month") or ""
+    today_str = report.get("today") or ""
+    configured = bool(report.get("configured"))
+
+    if configured:
+        monthly_status = _budget_row_status(
+            report.get("monthly_usd"),
+            report.get("month_spent_usd"),
+            report.get("month_percent"),
+            warn_pct,
+        )
+        daily_status = _budget_row_status(
+            report.get("daily_usd"),
+            report.get("today_spent_usd"),
+            report.get("daily_percent"),
+            warn_pct,
+        )
+    else:
+        monthly_status = "unconfigured"
+        daily_status = "unconfigured"
+
+    writer.writerow([
+        "monthly",
+        _csv_text_cell(month_str),
+        _csv_num_cell(report.get("month_spent_usd")),
+        _csv_num_cell(report.get("monthly_usd")),
+        _csv_num_cell(report.get("month_percent")),
+        _csv_text_cell(monthly_status),
+    ])
+    writer.writerow([
+        "daily",
+        _csv_text_cell(today_str),
+        _csv_num_cell(report.get("today_spent_usd")),
+        _csv_num_cell(report.get("daily_usd")),
+        _csv_num_cell(report.get("daily_percent")),
+        _csv_text_cell(daily_status),
+    ])
+    for row in report.get("tool_budgets") or ():
+        if not isinstance(row, dict):
+            continue
+        src = str(row.get("source") or "unknown")
+        t_status = (
+            "over" if row.get("over")
+            else ("warn" if row.get("warn") else _budget_row_status(
+                row.get("limit_usd"), row.get("spent_usd"), row.get("percent"), warn_pct
+            ))
+        )
+        writer.writerow([
+            _csv_text_cell(f"tool:{src}"),
+            _csv_text_cell(month_str),
+            _csv_num_cell(row.get("spent_usd")),
+            _csv_num_cell(row.get("limit_usd")),
+            _csv_num_cell(row.get("percent")),
+            _csv_text_cell(t_status),
+        ])
+    return buf.getvalue()
 
 
 def resolve_effective_budget(
@@ -2153,6 +2605,8 @@ def build_parser(lang="en"):
     p_status.add_argument("--timezone", metavar="ZONE", help=text("timezone"))
     p_status.add_argument("--history", nargs="?", const=str(DEFAULT_HISTORY_MONTHS),
                           default=None, metavar="MONTHS", type=str, help=text("history"))
+    p_status.add_argument("--format", choices=_STATUS_FORMATS, default=None,
+                          help=text("status_format"))
     p_status.add_argument("--demo", action="store_true", help=text("demo"))
     p_status.add_argument("--json", action="store_true", help=text("json"))
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
@@ -2274,10 +2728,10 @@ def _default_status_action(stripped):
             saw_help = True
             i += 1
             continue
-        if tok in ("--lang", "--source", "--timezone") and i + 1 < n:
+        if tok in ("--lang", "--source", "--timezone", "--format") and i + 1 < n:
             i += 2
             continue
-        if tok.startswith(("--lang=", "--source=", "--timezone=", "--history=")):
+        if tok.startswith(("--lang=", "--source=", "--timezone=", "--history=", "--format=")):
             i += 1
             continue
         if tok == "--history":
@@ -2369,6 +2823,11 @@ def run_cli(argv, *, stream=None, err_stream=None):
         return 0
 
     if action == "status":
+        if args.json and args.format is not None and args.format != "json":
+            parser.error(_text(resolved_lang, "err_format_conflict", fmt=args.format))
+        output_format = "json" if args.json else (args.format or "term")
+        if output_format == "md":
+            output_format = "markdown"
         history_months = _parse_history_months_value(args.history, resolved_lang, parser)
         if args.timezone:
             try:
@@ -2392,13 +2851,17 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 sources_filter=demo_sources_filter,
                 history_months=history_months,
             )
-            if args.json:
+            if output_format == "json":
                 out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+            elif output_format == "markdown":
+                out.write(format_status_markdown(report, lang=resolved_lang) + "\n")
+            elif output_format == "csv":
+                out.write(format_status_csv(report))
             else:
                 out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
             return 0
         cfg = load_budget()
-        if cfg is None and not args.json and history_months is None:
+        if cfg is None and output_format == "term" and history_months is None:
             out.write(format_status(compute_status([], today=today, tz_name=tz_name, budget_cfg=None),
                                     lang=resolved_lang) + "\n")
             return 0
@@ -2421,8 +2884,12 @@ def run_cli(argv, *, stream=None, err_stream=None):
             sources_filter=None if _auto else selected_sources,
             history_months=history_months,
         )
-        if args.json:
+        if output_format == "json":
             out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        elif output_format == "markdown":
+            out.write(format_status_markdown(report, lang=resolved_lang) + "\n")
+        elif output_format == "csv":
+            out.write(format_status_csv(report))
         else:
             out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
         return 0
