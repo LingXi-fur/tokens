@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 from datetime import date
 from decimal import Decimal
 import io
@@ -1525,6 +1526,297 @@ class ExpensiveSessionsTests(unittest.TestCase):
         self._assert_contract(res)
         self.assertEqual(1, res["summary"]["outlier_count"])
         self.assertAlmostEqual(60.5, res["sessions"][0]["duration_seconds"], places=3)
+
+
+class PeriodDeltaTests(unittest.TestCase):
+    """Comprehensive tests for audit_core.compare_efficiency_periods."""
+
+    def _assert_contract(self, result: dict) -> None:
+        raw = json.dumps(result, allow_nan=False)
+        self.assertIsInstance(raw, str)
+        self.assertEqual(1, result.get("schema"))
+        for side in ("current", "prior"):
+            block = result[side]
+            for key in (
+                "calls",
+                "tokens",
+                "spend_usd",
+                "effective_usd_per_1m",
+                "cache_hit_rate",
+                "efficiency_score",
+                "grade",
+            ):
+                self.assertIn(key, block)
+        deltas = result["deltas"]
+        for key in (
+            "spend_usd",
+            "spend_pct",
+            "tokens",
+            "tokens_pct",
+            "effective_usd_per_1m",
+            "effective_usd_per_1m_pct",
+            "cache_hit_rate_pp",
+            "efficiency_score_delta",
+            "grade_change",
+            "trend",
+        ):
+            self.assertIn(key, deltas)
+        self.assertIn(
+            deltas["trend"],
+            ("improved", "regressed", "steady", "insufficient_data"),
+        )
+        self.assertIsInstance(result["top_movers"], list)
+        prev_abs = None
+        for mover in result["top_movers"]:
+            for key in (
+                "model",
+                "current_spend_usd",
+                "prior_spend_usd",
+                "delta_spend_usd",
+                "delta_pct",
+            ):
+                self.assertIn(key, mover)
+            self.assertIsInstance(mover["model"], str)
+            self.assertNotRegex(mover["model"], r"[\x00-\x1f\x7f-\x9f]")
+            self.assertNotIn("/", mover["model"])
+            self.assertNotIn("..", mover["model"])
+            cur_abs = abs(mover["delta_spend_usd"])
+            if prev_abs is not None:
+                self.assertGreaterEqual(prev_abs, cur_abs)
+            prev_abs = cur_abs
+
+    def test_exact_decimal_deltas_improvement_and_symmetry(self) -> None:
+        rates = {
+            "alpha": [Decimal("2"), Decimal("10"), Decimal("0.2"), None, None],
+            "beta": [Decimal("5"), Decimal("20"), Decimal("0.5"), None, None],
+        }
+        # Prior: poor cache (0.10 hit -> score 80, grade B), high spend
+        prior = [
+            _make_record(ts="2026-12-12T10:00:00Z", day="2026-12-12", source="claude", model="alpha", inp=900_000, out=100_000, cache_read=100_000),
+            # alpha spend = 0.9*2 + 0.1*10 + 0.1*0.2 = 2.82; tokens = 1_100_000
+            _make_record(ts="2026-12-12T11:00:00Z", day="2026-12-12", source="openai", model="beta", inp=900_000, out=100_000, cache_read=100_000),
+            # beta spend = 0.9*5 + 0.1*20 + 0.1*0.5 = 6.55; tokens = 1_100_000
+        ]
+        # Current: strong cache (0.75 hit -> score 100, grade A+), beta drops dramatically
+        current = [
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="alpha", inp=250_000, out=100_000, cache_read=750_000),
+            # alpha spend = 0.25*2 + 0.1*10 + 0.75*0.2 = 1.65; tokens = 1_100_000
+            _make_record(ts="2026-12-22T11:00:00Z", day="2026-12-22", source="openai", model="beta", inp=250_000, out=100_000, cache_read=750_000),
+            # beta spend = 0.25*5 + 0.1*20 + 0.75*0.5 = 3.625; tokens = 1_100_000
+        ]
+        prior_snap = copy.deepcopy(prior)
+        current_snap = copy.deepcopy(current)
+        rates_snap = copy.deepcopy(rates)
+
+        res = audit_core.compare_efficiency_periods(current, prior, top_movers=5, rates_table=rates)
+        self._assert_contract(res)
+        self.assertEqual(prior_snap, prior)
+        self.assertEqual(current_snap, current)
+        self.assertEqual(rates_snap, rates)
+
+        self.assertEqual(2, res["current"]["calls"])
+        self.assertEqual(2, res["prior"]["calls"])
+        self.assertEqual(2_200_000, res["current"]["tokens"])
+        self.assertEqual(2_200_000, res["prior"]["tokens"])
+        self.assertAlmostEqual(5.275, res["current"]["spend_usd"], places=6)
+        self.assertAlmostEqual(9.37, res["prior"]["spend_usd"], places=6)
+        self.assertAlmostEqual(0.75, res["current"]["cache_hit_rate"], places=6)
+        self.assertAlmostEqual(0.10, res["prior"]["cache_hit_rate"], places=6)
+        self.assertEqual(100, res["current"]["efficiency_score"])
+        self.assertEqual("A+", res["current"]["grade"])
+        self.assertEqual(80, res["prior"]["efficiency_score"])
+        self.assertEqual("B", res["prior"]["grade"])
+
+        d = res["deltas"]
+        self.assertAlmostEqual(-4.095, d["spend_usd"], places=6)
+        self.assertAlmostEqual(-43.7, d["spend_pct"], places=2)
+        self.assertEqual(0, d["tokens"])
+        self.assertAlmostEqual(0.0, d["tokens_pct"], places=2)
+        self.assertAlmostEqual(65.0, d["cache_hit_rate_pp"], places=4)
+        self.assertEqual(20, d["efficiency_score_delta"])
+        self.assertEqual("B->A+", d["grade_change"])
+        self.assertEqual("improved", d["trend"])
+
+        # beta moved by -2.925, alpha moved by -1.17
+        self.assertEqual(["beta", "alpha"], [m["model"] for m in res["top_movers"]])
+        self.assertAlmostEqual(-2.925, res["top_movers"][0]["delta_spend_usd"], places=6)
+        self.assertAlmostEqual(-1.17, res["top_movers"][1]["delta_spend_usd"], places=6)
+
+        # Symmetry check
+        rev = audit_core.compare_efficiency_periods(prior, current, top_movers=5, rates_table=rates)
+        self._assert_contract(rev)
+        self.assertEqual(res["current"], rev["prior"])
+        self.assertEqual(res["prior"], rev["current"])
+        self.assertEqual("regressed", rev["deltas"]["trend"])
+        self.assertEqual(-20, rev["deltas"]["efficiency_score_delta"])
+        self.assertEqual("A+->B", rev["deltas"]["grade_change"])
+        self.assertAlmostEqual(4.095, rev["deltas"]["spend_usd"], places=6)
+
+    def test_trend_tiebreakers_steady_and_zero_division_guards(self) -> None:
+        rates = {
+            "cheap": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None],
+            "pricey": [Decimal("5"), Decimal("5"), Decimal("0.5"), None, None],
+            "free": [Decimal("0"), Decimal("0"), Decimal("0"), None, None],
+        }
+        # Score tied (both 100 A+ with 60% cache), unit cost drops $5 -> $1 => improved
+        prior_hi = [_make_record(ts="2026-12-12T10:00:00Z", day="2026-12-12", source="claude", model="pricey", inp=400_000, cache_read=600_000)]
+        cur_lo = [_make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="cheap", inp=400_000, cache_read=600_000)]
+        res_imp = audit_core.compare_efficiency_periods(cur_lo, prior_hi, rates_table=rates)
+        self._assert_contract(res_imp)
+        self.assertEqual(0, res_imp["deltas"]["efficiency_score_delta"])
+        self.assertEqual("improved", res_imp["deltas"]["trend"])
+
+        res_reg = audit_core.compare_efficiency_periods(prior_hi, cur_lo, rates_table=rates)
+        self._assert_contract(res_reg)
+        self.assertEqual("regressed", res_reg["deltas"]["trend"])
+
+        # Identical periods => steady, empty top_movers
+        res_steady = audit_core.compare_efficiency_periods(cur_lo, cur_lo, rates_table=rates)
+        self._assert_contract(res_steady)
+        self.assertEqual("steady", res_steady["deltas"]["trend"])
+        self.assertEqual(0.0, res_steady["deltas"]["spend_usd"])
+        self.assertEqual(0.0, res_steady["deltas"]["spend_pct"])
+        self.assertEqual([], res_steady["top_movers"])
+
+        # Prior empty => insufficient_data, pcts None (no ZeroDivisionError), new model delta_pct None
+        res_no_prior = audit_core.compare_efficiency_periods(cur_lo, [], rates_table=rates)
+        self._assert_contract(res_no_prior)
+        self.assertEqual("insufficient_data", res_no_prior["deltas"]["trend"])
+        self.assertIsNone(res_no_prior["deltas"]["spend_pct"])
+        self.assertIsNone(res_no_prior["deltas"]["tokens_pct"])
+        self.assertIsNone(res_no_prior["deltas"]["effective_usd_per_1m_pct"])
+        self.assertIsNone(res_no_prior["deltas"]["efficiency_score_delta"])
+        self.assertIsNone(res_no_prior["deltas"]["grade_change"])
+        self.assertEqual(1, len(res_no_prior["top_movers"]))
+        self.assertIsNone(res_no_prior["top_movers"][0]["delta_pct"])
+
+        # Current empty => insufficient_data, spend_pct -100.0, dropped model delta_pct -100.0
+        res_no_cur = audit_core.compare_efficiency_periods([], prior_hi, rates_table=rates)
+        self._assert_contract(res_no_cur)
+        self.assertEqual("insufficient_data", res_no_cur["deltas"]["trend"])
+        self.assertAlmostEqual(-100.0, res_no_cur["deltas"]["spend_pct"], places=2)
+        self.assertAlmostEqual(-100.0, res_no_cur["deltas"]["tokens_pct"], places=2)
+        self.assertAlmostEqual(-100.0, res_no_cur["top_movers"][0]["delta_pct"], places=2)
+
+        # Both empty
+        res_empty = audit_core.compare_efficiency_periods([], [], rates_table=rates)
+        self._assert_contract(res_empty)
+        self.assertEqual("insufficient_data", res_empty["deltas"]["trend"])
+        self.assertIsNone(res_empty["deltas"]["spend_pct"])
+        self.assertEqual([], res_empty["top_movers"])
+
+        # Zero-rate model => spend_pct and effective_usd_per_1m_pct are None
+        free_rec = [_make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="free", inp=500_000, cache_read=500_000)]
+        res_free = audit_core.compare_efficiency_periods(free_rec, free_rec, rates_table=rates)
+        self._assert_contract(res_free)
+        self.assertIsNone(res_free["deltas"]["spend_pct"])
+        self.assertIsNone(res_free["deltas"]["effective_usd_per_1m_pct"])
+        self.assertEqual("steady", res_free["deltas"]["trend"])
+        self.assertEqual([], res_free["top_movers"])
+
+    def test_top_movers_limit_tiebreak_malformed_and_privacy(self) -> None:
+        rates = {
+            "m-a": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None],
+            "m-b": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None],
+            "m-c": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None],
+            "/Users/alice/secret-model": [Decimal("2"), Decimal("2"), Decimal("0.2"), None, None],
+            "vendor/slash-model": [Decimal("2"), Decimal("2"), Decimal("0.2"), None, None],
+            "ctrl\x1b[31m\x07model": [Decimal("2"), Decimal("2"), Decimal("0.2"), None, None],
+            "foo..bar": [Decimal("2"), Decimal("2"), Decimal("0.2"), None, None],
+            "bad-nan": [Decimal("NaN"), Decimal("1"), Decimal("0.1"), None, None],
+            "bad-inf": [Decimal("Infinity"), Decimal("1"), Decimal("0.1"), None, None],
+            "bad-neg": [Decimal("-1"), Decimal("1"), Decimal("0.1"), None, None],
+            "bad-bool": [True, Decimal("1"), Decimal("0.1"), None, None],
+            "bad-int": 42,
+            "bad-short": [Decimal("1")],
+            "huge": [Decimal("1e500"), Decimal("1"), Decimal("0.1"), None, None],
+        }
+        bad_bool = _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-a", inp=100)
+        bad_bool["input"] = True
+        bad_nan = _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-a", inp=100)
+        bad_nan["output"] = float("nan")
+        bad_neg = _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-a", inp=100)
+        bad_neg["cache_read"] = -5
+        uncertain = _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-a", inp=100)
+        uncertain["billing"]["uncertain"] = True
+
+        cur = [
+            None,
+            "bad",
+            {"source": "claude"},
+            bad_bool,
+            bad_nan,
+            bad_neg,
+            uncertain,
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-nan", inp=100_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-inf", inp=100_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-neg", inp=100_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-bool", inp=100_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-int", inp=100_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="bad-short", inp=100_000),
+            # Valid movers with deterministic ties and privacy-sensitive names
+            _make_record(
+                ts="2026-12-22T10:00:00Z",
+                day="2026-12-22",
+                source="claude",
+                model="/Users/alice/secret-model",
+                inp=5_000_000,
+                cwd="/Users/alice/top-secret-repo",
+                session="SECRET-SESSION-XYZ",
+            ),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="vendor/slash-model", inp=4_000_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="ctrl\x1b[31m\x07model", inp=3_000_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="foo..bar", inp=2_000_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-a", inp=1_000_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-b", inp=1_000_000),
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-c", inp=500_000),
+        ]
+        cur[13]["title"] = "CONFIDENTIAL_PROMPT_TEXT"
+
+        res = audit_core.compare_efficiency_periods(cur, [], top_movers=3, rates_table=rates)  # type: ignore[arg-type]
+        self._assert_contract(res)
+        self.assertEqual(3, len(res["top_movers"]))
+        self.assertEqual(["Model", "Model", "Model"], [m["model"] for m in res["top_movers"]])
+        self.assertEqual(3, res["current"]["skipped_records"])
+        self.assertEqual(10, res["current"]["unpriced_records"])
+
+        dumped = json.dumps(res, allow_nan=False)
+        for canary in (
+            "/Users/alice/secret-model",
+            "/Users/alice/top-secret-repo",
+            "SECRET-SESSION-XYZ",
+            "CONFIDENTIAL_PROMPT_TEXT",
+            "vendor/slash-model",
+            "foo..bar",
+            "\x1b[31m",
+            "\x07",
+            "alice",
+        ):
+            self.assertNotIn(canary, dumped)
+
+        # Deterministic tie-break order regardless of record ordering
+        fwd = audit_core.compare_efficiency_periods(cur, [], top_movers=10, rates_table=rates)  # type: ignore[arg-type]
+        rev = audit_core.compare_efficiency_periods(list(reversed(cur)), [], top_movers=10, rates_table=rates)  # type: ignore[arg-type]
+        self.assertEqual(fwd, rev)
+        self.assertEqual(["m-a", "m-b", "m-c"], [m["model"] for m in fwd["top_movers"][-3:]])
+
+        # top_movers=0 and invalid top_movers kwargs
+        zero = audit_core.compare_efficiency_periods(cur, [], top_movers=0, rates_table=rates)  # type: ignore[arg-type]
+        self.assertEqual([], zero["top_movers"])
+        bad_top = audit_core.compare_efficiency_periods(cur, [], top_movers=True, rates_table=rates)  # type: ignore[arg-type]
+        self.assertEqual(5, len(bad_top["top_movers"]))
+
+        # Non-sequence inputs and huge finite Decimal stay strict JSON
+        for bad in (None, "str", {}, 123):
+            empty = audit_core.compare_efficiency_periods(bad, bad, rates_table=rates)  # type: ignore[arg-type]
+            self._assert_contract(empty)
+            self.assertEqual("insufficient_data", empty["deltas"]["trend"])
+
+        huge_rec = [_make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="huge", inp=1_000_000)]
+        res_huge = audit_core.compare_efficiency_periods(huge_rec, [], rates_table=rates)
+        self._assert_contract(res_huge)
+        self.assertIsNone(res_huge["current"]["spend_usd"])
+        self.assertEqual([], res_huge["top_movers"])
 
 
 if __name__ == "__main__":
