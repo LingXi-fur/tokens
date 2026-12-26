@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 from datetime import date
+from decimal import Decimal
 import io
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -1015,6 +1017,514 @@ class AuditEfficiencyTests(unittest.TestCase):
         self.assertEqual(findings_before, findings_after)
         self.assertIsNotNone(eff["score"])
         self.assertIn(eff["grade"], ("A+", "A", "B", "C", "D"))
+
+
+class ModelOpportunitiesTests(unittest.TestCase):
+    """Comprehensive tests for audit_core.analyze_model_opportunities."""
+
+    def _assert_contract(self, result: dict) -> None:
+        raw = json.dumps(result, allow_nan=False)
+        self.assertIsInstance(raw, str)
+        self.assertEqual(1, result.get("schema"))
+        self.assertIsInstance(result.get("models"), list)
+        self.assertIsInstance(result.get("summary"), dict)
+        for row in result["models"]:
+            self.assertIsInstance(row["model"], str)
+            self.assertNotRegex(row["model"], r"[\x00-\x1f\x7f-\x9f]")
+            self.assertGreaterEqual(row["calls"], 1)
+            self.assertGreaterEqual(row["spend_usd"], 0.0)
+            self.assertGreaterEqual(row["potential_cache_savings_usd"], 0.0)
+            self.assertIsInstance(row["cache_optimization_eligible"], bool)
+
+    def test_exact_decimal_matrix_and_deterministic_sorting(self) -> None:
+        # claude-sonnet-5: $2 in / $10 out / $0.20 cr / $2.50 cw per 1M
+        # gpt-5.5:         $5 in / $30 out / $0.50 cr per 1M
+        records = [
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source="claude",
+                model="claude-sonnet-5",
+                inp=1_000_000,
+                out=200_000,
+                cache_read=0,
+            ),
+            _make_record(
+                ts="2026-12-23T11:00:00Z",
+                day="2026-12-23",
+                source="openai",
+                model="gpt-5.5",
+                inp=1_000_000,
+                out=100_000,
+                cache_read=0,
+            ),
+            # Already above 50% target (75% hit) -> $0 savings
+            _make_record(
+                ts="2026-12-23T12:00:00Z",
+                day="2026-12-23",
+                source="google",
+                model="gemini-4-neon",  # $3 in / $15 out / $0.15 cr
+                inp=250_000,
+                out=50_000,
+                cache_read=750_000,
+            ),
+        ]
+        res = audit_core.analyze_model_opportunities(records, target_cache_hit=0.5, min_spend_usd=0.01)
+        self._assert_contract(res)
+        self.assertEqual(res, audit_core.analyze_model_opportunities(list(reversed(records)), target_cache_hit=0.5, min_spend_usd=0.01))
+        self.assertEqual(["gpt-5.5", "claude-sonnet-5", "gemini-4-neon"], [r["model"] for r in res["models"]])
+
+        gpt = res["models"][0]
+        self.assertEqual(1, gpt["calls"])
+        self.assertEqual(1_100_000, gpt["tokens"])
+        # spend = 1*5 + 0.1*30 = $8.00
+        self.assertAlmostEqual(8.0, gpt["spend_usd"], places=6)
+        self.assertAlmostEqual(8.0 / 1.1, gpt["effective_usd_per_1m"], places=4)
+        self.assertAlmostEqual(0.0, gpt["cache_hit_rate"], places=6)
+        self.assertAlmostEqual(0.1, gpt["output_to_input_ratio"], places=6)
+        # savings = 0.5M * (5.0 - 0.5) / 1M = $2.25
+        self.assertAlmostEqual(2.25, gpt["potential_cache_savings_usd"], places=6)
+        self.assertTrue(gpt["cache_optimization_eligible"])
+
+        sonnet = res["models"][1]
+        # spend = 1*2 + 0.2*10 = $4.00; savings = 0.5M * (2.0 - 0.2) / 1M = $0.90
+        self.assertAlmostEqual(4.0, sonnet["spend_usd"], places=6)
+        self.assertAlmostEqual(0.2, sonnet["output_to_input_ratio"], places=6)
+        self.assertAlmostEqual(0.9, sonnet["potential_cache_savings_usd"], places=6)
+        self.assertTrue(sonnet["cache_optimization_eligible"])
+
+        gem = res["models"][2]
+        self.assertAlmostEqual(0.75, gem["cache_hit_rate"], places=6)
+        self.assertEqual(0.0, gem["potential_cache_savings_usd"])
+        self.assertFalse(gem["cache_optimization_eligible"])
+
+        self.assertEqual(3, res["summary"]["model_count"])
+        self.assertEqual(2, res["summary"]["eligible_count"])
+        self.assertAlmostEqual(3.15, res["summary"]["total_potential_cache_savings_usd"], places=6)
+
+    def test_guards_equal_rate_cache_write_cap_and_exact_target_boundary(self) -> None:
+        custom_rates = {
+            "equal-cache": [Decimal("4"), Decimal("10"), Decimal("4"), None, None],
+            "worse-cache": [Decimal("2"), Decimal("10"), Decimal("3"), None, None],
+            "no-cache-price": [Decimal("2"), Decimal("10"), None, None, None],
+            "good-cache": [Decimal("2"), Decimal("10"), Decimal("0.2"), Decimal("2.5"), None],
+            "bad-nan": [Decimal("NaN"), Decimal("10"), Decimal("0.2"), None, None],
+            "bad-neg": [Decimal("-2"), Decimal("10"), Decimal("0.2"), None, None],
+            "bad-bool": [True, Decimal("10"), Decimal("0.2"), None, None],
+            "bad-inf": [Decimal("Infinity"), Decimal("10"), Decimal("0.2"), None, None],
+        }
+        records = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="equal-cache", inp=1_000_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="worse-cache", inp=1_000_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="no-cache-price", inp=1_000_000),
+            # Exact target boundary (50% hit rate when target=0.5)
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="good-cache", inp=500_000, cache_read=500_000),
+            # Invalid rates must be skipped cleanly
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="bad-nan", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="bad-neg", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="bad-bool", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="bad-inf", inp=100_000),
+        ]
+        res = audit_core.analyze_model_opportunities(
+            records,
+            target_cache_hit=0.5,
+            min_spend_usd=0.01,
+            rates_table=custom_rates,
+        )
+        self._assert_contract(res)
+        self.assertEqual(4, res["summary"]["unpriced_records"])
+        self.assertEqual(0, res["summary"]["eligible_count"])
+        for row in res["models"]:
+            self.assertEqual(0.0, row["potential_cache_savings_usd"])
+            self.assertFalse(row["cache_optimization_eligible"])
+
+        # cache_write heavy record caps shiftable tokens at fresh input_tokens (500k, not 1M)
+        cw_rec = _make_record(
+            ts="2026-12-23T10:00:00Z",
+            day="2026-12-23",
+            source="claude",
+            model="good-cache",
+            inp=500_000,
+            cache_read=0,
+            cache_write=1_500_000,
+        )
+        res_cw = audit_core.analyze_model_opportunities(
+            [cw_rec],
+            target_cache_hit=0.5,
+            min_spend_usd=0.01,
+            rates_table=custom_rates,
+        )
+        self._assert_contract(res_cw)
+        # prompt=2M, needed=1M, shiftable=min(500k, 1M)=500k -> 0.5 * (2.0 - 0.2) = $0.90
+        self.assertAlmostEqual(0.9, res_cw["models"][0]["potential_cache_savings_usd"], places=6)
+
+        # inp == 0 -> output_to_input_ratio is None, savings == 0.0
+        zero_inp = _make_record(
+            ts="2026-12-23T10:00:00Z",
+            day="2026-12-23",
+            source="claude",
+            model="good-cache",
+            inp=0,
+            out=100_000,
+        )
+        res_z = audit_core.analyze_model_opportunities([zero_inp], rates_table=custom_rates)
+        self._assert_contract(res_z)
+        self.assertIsNone(res_z["models"][0]["output_to_input_ratio"])
+        self.assertEqual(0.0, res_z["models"][0]["potential_cache_savings_usd"])
+
+    def test_malformed_inputs_min_spend_and_privacy(self) -> None:
+        custom_rates = {
+            "zhipu/glm-5.4": [Decimal("2"), Decimal("8"), Decimal("0.2"), None, None],
+            "/Users/alice/private-model": [Decimal("2"), Decimal("8"), Decimal("0.2"), None, None],
+            "bad\x1b[31mmodel": [Decimal("2"), Decimal("8"), Decimal("0.2"), None, None],
+            "cheap": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None],
+        }
+        for bad in (None, "not-a-list", {}, 123, []):
+            res = audit_core.analyze_model_opportunities(bad, rates_table=custom_rates)  # type: ignore[arg-type]
+            self._assert_contract(res)
+            self.assertEqual([], res["models"])
+
+        # Bad kwargs safely fallback/clamp
+        res_kw = audit_core.analyze_model_opportunities(
+            [],
+            target_cache_hit=True,  # type: ignore[arg-type]
+            min_spend_usd=float("nan"),
+            rates_table=custom_rates,
+        )
+        self._assert_contract(res_kw)
+        self.assertEqual(0.5, res_kw["target_cache_hit"])
+        self.assertEqual(0.01, res_kw["min_spend_usd"])
+
+        bad_bool = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000)
+        bad_bool["input"] = True
+        bad_nan = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000)
+        bad_nan["output"] = float("nan")
+        bad_inf = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000)
+        bad_inf["total"] = float("inf")
+        bad_neg = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000)
+        bad_neg["cache_read"] = -5
+        uncertain = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000)
+        uncertain["billing"]["uncertain"] = True
+        no_billing = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="zhipu/glm-5.4", inp=100_000, include_billing=False)
+
+        records = [
+            None,
+            "oops",
+            {"source": "claude"},
+            bad_bool,
+            bad_nan,
+            bad_inf,
+            bad_neg,
+            uncertain,
+            no_billing,
+            # Below min_spend_usd (0.005 < 0.01)
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="cheap", inp=5_000),
+            # Exact vendor/model name allowed; path/control-char names sanitized
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source="claude",
+                model="zhipu/glm-5.4",
+                inp=500_000,
+                cwd="/Users/secret/path",
+                session="SECRET_SESS_XYZ",
+            ),
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source="claude",
+                model="/Users/alice/private-model",
+                inp=100_000,
+            ),
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source="claude",
+                model="bad\x1b[31mmodel",
+                inp=100_000,
+            ),
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source="claude",
+                model="unpriced-unknown-999",
+                inp=100_000,
+            ),
+        ]
+        res = audit_core.analyze_model_opportunities(records, min_spend_usd=0.01, rates_table=custom_rates)  # type: ignore[arg-type]
+        self._assert_contract(res)
+        self.assertEqual(3, res["summary"]["skipped_records"])
+        self.assertEqual(7, res["summary"]["unpriced_records"])
+        models_out = [m["model"] for m in res["models"]]
+        self.assertIn("zhipu/glm-5.4", models_out)
+        self.assertEqual(2, models_out.count("Model"))
+        dumped = json.dumps(res, allow_nan=False)
+        for canary in ("/Users/secret/path", "SECRET_SESS_XYZ", "SENSITIVE_PROMPT_TEXT", "/Users/alice/private-model", "\x1b[31m", "cheap"):
+            self.assertNotIn(canary, dumped)
+
+    def test_r133_regressions_malformed_rates_tiny_savings_and_dotdot_model(self) -> None:
+        # P2-1: malformed rates_table entries must never raise TypeError
+        malformed_rates = {
+            "m-int": 123,
+            "m-str": "bad",
+            "m-short": [Decimal("1")],
+            "m-dict": {"a": 1},
+            "tiny": [Decimal("1"), Decimal("1"), Decimal("0.9"), None, None],
+            "vendor/../secret-model": [Decimal("2"), Decimal("10"), Decimal("0.2"), None, None],
+            "foo..bar": [Decimal("2"), Decimal("10"), Decimal("0.2"), None, None],
+        }
+        recs = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-int", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-str", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-short", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m-dict", inp=100_000),
+            # P2-2: savings = 0.5 * 0.1 / 1e6 = 5e-8 -> rounds to 0.0 -> eligible MUST be False
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="tiny", inp=1),
+            # M9: '..' traversal model names must sanitize to "Model"
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="vendor/../secret-model", inp=100_000),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="foo..bar", inp=100_000),
+        ]
+        res = audit_core.analyze_model_opportunities(recs, min_spend_usd=0.0, rates_table=malformed_rates)
+        self._assert_contract(res)
+        self.assertEqual(4, res["summary"]["unpriced_records"])
+        self.assertEqual(3, res["summary"]["model_count"])
+        tiny_row = next(r for r in res["models"] if r["model"] == "tiny")
+        self.assertEqual(0.0, tiny_row["potential_cache_savings_usd"])
+        self.assertFalse(tiny_row["cache_optimization_eligible"])
+        self.assertEqual(2, sum(1 for r in res["models"] if r["model"] == "Model"))
+        dumped = json.dumps(res, allow_nan=False)
+        for forbidden in ("..", "secret-model", "foo..bar"):
+            self.assertNotIn(forbidden, dumped)
+
+        # Verify summary savings matches per-row rounded savings when only tiny row present
+        tiny_only = audit_core.analyze_model_opportunities([recs[4]], min_spend_usd=0.0, rates_table=malformed_rates)
+        self._assert_contract(tiny_only)
+        self.assertEqual(0, tiny_only["summary"]["eligible_count"])
+        self.assertEqual(0.0, tiny_only["summary"]["total_potential_cache_savings_usd"])
+
+
+class ExpensiveSessionsTests(unittest.TestCase):
+    """Comprehensive tests for audit_core.detect_expensive_sessions."""
+
+    def _assert_contract(self, result: dict) -> None:
+        raw = json.dumps(result, allow_nan=False)
+        self.assertIsInstance(raw, str)
+        self.assertEqual(1, result.get("schema"))
+        self.assertIsInstance(result.get("sessions"), list)
+        self.assertIsInstance(result.get("summary"), dict)
+        for row in result["sessions"]:
+            self.assertRegex(row["session_key"], r"^s_[0-9a-f]{8}$")
+            self.assertNotRegex(row["source"], r"[\x00-\x1f\x7f-\x9f]")
+            self.assertTrue(row["is_outlier"])
+            self.assertGreaterEqual(row["calls"], 1)
+            self.assertGreaterEqual(row["spend_usd"], 0.0)
+            self.assertGreaterEqual(row["avg_tokens_per_call"], 0.0)
+            if row["duration_seconds"] is not None:
+                self.assertGreaterEqual(row["duration_seconds"], 0.0)
+
+    def test_outlier_thresholds_exact_boundaries_and_single_session(self) -> None:
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None]}
+
+        # Case 1: single session ($10) -> threshold = max(5, 3*10) = 30 -> NOT an outlier
+        lone = [_make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=10_000_000, session="only")]
+        r_lone = audit_core.detect_expensive_sessions(lone, min_cost_usd=5.0, median_multiplier=3.0, rates_table=rates)
+        self._assert_contract(r_lone)
+        self.assertAlmostEqual(10.0, r_lone["median_session_spend_usd"], places=6)
+        self.assertAlmostEqual(30.0, r_lone["threshold_usd"], places=6)
+        self.assertEqual(0, r_lone["summary"]["outlier_count"])
+        self.assertEqual([], r_lone["sessions"])
+
+        # Case 2: min_cost_usd dominates (median = $1, 3*1 = $3 < $5 -> threshold = $5)
+        batch_min = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session=f"s{i}")
+            for i in range(4)
+        ] + [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=4_999_999, session="just-below"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=5_000_000, session="exact-hit"),
+        ]
+        r_min = audit_core.detect_expensive_sessions(batch_min, min_cost_usd=5.0, median_multiplier=3.0, rates_table=rates)
+        self._assert_contract(r_min)
+        self.assertAlmostEqual(1.0, r_min["median_session_spend_usd"], places=6)
+        self.assertAlmostEqual(5.0, r_min["threshold_usd"], places=6)
+        self.assertEqual(1, r_min["summary"]["outlier_count"])
+        self.assertAlmostEqual(5.0, r_min["sessions"][0]["spend_usd"], places=6)
+
+        # Case 3: median_multiplier dominates (median = $4, 3*4 = $12 > $5 -> threshold = $12)
+        batch_mult = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=4_000_000, session=f"b{i}")
+            for i in range(4)
+        ] + [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=10_000_000, session="under-12"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=12_000_000, session="at-12"),
+        ]
+        r_mult = audit_core.detect_expensive_sessions(batch_mult, min_cost_usd=5.0, median_multiplier=3.0, rates_table=rates)
+        self._assert_contract(r_mult)
+        self.assertAlmostEqual(4.0, r_mult["median_session_spend_usd"], places=6)
+        self.assertAlmostEqual(12.0, r_mult["threshold_usd"], places=6)
+        self.assertEqual(1, r_mult["summary"]["outlier_count"])
+        self.assertAlmostEqual(12.0, r_mult["sessions"][0]["spend_usd"], places=6)
+
+    def test_grouping_duration_tz_independence_and_top_limit(self) -> None:
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None]}
+        # Same session_id across different sources must stay separate!
+        records = [
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="norm-1"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="norm-2"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="norm-3"),
+            # Outlier A under claude (spans midnight + mixed +08:00 / Z offsets -> 1800s)
+            _make_record(ts="2026-12-23T06:00:00+08:00", day="2026-12-23", source="claude", model="m", inp=4_000_000, session="shared-id"),
+            _make_record(ts="2026-12-22T22:30:00Z", day="2026-12-22", source="claude", model="m", inp=6_000_000, session="shared-id"),
+            # Outlier B under codex (uses session_id fallback key, no ts)
+            {
+                "source": "codex",
+                "model": "m",
+                "session_id": "shared-id",
+                "input": 8_000_000,
+                "output": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+                "reasoning": 0,
+                "total": 8_000_000,
+                "billing": {"v": 1, "parts": [8_000_000, 0, 0, 0, 0], "uncertain": False},
+            },
+        ]
+        # Replace billing v with readers.BILLING_SCHEMA via helper
+        records[-1]["billing"]["v"] = _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="codex", model="m")["billing"]["v"]
+
+        res = audit_core.detect_expensive_sessions(records, min_cost_usd=5.0, median_multiplier=3.0, top=1, rates_table=rates)
+        self._assert_contract(res)
+        self.assertEqual(5, res["summary"]["total_sessions"])
+        self.assertEqual(5, res["summary"]["priced_sessions"])
+        self.assertEqual(2, res["summary"]["outlier_count"])
+        self.assertAlmostEqual(18.0, res["summary"]["total_outlier_spend_usd"], places=6)
+        self.assertEqual(1, len(res["sessions"]))
+
+        top_s = res["sessions"][0]
+        self.assertEqual("claude", top_s["source"])
+        self.assertEqual(2, top_s["calls"])
+        self.assertEqual(10_000_000, top_s["tokens"])
+        self.assertAlmostEqual(5_000_000.0, top_s["avg_tokens_per_call"], places=2)
+        self.assertEqual("2026-12-22T22:00:00Z", top_s["first_ts"])
+        self.assertEqual("2026-12-22T22:30:00Z", top_s["last_ts"])
+        self.assertAlmostEqual(1800.0, top_s["duration_seconds"], places=3)
+
+        # Deterministic across reversed input order and top=0 returns empty slice with full summary
+        res_all_fwd = audit_core.detect_expensive_sessions(records, min_cost_usd=5.0, median_multiplier=3.0, top=10, rates_table=rates)
+        res_all_rev = audit_core.detect_expensive_sessions(list(reversed(records)), min_cost_usd=5.0, median_multiplier=3.0, top=10, rates_table=rates)
+        self.assertEqual(res_all_fwd, res_all_rev)
+        self.assertNotEqual(res_all_fwd["sessions"][0]["session_key"], res_all_fwd["sessions"][1]["session_key"])
+        self.assertIsNone(res_all_fwd["sessions"][1]["first_ts"])
+        self.assertIsNone(res_all_fwd["sessions"][1]["duration_seconds"])
+
+        res_zero_top = audit_core.detect_expensive_sessions(records, min_cost_usd=5.0, median_multiplier=3.0, top=0, rates_table=rates)
+        self.assertEqual([], res_zero_top["sessions"])
+        self.assertEqual(2, res_zero_top["summary"]["outlier_count"])
+
+    def test_privacy_canary_unpriced_excluded_from_median_and_malformed(self) -> None:
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None]}
+        secret_session = "SECRET-SESSION-UUID-998877"
+        secret_cwd = "/Users/alice/top-secret-repo"
+        secret_source = "/Users/alice/private-tool\x1b[31m"
+        secret_title = "PRIVATE_PROMPT_CONTENT_DO_NOT_LEAK"
+
+        records = [
+            None,
+            "bad",
+            {"source": "claude"},
+            # Many unpriced records must NOT drag median down to $0
+            *[
+                _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="unpriced-xyz", inp=100, session=f"u{i}")
+                for i in range(10)
+            ],
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=4_000_000, session="p1"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=4_000_000, session="p2"),
+            _make_record(
+                ts="2026-12-23T10:00:00Z",
+                day="2026-12-23",
+                source=secret_source,
+                model="m",
+                inp=20_000_000,
+                cwd=secret_cwd,
+                session=secret_session,
+            ),
+        ]
+        records[-1]["title"] = secret_title
+
+        res = audit_core.detect_expensive_sessions(
+            records,  # type: ignore[arg-type]
+            min_cost_usd=5.0,
+            median_multiplier=3.0,
+            rates_table=rates,
+        )
+        self._assert_contract(res)
+        self.assertEqual(3, res["summary"]["skipped_records"])
+        self.assertEqual(10, res["summary"]["unpriced_records"])
+        self.assertAlmostEqual(4.0, res["median_session_spend_usd"], places=6)
+        self.assertAlmostEqual(12.0, res["threshold_usd"], places=6)
+        self.assertEqual(1, res["summary"]["outlier_count"])
+        self.assertEqual("Tool", res["sessions"][0]["source"])
+
+        dumped = json.dumps(res, allow_nan=False)
+        for canary in (secret_session, secret_cwd, secret_source, secret_title, "alice", "SENSITIVE_PROMPT_TEXT", "\x1b[31m"):
+            self.assertNotIn(canary, dumped)
+
+        # Malformed records & kwargs never crash
+        for bad in (None, "str", {}, 42, []):
+            empty = audit_core.detect_expensive_sessions(bad, rates_table=rates)  # type: ignore[arg-type]
+            self._assert_contract(empty)
+            self.assertEqual([], empty["sessions"])
+        bad_kw = audit_core.detect_expensive_sessions(
+            [],
+            min_cost_usd=float("nan"),
+            median_multiplier=True,  # type: ignore[arg-type]
+            top=False,  # type: ignore[arg-type]
+            rates_table=rates,
+        )
+        self._assert_contract(bad_kw)
+        self.assertEqual(5.0, bad_kw["min_cost_usd"])
+        self.assertEqual(3.0, bad_kw["median_multiplier"])
+        self.assertEqual(10, bad_kw["top"])
+
+        # Stability check: session_key depends only on (source, session_id)
+        expected_alias = re.compile(r"^s_[0-9a-f]{8}$")
+        self.assertRegex(res["sessions"][0]["session_key"], expected_alias)
+        res_subset = audit_core.detect_expensive_sessions(
+            [records[-1]],
+            min_cost_usd=1.0,
+            median_multiplier=0.5,
+            rates_table=rates,
+        )
+        self.assertEqual(res["sessions"][0]["session_key"], res_subset["sessions"][0]["session_key"])
+
+    def test_r133_parse_iso_utc_py39_fractional_and_colonless_offset(self) -> None:
+        dt_ns = audit_core._parse_iso_utc("2026-12-23T10:00:00.123456789Z")
+        self.assertIsNotNone(dt_ns)
+        self.assertEqual("2026-12-23T10:00:00.123456Z", audit_core._format_utc_iso(dt_ns))  # type: ignore[arg-type]
+
+        dt_one = audit_core._parse_iso_utc("2026-12-23T10:00:00.5Z")
+        self.assertIsNotNone(dt_one)
+        self.assertEqual("2026-12-23T10:00:00.500000Z", audit_core._format_utc_iso(dt_one))  # type: ignore[arg-type]
+
+        dt_five_off = audit_core._parse_iso_utc("2026-12-23T18:00:00.12345+0800")
+        self.assertIsNotNone(dt_five_off)
+        self.assertEqual("2026-12-23T10:00:00.123450Z", audit_core._format_utc_iso(dt_five_off))  # type: ignore[arg-type]
+
+        dt_nocolon = audit_core._parse_iso_utc("2026-12-23T18:00:00+0800")
+        self.assertIsNotNone(dt_nocolon)
+        self.assertEqual("2026-12-23T10:00:00Z", audit_core._format_utc_iso(dt_nocolon))  # type: ignore[arg-type]
+
+        # End-to-end duration check with mixed fractional & colonless offset timestamps
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("0.1"), None, None]}
+        recs = [
+            _make_record(ts="2026-12-23T10:00:00.5Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="n1"),
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="m", inp=1_000_000, session="n2"),
+            _make_record(ts="2026-12-23T18:00:00.123456789+0800", day="2026-12-23", source="claude", model="m", inp=5_000_000, session="span"),
+            _make_record(ts="2026-12-23T10:01:00.623456Z", day="2026-12-23", source="claude", model="m", inp=5_000_000, session="span"),
+        ]
+        res = audit_core.detect_expensive_sessions(recs, min_cost_usd=5.0, median_multiplier=3.0, rates_table=rates)
+        self._assert_contract(res)
+        self.assertEqual(1, res["summary"]["outlier_count"])
+        self.assertAlmostEqual(60.5, res["sessions"][0]["duration_seconds"], places=3)
 
 
 if __name__ == "__main__":

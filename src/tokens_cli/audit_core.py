@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import hashlib
 import math
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}")
+_SAFE_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63})?")
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2})?)"
+    r"(?:\.(\d+))?"
+    r"(Z|z|[+-]\d{2}:?\d{2})?$"
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _WS_RE = re.compile(r"\s+")
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _SCOPE_RANK = {"model": 0, "source": 1, "project": 2}
 _MILLION = Decimal(1_000_000)
 _HUNDRED = Decimal(100)
+_ZERO = Decimal(0)
+_ONE = Decimal(1)
+_HALF = Decimal("0.5")
 
 
 def _finite(val: Any) -> Optional[float]:
@@ -633,5 +644,500 @@ def analyze_efficiency(diff: Dict[str, Any], *, anonymize: bool = False) -> Dict
             "has_data": True,
             "deduction_total": total_deduction,
             "finding_count": len(recommendations),
+        },
+    }
+
+
+def _to_finite_decimal(val: Any) -> Optional[Decimal]:
+    """Convert int/float/Decimal to a finite Decimal, rejecting bool/NaN/Inf."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else None
+    if isinstance(val, int):
+        try:
+            return Decimal(val)
+        except (InvalidOperation, ValueError):
+            return None
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        try:
+            dec = Decimal(str(val))
+        except (InvalidOperation, ValueError):
+            return None
+        return dec if dec.is_finite() else None
+    return None
+
+
+def _safe_model_label(raw: Any) -> str:
+    """Return a sanitized model identifier allowing at most one vendor/model slash."""
+    if not isinstance(raw, str) or ".." in raw or raw != raw.strip():
+        return "Model"
+    if not _SAFE_MODEL_ID_RE.fullmatch(raw):
+        return "Model"
+    return raw
+
+
+def _has_invalid_token_field(record: Dict[str, Any]) -> bool:
+    """Return True if any present token field is bool, negative, non-numeric, or non-finite."""
+    for key in ("input", "output", "cache_read", "cache_write", "reasoning", "total"):
+        if key not in record or record[key] is None:
+            continue
+        val = record[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return True
+        if isinstance(val, float) and (not math.isfinite(val) or val < 0.0):
+            return True
+        if isinstance(val, int) and val < 0:
+            return True
+    return False
+
+
+def _resolve_rates_table(rates_table: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if rates_table is not None:
+        return rates_table if isinstance(rates_table, dict) else {}
+    from . import outcomes
+
+    return outcomes._reference_rates()
+
+
+def _extract_priced_record(
+    record: Dict[str, Any],
+    rates_table: Dict[str, Any],
+) -> Tuple[Optional[List[int]], Optional[List[Optional[Decimal]]], Optional[Decimal]]:
+    """Validate one record against billing evidence and reference rates."""
+    if _has_invalid_token_field(record):
+        return None, None, None
+    model = record.get("model")
+    if not isinstance(model, str) or not isinstance(rates_table, dict):
+        return None, None, None
+    entry = rates_table.get(model)
+    if not isinstance(entry, (list, tuple)) or len(entry) != 5:
+        return None, None, None
+    from . import outcomes
+
+    parts, raw_rates = outcomes._model_rates(record, rates_table)
+    if parts is None or raw_rates is None or len(parts) != 5 or len(raw_rates) != 5:
+        return None, None, None
+    checked_rates: List[Optional[Decimal]] = []
+    for raw_r in raw_rates:
+        if raw_r is None:
+            checked_rates.append(None)
+            continue
+        dec_r = _to_finite_decimal(raw_r)
+        if dec_r is None or dec_r < _ZERO:
+            return None, None, None
+        checked_rates.append(dec_r)
+    cost_dec = _ZERO
+    for part, rate in zip(parts, checked_rates):
+        if isinstance(part, bool) or not isinstance(part, int) or part < 0:
+            return None, None, None
+        if part and rate is None:
+            return None, None, None
+        if part and rate is not None:
+            cost_dec += Decimal(part) * rate
+    if not cost_dec.is_finite():
+        return None, None, None
+    return parts, checked_rates, cost_dec / _MILLION
+
+
+def _parse_iso_utc(raw_ts: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime (Py3.9 safe)."""
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text or _CTRL_RE.search(text):
+        return None
+    match = _ISO_TS_RE.match(text)
+    if match:
+        base, frac, tz_part = match.groups()
+        base = base.replace("t", "T").replace(" ", "T")
+        text = f"{base}.{(frac + '000000')[:6]}" if frac is not None else base
+        if tz_part:
+            if tz_part in ("Z", "z"):
+                text += "+00:00"
+            elif len(tz_part) == 5 and ":" not in tz_part:
+                text += f"{tz_part[:3]}:{tz_part[3:]}"
+            else:
+                text += tz_part
+    elif text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except (ValueError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _hash_session_key(source: str, session_id: str) -> str:
+    """Return a deterministic, irreversible short SHA-256 session alias."""
+    payload = f"{source}\x00{session_id}".encode("utf-8", errors="replace")
+    return f"s_{hashlib.sha256(payload).hexdigest()[:8]}"
+
+
+def _is_record_sequence(records: Any) -> bool:
+    if records is None or isinstance(records, (str, bytes, bytearray, dict)):
+        return False
+    return hasattr(records, "__iter__")
+
+
+def _decimal_median(values: List[Decimal]) -> Decimal:
+    if not values:
+        return _ZERO
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal(2)
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def analyze_model_opportunities(
+    records: Sequence[Dict[str, Any]],
+    *,
+    target_cache_hit: float = 0.5,
+    min_spend_usd: float = 0.01,
+    rates_table: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a deterministic per-model cache optimization matrix using Decimal math."""
+    raw_target = _to_finite_decimal(target_cache_hit)
+    target_dec = _HALF if raw_target is None else max(_ZERO, min(_ONE, raw_target))
+    raw_min_spend = _to_finite_decimal(min_spend_usd)
+    min_spend_dec = Decimal("0.01") if raw_min_spend is None else max(_ZERO, raw_min_spend)
+
+    target_f = _safe_round_float(target_dec, 6)
+    min_spend_f = _safe_round_float(min_spend_dec, 6)
+    out_target = 0.5 if target_f is None else target_f
+    out_min_spend = 0.01 if min_spend_f is None else min_spend_f
+
+    if not _is_record_sequence(records):
+        return {
+            "schema": 1,
+            "target_cache_hit": out_target,
+            "min_spend_usd": out_min_spend,
+            "models": [],
+            "summary": {
+                "model_count": 0,
+                "eligible_count": 0,
+                "skipped_records": 0,
+                "unpriced_records": 0,
+                "total_spend_usd": 0.0,
+                "total_potential_cache_savings_usd": 0.0,
+            },
+        }
+
+    table = _resolve_rates_table(rates_table)
+    buckets: Dict[str, Dict[str, Any]] = {}
+    skipped = 0
+    unpriced = 0
+
+    for record in records:
+        if not isinstance(record, dict):
+            skipped += 1
+            continue
+        model = record.get("model")
+        if not isinstance(model, str) or not model.strip():
+            skipped += 1
+            continue
+        parts, rates, cost_dec = _extract_priced_record(record, table)
+        if parts is None or rates is None or cost_dec is None:
+            unpriced += 1
+            continue
+        inp, out, cache_read, cache_write, reasoning = parts
+        rec_tokens = inp + out + cache_read + cache_write + reasoning
+        acc = buckets.get(model)
+        if acc is None:
+            acc = {
+                "calls": 0,
+                "tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "spend_dec": _ZERO,
+                "rate_slices": {},
+            }
+            buckets[model] = acc
+        acc["calls"] += 1
+        acc["tokens"] += rec_tokens
+        acc["input_tokens"] += inp
+        acc["output_tokens"] += out
+        acc["cache_read_tokens"] += cache_read
+        acc["cache_write_tokens"] += cache_write
+        acc["reasoning_tokens"] += reasoning
+        acc["spend_dec"] += cost_dec
+        in_rate = rates[0]
+        cr_rate = rates[2]
+        if in_rate is not None and cr_rate is not None and cr_rate < in_rate:
+            rkey = (in_rate, cr_rate)
+            sl = acc["rate_slices"].get(rkey)
+            if sl is None:
+                acc["rate_slices"][rkey] = [inp, cache_read, cache_write]
+            else:
+                sl[0] += inp
+                sl[1] += cache_read
+                sl[2] += cache_write
+
+    ranked_rows: List[Tuple[Tuple[Any, ...], Dict[str, Any], Decimal, Decimal]] = []
+    for raw_model, acc in buckets.items():
+        spend_dec: Decimal = acc["spend_dec"]
+        if spend_dec < min_spend_dec:
+            continue
+        tokens = acc["tokens"]
+        inp = acc["input_tokens"]
+        out = acc["output_tokens"]
+        cache_read = acc["cache_read_tokens"]
+        cache_write = acc["cache_write_tokens"]
+        prompt_tokens = inp + cache_read + cache_write
+
+        savings_dec = _ZERO
+        if prompt_tokens > 0 and (Decimal(cache_read) / Decimal(prompt_tokens)) < target_dec:
+            for (in_rate, cr_rate), (sl_inp, sl_cr, sl_cw) in acc["rate_slices"].items():
+                sl_prompt = sl_inp + sl_cr + sl_cw
+                if sl_prompt <= 0 or sl_inp <= 0:
+                    continue
+                d_prompt = Decimal(sl_prompt)
+                d_cr = Decimal(sl_cr)
+                current_hit = d_cr / d_prompt
+                if current_hit >= target_dec:
+                    continue
+                extra_needed = target_dec * d_prompt - d_cr
+                if extra_needed <= _ZERO:
+                    continue
+                shiftable = min(Decimal(sl_inp), extra_needed)
+                slice_saving = shiftable * (in_rate - cr_rate) / _MILLION
+                if slice_saving.is_finite() and slice_saving > _ZERO:
+                    savings_dec += slice_saving
+
+        spend_f = _safe_round_float(spend_dec, 6)
+        savings_f = _safe_round_float(savings_dec, 6)
+        if spend_f is None or savings_f is None:
+            continue
+        if savings_f <= 0.0:
+            savings_f = 0.0
+            savings_dec = _ZERO
+
+        eff_usd_per_1m = (
+            _safe_round_float((spend_dec / Decimal(tokens)) * _MILLION, 4)
+            if tokens > 0
+            else None
+        )
+        cache_hit_rate = (
+            _safe_round_float(Decimal(cache_read) / Decimal(prompt_tokens), 6)
+            if prompt_tokens > 0
+            else None
+        )
+        output_to_input = (
+            _safe_round_float(Decimal(out) / Decimal(inp), 6)
+            if inp > 0
+            else None
+        )
+
+        row = {
+            "model": _safe_model_label(raw_model),
+            "calls": acc["calls"],
+            "tokens": tokens,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "reasoning_tokens": acc["reasoning_tokens"],
+            "spend_usd": spend_f,
+            "effective_usd_per_1m": eff_usd_per_1m,
+            "cache_hit_rate": cache_hit_rate,
+            "output_to_input_ratio": output_to_input,
+            "potential_cache_savings_usd": savings_f,
+            "cache_optimization_eligible": savings_f > 0.0,
+        }
+        sort_key = (-savings_dec, -spend_dec, -tokens, raw_model)
+        ranked_rows.append((sort_key, row, spend_dec, savings_dec))
+
+    ranked_rows.sort(key=lambda item: item[0])
+    models = [item[1] for item in ranked_rows]
+    total_spend_dec = sum((item[2] for item in ranked_rows), _ZERO)
+    total_savings_dec = sum((item[3] for item in ranked_rows), _ZERO)
+    total_spend_f = _safe_round_float(total_spend_dec, 6)
+    total_savings_f = _safe_round_float(total_savings_dec, 6)
+
+    return {
+        "schema": 1,
+        "target_cache_hit": out_target,
+        "min_spend_usd": out_min_spend,
+        "models": models,
+        "summary": {
+            "model_count": len(models),
+            "eligible_count": sum(1 for m in models if m["cache_optimization_eligible"]),
+            "skipped_records": skipped,
+            "unpriced_records": unpriced,
+            "total_spend_usd": 0.0 if total_spend_f is None else total_spend_f,
+            "total_potential_cache_savings_usd": 0.0 if total_savings_f is None else total_savings_f,
+        },
+    }
+
+
+def detect_expensive_sessions(
+    records: Sequence[Dict[str, Any]],
+    *,
+    min_cost_usd: float = 5.0,
+    median_multiplier: float = 3.0,
+    top: int = 10,
+    rates_table: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Detect high-spend outlier sessions with irreversible privacy-safe session aliases."""
+    raw_min_cost = _to_finite_decimal(min_cost_usd)
+    min_cost_dec = Decimal("5.0") if raw_min_cost is None else max(_ZERO, raw_min_cost)
+    raw_mult = _to_finite_decimal(median_multiplier)
+    mult_dec = Decimal("3.0") if raw_mult is None else max(_ZERO, raw_mult)
+    top_limit = 10 if (isinstance(top, bool) or not isinstance(top, int)) else max(0, top)
+
+    min_cost_f = _safe_round_float(min_cost_dec, 6)
+    mult_f = _safe_round_float(mult_dec, 6)
+    out_min_cost = 5.0 if min_cost_f is None else min_cost_f
+    out_mult = 3.0 if mult_f is None else mult_f
+
+    if not _is_record_sequence(records):
+        return {
+            "schema": 1,
+            "min_cost_usd": out_min_cost,
+            "median_multiplier": out_mult,
+            "top": top_limit,
+            "threshold_usd": out_min_cost,
+            "median_session_spend_usd": 0.0,
+            "sessions": [],
+            "summary": {
+                "total_sessions": 0,
+                "priced_sessions": 0,
+                "outlier_count": 0,
+                "skipped_records": 0,
+                "unpriced_records": 0,
+                "threshold_usd": out_min_cost,
+                "median_session_spend_usd": 0.0,
+                "total_outlier_spend_usd": 0.0,
+            },
+        }
+
+    table = _resolve_rates_table(rates_table)
+    sessions_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    all_session_keys = set()
+    skipped = 0
+    unpriced = 0
+
+    for record in records:
+        if not isinstance(record, dict):
+            skipped += 1
+            continue
+        raw_source = record.get("source")
+        raw_session = record.get("session")
+        if raw_session is None:
+            raw_session = record.get("session_id")
+        if not isinstance(raw_source, str) or not raw_source.strip():
+            skipped += 1
+            continue
+        if not isinstance(raw_session, str) or not raw_session.strip():
+            skipped += 1
+            continue
+        skey = (raw_source, raw_session)
+        all_session_keys.add(skey)
+        parts, _rates, cost_dec = _extract_priced_record(record, table)
+        if parts is None or cost_dec is None:
+            unpriced += 1
+            continue
+        rec_tokens = sum(parts)
+        dt = _parse_iso_utc(record.get("ts"))
+        acc = sessions_map.get(skey)
+        if acc is None:
+            acc = {
+                "session_key": _hash_session_key(raw_source, raw_session),
+                "source": _safe_name({"source": raw_source}, "source", "Tool", anon=False),
+                "calls": 0,
+                "tokens": 0,
+                "spend_dec": _ZERO,
+                "first_dt": None,
+                "last_dt": None,
+            }
+            sessions_map[skey] = acc
+        acc["calls"] += 1
+        acc["tokens"] += rec_tokens
+        acc["spend_dec"] += cost_dec
+        if dt is not None:
+            if acc["first_dt"] is None or dt < acc["first_dt"]:
+                acc["first_dt"] = dt
+            if acc["last_dt"] is None or dt > acc["last_dt"]:
+                acc["last_dt"] = dt
+
+    spends = [acc["spend_dec"] for acc in sessions_map.values()]
+    median_dec = _decimal_median(spends)
+    threshold_dec = max(min_cost_dec, mult_dec * median_dec)
+    median_f = _safe_round_float(median_dec, 6)
+    threshold_f = _safe_round_float(threshold_dec, 6)
+    out_median = 0.0 if median_f is None else median_f
+    out_threshold = out_min_cost if threshold_f is None else threshold_f
+
+    outliers: List[Tuple[Tuple[Any, ...], Dict[str, Any], Decimal]] = []
+    for acc in sessions_map.values():
+        spend_dec = acc["spend_dec"]
+        if spend_dec < threshold_dec:
+            continue
+        spend_f = _safe_round_float(spend_dec, 6)
+        if spend_f is None:
+            continue
+        calls = acc["calls"]
+        tokens = acc["tokens"]
+        avg_tokens = _safe_round_float(Decimal(tokens) / Decimal(calls), 2) if calls > 0 else 0.0
+        first_dt: Optional[datetime] = acc["first_dt"]
+        last_dt: Optional[datetime] = acc["last_dt"]
+        duration_sec: Optional[float] = None
+        if first_dt is not None and last_dt is not None:
+            raw_dur = (last_dt - first_dt).total_seconds()
+            if math.isfinite(raw_dur) and raw_dur >= 0.0:
+                duration_sec = round(raw_dur, 3)
+
+        row = {
+            "session_key": acc["session_key"],
+            "source": acc["source"],
+            "calls": calls,
+            "tokens": tokens,
+            "avg_tokens_per_call": 0.0 if avg_tokens is None else avg_tokens,
+            "spend_usd": spend_f,
+            "first_ts": _format_utc_iso(first_dt) if first_dt is not None else None,
+            "last_ts": _format_utc_iso(last_dt) if last_dt is not None else None,
+            "duration_seconds": duration_sec,
+            "is_outlier": True,
+        }
+        sort_key = (-spend_dec, -tokens, -calls, acc["session_key"], acc["source"])
+        outliers.append((sort_key, row, spend_dec))
+
+    outliers.sort(key=lambda item: item[0])
+    total_outlier_spend_dec = sum((item[2] for item in outliers), _ZERO)
+    total_outlier_spend_f = _safe_round_float(total_outlier_spend_dec, 6)
+    selected = [item[1] for item in outliers[:top_limit]] if top_limit > 0 else []
+
+    return {
+        "schema": 1,
+        "min_cost_usd": out_min_cost,
+        "median_multiplier": out_mult,
+        "top": top_limit,
+        "threshold_usd": out_threshold,
+        "median_session_spend_usd": out_median,
+        "sessions": selected,
+        "summary": {
+            "total_sessions": len(all_session_keys),
+            "priced_sessions": len(sessions_map),
+            "outlier_count": len(outliers),
+            "skipped_records": skipped,
+            "unpriced_records": unpriced,
+            "threshold_usd": out_threshold,
+            "median_session_spend_usd": out_median,
+            "total_outlier_spend_usd": 0.0 if total_outlier_spend_f is None else total_outlier_spend_f,
         },
     }
