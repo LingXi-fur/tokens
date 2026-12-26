@@ -60,7 +60,7 @@ def __getattr__(name):
     elif name == "outcomes":
         from . import outcomes as _mod
     elif name == "LOGGER":
-        logging_mod = globals().get("logging") or __getattr__("logging")
+        logging_mod = globals()["logging"] if "logging" in globals() else __getattr__("logging")
         _mod = logging_mod.getLogger("tokens.alerts")
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -69,7 +69,7 @@ def __getattr__(name):
 
 
 def _get_logger():
-    return globals().get("LOGGER") or __getattr__("LOGGER")
+    return globals()["LOGGER"] if "LOGGER" in globals() else __getattr__("LOGGER")
 
 #: Opt-in environment switch (must be exactly ``1``) and optional absolute
 #: per-session hourly USD threshold (unset by default).

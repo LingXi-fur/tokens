@@ -2546,10 +2546,6 @@ class WatchOnelineTicksTests(unittest.TestCase):
         from pathlib import Path
 
         src_dir = str(Path(__file__).resolve().parents[1] / "src")
-        env = dict(os.environ)
-        env["PYTHONPATH"] = src_dir + (
-            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-        )
         forbidden = (
             "statistics",
             "fractions",
@@ -2568,23 +2564,43 @@ class WatchOnelineTicksTests(unittest.TestCase):
             "code = cli.main(sys.argv[1:])\n"
             "added = sorted(set(sys.modules) - before)\n"
             "assert code == 0, f'exit={code}'\n"
-            "print(json.dumps(added), file=sys.stderr)\n"
+            "print('__WATCH_IMPORTS__:' + json.dumps(added), file=sys.stderr)\n"
         )
-        for argv in (
-            ["watch", "--demo", "--once", "--oneline"],
-            ["watch", "--demo", "--json"],
-        ):
-            with self.subTest(argv=argv):
-                proc = subprocess.run(
-                    [sys.executable, "-c", probe, *argv],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                added = set(json.loads(proc.stderr.strip()))
-                leaked = sorted(added.intersection(forbidden))
-                self.assertEqual([], leaked, f"unexpected stdlib imports for {argv}: {leaked}")
+        with tempfile.TemporaryDirectory(prefix="watch-imports-") as tmp_home:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": tmp_home,
+                "USERPROFILE": tmp_home,
+                "PYTHONPATH": src_dir,
+                "TZ": "UTC",
+            }
+            for win_key in ("SystemRoot", "SYSTEMROOT", "PATHEXT", "COMSPEC"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            for argv in (
+                ["watch", "--demo", "--once", "--oneline"],
+                ["watch", "--demo", "--json"],
+            ):
+                with self.subTest(argv=argv):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", probe, *argv],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    payload_line = next(
+                        (
+                            line[len("__WATCH_IMPORTS__:"):]
+                            for line in proc.stderr.splitlines()
+                            if line.startswith("__WATCH_IMPORTS__:")
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(payload_line, f"missing probe output: {proc.stderr!r}")
+                    added = set(json.loads(payload_line))
+                    leaked = sorted(added.intersection(forbidden))
+                    self.assertEqual([], leaked, f"unexpected stdlib imports for {argv}: {leaked}")
 
     def test_terminal_width_prefers_columns_then_os_terminal_size(self) -> None:
         with mock.patch.dict(os.environ, {"COLUMNS": "112"}, clear=False):
