@@ -2213,5 +2213,334 @@ class WatchCliTests(unittest.TestCase):
             self.assertIn("failed to write", stderr)
 
 
+
+def _spike_snapshot(**overrides: Any) -> Dict[str, Any]:
+    base = _make_snapshot(
+        tokens=1_200_000,
+        cost_usd=4.82,
+        hourly_tokens=[10_000, 12_000, 11_000, 10_500, 200_000],
+    )
+    base.update(overrides)
+    return base
+
+
+class WatchOnelineTicksTests(unittest.TestCase):
+    """Tests for ``--oneline`` rendering and ``--max-ticks`` polling."""
+
+    def _fetch_ok(self, **snap: Any):
+        return _patch_fetch_line(lambda port=None: (_make_snapshot(**snap), None))
+
+    def test_oneline_example_shape_is_single_ascii_line(self) -> None:
+        snap = _make_snapshot(tokens=1_200_000, cost_usd=4.82)
+        line = watch_cli.render_oneline(
+            snap,
+            budget_cfg={"daily_usd": 7.77},
+            lang="en",
+        )
+        self.assertTrue(line.startswith("tokens: 1.2M tok | $4.82 | "), line)
+        self.assertRegex(line, r"\| [0-9.]+k? tok/h \| 62% cap$")
+        self.assertNotIn("\n", line)
+        self.assertNotIn("\r", line)
+        line.encode("cp1252")
+        line.encode("ascii")
+
+    def test_oneline_zh_is_single_line_chinese(self) -> None:
+        line = watch_cli.render_oneline(
+            _make_snapshot(tokens=1_200_000, cost_usd=4.82),
+            budget_cfg={"daily_usd": 7.77},
+            lang="zh",
+        )
+        self.assertTrue(line.startswith("用量: 1.2M tok | $4.82 | "), line)
+        self.assertIn("tok/时", line)
+        self.assertTrue(line.endswith("预算 62%"), line)
+        self.assertNotIn("\n", line)
+
+    def test_oneline_alert_and_spike_markers(self) -> None:
+        for lang, alert, spike in (("en", "ALERT", "SPIKE"), ("zh", "告警", "突增")):
+            with self.subTest(lang=lang):
+                quiet = watch_cli.render_oneline(_make_snapshot(), lang=lang)
+                self.assertNotIn(alert, quiet)
+                self.assertNotIn(spike, quiet)
+                alerted = watch_cli.render_oneline(
+                    _make_snapshot(cost_usd=3.0),
+                    alert_usd=Decimal("2"),
+                    lang=lang,
+                )
+                self.assertIn(f"| {alert}", alerted)
+                over = watch_cli.render_oneline(
+                    _make_snapshot(cost_usd=3.0),
+                    budget_cfg={"daily_usd": 2.0},
+                    lang=lang,
+                )
+                self.assertIn(alert, over)
+                self.assertIn("150%", over)
+                spiking = watch_cli.render_oneline(_spike_snapshot(), lang=lang)
+                self.assertRegex(spiking, spike + r" [0-9]+\.[0-9]x$")
+                for text in (alerted, over, spiking):
+                    self.assertNotIn("\n", text)
+
+    def test_oneline_unavailable_and_hostile_inputs_stay_single_line(self) -> None:
+        for lang in ("en", "zh"):
+            for snap in (None, {}, {"has_snapshot": False, "error": "a\nb\x1b[2J"}):
+                with self.subTest(lang=lang, snap=snap):
+                    line = watch_cli.render_oneline(snap, lang=lang)
+                    self.assertTrue(line)
+                    self.assertNotIn("\n", line)
+                    self.assertNotIn("\x1b", line)
+        hostile = _make_snapshot(
+            tokens=float("nan"), cost_usd=float("inf"), top_source="x\ny\x1b[31m"
+        )
+        line = watch_cli.render_oneline(hostile, lang="en")
+        self.assertNotIn("\n", line)
+        self.assertIsNone(_NAN_INF_RE.search(line))
+
+    def test_oneline_count_formatting_boundaries(self) -> None:
+        fmt = watch_cli._format_oneline_count
+        self.assertEqual(fmt(0), "0")
+        self.assertEqual(fmt(999), "999")
+        self.assertEqual(fmt(1_000), "1k")
+        self.assertEqual(fmt(1_250), "1.2k")
+        self.assertEqual(fmt(420_000), "420k")
+        self.assertEqual(fmt(999_950), "1M")
+        self.assertEqual(fmt(1_200_000), "1.2M")
+        self.assertEqual(fmt(2_500_000_000), "2.5B")
+        self.assertEqual(fmt(None), "-")
+        self.assertEqual(fmt(True), "-")
+        self.assertEqual(fmt(float("nan")), "-")
+        self.assertEqual(fmt(-5), "-")
+
+    def test_parse_max_ticks_strictness(self) -> None:
+        self.assertEqual(watch_cli.parse_max_ticks("1"), 1)
+        self.assertEqual(watch_cli.parse_max_ticks("100000"), 100000)
+        self.assertEqual(watch_cli.parse_max_ticks(7), 7)
+        for bad in (
+            True, False, None, 0, -1, 100001, 1.0, "0", "-3", "100001", "", " 3",
+            "3 ", "+3", "1.5", "1e3", "1_0", "abc", "\uff11", "9" * 30,
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    watch_cli.parse_max_ticks(bad)
+
+    def test_oneline_once_demo_cli_en_zh(self) -> None:
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                code, out, err = _invoke_watch_non_tty(
+                    ["--demo", "--oneline", "--once", "--lang", lang]
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, "")
+                self.assertTrue(out.endswith("\n"))
+                self.assertEqual(out.count("\n"), 1)
+                self.assertIn("|", out)
+                if lang == "en":
+                    out.encode("cp1252")
+                    self.assertIsNone(_CJK_RE.search(out))
+                else:
+                    self.assertIsNotNone(_CJK_RE.search(out))
+
+    def test_oneline_unavailable_exit_one_single_line(self) -> None:
+        with _patch_fetch_line(lambda port=None: (None, "connection_refused")):
+            code, out, _err = _invoke_watch_non_tty(["--oneline", "--once"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "tokens: data unavailable\n")
+
+    def test_oneline_non_tty_without_ticks_samples_once(self) -> None:
+        calls = []
+        with _patch_fetch_line(lambda port=None: (calls.append(1) or _make_snapshot(), None)):
+            code, out, _err = _invoke_watch_non_tty(["--oneline"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out.count("\n"), 1)
+
+    def test_oneline_conflicts_are_single_line_exit_two(self) -> None:
+        for lang, needle in (("en", "error:"), ("zh", "错误：")):
+            for flag in ("--json", "--compact"):
+                with self.subTest(lang=lang, flag=flag):
+                    code, out, err = _invoke_watch_non_tty(
+                        ["--demo", "--oneline", flag, "--lang", lang]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(err.count("\n"), 1)
+                    self.assertTrue(err.startswith(needle), err)
+                    self.assertIn("--oneline", err)
+
+    def test_max_ticks_invalid_values_single_line_exit_two(self) -> None:
+        cases = [
+            ["--max-ticks", "0"],
+            ["--max-ticks", "-1"],
+            ["--max-ticks", "100001"],
+            ["--max-ticks", "1.5"],
+            ["--max-ticks", "abc"],
+            ["--max-ticks", "True"],
+            ["--max-ticks="],
+            ["--max-ticks=0"],
+            ["--max-ticks"],
+            ["--max-ticks", "--demo"],
+            ["--max-ticks", "2", "--max-ticks", "3"],
+            ["--max-ticks=2", "--max-ticks", "2"],
+        ]
+        for lang, needle in (("en", "error:"), ("zh", "错误：")):
+            for argv in cases:
+                with self.subTest(lang=lang, argv=argv):
+                    code, out, err = _invoke_watch_non_tty([*argv, "--lang", lang])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(err.count("\n"), 1, err)
+                    self.assertTrue(err.startswith(needle), err)
+                    self.assertIn("--max-ticks", err)
+
+    def test_max_ticks_conflicts_with_once(self) -> None:
+        for lang, needle in (("en", "error:"), ("zh", "错误：")):
+            with self.subTest(lang=lang):
+                code, out, err = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--max-ticks", "2", "--lang", lang]
+                )
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(err.count("\n"), 1)
+                self.assertTrue(err.startswith(needle))
+                self.assertIn("--once", err)
+
+    def test_help_takes_priority_over_new_flag_errors(self) -> None:
+        for argv in (
+            ["--help", "--max-ticks", "0"],
+            ["--max-ticks", "--help"],
+            ["--oneline", "--json", "--help"],
+            ["--max-ticks", "2", "--once", "-h"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = _invoke_watch_non_tty(argv)
+                self.assertEqual(code, 0)
+                self.assertEqual(err, "")
+                self.assertIn("--oneline", out)
+                self.assertIn("--max-ticks", out)
+
+    def test_max_ticks_runs_exact_n_samples_without_trailing_sleep(self) -> None:
+        for n in (1, 3):
+            with self.subTest(n=n):
+                calls = []
+
+                def fake_fetch(port=None, _calls=calls):
+                    _calls.append(1)
+                    return _make_snapshot(tokens=1000 * len(_calls)), None
+
+                with _patch_fetch_line(fake_fetch), \
+                        mock.patch.object(watch_cli.time, "sleep") as sleeper, \
+                        mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None):
+                    code, out, err = _invoke_watch_non_tty(
+                        ["--oneline", "--max-ticks", str(n), "--interval", "1"]
+                    )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(len(calls), n)
+                self.assertEqual(sleeper.call_count, n - 1)
+                self.assertEqual(len(out.splitlines()), n)
+                self.assertEqual(out.count("\n"), n)
+
+    def test_max_ticks_plain_frames_without_oneline(self) -> None:
+        with mock.patch.object(watch_cli.time, "sleep") as sleeper:
+            code, out, err = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "2", "--interval", "1", "--lang", "en"]
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sleeper.call_count, 1)
+        self.assertEqual(out.count("tokens watch |"), 2)
+        self.assertNotIn("\x1b", out)
+
+    def test_max_ticks_exports_snapshot_every_tick(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="watch-ticks-") as tmp:
+            out_path = os.path.join(tmp, "snap.json")
+            real_export = watch_cli._export_snapshot_file
+            seen = []
+
+            def spy(path, payload, *, lang="en"):
+                seen.append(payload["tokens"])
+                return real_export(path, payload, lang=lang)
+
+            with mock.patch.object(watch_cli, "_export_snapshot_file", side_effect=spy), \
+                    mock.patch.object(watch_cli.time, "sleep") as sleeper:
+                code, out, err = _invoke_watch_non_tty(
+                    [
+                        "--demo", "--oneline", "--max-ticks", "3", "--interval", "1",
+                        "--export-snapshot", out_path,
+                    ]
+                )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(seen), 3)
+            self.assertEqual(sleeper.call_count, 2)
+            self.assertEqual(len(out.splitlines()), 3)
+            with open(out_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(json.loads(handle.read())["tokens"], seen[-1])
+
+    def test_max_ticks_export_failure_stops_early(self) -> None:
+        with mock.patch.object(
+            watch_cli, "_export_snapshot_file", side_effect=OSError("disk")
+        ), mock.patch.object(watch_cli.time, "sleep") as sleeper:
+            with tempfile.TemporaryDirectory(prefix="watch-ticks-") as tmp:
+                code, out, err = _invoke_watch_non_tty(
+                    [
+                        "--demo", "--oneline", "--max-ticks", "4",
+                        "--export-snapshot", os.path.join(tmp, "x.json"),
+                    ]
+                )
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err.count("\n"), 1)
+        sleeper.assert_not_called()
+
+    def test_max_ticks_keyboard_interrupt_is_graceful(self) -> None:
+        with mock.patch.object(watch_cli.time, "sleep", side_effect=KeyboardInterrupt):
+            code, out, _err = _invoke_watch_non_tty(
+                ["--demo", "--oneline", "--max-ticks", "5"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+
+    def test_max_ticks_live_tty_stops_after_n_without_extra_wait(self) -> None:
+        polls = []
+
+        def fake_poll(*_a, **_k):
+            polls.append(1)
+            return _make_snapshot(), True
+
+        stdout_buf = _NonTtyStringIO()
+        with mock.patch.object(sys, "stdout", stdout_buf), \
+                mock.patch.object(sys, "stdin", _NonTtyStringIO()), \
+                mock.patch.object(watch_cli, "_poll_snapshot", side_effect=fake_poll), \
+                mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                mock.patch.object(watch_cli, "_wait_or_quit_posix", return_value=False) as wait_posix, \
+                mock.patch.object(watch_cli, "_wait_or_quit_windows", return_value=False) as wait_win:
+            code = watch_cli._run_live_tty(
+                port=8765, interval=1.0, lang="en", demo=False, max_ticks=3
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(polls), 3)
+        self.assertEqual(wait_posix.call_count + wait_win.call_count, 2)
+
+    def test_legacy_once_abbreviations_still_resolve(self) -> None:
+        for flag in ("--o", "--on", "--onc"):
+            with self.subTest(flag=flag):
+                code, out, _err = _invoke_watch_non_tty(["--demo", flag, "--lang", "en"])
+                self.assertEqual(code, 0)
+                self.assertIn("tokens watch |", out)
+
+    def test_new_string_keys_parity_and_ascii_en(self) -> None:
+        en = watch_cli._STRINGS["en"]
+        zh = watch_cli._STRINGS["zh"]
+        self.assertEqual(set(en), set(zh))
+        formatter = __import__("string").Formatter()
+        for key in en:
+            en_ph = {f for _l, f, _s, _c in formatter.parse(en[key]) if f}
+            zh_ph = {f for _l, f, _s, _c in formatter.parse(zh[key]) if f}
+            self.assertEqual(en_ph, zh_ph, key)
+        for key in (
+            "err_max_ticks", "err_max_ticks_once", "err_oneline_conflict",
+            "oneline_prefix", "oneline_unavailable", "oneline_tokens",
+            "oneline_rate", "oneline_cap", "oneline_alert",
+        ):
+            en[key].encode("cp1252")
+            self.assertIsNone(_CJK_RE.search(en[key]), key)
+
+
 if __name__ == "__main__":
     unittest.main()

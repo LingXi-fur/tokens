@@ -47,7 +47,10 @@ ANOMALY_MIN_HISTORY_BUCKETS = 3
 ANOMALY_SPIKE_MULTIPLIER = 2.5
 ANOMALY_MIN_TOKENS = 50_000
 EXPORT_MARKDOWN_SUFFIXES = (".md", ".markdown")
+MIN_MAX_TICKS = 1
+MAX_MAX_TICKS = 100_000
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_MAX_TICKS_RE = re.compile(r"^[0-9]{1,9}\Z")
 _DEMO_HOURLY_WEIGHTS = (
     0, 0, 0, 0, 0, 1, 3, 7, 11, 16, 12,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -119,6 +122,15 @@ _STRINGS = {
         "err_alert_tokens": "error: --alert-tokens must be a positive integer or shorthand (e.g. 500k, 1.5M)",
         "err_export_path": "error: --export-snapshot requires a safe regular file path",
         "err_export_write": "error: --export-snapshot failed to write snapshot file",
+        "err_max_ticks": "error: --max-ticks requires a single integer between 1 and 100000",
+        "err_max_ticks_once": "error: --max-ticks cannot be combined with --once",
+        "err_oneline_conflict": "error: --oneline cannot be combined with --json or --compact",
+        "oneline_prefix": "tokens:",
+        "oneline_unavailable": "tokens: data unavailable",
+        "oneline_tokens": "{count} tok",
+        "oneline_rate": "{rate} tok/h",
+        "oneline_cap": "{pct}% cap",
+        "oneline_alert": "ALERT",
         "status": "Status",
         "hint": "Hint",
         "unavailable": "Data unavailable",
@@ -159,6 +171,15 @@ _STRINGS = {
         "err_alert_tokens": "错误：--alert-tokens 必须是正整数或简写（如 500k、1.5M）",
         "err_export_path": "错误：--export-snapshot 需要安全的普通文件路径",
         "err_export_write": "错误：--export-snapshot 写入快照文件失败",
+        "err_max_ticks": "错误：--max-ticks 需要且仅需一个 1 到 100000 之间的整数",
+        "err_max_ticks_once": "错误：--max-ticks 不能与 --once 同时使用",
+        "err_oneline_conflict": "错误：--oneline 不能与 --json 或 --compact 同时使用",
+        "oneline_prefix": "用量:",
+        "oneline_unavailable": "用量: 数据不可用",
+        "oneline_tokens": "{count} tok",
+        "oneline_rate": "{rate} tok/时",
+        "oneline_cap": "预算 {pct}%",
+        "oneline_alert": "告警",
         "status": "状态",
         "hint": "提示",
         "unavailable": "数据不可用",
@@ -2041,6 +2062,111 @@ def build_payload(
     return payload
 
 
+def parse_max_ticks(value) -> int:
+    """Parse ``--max-ticks`` into an int in ``1..100000`` or raise ``ValueError``."""
+    if isinstance(value, bool):
+        raise ValueError("invalid max ticks")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and _MAX_TICKS_RE.match(value):
+        number = int(value)
+    else:
+        raise ValueError("invalid max ticks")
+    if not (MIN_MAX_TICKS <= number <= MAX_MAX_TICKS):
+        raise ValueError("invalid max ticks")
+    return number
+
+
+def _format_oneline_count(value) -> str:
+    """Format a count as a short ASCII figure such as ``950``, ``420k``, ``1.2M``."""
+    num = _non_negative_number(value)
+    if num is None:
+        return DASH
+    if round(num) < 1000:
+        return str(int(round(num)))
+    units = (("k", 1_000.0), ("M", 1_000_000.0), ("B", 1_000_000_000.0))
+    idx = 0
+    for pos, (_suffix, scale) in enumerate(units):
+        if num >= scale:
+            idx = pos
+    while True:
+        suffix, scale = units[idx]
+        scaled = num / scale
+        text = f"{scaled:.1f}" if scaled < 100.0 else f"{scaled:.0f}"
+        if text.endswith(".0"):
+            text = text[:-2]
+        if float(text) >= 1000.0 and idx < len(units) - 1:
+            idx += 1
+            continue
+        return text + suffix
+
+
+def render_oneline(
+    current,
+    previous=None,
+    *,
+    lang="en",
+    budget_cfg=None,
+    no_budget=False,
+    alert_usd=None,
+    alert_tokens=None,
+) -> str:
+    """Render a strictly single-line, restrained status summary.
+
+    Example: ``tokens: 1.2M tok | $4.82 | 420k tok/h | 62% cap``. Appends
+    ``ALERT`` on a triggered alert threshold or an over-budget state and
+    ``SPIKE 3.2x`` on a burn anomaly. Never emits newlines or escape bytes.
+    """
+    strings = _strings_for(lang)
+    if not _has_snapshot(current):
+        return " ".join(strings["oneline_unavailable"].split())
+
+    parts = []
+    tokens_text = strings["oneline_tokens"].format(
+        count=_format_oneline_count(current.get("tokens"))
+    )
+    parts.append(f"{strings['oneline_prefix']} {tokens_text}")
+    parts.append(_format_cost(current.get("cost_usd")))
+
+    tokens_per_hour = _compute_tokens_per_hour(current)
+    if _non_negative_number(tokens_per_hour) is not None:
+        parts.append(
+            strings["oneline_rate"].format(rate=_format_oneline_count(tokens_per_hour))
+        )
+
+    over_budget = False
+    resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
+    if resolved_budget is not None:
+        pcts = [
+            pct
+            for pct in (
+                _non_negative_number(resolved_budget.get("month_percent")),
+                _non_negative_number(resolved_budget.get("daily_percent")),
+            )
+            if pct is not None
+        ]
+        if pcts:
+            parts.append(strings["oneline_cap"].format(pct=min(int(round(max(pcts))), 9999)))
+        over_budget = resolved_budget.get("status") == "over"
+
+    alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
+    if alert_state["triggered"] or over_budget:
+        parts.append(strings["oneline_alert"])
+
+    burn_rate, _est_eod = _compute_burn_rate(current)
+    anomaly = compute_burn_anomaly(
+        _extract_hourly_series_raw(current), tokens_per_hour, burn_rate
+    )
+    spike_badge = _format_spike_badge(anomaly, strings)
+    if spike_badge:
+        parts.append(spike_badge)
+
+    if isinstance(current, dict) and current.get("demo"):
+        parts.append(_strings_for(lang, compact=True)["demo_banner"])
+
+    return " ".join(" | ".join(parts).split())
+
+
 def render_frame(
     current,
     previous=None,
@@ -2390,6 +2516,7 @@ def _run_live_tty(
     compact: bool = False,
     no_sparkline: bool = False,
     export_snapshot=None,
+    max_ticks=None,
 ) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
@@ -2481,6 +2608,8 @@ def _run_live_tty(
             _safe_write(stdout, bell_prefix + _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
             stdout.flush()
 
+            if max_ticks is not None and step >= max_ticks:
+                return 0
             if os.name == "nt":
                 should_quit = _wait_or_quit_windows(interval)
             else:
@@ -2504,6 +2633,102 @@ def _run_live_tty(
                 pass
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+
+
+def _run_poll_plain(
+    port: int,
+    interval: float,
+    lang: str,
+    demo: bool,
+    *,
+    interactive: bool = False,
+    no_budget: bool = False,
+    alert_usd=None,
+    alert_tokens=None,
+    bell: bool = False,
+    compact: bool = False,
+    no_sparkline: bool = False,
+    export_snapshot=None,
+    oneline: bool = False,
+    max_ticks=None,
+) -> int:
+    """Poll without alternate screen, printing one plain frame per tick.
+
+    Runs exactly ``max_ticks`` samples when set (no sleep after the last one)
+    or until interrupted. Returns ``0`` on graceful completion.
+    """
+    strings = _strings_for(lang, compact=compact)
+    bell_tracker = _BellTracker(bell)
+    previous = None
+    tick = 0
+    try:
+        while max_ticks is None or tick < max_ticks:
+            current, ok = _poll_snapshot(port, demo=demo, step=tick, interval=interval)
+            tick += 1
+
+            budget_cfg = None
+            if not demo and not no_budget:
+                budget_cfg = _load_readonly_budget_config()
+
+            if export_snapshot is not None:
+                payload = build_payload(
+                    current,
+                    previous if ok else None,
+                    budget_cfg=budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                    alert_tokens=alert_tokens,
+                    no_sparkline=no_sparkline,
+                )
+                try:
+                    _export_snapshot_file(export_snapshot, payload, lang=lang)
+                except _ExportPathError:
+                    _safe_write(sys.stderr, strings["err_export_path"] + "\n")
+                    return 2
+                except (OSError, ValueError):
+                    _safe_write(sys.stderr, strings["err_export_write"] + "\n")
+                    return 1
+
+            alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
+            bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
+            if oneline:
+                frame = render_oneline(
+                    current,
+                    previous if ok else None,
+                    lang=lang,
+                    budget_cfg=budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                    alert_tokens=alert_tokens,
+                )
+            else:
+                raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
+                width = min(raw_width, COMPACT_WIDTH) if compact else raw_width
+                frame = render_frame(
+                    current,
+                    previous if ok else None,
+                    width=width,
+                    lang=lang,
+                    budget_cfg=budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                    alert_tokens=alert_tokens,
+                    compact=compact,
+                    no_sparkline=no_sparkline,
+                    unicode_ok=_stream_supports_unicode_sparkline(
+                        sys.stdout, lang=lang, compact=compact
+                    ),
+                )
+            previous = current if ok else None
+            _safe_write(sys.stdout, bell_prefix + frame + "\n")
+            sys.stdout.flush()
+
+            if max_ticks is not None and tick >= max_ticks:
+                break
+            time.sleep(interval)
+    except (KeyboardInterrupt, BrokenPipeError):
+        return 0
+    return 0
 
 
 def _detect_lang_hint(argv) -> str:
@@ -2592,6 +2817,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Use narrow-screen layout suited for tmux split panes (<60 cols).",
     )
     parser.add_argument(
+        "--oneline",
+        action="store_true",
+        help="Print a strictly single-line summary for tmux/status bars/CI polling.",
+    )
+    parser.add_argument(
+        "--max-ticks",
+        type=str,
+        default=None,
+        metavar="N",
+        help="Exit 0 after exactly N polls (1-100000); not valid with --once.",
+    )
+    parser.add_argument(
         "--no-sparkline",
         action="store_true",
         help="Hide the activity sparkline and peak indicator.",
@@ -2641,6 +2878,51 @@ def _normalize_alert_option_values(argv, known_flags) -> list:
     return out
 
 
+def _normalize_legacy_abbreviations(argv) -> list:
+    """Keep pre-``--oneline`` ``--o``/``--on`` abbreviations resolving to ``--once``."""
+    out = []
+    for idx, token in enumerate(argv):
+        if token == "--":
+            out.extend(argv[idx:])
+            break
+        out.append("--once" if token in ("--o", "--on") else token)
+    return out
+
+
+def _extract_max_ticks(argv, known_flags):
+    """Strip ``--max-ticks`` tokens so malformed use yields localized one-line errors.
+
+    Returns ``(remaining_argv, values, missing)`` where ``values`` lists every
+    raw value supplied and ``missing`` is True when a flag lacked a value.
+    """
+    out = []
+    values = []
+    missing = False
+    i = 0
+    total = len(argv)
+    while i < total:
+        token = argv[i]
+        if token == "--":
+            out.extend(argv[i:])
+            break
+        if token == "--max-ticks":
+            nxt = argv[i + 1] if i + 1 < total else None
+            if nxt is None or nxt.split("=", 1)[0] in known_flags:
+                missing = True
+                i += 1
+            else:
+                values.append(nxt)
+                i += 2
+            continue
+        if token.startswith("--max-ticks="):
+            values.append(token.split("=", 1)[1])
+            i += 1
+            continue
+        out.append(token)
+        i += 1
+    return out, values, missing
+
+
 def run_cli(raw_argv=None) -> int:
     """Entry point for ``tokens watch`` CLI."""
     argv = list(sys.argv[1:] if raw_argv is None else raw_argv)
@@ -2649,7 +2931,10 @@ def run_cli(raw_argv=None) -> int:
 
     lang_hint = _detect_lang_hint(argv)
     parser = _build_parser()
-    argv = _normalize_alert_option_values(argv, set(parser._option_string_actions.keys()))
+    known_flags = set(parser._option_string_actions.keys())
+    argv = _normalize_legacy_abbreviations(argv)
+    argv, max_tick_values, max_ticks_missing = _extract_max_ticks(argv, known_flags)
+    argv = _normalize_alert_option_values(argv, known_flags)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -2661,6 +2946,23 @@ def run_cli(raw_argv=None) -> int:
         return 2
     if not math.isfinite(args.interval) or not 1 <= args.interval <= 3600:
         sys.stderr.write("error: --interval must be between 1 and 3600 seconds\n")
+        return 2
+
+    err_lang = args.lang if args.lang in _STRINGS else lang_hint
+    max_ticks = None
+    if max_tick_values or max_ticks_missing:
+        try:
+            if max_ticks_missing or len(max_tick_values) != 1:
+                raise ValueError("invalid max ticks")
+            max_ticks = parse_max_ticks(max_tick_values[0])
+        except ValueError:
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_max_ticks"] + "\n")
+            return 2
+        if args.once:
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_max_ticks_once"] + "\n")
+            return 2
+    if args.oneline and (args.json or args.compact):
+        _safe_write(sys.stderr, _STRINGS[err_lang]["err_oneline_conflict"] + "\n")
         return 2
 
     alert_usd = None
@@ -2691,7 +2993,7 @@ def run_cli(raw_argv=None) -> int:
             return 2
 
     interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
-    if args.json or args.once or not interactive:
+    if args.json or args.once or (not interactive and max_ticks is None):
         current, ok = _poll_snapshot(
             args.port,
             demo=args.demo,
@@ -2734,6 +3036,22 @@ def run_cli(raw_argv=None) -> int:
             sys.stdout.flush()
             return 0 if ok else 1
 
+        alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
+        bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
+        if args.oneline:
+            line = render_oneline(
+                current,
+                None,
+                lang=args.lang,
+                budget_cfg=budget_cfg,
+                no_budget=args.no_budget,
+                alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
+            )
+            _safe_write(sys.stdout, bell_prefix + line + "\n")
+            sys.stdout.flush()
+            return 0 if ok else 1
+
         raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
         width = min(raw_width, COMPACT_WIDTH) if args.compact else raw_width
         unicode_ok = _stream_supports_unicode_sparkline(
@@ -2752,11 +3070,27 @@ def run_cli(raw_argv=None) -> int:
             no_sparkline=args.no_sparkline,
             unicode_ok=unicode_ok,
         )
-        alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
-        bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
         _safe_write(sys.stdout, bell_prefix + frame + "\n")
         sys.stdout.flush()
         return 0 if ok else 1
+
+    if args.oneline or not interactive:
+        return _run_poll_plain(
+            port=args.port,
+            interval=args.interval,
+            lang=args.lang,
+            demo=args.demo,
+            interactive=interactive,
+            no_budget=args.no_budget,
+            alert_usd=alert_usd,
+            alert_tokens=alert_tokens,
+            bell=args.bell,
+            compact=args.compact,
+            no_sparkline=args.no_sparkline,
+            export_snapshot=export_snapshot,
+            oneline=args.oneline,
+            max_ticks=max_ticks,
+        )
 
     return _run_live_tty(
         port=args.port,
@@ -2770,6 +3104,7 @@ def run_cli(raw_argv=None) -> int:
         compact=args.compact,
         no_sparkline=args.no_sparkline,
         export_snapshot=export_snapshot,
+        max_ticks=max_ticks,
     )
 
 
