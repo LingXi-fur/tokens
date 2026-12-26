@@ -1439,7 +1439,10 @@ def compare_efficiency_periods(
     }
 
 
-_MD_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_MD_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
+_MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
 _MD_SEV_EN = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
 _MD_SEV_ZH = {"high": "高", "medium": "中", "low": "低"}
 _MD_TREND_ZH = {
@@ -1461,6 +1464,7 @@ def _md_cell(value: Any, *, fallback: str = "—") -> str:
     if value is None:
         return fallback
     text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_BIDI_RE.sub("", text)
     text = _CTRL_RE.sub(" ", text)
     text = _WS_RE.sub(" ", text).strip()
     if not text:
@@ -1473,6 +1477,7 @@ def _md_line(value: Any) -> str:
     if value is None:
         return ""
     text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_BIDI_RE.sub("", text)
     text = _CTRL_RE.sub(" ", text)
     return _WS_RE.sub(" ", text).strip()
 
@@ -1652,9 +1657,15 @@ def _render_single_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str:
                 ev = _sub(rec, "evidence")
                 scope = _md_line(ev.get("scope"))
                 pct_val = _finite(ev.get("share_pct"))
-                if scope in ("model", "source", "project") and pct_val is not None:
-                    alias_lbl = ("模型" if scope == "model" else "工具" if scope == "source" else "项目") if is_zh else scope.capitalize()
+                alias_lbl = (
+                    ("模型" if scope == "model" else "工具" if scope == "source" else "项目" if scope == "project" else "主要项")
+                    if is_zh
+                    else (scope.capitalize() if scope in ("model", "source", "project") else "Primary driver")
+                )
+                if pct_val is not None:
                     msg = f"{alias_lbl} 贡献了 {pct_val:.1f}% 增幅" if is_zh else f"{alias_lbl} drove {pct_val:.1f}% of the spend increase"
+                else:
+                    msg = f"{alias_lbl} 贡献了主要花费增幅" if is_zh else f"{alias_lbl} drove the primary spend increase"
             pts = ded_by_code.get(code, 0)
             pts_suffix = f" (-{pts})" if pts > 0 else ""
             lines.append(f"- [{_md_cell(sev_label)}] {msg}{pts_suffix}")
@@ -1672,10 +1683,12 @@ def _render_comparison_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str
 
     cur_calls = _count(cur.get("calls"))
     prior_calls = _count(prior.get("calls"))
-    cur_unpriced = _count(cur.get("unpriced_records")) + _count(cur.get("unpriced_tokens"))
-    prior_unpriced = _count(prior.get("unpriced_records")) + _count(prior.get("unpriced_tokens"))
     cur_unpriced_rec = _count(cur.get("unpriced_records"))
     prior_unpriced_rec = _count(prior.get("unpriced_records"))
+    cur_unpriced_tok = _count(cur.get("unpriced_tokens"))
+    prior_unpriced_tok = _count(prior.get("unpriced_tokens"))
+    cur_unpriced = cur_unpriced_rec + cur_unpriced_tok
+    prior_unpriced = prior_unpriced_rec + prior_unpriced_tok
 
     title = "### 效率对比评分卡" if is_zh else "### Efficiency Comparison"
     lines = [title, ""]
@@ -1757,7 +1770,12 @@ def _render_comparison_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str
     cur_out = _md_extract_ratio(cur, ("output_share", "output_rate"), "output_tokens", ("tokens", "total_tokens"))
     prior_out = _md_extract_ratio(prior, ("output_share", "output_rate"), "output_tokens", ("tokens", "total_tokens"))
 
-    suppress_spend_delta = (cur_unpriced > 0 and cur_calls == 0) or (prior_unpriced > 0 and prior_calls == 0)
+    suppress_spend_delta = (
+        cur_spend is None
+        or prior_spend is None
+        or (cur_unpriced > 0 and cur_calls == 0)
+        or (prior_unpriced > 0 and prior_calls == 0)
+    )
 
     lines.append("")
     if is_zh:
@@ -1799,15 +1817,26 @@ def _render_comparison_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str
 
     if cur_unpriced > 0 or prior_unpriced > 0:
         lines.append("")
+
+        def _unpriced_period_desc(rec_cnt: int, tok_cnt: int) -> str:
+            parts = []
+            if rec_cnt > 0:
+                parts.append(f"{rec_cnt:,} 条记录" if is_zh else f"{rec_cnt:,} record(s)")
+            if tok_cnt > 0:
+                parts.append(f"{tok_cnt:,} 个 token" if is_zh else f"{tok_cnt:,} token(s)")
+            if not parts:
+                return "0"
+            return "、".join(parts) if is_zh else ", ".join(parts)
+
+        cur_desc = _unpriced_period_desc(cur_unpriced_rec, cur_unpriced_tok)
+        prior_desc = _unpriced_period_desc(prior_unpriced_rec, prior_unpriced_tok)
         if is_zh:
             lines.append(
-                f"> 定价提示：本期 {cur_unpriced_rec or cur_unpriced} 条、"
-                f"上期 {prior_unpriced_rec or prior_unpriced} 条未定价记录未计入花费统计。"
+                f"> 定价提示：存在未定价用量（本期 {cur_desc}；上期 {prior_desc}），未计入花费统计。"
             )
         else:
             lines.append(
-                f"> Pricing note: {cur_unpriced_rec or cur_unpriced} current / "
-                f"{prior_unpriced_rec or prior_unpriced} prior unpriced record(s) excluded from spend totals."
+                f"> Pricing note: unpriced usage excluded from spend totals (current: {cur_desc}; prior: {prior_desc})."
             )
 
     raw_movers = report.get("top_movers")

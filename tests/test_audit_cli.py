@@ -2137,10 +2137,11 @@ class AuditCoreLazyHashlibAndMarkdownTests(unittest.TestCase):
         self.assertIn("↓", en)
         self.assertIn("m-alpha", en)
         self.assertIn("Pricing note:", en)
-        self.assertIn("1 current / 0 prior", en)
+        self.assertIn("current: 1 record(s); prior: 0", en)
 
         self.assertIn("### 效率对比评分卡", zh)
         self.assertIn("定价提示：", zh)
+        self.assertIn("本期 1 条记录；上期 0", zh)
         self.assertIn("改善", zh)
 
         # Unpriced-only period must not disguise spend as $0.00
@@ -2185,6 +2186,93 @@ class AuditCoreLazyHashlibAndMarkdownTests(unittest.TestCase):
             self.assertIsInstance(rendered, str)
             self.assertNotIn("nan", rendered.lower())
             self.assertNotIn("inf", rendered.lower().replace("insufficient", "").replace("info", ""))
+
+    def test_r152_osc_bidi_unc_and_unpriced_token_honesty(self):
+        from tokens_cli import digest
+
+        # P2-1: OSC sequences and Unicode bidi/Cf chars must be stripped cleanly.
+        osc_bidi = "\x1b]0;TITLE\x07\x1b]0;OSC\x1b\\\u202esafe-name"
+        oneline = digest.render_oneline(
+            {
+                "since": "2026-04-01",
+                "until": "2026-04-07",
+                "total_cost": 5.0,
+                "total_tokens": 1000,
+                "unpriced_tokens": 0,
+                "tools": [{"name": osc_bidi, "cost": 5.0, "share": 1.0}],
+                "projects": [{"label": "\\\\server\\share\\\\", "cost": 5.0, "repo": False}],
+            },
+            lang="en",
+        )
+        self.assertNotIn("]0;", oneline)
+        self.assertNotIn("TITLE", oneline)
+        self.assertNotIn("OSC", oneline)
+        self.assertNotIn("\u202e", oneline)
+        self.assertIn("safe-name", oneline)
+
+        # P3-1 / P3-2: UNC root must not leak 'share'; plain dict aliases map cleanly.
+        payload = digest.render_json_payload(
+            {
+                "since": "2026-04-01",
+                "until": "2026-04-07",
+                "total_cost": 5.0,
+                "total_tokens": 1000,
+                "unpriced_tokens": 0,
+                "tools": [],
+                "projects": [{"label": "\\\\server\\share\\\\", "cost": 5.0, "repo": False}],
+            }
+        )
+        self.assertEqual("(no project)", payload["projects"][0]["name"])
+        dict_aliased = digest.render_json_payload(
+            {
+                "since": "2026-04-01",
+                "until": "2026-04-07",
+                "total_cost": 5.0,
+                "total_tokens": 1000,
+                "unpriced_tokens": 0,
+                "tools": [],
+                "projects": [{"label": "/secret/path/proj", "cost": 5.0, "repo": False}],
+            },
+            aliases={"/secret/path/proj": "Alpha"},
+        )
+        self.assertEqual("Alpha", dict_aliased["projects"][0]["name"])
+
+        # P2-1 + P2-2 + P3-3 on audit_core.render_efficiency_markdown:
+        single_anon = {
+            "score": 60,
+            "grade": f"C{osc_bidi}",
+            "anonymized": True,
+            "summary": {"has_data": True, "deduction_total": 40},
+            "recommendations": [
+                {
+                    "code": "spend_driver",
+                    "severity": "high",
+                    "en": "SECRET-CANARY drove spend",
+                    "zh": "SECRET-CANARY 推高花费",
+                    "evidence": {"scope": "model"},
+                }
+            ],
+        }
+        md_single = audit_core.render_efficiency_markdown(single_anon, lang="en")
+        self.assertNotIn("SECRET-CANARY", md_single)
+        self.assertNotIn("]0;", md_single)
+        self.assertNotIn("\u202e", md_single)
+
+        cmp_tok_only = {
+            "current": {"calls": 3, "spend_usd": None, "unpriced_tokens": 25000, "tokens": 25000},
+            "prior": {"calls": 2, "spend_usd": 2.0, "unpriced_tokens": 0, "tokens": 10000},
+            "deltas": {"spend_usd": -2.0, "spend_pct": -100.0, "trend": osc_bidi},
+            "top_movers": [{"model": osc_bidi, "current_spend_usd": 1.0, "prior_spend_usd": 0.5, "delta_spend_usd": 0.5}],
+        }
+        md_cmp_en = audit_core.render_efficiency_markdown(cmp_tok_only, lang="en")
+        md_cmp_zh = audit_core.render_efficiency_markdown(cmp_tok_only, lang="zh")
+        self.assertIn("25,000 token(s)", md_cmp_en)
+        self.assertNotIn("25000 current", md_cmp_en)
+        self.assertIn("| Spend | unpriced | $2.00 | — |", md_cmp_en)
+        self.assertIn("25,000 个 token", md_cmp_zh)
+        self.assertNotIn("25000 条", md_cmp_zh)
+        self.assertNotIn("]0;", md_cmp_en)
+        self.assertNotIn("\u202e", md_cmp_en)
 
 
 if __name__ == "__main__":

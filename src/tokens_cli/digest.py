@@ -18,8 +18,11 @@ from datetime import date, datetime, timedelta
 
 from . import config
 
-_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
 _WS_RE = re.compile(r"\s+")
 _DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:$")
 
@@ -412,6 +415,7 @@ def _clean_text(value, *, escape_pipe=False):
     if value is None:
         return ""
     text = _ANSI_RE.sub("", str(value))
+    text = _BIDI_RE.sub("", text)
     text = _CTRL_RE.sub(" ", text)
     text = _WS_RE.sub(" ", text).strip()
     if escape_pipe:
@@ -431,10 +435,14 @@ def _alias_lookup(raw, prefix, is_anon, seen_map, fallback="unknown", *, escape_
 
 def _safe_project_label(label, aliases, is_anon, seen_map, *, escape_pipe=False):
     if aliases is not None:
-        try:
-            aliased = aliases.get("project", label)
-        except KeyError:
-            aliased = None
+        aliased = None
+        if isinstance(aliases, dict):
+            aliased = aliases.get(label)
+        else:
+            try:
+                aliased = aliases.get("project", label)
+            except (KeyError, TypeError):
+                aliased = None
         if aliased:
             return _clean_text(aliased, escape_pipe=escape_pipe) or "(no project)"
     if is_anon:
@@ -444,7 +452,12 @@ def _safe_project_label(label, aliases, is_anon, seen_map, *, escape_pipe=False)
         return seen_map[key]
     if label is None:
         return "(no project)"
-    normalized = str(label).replace("\\", "/").rstrip("/")
+    raw_str = str(label)
+    normalized = raw_str.replace("\\", "/").rstrip("/")
+    if normalized.startswith("//"):
+        parts = [part for part in normalized.lstrip("/").split("/") if part]
+        if len(parts) <= 2:
+            return "(no project)"
     base = os.path.basename(normalized)
     if not base or _DRIVE_ROOT_RE.match(base):
         return "(no project)"
