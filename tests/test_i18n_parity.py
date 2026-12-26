@@ -1372,7 +1372,7 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
             self.assertNotIn("http://", doc)
             self.assertNotIn("https://", doc)
             self.assertNotIn("xmlns", doc)
-            self.assertIn("flex-wrap:wrap", doc.split("\n.insight{", 1)[1].split("}", 1)[0])
+            self.assertIn("flex-wrap:wrap", doc.split("}.insight{", 1)[1].split("}", 1)[0])
             self.assertIn("overflow-wrap:anywhere", doc.split(".ins-item{", 1)[1].split("}", 1)[0])
             self.assertIn(".insight", doc.split("@supports", 1)[1].split("}", 1)[0])
             print_block = doc.split("@media print{", 1)[1].split("</style>", 1)[0]
@@ -1551,6 +1551,109 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
             lang="en",
         )
         self.assertNotRegex(huge_doc, r"(?i)\b(nan|inf|infinity)\b")
+
+    def test_legend_fold_details_zero_js_and_print(self):
+        # <= 8 items stay flat with no <details> wrapper.
+        eight = [(f"m-{i}", 100 - i) for i in range(8)]
+        flat_out = report_html._legend_html(eight, 800, lambda s: s, "No data", more_label="Show {n} more")
+        self.assertNotIn("<details", flat_out)
+        self.assertEqual(8, flat_out.count("<li>"))
+
+        # > 8 items show Top 8 and fold the rest into <details class="legend-more">.
+        ten = [(f"m-{i}", 100 - i) for i in range(10)]
+        folded = report_html._legend_html(ten, 1000, lambda s: s, "No data", more_label="Show {n} more")
+        head, tail = folded.split('<details class="legend-more">', 1)
+        self.assertEqual(8, head.count("<li>"))
+        self.assertIn("<summary>Show 2 more</summary>", tail)
+        self.assertEqual(2, tail.count("<li>"))
+        # Color cycling continues from index 8 and 9.
+        self.assertIn(f"background:{report_html.SERIES[8 % len(report_html.SERIES)]}", tail)
+        self.assertIn(f"background:{report_html.SERIES[9 % len(report_html.SERIES)]}", tail)
+
+        # Full write_report with 12 models and 10 sources in both languages.
+        rows = [
+            ("2026-12-18", {
+                "total": 1_000,
+                "calls": 1,
+                "by_model": [(f"model-{i}", (13 - i) * 10) for i in range(1, 13)],
+                "by_source": [(f"source-{i}", (11 - i) * 10) for i in range(1, 11)],
+            }),
+        ]
+        for lang, model_sum, src_sum in (
+            ("en", "Show 4 more", "Show 2 more"),
+            ("zh", "展开其余 4 项", "展开其余 2 项"),
+        ):
+            with self.subTest(lang=lang):
+                _, doc = self._render(
+                    "day", rows, "2026-12-18", "Today",
+                    [f"source-{i}" for i in range(1, 11)], lang=lang,
+                )
+                self.assertIn(f"<summary>{model_sum}</summary>", doc)
+                self.assertIn(f"<summary>{src_sum}</summary>", doc)
+                for idx in range(9, 13):
+                    self.assertIn(f"model-{idx}", doc)
+                for idx in range(9, 11):
+                    self.assertIn(f"source-{idx}", doc)
+                self.assertIn(f'content="{report_html._CSP}"', doc)
+                self.assertNotIn("<script", doc.lower())
+                self.assertIsNone(re.search(r"\son[a-z]+\s*=", doc))
+                self.assertNotIn("http://", doc)
+                self.assertNotIn("https://", doc)
+                self.assertNotIn("xmlns", doc)
+                print_block = doc.split("@media print{", 1)[1].split("</style>", 1)[0]
+                self.assertIn("@supports selector(::details-content)", print_block)
+                self.assertIn(".legend-more::details-content{content-visibility:visible!important;display:block!important}", print_block)
+                self.assertIn(".legend-more summary{display:none}", print_block)
+
+        # XSS escaping in folded label and summary template.
+        evil = '<img src=x onerror="alert(1)">'
+        escaped = report_html._legend_html(
+            [(f"m-{i}", 10) for i in range(8)] + [(evil, 5)],
+            85, lambda s: s, "No data", more_label="<script>{n}</script>",
+        )
+        self.assertNotIn("<script>", escaped.lower())
+        self.assertNotIn('onerror="alert(1)"', escaped)
+        self.assertIn("&lt;script&gt;1&lt;/script&gt;", escaped)
+        self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;", escaped)
+
+    def test_compact_css_and_html_preserve_semantics(self):
+        raw_css = (
+            "/* comment to strip */\n"
+            ":root { --bg: #fff; --ink: #000; --custom-long-token: 1px; }\n"
+            ".a { content: \"/* keep */ a   b;\"; color: var(--custom-long-token); }\n"
+            "@media (prefers-color-scheme: dark) { :root { --bg: #000; } }\n"
+            ".x:checked ~ .y { background: var(--bg); color: var(--ink); }\n"
+        )
+        compacted = report_html._compact_css(raw_css)
+        self.assertNotIn("comment to strip", compacted)
+        self.assertNotIn("\n", compacted)
+        self.assertIn('content:"/* keep */ a   b;"', compacted)
+        self.assertIn("@media (prefers-color-scheme: dark)", compacted)
+        self.assertIn(".x:checked ~ .y", compacted)
+        self.assertIn("--bg:#fff", compacted)
+        self.assertIn("--ink:#000", compacted)
+        self.assertNotIn("--custom-long-token", compacted)
+        self.assertNotIn(";}", compacted)
+
+        raw_html = (
+            "<!doctype html>\n"
+            "<html>\n"
+            "  <!-- remove me -->\n"
+            "  <head><title>Keep   Title  \n  Spaces</title><style>.a{color:#fff}</style></head>\n"
+            "  <body>\n"
+            '    <div title="a > < b   \n  c"><span>hi</span> <span>there</span></div>\n'
+            "    <pre>line1\n  line2\n    <!-- keep inside pre --></pre>\n"
+            "  </body>\n"
+            "</html>\n"
+        )
+        out = report_html._compact_html(raw_html)
+        self.assertNotIn("<!-- remove me -->", out)
+        self.assertIn("<title>Keep   Title  \n  Spaces</title>", out)
+        self.assertIn('title="a > < b   \n  c"', out)
+        self.assertIn("<span>hi</span> <span>there</span>", out)
+        self.assertIn("<pre>line1\n  line2\n    <!-- keep inside pre --></pre>", out)
+        self.assertIn("</head><body>", out)
+        self.assertIn("</div><pre>", out)
 
     @unittest.skipIf(sync_playwright is None, "Playwright not installed")
     def test_pure_css_theme_toggle_mobile_overflow_and_print_clean(self):

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1055,6 +1056,73 @@ class QwenRootInspectorTests(unittest.TestCase):
         self.assertNotIn(r"D:\one", serialized)
         self.assertNotIn(r"D:\two", serialized)
         self.assertNotIn(r"C:\SyntheticUser", serialized)
+
+
+class TestQwenUsageFastPath(unittest.TestCase):
+    def test_lazy_import_isolated_empty_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "PYTHONPATH": str(ROOT / "src"),
+                "PATH": os.environ.get("PATH", ""),
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            code = (
+                "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.qwen_usage as m\n"
+                "forbidden = ('urllib.request', 'http.client', 'ssl', 'socket', "
+                "'concurrent.futures', 'decimal', 'sqlite3', "
+                "'tokens_cli.pricing_catalog', 'tokens_cli.readers')\n"
+                "loaded = [name for name in forbidden if name in sys.modules and name not in before]\n"
+                "assert not loaded, f'eagerly imported: {loaded}'\n"
+                "assert m.pricing_catalog is sys.modules['tokens_cli.pricing_catalog']\n"
+                "assert m.__dict__['pricing_catalog'] is m.pricing_catalog\n"
+                "assert m.readers is sys.modules['tokens_cli.readers']\n"
+                "assert m.__dict__['readers'] is m.readers\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+
+    def test_prefilter_skips_noise_preserves_partial_dedup_and_unicode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "token-usage-prefilter.jsonl"
+            noise = json.dumps({"kind": "chat", "text": "discussion about model token session " + ("z" * 200)})
+            escaped_usage = (
+                r'{"id":"req-1","timestamp":"2026-12-20T12:00:00Z","model":"qwen-max",'
+                r'"\u0075sage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}'
+            )
+            dup_req = json.dumps({"id": "req-1", "kind": "duplicate-no-usage", "pad": "x" * 200})
+            lines = [noise] * 20 + [escaped_usage, dup_req] + [noise] * 20
+            log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            real_loads = json.loads
+            calls = 0
+
+            def counting_loads(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return real_loads(*args, **kwargs)
+
+            with mock.patch("tokens_cli.qwen_usage.json.loads", side_effect=counting_loads):
+                records, partial = qwen_usage.parse_state(str(log))
+
+            # Only escaped_usage and dup_req hit json.loads; all 40 noise lines fast-skipped.
+            self.assertEqual(2, calls)
+            self.assertEqual(40, partial)
+            self.assertEqual(1, len(records))
+            self.assertEqual(25, records[0]["total"])
+            self.assertEqual("qwen-max", records[0]["model"])
 
 
 if __name__ == "__main__":

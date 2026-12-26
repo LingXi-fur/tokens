@@ -31,11 +31,26 @@ import re
 import stat
 import sys
 
-from . import config, pricing_catalog, readers
+from . import config
 
 # Module-level diagnostics counters (exposed for optional diagnostics/tests).
 MISSING_TIME_COUNT = 0
 ZERO_TOKEN_COUNT = 0
+
+_PREFILTER_MIN_LEN = 128
+
+
+def __getattr__(name: str):
+    """Lazily load heavy sibling modules when accessed as module attributes."""
+    if name == "pricing_catalog":
+        from . import pricing_catalog as mod
+        globals()[name] = mod
+        return mod
+    if name == "readers":
+        from . import readers as mod
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _GEMINI_TOKEN_KEYS = ("input", "output", "cached", "thoughts", "tool", "total")
 _JSONL_USAGE_KEYS = (
@@ -490,11 +505,13 @@ def _normalize_model(model_id) -> str | None:
     if not cleaned:
         return None
     if "/" in cleaned:
+        pricing_catalog_mod = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
+
         prefix, sep, tail = cleaned.partition("/")
         lower_prefix = prefix.lower() + sep
-        if lower_prefix in pricing_catalog.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
+        if lower_prefix in pricing_catalog_mod.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
             return tail
-        bare = pricing_catalog.first_party_bare_name(cleaned)
+        bare = pricing_catalog_mod.first_party_bare_name(cleaned)
         if bare:
             return bare
         return cleaned
@@ -512,6 +529,8 @@ def _extract_nonempty_str(value) -> str | None:
 def _parse_session_json_state(path: str) -> tuple[list[dict], int]:
     """Parse one Gemini-CLI-format Qwen ``session-*.json`` file."""
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
+
+    readers = globals().get("readers") or __getattr__("readers")
 
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
@@ -621,6 +640,8 @@ def _parse_usage_jsonl_state(path: str) -> tuple[list[dict], int]:
     """Parse one Qwen monthly ``token-usage-*.jsonl`` file."""
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
 
+    readers = globals().get("readers") or __getattr__("readers")
+
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
         raise OSError("source file exceeds size limit")
@@ -634,6 +655,23 @@ def _parse_usage_jsonl_state(path: str) -> tuple[list[dict], int]:
         for raw_line in fh:
             line = raw_line.strip()
             if not line:
+                continue
+            if (
+                len(line) >= _PREFILTER_MIN_LEN
+                and line[0] == "{"
+                and line[-1] == "}"
+                and '"usage"' not in line
+                and "\\u" not in line
+                and (
+                    not seen_ids
+                    or (
+                        '"requestId"' not in line
+                        and '"request_id"' not in line
+                        and '"id"' not in line
+                    )
+                )
+            ):
+                partial += 1
                 continue
             try:
                 entry = json.loads(line, parse_constant=_reject_json_constant)

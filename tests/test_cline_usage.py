@@ -2,6 +2,7 @@ from tests import _hermetic  # noqa: F401
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1235,6 +1236,92 @@ class ClineRootInspectorTests(unittest.TestCase):
         serialized = json.dumps(multi, allow_nan=False)
         self.assertNotIn(r"D:\one", serialized)
         self.assertNotIn(r"C:\SyntheticUser", serialized)
+
+
+class TestClineUsageFastPath(unittest.TestCase):
+    def test_lazy_import_isolated_empty_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "PYTHONPATH": str(ROOT / "src"),
+                "PATH": os.environ.get("PATH", ""),
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            code = (
+                "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.cline_usage as m\n"
+                "forbidden = ('urllib.request', 'http.client', 'ssl', 'socket', "
+                "'concurrent.futures', 'decimal', 'sqlite3', 'tokens_cli.readers')\n"
+                "loaded = [name for name in forbidden if name in sys.modules and name not in before]\n"
+                "assert not loaded, f'eagerly imported: {loaded}'\n"
+                "assert m.readers is sys.modules['tokens_cli.readers']\n"
+                "assert m.__dict__['readers'] is m.readers\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+
+    def test_prefilter_skips_noise_and_handles_unicode_and_corrupt(self):
+        ts_ms = int(datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            task_noise = Path(tmp) / "task-noise"
+            task_noise.mkdir()
+            noise_ui = task_noise / "ui_messages.json"
+            noise_ui.write_text(
+                json.dumps(
+                    [{"ts": ts_ms + i, "type": "say", "say": "text", "text": "y" * 200} for i in range(10)]
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(([], 0), cline_usage.parse_state(str(noise_ui)))
+
+            # Empty JSON array skips json.loads cleanly.
+            empty_arr = task_noise / "empty_arr.json"
+            empty_arr.write_text("[]\n", encoding="utf-8")
+            with mock.patch("tokens_cli.cline_usage.json.loads", side_effect=AssertionError("should skip")):
+                self.assertEqual(([], 0), cline_usage.parse_state(str(empty_arr)))
+
+            # Non-dict items inside a noise-only array still count toward partial.
+            nondict_arr = task_noise / "nondict.json"
+            nondict_arr.write_text(json.dumps(["x" * 100, 42, {"type": "say", "say": "text"}]), encoding="utf-8")
+            self.assertEqual(([], 2), cline_usage.parse_state(str(nondict_arr)))
+
+            # Long (>=64 bytes) corrupt JSON array still raises CorruptSourceFile.
+            long_bad = task_noise / "long_bad.json"
+            long_bad.write_text("[" + ("corrupt " * 20) + "]", encoding="utf-8")
+            with self.assertRaises(readers.CorruptSourceFile):
+                cline_usage.parse_state(str(long_bad))
+
+            # Unicode-escaped api_req_started must parse usage normally.
+            task_esc = Path(tmp) / "task-esc"
+            task_esc.mkdir()
+            esc_ui = task_esc / "ui_messages.json"
+            esc_ui.write_text(
+                '[{"ts":' + str(ts_ms) + ',"type":"say","say":"api_req_start\\u0065d",'
+                '"text":"{\\"tokensIn\\":30,\\"tokensOut\\":10,\\"model\\":\\"gpt-5.1\\"}"}]',
+                encoding="utf-8",
+            )
+            records, partial = cline_usage.parse_state(str(esc_ui))
+            self.assertEqual(0, partial)
+            self.assertEqual(1, len(records))
+            self.assertEqual(40, records[0]["total"])
+            self.assertEqual("gpt-5.1", records[0]["model"])
+
+            # Short corrupt array still raises CorruptSourceFile.
+            short_bad = task_esc / "short_bad.json"
+            short_bad.write_text("[bad]", encoding="utf-8")
+            with self.assertRaises(readers.CorruptSourceFile):
+                cline_usage.parse_state(str(short_bad))
 
 
 if __name__ == "__main__":

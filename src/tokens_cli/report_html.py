@@ -8,6 +8,7 @@ import html
 import math
 import os
 import re
+from collections import Counter
 from datetime import datetime
 
 from . import config, report_term, sources
@@ -40,6 +41,7 @@ TEXT = {
         "trend": "{pt}总 token 趋势",
         "model_mix": "本期模型分布",
         "source_mix": "本期来源分布",
+        "legend_more": "展开其余 {n} 项",
         "details": "明细",
         "total": "总 token",
         "calls": "调用",
@@ -72,6 +74,7 @@ TEXT = {
         "trend": "{pt} total token trend",
         "model_mix": "Model mix this period",
         "source_mix": "Source mix this period",
+        "legend_more": "Show {n} more",
         "details": "Details",
         "total": "Total tokens",
         "calls": "Calls",
@@ -100,6 +103,132 @@ SOURCE_PATHS = {source.name: source.docs_path for source in sources.SOURCES}
 
 _CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_LEGEND_LIMIT = 8
+_CSS_KEEP_VARS = frozenset({"--bg", "--ink", "--delta-up-bg"})
+_CSS_TOKEN_RE = re.compile(r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|/\*.*?\*/)", re.S)
+_CSS_VAR_RE = re.compile(r"--[a-z][a-z0-9-]*")
+_HTML_TOKEN_RE = re.compile(
+    r"(<!--.*?-->|<(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>)",
+    re.S,
+)
+_HTML_RAW_TAGS = frozenset({"style", "script", "pre", "textarea", "title"})
+
+
+def _fmt_num(val, decimals=1):
+    s = f"{val:.{decimals}f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s == "-0" else s
+
+
+def _shorten_css_vars(css, keep=_CSS_KEEP_VARS):
+    """Shorten internal-only CSS custom properties without touching quoted strings."""
+    keep_set = set(keep)
+    counts = Counter()
+    parts = []
+    pos = 0
+    for m in _CSS_TOKEN_RE.finditer(css):
+        chunk = css[pos:m.start()]
+        parts.append((False, chunk))
+        counts.update(_CSS_VAR_RE.findall(chunk))
+        parts.append((True, m.group(0)))
+        pos = m.end()
+    tail = css[pos:]
+    parts.append((False, tail))
+    counts.update(_CSS_VAR_RE.findall(tail))
+
+    used = set(counts.keys()) | keep_set
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    candidates = [f"--{a}" for a in alphabet] + [
+        f"--{a}{b}" for a in alphabet for b in alphabet
+    ]
+    avail = [name for name in candidates if name not in used]
+    mapping = {}
+    idx = 0
+    for var, _ in counts.most_common():
+        if var in keep_set or idx >= len(avail):
+            continue
+        short = avail[idx]
+        if len(short) < len(var):
+            mapping[var] = short
+            idx += 1
+    if not mapping:
+        return css
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_-])("
+        + "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
+        + r")(?![A-Za-z0-9_-])"
+    )
+    return "".join(
+        tok if is_quoted else pat.sub(lambda mm: mapping[mm.group(1)], tok)
+        for is_quoted, tok in parts
+    )
+
+
+def _compact_css(css, shorten_vars=True):
+    """Strip CSS comments and redundant whitespace while keeping strings and selectors safe."""
+    out = []
+    pos = 0
+    for m in _CSS_TOKEN_RE.finditer(css):
+        chunk = css[pos:m.start()]
+        chunk = re.sub(r"\s+", " ", chunk)
+        chunk = re.sub(r"\s*([{}:;,>])\s*", r"\1", chunk)
+        chunk = chunk.replace("prefers-color-scheme:dark", "prefers-color-scheme: dark")
+        chunk = chunk.replace(";}", "}")
+        out.append(chunk)
+        tok = m.group(0)
+        if not tok.startswith("/*"):
+            out.append(tok)
+        pos = m.end()
+    chunk = css[pos:]
+    chunk = re.sub(r"\s+", " ", chunk)
+    chunk = re.sub(r"\s*([{}:;,>])\s*", r"\1", chunk)
+    chunk = chunk.replace("prefers-color-scheme:dark", "prefers-color-scheme: dark")
+    chunk = chunk.replace(";}", "}")
+    out.append(chunk)
+    res = "".join(out).strip()
+    if shorten_vars:
+        res = _shorten_css_vars(res)
+    return res
+
+
+def _compact_html(doc):
+    """Remove HTML comments and formatting newlines between tags; keep raw elements and attrs verbatim."""
+    out = []
+    raw_stack = []
+    pos = 0
+    for m in _HTML_TOKEN_RE.finditer(doc):
+        text = doc[pos:m.start()]
+        if text:
+            if raw_stack or not ("\n" in text and text.strip() == ""):
+                out.append(text)
+        tok = m.group(0)
+        if tok.startswith("<!--"):
+            if raw_stack:
+                out.append(tok)
+        else:
+            if tok.startswith("</"):
+                tag_m = re.match(r"</\s*([A-Za-z0-9:-]+)", tok)
+                if tag_m:
+                    tag_name = tag_m.group(1).lower()
+                    if raw_stack and raw_stack[-1] == tag_name:
+                        raw_stack.pop()
+                out.append(tok)
+            else:
+                tag_m = re.match(r"<\s*([A-Za-z0-9:-]+)", tok)
+                if not raw_stack and tag_m:
+                    tag_name = tag_m.group(1).lower()
+                    if tag_name in _HTML_RAW_TAGS and not tok.rstrip().endswith("/>"):
+                        raw_stack.append(tag_name)
+                elif raw_stack and tag_m and tag_m.group(1).lower() == raw_stack[-1] and not tok.rstrip().endswith("/>"):
+                    raw_stack.append(raw_stack[-1])
+                out.append(tok)
+        pos = m.end()
+    tail = doc[pos:]
+    if tail:
+        if raw_stack or not ("\n" in tail and tail.strip() == ""):
+            out.append(tail)
+    return "".join(out).strip()
 
 
 def _footer_paths(selected_sources):
@@ -476,17 +605,17 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         y = pad_t + plot_h * (1 - frac)
         val = (vmax * i) // 4 if isinstance(vmax, int) else vmax * frac
         parts.append(
-            f'<line class="grid-line" x1="{pad_l}" y1="{y:.1f}" '
-            f'x2="{w - pad_r}" y2="{y:.1f}" />'
+            f'<line class="grid-line" x1="{pad_l}" y1="{_fmt_num(y)}" '
+            f'x2="{w - pad_r}" y2="{_fmt_num(y)}"/>'
         )
         if i > 0:
             parts.append(
-                f'<text x="{pad_l - 10}" y="{y + 3.5:.1f}" text-anchor="end" '
+                f'<text x="{pad_l - 10}" y="{_fmt_num(y + 3.5)}" text-anchor="end" '
                 f'class="tick">{_esc(_vf(val))}</text>'
             )
     parts.append(
-        f'<line class="axis" x1="{pad_l}" y1="{pad_t + plot_h:.1f}" '
-        f'x2="{w - pad_r}" y2="{pad_t + plot_h:.1f}" />'
+        f'<line class="axis" x1="{pad_l}" y1="{_fmt_num(pad_t + plot_h)}" '
+        f'x2="{w - pad_r}" y2="{_fmt_num(pad_t + plot_h)}"/>'
     )
 
     total_bars = _safe_sum(v for _, v in bars)
@@ -496,8 +625,8 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         y = pad_t + plot_h - bh
         bar_frac = _safe_ratio(v, total_bars)
         parts.append(
-            f'<rect class="bar" x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" '
-            f'height="{bh:.1f}" rx="4">'
+            f'<rect class="bar" x="{_fmt_num(x)}" y="{_fmt_num(y)}" width="{_fmt_num(bw)}" '
+            f'height="{_fmt_num(bh)}" rx="4">'
             f'<title>{_esc(label)}: {_fmt(v)} ({_pct(bar_frac)})</title></rect>'
         )
         lx = pad_l + step * i + step / 2
@@ -508,17 +637,17 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         elif ang == -45:
             ly = h_svg - pad_b + 12
             anchor = "end"
-            tr = f' transform="rotate(-45 {lx:.1f} {ly:.1f})"'
+            tr = f' transform="rotate(-45 {_fmt_num(lx)} {_fmt_num(ly)})"'
         else:
             ly = h_svg - 10
             anchor = "start"
-            tr = f' transform="rotate(-90 {lx:.1f} {ly:.1f})"'
+            tr = f' transform="rotate(-90 {_fmt_num(lx)} {_fmt_num(ly)})"'
         parts.append(
-            f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" '
+            f'<text x="{_fmt_num(lx)}" y="{_fmt_num(ly)}" text-anchor="{anchor}" '
             f'class="xlabel"{tr}>{_esc(lab)}</text>'
         )
     parts.append("</svg>")
-    return "\n".join(parts)
+    return "".join(parts)
 
 
 # ---------- 饼图 ----------
@@ -535,10 +664,10 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
     if total <= 0:
         return (
             f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" aria-label="0 TOKENS">'
-            f'<circle class="pie-empty" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" />'
-            f'<circle class="pie-hole" cx="{cx:.1f}" cy="{cy:.1f}" r="{hole_r:.1f}" />'
-            f'<text x="{cx:.1f}" y="{cy - 2:.1f}" text-anchor="middle" class="pie-center">0</text>'
-            f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" class="pie-sub">TOKENS</text>'
+            f'<circle class="pie-empty" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(r)}"/>'
+            f'<circle class="pie-hole" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(hole_r)}"/>'
+            f'<text x="{_fmt_num(cx)}" y="{_fmt_num(cy - 2)}" text-anchor="middle" class="pie-center">0</text>'
+            f'<text x="{_fmt_num(cx)}" y="{_fmt_num(cy + 16)}" text-anchor="middle" class="pie-sub">TOKENS</text>'
             '</svg>'
         )
 
@@ -557,7 +686,7 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
         tip = f"{_esc(label)}: {_fmt(v)} ({_pct(frac)})"
         if frac >= 0.999:
             parts.append(
-                f'<circle class="slice" cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" '
+                f'<circle class="slice" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(r)}" '
                 f'fill="{color}"><title>{tip}</title></circle>'
             )
         else:
@@ -567,25 +696,25 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
             if not all(math.isfinite(coord) for coord in (x0, y0, x1, y1)):
                 continue
             d = (
-                f"M {cx:.2f} {cy:.2f} L {x0:.2f} {y0:.2f} "
-                f"A {r:.2f} {r:.2f} 0 {large} 1 {x1:.2f} {y1:.2f} Z"
+                f"M{_fmt_num(cx)} {_fmt_num(cy)}L{_fmt_num(x0, 2)} {_fmt_num(y0, 2)}"
+                f"A{_fmt_num(r, 2)} {_fmt_num(r, 2)} 0 {large} 1 {_fmt_num(x1, 2)} {_fmt_num(y1, 2)}Z"
             )
             parts.append(
                 f'<path class="slice" d="{d}" fill="{color}">'
                 f'<title>{tip}</title></path>'
             )
         angle = a1
-    parts.append(f'<circle class="pie-hole" cx="{cx:.1f}" cy="{cy:.1f}" r="{hole_r:.1f}" />')
+    parts.append(f'<circle class="pie-hole" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(hole_r)}"/>')
     parts.append(
-        f'<text x="{cx:.1f}" y="{cy - 2:.1f}" text-anchor="middle" '
+        f'<text x="{_fmt_num(cx)}" y="{_fmt_num(cy - 2)}" text-anchor="middle" '
         f'class="pie-center">{_esc(_human(total, units))}</text>'
     )
     parts.append(
-        f'<text x="{cx:.1f}" y="{cy + 16:.1f}" text-anchor="middle" '
+        f'<text x="{_fmt_num(cx)}" y="{_fmt_num(cy + 16)}" text-anchor="middle" '
         f'class="pie-sub">TOKENS</text>'
     )
     parts.append("</svg>")
-    return "\n".join(parts)
+    return "".join(parts)
 
 
 # ---------- 组装 ----------
@@ -622,9 +751,9 @@ _LIGHT_VARS = """
   --shadow-pill:inset 0 1px 0 rgba(255,255,255,.96),inset 0 -1px 0 rgba(255,255,255,.32),0 1px 2px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.07);
   --l0:rgba(29,29,31,.065);
   --l1:#d5e4ff; --l1-ink:#14366b;
-  --l2:#3a7ae0; --l2-ink:#ffffff;
-  --l3:#1d5bc6; --l3-ink:#ffffff;
-  --l4:#0e419c; --l4-ink:#ffffff;
+  --l2:#3a7ae0; --l2-ink:#fff;
+  --l3:#1d5bc6;
+  --l4:#0e419c; --l4-ink:#fff;
   --hm-num:#555c68;
   --delta-up-ink:#005fc4; --delta-up-bg:rgba(0,95,196,.09); --delta-up-bd:rgba(0,95,196,.20);
   --delta-down-ink:#9a5200; --delta-down-bg:rgba(212,133,31,.12); --delta-down-bd:rgba(154,82,0,.24);
@@ -665,7 +794,7 @@ _DARK_VARS = """
   --l0:rgba(255,255,255,.065);
   --l1:#1e3557; --l1-ink:#c9e0ff;
   --l2:#2a5596; --l2-ink:#f2f7ff;
-  --l3:#356ec9; --l3-ink:#ffffff;
+  --l3:#356ec9;
   --l4:#69a3ff; --l4-ink:#071326;
   --hm-num:#939aa8;
   --delta-up-ink:#8fbcff; --delta-up-bg:rgba(110,168,255,.14); --delta-up-bd:rgba(110,168,255,.30);
@@ -674,11 +803,12 @@ _DARK_VARS = """
   color-scheme:dark;
 """
 
-_STYLE = (
+_STYLE_RAW = (
     ":root{\n"
     '  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Hiragino Sans GB","Helvetica Neue",system-ui,sans-serif;\n'
     "  --radius-card:22px;\n"
     "  --radius-kpi:18px;\n"
+    "  --l3-ink:#fff;\n"
     + _LIGHT_VARS
     + "}\n"
     ".theme-opt-dark{display:inline-flex}\n"
@@ -825,7 +955,7 @@ h1{
   transition:background-color .26s ease,border-color .24s ease,box-shadow .26s ease;
 }
 @supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){
-  .kpi,.card,.theme-pill,.insight{
+  .kpi,.card,.theme-pill,.insight,.legend-more summary{
     -webkit-backdrop-filter:blur(22px) saturate(170%);
     backdrop-filter:blur(22px) saturate(170%);
     border-color:var(--glass-border);
@@ -851,10 +981,10 @@ h1{
   opacity:.85;
 }
 .kpi.kpi-cache .l::before{background:var(--cache-dot)}
+.kpi .v,.kpi .m,.delta,.insight,.peak-pill,.tick,.xlabel,.pie-center,.leg-row em,.hm-sub,.hm-cell,td.num,th.num{font-variant-numeric:tabular-nums}
 .kpi .v{
   font-size:clamp(24px,3.2vw,30px);
   font-weight:700;
-  font-variant-numeric:tabular-nums;
   line-height:1.12;
   letter-spacing:-.025em;
   margin-top:10px;
@@ -863,7 +993,6 @@ h1{
 .kpi .m{
   color:var(--faint);
   font-size:11.5px;
-  font-variant-numeric:tabular-nums;
   margin-top:5px;
   line-height:1.3;
   overflow-wrap:anywhere;
@@ -877,7 +1006,6 @@ h1{
   border-radius:999px;
   font-size:11.5px;
   font-weight:600;
-  font-variant-numeric:tabular-nums;
   line-height:1.3;
   letter-spacing:.01em;
   overflow-wrap:anywhere;
@@ -899,7 +1027,6 @@ h1{
   border-radius:16px;
   font-size:12.5px;
   font-weight:500;
-  font-variant-numeric:tabular-nums;
   color:var(--dim);
   background:var(--glass-tile);
   border:1px solid var(--edge-line);
@@ -942,7 +1069,6 @@ h1{
   border-radius:999px;
   font-size:11.5px;
   font-weight:600;
-  font-variant-numeric:tabular-nums;
   color:var(--accent);
   background:var(--peak-bg);
   border:1px solid var(--peak-border);
@@ -970,8 +1096,8 @@ h1{
   transition:filter .18s ease,opacity .18s ease;
 }
 .bar:hover{filter:brightness(1.12);opacity:.96}
-.tick{fill:var(--faint);font-size:10.5px;font-variant-numeric:tabular-nums}
-.xlabel{fill:var(--dim);font-size:10.5px;font-variant-numeric:tabular-nums}
+.tick{fill:var(--faint);font-size:10.5px}
+.xlabel{fill:var(--dim);font-size:10.5px}
 .slice{
   stroke:var(--panel-solid);
   stroke-width:2;
@@ -983,7 +1109,7 @@ h1{
 .pie:has(.slice:hover) .slice:not(:hover){opacity:.72}
 .pie-empty{fill:none;stroke:var(--track);stroke-width:26}
 .pie-hole{fill:var(--panel-solid);transition:fill .24s ease}
-.pie-center{fill:var(--ink);font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.pie-center{fill:var(--ink);font-size:19px;font-weight:700;letter-spacing:-.02em}
 .pie-sub{fill:var(--dim);font-size:10px;font-weight:600;letter-spacing:.08em}
 .legend{list-style:none;padding:0;margin:16px 0 0;display:grid;grid-template-columns:1fr;gap:4px}
 .legend li{
@@ -1002,8 +1128,36 @@ h1{
   padding-left:10px;
   white-space:nowrap;
   font-size:12px;
-  font-variant-numeric:tabular-nums;
 }
+.legend-more{margin-top:8px}
+.legend-more summary{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  max-width:100%;
+  padding:5px 12px;
+  border-radius:999px;
+  font-size:11.5px;
+  font-weight:600;
+  line-height:1.3;
+  color:var(--dim);
+  background-color:var(--glass-pill);
+  background-image:linear-gradient(180deg,var(--pill-sheen),transparent 70%);
+  border:1px solid var(--edge-line);
+  box-shadow:inset 0 1px 0 var(--pill-sheen);
+  cursor:pointer;
+  list-style:none;
+  user-select:none;
+  -webkit-user-select:none;
+  overflow-wrap:anywhere;
+  transition:color .18s ease,background-color .2s ease,border-color .2s ease;
+}
+.legend-more summary::-webkit-details-marker{display:none}
+.legend-more summary::before{content:"+";font-size:12px;font-weight:700;line-height:1;color:var(--accent)}
+.legend-more[open] summary::before{content:"−"}
+.legend-more summary:hover{color:var(--ink);background-color:var(--glass-strong);border-color:var(--edge-strong)}
+.legend-more summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.legend-more .legend-rest{margin-top:8px}
 .dot{display:inline-block;width:9px;height:9px;border-radius:3px;flex:0 0 auto}
 .share-track{
   width:100%;
@@ -1028,7 +1182,7 @@ h1{
 .hm-wrap{display:flex;flex-direction:column;gap:20px}
 .hm-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
 .hm-month{font-size:13.5px;font-weight:700}
-.hm-sub{font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums}
+.hm-sub{font-size:11.5px;color:var(--dim)}
 .hm-grid{display:grid;grid-template-columns:repeat(7,minmax(28px,34px));gap:4px;max-width:100%;overflow-x:auto}
 .hm-wd{font-size:10.5px;color:var(--dim);text-align:center;padding-bottom:3px}
 .hm-cell{
@@ -1037,7 +1191,6 @@ h1{
   display:grid;
   place-items:center;
   font-size:10.5px;
-  font-variant-numeric:tabular-nums;
   color:var(--hm-num);
   background:var(--l0);
 }
@@ -1059,7 +1212,7 @@ th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--edge-line)
 th{color:var(--dim);font-weight:600;font-size:11.5px;letter-spacing:.02em}
 tbody tr:last-child td{border-bottom:none}
 tbody tr:hover{background:var(--hover-bg)}
-td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+td.num,th.num{text-align:right}
 tr.now td{color:var(--accent);font-weight:600;background:var(--hover-bg)}
 .hint{color:var(--dim);font-size:12.5px;text-align:center;padding:24px 12px;margin:0}
 footer{color:var(--faint);font-size:11.5px;text-align:center;padding:6px 4px 0;overflow-wrap:anywhere}
@@ -1153,6 +1306,11 @@ a{color:var(--accent)}
   .peak-pill,.delta{break-inside:avoid;page-break-inside:avoid}
   .share-track,.share-fill{box-shadow:none}
   .share-fill{background-image:none}
+  .legend-more summary{box-shadow:none;background-image:none;border-color:#d0d7de;color:#374151}
+  @supports selector(::details-content){
+    .legend-more::details-content{content-visibility:visible!important;display:block!important}
+    .legend-more summary{display:none}
+  }
   .table-scroll{overflow:visible;margin:0;padding:0}
   table{min-width:0;width:100%;font-size:11.5px}
   thead{display:table-header-group}
@@ -1164,6 +1322,8 @@ a{color:var(--accent)}
 }
 """
 )
+
+_STYLE = _compact_css(_STYLE_RAW)
 
 
 _MOON_SVG = (
@@ -1185,28 +1345,45 @@ _SUN_SVG = (
 )
 
 
-def _legend_html(slices, total_value, label_fn, no_data):
+def _legend_item_html(i, label, value, total_value, label_fn):
+    col = SERIES[i % len(SERIES)]
+    val = _safe_value(value)
+    frac = _safe_ratio(val, total_value)
+    pct_width = max(0.0, min(100.0, frac * 100.0))
+    return (
+        f'<li>'
+        f'<div class="leg-row">'
+        f'<span class="dot" style="background:{col}"></span>'
+        f'<span class="leg-name">{_esc(label_fn(label))}</span>'
+        f'<em>{_fmt(val)} · {_pct(frac)}</em>'
+        f'</div>'
+        f'<div class="share-track" aria-hidden="true">'
+        f'<span class="share-fill" style="width:{pct_width:.1f}%;background-color:{col}"></span>'
+        f'</div>'
+        f'</li>'
+    )
+
+
+def _legend_html(slices, total_value, label_fn, no_data, more_label=None):
     if not slices:
         return f'<p class="hint">{_esc(no_data)}</p>'
-    items = []
-    for i, (label, value) in enumerate(slices):
-        col = SERIES[i % len(SERIES)]
-        val = _safe_value(value)
-        frac = _safe_ratio(val, total_value)
-        pct_width = max(0.0, min(100.0, frac * 100.0))
-        items.append(
-            f'<li>'
-            f'<div class="leg-row">'
-            f'<span class="dot" style="background:{col}"></span>'
-            f'<span class="leg-name">{_esc(label_fn(label))}</span>'
-            f'<em>{_fmt(val)} · {_pct(frac)}</em>'
-            f'</div>'
-            f'<div class="share-track" aria-hidden="true">'
-            f'<span class="share-fill" style="width:{pct_width:.1f}%;background-color:{col}"></span>'
-            f'</div>'
-            f'</li>'
-        )
-    return f'<ul class="legend">{"".join(items)}</ul>'
+    items = [
+        _legend_item_html(i, label, value, total_value, label_fn)
+        for i, (label, value) in enumerate(slices)
+    ]
+    head = f'<ul class="legend">{"".join(items[:_LEGEND_LIMIT])}</ul>'
+    rest = items[_LEGEND_LIMIT:]
+    if not rest:
+        return head
+    tpl = more_label if more_label is not None else TEXT["zh"]["legend_more"]
+    summary = _esc(tpl.format(n=len(rest)))
+    return (
+        f'{head}'
+        f'<details class="legend-more">'
+        f'<summary>{summary}</summary>'
+        f'<ul class="legend legend-rest">{"".join(rest)}</ul>'
+        f'</details>'
+    )
 
 
 def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", discovery=None):
@@ -1254,7 +1431,7 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
         kpis_cls = ""
     delta_html = _delta_pill_html(t, clean_rows, focus_key, t["units"])
     insight_html = _insight_html(t, mode, bar_rows, focus, t["units"])
-    model_slices = focus["by_model"][:8]
+    model_slices = focus["by_model"]
     src_slices = focus["by_source"]
     model_total = _safe_sum(v for _, v in model_slices)
     src_total = _safe_sum(v for _, v in src_slices)
@@ -1282,8 +1459,12 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
         colspan = 3 + len(cols)
         tbody_html = f'<tr><td colspan="{colspan}" class="hint">{_esc(t["no_data"])}</td></tr>'
 
-    legend_models = _legend_html(model_slices, model_total, config.pretty_model, t["no_data"])
-    legend_sources = _legend_html(src_slices, src_total, lambda s: s, t["no_data"])
+    legend_models = _legend_html(
+        model_slices, model_total, config.pretty_model, t["no_data"], more_label=t["legend_more"],
+    )
+    legend_sources = _legend_html(
+        src_slices, src_total, lambda s: s, t["no_data"], more_label=t["legend_more"],
+    )
 
     pt = t["period_title"].get(mode, "")
     trend_title = t["trend"].format(pt=pt)
@@ -1363,6 +1544,8 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 <footer>{footer}</footer>
 </main>
 </body></html>"""
+
+    html_doc = _compact_html(html_doc)
 
     os.makedirs(config.OUT_DIR, exist_ok=True)
     safe_mode = _safe_filename_part(mode, "report")

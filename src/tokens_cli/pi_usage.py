@@ -27,7 +27,7 @@ import re
 import stat
 import sys
 
-from . import config, pricing_catalog, readers
+from . import config
 
 # Module-level diagnostics counters (exposed for optional diagnostics/tests).
 MISSING_TIME_COUNT = 0
@@ -37,6 +37,19 @@ _TOKEN_KEYS = ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
 _BILLING_TOKEN_KEYS = ("input", "output", "cacheRead", "cacheWrite")
 _FRAC_RE = re.compile(r"\.(\d+)")
 _MAX_PARENT_HOPS = 100_000
+
+
+def __getattr__(name: str):
+    """Lazily load heavy sibling modules when accessed as module attributes."""
+    if name == "pricing_catalog":
+        from . import pricing_catalog as mod
+        globals()[name] = mod
+        return mod
+    if name == "readers":
+        from . import readers as mod
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def resolve_default_roots(env=None, home: str | None = None, platform: str | None = None) -> tuple[str, ...]:
@@ -421,12 +434,14 @@ def _normalize_model(model_id, provider=None) -> str | None:
     if not cleaned:
         return None
     if "/" in cleaned:
+        pricing_catalog_mod = globals().get("pricing_catalog") or __getattr__("pricing_catalog")
+
         prefix, sep, tail = cleaned.partition("/")
         lower_prefix = prefix.lower() + sep
-        if lower_prefix in pricing_catalog.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
+        if lower_prefix in pricing_catalog_mod.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
             return tail
         # Reuse pricing_catalog helper for exact canonical match.
-        bare = pricing_catalog.first_party_bare_name(cleaned)
+        bare = pricing_catalog_mod.first_party_bare_name(cleaned)
         if bare:
             return bare
         return cleaned
@@ -469,6 +484,8 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     assistant entries increment ``partial`` without aborting the file.
     """
     global MISSING_TIME_COUNT, ZERO_TOKEN_COUNT
+
+    readers = globals().get("readers") or __getattr__("readers")
 
     size = os.path.getsize(path)
     if size > readers.MAX_FILE_BYTES:
