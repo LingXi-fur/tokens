@@ -3324,5 +3324,598 @@ class ServiceDiagnosticsTests(unittest.TestCase):
                 service.service_status(platform="darwin", home=self.fake_home, tail_logs=bad)
 
 
+class ServiceDriftInspectorTests(unittest.TestCase):
+    """Tests for read-only service drift inspection and status health metadata."""
+
+    _ALLOWED_DRIFT_FIELDS = frozenset({
+        "args",
+        "env_keys",
+        "interval",
+        "label",
+        "port",
+        "program",
+        "since",
+        "sources",
+        "timezone",
+        "until",
+    })
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-service-drift-")
+        self.root = Path(self._tmp.name)
+        self.fake_home = self.root / "canary_home_alice"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self._cmd_patch = mock.patch(
+            "tokens_cli.service.run_service_command",
+            side_effect=AssertionError("drift/status checks must never invoke launchctl/systemctl"),
+        )
+        self._cmd_patch.start()
+
+    def tearDown(self):
+        self._cmd_patch.stop()
+        self._tmp.cleanup()
+
+    def _write_bytes(self, path, data):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+    def _write_text(self, path, text):
+        return self._write_bytes(path, text.encode("utf-8"))
+
+    def _assert_redacted_result(self, result, forbidden=()):
+        self.assertEqual(
+            {"exists", "managed", "valid", "in_sync", "drifted_fields"},
+            set(result.keys()),
+        )
+        self.assertIsInstance(result["exists"], bool)
+        self.assertIsInstance(result["managed"], bool)
+        self.assertIsInstance(result["valid"], bool)
+        self.assertIsInstance(result["in_sync"], bool)
+        self.assertIsInstance(result["drifted_fields"], list)
+        self.assertEqual(sorted(set(result["drifted_fields"])), result["drifted_fields"])
+        for field in result["drifted_fields"]:
+            self.assertIn(field, self._ALLOWED_DRIFT_FIELDS)
+        serialized = json.dumps(result, allow_nan=False)
+        for token in (str(self.fake_home), "canary_home_alice", *forbidden):
+            if token:
+                self.assertNotIn(token, serialized)
+
+    def test_macos_in_sync_for_macos_and_darwin_aliases(self):
+        from tokens_cli import service
+
+        serve_args = service.build_serve_args(
+            port=9123,
+            interval=120,
+            sources=["codex", "claude"],
+            since="2026-11-01",
+            until="2026-12-01",
+            timezone="Asia/Shanghai",
+            anonymize=True,
+            no_cache=True,
+        )
+        env = {"TOKENS_THEME": "dark", "MY_API_KEY": "sk-canary-secret-123"}
+        plist_path = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        content = service.render_macos_plist(
+            label="io.github.tokens.serve",
+            serve_args=serve_args,
+            env=env,
+            python_executable="/opt/venv/bin/python3",
+            home=self.fake_home,
+        )
+        self._write_text(plist_path, content)
+
+        for plat in ("macos", "darwin"):
+            with self.subTest(platform=plat):
+                result = service.inspect_service_drift(
+                    plist_path,
+                    platform=plat,
+                    serve_args=serve_args,
+                    env=env,
+                    python_executable="/opt/venv/bin/python3",
+                    label="io.github.tokens.serve",
+                )
+                self._assert_redacted_result(result, forbidden=("MY_API_KEY", "sk-canary-secret-123", "/opt/venv"))
+                self.assertEqual(
+                    {
+                        "exists": True,
+                        "managed": True,
+                        "valid": True,
+                        "in_sync": True,
+                        "drifted_fields": [],
+                    },
+                    result,
+                )
+
+    def test_macos_detects_each_drifted_field_without_leaking_values(self):
+        from tokens_cli import service
+
+        expected_args = service.build_serve_args(
+            port=8765,
+            interval=300,
+            sources=["claude", "codex"],
+            since="2026-11-01",
+            until="2026-11-30",
+            timezone="UTC",
+        )
+        actual_args = [
+            "--port", "9999",
+            "--interval", "60",
+            "--source", "gemini",
+            "--since", "2026-10-01",
+            "--until", "2026-12-31",
+            "--timezone", "America/New_York",
+            "--anonymize",
+        ]
+        plist_path = self.fake_home / "Library" / "LaunchAgents" / "io.github.tokens.serve.plist"
+        secret_exe = f"{self.fake_home}/private_venv/bin/python3"
+        content = service.render_macos_plist(
+            label="io.github.tokens.other",
+            serve_args=actual_args,
+            env={"SECRET_PASSWORD": "hunter2_value"},
+            python_executable=secret_exe,
+            home=self.fake_home,
+        )
+        self._write_text(plist_path, content)
+
+        result = service.inspect_service_drift(
+            plist_path,
+            platform="macos",
+            serve_args=expected_args,
+            env={"EXPECTED_KEY": "expected_val"},
+            python_executable="/opt/clean/bin/python3",
+            label="io.github.tokens.serve",
+        )
+        self._assert_redacted_result(
+            result,
+            forbidden=(
+                secret_exe,
+                "private_venv",
+                "SECRET_PASSWORD",
+                "hunter2_value",
+                "EXPECTED_KEY",
+                "expected_val",
+                "io.github.tokens.other",
+                "9999",
+                "America/New_York",
+            ),
+        )
+        self.assertTrue(result["exists"])
+        self.assertTrue(result["managed"])
+        self.assertTrue(result["valid"])
+        self.assertFalse(result["in_sync"])
+        self.assertEqual(
+            [
+                "args",
+                "env_keys",
+                "interval",
+                "label",
+                "port",
+                "program",
+                "since",
+                "sources",
+                "timezone",
+                "until",
+            ],
+            result["drifted_fields"],
+        )
+
+    def test_macos_env_value_change_and_arg_normalization(self):
+        from tokens_cli import service
+
+        plist_path = self.fake_home / "Library" / "LaunchAgents" / "norm.plist"
+        content = service.render_macos_plist(
+            label="io.github.tokens.serve",
+            serve_args=["--port=8765", "--interval", "60.0", "--source", "codex", "--source", "claude"],
+            env={"API_TOKEN": "old_secret_tok"},
+            python_executable="/usr/bin/python3",
+            home=self.fake_home,
+        )
+        self._write_text(plist_path, content)
+
+        ok_result = service.inspect_service_drift(
+            plist_path,
+            platform="macos",
+            serve_args=["--port", "8765", "--interval", "60", "--source", "claude", "--source", "codex"],
+            env={"API_TOKEN": "old_secret_tok"},
+            python_executable="/usr/bin/python3",
+        )
+        self._assert_redacted_result(ok_result, forbidden=("API_TOKEN", "old_secret_tok"))
+        self.assertTrue(ok_result["in_sync"])
+        self.assertEqual([], ok_result["drifted_fields"])
+
+        drift_result = service.inspect_service_drift(
+            plist_path,
+            platform="macos",
+            serve_args=["--port", "8765", "--interval", "60", "--source", "claude", "--source", "codex"],
+            env={"API_TOKEN": "new_secret_tok"},
+            python_executable="/usr/bin/python3",
+        )
+        self._assert_redacted_result(drift_result, forbidden=("API_TOKEN", "old_secret_tok", "new_secret_tok"))
+        self.assertFalse(drift_result["in_sync"])
+        self.assertEqual(["env_keys"], drift_result["drifted_fields"])
+
+    def test_linux_systemd_roundtrip_special_chars_and_drift(self):
+        from tokens_cli import service
+
+        unit_path = self.fake_home / ".config" / "systemd" / "user" / "tokens-serve.service"
+        serve_args = service.build_serve_args(
+            port=8777,
+            interval=45,
+            sources=["claude", "opencode"],
+            since="2026-10-10",
+            timezone="Europe/Berlin",
+            no_cache=True,
+        )
+        env = {
+            "API_URL": "https://example.test/q?a=1%20b",
+            "GREETING": 'hello "world" \\ path',
+        }
+        content = service.render_linux_unit(
+            serve_args=serve_args,
+            env=env,
+            python_executable="/opt/my venv/bin/python3",
+        )
+        self._write_text(unit_path, content)
+
+        in_sync = service.inspect_service_drift(
+            unit_path,
+            platform="linux",
+            serve_args=serve_args,
+            env=env,
+            python_executable="/opt/my venv/bin/python3",
+        )
+        self._assert_redacted_result(in_sync, forbidden=("API_URL", "GREETING", "example.test", "my venv"))
+        self.assertEqual(
+            {
+                "exists": True,
+                "managed": True,
+                "valid": True,
+                "in_sync": True,
+                "drifted_fields": [],
+            },
+            in_sync,
+        )
+
+        drifted = service.inspect_service_drift(
+            unit_path,
+            platform="linux",
+            serve_args=service.build_serve_args(
+                port=8765,
+                interval=45,
+                sources=["claude", "opencode"],
+                since="2026-10-10",
+                timezone="UTC",
+            ),
+            env={"API_URL": "https://other.test"},
+            python_executable="/opt/my venv/bin/python3",
+        )
+        self._assert_redacted_result(drifted, forbidden=("API_URL", "GREETING", "other.test", "8777"))
+        self.assertFalse(drifted["in_sync"])
+        self.assertEqual(["args", "env_keys", "port", "timezone"], drifted["drifted_fields"])
+
+    def test_unmanaged_non_tokens_program_and_missing_cases(self):
+        import plistlib
+        from tokens_cli import service
+
+        res_none = service.inspect_service_drift(None, platform="macos")
+        self._assert_redacted_result(res_none)
+        self.assertFalse(res_none["exists"])
+
+        missing = self.fake_home / "Library" / "LaunchAgents" / "missing.plist"
+        res_missing = service.inspect_service_drift(missing, platform="macos")
+        self._assert_redacted_result(res_missing)
+        self.assertEqual(
+            {"exists": False, "managed": False, "valid": False, "in_sync": False, "drifted_fields": []},
+            res_missing,
+        )
+
+        unmanaged_plist = self.fake_home / "Library" / "LaunchAgents" / "custom.plist"
+        payload = {
+            "Label": "com.example.custom",
+            "ProgramArguments": ["/usr/bin/python3", "-m", "other_app"],
+        }
+        self._write_bytes(unmanaged_plist, plistlib.dumps(payload))
+        res_unmanaged = service.inspect_service_drift(
+            unmanaged_plist,
+            platform="macos",
+            python_executable="/usr/bin/python3",
+        )
+        self._assert_redacted_result(res_unmanaged, forbidden=("other_app", "com.example.custom"))
+        self.assertEqual(
+            {
+                "exists": True,
+                "managed": False,
+                "valid": True,
+                "in_sync": False,
+                "drifted_fields": ["program"],
+            },
+            res_unmanaged,
+        )
+
+        unmanaged_unit = self.fake_home / ".config" / "systemd" / "user" / "custom.service"
+        self._write_text(
+            unmanaged_unit,
+            "[Service]\nExecStart=/usr/bin/python3 -m tokens_cli serve --port 8765\n",
+        )
+        res_unit = service.inspect_service_drift(
+            unmanaged_unit,
+            platform="linux",
+            serve_args=["--port", "8765"],
+            python_executable="/usr/bin/python3",
+        )
+        self._assert_redacted_result(res_unit)
+        self.assertTrue(res_unit["exists"])
+        self.assertFalse(res_unit["managed"])
+        self.assertTrue(res_unit["valid"])
+        self.assertFalse(res_unit["in_sync"])
+        self.assertEqual([], res_unit["drifted_fields"])
+
+    def test_corrupt_symlink_directory_oversized_and_unsupported_degrade_safely(self):
+        import plistlib
+        from tokens_cli import service
+
+        bad_plists = [
+            service.PLIST_MARKER_LINE.encode("utf-8") + b"\n<plist><broken",
+            plistlib.dumps(["not-a-dict"]),
+            plistlib.dumps({"Label": "io.github.tokens.serve"}),
+            plistlib.dumps({"Label": "", "ProgramArguments": ["/bin/python3"]}),
+            plistlib.dumps({"Label": "x", "ProgramArguments": ["/bin/python3"], "EnvironmentVariables": ["bad"]}),
+            plistlib.dumps({"Label": "x", "ProgramArguments": ["/bin/python3"], "RunAtLoad": "yes"}),
+        ]
+        for idx, raw in enumerate(bad_plists):
+            with self.subTest(bad_plist=idx):
+                path = self.fake_home / f"bad_{idx}.plist"
+                self._write_bytes(path, raw)
+                res = service.inspect_service_drift(path, platform="macos")
+                self._assert_redacted_result(res)
+                self.assertTrue(res["exists"])
+                self.assertFalse(res["valid"])
+                self.assertFalse(res["in_sync"])
+                self.assertEqual([], res["drifted_fields"])
+
+        bad_units = [
+            b"\xff\xfe\x00invalid-utf8",
+            b"[Service]\nExecStart=/bin/py\x00\n",
+            b"ExecStart=/bin/python3\n",
+            b"[Unit]\nDescription=only unit\n",
+            b"[Service]\nExecStart=\"/unterminated\n",
+            b"[Service]\nExecStart=/bin/python3\nEnvironment=NO_EQUALS\n",
+            b"[Service]\nExecStart=/bin/python3\nEnvironment=\"unterminated\n",
+            (service.SYSTEMD_MARKER_LINE + "\n[Service]\nNoEqualsHere\n").encode("utf-8"),
+        ]
+        for idx, raw in enumerate(bad_units):
+            with self.subTest(bad_unit=idx):
+                path = self.fake_home / f"bad_{idx}.service"
+                self._write_bytes(path, raw)
+                res = service.inspect_service_drift(path, platform="linux")
+                self._assert_redacted_result(res)
+                self.assertTrue(res["exists"])
+                self.assertFalse(res["valid"])
+                self.assertFalse(res["in_sync"])
+                self.assertEqual([], res["drifted_fields"])
+
+        dir_path = self.fake_home / "is_a_dir.plist"
+        dir_path.mkdir()
+        res_dir = service.inspect_service_drift(dir_path, platform="macos")
+        self._assert_redacted_result(res_dir)
+        self.assertEqual(
+            {"exists": True, "managed": False, "valid": False, "in_sync": False, "drifted_fields": []},
+            res_dir,
+        )
+
+        big_path = self.fake_home / "big.plist"
+        self._write_bytes(big_path, b"x" * (service.MAX_SERVICE_FILE_BYTES + 10))
+        res_big = service.inspect_service_drift(big_path, platform="macos")
+        self._assert_redacted_result(res_big)
+        self.assertEqual(
+            {"exists": True, "managed": False, "valid": False, "in_sync": False, "drifted_fields": []},
+            res_big,
+        )
+
+        good_path = self.fake_home / "win.service"
+        self._write_text(good_path, "dummy")
+        res_win = service.inspect_service_drift(good_path, platform="win32")
+        self._assert_redacted_result(res_win)
+        self.assertEqual(
+            {"exists": True, "managed": False, "valid": False, "in_sync": False, "drifted_fields": []},
+            res_win,
+        )
+
+        outside = self.root / "outside_secret.plist"
+        self._write_text(
+            outside,
+            service.render_macos_plist(
+                label="io.github.tokens.serve",
+                serve_args=["--port", "8765"],
+                env={"SECRET": "CANARY_SYMLINK_VALUE"},
+                python_executable="/usr/bin/python3",
+                home=self.root,
+            ),
+        )
+        sym_live = self.fake_home / "sym_live.plist"
+        sym_dangling = self.fake_home / "sym_dangling.plist"
+        try:
+            sym_live.symlink_to(outside)
+            sym_dangling.symlink_to(self.root / "does_not_exist.plist")
+        except OSError:
+            self.skipTest("symlinks not supported in this environment")
+        for sym in (sym_live, sym_dangling):
+            res_sym = service.inspect_service_drift(sym, platform="macos")
+            self._assert_redacted_result(res_sym, forbidden=("CANARY_SYMLINK_VALUE", "outside_secret"))
+            self.assertEqual(
+                {"exists": True, "managed": False, "valid": False, "in_sync": False, "drifted_fields": []},
+                res_sym,
+            )
+
+    def test_linux_environment_reset_and_override(self):
+        from tokens_cli import service
+
+        unit_path = self.fake_home / "reset.service"
+        text = "\n".join([
+            service.SYSTEMD_MARKER_LINE,
+            "[Unit]",
+            "Description=test",
+            "[Service]",
+            "ExecStart=/usr/bin/python3 -m tokens_cli serve --port 8765",
+            'Environment="OLD=1"',
+            "Environment=",
+            'Environment="NEW=2"',
+            'Environment="NEW=3"',
+            "",
+        ])
+        self._write_text(unit_path, text)
+        res = service.inspect_service_drift(
+            unit_path,
+            platform="linux",
+            serve_args=["--port", "8765"],
+            env={"NEW": "3"},
+            python_executable="/usr/bin/python3",
+        )
+        self._assert_redacted_result(res, forbidden=("OLD", "NEW"))
+        self.assertTrue(res["in_sync"])
+
+    def test_service_status_reports_managed_file_valid_and_log_bytes_safely(self):
+        import plistlib
+        from tokens_cli import service
+
+        plist_path = service.service_file_path("macos", service.DEFAULT_MACOS_LABEL, home=self.fake_home)
+        log_path = service.macos_log_path(home=self.fake_home)
+
+        def run_status(platform="darwin", home=None):
+            out = io.StringIO()
+            with mock.patch.object(service, "fetch_status", return_value=(None, "unreachable")):
+                rc = service.service_status(
+                    platform=platform,
+                    home=self.fake_home if home is None else home,
+                    as_json=True,
+                    stream=out,
+                )
+            self.assertEqual(0, rc)
+            raw = out.getvalue()
+            self.assertNotIn("canary_home_alice", raw)
+            parsed = json.loads(raw)
+            json.dumps(parsed, allow_nan=False)
+            return parsed
+
+        data = run_status("darwin")
+        self.assertIsNone(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+        self._write_text(
+            plist_path,
+            service.render_macos_plist(
+                serve_args=["--port", "8765"],
+                python_executable="/usr/bin/python3",
+                home=self.fake_home,
+            ),
+        )
+        self._write_bytes(log_path, b"")
+        data = run_status("darwin")
+        self.assertTrue(data["managed"])
+        self.assertTrue(data["managed_file_valid"])
+        self.assertEqual(0, data["log_bytes"])
+
+        log_bytes_data = b"line one\nline two\n"
+        self._write_bytes(log_path, log_bytes_data)
+        data = run_status("darwin")
+        self.assertEqual(len(log_bytes_data), data["log_bytes"])
+
+        self._write_text(plist_path, f"{service.PLIST_MARKER_LINE}\n<broken xml")
+        data = run_status("darwin")
+        self.assertTrue(data["managed"])
+        self.assertFalse(data["managed_file_valid"])
+
+        self._write_bytes(
+            plist_path,
+            plistlib.dumps({"Label": "custom.app", "ProgramArguments": ["/bin/echo"]}),
+        )
+        data = run_status("darwin")
+        self.assertFalse(data["managed"])
+        self.assertIsNone(data["managed_file_valid"])
+
+        outside_plist = self.root / "outside_managed.plist"
+        self._write_text(
+            outside_plist,
+            service.render_macos_plist(
+                serve_args=["--port", "8765"],
+                python_executable="/usr/bin/python3",
+                home=self.root,
+            ),
+        )
+        outside_log = self.root / "outside.log"
+        self._write_bytes(outside_log, b"secret log bytes")
+        plist_path.unlink()
+        log_path.unlink()
+        try:
+            plist_path.symlink_to(outside_plist)
+            log_path.symlink_to(outside_log)
+        except OSError:
+            self.skipTest("symlinks not supported in this environment")
+        data = run_status("darwin")
+        self.assertTrue(data["file_exists"])
+        self.assertFalse(data["managed"])
+        self.assertFalse(data["installed"])
+        self.assertFalse(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+        sym_home = self.root / "parent_sym_home"
+        outside_agents = self.root / "outside_agents"
+        outside_logs = self.root / "outside_logs"
+        outside_agents.mkdir()
+        outside_logs.mkdir()
+        self._write_text(
+            outside_agents / f"{service.DEFAULT_MACOS_LABEL}.plist",
+            service.render_macos_plist(
+                serve_args=["--port", "8765"],
+                python_executable="/usr/bin/python3",
+                home=sym_home,
+            ),
+        )
+        self._write_bytes(outside_logs / "tokens-serve.log", b"123456")
+        (sym_home / "Library").mkdir(parents=True)
+        (sym_home / "Library" / "LaunchAgents").symlink_to(outside_agents)
+        (sym_home / "Library" / "Logs").symlink_to(outside_logs)
+        data = run_status("darwin", home=sym_home)
+        self.assertFalse(data["file_exists"])
+        self.assertFalse(data["managed"])
+        self.assertFalse(data["installed"])
+        self.assertFalse(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+        linux_unit = service.service_file_path("linux", service.DEFAULT_LINUX_UNIT, home=self.fake_home)
+        self._write_text(
+            linux_unit,
+            service.render_linux_unit(serve_args=["--port", "8765"], python_executable="/usr/bin/python3"),
+        )
+        data = run_status("linux")
+        self.assertTrue(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+        self._write_text(linux_unit, f"{service.SYSTEMD_MARKER_LINE}\n[Service]\nExecStart=\"/bad\n")
+        data = run_status("linux")
+        self.assertTrue(data["managed"])
+        self.assertFalse(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+        data = run_status("win32")
+        self.assertIsNone(data["managed_file_valid"])
+        self.assertIsNone(data["log_bytes"])
+
+    def test_status_cli_options_unchanged(self):
+        import re
+        from tokens_cli import service
+
+        parser = service.build_parser("en")
+        out = io.StringIO()
+        with mock.patch.object(service.sys, "stdout", out):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["status", "--help"])
+        self.assertEqual(0, ctx.exception.code)
+        flags = set(re.findall(r"(?<![A-Za-z0-9-])--[a-z][a-z0-9-]*", out.getvalue()))
+        self.assertEqual({"--label", "--port", "--json", "--tail-logs", "--lang", "--help"}, flags)
+
+
 if __name__ == "__main__":
     unittest.main()

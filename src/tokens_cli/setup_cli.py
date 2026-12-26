@@ -53,7 +53,13 @@ STATUS_STATE_NOT_DETECTED = "not_detected"
 STATUS_CATEGORY_STATUSBAR = "statusbar"
 STATUS_CATEGORY_MCP = "mcp"
 _STATUS_FORBIDDEN_FLAGS = ("--dry-run", "--uninstall", "--force", "--print", "--command")
-_STATUS_ONLY_FLAGS = ("--fix-hints", "--strict", "--export-script", "--include-available")
+_STATUS_ONLY_FLAGS = (
+    "--fix-hints",
+    "--strict",
+    "--export-script",
+    "--export-uninstall",
+    "--include-available",
+)
 EXPORT_SHELL_BASH = "bash"
 EXPORT_SHELL_POWERSHELL = "powershell"
 EXPORT_SCRIPT_SHELLS = (EXPORT_SHELL_BASH, EXPORT_SHELL_POWERSHELL)
@@ -327,6 +333,20 @@ _SETUP_TEXT = {
         "export_empty": "No matching integrations to migrate.",
         "export_conflicts_heading": "Skipped conflicts (inspect manually first; never auto-overwritten):",
         "export_conflict_item": "conflict: tokens setup {target} --dry-run",
+        "status_export_uninstall_mutex": (
+            "error: --export-uninstall cannot be used with {flag}"
+        ),
+        "status_export_uninstall_invalid_shell": (
+            "error: unsupported shell for --export-uninstall: {shell} (expected bash or powershell)"
+        ),
+        "export_uninstall_header_title": "Safe tokens rollback uninstall script (read-only export)",
+        "export_uninstall_header_scope": "Scope: currently installed tokens-managed integrations only",
+        "export_uninstall_header_safety": "Safety: contains only target names; no local paths, secrets, force flags, or external config removals.",
+        "export_uninstall_header_usage_bash": "Review before running: bash uninstall-tokens.sh",
+        "export_uninstall_header_usage_pwsh": "Review before running: pwsh -File uninstall-tokens.ps1",
+        "export_uninstall_empty": "No installed tokens-managed integrations to uninstall.",
+        "export_uninstall_conflicts_heading": "Skipped conflicts (externally managed; never touched automatically):",
+        "export_uninstall_conflict_item": "conflict: {target} (inspect manually before making changes)",
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -526,6 +546,20 @@ _SETUP_TEXT = {
         "export_empty": "没有需要迁移的匹配集成项。",
         "export_conflicts_heading": "已跳过的冲突项（请先手动核查，绝不自动覆盖）：",
         "export_conflict_item": "冲突：tokens setup {target} --dry-run",
+        "status_export_uninstall_mutex": (
+            "参数错误：--export-uninstall 不能与 {flag} 同时使用"
+        ),
+        "status_export_uninstall_invalid_shell": (
+            "参数错误：--export-uninstall 不支持的 Shell：{shell}（仅支持 bash 或 powershell）"
+        ),
+        "export_uninstall_header_title": "安全的 tokens 回滚卸载脚本（只读导出）",
+        "export_uninstall_header_scope": "范围：仅包含当前已安装且由 tokens 管理的集成",
+        "export_uninstall_header_safety": "安全性：仅含集成目标名，不包含本机路径、密钥、强制参数或外部配置删除。",
+        "export_uninstall_header_usage_bash": "运行前请先审阅：bash uninstall-tokens.sh",
+        "export_uninstall_header_usage_pwsh": "运行前请先审阅：pwsh -File uninstall-tokens.ps1",
+        "export_uninstall_empty": "没有可卸载的已安装 tokens 管理集成项。",
+        "export_uninstall_conflicts_heading": "已跳过的冲突项（由外部管理，绝不自动触碰）：",
+        "export_uninstall_conflict_item": "冲突：{target}（请先手动核查后再调整）",
     },
 }
 
@@ -540,14 +574,16 @@ _SETUP_HELP = {
             "secrets, or unrelated config entries, and classifies each target as "
             "configured, available, conflict, or not_detected. Optionally filter "
             "with --category statusbar|mcp, print copyable next steps with "
-            "--fix-hints, gate on conflicts with --strict (exit 1), or export a "
+            "--fix-hints, gate on conflicts with --strict (exit 1), export a "
             "portable dotfiles bootstrap script with --export-script [bash|powershell] "
-            "(optionally with --include-available)."
+            "(optionally with --include-available), or export a safe rollback uninstall "
+            "script for installed targets with --export-uninstall [bash|powershell]."
         ),
         "status_category": "filter integrations by category (statusbar or mcp)",
         "status_fix_hints": "show copyable setup/dry-run commands for available and conflict targets",
         "status_strict": "exit with status 1 if any detected target has a conflict",
         "status_export_script": "export a portable bootstrap script (bash or powershell; default: bash)",
+        "status_export_uninstall": "export a safe rollback uninstall script for installed targets (bash or powershell; default: bash)",
         "status_include_available": "include available integrations when used with --export-script",
         "claude_help": "configure Claude Code statusLine to run `tokens line --stdin-session`",
         "claude_desc": (
@@ -717,6 +753,8 @@ _SETUP_HELP = {
             "  tokens setup status --strict\n"
             "  tokens setup status --export-script\n"
             "  tokens setup status --export-script powershell --include-available\n"
+            "  tokens setup status --export-uninstall\n"
+            "  tokens setup status --export-uninstall powershell\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -841,12 +879,14 @@ _SETUP_HELP = {
             "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
             "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选、"
             "--fix-hints 输出可复制修复建议、--strict 冲突门禁（有冲突时退出码 1），"
-            "以及 --export-script [bash|powershell] 导出可移植的 dotfiles 引导脚本（可联动 --include-available）。"
+            "--export-script [bash|powershell] 导出可移植的 dotfiles 引导脚本（可联动 --include-available），"
+            "或 --export-uninstall [bash|powershell] 导出已安装目标的安全回滚卸载脚本。"
         ),
         "status_category": "按分类筛选集成（statusbar 或 mcp）",
         "status_fix_hints": "输出可复制的配置或演练命令建议（仅针对可配置与冲突项）",
         "status_strict": "若筛选范围内存在任意冲突项则返回退出码 1",
         "status_export_script": "导出可移植的一键引导脚本（bash 或 powershell；默认：bash）",
+        "status_export_uninstall": "导出已安装目标的安全回滚卸载脚本（bash 或 powershell；默认：bash）",
         "status_include_available": "与 --export-script 联动时同时包含可配置的集成",
         "claude_help": "配置 Claude Code statusLine 以运行 `tokens line --stdin-session`",
         "claude_desc": (
@@ -995,6 +1035,8 @@ _SETUP_HELP = {
             "  tokens setup status --strict\n"
             "  tokens setup status --export-script\n"
             "  tokens setup status --export-script powershell --include-available\n"
+            "  tokens setup status --export-uninstall\n"
+            "  tokens setup status --export-uninstall powershell\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
         ),
@@ -4823,6 +4865,62 @@ def format_setup_export_script(
     return "\n".join(lines) + "\n"
 
 
+def format_setup_export_uninstall_script(
+    report,
+    *,
+    shell=EXPORT_SHELL_BASH,
+    lang="en",
+):
+    """Render a safe, read-only rollback uninstall script with zero local paths or secrets."""
+    if shell not in EXPORT_SCRIPT_SHELLS:
+        raise ValueError(f"unsupported export shell: {shell!r}")
+    selected = []
+    conflicts = []
+    for item in report.get("targets", ()):
+        target = item.get("target")
+        if target not in _EXPORT_SAFE_TARGETS:
+            continue
+        state = item.get("state")
+        if state == STATUS_STATE_CONFIGURED:
+            selected.append(target)
+        elif state == STATUS_STATE_CONFLICT:
+            conflicts.append(target)
+
+    if shell == EXPORT_SHELL_BASH:
+        lines = [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            f"# {_text(lang, 'export_uninstall_header_title')}",
+            f"# {_text(lang, 'export_uninstall_header_scope')}",
+            f"# {_text(lang, 'export_uninstall_header_safety')}",
+            f"# {_text(lang, 'export_uninstall_header_usage_bash')}",
+            "",
+        ]
+    else:
+        lines = [
+            '$ErrorActionPreference = "Stop"',
+            f"# {_text(lang, 'export_uninstall_header_title')}",
+            f"# {_text(lang, 'export_uninstall_header_scope')}",
+            f"# {_text(lang, 'export_uninstall_header_safety')}",
+            f"# {_text(lang, 'export_uninstall_header_usage_pwsh')}",
+            "",
+        ]
+
+    if selected:
+        for target in selected:
+            lines.append(f"tokens setup {target} --uninstall")
+    else:
+        lines.append(f"# {_text(lang, 'export_uninstall_empty')}")
+
+    if conflicts:
+        lines.append("")
+        lines.append(f"# {_text(lang, 'export_uninstall_conflicts_heading')}")
+        for target in conflicts:
+            lines.append(f"# {_text(lang, 'export_uninstall_conflict_item', target=target)}")
+
+    return "\n".join(lines) + "\n"
+
+
 def _emit_status(
     report,
     *,
@@ -5064,6 +5162,14 @@ def build_parser(lang="en"):
         default=None,
         metavar="SHELL",
         help=text("status_export_script"),
+    )
+    p_status.add_argument(
+        "--export-uninstall",
+        nargs="?",
+        const=EXPORT_SHELL_BASH,
+        default=None,
+        metavar="SHELL",
+        help=text("status_export_uninstall"),
     )
     p_status.add_argument(
         "--include-available",
@@ -5339,6 +5445,40 @@ def run_cli(argv, *, stream=None, err_stream=None):
         parser.error(str(exc))
 
     if args.target in (TARGET_STATUS, TARGET_LIST):
+        if args.export_uninstall is not None:
+            err = sys.stderr if err_stream is None else err_stream
+            if args.export_script is not None:
+                err.write(_text(resolved_lang, "status_export_uninstall_mutex", flag="--export-script") + "\n")
+                return 2
+            if args.include_available:
+                err.write(_text(resolved_lang, "status_export_uninstall_mutex", flag="--include-available") + "\n")
+                return 2
+            if args.json:
+                err.write(_text(resolved_lang, "status_export_uninstall_mutex", flag="--json") + "\n")
+                return 2
+            if args.strict:
+                err.write(_text(resolved_lang, "status_export_uninstall_mutex", flag="--strict") + "\n")
+                return 2
+            if args.export_uninstall not in EXPORT_SCRIPT_SHELLS:
+                err.write(
+                    _text(
+                        resolved_lang,
+                        "status_export_uninstall_invalid_shell",
+                        shell=_sanitize_single_line(args.export_uninstall),
+                    )
+                    + "\n"
+                )
+                return 2
+            report = inspect_setup_status(category=args.category, fix_hints=False)
+            out = sys.stdout if stream is None else stream
+            out.write(
+                format_setup_export_uninstall_script(
+                    report,
+                    shell=args.export_uninstall,
+                    lang=resolved_lang,
+                )
+            )
+            return 0
         if args.export_script is not None:
             err = sys.stderr if err_stream is None else err_stream
             if args.json:

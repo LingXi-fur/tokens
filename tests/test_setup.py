@@ -4155,6 +4155,400 @@ class SetupStatusTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
+    def test_status_export_uninstall_empty_and_syntax(self) -> None:
+        self.assertIsNotNone(_REAL_SHUTIL_WHICH("bash"), "real bash required for syntax check")
+
+        # Default omitted shell -> bash
+        rc_en, out_en, err_en = self._run_cli(["setup", "status", "--export-uninstall", "--lang", "en"])
+        self.assertEqual(0, rc_en, err_en)
+        self.assertEqual("", err_en)
+        self.assertTrue(out_en.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -euo pipefail", out_en)
+        self.assertIn("No installed tokens-managed integrations to uninstall.", out_en)
+        self.assertNotIn("\ntokens setup ", out_en)
+        self.assertNotIn("--force", out_en)
+        self._assert_bash_syntax_ok(out_en)
+
+        # list alias + ZH
+        rc_zh, out_zh, err_zh = self._run_cli(["setup", "list", "--export-uninstall", "--lang", "zh"])
+        self.assertEqual(0, rc_zh, err_zh)
+        self.assertTrue(out_zh.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("没有可卸载的已安装 tokens 管理集成项。", out_zh)
+        self.assertNotIn("\ntokens setup ", out_zh)
+        self._assert_bash_syntax_ok(out_zh)
+
+        # PowerShell empty
+        rc_ps, out_ps, err_ps = self._run_cli(
+            ["setup", "status", "--export-uninstall", "powershell", "--lang", "en"]
+        )
+        self.assertEqual(0, rc_ps, err_ps)
+        self.assertTrue(out_ps.startswith('$ErrorActionPreference = "Stop"\n'))
+        self.assertNotIn("#!/usr/bin/env bash", out_ps)
+        self.assertIn("No installed tokens-managed integrations to uninstall.", out_ps)
+        self.assertNotIn("\ntokens setup ", out_ps)
+        self.assertNotIn("--force", out_ps)
+
+        # Strict zero writes on empty fake_home
+        self.assertEqual([], list(self.fake_home.iterdir()))
+
+    def test_status_export_uninstall_installed_conflicts_available_and_category(self) -> None:
+        self.assertIsNotNone(_REAL_SHUTIL_WHICH("bash"), "real bash required for syntax check")
+
+        # Installed (configured): claude-statusline (statusbar), mcp-claude (mcp)
+        (self.fake_home / ".claude").mkdir(parents=True)
+        self.assertEqual(0, setup_cli.plan_claude_statusline()[0])
+        self.assertEqual(0, setup_cli.plan_mcp_claude()[0])
+
+        # Available (must NOT be emitted): tmux (statusbar), mcp-cursor (mcp)
+        (self.fake_home / ".config" / "tmux").mkdir(parents=True)
+        (self.fake_home / ".cursor").mkdir(parents=True)
+
+        # Conflict (safety comment ONLY; never touched): starship (statusbar), mcp-gemini (mcp)
+        (self.fake_home / ".config" / "starship.toml").write_text(
+            '[custom.tokens]\ncommand = "custom-uninstall-canary"\n',
+            encoding="utf-8",
+        )
+        (self.fake_home / ".gemini").mkdir(parents=True)
+        (self.fake_home / ".gemini" / "settings.json").write_text("{bad", encoding="utf-8")
+
+        # 1. Default bash export (EN).
+        rc, out, err = self._run_cli(["setup", "status", "--export-uninstall", "--lang", "en"])
+        self.assertEqual(0, rc, err)
+        self.assertEqual("", err)
+        self.assertTrue(out.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -euo pipefail", out)
+        exec_lines = [
+            ln for ln in out.splitlines()
+            if ln and not ln.startswith("#") and ln != "set -euo pipefail"
+        ]
+        self.assertEqual(
+            [
+                "tokens setup claude-statusline --uninstall",
+                "tokens setup mcp-claude --uninstall",
+            ],
+            exec_lines,
+        )
+        self.assertNotIn("tmux", out)
+        self.assertNotIn("mcp-cursor", out)
+        self.assertNotIn("mcp-roo", out)
+        self.assertNotIn("--force", out)
+        self.assertIn("# conflict: starship (inspect manually before making changes)", out)
+        self.assertIn("# conflict: mcp-gemini (inspect manually before making changes)", out)
+        self.assertNotIn("tokens setup starship --uninstall", out)
+        self.assertNotIn("tokens setup mcp-gemini --uninstall", out)
+        self.assertNotIn("custom-uninstall-canary", out)
+        self._assert_bash_syntax_ok(out)
+
+        # 2. list alias + PowerShell + ZH.
+        rc_ps, out_ps, err_ps = self._run_cli(
+            ["setup", "list", "--export-uninstall", "powershell", "--lang", "zh"]
+        )
+        self.assertEqual(0, rc_ps, err_ps)
+        self.assertTrue(out_ps.startswith('$ErrorActionPreference = "Stop"\n'))
+        exec_ps = [
+            ln for ln in out_ps.splitlines()
+            if ln and not ln.startswith("#") and ln != '$ErrorActionPreference = "Stop"'
+        ]
+        self.assertEqual(
+            [
+                "tokens setup claude-statusline --uninstall",
+                "tokens setup mcp-claude --uninstall",
+            ],
+            exec_ps,
+        )
+        self.assertIn("# 冲突：starship（请先手动核查后再调整）", out_ps)
+        self.assertIn("# 冲突：mcp-gemini（请先手动核查后再调整）", out_ps)
+        self.assertNotIn("tokens setup starship --uninstall", out_ps)
+        self.assertNotIn("tokens setup mcp-gemini --uninstall", out_ps)
+        self.assertNotIn("--force", out_ps)
+
+        # 3. --category linkage (mcp / statusbar).
+        rc_mcp, out_mcp, _ = self._run_cli(
+            ["setup", "status", "--export-uninstall=bash", "--category", "mcp"]
+        )
+        self.assertEqual(0, rc_mcp)
+        exec_mcp = [
+            ln for ln in out_mcp.splitlines()
+            if ln and not ln.startswith("#") and ln != "set -euo pipefail"
+        ]
+        self.assertEqual(["tokens setup mcp-claude --uninstall"], exec_mcp)
+        self.assertIn("mcp-gemini", out_mcp)
+        self.assertNotIn("claude-statusline", out_mcp)
+        self.assertNotIn("starship", out_mcp)
+        self._assert_bash_syntax_ok(out_mcp)
+
+        rc_bar, out_bar, _ = self._run_cli(
+            ["setup", "status", "--export-uninstall=powershell", "--category", "statusbar"]
+        )
+        self.assertEqual(0, rc_bar)
+        exec_bar = [
+            ln for ln in out_bar.splitlines()
+            if ln and not ln.startswith("#") and ln != '$ErrorActionPreference = "Stop"'
+        ]
+        self.assertEqual(["tokens setup claude-statusline --uninstall"], exec_bar)
+        self.assertIn("starship", out_bar)
+        self.assertNotIn("mcp-claude", out_bar)
+        self.assertNotIn("mcp-gemini", out_bar)
+
+    def test_status_export_uninstall_mutex_invalid_shell_and_target_guards(self) -> None:
+        # Mutual exclusion with --export-script, --include-available, --json, --strict.
+        for argv_tail, flag in (
+            (["--export-uninstall", "--export-script"], "--export-script"),
+            (["--export-script", "--export-uninstall=powershell"], "--export-script"),
+            (["--export-uninstall", "--include-available"], "--include-available"),
+            (["--include-available", "--export-uninstall=bash"], "--include-available"),
+            (["--export-uninstall", "--json"], "--json"),
+            (["--json", "--export-uninstall=powershell"], "--json"),
+            (["--export-uninstall", "bash", "--strict"], "--strict"),
+            (["--strict", "--export-uninstall"], "--strict"),
+        ):
+            for target in ("status", "list"):
+                with self.subTest(target=target, tail=argv_tail, lang="en"):
+                    rc, out, err = self._run_cli(["setup", target, *argv_tail, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("cannot be used", lines[0])
+                    self.assertIn(flag, lines[0])
+                with self.subTest(target=target, tail=argv_tail, lang="zh"):
+                    rc, out, err = self._run_cli(["setup", target, *argv_tail, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    lines = err.splitlines()
+                    self.assertEqual(1, len(lines), repr(err))
+                    self.assertIn("不能与", lines[0])
+                    self.assertIn(flag, lines[0])
+
+        # Invalid shell names (single-line EN/ZH exit 2, folding CR/LF/C1/Unicode line breaks).
+        for bad_shell in (
+            "zsh",
+            "fish",
+            "",
+            "bad\nshell",
+            "bad\rshell",
+            "bad\u0085shell",
+            "bad\u009bshell",
+            "bad\u2028shell",
+            "bad\u2029shell",
+        ):
+            with self.subTest(bad_shell=bad_shell, lang="en"):
+                rc, out, err = self._run_cli(
+                    ["setup", "status", f"--export-uninstall={bad_shell}", "--lang", "en"]
+                )
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn("unsupported shell", err)
+            with self.subTest(bad_shell=bad_shell, lang="zh"):
+                rc, out, err = self._run_cli(
+                    ["setup", "list", "--export-uninstall", bad_shell, "--lang", "zh"]
+                )
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn("不支持的 Shell", err)
+
+        # Mutation flags remain rejected alongside --export-uninstall.
+        for mut in (["--dry-run"], ["--uninstall"], ["--force"], ["--print"], ["--command", "x"]):
+            rc, out, err = self._run_cli(
+                ["setup", "status", "--export-uninstall", *mut, "--lang", "en"]
+            )
+            self.assertEqual(2, rc)
+            self.assertEqual("", out)
+            self.assertEqual(1, len(err.splitlines()), repr(err))
+            self.assertIn("cannot be used", err)
+
+        # Non-status/list targets reject --export-uninstall (EN/ZH exit 2).
+        for target in ("claude-statusline", "starship", "mcp-claude", "waybar"):
+            for flag_args in (
+                ["--export-uninstall"],
+                ["--export-uninstall=bash"],
+                ["--export-uninstall", "powershell"],
+            ):
+                with self.subTest(target=target, flags=flag_args, lang="en"):
+                    rc, out, err = self._run_cli(["setup", target, *flag_args, "--lang", "en"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    self.assertEqual(1, len(err.splitlines()), repr(err))
+                    self.assertIn("only supported", err)
+                with self.subTest(target=target, flags=flag_args, lang="zh"):
+                    rc, out, err = self._run_cli(["setup", target, *flag_args, "--lang", "zh"])
+                    self.assertEqual(2, rc)
+                    self.assertEqual("", out)
+                    self.assertEqual(1, len(err.splitlines()), repr(err))
+                    self.assertIn("仅支持", err)
+
+        # --command="--export-uninstall" value exemption preserved.
+        (self.fake_home / ".claude").mkdir(parents=True)
+        rc_ex, _, err_ex = self._run_cli(
+            ["setup", "claude-statusline", "--dry-run", "--command=--export-uninstall"]
+        )
+        self.assertNotIn("only supported", err_ex)
+        self.assertEqual(0, rc_ex, err_ex)
+
+        # --help takes precedence.
+        rc_h1, out_h1, err_h1 = self._run_cli(["setup", "status", "--help", "--export-uninstall", "bad"])
+        self.assertEqual(0, rc_h1, err_h1)
+        self.assertIn("--export-uninstall", out_h1)
+
+        rc_h2, out_h2, err_h2 = self._run_cli(
+            ["setup", "status", "--export-uninstall", "--help", "--lang", "zh"]
+        )
+        self.assertEqual(0, rc_h2, err_h2)
+        self.assertIn("--export-uninstall", out_h2)
+
+        rc_h3, out_h3, err_h3 = self._run_cli(
+            ["setup", "claude-statusline", "--help", "--export-uninstall"]
+        )
+        self.assertEqual(0, rc_h3, err_h3)
+        self.assertIn("statusLine", out_h3)
+
+    def test_status_export_uninstall_readonly_privacy_whitelist_and_cp1252(self) -> None:
+        self.assertIsNotNone(_REAL_SHUTIL_WHICH("bash"), "real bash required for syntax check")
+
+        canary_dir = Path(self._tmp.name) / "CANARY_UNINSTALL_DIR"
+        canary_dir.mkdir()
+        canary_secret = "sk-ant-UNINSTALL-CANARY-999"
+        canary_sibling = "internal_uninstall_sibling_mcp"
+        canary_cmd = "private-uninstall-cmd --tok UNISECRET"
+
+        claude_dir = canary_dir / "claude"
+        claude_dir.mkdir()
+        (claude_dir / "settings.json").write_text(
+            json.dumps({
+                "statusLine": {"type": "command", "command": canary_cmd},
+                "apiKey": canary_secret,
+            }),
+            encoding="utf-8",
+        )
+        cursor_cfg = canary_dir / "cursor.json"
+        cursor_cfg.write_text(
+            json.dumps({
+                "mcpServers": {
+                    canary_sibling: {"command": "node", "env": {"KEY": canary_secret}},
+                    "tokens": {"command": "tokens", "args": ["mcp"]},
+                }
+            }),
+            encoding="utf-8",
+        )
+        codex_dir = canary_dir / "codex"
+        codex_dir.mkdir()
+
+        def _snapshot(root: Path) -> list[tuple[str, int]]:
+            if not root.exists():
+                return []
+            return [
+                (str(p.relative_to(root)), p.stat().st_mtime_ns)
+                for p in sorted(root.rglob("*"))
+            ]
+
+        before_home = _snapshot(self.fake_home)
+        before_canary = _snapshot(canary_dir)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "TOKENS_CURSOR_MCP_CONFIG": str(cursor_cfg),
+                "CODEX_HOME": str(codex_dir),
+            },
+        ), mock.patch.object(config, "CLAUDE_PROJECTS", str(claude_dir / "projects")):
+            for shell in ("bash", "powershell"):
+                for lang in ("en", "zh"):
+                    rc, stdout, stderr = self._run_cli(
+                        [
+                            "setup", "status",
+                            "--export-uninstall", shell,
+                            "--lang", lang,
+                        ]
+                    )
+                    self.assertEqual(0, rc, stderr)
+                    self.assertEqual("", stderr)
+                    self.assertIn("tokens setup mcp-cursor --uninstall", stdout)
+                    self.assertNotIn("mcp-codex", stdout)
+                    self.assertNotIn("tokens setup claude-statusline --uninstall", stdout)
+                    self.assertNotIn("--force", stdout)
+                    for leak in (
+                        str(self.fake_home),
+                        str(canary_dir),
+                        "CANARY_UNINSTALL_DIR",
+                        canary_secret,
+                        canary_sibling,
+                        canary_cmd,
+                        "UNISECRET",
+                    ):
+                        self.assertNotIn(leak, stdout, f"leaked {leak!r} in {shell}/{lang}")
+                    if shell == "bash":
+                        self._assert_bash_syntax_ok(stdout)
+
+                # Strict cp1252 / pure ASCII check for EN output.
+                buf = io.BytesIO()
+                cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+                rc_cp = setup_cli.run_cli(
+                    [
+                        "setup", "status",
+                        "--export-uninstall", shell,
+                        "--lang", "en",
+                    ],
+                    stream=cp_stream,
+                )
+                cp_stream.flush()
+                text = buf.getvalue().decode("cp1252")
+                self.assertEqual(0, rc_cp)
+                self.assertTrue(text.isascii(), f"non-ASCII character in EN {shell} output")
+                self.assertIn("tokens setup mcp-cursor --uninstall", text)
+                self.assertIn("claude-statusline", text)
+                self.assertNotIn("tokens setup claude-statusline --uninstall", text)
+
+        self.assertEqual(before_home, _snapshot(self.fake_home))
+        self.assertEqual(before_canary, _snapshot(canary_dir))
+
+        # Whitelist guard: untrusted target names are silently dropped; available ignored.
+        injected = setup_cli.format_setup_export_uninstall_script(
+            {
+                "targets": [
+                    {"target": "mcp-claude", "state": "configured"},
+                    {"target": "mcp-cursor", "state": "available"},
+                    {"target": "bad; rm -rf /", "state": "configured"},
+                    {"target": "../evil", "state": "conflict"},
+                ]
+            },
+            shell="bash",
+            lang="en",
+        )
+        self.assertIn("tokens setup mcp-claude --uninstall", injected)
+        self.assertNotIn("mcp-cursor", injected)
+        self.assertNotIn("rm -rf", injected)
+        self.assertNotIn("../evil", injected)
+        self._assert_bash_syntax_ok(injected)
+
+        with self.assertRaises(ValueError):
+            setup_cli.format_setup_export_uninstall_script({"targets": []}, shell="zsh")
+
+        # Fresh subprocess: zero heavy imports.
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "try:\n"
+            "    cli.main(['setup', 'status', '--export-uninstall', 'bash'])\n"
+            "except SystemExit as e:\n"
+            "    assert e.code == 0\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
 
 class SetupMcpEcosystemTests(unittest.TestCase):
     _STD_TARGETS = (
