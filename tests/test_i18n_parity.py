@@ -1616,6 +1616,115 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;1&lt;/script&gt;", escaped)
         self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;", escaped)
 
+    def test_table_fold_details_zero_js_print_and_size_budget(self):
+        # Empty and <= 14 rows stay flat with no <details class="table-more">.
+        thead = '<thead><tr><th>Period</th><th class="num">Total</th></tr></thead>'
+        empty_html, empty_folded = report_html._details_table_html([], thead, "No data", 2)
+        self.assertFalse(empty_folded)
+        self.assertNotIn("table-more", empty_html)
+        self.assertIn("No data", empty_html)
+
+        fourteen_rows = [
+            (f"2026-06-{d:02d}", {
+                "total": 100_000 + d * 1_000,
+                "calls": 10 + d,
+                "cache_read": 30_000 + d * 500,
+                "by_model": [("claude-sonnet-4-5", 60_000 + d * 600), ("gpt-5-codex", 40_000 + d * 400)],
+                "by_source": [("claude", 60_000 + d * 600), ("codex", 40_000 + d * 400)],
+            })
+            for d in range(1, 15)
+        ]
+        _, flat_doc = self._render(
+            "day", fourteen_rows, "2026-06-14", "Today", ["claude", "codex"], lang="en",
+        )
+        self.assertNotIn('<details class="table-more">', flat_doc)
+        self.assertNotIn('class="card details-long"', flat_doc)
+        self.assertEqual(14, len(re.findall(r"<tr(?:\s+class=\"now\")?><td>\d{2}-\d{2}", flat_doc)))
+
+        # > 14 rows (25) keep recent 14 visible and fold earlier 11 into <details class="table-more">.
+        rows_25 = [
+            (f"2026-06-{d:02d}", {
+                "total": 100_000 + d * 2_000,
+                "calls": 10 + d,
+                "cache_read": 40_000 + d * 800,
+                "by_model": [("claude-sonnet-4-5", 60_000 + d * 1_200), ("gpt-5-codex", 40_000 + d * 800)],
+                "by_source": [("claude", 60_000 + d * 1_200), ("codex", 40_000 + d * 800)],
+            })
+            for d in range(1, 26)
+        ]
+        for lang, expected_summary in (
+            ("en", "Show 11 earlier periods"),
+            ("zh", "展开更早的 11 期"),
+        ):
+            with self.subTest(rows=25, lang=lang):
+                _, doc = self._render(
+                    "day", rows_25, "2026-06-25", "Today" if lang == "en" else "今天",
+                    ["claude", "codex"], lang=lang,
+                )
+                self.assertIn('class="card details-long"', doc)
+                main_part, folded_part = doc.split('<details class="table-more">', 1)
+                folded_body = folded_part.split("</details>", 1)[0]
+                self.assertIn(f"<summary>{expected_summary}</summary>", folded_body)
+                # Recent 14 rows (06-12 .. 06-25) stay directly visible; earlier 11 (06-01 .. 06-11) fold.
+                main_rows = re.findall(r"<tr(?:\s+class=\"now\")?><td>(\d{2}-\d{2})", main_part)
+                folded_rows = re.findall(r"<tr(?:\s+class=\"now\")?><td>(\d{2}-\d{2})", folded_body)
+                self.assertEqual([f"06-{d:02d}" for d in range(12, 26)], main_rows)
+                self.assertEqual([f"06-{d:02d}" for d in range(1, 12)], folded_rows)
+                self.assertEqual(25, len(main_rows) + len(folded_rows))
+                self.assertIn('<tr class="now"><td>06-25 ◀</td>', main_part)
+                # Zero duplicate id attributes.
+                ids = re.findall(r'\bid="([^"]+)"', doc)
+                self.assertEqual(len(ids), len(set(ids)), f"Duplicate HTML ids found: {ids}")
+                # Strict zero JS / inline handlers / external URLs.
+                self.assertNotIn("<script", doc.lower())
+                self.assertIsNone(re.search(r"\bon[a-z]+\s*=", doc.lower()))
+                self.assertIsNone(re.search(r"https?://", doc.lower()))
+                self.assertNotIn("xmlns", doc.lower())
+                # Print CSS polish (compatible with compact CSS without spaces).
+                self.assertRegex(doc, r"@page\s*\{\s*margin:\s*14mm\s*\}")
+                print_block = doc.split("@media print{", 1)[1].split("</style>", 1)[0]
+                self.assertRegex(print_block, r"break-inside:\s*avoid")
+                self.assertRegex(print_block, r"backdrop-filter:\s*none")
+                self.assertRegex(print_block, r"display:\s*table-header-group")
+                self.assertIn(".theme-toggle-input,.theme-pill,.page-bg{display:none!important}", print_block)
+                self.assertIn(".chart,.pie{break-inside:avoid;page-break-inside:avoid}", print_block)
+                self.assertIn(".card.details-long{break-inside:auto;page-break-inside:auto}", print_block)
+                self.assertIn(".table-more summary", print_block)
+                self.assertIn(".table-more::details-content{content-visibility:visible!important;display:block!important}", print_block)
+                self.assertIn(".table-more summary{display:none}", print_block)
+                self.assertIn(".table-more summary", doc.split("@supports", 1)[1].split("}", 1)[0])
+
+        # XSS escaping on folded summary label template.
+        xss_rows = [f"<tr><td>d-{i}</td><td class=\"num\">{i}</td></tr>" for i in range(16)]
+        xss_html, xss_folded = report_html._details_table_html(
+            xss_rows, thead, "No data", 2, more_label='<script>{n}</script>" onmouseover="x',
+        )
+        self.assertTrue(xss_folded)
+        self.assertNotIn("<script>", xss_html.lower())
+        self.assertNotIn('onmouseover="x', xss_html.lower())
+        self.assertIn("&lt;script&gt;2&lt;/script&gt;&quot; onmouseover=&quot;x", xss_html)
+
+        # 30-day typical synthetic report size budget guardrail (< 40,000 UTF-8 bytes).
+        rows_30 = [
+            (f"2026-06-{d:02d}", {
+                "total": 100_000 + d * 5_000,
+                "calls": 10 + d,
+                "cache_read": 40_000 + d * 1_000,
+                "by_model": [("claude-sonnet-4-5", 60_000 + d * 3_000), ("gpt-5-codex", 40_000 + d * 2_000)],
+                "by_source": [("claude", 60_000 + d * 3_000), ("codex", 40_000 + d * 2_000)],
+            })
+            for d in range(1, 31)
+        ]
+        for lang in ("en", "zh"):
+            with self.subTest(budget="30d", lang=lang):
+                _, doc_30 = self._render(
+                    "day", rows_30, "2026-06-30", "Today" if lang == "en" else "今天",
+                    ["claude", "codex"], lang=lang,
+                )
+                size_bytes = len(doc_30.encode("utf-8"))
+                self.assertLess(size_bytes, 40_000, f"30-day {lang} report too large: {size_bytes} bytes")
+                self.assertIn("<summary>" + ("Show 16 earlier periods" if lang == "en" else "展开更早的 16 期") + "</summary>", doc_30)
+
     def test_compact_css_and_html_preserve_semantics(self):
         raw_css = (
             "/* comment to strip */\n"
