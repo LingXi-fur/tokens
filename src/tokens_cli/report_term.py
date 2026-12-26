@@ -27,7 +27,7 @@ SPARK_ASCII_MISSING = "."
 SPARK_MAX_PERIODS = 14
 SPARK_MIN_PERIODS = 3
 SHARE_BAR_WIDTH = 8
-_UNICODE_GLYPHS = "■█░▁▂▃▄▅▆▇◀↑↓·─"
+_UNICODE_GLYPHS = "■█░▁▂▃▄▅▆▇◀↑↓→★·─"
 
 TEXT = {
     "zh": {
@@ -59,6 +59,7 @@ TEXT = {
             "month": "较上月",
         },
         "vs_prev_fallback": "较上期",
+        "vs_prior": "较上期：{arrow} {delta}",
         "units": (("亿", 1_0000_0000), ("万", 1_0000)),
     },
     "en": {
@@ -90,6 +91,7 @@ TEXT = {
             "month": "vs last month",
         },
         "vs_prev_fallback": "vs prev",
+        "vs_prior": "vs prior: {arrow} {delta}",
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
 }
@@ -260,6 +262,87 @@ def _extract_total(summary):
     return None if _is_missing(val) else val
 
 
+def _extract_int_total(summary):
+    """Return a non-negative non-bool integer total, or None if invalid/missing."""
+    if not isinstance(summary, dict):
+        return None
+    val = summary.get("total")
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val if val >= 0 else None
+
+
+def _compute_period_delta(rows, focus_idx):
+    """Return (pct_float, direction) for rows[focus_idx] vs rows[focus_idx - 1].
+
+    Uses scaled integer math so arbitrarily large Python ints never crash float
+    division with OverflowError. Returns None when fewer than 2 periods,
+    focus_idx <= 0, either total is not a non-negative non-bool int, prior <= 0,
+    or the percentage cannot be represented as a finite float.
+    """
+    if len(rows) < 2 or focus_idx <= 0 or focus_idx >= len(rows):
+        return None
+    curr_total = _extract_int_total(rows[focus_idx][1])
+    prev_total = _extract_int_total(rows[focus_idx - 1][1])
+    if curr_total is None or prev_total is None or prev_total <= 0:
+        return None
+    diff = curr_total - prev_total
+    if diff == 0:
+        return 0.0, "flat"
+    tenths = (abs(diff) * 1000 + prev_total // 2) // prev_total
+    if tenths == 0:
+        return 0.0, "flat"
+    try:
+        pct = tenths / 10.0
+    except OverflowError:
+        return None
+    if not math.isfinite(pct):
+        return None
+    return (pct, "up") if diff > 0 else (-pct, "down")
+
+
+def _format_delta_line(rows, focus_idx, t, dim, green, yellow, reset, unicode_ok=True):
+    """Render the single-line period-over-period delta badge, or None."""
+    delta = _compute_period_delta(rows, focus_idx)
+    if delta is None:
+        return None
+    pct, direction = delta
+    if direction == "up":
+        arrow = "↑" if unicode_ok else "^"
+        delta_text = f"+{pct:.1f}%"
+        color = green
+    elif direction == "down":
+        arrow = "↓" if unicode_ok else "v"
+        delta_text = f"{pct:.1f}%"
+        color = yellow
+    else:
+        arrow = "→" if unicode_ok else "="
+        delta_text = "0.0%"
+        color = dim
+    template = t["vs_prior"]
+    rendered = template.format(arrow=arrow, delta=delta_text)
+    if color or dim or reset:
+        if direction == "flat":
+            return f"  {dim}{rendered}{reset}"
+        label, sep, _ = template.partition("{arrow}")
+        if sep:
+            return f"  {dim}{label}{reset}{color}{arrow} {delta_text}{reset}"
+        return f"  {color}{rendered}{reset}"
+    return f"  {rendered}"
+
+
+def _find_peak_total(rows):
+    """Return max positive int total when >= 2 periods are non-zero, else None."""
+    positive = []
+    for _, s2 in rows:
+        val = _extract_int_total(s2)
+        if val is not None and val > 0:
+            positive.append(val)
+    if len(positive) < 2:
+        return None
+    return max(positive)
+
+
 def _sparkline_slots(mode, rows, max_periods=SPARK_MAX_PERIODS):
     """取最近最多 max_periods 期的 (period, total_or_None)；日/周/月模式补齐空期为 None。"""
     if len(rows) < SPARK_MIN_PERIODS:
@@ -391,6 +474,7 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
     head_mark = "■" if unicode_ok else ">"
     sep_char = "─" if unicode_ok else "-"
     empty_dot = "·" if unicode_ok else "-"
+    peak_mark = "★" if unicode_ok else "*"
     now_label = t["now"] if unicode_ok else t["now_ascii"]
 
     if not rows:
@@ -399,9 +483,11 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
 
     # 头条：关注期
     focus = None
-    for p, s in rows:
+    focus_idx = len(rows) - 1
+    for idx, (p, s) in enumerate(rows):
         if p == focus_date:
             focus = (p, s)
+            focus_idx = idx
             break
     if focus is None:
         focus = rows[-1]
@@ -458,6 +544,13 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
         cache_text = t["cache_read"].format(v=fmt(cache_read), pct=cache_pct)
         _safe_print(f"  {dim}{cache_text}{reset}", out)
 
+    # 环比变化徽章（仅在 >= 2 期且前一期为正整数时显示）
+    delta_line = _format_delta_line(
+        rows, focus_idx, t, dim, green, yellow, reset, unicode_ok=unicode_ok
+    )
+    if delta_line:
+        _safe_print(delta_line, out)
+
     _safe_print("", out)
 
     # 趋势表 —— 按模型拆列
@@ -467,6 +560,7 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
 
     _safe_print(f"{bold}{t['history'].format(label=label)}{reset}", out)
     max_total = max((s2["total"] for _, s2 in rows if not _is_missing(s2.get("total"))), default=0)
+    peak_total = _find_peak_total(rows)
 
     period_w = max(11, _display_width(label))
     total_w = max(13, _display_width(t["total"]))
@@ -497,9 +591,15 @@ def print_report(mode, rows, focus_date, focus_label, lang="zh"):
             else:
                 line += f"  {' ' * (w - 1)}{dim}{empty_dot}{reset}"
         row_total = s2.get("total")
+        row_int_total = _extract_int_total(s2)
         row_ratio = (row_total / max_total) if (max_total > 0 and not _is_missing(row_total)) else 0.0
         bar = _bar(row_ratio, 24, unicode_ok=unicode_ok)
-        mark = f" {cyan}{now_label}{reset}" if p == focus_date else ""
+        marks = []
+        if p == focus_date:
+            marks.append(f"{cyan}{now_label}{reset}")
+        if peak_total is not None and row_int_total == peak_total:
+            marks.append(f"{yellow}{peak_mark}{reset}")
+        mark = (" " + " ".join(marks)) if marks else ""
         line += f"  {dim}{bar}{reset}{mark}"
         _safe_print(line, out)
     _safe_print("", out)
