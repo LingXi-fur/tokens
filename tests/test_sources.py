@@ -878,5 +878,204 @@ class ReaderCheckupMultiSourceTests(unittest.TestCase):
             self.assertTrue(stderr.getvalue().strip(), bad)
 
 
+class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
+    def test_ast_no_top_level_random_or_readers_import(self):
+        import ast
+
+        demo_path = ROOT / "src" / "tokens_cli" / "demo.py"
+        tree = ast.parse(demo_path.read_text(encoding="utf-8"), filename=str(demo_path))
+        top_level_modules = set()
+        top_level_names = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_level_modules.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    top_level_modules.add(node.module.split(".")[0])
+                for alias in node.names:
+                    top_level_names.add(alias.name)
+        self.assertNotIn("random", top_level_modules)
+        self.assertNotIn("random", top_level_names)
+        self.assertNotIn("readers", top_level_modules)
+        self.assertNotIn("readers", top_level_names)
+
+    def test_cold_import_isolated_subprocess_and_pep562_cache(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "PYTHONPATH": str(ROOT / "src"),
+                "PATH": os.environ.get("PATH", ""),
+                "TZ": os.environ.get("TZ", "UTC"),
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            script = (
+                "import sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.demo as demo\n"
+                "added = set(sys.modules) - before\n"
+                "forbidden = ('random', 'bisect', 'hashlib', '_sha512', 'tokens_cli.readers')\n"
+                "leaked = sorted(m for m in forbidden if m in added)\n"
+                "assert not leaked, f'eagerly imported: {leaked}'\n"
+                "r1 = demo.random\n"
+                "r2 = demo.random\n"
+                "assert r1 is r2\n"
+                "assert 'random' in demo.__dict__\n"
+                "rd1 = demo.readers\n"
+                "rd2 = demo.readers\n"
+                "assert rd1 is rd2\n"
+                "assert 'readers' in demo.__dict__\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+    def test_falsy_mock_respected_and_default_contract_unchanged(self):
+        from datetime import date
+        from tokens_cli import demo
+
+        with mock.patch.object(demo, "random", None):
+            with self.assertRaises(AttributeError):
+                demo.build_demo(today=date(2026, 9, 24))
+
+        first = demo.build_demo(today=date(2026, 9, 24))
+        second = demo.build_demo(today=date(2026, 9, 24))
+        self.assertEqual(first, second)
+        self.assertEqual(list(demo.DEMO_SOURCES), first["sources"])
+        self.assertEqual(set(demo.DEMO_SOURCES), {row["source"] for row in first["records"]})
+        with self.assertRaises(ValueError):
+            demo.build_demo(today=date(2026, 9, 24), sources=["cline"])
+
+    def test_extended_records_cover_all_8_sources_and_pricing(self):
+        import re
+        import socket
+        from datetime import date, datetime, timezone
+        from tokens_cli import demo, readers
+
+        expected_sources = {
+            "claude", "gemini", "codex", "opencode",
+            "antigravity", "cline", "pi", "qwen",
+        }
+        self.assertEqual(expected_sources, {s.name for s in sources.SOURCES})
+        self.assertEqual(expected_sources, set(demo.ALL_DEMO_SOURCES))
+
+        anchor = datetime(2026, 12, 20, 15, 30, tzinfo=timezone.utc)
+        first = demo.generate_extended_records(now=anchor, days=14)
+        second = demo.generate_extended_records(now=anchor, days=14)
+        self.assertEqual(first, second)
+        self.assertEqual(expected_sources, {row["source"] for row in first})
+
+        # Even a single-day window must emit all 8 sources.
+        one_day = demo.generate_extended_records(now=date(2026, 12, 20), days=1)
+        self.assertEqual(expected_sources, {row["source"] for row in one_day})
+
+        # Naive datetime accepted; invalid days/now rejected.
+        naive_day = demo.generate_extended_records(now=datetime(2026, 12, 20, 9, 0), days=1)
+        self.assertEqual(one_day, naive_day)
+        for bad_days in (0, -3, True, "5"):
+            with self.assertRaises(ValueError):
+                demo.generate_extended_records(now=anchor, days=bad_days)
+        with self.assertRaises(TypeError):
+            demo.generate_extended_records(now="2026-12-20", days=1)
+
+        # Opt-in flag on build_demo matches generate_extended_records for DEMO_DAYS.
+        ext_bundle = demo.build_demo(today=date(2026, 12, 20), include_extended_sources=True)
+        self.assertEqual(list(demo.ALL_DEMO_SOURCES), ext_bundle["sources"])
+        self.assertEqual(
+            demo.generate_extended_records(now=date(2026, 12, 20), days=demo.DEMO_DAYS),
+            ext_bundle["records"],
+        )
+
+        # Parse built-in COST_REFERENCE rates from cost_core.js to verify 100% pricing.
+        cost_core = (ROOT / "src" / "tokens_cli" / "dashboard_assets" / "cost_core.js").read_text(
+            encoding="utf-8"
+        )
+        prices_map = {}
+        for match in re.finditer(
+            r"'([^']+)'\s*:\s*\{vendor:'[^']+'(?:,date:'[^']+')?,rates:\[([^\]]+)\]",
+            cost_core,
+        ):
+            model_name = match.group(1)
+            rates = [item.strip().strip("'") for item in match.group(2).split(",")]
+            prices_map[model_name] = rates
+
+        serialized = json.dumps(first, allow_nan=False)
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            socket.gethostname(),
+        ):
+            if leak and len(leak) > 3:
+                self.assertNotIn(leak, serialized)
+
+        for row in first:
+            self.assertTrue(row["cwd"].startswith("/synthetic/"), row["cwd"])
+            self.assertTrue(row["session"].startswith("demo-session-"), row["session"])
+            for field in ("input", "output", "cache_read", "cache_write", "total"):
+                val = row[field]
+                self.assertIs(type(val), int, f"{row['source']}.{field}")
+                self.assertGreaterEqual(val, 0, f"{row['source']}.{field}")
+            billing = row["billing"]
+            self.assertFalse(billing["uncertain"], row["source"])
+            self.assertEqual(row["total"], sum(billing["parts"]), row["source"])
+            self.assertTrue(
+                readers._cached_billing_valid(billing, row["source"]),
+                f"invalid cached billing for {row['source']}",
+            )
+            self.assertIn(row["model"], prices_map, f"unpriced model {row['model']}")
+            rates = prices_map[row["model"]]
+            for part_val, rate in zip(billing["parts"], rates):
+                if part_val > 0:
+                    self.assertNotEqual("", rate, f"missing rate for {row['model']}")
+
+    def test_describe_demo_sources_contract(self):
+        from datetime import date
+        from tokens_cli import demo
+
+        empty = demo.describe_demo_sources([])
+        self.assertEqual({"source_count": 0, "sources": {}}, empty)
+
+        records = demo.generate_extended_records(now=date(2026, 12, 20), days=7)
+        summary = demo.describe_demo_sources(records)
+        strict = json.dumps(summary, allow_nan=False)
+        self.assertEqual(json.loads(strict), summary)
+        self.assertEqual(8, summary["source_count"])
+        self.assertEqual(sorted(demo.ALL_DEMO_SOURCES), list(summary["sources"].keys()))
+
+        manual = {}
+        for row in records:
+            bucket = manual.setdefault(row["source"], {"calls": 0, "tokens": 0, "models": set()})
+            bucket["calls"] += 1
+            bucket["tokens"] += row["total"]
+            bucket["models"].add(row["model"])
+        for name in sorted(manual):
+            self.assertEqual(
+                {
+                    "calls": manual[name]["calls"],
+                    "tokens": manual[name]["tokens"],
+                    "models": sorted(manual[name]["models"]),
+                },
+                summary["sources"][name],
+            )
+            self.assertEqual(sorted(summary["sources"][name]["models"]), summary["sources"][name]["models"])
+
+        for bad_total in (float("nan"), float("inf"), float("-inf"), -1, True, "10"):
+            with self.assertRaises(ValueError):
+                demo.describe_demo_sources([{"source": "claude", "model": "claude-sonnet-5.5", "total": bad_total}])
+
+
 if __name__ == "__main__":
     unittest.main()
