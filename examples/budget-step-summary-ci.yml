@@ -1,0 +1,81 @@
+# Example GitHub Actions workflow: render the `tokens budget check` gate card into
+# the job's Step Summary, then fail the job only when the budget is exceeded.
+#
+# Usage: copy this file to `.github/workflows/tokens-budget-step-summary.yml`.
+#
+# Privacy boundary: AI CLI logs STAY LOCAL. GitHub-hosted runners cannot see them,
+# so this template uses the deterministic synthetic `--demo` snapshot (no logs, no
+# network). On a self-hosted machine that already stores your logs, drop `--demo`.
+#
+# Exit code contract of `tokens budget check`:
+#   0  PASS   under the warning threshold
+#   10 WARN   warning threshold reached (only with `--fail-on warn`)
+#   11 OVER   monthly or daily limit exceeded -> this job fails
+#   2  USAGE  invalid arguments or no limits configured -> this job fails
+
+name: Tokens budget step summary (demo dry-run)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * *"
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  budget-summary:
+    name: Write budget gate card to Step Summary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tokens CLI
+        # Pin a released version (for example `ai-cli-tokens==0.6.0`) for reproducible runs.
+        run: python -m pip install --upgrade "ai-cli-tokens>=0.6.0,<1.0.0"
+
+      - name: Run budget check and publish the Step Summary card
+        run: |
+          # Capture the exit code instead of letting the shell abort, so the card is
+          # always written to the summary before we decide whether to fail the job.
+          set +e
+          tokens budget check \
+            --demo \
+            --monthly 150 \
+            --daily 20 \
+            --warn 80 \
+            --fail-on warn \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"
+          status=$?
+          set -e
+
+          case "$status" in
+            0)
+              echo "Budget check passed (exit 0)."
+              ;;
+            10)
+              echo "::warning::Budget warning threshold reached (exit 10)."
+              ;;
+            11)
+              echo "::error::Budget limit exceeded (exit 11)."
+              exit 11
+              ;;
+            2)
+              echo "::error::Budget check usage error (exit 2)."
+              exit 2
+              ;;
+            *)
+              echo "::error::Unexpected budget check exit status: $status"
+              exit "$status"
+              ;;
+          esac
