@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from decimal import Decimal
+import errno
 import io
 import json
 import os
@@ -2076,6 +2077,131 @@ class WatchCliTests(unittest.TestCase):
             self.assertNotIn(tmp, stderr_buf.getvalue())
             with open(decoy, "r", encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "untouched")
+
+    def test_export_snapshot_dir_fd_macos_tmp_parent_and_error_separation(self) -> None:
+        # P2-1: missing/../link_dir and missing/../real_dir rejected BEFORE makedirs
+        with tempfile.TemporaryDirectory(prefix="watch-export-dotdot-") as tmp:
+            real_dir = os.path.join(tmp, "real_dir")
+            os.makedirs(real_dir)
+            link_dir = os.path.join(tmp, "link_dir")
+            os.symlink(real_dir, link_dir)
+            nonexist_dir = os.path.join(tmp, "nonexist")
+            for sub in ("link_dir", "real_dir"):
+                bad_path = os.path.join(nonexist_dir, "..", sub, "out.json")
+                for lang in ("en", "zh"):
+                    with self.subTest(bad_path=bad_path, lang=lang):
+                        code, stdout, stderr = _invoke_watch_non_tty(
+                            ["--demo", "--once", "--export-snapshot", bad_path, "--lang", lang]
+                        )
+                        self.assertEqual(code, 2, f"stderr={stderr!r}")
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(len(stderr.strip().splitlines()), 1)
+                        self.assertNotIn(tmp, stderr)
+                        self.assertFalse(
+                            os.path.exists(nonexist_dir),
+                            f"makedirs leaked empty dir {nonexist_dir}",
+                        )
+
+        # P1-1: live POSIX dir_fd + O_NOFOLLOW path executes and enforces 0o600 under umask 000
+        if os.name == "posix" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+            self.assertTrue(watch_cli._supports_dir_fd_atomic_replace())
+            with tempfile.TemporaryDirectory(prefix="watch-export-dirfd-") as tmp:
+                out_path = os.path.join(tmp, "dirfd.json")
+                with open(out_path, "w", encoding="utf-8") as handle:
+                    handle.write("{}")
+                os.chmod(out_path, 0o644)
+
+                seen_flags: List[int] = []
+                real_os_open = os.open
+
+                def spy_open(path, flags, mode=0o777, *args, **kwargs):
+                    seen_flags.append(flags)
+                    return real_os_open(path, flags, mode, *args, **kwargs)
+
+                old_umask = os.umask(0o000)
+                try:
+                    # Keep dir_fd branch active while spy wrapper replaces os.open identity.
+                    with mock.patch.object(
+                        watch_cli, "_supports_dir_fd_atomic_replace", return_value=True
+                    ), mock.patch.object(os, "open", side_effect=spy_open):
+                        code, _, err = _invoke_watch_non_tty(
+                            ["--demo", "--once", "--export-snapshot", out_path]
+                        )
+                finally:
+                    os.umask(old_umask)
+
+                self.assertEqual(code, 0, f"stderr={err!r}")
+                self.assertTrue(
+                    any((f & os.O_DIRECTORY) and (f & os.O_NOFOLLOW) for f in seen_flags),
+                    f"Expected parent dir_fd O_DIRECTORY|O_NOFOLLOW open, got flags={seen_flags!r}",
+                )
+                self.assertTrue(
+                    any((f & os.O_CREAT) and (f & os.O_EXCL) and (f & os.O_NOFOLLOW) for f in seen_flags),
+                    f"Expected temp O_CREAT|O_EXCL|O_NOFOLLOW open, got flags={seen_flags!r}",
+                )
+                mode = stat.S_IMODE(os.lstat(out_path).st_mode)
+                self.assertEqual(mode, 0o600, f"Expected 0o600 under umask 000, got {oct(mode)}")
+
+            # P1-2: direct child under macOS /tmp system symlink directory succeeds with 0o600
+            if sys.platform == "darwin":
+                tmp_target = os.path.join(
+                    "/tmp",
+                    f"tokens-watch-r128-{os.getpid()}-{os.urandom(6).hex()}.json",
+                )
+                try:
+                    t_code, _, t_err = _invoke_watch_non_tty(
+                        ["--demo", "--once", "--export-snapshot", tmp_target]
+                    )
+                    self.assertEqual(t_code, 0, f"macOS /tmp export failed: stderr={t_err!r}")
+                    self.assertEqual(stat.S_IMODE(os.lstat(tmp_target).st_mode), 0o600)
+                finally:
+                    try:
+                        os.unlink(tmp_target)
+                    except OSError:
+                        pass
+
+        # P1-2: PermissionError / EROFS inside dir_fd open returns exit 1 (not exit 2)
+        with tempfile.TemporaryDirectory(prefix="watch-export-eacces-") as tmp:
+            denied_path = os.path.join(tmp, "denied.json")
+            for err_exc in (
+                PermissionError(errno.EACCES, "permission denied"),
+                OSError(errno.EROFS, "read-only fs"),
+            ):
+                for lang in ("en", "zh"):
+                    with self.subTest(exc=err_exc, lang=lang):
+                        with mock.patch.object(
+                            watch_cli, "_supports_dir_fd_atomic_replace", return_value=True
+                        ), mock.patch.object(os, "open", side_effect=err_exc):
+                            code, stdout, stderr = _invoke_watch_non_tty(
+                                ["--demo", "--once", "--export-snapshot", denied_path, "--lang", lang]
+                            )
+                        self.assertEqual(code, 1, f"stderr={stderr!r}")
+                        self.assertEqual(stdout, "")
+                        self.assertEqual(len(stderr.strip().splitlines()), 1)
+                        self.assertNotIn(tmp, stderr)
+                        if lang == "zh":
+                            self.assertIsNotNone(_CJK_RE.search(stderr))
+                        else:
+                            self.assertIsNone(_CJK_RE.search(stderr))
+
+        # P2-2: _ExportPathError isolates allow_nan=False ValueError from path errors
+        with tempfile.TemporaryDirectory(prefix="watch-export-nan-") as tmp:
+            nan_path = os.path.join(tmp, "nan.json")
+            poisoned = watch_cli.build_payload(_make_snapshot())
+            poisoned["tokens"] = float("nan")
+            with self.assertRaises(ValueError) as ctx:
+                watch_cli._export_snapshot_file(nan_path, poisoned, lang="en")
+            self.assertNotIsInstance(ctx.exception, watch_cli._ExportPathError)
+
+            with mock.patch.object(
+                watch_cli, "_export_snapshot_file", side_effect=ValueError("nan")
+            ):
+                code, stdout, stderr = _invoke_watch_non_tty(
+                    ["--demo", "--once", "--export-snapshot", nan_path, "--lang", "en"]
+                )
+            self.assertEqual(code, 1, f"stderr={stderr!r}")
+            self.assertEqual(stdout, "")
+            self.assertIn("failed to write", stderr)
 
 
 if __name__ == "__main__":

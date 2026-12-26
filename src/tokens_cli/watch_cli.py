@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+import errno
 import json
 import math
 import os
@@ -1521,6 +1522,10 @@ def _split_path_parts(path_str: str):
     return root, parts
 
 
+class _ExportPathError(ValueError):
+    """Raised when an ``--export-snapshot`` target path is unsafe or invalid."""
+
+
 def _has_unsafe_symlink_ancestor(path_str: str) -> bool:
     """Return True if any non-system ancestor of ``path_str`` is a symlink or non-dir."""
     parent = os.path.dirname(path_str)
@@ -1533,16 +1538,25 @@ def _has_unsafe_symlink_ancestor(path_str: str) -> bool:
         return True
     cur = root if root else parts[0]
     start_idx = 0 if root else 1
-    # Walk from root downward so ``link_dir/../real/file`` is caught before collapse.
+    missing_depth = 0
+    # Walk from root downward so ``link_dir/../real/file`` is caught before collapse,
+    # and reject ``..`` after any missing component so makedirs never leaves empty dirs.
     for part in parts[start_idx:]:
         if part == ".":
             continue
-        cur = os.path.join(cur, part)
         if part == "..":
+            if missing_depth > 0:
+                return True
+            cur = os.path.join(cur, part)
             continue
+        if missing_depth > 0:
+            missing_depth += 1
+            continue
+        cur = os.path.join(cur, part)
         try:
             info = os.lstat(cur)
         except FileNotFoundError:
+            missing_depth = 1
             continue
         except OSError:
             return True
@@ -1559,37 +1573,37 @@ def validate_export_snapshot_path(raw_path) -> str:
 
     Rejects empty/whitespace paths, control characters, directories, symlinks
     (target or non-system ancestor directories), and non-regular existing files.
-    Raises ``ValueError("invalid_export_path")`` without exposing host paths.
+    Raises ``_ExportPathError("invalid_export_path")`` without exposing host paths.
     """
     if not isinstance(raw_path, str):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
     if not raw_path or not raw_path.strip():
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
     if _has_control_chars(raw_path):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
     if raw_path.endswith(os.sep) or (os.altsep and raw_path.endswith(os.altsep)):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     basename = os.path.basename(raw_path)
     if basename in ("", ".", ".."):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     abs_target = raw_path if os.path.isabs(raw_path) else os.path.join(os.getcwd(), raw_path)
     if _has_unsafe_symlink_ancestor(abs_target):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     try:
         info = os.lstat(abs_target)
     except FileNotFoundError:
         info = None
     except OSError as exc:
-        raise ValueError("invalid_export_path") from exc
+        raise _ExportPathError("invalid_export_path") from exc
 
     if info is not None:
         if stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
-            raise ValueError("invalid_export_path")
+            raise _ExportPathError("invalid_export_path")
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("invalid_export_path")
+            raise _ExportPathError("invalid_export_path")
 
     return abs_target
 
@@ -1599,39 +1613,72 @@ def _is_markdown_export_path(path_str: str) -> bool:
     return os.path.splitext(path_str)[1].lower() in EXPORT_MARKDOWN_SUFFIXES
 
 
+def _supports_dir_fd_atomic_replace() -> bool:
+    """Return True if this POSIX runtime supports dir_fd atomic replacement."""
+    return (
+        os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+        and os.unlink in os.supports_dir_fd
+        and (os.replace in os.supports_dir_fd or os.rename in os.supports_dir_fd)
+    )
+
+
+def _open_safe_parent_dir_fd(parent: str) -> int:
+    """Open ``parent`` with ``O_DIRECTORY | O_NOFOLLOW``.
+
+    Allows exact macOS root-owned system symlink directories (``/tmp``, ``/var``,
+    ``/etc``) after verifying ownership via ``lstat`` and resolving them to their
+    real backing directory before opening with ``O_NOFOLLOW``.
+    """
+    norm_parent = os.path.normpath(parent)
+    open_path = norm_parent
+    if sys.platform == "darwin" and norm_parent in ("/var", "/tmp", "/etc"):
+        try:
+            info = os.lstat(norm_parent)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise _ExportPathError("invalid_export_path") from exc
+            raise
+        if stat.S_ISLNK(info.st_mode):
+            if not _is_system_symlink_dir(norm_parent, info):
+                raise _ExportPathError("invalid_export_path")
+            open_path = os.path.realpath(norm_parent)
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(open_path, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise _ExportPathError("invalid_export_path") from exc
+        raise
+
+
 def _write_snapshot_atomic(target_path: str, content: str) -> None:
     """Atomically write UTF-8 snapshot content with POSIX ``0600`` mode.
 
     Re-checks ancestor symlinks and target ``lstat`` / ``O_NOFOLLOW`` before
-    replacing via ``os.replace()``. Raises ``ValueError("invalid_export_path")``
+    replacing atomically. Raises ``_ExportPathError("invalid_export_path")``
     on unsafe targets or ``OSError`` on I/O failures.
     """
     if _has_unsafe_symlink_ancestor(target_path):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     parent = os.path.dirname(target_path) or os.getcwd()
     basename = os.path.basename(target_path)
     if basename in ("", ".", ".."):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     os.makedirs(parent, exist_ok=True)
     if _has_unsafe_symlink_ancestor(target_path):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
-    use_dir_fd = (
-        os.name == "posix"
-        and hasattr(os, "O_NOFOLLOW")
-        and hasattr(os, "O_DIRECTORY")
-        and os.replace in os.supports_dir_fd
-        and os.unlink in os.supports_dir_fd
-        and os.stat in os.supports_dir_fd
-    )
-    if use_dir_fd:
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        try:
-            dir_fd = os.open(parent, dir_flags)
-        except OSError as exc:
-            raise ValueError("invalid_export_path") from exc
+    if _supports_dir_fd_atomic_replace():
+        dir_fd = _open_safe_parent_dir_fd(parent)
+        replace_fn = os.replace if os.replace in os.supports_dir_fd else os.rename
         tmp_name = None
         fd = None
         try:
@@ -1644,7 +1691,7 @@ def _write_snapshot_atomic(target_path: str, content: str) -> None:
                 or stat.S_ISDIR(target_info.st_mode)
                 or not stat.S_ISREG(target_info.st_mode)
             ):
-                raise ValueError("invalid_export_path")
+                raise _ExportPathError("invalid_export_path")
 
             open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             for _ in range(16):
@@ -1681,9 +1728,9 @@ def _write_snapshot_atomic(target_path: str, content: str) -> None:
                 or stat.S_ISDIR(final_info.st_mode)
                 or not stat.S_ISREG(final_info.st_mode)
             ):
-                raise ValueError("invalid_export_path")
+                raise _ExportPathError("invalid_export_path")
 
-            os.replace(tmp_name, basename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replace_fn(tmp_name, basename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp_name = None
         finally:
             if fd is not None:
@@ -1712,7 +1759,7 @@ def _write_snapshot_atomic(target_path: str, content: str) -> None:
         or stat.S_ISDIR(target_info.st_mode)
         or not stat.S_ISREG(target_info.st_mode)
     ):
-        raise ValueError("invalid_export_path")
+        raise _ExportPathError("invalid_export_path")
 
     fd, tmp_path = tempfile.mkstemp(prefix=".tokens-watch-", suffix=".tmp", dir=parent)
     try:
@@ -1743,7 +1790,7 @@ def _write_snapshot_atomic(target_path: str, content: str) -> None:
             or stat.S_ISDIR(final_info.st_mode)
             or not stat.S_ISREG(final_info.st_mode)
         ):
-            raise ValueError("invalid_export_path")
+            raise _ExportPathError("invalid_export_path")
         os.replace(tmp_path, target_path)
         tmp_path = None
     finally:
@@ -2423,10 +2470,10 @@ def _run_live_tty(
                 )
                 try:
                     _export_snapshot_file(export_snapshot, payload, lang=lang)
-                except ValueError:
+                except _ExportPathError:
                     _safe_write(sys.stderr, strings["err_export_path"] + "\n")
                     return 2
-                except OSError:
+                except (OSError, ValueError):
                     _safe_write(sys.stderr, strings["err_export_write"] + "\n")
                     return 1
             previous = current if ok else None
@@ -2638,7 +2685,7 @@ def run_cli(raw_argv=None) -> int:
     if args.export_snapshot is not None:
         try:
             export_snapshot = validate_export_snapshot_path(args.export_snapshot)
-        except ValueError:
+        except _ExportPathError:
             err_lang = args.lang if args.lang in _STRINGS else lang_hint
             _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_path"] + "\n")
             return 2
@@ -2670,11 +2717,11 @@ def run_cli(raw_argv=None) -> int:
         if export_snapshot is not None:
             try:
                 _export_snapshot_file(export_snapshot, payload, lang=args.lang)
-            except ValueError:
+            except _ExportPathError:
                 err_lang = args.lang if args.lang in _STRINGS else lang_hint
                 _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_path"] + "\n")
                 return 2
-            except OSError:
+            except (OSError, ValueError):
                 err_lang = args.lang if args.lang in _STRINGS else lang_hint
                 _safe_write(sys.stderr, _STRINGS[err_lang]["err_export_write"] + "\n")
                 return 1
