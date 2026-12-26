@@ -364,13 +364,42 @@ class LazyImportHygieneTests(unittest.TestCase):
     )
 
     def test_core_modules_defer_heavy_stdlib_imports(self):
+        # 1. OS-independent AST guard: none of the 8 core modules may import heavy
+        #    stdlib modules at module top level (catches tempfile/shutil even on
+        #    Windows where config -> zoneinfo -> tzdata loads them via importlib.resources).
+        import ast
+        forbidden_top = {
+            "urllib", "http", "plistlib", "sqlite3", "csv", "statistics",
+            "tempfile", "shutil", "subprocess", "platform", "email", "ssl", "socket",
+        }
+        for mod_name in self._CORE_MODULES:
+            short = mod_name.split(".")[-1]
+            src_path = SRC / "tokens_cli" / f"{short}.py"
+            tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+            top_imports = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top_imports.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top_imports.add(node.module.split(".")[0])
+            leaked_ast = sorted(top_imports & forbidden_top)
+            self.assertEqual([], leaked_ast, f"{mod_name} has forbidden top-level import(s): {leaked_ast}")
+
+        # 2. Subprocess transitive import guard: diff sys.modules against a baseline
+        #    after tokens_cli.config (for modules that depend on config) so Windows
+        #    tzdata/importlib.resources internals do not mask real transitive leaks.
         probe = (
             "import importlib, json, sys\n"
+            "mod_name, pre_config = sys.argv[1], sys.argv[2] == '1'\n"
+            "if pre_config:\n"
+            "    importlib.import_module('tokens_cli.config')\n"
             "before = set(sys.modules)\n"
-            "importlib.import_module(sys.argv[1])\n"
-            "forbidden = sys.argv[2:]\n"
+            "importlib.import_module(mod_name)\n"
+            "forbidden = sys.argv[3:]\n"
             "print(json.dumps([m for m in forbidden if m in sys.modules and m not in before]))\n"
         )
+        no_config_mods = {"tokens_cli.setup_cli", "tokens_cli.watch_cli"}
         with tempfile.TemporaryDirectory(prefix="tokens-import-hygiene-") as tmp:
             home = os.path.join(tmp, "home")
             os.makedirs(home)
@@ -390,8 +419,9 @@ class LazyImportHygieneTests(unittest.TestCase):
                     env[hint] = os.environ[hint]
             for mod_name in self._CORE_MODULES:
                 with self.subTest(module=mod_name):
+                    pre_config = "0" if mod_name in no_config_mods else "1"
                     proc = subprocess.run(
-                        [sys.executable, "-c", probe, mod_name, *self._FORBIDDEN_STDLIB],
+                        [sys.executable, "-c", probe, mod_name, pre_config, *self._FORBIDDEN_STDLIB],
                         cwd=tmp,
                         env=env,
                         capture_output=True,
