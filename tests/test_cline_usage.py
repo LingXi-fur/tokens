@@ -944,5 +944,293 @@ class ClineParseAndPrivacyTests(unittest.TestCase):
         self.assertEqual(1, disc_rows["cline"]["files"])
 
 
+class ClineRootInspectorTests(unittest.TestCase):
+    def test_empty_defaults_and_privacy_contract_all_platforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "synthetic-alice"
+            fake_xdg = Path(tmp) / "xdg-secret"
+            for plat, env in (
+                ("darwin", {}),
+                ("linux", {"XDG_CONFIG_HOME": str(fake_xdg)}),
+                ("win32", {"APPDATA": r"D:\SyntheticRoaming"}),
+            ):
+                home_arg = r"C:\SyntheticUser" if plat == "win32" else str(fake_home)
+                report = cline_usage.inspect_cline_roots(
+                    home=home_arg,
+                    env=env,
+                    platform_name=plat,
+                )
+                self.assertEqual(
+                    {"configured_override", "roots", "summary"},
+                    set(report.keys()),
+                )
+                self.assertFalse(report["configured_override"])
+                self.assertEqual(27, len(report["roots"]))
+                self.assertEqual(27, report["summary"]["total_candidates"])
+                self.assertEqual(0, report["summary"]["existing_roots"])
+                self.assertEqual(0, report["summary"]["unique_active_roots"])
+                self.assertEqual(0, report["summary"]["deduped_roots"])
+                self.assertEqual(0, report["summary"]["total_task_dirs"])
+
+                expected_keys = {
+                    "ide",
+                    "extension",
+                    "source_kind",
+                    "exists",
+                    "task_dir_count",
+                    "deduped_duplicate",
+                }
+                for row in report["roots"]:
+                    self.assertEqual(expected_keys, set(row.keys()))
+                    self.assertEqual("ide", row["source_kind"])
+                    self.assertIn(row["ide"], cline_usage.CLINE_EDITOR_DIRS)
+                    self.assertIn(row["extension"], ("cline", "roo", "kilo"))
+                    self.assertFalse(row["exists"])
+                    self.assertEqual(0, row["task_dir_count"])
+                    self.assertFalse(row["deduped_duplicate"])
+
+                serialized = json.dumps(report, allow_nan=False)
+                for forbidden in (
+                    str(fake_home),
+                    str(fake_xdg),
+                    "synthetic-alice",
+                    "xdg-secret",
+                    "SyntheticUser",
+                    "SyntheticRoaming",
+                    "/Users/",
+                    "/home/",
+                    "C:\\",
+                    "D:\\",
+                ):
+                    self.assertNotIn(forbidden, serialized)
+
+    def test_deterministic_order_env_override_and_dedup_invariants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home-private"
+            config_root = fake_home / ".config"
+
+            def storage(editor: str, ext: str) -> Path:
+                return config_root / editor / "User" / "globalStorage" / ext / "tasks"
+
+            _write_task(storage("Code", "saoudrizwan.claude-dev"), "t1", [])
+            _write_task(storage("Code", "saoudrizwan.claude-dev"), "t2", [])
+            kiro_ui = _write_task(storage("Kiro", "rooveterinaryinc.roo-cline"), "t3", [])
+            _write_task(
+                storage("Antigravity", "kilocode.kilo-code"),
+                "t4",
+                [],
+                history=[{"role": "user", "content": "SECRET_HISTORY"}],
+            )
+            # History-only directory without ui_messages.json must NOT be counted as a task dir.
+            hist_only = storage("Trae", "saoudrizwan.claude-dev") / "hist-only"
+            hist_only.mkdir(parents=True, exist_ok=True)
+            (hist_only / "api_conversation_history.json").write_text("[]", encoding="utf-8")
+
+            # Symlinked IDE root pointing to Code/cline must be flagged deduped_duplicate.
+            dup_ide_link = storage("Positron", "kilocode.kilo-code")
+            dup_ide_link.parent.mkdir(parents=True, exist_ok=True)
+            symlink_ok = False
+            try:
+                os.symlink(storage("Code", "saoudrizwan.claude-dev"), dup_ide_link)
+                symlink_ok = True
+            except (OSError, NotImplementedError):
+                symlink_ok = False
+
+            # Hardlinked ui_messages.json inside a later distinct root (Trae comes after Kiro) must NOT double-count.
+            hl_task = storage("Trae", "kilocode.kilo-code") / "hl-copy"
+            hl_task.mkdir(parents=True, exist_ok=True)
+            hl_ok = False
+            try:
+                os.link(kiro_ui, hl_task / "ui_messages.json")
+                hl_ok = True
+            except (OSError, NotImplementedError):
+                hl_ok = False
+
+            # Symlinked task subdir pointing back to its own root (loop) & symlinked ui_messages.json.
+            loop_task = storage("Code", "saoudrizwan.claude-dev") / "self-loop"
+            sym_ui_task = storage("Code", "saoudrizwan.claude-dev") / "sym-ui"
+            sym_ui_task.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(storage("Code", "saoudrizwan.claude-dev"), loop_task)
+                os.symlink(kiro_ui, sym_ui_task / "ui_messages.json")
+            except (OSError, NotImplementedError):
+                pass
+
+            # Env override points to a custom dir and a duplicate alias of Code/cline.
+            custom_dir = root / "env-custom-secret"
+            _write_task(custom_dir, "env-task-1", [])
+            env_map = {
+                "XDG_CONFIG_HOME": str(config_root),
+                "TOKENS_CLINE_DIR": ":".join([str(custom_dir), str(storage("Code", "saoudrizwan.claude-dev"))]),
+            }
+
+            with mock.patch("builtins.open", side_effect=AssertionError("inspect_cline_roots must never open files")):
+                report = cline_usage.inspect_cline_roots(
+                    home=str(fake_home),
+                    env=env_map,
+                    platform_name="linux",
+                )
+
+            self.assertTrue(report["configured_override"])
+            summary = report["summary"]
+            self.assertEqual(29, len(report["roots"]))
+            self.assertEqual(29, summary["total_candidates"])
+
+            # Verify exact ordering: 2 env rows first, then 9 IDEs x 3 extensions.
+            self.assertEqual(["env", "env"], [r["source_kind"] for r in report["roots"][:2]])
+            ide_pairs = [(r["ide"], r["extension"]) for r in report["roots"][2:]]
+            expected_pairs = [
+                (ide, ext)
+                for ide in cline_usage.CLINE_EDITOR_DIRS
+                for ext in ("cline", "roo", "kilo")
+            ]
+            self.assertEqual(expected_pairs, ide_pairs)
+
+            # Env entry 0 owns custom_dir (1 task); env entry 1 owns Code/cline (2 tasks).
+            self.assertEqual(1, report["roots"][0]["task_dir_count"])
+            self.assertFalse(report["roots"][0]["deduped_duplicate"])
+            self.assertEqual(2, report["roots"][1]["task_dir_count"])
+            self.assertFalse(report["roots"][1]["deduped_duplicate"])
+
+            # Later IDE slot for Code/cline must be marked deduped_duplicate=True.
+            code_cline = next(
+                r for r in report["roots"] if r["source_kind"] == "ide" and r["ide"] == "Code" and r["extension"] == "cline"
+            )
+            self.assertTrue(code_cline["exists"])
+            self.assertTrue(code_cline["deduped_duplicate"])
+            self.assertEqual(0, code_cline["task_dir_count"])
+
+            if symlink_ok:
+                pos_kilo = next(
+                    r for r in report["roots"] if r["ide"] == "Positron" and r["extension"] == "kilo"
+                )
+                self.assertTrue(pos_kilo["exists"])
+                self.assertTrue(pos_kilo["deduped_duplicate"])
+                self.assertEqual(0, pos_kilo["task_dir_count"])
+
+            if hl_ok:
+                trae_kilo = next(
+                    r for r in report["roots"] if r["ide"] == "Trae" and r["extension"] == "kilo"
+                )
+                self.assertTrue(trae_kilo["exists"])
+                self.assertFalse(trae_kilo["deduped_duplicate"])
+                self.assertEqual(0, trae_kilo["task_dir_count"])
+
+            # Summary invariants hold strictly.
+            self.assertEqual(5, summary["total_task_dirs"])
+            self.assertEqual(
+                summary["existing_roots"],
+                summary["unique_active_roots"] + summary["deduped_roots"],
+            )
+            self.assertEqual(
+                summary["existing_roots"],
+                sum(v["existing_roots"] for v in summary["by_ide"].values()),
+            )
+            self.assertEqual(
+                summary["unique_active_roots"],
+                sum(v["unique_active_roots"] for v in summary["by_ide"].values()),
+            )
+            self.assertEqual(
+                summary["total_task_dirs"],
+                sum(v["task_dirs"] for v in summary["by_ide"].values()),
+            )
+            self.assertEqual(
+                summary["total_task_dirs"],
+                sum(v["task_dirs"] for v in summary["by_extension"].values()),
+            )
+            self.assertEqual(
+                summary["unique_active_roots"],
+                sum(v["unique_active_roots"] for v in summary["by_extension"].values()),
+            )
+
+            # Strict privacy & JSON contract.
+            serialized = json.dumps(report, allow_nan=False)
+            for forbidden in (
+                str(root),
+                "home-private",
+                "env-custom-secret",
+                "SECRET_HISTORY",
+                "/Users/",
+                "/home/",
+                "C:\\",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+    def test_symlink_loop_dangling_and_permission_errors_degrade_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop_a = root / "loop-a"
+            loop_b = root / "loop-b"
+            dangling = root / "dangling"
+            denied = root / "denied"
+            denied.mkdir()
+            reg_file = root / "not-a-dir"
+            reg_file.write_text("x", encoding="utf-8")
+
+            try:
+                os.symlink(loop_b, loop_a)
+                os.symlink(loop_a, loop_b)
+                os.symlink(root / "does-not-exist", dangling)
+            except (OSError, NotImplementedError):
+                pass
+
+            env_val = os.pathsep.join(
+                [str(loop_a), str(dangling), str(denied), str(reg_file), "bad\x00path"]
+            )
+            real_scandir = os.scandir
+
+            def flaky_scandir(path="."):
+                if os.fspath(path) == str(denied):
+                    raise PermissionError("access denied")
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=flaky_scandir):
+                report = cline_usage.inspect_cline_roots(
+                    home=str(root / "empty-home"),
+                    env={"TOKENS_CLINE_DIR": env_val},
+                )
+
+            self.assertTrue(report["configured_override"])
+            env_rows = [r for r in report["roots"] if r["source_kind"] == "env"]
+            self.assertEqual(5, len(env_rows))
+            # loop_a, dangling, reg_file, bad\x00path -> exists=False
+            for idx in (0, 1, 3, 4):
+                self.assertFalse(env_rows[idx]["exists"])
+                self.assertEqual(0, env_rows[idx]["task_dir_count"])
+                self.assertFalse(env_rows[idx]["deduped_duplicate"])
+            # denied -> exists=True, safely degrades to task_dir_count=0
+            self.assertTrue(env_rows[2]["exists"])
+            self.assertEqual(0, env_rows[2]["task_dir_count"])
+            self.assertFalse(env_rows[2]["deduped_duplicate"])
+
+            # Verify valid JSON output with no leaked paths.
+            serialized = json.dumps(report, allow_nan=False)
+            self.assertNotIn(str(root), serialized)
+            self.assertNotIn("loop-a", serialized)
+            self.assertNotIn("dangling", serialized)
+
+    def test_windows_override_separator_and_separator_only(self):
+        sep_only = cline_usage.inspect_cline_roots(
+            home=r"C:\SyntheticUser",
+            env={"TOKENS_CLINE_DIR": ";;;   ;"},
+            platform_name="win32",
+        )
+        self.assertFalse(sep_only["configured_override"])
+        self.assertEqual(27, sep_only["summary"]["total_candidates"])
+
+        multi = cline_usage.inspect_cline_roots(
+            home=r"C:\SyntheticUser",
+            env={"TOKENS_CLINE_DIR": r"D:\one;D:\two;   "},
+            platform_name="win32",
+        )
+        self.assertTrue(multi["configured_override"])
+        self.assertEqual(29, multi["summary"]["total_candidates"])
+        self.assertEqual(["env", "env"], [r["source_kind"] for r in multi["roots"][:2]])
+        serialized = json.dumps(multi, allow_nan=False)
+        self.assertNotIn(r"D:\one", serialized)
+        self.assertNotIn(r"C:\SyntheticUser", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()
