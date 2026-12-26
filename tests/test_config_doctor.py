@@ -2723,5 +2723,140 @@ class AlertHistorySummaryTests(unittest.TestCase):
             self.assertNotIn("/Users/alice", blob)
 
 
+class ConfigLazyTimezoneTests(unittest.TestCase):
+    def _subprocess_env(self, tmp):
+        env = {
+            "HOME": tmp,
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(SRC),
+        }
+        if "TZ" in os.environ:
+            env["TZ"] = os.environ["TZ"]
+        for key in ("USERPROFILE", "SystemRoot", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        env.setdefault("USERPROFILE", tmp)
+        return env
+
+    def _run_py(self, code, tmp):
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=self._subprocess_env(tmp),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            0,
+            proc.returncode,
+            f"subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        return proc
+
+    def test_config_has_no_top_level_zoneinfo_import_or_eager_tz(self):
+        import ast
+
+        source = (SRC / "tokens_cli" / "config.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name == "zoneinfo" or alias.name.startswith("zoneinfo."),
+                        f"unexpected top-level import: {alias.name}",
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(
+                    "zoneinfo",
+                    node.module,
+                    "config.py must not eagerly import from zoneinfo at module top level",
+                )
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        self.assertNotEqual(
+                            "TZ",
+                            target.id,
+                            "config.py must not eagerly assign TZ at module top level",
+                        )
+
+    def test_cold_import_skips_zoneinfo_and_caches_lazy_tz(self):
+        code = (
+            "import json, sys\n"
+            "import tokens_cli.config as config\n"
+            "loaded_before = {m: (m in sys.modules) for m in ('zoneinfo', '_zoneinfo', 'tzdata')}\n"
+            "tz_in_dict_before = 'TZ' in config.__dict__\n"
+            "tz1 = config.TZ\n"
+            "tz2 = config.TZ\n"
+            "print(json.dumps({\n"
+            "    'loaded_before': loaded_before,\n"
+            "    'tz_in_dict_before': tz_in_dict_before,\n"
+            "    'tz_in_dict_after': 'TZ' in config.__dict__,\n"
+            "    'same_obj': tz1 is tz2,\n"
+            "    'tz_name': config.timezone_name(),\n"
+            "}))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run_py(code, tmp)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            {"zoneinfo": False, "_zoneinfo": False, "tzdata": False},
+            payload["loaded_before"],
+        )
+        self.assertFalse(payload["tz_in_dict_before"])
+        self.assertTrue(payload["tz_in_dict_after"])
+        self.assertTrue(payload["same_obj"])
+        self.assertTrue(payload["tz_name"])
+
+    def test_set_timezone_and_direct_assignment_bypass_system_probe(self):
+        code = (
+            "from datetime import timezone\n"
+            "from unittest import mock\n"
+            "import tokens_cli.config as config\n"
+            "with mock.patch.object(config, '_system_timezone', side_effect=AssertionError('must not probe')):\n"
+            "    config.set_timezone('UTC')\n"
+            "    assert config.timezone_name() == 'UTC'\n"
+            "    assert config.TZ.key == 'UTC'\n"
+            "    del config.TZ\n"
+            "    config.TZ = timezone.utc\n"
+            "    assert config.TZ is timezone.utc\n"
+            "    assert config.timezone_name() == 'UTC'\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_py(code, tmp)
+
+    def test_from_import_zoneinfo_and_mock_patch_restore(self):
+        code = (
+            "from datetime import timezone\n"
+            "from unittest import mock\n"
+            "from tokens_cli.config import ZoneInfo, ZoneInfoNotFoundError\n"
+            "import tokens_cli.config as config\n"
+            "assert 'ZoneInfo' in config.__dict__\n"
+            "assert 'ZoneInfoNotFoundError' in config.__dict__\n"
+            "assert ZoneInfo('UTC').key == 'UTC'\n"
+            "try:\n"
+            "    ZoneInfo('Mars/Olympus')\n"
+            "except ZoneInfoNotFoundError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('expected ZoneInfoNotFoundError')\n"
+            "with mock.patch('tokens_cli.config.TZ', timezone.utc):\n"
+            "    assert config.TZ is timezone.utc\n"
+            "    assert config.timezone_name() == 'UTC'\n"
+            "restored = config.TZ\n"
+            "with mock.patch('tokens_cli.config.TZ', timezone.utc):\n"
+            "    assert config.TZ is timezone.utc\n"
+            "assert config.TZ is restored\n"
+            "try:\n"
+            "    getattr(config, 'NO_SUCH_ATTR_FOR_TEST')\n"
+            "except AttributeError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('expected AttributeError')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self._run_py(code, tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

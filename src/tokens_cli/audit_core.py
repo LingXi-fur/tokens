@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-import hashlib
 import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def __getattr__(name: str) -> Any:
+    if name == "hashlib":
+        import hashlib as _mod
+
+        globals()[name] = _mod
+        return _mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}")
 _SAFE_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9 ._+-]{0,63})?")
@@ -777,8 +785,9 @@ def _parse_iso_utc(raw_ts: Any) -> Optional[datetime]:
 
 def _hash_session_key(source: str, session_id: str) -> str:
     """Return a deterministic, irreversible short SHA-256 session alias."""
+    hashlib_mod = globals().get("hashlib") or __getattr__("hashlib")
     payload = f"{source}\x00{session_id}".encode("utf-8", errors="replace")
-    return f"s_{hashlib.sha256(payload).hexdigest()[:8]}"
+    return f"s_{hashlib_mod.sha256(payload).hexdigest()[:8]}"
 
 
 def _is_record_sequence(records: Any) -> bool:
@@ -1428,3 +1437,445 @@ def compare_efficiency_periods(
         },
         "top_movers": movers,
     }
+
+
+_MD_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
+_MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
+_MD_SEV_EN = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
+_MD_SEV_ZH = {"high": "高", "medium": "中", "low": "低"}
+_MD_TREND_ZH = {
+    "improved": "改善",
+    "regressed": "回退",
+    "steady": "持平",
+    "insufficient_data": "数据不足",
+}
+_MD_TREND_EN = {
+    "improved": "improved",
+    "regressed": "regressed",
+    "steady": "steady",
+    "insufficient_data": "insufficient data",
+}
+
+
+def _md_cell(value: Any, *, fallback: str = "—") -> str:
+    """Sanitize untrusted text for safe single-cell Markdown table output."""
+    if value is None:
+        return fallback
+    text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_BIDI_RE.sub("", text)
+    text = _CTRL_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text).strip()
+    if not text:
+        return fallback
+    # Escape backslashes before pipes so `\|` cannot escape the cell separator.
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _md_line(value: Any) -> str:
+    if value is None:
+        return ""
+    text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_BIDI_RE.sub("", text)
+    text = _CTRL_RE.sub(" ", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _md_score(value: Any) -> Optional[int]:
+    fval = _non_neg_finite(value)
+    if fval is None or fval > 100.0:
+        return None
+    return int(round(fval))
+
+
+def _md_pct(rate: Optional[float]) -> str:
+    return f"{rate * 100:.1f}%" if rate is not None else "—"
+
+
+def _md_usd(value: Optional[float]) -> str:
+    return f"${value:,.2f}" if value is not None else "—"
+
+
+def _md_int_fmt(value: Any) -> str:
+    fval = _non_neg_finite(value)
+    if fval is None:
+        return "—"
+    return f"{int(fval):,}"
+
+
+def _md_arrow(delta: Optional[float]) -> str:
+    if delta is None:
+        return ""
+    if delta > 0.0:
+        return "↑ "
+    if delta < 0.0:
+        return "↓ "
+    return "→ "
+
+
+def _md_extract_ratio(mapping: Dict[str, Any], direct_keys: Tuple[str, ...], num_key: str, denom_keys: Tuple[str, ...]) -> Optional[float]:
+    for key in direct_keys:
+        rate = _rate_value(mapping.get(key))
+        if rate is not None:
+            return rate
+    num = _non_neg_finite(mapping.get(num_key))
+    if num is None:
+        return None
+    for dkey in denom_keys:
+        denom = _non_neg_finite(mapping.get(dkey))
+        if denom is not None and denom > 0.0:
+            ratio = num / denom
+            if math.isfinite(ratio) and 0.0 <= ratio <= 1.0:
+                return ratio
+    return None
+
+
+def _render_single_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str:
+    summary = _sub(report, "summary")
+    score = _md_score(report.get("score"))
+    raw_grade = _md_cell(report.get("grade"), fallback="")
+    grade = raw_grade if raw_grade else None
+
+    raw_deductions = report.get("deductions")
+    deductions = [d for d in raw_deductions if isinstance(d, dict)] if isinstance(raw_deductions, list) else []
+    ded_by_code: Dict[str, int] = {}
+    for item in deductions:
+        code = _md_line(item.get("code"))
+        pts = _count(item.get("points"))
+        if code:
+            ded_by_code[code] = pts
+    ded_total = _count(summary.get("deduction_total"))
+    if ded_total == 0 and ded_by_code:
+        ded_total = sum(ded_by_code.values())
+
+    raw_recs = report.get("recommendations")
+    recs = [r for r in raw_recs if isinstance(r, dict)] if isinstance(raw_recs, list) else []
+
+    cache_rate = _rate_value(report.get("cache_hit_rate"))
+    if cache_rate is None:
+        cache_rate = _rate_value(summary.get("cache_hit_rate"))
+    if cache_rate is None:
+        for rec in recs:
+            if rec.get("code") == "cache_efficiency":
+                cache_rate = _rate_value(_sub(rec, "evidence").get("current_rate"))
+                if cache_rate is not None:
+                    break
+
+    reasoning_rate = _md_extract_ratio(report, ("reasoning_share", "reasoning_rate"), "reasoning_tokens", ("total_tokens", "tokens"))
+    if reasoning_rate is None:
+        reasoning_rate = _md_extract_ratio(summary, ("reasoning_share", "reasoning_rate"), "reasoning_tokens", ("total_tokens", "tokens"))
+
+    output_rate = _md_extract_ratio(report, ("output_share", "output_rate"), "output_tokens", ("total_tokens", "tokens"))
+    if output_rate is None:
+        output_rate = _md_extract_ratio(summary, ("output_share", "output_rate"), "output_tokens", ("total_tokens", "tokens"))
+
+    has_data = bool(summary.get("has_data")) or score is not None or bool(recs) or bool(deductions)
+    unpriced_tokens = _count(summary.get("unpriced_tokens"))
+    unpriced_records = _count(summary.get("unpriced_records"))
+    unpriced_rec_found = False
+    for rec in recs:
+        if rec.get("code") == "unpriced_blindspot":
+            unpriced_rec_found = True
+            ev = _sub(rec, "evidence")
+            if unpriced_tokens == 0:
+                unpriced_tokens = _count(ev.get("unpriced_tokens"))
+
+    title = "### 效率评分卡" if is_zh else "### Efficiency Scorecard"
+    lines = [title, ""]
+    if not has_data:
+        lines.append("数据不足，暂无法生成效率评分。" if is_zh else "Insufficient data to score efficiency.")
+        return "\n".join(lines)
+
+    if score is not None:
+        if is_zh:
+            grade_part = f"（{grade}）" if grade else ""
+            lines.append(f"**评分：** {score} / 100{grade_part} · **扣分：** -{ded_total}")
+        else:
+            grade_part = f" ({grade})" if grade else ""
+            lines.append(f"**Score:** {score} / 100{grade_part} · **Deductions:** -{ded_total}")
+    else:
+        lines.append("**评分：** 暂无" if is_zh else "**Score:** N/A")
+
+    lines.append("")
+    if is_zh:
+        lines.append("| 指标 | 数值 |")
+        lines.append("| :--- | ---: |")
+        score_cell = f"{score} / 100 ({grade})" if (score is not None and grade) else (f"{score} / 100" if score is not None else "—")
+        lines.append(f"| 效率评分 | {_md_cell(score_cell)} |")
+        lines.append(f"| 缓存命中率 | {_md_pct(cache_rate)} |")
+        if reasoning_rate is not None:
+            lines.append(f"| 推理占比 | {_md_pct(reasoning_rate)} |")
+        if output_rate is not None:
+            lines.append(f"| 输出占比 | {_md_pct(output_rate)} |")
+        lines.append(f"| 扣分合计 | -{ded_total} |")
+    else:
+        lines.append("| Metric | Value |")
+        lines.append("| :--- | ---: |")
+        score_cell = f"{score} / 100 ({grade})" if (score is not None and grade) else (f"{score} / 100" if score is not None else "—")
+        lines.append(f"| Efficiency score | {_md_cell(score_cell)} |")
+        lines.append(f"| Cache hit rate | {_md_pct(cache_rate)} |")
+        if reasoning_rate is not None:
+            lines.append(f"| Reasoning share | {_md_pct(reasoning_rate)} |")
+        if output_rate is not None:
+            lines.append(f"| Output share | {_md_pct(output_rate)} |")
+        lines.append(f"| Deductions | -{ded_total} |")
+
+    if unpriced_rec_found or unpriced_tokens > 0 or unpriced_records > 0:
+        lines.append("")
+        if is_zh:
+            detail_parts = []
+            if unpriced_tokens > 0:
+                detail_parts.append(f"{unpriced_tokens:,} 个 token")
+            if unpriced_records > 0:
+                detail_parts.append(f"{unpriced_records:,} 条记录")
+            detail_str = "、".join(detail_parts) if detail_parts else "部分用量"
+            lines.append(f"> 定价提示：存在未定价用量（{detail_str}），费用估算为部分结果。")
+        else:
+            detail_parts = []
+            if unpriced_tokens > 0:
+                detail_parts.append(f"{unpriced_tokens:,} token(s)")
+            if unpriced_records > 0:
+                detail_parts.append(f"{unpriced_records:,} record(s)")
+            detail_str = ", ".join(detail_parts) if detail_parts else "some usage"
+            lines.append(f"> Pricing note: {detail_str} unpriced; cost estimates are partial.")
+
+    lines.append("")
+    lines.append("**主要优化机会**" if is_zh else "**Top opportunities**")
+    if not recs:
+        lines.append("- 未发现明显效率问题。" if is_zh else "- No efficiency issues detected.")
+    else:
+        anon = bool(report.get("anonymized"))
+        for rec in recs[:5]:
+            code = _md_line(rec.get("code"))
+            sev_key = _md_line(rec.get("severity")).lower()
+            sev_label = (_MD_SEV_ZH if is_zh else _MD_SEV_EN).get(sev_key, sev_key.upper() or "INFO")
+            msg = _md_cell(rec.get("zh") if is_zh else rec.get("en"), fallback="")
+            if not msg:
+                msg = _md_cell(rec.get("en") if is_zh else rec.get("zh"), fallback=code or "—")
+            if anon and code == "spend_driver":
+                ev = _sub(rec, "evidence")
+                scope = _md_line(ev.get("scope"))
+                pct_val = _finite(ev.get("share_pct"))
+                alias_lbl = (
+                    ("模型" if scope == "model" else "工具" if scope == "source" else "项目" if scope == "project" else "主要项")
+                    if is_zh
+                    else (scope.capitalize() if scope in ("model", "source", "project") else "Primary driver")
+                )
+                if pct_val is not None:
+                    msg = f"{alias_lbl} 贡献了 {pct_val:.1f}% 增幅" if is_zh else f"{alias_lbl} drove {pct_val:.1f}% of the spend increase"
+                else:
+                    msg = f"{alias_lbl} 贡献了主要花费增幅" if is_zh else f"{alias_lbl} drove the primary spend increase"
+            pts = ded_by_code.get(code, 0)
+            pts_suffix = f" (-{pts})" if pts > 0 else ""
+            lines.append(f"- [{_md_cell(sev_label)}] {msg}{pts_suffix}")
+
+    lines.append("")
+    lines.append("> 基于参考价格估算，非实际账单。" if is_zh else "> Estimated from reference pricing, not actual billing.")
+    return "\n".join(lines)
+
+
+def _render_comparison_efficiency_md(report: Dict[str, Any], is_zh: bool) -> str:
+    cur = _sub(report, "current")
+    prior = _sub(report, "prior")
+    deltas = _sub(report, "deltas")
+    anon = bool(report.get("anonymized"))
+
+    cur_calls = _count(cur.get("calls"))
+    prior_calls = _count(prior.get("calls"))
+    cur_unpriced_rec = _count(cur.get("unpriced_records"))
+    prior_unpriced_rec = _count(prior.get("unpriced_records"))
+    cur_unpriced_tok = _count(cur.get("unpriced_tokens"))
+    prior_unpriced_tok = _count(prior.get("unpriced_tokens"))
+    cur_unpriced = cur_unpriced_rec + cur_unpriced_tok
+    prior_unpriced = prior_unpriced_rec + prior_unpriced_tok
+
+    title = "### 效率对比评分卡" if is_zh else "### Efficiency Comparison"
+    lines = [title, ""]
+    if cur_calls == 0 and prior_calls == 0 and cur_unpriced == 0 and prior_unpriced == 0:
+        lines.append("双期均无可用数据，暂无法生成对比评分卡。" if is_zh else "No data in either period to compare.")
+        return "\n".join(lines)
+
+    cur_score = _md_score(cur.get("efficiency_score"))
+    prior_score = _md_score(prior.get("efficiency_score"))
+    cur_grade = _md_cell(cur.get("grade"), fallback="") or None
+    prior_grade = _md_cell(prior.get("grade"), fallback="") or None
+    score_delta = _finite(deltas.get("efficiency_score_delta"))
+    trend_raw = _md_line(deltas.get("trend")).lower()
+    trend_label = (_MD_TREND_ZH if is_zh else _MD_TREND_EN).get(trend_raw, _md_cell(trend_raw, fallback="—"))
+
+    def _fmt_score_badge(sc: Optional[int], gr: Optional[str]) -> str:
+        if sc is None:
+            return "—"
+        return f"{sc} ({gr})" if gr else str(sc)
+
+    cur_badge = _fmt_score_badge(cur_score, cur_grade)
+    prior_badge = _fmt_score_badge(prior_score, prior_grade)
+    score_delta_cell = "—"
+    if score_delta is not None:
+        sd_int = int(round(score_delta))
+        score_delta_cell = f"{_md_arrow(score_delta)}{sd_int:+d}" if sd_int != 0 else "→ 0"
+
+    if is_zh:
+        lines.append(f"**评分：** {_md_cell(cur_badge)} 对比 {_md_cell(prior_badge)} · {score_delta_cell} · **趋势：** {trend_label}")
+    else:
+        lines.append(f"**Score:** {_md_cell(cur_badge)} vs {_md_cell(prior_badge)} · {score_delta_cell} · **Trend:** {trend_label}")
+
+    cur_spend = _non_neg_finite(cur.get("spend_usd"))
+    prior_spend = _non_neg_finite(prior.get("spend_usd"))
+    spend_delta = _finite(deltas.get("spend_usd"))
+    spend_pct = _finite(deltas.get("spend_pct"))
+
+    def _spend_cell(val: Optional[float], calls: int, unpriced: int) -> str:
+        if unpriced > 0 and (val is None or calls == 0):
+            return "未定价" if is_zh else "unpriced"
+        if val is None:
+            return ("未定价" if is_zh else "unpriced") if calls > 0 else "—"
+        if unpriced > 0:
+            return f"估 {_md_usd(val)}" if is_zh else f"{_md_usd(val)} est"
+        return _md_usd(val)
+
+    def _fmt_delta_usd(d_usd: Optional[float], d_pct: Optional[float], *, suppress: bool = False) -> str:
+        if suppress or d_usd is None:
+            return "—"
+        arrow = _md_arrow(d_usd)
+        sign = "+" if d_usd > 0.0 else ("-" if d_usd < 0.0 else "")
+        base = f"{arrow}{sign}${abs(d_usd):,.2f}"
+        if d_pct is not None:
+            base += f" ({d_pct:+.1f}%)"
+        return base
+
+    cur_unit = _non_neg_finite(cur.get("effective_usd_per_1m"))
+    prior_unit = _non_neg_finite(prior.get("effective_usd_per_1m"))
+    unit_delta = _finite(deltas.get("effective_usd_per_1m"))
+    unit_pct = _finite(deltas.get("effective_usd_per_1m_pct"))
+
+    cur_tok = _non_neg_finite(cur.get("tokens"))
+    prior_tok = _non_neg_finite(prior.get("tokens"))
+    tok_delta = _finite(deltas.get("tokens"))
+    tok_pct = _finite(deltas.get("tokens_pct"))
+    tok_delta_cell = "—"
+    if tok_delta is not None:
+        tok_delta_cell = f"{_md_arrow(tok_delta)}{int(tok_delta):+,}"
+        if tok_pct is not None:
+            tok_delta_cell += f" ({tok_pct:+.1f}%)"
+
+    cur_cache = _rate_value(cur.get("cache_hit_rate"))
+    prior_cache = _rate_value(prior.get("cache_hit_rate"))
+    cache_pp = _finite(deltas.get("cache_hit_rate_pp"))
+    cache_delta_cell = f"{_md_arrow(cache_pp)}{cache_pp:+.1f}pp" if cache_pp is not None else "—"
+
+    cur_reason = _md_extract_ratio(cur, ("reasoning_share", "reasoning_rate"), "reasoning_tokens", ("tokens", "total_tokens"))
+    prior_reason = _md_extract_ratio(prior, ("reasoning_share", "reasoning_rate"), "reasoning_tokens", ("tokens", "total_tokens"))
+    cur_out = _md_extract_ratio(cur, ("output_share", "output_rate"), "output_tokens", ("tokens", "total_tokens"))
+    prior_out = _md_extract_ratio(prior, ("output_share", "output_rate"), "output_tokens", ("tokens", "total_tokens"))
+
+    suppress_spend_delta = (
+        cur_spend is None
+        or prior_spend is None
+        or (cur_unpriced > 0 and cur_calls == 0)
+        or (prior_unpriced > 0 and prior_calls == 0)
+    )
+
+    lines.append("")
+    if is_zh:
+        lines.append("| 指标 | 本期 | 上期 | 变化 |")
+        lines.append("| :--- | ---: | ---: | ---: |")
+        lines.append(f"| 效率评分 | {_md_cell(cur_badge)} | {_md_cell(prior_badge)} | {_md_cell(score_delta_cell)} |")
+        lines.append(
+            f"| 估算花费 | {_spend_cell(cur_spend, cur_calls, cur_unpriced)} "
+            f"| {_spend_cell(prior_spend, prior_calls, prior_unpriced)} "
+            f"| {_fmt_delta_usd(spend_delta, spend_pct, suppress=suppress_spend_delta)} |"
+        )
+        lines.append(f"| 单位成本 ($/1M) | {_md_usd(cur_unit)} | {_md_usd(prior_unit)} | {_fmt_delta_usd(unit_delta, unit_pct)} |")
+        lines.append(f"| Token 总量 | {_md_int_fmt(cur_tok)} | {_md_int_fmt(prior_tok)} | {_md_cell(tok_delta_cell)} |")
+        lines.append(f"| 缓存命中率 | {_md_pct(cur_cache)} | {_md_pct(prior_cache)} | {_md_cell(cache_delta_cell)} |")
+        if cur_reason is not None or prior_reason is not None:
+            r_delta = f"{_md_arrow(cur_reason - prior_reason)}{(cur_reason - prior_reason) * 100:+.1f}pp" if (cur_reason is not None and prior_reason is not None) else "—"
+            lines.append(f"| 推理占比 | {_md_pct(cur_reason)} | {_md_pct(prior_reason)} | {r_delta} |")
+        if cur_out is not None or prior_out is not None:
+            o_delta = f"{_md_arrow(cur_out - prior_out)}{(cur_out - prior_out) * 100:+.1f}pp" if (cur_out is not None and prior_out is not None) else "—"
+            lines.append(f"| 输出占比 | {_md_pct(cur_out)} | {_md_pct(prior_out)} | {o_delta} |")
+    else:
+        lines.append("| Metric | Current | Prior | Delta |")
+        lines.append("| :--- | ---: | ---: | ---: |")
+        lines.append(f"| Efficiency score | {_md_cell(cur_badge)} | {_md_cell(prior_badge)} | {_md_cell(score_delta_cell)} |")
+        lines.append(
+            f"| Spend | {_spend_cell(cur_spend, cur_calls, cur_unpriced)} "
+            f"| {_spend_cell(prior_spend, prior_calls, prior_unpriced)} "
+            f"| {_fmt_delta_usd(spend_delta, spend_pct, suppress=suppress_spend_delta)} |"
+        )
+        lines.append(f"| Effective $/1M | {_md_usd(cur_unit)} | {_md_usd(prior_unit)} | {_fmt_delta_usd(unit_delta, unit_pct)} |")
+        lines.append(f"| Tokens | {_md_int_fmt(cur_tok)} | {_md_int_fmt(prior_tok)} | {_md_cell(tok_delta_cell)} |")
+        lines.append(f"| Cache hit rate | {_md_pct(cur_cache)} | {_md_pct(prior_cache)} | {_md_cell(cache_delta_cell)} |")
+        if cur_reason is not None or prior_reason is not None:
+            r_delta = f"{_md_arrow(cur_reason - prior_reason)}{(cur_reason - prior_reason) * 100:+.1f}pp" if (cur_reason is not None and prior_reason is not None) else "—"
+            lines.append(f"| Reasoning share | {_md_pct(cur_reason)} | {_md_pct(prior_reason)} | {r_delta} |")
+        if cur_out is not None or prior_out is not None:
+            o_delta = f"{_md_arrow(cur_out - prior_out)}{(cur_out - prior_out) * 100:+.1f}pp" if (cur_out is not None and prior_out is not None) else "—"
+            lines.append(f"| Output share | {_md_pct(cur_out)} | {_md_pct(prior_out)} | {o_delta} |")
+
+    if cur_unpriced > 0 or prior_unpriced > 0:
+        lines.append("")
+
+        def _unpriced_period_desc(rec_cnt: int, tok_cnt: int) -> str:
+            parts = []
+            if rec_cnt > 0:
+                parts.append(f"{rec_cnt:,} 条记录" if is_zh else f"{rec_cnt:,} record(s)")
+            if tok_cnt > 0:
+                parts.append(f"{tok_cnt:,} 个 token" if is_zh else f"{tok_cnt:,} token(s)")
+            if not parts:
+                return "0"
+            return "、".join(parts) if is_zh else ", ".join(parts)
+
+        cur_desc = _unpriced_period_desc(cur_unpriced_rec, cur_unpriced_tok)
+        prior_desc = _unpriced_period_desc(prior_unpriced_rec, prior_unpriced_tok)
+        if is_zh:
+            lines.append(
+                f"> 定价提示：存在未定价用量（本期 {cur_desc}；上期 {prior_desc}），未计入花费统计。"
+            )
+        else:
+            lines.append(
+                f"> Pricing note: unpriced usage excluded from spend totals (current: {cur_desc}; prior: {prior_desc})."
+            )
+
+    raw_movers = report.get("top_movers")
+    movers = [m for m in raw_movers if isinstance(m, dict)] if isinstance(raw_movers, list) else []
+    if movers:
+        lines.append("")
+        lines.append("**主要变动模型**" if is_zh else "**Top model movers**")
+        if is_zh:
+            lines.append("| 模型 | 本期 | 上期 | 变化 |")
+        else:
+            lines.append("| Model | Current | Prior | Delta |")
+        lines.append("| :--- | ---: | ---: | ---: |")
+        for idx, mover in enumerate(movers[:5], start=1):
+            label = f"Model-{idx}" if anon else _md_cell(mover.get("model"), fallback="Model")
+            m_cur = _non_neg_finite(mover.get("current_spend_usd"))
+            m_prior = _non_neg_finite(mover.get("prior_spend_usd"))
+            m_delta = _finite(mover.get("delta_spend_usd"))
+            m_pct = _finite(mover.get("delta_pct"))
+            if m_pct is None and m_prior == 0.0 and (m_cur or 0.0) > 0.0:
+                m_delta_cell = f"{_md_arrow(m_delta)}新增" if is_zh else f"{_md_arrow(m_delta)}new"
+            else:
+                m_delta_cell = _fmt_delta_usd(m_delta, m_pct)
+            lines.append(f"| {label} | {_md_usd(m_cur)} | {_md_usd(m_prior)} | {m_delta_cell} |")
+
+    lines.append("")
+    lines.append("> 基于参考价格估算，非实际账单。" if is_zh else "> Estimated from reference pricing, not actual billing.")
+    return "\n".join(lines)
+
+
+def render_efficiency_markdown(report: Dict[str, Any], lang: str = "en") -> str:
+    """Render an ``analyze_efficiency`` or ``compare_efficiency_periods`` report as Markdown."""
+    is_zh = lang == "zh"
+    if not isinstance(report, dict):
+        title = "### 效率评分卡" if is_zh else "### Efficiency Scorecard"
+        body = "数据不足，暂无法生成效率评分。" if is_zh else "Insufficient data to score efficiency."
+        return f"{title}\n\n{body}"
+    is_comparison = isinstance(report.get("current"), dict) and (
+        isinstance(report.get("prior"), dict) or isinstance(report.get("deltas"), dict)
+    )
+    if is_comparison:
+        return _render_comparison_efficiency_md(report, is_zh=is_zh)
+    return _render_single_efficiency_md(report, is_zh=is_zh)
