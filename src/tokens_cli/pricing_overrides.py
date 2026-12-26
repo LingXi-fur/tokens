@@ -16,12 +16,14 @@ Hard guarantees:
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import json
 import os
 import re
 import tempfile
+import unicodedata
 from typing import Any
 
 from . import config
@@ -1049,3 +1051,185 @@ def diff_overrides_payloads(
             "unchanged_count": unchanged_count,
         },
     }
+
+
+_COMPOSE_CONFLICT_MODES = ("last", "first", "error")
+_COMPOSE_RATE_KEYS = ("input", "output", "cache_read", "cache_write", "free", "reasoning")
+
+
+def _compose_rate_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(entry.get(key) for key in _COMPOSE_RATE_KEYS)
+
+
+def compose_overrides_payloads(
+    *payloads: Any,
+    on_conflict: str = "last",
+) -> dict[str, Any]:
+    """Merge several override payloads (in order) into one portable payload.
+
+    ``on_conflict`` decides what happens when the same model appears in more
+    than one payload with *different* rates (``free`` flag, the four rate
+    fields and ``reasoning`` are compared exactly; ``note`` is not):
+
+    * ``"last"``  - the later payload wins (default);
+    * ``"first"`` - the earlier payload is kept;
+    * ``"error"`` - raise ``ValueError`` naming the model and the source indexes.
+
+    Identical rates are never a conflict. The result is
+    ``{"schema_version", "overrides", "conflicts"}``; it can be passed straight
+    to :func:`plan_overrides_import` / :func:`import_overrides_payload` (the extra
+    ``conflicts`` key is ignored there). Each conflict is
+    ``{"model", "kept_source", "dropped_sources"}`` with 0-based indexes into
+    ``payloads``. Pure: inputs are never mutated and nothing touches disk.
+    """
+    if not isinstance(on_conflict, str) or on_conflict not in _COMPOSE_CONFLICT_MODES:
+        raise ValueError(
+            f"invalid on_conflict {on_conflict!r}; expected one of: "
+            + ", ".join(_COMPOSE_CONFLICT_MODES)
+        )
+    if not payloads:
+        raise ValueError("compose_overrides_payloads needs at least one payload")
+
+    sources: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, payload in enumerate(payloads):
+        try:
+            parsed = _parse_payload_with_reasoning(payload)
+        except ValueError as exc:
+            raise ValueError(f"invalid payload at source index {idx}: {exc}") from exc
+        for model, entry in parsed.items():
+            sources.setdefault(model, []).append((idx, entry))
+
+    merged: dict[str, dict[str, Any]] = {}
+    conflicts: list[dict[str, Any]] = []
+    for model in sorted(sources.keys()):
+        candidates = sources[model]
+        winner_idx, winner = candidates[0] if on_conflict == "first" else candidates[-1]
+        win_key = _compose_rate_key(winner)
+        dropped = [idx for idx, entry in candidates if _compose_rate_key(entry) != win_key]
+        if dropped:
+            if on_conflict == "error":
+                differing = sorted({idx for idx, _entry in candidates})
+                raise ValueError(
+                    f"conflicting rates for model {model!r} across source indexes "
+                    f"{differing}; use on_conflict='last' or 'first' to resolve"
+                )
+            conflicts.append(
+                {
+                    "model": model,
+                    "kept_source": winner_idx,
+                    "dropped_sources": dropped,
+                }
+            )
+        merged[model] = copy.deepcopy(winner)
+
+    if len(merged) > MAX_IMPORT_ENTRIES:
+        raise ValueError(
+            f"too many models after composing: {len(merged)} > {MAX_IMPORT_ENTRIES}"
+        )
+    return {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "overrides": merged,
+        "conflicts": conflicts,
+    }
+
+
+_MD_LANGS = ("en", "zh")
+_MD_HEADERS = {
+    "en": ("Model", "Input", "Output", "Cache read", "Cache write", "Reasoning", "Note"),
+    "zh": ("模型", "输入", "输出", "缓存读取", "缓存写入", "推理", "备注"),
+}
+_MD_UNIT = {"en": "Unit: $/1M tokens", "zh": "单位：$/1M tokens"}
+_MD_EMPTY = {"en": "_No pricing overrides._", "zh": "_暂无定价覆盖。_"}
+_MD_FREE = {"en": "**Free**", "zh": "**免费**"}
+_MD_NONE = {"en": "-", "zh": "—"}
+_MD_MAX_TITLE_LEN = 120
+
+
+def _md_base_clean(value: Any, lang: str) -> str:
+    """Strip control/format/line-separator chars, collapse whitespace, ASCII-fold for EN."""
+    out: list[str] = []
+    for ch in str(value):
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        elif cat == "Cf":
+            continue
+        elif cat == "Cs":
+            out.append("\ufffd" if lang != "en" else "?")
+        elif lang == "en" and ord(ch) > 0x7E:
+            out.append(" " if ch.isspace() else "{U+%04X}" % ord(ch))
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _md_text_cell(value: Any, lang: str) -> str:
+    text = _md_base_clean(value, lang).replace("`", "'")
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = text.replace("\\", "\\\\").replace("|", "&#124;")
+    for ch in "*_[]~$":
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+def _md_model_cell(model: str, lang: str) -> str:
+    text = _md_base_clean(model, lang).replace("`", "'").replace("\\", "/")
+    text = text.replace("|", "\\|") or "?"
+    return "`" + text + "`"
+
+
+def _md_rate_cell(value: Any, lang: str) -> str:
+    if value is None:
+        return _MD_NONE[lang]
+    return "$" + format_rate_str(value)
+
+
+def render_overrides_markdown(
+    payload: Any,
+    *,
+    lang: str = "en",
+    title: str | None = None,
+) -> str:
+    """Render an overrides payload as a GitHub-flavored Markdown review table.
+
+    Columns: Model / Input / Output / Cache read / Cache write / Reasoning / Note,
+    priced in ``$/1M tokens``, rows sorted by model name. Missing rates show ``-``
+    (EN) or ``—`` (ZH); free models show ``$0`` plus a bold *Free* marker in Note.
+    Cell text is sanitized against table injection (pipes, backticks, newlines,
+    control chars, ``U+2028``/``U+2029``, HTML angle brackets); EN output is pure
+    ASCII (hence ``cp1252``-safe). Pure: never mutates ``payload`` or touches disk.
+    """
+    if not isinstance(lang, str) or lang not in _MD_LANGS:
+        raise ValueError(f"invalid lang {lang!r}; expected one of: " + ", ".join(_MD_LANGS))
+    if title is not None and not isinstance(title, str):
+        raise ValueError("title must be a string or None")
+    parsed = _parse_payload_with_reasoning(payload)
+
+    lines: list[str] = []
+    if title is not None:
+        clean_title = _md_text_cell(_md_base_clean(title, lang)[:_MD_MAX_TITLE_LEN], lang)
+        if clean_title:
+            lines.append("### " + clean_title)
+            lines.append("")
+    if not parsed:
+        lines.append(_MD_EMPTY[lang])
+        return "\n".join(lines) + "\n"
+
+    lines.append(_MD_UNIT[lang])
+    lines.append("")
+    lines.append("| " + " | ".join(_MD_HEADERS[lang]) + " |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
+    for model in sorted(parsed.keys()):
+        entry = parsed[model]
+        note_parts: list[str] = []
+        if entry.get("free") is True:
+            note_parts.append(_MD_FREE[lang])
+        note = entry.get("note")
+        if note:
+            note_parts.append(_md_text_cell(note, lang))
+        cells = [_md_model_cell(model, lang)]
+        for field in _DIFF_RATE_FIELDS:
+            cells.append(_md_rate_cell(entry.get(field), lang))
+        cells.append(" ".join(note_parts))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
