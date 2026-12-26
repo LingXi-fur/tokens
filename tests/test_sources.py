@@ -532,5 +532,334 @@ class BenchColdScanTests(unittest.TestCase):
         self.assertEqual(before_env, os.environ.get("TOKENS_QWEN_DIR"))
 
 
+class ReaderCheckupMultiSourceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        script = ROOT / "scripts" / "reader_checkup.py"
+        spec = importlib.util.spec_from_file_location("reader_checkup_multi_mod", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.checkup = module
+
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.claude = self.root / "claude" / "projects"
+        self.gemini = self.root / "gemini" / "tmp"
+        self.codex = self.root / "codex" / "sessions"
+        self.codex_archive = self.root / "codex" / "archived_sessions"
+        self.opencode = self.root / "opencode" / "opencode.db"
+        self.pi_agent = self.root / "pi-agent"
+        self.qwen_home = self.root / "qwen-home"
+        self.antigravity = self.root / "ag"
+        self.antigravity_cli = self.root / "ag-cli"
+        self.fake_now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        self.patches = [
+            mock.patch.object(config, "CLAUDE_PROJECTS", str(self.claude)),
+            mock.patch.object(config, "GEMINI_TMP", str(self.gemini)),
+            mock.patch.object(config, "CODEX_SESSIONS", str(self.codex)),
+            mock.patch.object(config, "CODEX_ARCHIVED_SESSIONS", str(self.codex_archive)),
+            mock.patch.object(config, "OPENCODE_DB", str(self.opencode)),
+            mock.patch.object(config, "PI_SESSIONS_DIR", str(self.pi_agent / "sessions")),
+            mock.patch.object(config, "QWEN_TMP_DIR", str(self.qwen_home / "tmp")),
+            mock.patch.object(antigravity_usage, "ROOT", str(self.antigravity)),
+            mock.patch.object(antigravity_usage, "CLI_ROOT", str(self.antigravity_cli)),
+            mock.patch.dict(os.environ, {
+                "CLAUDE_CONFIG_DIR": "",
+                "CODEX_HOME": "",
+                "GEMINI_CLI_HOME": "",
+                "XDG_DATA_HOME": "",
+                "OPENCODE_DB": "",
+                "TOKENS_ANTIGRAVITY_DIR": "",
+                "PI_CODING_AGENT_DIR": "",
+                "TOKENS_QWEN_DIR": "",
+                "QWEN_HOME": "",
+            }),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.patches):
+            patcher.stop()
+        self.tmp.cleanup()
+
+    def _run_main(self, argv):
+        from datetime import datetime
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", stdout), \
+                mock.patch("sys.stderr", stderr), \
+                mock.patch.object(self.checkup, "datetime") as mock_dt:
+            mock_dt.now.return_value = self.fake_now.astimezone(config.TZ)
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            code = self.checkup.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _write_jsonl(self, path, rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+    def _assert_schema(self, payload, expected_sources):
+        self.assertEqual(1, payload["schema"])
+        for key in ("schema", "timezone", "since", "days", "sources"):
+            self.assertIn(key, payload)
+        self.assertEqual(set(expected_sources), set(payload["sources"]))
+        required = {
+            "status", "days_compared", "mismatch_days",
+            "unhandled_fields", "reader_total", "raw_total",
+        }
+        for item in payload["sources"].values():
+            self.assertEqual(required, set(item))
+
+    def test_new_sources_reconcile_json_schema_and_privacy(self):
+        secret_prompt = "SECRET_PROMPT_NEVER_EMIT_99"
+        secret_sid = "sess-private-xyz789"
+        secret_cwd = str(self.root / "secret-client-repo")
+
+        # Claude Code: duplicate msg id (first wins) + valid message + extra fields
+        claude_file = self.claude / "proj" / f"{secret_sid}.jsonl"
+        self._write_jsonl(claude_file, [
+            {
+                "type": "user", "timestamp": "2026-12-10T09:00:00Z",
+                "sessionId": secret_sid, "cwd": secret_cwd,
+                "message": {"content": secret_prompt},
+            },
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:00Z",
+                "sessionId": secret_sid, "cwd": secret_cwd,
+                "message": {
+                    "id": "msg_dup_1", "model": "claude-sonnet-4-20250514",
+                    "content": secret_prompt,
+                    "usage": {
+                        "input_tokens": 100, "output_tokens": 40,
+                        "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+                    },
+                },
+            },
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:01:00Z",
+                "sessionId": secret_sid,
+                "message": {
+                    "id": "msg_dup_1", "model": "claude-sonnet-4-20250514",
+                    "usage": {"input_tokens": 999, "output_tokens": 999},
+                },
+            },
+        ])
+
+        # Codex: modern file + legacy file with cumulative dedup
+        codex_modern = self.codex / "2026" / "12" / "rollout-modern.jsonl"
+        self._write_jsonl(codex_modern, [
+            {"type": "session_meta", "timestamp": "2026-12-10T08:00:00Z",
+             "payload": {"id": secret_sid, "model": "gpt-5", "cwd": secret_cwd}},
+            {"type": "token_usage_record", "timestamp": "2026-12-10T08:05:00Z",
+             "payload": {"thread_id": secret_sid, "response_id": "resp-1",
+                         "usage": {"input_tokens": 200, "output_tokens": 50,
+                                   "cached_input_tokens": 30, "total_tokens": 250}}},
+            {"type": "token_usage_record", "timestamp": "2026-12-10T08:06:00Z",
+             "payload": {"thread_id": secret_sid, "response_id": "resp-1",
+                         "usage": {"input_tokens": 200, "output_tokens": 50,
+                                   "cached_input_tokens": 30, "total_tokens": 250}}},
+        ])
+        codex_legacy = self.codex / "2026" / "12" / "rollout-legacy.jsonl"
+        cum = {"input_tokens": 120, "output_tokens": 30,
+               "cached_input_tokens": 0, "reasoning_output_tokens": 0,
+               "total_tokens": 150}
+        self._write_jsonl(codex_legacy, [
+            {"type": "session_meta", "timestamp": "2026-12-10T09:00:00Z",
+             "payload": {"id": secret_sid + "-legacy", "model": "gpt-5"}},
+            {"type": "event_msg", "timestamp": "2026-12-10T09:05:00Z",
+             "payload": {"type": "token_count",
+                         "info": {"last_token_usage": cum, "total_token_usage": cum}}},
+            {"type": "event_msg", "timestamp": "2026-12-10T09:06:00Z",
+             "payload": {"type": "token_count",
+                         "info": {"last_token_usage": cum, "total_token_usage": cum}}},
+        ])
+
+        # Pi: assistant message + duplicate id + NaN line skipped
+        pi_file = self.pi_agent / "sessions" / f"{secret_sid}.jsonl"
+        self._write_jsonl(pi_file, [
+            {"type": "session", "id": secret_sid, "cwd": secret_cwd},
+            {"type": "model_change", "id": "mc1", "modelId": "claude-sonnet-4", "provider": "anthropic"},
+            {"type": "message", "id": "pi-1", "parentId": "mc1",
+             "timestamp": "2026-12-10T11:00:00Z",
+             "message": {"role": "assistant", "content": secret_prompt,
+                         "usage": {"input": 80, "output": 20, "cacheRead": 10,
+                                   "cacheWrite": 5, "totalTokens": 115}}},
+            {"type": "message", "id": "pi-1", "parentId": "mc1",
+             "timestamp": "2026-12-10T11:01:00Z",
+             "message": {"role": "assistant",
+                         "usage": {"input": 500, "output": 500, "totalTokens": 1000}}},
+        ])
+        with open(pi_file, "a", encoding="utf-8") as handle:
+            handle.write('{"type":"message","id":"pi-bad","message":{"role":"assistant","usage":{"input":NaN}}}\n')
+
+        # Qwen: session-*.json and token-usage-*.jsonl
+        qwen_chat = self.qwen_home / "tmp" / "proj" / "chats" / "session-1.json"
+        qwen_chat.parent.mkdir(parents=True, exist_ok=True)
+        qwen_chat.write_text(json.dumps({
+            "sessionId": secret_sid, "model": "qwen3-coder",
+            "messages": [
+                {"type": "user", "content": secret_prompt},
+                {"id": "q1", "type": "gemini", "timestamp": "2026-12-10T12:00:00Z",
+                 "content": secret_prompt,
+                 "tokens": {"input": 60, "output": 20, "cached": 10,
+                            "thoughts": 5, "tool": 0, "total": 85}},
+            ],
+        }), encoding="utf-8")
+        qwen_usage = self.qwen_home / "usage" / "token-usage-2026-12.jsonl"
+        self._write_jsonl(qwen_usage, [
+            {"requestId": "qr1", "sessionId": secret_sid, "model": "qwen3-coder",
+             "timestamp": "2026-12-10T12:30:00Z",
+             "usage": {"input_tokens": 40, "output_tokens": 10,
+                       "cache_read_input_tokens": 5}},
+        ])
+
+        mtimes = {p: os.stat(p).st_mtime_ns
+                  for p in (claude_file, codex_modern, codex_legacy, pi_file, qwen_chat, qwen_usage)}
+        code, stdout, stderr = self._run_main([
+            "--sources", "claude,codex,pi,qwen", "--days", "14", "--json", "--strict",
+        ])
+        self.assertEqual(0, code, stderr + stdout)
+
+        def _no_nan(token):
+            raise ValueError(token)
+
+        payload = json.loads(stdout, parse_constant=_no_nan)
+        self._assert_schema(payload, ("claude", "codex", "pi", "qwen"))
+        expected_totals = {"claude": 170, "codex": 400, "pi": 115, "qwen": 140}
+        for name, total in expected_totals.items():
+            item = payload["sources"][name]
+            self.assertEqual("ok", item["status"], name)
+            self.assertEqual(1, item["days_compared"], name)
+            self.assertEqual([], item["mismatch_days"], name)
+            self.assertEqual({}, item["unhandled_fields"], name)
+            self.assertEqual(total, item["reader_total"], name)
+            self.assertEqual(total, item["raw_total"], name)
+
+        # Text output also leaks nothing and leaves files untouched
+        text_code, text_out, _ = self._run_main([
+            "--sources", "claude,codex,pi,qwen", "--days", "14", "--strict",
+        ])
+        self.assertEqual(0, text_code)
+        for blob in (stdout, text_out):
+            for secret in (secret_prompt, secret_sid, "secret-client-repo", str(self.root)):
+                self.assertNotIn(secret, blob)
+        for path, mtime in mtimes.items():
+            self.assertEqual(mtime, os.stat(path).st_mtime_ns)
+
+    def test_missing_and_unsupported_sources_do_not_fail_strict(self):
+        code, stdout, _ = self._run_main(["--sources", "all", "--json", "--strict"])
+        self.assertEqual(0, code)
+        payload = json.loads(stdout)
+        self._assert_schema(
+            payload,
+            ("gemini", "opencode", "antigravity", "claude", "codex", "pi", "qwen"),
+        )
+        for item in payload["sources"].values():
+            self.assertEqual("missing", item["status"])
+            self.assertEqual(0, item["days_compared"])
+
+        # Compressed-only and mixed modern+legacy Codex files are honestly unsupported
+        zst_file = self.codex / "2026" / "12" / "rollout-compressed.jsonl.zst"
+        zst_file.parent.mkdir(parents=True, exist_ok=True)
+        zst_file.write_bytes(b"synthetic-zst")
+        code, stdout, _ = self._run_main(["--sources", "codex", "--json", "--strict"])
+        self.assertEqual(0, code)
+        self.assertEqual("unsupported", json.loads(stdout)["sources"]["codex"]["status"])
+
+        zst_file.unlink()
+        mixed_file = self.codex / "2026" / "12" / "rollout-mixed.jsonl"
+        self._write_jsonl(mixed_file, [
+            {"type": "session_meta", "timestamp": "2026-12-10T08:00:00Z",
+             "payload": {"id": "sess-mixed", "model": "gpt-5"}},
+            {"type": "token_usage_record", "timestamp": "2026-12-10T08:05:00Z",
+             "payload": {"thread_id": "sess-mixed", "response_id": "r1",
+                         "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}},
+            {"type": "event_msg", "timestamp": "2026-12-10T08:05:00Z",
+             "payload": {"type": "token_count",
+                         "info": {"last_token_usage": {"input_tokens": 10, "output_tokens": 5,
+                                                       "total_tokens": 15},
+                                  "total_token_usage": {"input_tokens": 10, "output_tokens": 5,
+                                                        "total_tokens": 15}}}},
+        ])
+        code, stdout, _ = self._run_main(["--sources", "codex", "--json", "--strict"])
+        self.assertEqual(0, code)
+        self.assertEqual("unsupported", json.loads(stdout)["sources"]["codex"]["status"])
+
+    def test_mismatch_unhandled_and_corrupt_fail_strict(self):
+        # Unhandled numeric field + path-like key sanitized to "<other>"
+        secret_key = str(self.root / "leak-key")
+        claude_file = self.claude / "proj" / "session.jsonl"
+        self._write_jsonl(claude_file, [
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:00Z",
+                "message": {
+                    "id": "m1", "model": "claude-sonnet-4-20250514",
+                    "usage": {
+                        "input_tokens": 100, "output_tokens": 20,
+                        "reasoning_tokens": 7, secret_key: 3,
+                    },
+                },
+            },
+        ])
+        code, stdout, _ = self._run_main(["--sources", "claude", "--json", "--strict"])
+        self.assertEqual(1, code)
+        item = json.loads(stdout)["sources"]["claude"]
+        self.assertEqual({"<other>": 1, "reasoning_tokens": 1}, item["unhandled_fields"])
+        self.assertNotIn(str(self.root), stdout)
+
+        # Mismatch day detected and fails --strict
+        self._write_jsonl(claude_file, [
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:00Z",
+                "message": {
+                    "id": "m2", "model": "claude-sonnet-4-20250514",
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                },
+            },
+        ])
+        drifted = [{"date": "2026-12-10", "total": 200}]
+        with mock.patch.object(self.checkup.readers, "claude_parse", return_value=drifted):
+            code, stdout, _ = self._run_main(["--sources", "claude", "--json", "--strict"])
+        self.assertEqual(1, code)
+        item = json.loads(stdout)["sources"]["claude"]
+        self.assertEqual(1, len(item["mismatch_days"]))
+        self.assertEqual("2026-12-10", item["mismatch_days"][0]["date"])
+        self.assertEqual(200, item["reader_total"])
+        self.assertEqual(120, item["raw_total"])
+
+        # Corrupt Qwen session JSON reports status "error" and fails --strict
+        bad_qwen = self.qwen_home / "tmp" / "proj" / "chats" / "session-bad.json"
+        bad_qwen.parent.mkdir(parents=True, exist_ok=True)
+        bad_qwen.write_text("{corrupt", encoding="utf-8")
+        code, stdout, _ = self._run_main(["--sources", "qwen", "--json", "--strict"])
+        self.assertEqual(1, code)
+        self.assertEqual("error", json.loads(stdout)["sources"]["qwen"]["status"])
+
+        # Corrupt Codex event (missing response_id) reports status "error" and fails --strict
+        bad_codex = self.codex / "2026" / "12" / "rollout-bad.jsonl"
+        self._write_jsonl(bad_codex, [
+            {"type": "token_usage_record", "timestamp": "2026-12-10T08:05:00Z",
+             "payload": {"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}},
+        ])
+        code, stdout, _ = self._run_main(["--sources", "codex", "--json", "--strict"])
+        self.assertEqual(1, code)
+        self.assertEqual("error", json.loads(stdout)["sources"]["codex"]["status"])
+
+    def test_default_sources_and_cli_validation(self):
+        code, stdout, _ = self._run_main(["--json"])
+        self.assertEqual(0, code)
+        self._assert_schema(json.loads(stdout), ("gemini", "opencode", "antigravity"))
+
+        for bad in ("unknown", "claude,bogus", "claude,claude", "", "all,claude"):
+            stderr = io.StringIO()
+            with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as ctx:
+                self.checkup.main(["--sources", bad])
+            self.assertEqual(2, ctx.exception.code, bad)
+            self.assertTrue(stderr.getvalue().strip(), bad)
+
+
 if __name__ == "__main__":
     unittest.main()
