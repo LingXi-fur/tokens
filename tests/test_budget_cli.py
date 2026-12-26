@@ -3463,6 +3463,24 @@ class TestBudgetCheckMarkdownAndMutex(_TempCacheMixin, unittest.TestCase):
                     self.assertIn("--suggest", err)
                     self.assertIn("--history", err)
 
+    def test_days_in_month_leap_and_common_years(self):
+        import calendar
+
+        for year in (1900, 2000, 2024, 2025, 2026, 2100, 2400):
+            for month in range(1, 13):
+                with self.subTest(year=year, month=month):
+                    self.assertEqual(
+                        calendar.monthrange(year, month)[1],
+                        budget_cli._days_in_month(year, month),
+                    )
+        self.assertEqual(29, budget_cli._days_in_month(2000, 2))
+        self.assertEqual(29, budget_cli._days_in_month(2024, 2))
+        self.assertEqual(28, budget_cli._days_in_month(2100, 2))
+        self.assertEqual(28, budget_cli._days_in_month(2026, 2))
+        for bad_month in (-1, 0, 13):
+            with self.assertRaises(ValueError):
+                budget_cli._days_in_month(2026, bad_month)
+
 
 if __name__ == "__main__":
     unittest.main()

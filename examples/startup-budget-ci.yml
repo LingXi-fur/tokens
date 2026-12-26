@@ -1,0 +1,48 @@
+# Example GitHub Actions workflow for the CLI cold-start, module-count, and RSS gate.
+#
+# Runs `scripts/bench_startup.py` in an isolated temporary HOME with no network
+# access or real user logs, writes a compact Markdown table to the GitHub Step
+# Summary, and fails (exit 1) when any configured threshold is exceeded.
+#
+# Copy this file to `.github/workflows/startup-budget-ci.yml` in your repo.
+#
+# Tuning thresholds:
+#   - Tighten `--budget-ms`, `--budget-modules`, and `--budget-rss-mb` gradually
+#     as startup imports shrink, leaving headroom for shared CI runner jitter.
+#   - On Windows runners, peak RSS is reported as `n/a` and `--budget-rss-mb`
+#     is skipped automatically while latency and module count remain enforced.
+
+name: Startup budget gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Strict least-privilege: read-only repository access only.
+permissions:
+  contents: read
+
+jobs:
+  startup-budget:
+    name: Enforce cold-start, module, and RSS budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run startup benchmark regression gate
+        # Baseline on Linux/macOS: slim subcommands (watch/setup/budget/compare)
+        # load ~86-115 modules, while top-level version/help currently load ~242.
+        # Tighten these thresholds as top-level CLI imports are further trimmed.
+        run: |
+          python3 scripts/bench_startup.py --commands version,help,budget_status_demo,watch_demo_once_oneline,compare_help,setup_status_json --runs 3 --budget-ms 600 --budget-modules 280 --budget-rss-mb 64 --markdown >> "$GITHUB_STEP_SUMMARY"

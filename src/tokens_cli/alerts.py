@@ -33,9 +33,7 @@ Defaults and lifecycle:
 from __future__ import annotations
 
 import collections
-import hashlib
 import json
-import logging
 import math
 import os
 import re
@@ -49,7 +47,11 @@ from . import config, sources as source_registry
 
 
 def __getattr__(name):
-    if name == "platform":
+    if name == "hashlib":
+        import hashlib as _mod
+    elif name == "logging":
+        import logging as _mod
+    elif name == "platform":
         import platform as _mod
     elif name == "shutil":
         import shutil as _mod
@@ -57,12 +59,17 @@ def __getattr__(name):
         import subprocess as _mod
     elif name == "outcomes":
         from . import outcomes as _mod
+    elif name == "LOGGER":
+        logging_mod = globals()["logging"] if "logging" in globals() else __getattr__("logging")
+        _mod = logging_mod.getLogger("tokens.alerts")
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = _mod
     return _mod
 
-LOGGER = logging.getLogger("tokens.alerts")
+
+def _get_logger():
+    return globals()["LOGGER"] if "LOGGER" in globals() else __getattr__("LOGGER")
 
 #: Opt-in environment switch (must be exactly ``1``) and optional absolute
 #: per-session hourly USD threshold (unset by default).
@@ -198,7 +205,7 @@ def absolute_threshold():
         return None
     parsed = _parse_positive_decimal(raw)
     if parsed is None:
-        LOGGER.warning("ignoring invalid %s value", ABSOLUTE_ENV)
+        _get_logger().warning("ignoring invalid %s value", ABSOLUTE_ENV)
     return parsed
 
 
@@ -495,11 +502,11 @@ def notify_macos(text, runner=None):
         )
         ok = getattr(completed, "returncode", 0) == 0
         if not ok:
-            LOGGER.warning("osascript notification failed (rc=%s)",
+            _get_logger().warning("osascript notification failed (rc=%s)",
                            getattr(completed, "returncode", None))
         return ok
     except (OSError, ValueError, subprocess_mod.SubprocessError):
-        LOGGER.warning("osascript notification failed to launch")
+        _get_logger().warning("osascript notification failed to launch")
         return False
 
 
@@ -507,7 +514,7 @@ def notify_linux(text, title="tokens", runner=None):
     """Display one Linux notification via ``notify-send`` without a shell."""
     shutil_mod = globals().get("shutil") or __getattr__("shutil")
     if not shutil_mod.which("notify-send"):
-        LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
+        _get_logger().warning("spend alert: %s", _sanitize_notification_text(text))
         return False
     subprocess_mod = globals().get("subprocess") or __getattr__("subprocess")
     run = runner or subprocess_mod.run
@@ -522,11 +529,11 @@ def notify_linux(text, title="tokens", runner=None):
         )
         ok = getattr(completed, "returncode", 0) == 0
         if not ok:
-            LOGGER.warning("notify-send notification failed (rc=%s)",
+            _get_logger().warning("notify-send notification failed (rc=%s)",
                            getattr(completed, "returncode", None))
         return ok
     except (OSError, ValueError, subprocess_mod.SubprocessError):
-        LOGGER.warning("notify-send notification failed to launch")
+        _get_logger().warning("notify-send notification failed to launch")
         return False
 
 
@@ -539,13 +546,14 @@ def default_notifier(text):
         shutil_mod = globals().get("shutil") or __getattr__("shutil")
         if shutil_mod.which("notify-send"):
             return notify_linux(text)
-    LOGGER.warning("spend alert: %s", _sanitize_notification_text(text))
+    _get_logger().warning("spend alert: %s", _sanitize_notification_text(text))
     return False
 
 
 def _session_key(source, session):
     """Pseudonymous deduplication key so raw session IDs never hit disk."""
-    digest = hashlib.sha256(f"{source}\0{session}".encode("utf-8")).hexdigest()
+    hashlib_mod = globals().get("hashlib") or __getattr__("hashlib")
+    digest = hashlib_mod.sha256(f"{source}\0{session}".encode("utf-8")).hexdigest()
     return digest[:24]
 
 
@@ -669,11 +677,11 @@ def _has_unsafe_symlink_ancestor(path):
 def load_state(path=None):
     path = Path(path) if path is not None else _state_path()
     if _has_unsafe_symlink_ancestor(path):
-        LOGGER.warning("refusing to load alert state through symlinked directory")
+        _get_logger().warning("refusing to load alert state through symlinked directory")
         return _empty_state()
     try:
         if path.is_symlink():
-            LOGGER.warning("refusing to load symlinked alert state")
+            _get_logger().warning("refusing to load symlinked alert state")
             return _empty_state()
     except OSError:
         return _empty_state()
@@ -687,21 +695,21 @@ def load_state(path=None):
     except FileNotFoundError:
         return _empty_state()
     except OSError:
-        LOGGER.warning("failed to open alert state; resetting to empty")
+        _get_logger().warning("failed to open alert state; resetting to empty")
         return _empty_state()
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            LOGGER.warning("refusing to load non-regular alert state")
+            _get_logger().warning("refusing to load non-regular alert state")
             return _empty_state()
         if info.st_size > _MAX_STATE_BYTES:
-            LOGGER.warning("alert state exceeds size limit; resetting to empty")
+            _get_logger().warning("alert state exceeds size limit; resetting to empty")
             return _empty_state()
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = None
             data = json.load(handle)
     except (OSError, ValueError, RecursionError):
-        LOGGER.warning("corrupt or unreadable alert state; resetting to empty")
+        _get_logger().warning("corrupt or unreadable alert state; resetting to empty")
         return _empty_state()
     finally:
         if fd is not None:
@@ -714,7 +722,7 @@ def load_state(path=None):
             or data.get("v") != STATE_VERSION
             or not isinstance(data.get("notified"), dict)
             or not isinstance(data.get("recent"), list)):
-        LOGGER.warning("invalid alert state schema; resetting to empty")
+        _get_logger().warning("invalid alert state schema; resetting to empty")
         return _empty_state()
     return _sanitize_state(data)
 
@@ -722,7 +730,7 @@ def load_state(path=None):
 def save_state(state, path=None):
     path = Path(path) if path is not None else _state_path()
     if _has_unsafe_symlink_ancestor(path):
-        LOGGER.warning("refusing to write alert state through symlinked directory")
+        _get_logger().warning("refusing to write alert state through symlinked directory")
         return False
     try:
         try:
@@ -731,13 +739,13 @@ def save_state(state, path=None):
             target_info = None
         if target_info is not None:
             if stat.S_ISLNK(target_info.st_mode):
-                LOGGER.warning("refusing to write symlinked alert state")
+                _get_logger().warning("refusing to write symlinked alert state")
                 return False
             if not stat.S_ISREG(target_info.st_mode):
-                LOGGER.warning("refusing to overwrite non-regular alert state")
+                _get_logger().warning("refusing to overwrite non-regular alert state")
                 return False
     except OSError:
-        LOGGER.warning("failed to inspect alert state target")
+        _get_logger().warning("failed to inspect alert state target")
         return False
     sanitized = _sanitize_state(state)
     tmp = None
@@ -770,7 +778,7 @@ def save_state(state, path=None):
         except OSError:
             pass
         if _has_unsafe_symlink_ancestor(path):
-            LOGGER.warning("refusing to replace alert state through symlinked directory")
+            _get_logger().warning("refusing to replace alert state through symlinked directory")
             return False
         try:
             final_info = os.lstat(str(path))
@@ -778,13 +786,13 @@ def save_state(state, path=None):
             final_info = None
         if final_info is not None and (
                 stat.S_ISLNK(final_info.st_mode) or not stat.S_ISREG(final_info.st_mode)):
-            LOGGER.warning("refusing to replace symlinked alert state")
+            _get_logger().warning("refusing to replace symlinked alert state")
             return False
         os.replace(tmp, path)
         tmp = None
         return True
     except (OSError, TypeError, ValueError):
-        LOGGER.warning("failed to persist alert state")
+        _get_logger().warning("failed to persist alert state")
         return False
     finally:
         if fd is not None:

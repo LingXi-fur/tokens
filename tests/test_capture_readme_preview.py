@@ -3,6 +3,8 @@ import ast
 import contextlib
 import io
 import os
+import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -23,6 +25,8 @@ SCRIPT_PATH = SCRIPTS / "capture_readme_preview.py"
 WORKFLOW_TEMPLATE = ROOT / "examples" / "github-profile-metrics.yml"
 BUDGET_GATE_TEMPLATE = ROOT / "examples" / "budget-gate-ci.yml"
 WEEKLY_REPORT_TEMPLATE = ROOT / "examples" / "weekly-cost-report.yml"
+STEP_SUMMARY_TEMPLATE = ROOT / "examples" / "budget-step-summary-ci.yml"
+COLD_SCAN_TEMPLATE = ROOT / "examples" / "cold-scan-benchmark-ci.yml"
 ALL_WORKFLOW_TEMPLATES = (
     WORKFLOW_TEMPLATE,
     BUDGET_GATE_TEMPLATE,
@@ -477,6 +481,103 @@ class CaptureReadmePreviewUnitTests(unittest.TestCase):
         self.assertIn("--theme glass", weekly_text)
         self.assertIn("GITHUB_STEP_SUMMARY", weekly_text)
         self.assertIn("actions/upload-artifact@v4", weekly_text)
+
+    def _assert_minimal_workflow(self, path: Path) -> str:
+        self.assertTrue(path.is_file(), f"missing {path}")
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# "), "workflow must open with an explanatory comment")
+        self.assertNotIn("\t", text)
+        self.assertRegex(text, r"(?m)^name:\s*\S")
+        self.assertRegex(text, r"(?m)^on:\s*$")
+        self.assertRegex(text, r"(?m)^jobs:\s*$")
+        self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n")
+        self.assertEqual(1, len(re.findall(r"(?m)^permissions:", text)))
+        self.assertNotRegex(text, r"(?m)^\s+permissions:")
+        self.assertNotIn("write-all", text)
+        self.assertNotRegex(text, r"(?m)^\s+[\w-]+:\s*write\s*$")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("pull_request_target", text)
+        self.assertNotIn("github.event.", text)
+        self.assertIn("uses: actions/checkout@v4", text)
+        self.assertIn("uses: actions/setup-python@v5", text)
+        self.assertIn("persist-credentials: false", text)
+        for uses in re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)", text):
+            self.assertRegex(uses, r"^actions/[\w-]+@v\d+$")
+        self.assertNotIn("/Users/", text)
+        self.assertNotIn("/home/", text)
+        return text
+
+    @staticmethod
+    def _workflow_command_argv(text: str, marker: str) -> list:
+        joined = re.sub(r"\\\n\s*", " ", text)
+        match = re.search(r"(?m)^\s*(" + re.escape(marker) + r"[^\n]*)$", joined)
+        assert match, f"command not found: {marker}"
+        command = re.split(r"\s>>?\s", match.group(1))[0]
+        return shlex.split(command)
+
+    def test_budget_step_summary_workflow_matches_cli(self):
+        text = self._assert_minimal_workflow(STEP_SUMMARY_TEMPLATE)
+        self.assertIn("pip install", text)
+        self.assertIn("ai-cli-tokens", text)
+        self.assertIn("set +e", text)
+        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', text)
+        for code in ("0)", "10)", "11)", "2)"):
+            self.assertRegex(text, r"(?m)^\s+" + re.escape(code) + r"\s*$")
+        self.assertRegex(text, r"::warning::[^\n]*exit 10")
+        self.assertRegex(text, r"(?s)11\)\s.*?::error::[^\n]*\n\s+exit 11")
+        self.assertNotRegex(text, r"(?m)^\s+exit\s+10\s*$")  # 10 only warns
+
+        argv = self._workflow_command_argv(text, "tokens budget check")
+        self.assertEqual(["tokens", "budget", "check"], argv[:3])
+        self.assertEqual("markdown", argv[argv.index("--format") + 1])
+        self.assertIn("--demo", argv)
+
+        # Run the exact documented arguments against the real CLI so docs cannot drift.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc = subprocess.run(
+            [sys.executable, "-m", "tokens_cli", *argv[1:]],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+        self.assertIn(proc.returncode, (0, 10, 11), proc.stderr)
+        self.assertTrue(proc.stdout.strip(), proc.stderr)
+
+    def test_cold_scan_benchmark_workflow_matches_script(self):
+        text = self._assert_minimal_workflow(COLD_SCAN_TEMPLATE)
+        self.assertIn("actions/upload-artifact@v4", text)
+        self.assertRegex(text, r"(?m)^\s+path:\s*cold-scan-benchmark\.json\s*$")
+        self.assertIn("> cold-scan-benchmark.json", text)
+        self.assertNotRegex(text, r"(?i)\.(claude|codex|gemini|local/share/opencode)\b")
+
+        argv = self._workflow_command_argv(text, "python scripts/bench_cold_scan.py")
+        self.assertEqual(["python", "scripts/bench_cold_scan.py"], argv[:2])
+        bench_args = argv[2:]
+        for flag in ("--all-sources", "--json", "--small-files", "--small-lines",
+                     "--big-mb", "--budget-cold-ms", "--budget-warm-ms"):
+            self.assertIn(flag, bench_args)
+        self.assertNotIn("--sources", bench_args)
+        self.assertEqual("20", bench_args[bench_args.index("--small-files") + 1])
+        self.assertEqual("50", bench_args[bench_args.index("--small-lines") + 1])
+        self.assertEqual("", bench_args[bench_args.index("--big-mb") + 1])
+
+        import bench_cold_scan as bench  # noqa: E402
+
+        parsed = bench._build_parser().parse_args(bench_args)
+        self.assertTrue(parsed.all_sources)
+        self.assertTrue(parsed.json)
+        self.assertEqual(20, parsed.small_files)
+        self.assertEqual(50, parsed.small_lines)
+        self.assertEqual([], bench._parse_big_mb(list(parsed.big_mb)))
+        self.assertGreater(bench._parse_budget(parsed.budget_cold_ms, "--budget-cold-ms"), 0)
+        self.assertGreater(bench._parse_budget(parsed.budget_warm_ms, "--budget-warm-ms"), 0)
 
 
 @unittest.skipUnless(
