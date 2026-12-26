@@ -1819,5 +1819,373 @@ class PeriodDeltaTests(unittest.TestCase):
         self.assertEqual([], res_huge["top_movers"])
 
 
+class DigestOnelineAndJsonTests(unittest.TestCase):
+    """Tests for digest.render_oneline, render_json_payload, and render_json."""
+
+    def _sample_data(self, **overrides):
+        base = {
+            "since": "2026-04-01",
+            "until": "2026-04-07",
+            "days": 7,
+            "previous_since": "2026-03-25",
+            "previous_until": "2026-03-31",
+            "total_cost": 14.2,
+            "previous_cost": 12.68,
+            "total_tokens": 3_800_000,
+            "delta_pct": 11.99,
+            "delta_new": False,
+            "tools": [
+                {"name": "Claude Code", "cost": 8.804, "share": 0.62},
+                {"name": "Codex", "cost": 5.396, "share": 0.38},
+            ],
+            "models": [
+                {"name": "claude-sonnet-4", "cost": 8.804, "share": 0.62},
+                {"name": "gpt-5.6-luna", "cost": 5.396, "share": 0.38},
+            ],
+            "projects": [
+                {"label": "/Users/alice/secret-repo", "cost": 14.2, "repo": True, "commits": 4, "surviving": 120},
+            ],
+            "unpriced_tokens": 0,
+            "notable": [("tool_doubled", {"name": "Claude Code", "cost": 8.804})],
+        }
+        base.update(overrides)
+        return base
+
+    def test_oneline_en_and_zh_and_single_day(self):
+        from tokens_cli import digest
+
+        data = self._sample_data()
+        en = digest.render_oneline(data, lang="en")
+        zh = digest.render_oneline(data, lang="zh")
+        self.assertEqual("2026-04-01..2026-04-07 | $14.20 | 3.8M tok | Top: Claude Code 62% | +12% vs prev", en)
+        self.assertEqual("2026-04-01..2026-04-07 | $14.20 | 3.8M tok | 主力：Claude Code 62% | 较上期 +12%", zh)
+
+        daily = digest.render_oneline(self._sample_data(since="2026-04-07", until="2026-04-07", days=1), lang="en")
+        self.assertTrue(daily.startswith("2026-04-07 | $14.20 | "))
+
+    def test_oneline_empty_and_deltas(self):
+        from tokens_cli import digest
+
+        empty = {
+            "since": "2026-04-01",
+            "until": "2026-04-07",
+            "days": 7,
+            "total_cost": 0.0,
+            "total_tokens": 0,
+            "unpriced_tokens": 0,
+            "delta_pct": None,
+            "delta_new": False,
+            "tools": [],
+        }
+        self.assertEqual("2026-04-01..2026-04-07 | $0.00 | 0 tok | Top: — | no change", digest.render_oneline(empty, lang="en"))
+        self.assertEqual("2026-04-01..2026-04-07 | $0.00 | 0 tok | 主力：— | 持平", digest.render_oneline(empty, lang="zh"))
+
+        down = digest.render_oneline(self._sample_data(delta_pct=-25.4), lang="en")
+        self.assertTrue(down.endswith("| -25% vs prev"))
+
+        flat = digest.render_oneline(self._sample_data(delta_pct=0.0), lang="en")
+        self.assertTrue(flat.endswith("| 0% vs prev"))
+        flat_zh = digest.render_oneline(self._sample_data(delta_pct=0.0), lang="zh")
+        self.assertTrue(flat_zh.endswith("| 较上期 持平"))
+
+        new_en = digest.render_oneline(self._sample_data(delta_pct=None, delta_new=True), lang="en")
+        self.assertTrue(new_en.endswith("| new vs prev"))
+        new_zh = digest.render_oneline(self._sample_data(delta_pct=None, delta_new=True), lang="zh")
+        self.assertTrue(new_zh.endswith("| 较上期 新增"))
+
+        none_delta = digest.render_oneline(self._sample_data(delta_pct=None, delta_new=False), lang="en")
+        self.assertTrue(none_delta.endswith("| no change"))
+
+        nan_delta = digest.render_oneline(self._sample_data(delta_pct=float("nan")), lang="en")
+        self.assertTrue(nan_delta.endswith("| no change"))
+
+    def test_oneline_honest_pricing(self):
+        from tokens_cli import digest
+
+        partial = self._sample_data(unpriced_tokens=125_000)
+        en_partial = digest.render_oneline(partial, lang="en")
+        zh_partial = digest.render_oneline(partial, lang="zh")
+        self.assertIn("$14.20 est (+125.0k unpriced)", en_partial)
+        self.assertIn("估 $14.20（含 125.0k 未定价）", zh_partial)
+
+        all_unpriced = self._sample_data(total_cost=0.0, total_tokens=500_000, unpriced_tokens=500_000, delta_pct=0.0)
+        en_unpriced = digest.render_oneline(all_unpriced, lang="en")
+        zh_unpriced = digest.render_oneline(all_unpriced, lang="zh")
+        self.assertIn("unpriced (500.0k)", en_unpriced)
+        self.assertNotIn("$0.00", en_unpriced)
+        self.assertTrue(en_unpriced.endswith("| —"))
+        self.assertIn("未定价（500.0k）", zh_unpriced)
+        self.assertNotIn("$0.00", zh_unpriced)
+
+        missing_cost = self._sample_data(total_cost=None, unpriced_tokens=0)
+        en_missing = digest.render_oneline(missing_cost, lang="en")
+        self.assertIn(" | unpriced | ", en_missing)
+        self.assertNotIn("$0.00", en_missing)
+
+    def test_oneline_privacy_and_sanitization(self):
+        from tokens_cli import digest
+        from tokens_cli.dashboard_payload import _ReportAliases
+
+        anon_data = self._sample_data(anonymized=True)
+        anon_line = digest.render_oneline(anon_data, lang="en")
+        self.assertNotIn("Claude Code", anon_line)
+        self.assertNotIn("secret-repo", anon_line)
+        self.assertIn("Top: Tool-1", anon_line)
+
+        alias_line = digest.render_oneline(self._sample_data(), lang="en", aliases=_ReportAliases())
+        self.assertNotIn("Claude Code", alias_line)
+        self.assertIn("Top: Tool-1", alias_line)
+
+        dirty = self._sample_data(
+            since="2026-04-01\nBAD|PIPE",
+            tools=[{"name": "\x1b[31mEvil\r\nTool|Injected\x07", "cost": 14.2, "share": 1.0}],
+        )
+        cleaned = digest.render_oneline(dirty, lang="en")
+        self.assertNotIn("\n", cleaned)
+        self.assertNotIn("\r", cleaned)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x07", cleaned)
+        self.assertEqual(4, cleaned.count(" | "))
+
+        # Malformed input never crashes
+        for bad in (None, "str", 123, {"total_cost": float("inf"), "total_tokens": float("nan")}):
+            out = digest.render_oneline(bad)  # type: ignore[arg-type]
+            self.assertIsInstance(out, str)
+            self.assertNotIn("\n", out)
+
+    def test_json_payload_contract_privacy_and_honesty(self):
+        from tokens_cli import digest
+        from tokens_cli.dashboard_payload import _ReportAliases
+
+        payload = digest.render_json_payload(self._sample_data())
+        self.assertEqual(1, payload["schema_version"])
+        self.assertFalse(payload["anonymized"])
+        for key in ("period", "totals", "delta", "top_tool", "top_model", "tools", "models", "projects", "notable"):
+            self.assertIn(key, payload)
+        self.assertEqual("priced", payload["totals"]["pricing_status"])
+        self.assertEqual("up", payload["delta"]["direction"])
+        self.assertEqual("secret-repo", payload["projects"][0]["name"])
+        raw_json = digest.render_json(self._sample_data())
+        self.assertNotIn("/Users/alice", raw_json)
+        parsed = json.loads(raw_json)
+        self.assertEqual(payload, parsed)
+
+        # Windows path and root path never leak host paths
+        win_data = self._sample_data(projects=[
+            {"label": r"C:\Users\alice\win-repo", "cost": 1.0, "repo": False, "commits": 0, "surviving": 0},
+            {"label": "C:\\", "cost": 0.5, "repo": False, "commits": 0, "surviving": 0},
+            {"label": "/", "cost": 0.25, "repo": False, "commits": 0, "surviving": 0},
+        ])
+        win_json = digest.render_json(win_data)
+        self.assertNotIn("Users", win_json)
+        self.assertNotIn("C:\\", win_json)
+        win_payload = json.loads(win_json)
+        self.assertEqual(["win-repo", "(no project)", "(no project)"], [p["name"] for p in win_payload["projects"]])
+
+        # Anonymized masks tools, models, projects, and notable references consistently
+        anon_payload = digest.render_json_payload(self._sample_data(anonymized=True))
+        anon_json = json.dumps(anon_payload, allow_nan=False)
+        for canary in ("Claude Code", "Codex", "claude-sonnet-4", "gpt-5.6-luna", "secret-repo", "/Users/alice"):
+            self.assertNotIn(canary, anon_json)
+        self.assertEqual("Tool-1", anon_payload["top_tool"]["name"])
+        self.assertEqual("Tool-1", anon_payload["notable"][0]["tool"])
+        self.assertEqual("Project-1", anon_payload["projects"][0]["name"])
+
+        alias_payload = digest.render_json_payload(self._sample_data(), aliases=_ReportAliases())
+        self.assertTrue(alias_payload["anonymized"])
+        self.assertTrue(alias_payload["projects"][0]["name"].startswith("Project-"))
+        self.assertEqual("Tool-1", alias_payload["top_tool"]["name"])
+
+        # Unpriced honesty and NaN/Inf sanitization
+        unpriced = digest.render_json_payload(self._sample_data(
+            total_cost=0.0, total_tokens=1000, unpriced_tokens=1000, delta_pct=float("nan"),
+            previous_cost=float("inf"),
+        ))
+        self.assertEqual("unpriced", unpriced["totals"]["pricing_status"])
+        self.assertIsNone(unpriced["totals"]["cost_usd"])
+        self.assertIsNone(unpriced["totals"]["previous_cost_usd"])
+        self.assertEqual("unknown", unpriced["delta"]["direction"])
+        json.dumps(unpriced, allow_nan=False)
+
+
+class AuditCoreLazyHashlibAndMarkdownTests(unittest.TestCase):
+    """Tests for lazy hashlib loading and render_efficiency_markdown."""
+
+    def test_audit_core_does_not_eagerly_import_hashlib(self):
+        import ast
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parents[1]
+        src_dir = repo_root / "src"
+        audit_core_path = src_dir / "tokens_cli" / "audit_core.py"
+
+        tree = ast.parse(audit_core_path.read_text(encoding="utf-8"), filename=str(audit_core_path))
+        top_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_imports.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top_imports.add(node.module.split(".")[0])
+        self.assertNotIn("hashlib", top_imports)
+
+        probe = (
+            "import importlib, json, sys\n"
+            "importlib.import_module('tokens_cli.audit_core')\n"
+            "print(json.dumps('hashlib' in sys.modules))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-audit-lazy-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": str(src_dir),
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr[-800:])
+            self.assertFalse(json.loads(proc.stdout), "audit_core eagerly imported hashlib")
+
+        # PEP 562 compatibility and lazy helper behavior
+        import hashlib as std_hashlib
+        self.assertIs(audit_core.hashlib, std_hashlib)
+        key = audit_core._hash_session_key("claude", "sess-123")
+        self.assertRegex(key, r"^s_[0-9a-f]{8}$")
+        self.assertEqual(key, audit_core._hash_session_key("claude", "sess-123"))
+
+    def test_render_efficiency_markdown_single_period(self):
+        diff = {
+            "schema": 1,
+            "anonymized": False,
+            "metrics": {
+                "requests": {"current": 50, "previous": 40},
+                "total_tokens": {"current": 1_000_000, "previous": 800_000},
+                "cost_usd": {"current": 12.0, "previous": 6.0},
+                "unpriced_tokens": {"current": 250_000, "previous": 0},
+                "cache_hit_rate": {"current": 0.22, "previous": 0.50},
+            },
+            "models": [
+                {"model": "claude-opus", "delta_cost_usd": 5.0, "current_unpriced_tokens": 0, "previous_unpriced_tokens": 0},
+            ],
+            "sources": [],
+            "projects": [],
+        }
+        report = audit_core.analyze_efficiency(diff)
+        report["reasoning_share"] = 0.125
+        report["output_share"] = 0.30
+
+        en = audit_core.render_efficiency_markdown(report, lang="en")
+        zh = audit_core.render_efficiency_markdown(report, lang="zh")
+
+        self.assertIn("### Efficiency Scorecard", en)
+        self.assertIn(f"{report['score']} / 100 ({report['grade']})", en)
+        self.assertIn("22.0%", en)
+        self.assertIn("12.5%", en)
+        self.assertIn("30.0%", en)
+        self.assertIn("Pricing note:", en)
+        self.assertIn("250,000 token(s)", en)
+        self.assertIn("[HIGH]", en)
+
+        self.assertIn("### 效率评分卡", zh)
+        self.assertIn("缓存命中率", zh)
+        self.assertIn("推理占比", zh)
+        self.assertIn("输出占比", zh)
+        self.assertIn("定价提示：", zh)
+
+        empty_report = audit_core.analyze_efficiency(None)  # type: ignore[arg-type]
+        self.assertIn("Insufficient data", audit_core.render_efficiency_markdown(empty_report, lang="en"))
+        self.assertIn("数据不足", audit_core.render_efficiency_markdown(empty_report, lang="zh"))
+
+    def test_render_efficiency_markdown_comparison_and_injection(self):
+        rates = {
+            "m-alpha": [3.0, 15.0, 0.3, 3.75, 15.0],
+            "m-beta": [1.0, 5.0, 0.1, 1.25, 5.0],
+        }
+        cur = [
+            _make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="m-alpha", inp=200_000, cache_read=800_000, out=50_000),
+            _make_record(ts="2026-12-22T11:00:00Z", day="2026-12-22", source="claude", model="unpriced-x", inp=100_000),
+        ]
+        prior = [
+            _make_record(ts="2026-12-15T10:00:00Z", day="2026-12-15", source="claude", model="m-alpha", inp=900_000, cache_read=100_000, out=50_000),
+        ]
+        cmp_report = audit_core.compare_efficiency_periods(cur, prior, rates_table=rates)
+        en = audit_core.render_efficiency_markdown(cmp_report, lang="en")
+        zh = audit_core.render_efficiency_markdown(cmp_report, lang="zh")
+
+        self.assertIn("### Efficiency Comparison", en)
+        self.assertIn("↑", en)
+        self.assertIn("↓", en)
+        self.assertIn("m-alpha", en)
+        self.assertIn("Pricing note:", en)
+        self.assertIn("1 current / 0 prior", en)
+
+        self.assertIn("### 效率对比评分卡", zh)
+        self.assertIn("定价提示：", zh)
+        self.assertIn("改善", zh)
+
+        # Unpriced-only period must not disguise spend as $0.00
+        unpriced_only = audit_core.compare_efficiency_periods(
+            [_make_record(ts="2026-12-22T10:00:00Z", day="2026-12-22", source="claude", model="unpriced-x", inp=100_000)],
+            [],
+            rates_table=rates,
+        )
+        en_u = audit_core.render_efficiency_markdown(unpriced_only, lang="en")
+        self.assertIn("| Spend | unpriced |", en_u)
+        self.assertIn("Pricing note:", en_u)
+
+        # Markdown table injection & anonymization defense
+        injected = copy.deepcopy(cmp_report)
+        injected["anonymized"] = False
+        injected["top_movers"] = [
+            {
+                "model": "evil\\|model\n|injected|\x1b[31m\x07",
+                "current_spend_usd": 5.0,
+                "prior_spend_usd": 1.0,
+                "delta_spend_usd": 4.0,
+                "delta_pct": 400.0,
+            }
+        ]
+        safe_md = audit_core.render_efficiency_markdown(injected, lang="en")
+        mover_lines = [line for line in safe_md.splitlines() if "evil" in line]
+        self.assertEqual(1, len(mover_lines))
+        self.assertNotIn("\x1b", mover_lines[0])
+        self.assertNotIn("\x07", mover_lines[0])
+        self.assertNotIn("evil\\|model", mover_lines[0])
+        self.assertIn("evil\\\\\\|model", mover_lines[0])
+        self.assertEqual(5, len(re.findall(r"(?<!\\)\|", mover_lines[0])))
+
+        injected["anonymized"] = True
+        anon_md = audit_core.render_efficiency_markdown(injected, lang="en")
+        self.assertNotIn("evil", anon_md)
+        self.assertIn("Model-1", anon_md)
+
+        # Malformed / NaN / Inf inputs never raise or emit nan/inf
+        for bad in (None, "bad", 42, {"score": float("nan"), "deductions": "oops", "recommendations": [None, 123]}):
+            rendered = audit_core.render_efficiency_markdown(bad)  # type: ignore[arg-type]
+            self.assertIsInstance(rendered, str)
+            self.assertNotIn("nan", rendered.lower())
+            self.assertNotIn("inf", rendered.lower().replace("insufficient", "").replace("info", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

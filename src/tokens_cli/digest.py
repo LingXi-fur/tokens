@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import collections
 from decimal import Decimal
+import math
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta
 
 from . import config
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_WS_RE = re.compile(r"\s+")
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:$")
 
 
 def __getattr__(name):
@@ -370,6 +377,333 @@ def render(data, lang="en", aliases=None):
     lines.append("")
     lines.append(text["footnote"])
     return "\n".join(lines)
+
+
+def _finite_float(value, default=None):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return default
+        try:
+            fval = float(value)
+        except (OverflowError, ValueError):
+            return default
+    elif isinstance(value, (int, float)):
+        try:
+            fval = float(value)
+        except (OverflowError, ValueError):
+            return default
+    else:
+        return default
+    if not math.isfinite(fval):
+        return default
+    return 0.0 if fval == 0.0 else fval
+
+
+def _non_neg_int(value, default=0):
+    fval = _finite_float(value, default=None)
+    if fval is None or fval < 0.0:
+        return default
+    return int(fval)
+
+
+def _clean_text(value, *, escape_pipe=False):
+    if value is None:
+        return ""
+    text = _ANSI_RE.sub("", str(value))
+    text = _CTRL_RE.sub(" ", text)
+    text = _WS_RE.sub(" ", text).strip()
+    if escape_pipe:
+        text = text.replace("|", "/")
+    return text
+
+
+def _alias_lookup(raw, prefix, is_anon, seen_map, fallback="unknown", *, escape_pipe=False):
+    cleaned_raw = _clean_text(raw, escape_pipe=escape_pipe)
+    if is_anon:
+        key = str(raw) if raw is not None else fallback
+        if key not in seen_map:
+            seen_map[key] = f"{prefix}-{len(seen_map) + 1}"
+        return seen_map[key]
+    return cleaned_raw or fallback
+
+
+def _safe_project_label(label, aliases, is_anon, seen_map, *, escape_pipe=False):
+    if aliases is not None:
+        try:
+            aliased = aliases.get("project", label)
+        except KeyError:
+            aliased = None
+        if aliased:
+            return _clean_text(aliased, escape_pipe=escape_pipe) or "(no project)"
+    if is_anon:
+        key = str(label) if label is not None else "(no project)"
+        if key not in seen_map:
+            seen_map[key] = f"Project-{len(seen_map) + 1}"
+        return seen_map[key]
+    if label is None:
+        return "(no project)"
+    normalized = str(label).replace("\\", "/").rstrip("/")
+    base = os.path.basename(normalized)
+    if not base or _DRIVE_ROOT_RE.match(base):
+        return "(no project)"
+    base = base.replace("/", "").replace("\\", "")
+    return _clean_text(base, escape_pipe=escape_pipe) or "(no project)"
+
+
+def _pricing_state(data):
+    """Return ``(cost_usd, total_tokens, unpriced_tokens, status)`` honestly."""
+    total_tokens = _non_neg_int(data.get("total_tokens"), 0)
+    unpriced_tokens = _non_neg_int(data.get("unpriced_tokens"), 0)
+    raw_cost = _finite_float(data.get("total_cost"), default=None)
+    if raw_cost is not None and raw_cost < 0.0:
+        raw_cost = None
+    if total_tokens == 0 and unpriced_tokens == 0 and (raw_cost is None or raw_cost == 0.0):
+        return (0.0 if raw_cost is not None else None), 0, 0, "empty"
+    if unpriced_tokens > 0 and (raw_cost is None or (raw_cost == 0.0 and unpriced_tokens >= total_tokens)):
+        return None, total_tokens, unpriced_tokens, "unpriced"
+    if unpriced_tokens > 0:
+        return raw_cost, total_tokens, unpriced_tokens, "partial"
+    if raw_cost is None:
+        return None, total_tokens, 0, "unpriced"
+    return raw_cost, total_tokens, 0, "priced"
+
+
+def render_oneline(data, lang="en", aliases=None):
+    """Render a strict single-line, privacy-safe digest summary."""
+    payload = data if isinstance(data, dict) else {}
+    is_zh = lang == "zh"
+    is_anon = bool(payload.get("anonymized")) or aliases is not None
+    tool_map = {}
+
+    since = _clean_text(payload.get("since"), escape_pipe=True)
+    until = _clean_text(payload.get("until"), escape_pipe=True)
+    if since and until:
+        period_str = since if since == until else f"{since}..{until}"
+    else:
+        period_str = since or until or "—"
+
+    cost_usd, total_tokens, unpriced_tokens, pricing_status = _pricing_state(payload)
+    if pricing_status == "unpriced":
+        if unpriced_tokens > 0:
+            tok_u = _fmt_tokens(unpriced_tokens)
+            cost_str = f"未定价（{tok_u}）" if is_zh else f"unpriced ({tok_u})"
+        else:
+            cost_str = "未定价" if is_zh else "unpriced"
+    elif pricing_status == "partial":
+        tok_u = _fmt_tokens(unpriced_tokens)
+        cost_str = (
+            f"估 ${cost_usd:,.2f}（含 {tok_u} 未定价）"
+            if is_zh
+            else f"${cost_usd:,.2f} est (+{tok_u} unpriced)"
+        )
+    elif pricing_status == "empty":
+        cost_str = "$0.00"
+    else:
+        cost_str = f"${cost_usd:,.2f}"
+
+    tokens_str = f"{_fmt_tokens(total_tokens)} tok"
+
+    raw_tools = payload.get("tools")
+    top_tool = None
+    if isinstance(raw_tools, list):
+        for item in raw_tools:
+            if isinstance(item, dict):
+                top_tool = item
+                break
+    top_label = "主力：" if is_zh else "Top: "
+    if top_tool is not None:
+        tool_name = _alias_lookup(
+            top_tool.get("name"), "Tool", is_anon, tool_map,
+            fallback="unknown", escape_pipe=True,
+        )
+        share = _finite_float(top_tool.get("share"), default=None)
+        if share is None and cost_usd is not None and cost_usd > 0.0:
+            t_cost = _finite_float(top_tool.get("cost"), default=None)
+            if t_cost is not None and t_cost >= 0.0:
+                share = t_cost / cost_usd
+        if share is not None and 0.0 <= share <= 1.0 and (cost_usd is not None and cost_usd > 0.0 or total_tokens > 0):
+            top_str = f"{top_label}{tool_name} {share * 100:.0f}%"
+        else:
+            top_str = f"{top_label}{tool_name}"
+    else:
+        top_str = f"{top_label}—"
+
+    delta_pct = _finite_float(payload.get("delta_pct"), default=None)
+    delta_new = bool(payload.get("delta_new"))
+    if pricing_status == "unpriced":
+        delta_str = "—"
+    elif delta_new:
+        delta_str = "较上期 新增" if is_zh else "new vs prev"
+    elif delta_pct is not None:
+        rounded = round(delta_pct)
+        if rounded == 0:
+            delta_str = "较上期 持平" if is_zh else "0% vs prev"
+        else:
+            delta_str = f"较上期 {delta_pct:+.0f}%" if is_zh else f"{delta_pct:+.0f}% vs prev"
+    else:
+        delta_str = "持平" if is_zh else "no change"
+
+    return " | ".join((period_str, cost_str, tokens_str, top_str, delta_str))
+
+
+def render_json_payload(data, aliases=None):
+    """Build a strict-JSON-safe, schema-versioned digest dict."""
+    payload = data if isinstance(data, dict) else {}
+    is_anon = bool(payload.get("anonymized")) or aliases is not None
+    tool_map = {}
+    model_map = {}
+    project_map = {}
+
+    since = _clean_text(payload.get("since")) or None
+    until = _clean_text(payload.get("until")) or None
+    prev_since = _clean_text(payload.get("previous_since")) or None
+    prev_until = _clean_text(payload.get("previous_until")) or None
+    days = _non_neg_int(payload.get("days"), 0)
+
+    cost_usd, total_tokens, unpriced_tokens, pricing_status = _pricing_state(payload)
+    prev_cost = _finite_float(payload.get("previous_cost"), default=None)
+    if prev_cost is not None and prev_cost < 0.0:
+        prev_cost = None
+
+    delta_pct = _finite_float(payload.get("delta_pct"), default=None)
+    delta_new = bool(payload.get("delta_new"))
+    if pricing_status == "unpriced":
+        delta_pct_out = None
+        delta_new_out = False
+        direction = "unknown"
+    elif delta_new:
+        delta_pct_out = None
+        delta_new_out = True
+        direction = "new"
+    elif delta_pct is not None:
+        delta_pct_out = round(delta_pct, 4)
+        delta_pct_out = 0.0 if delta_pct_out == 0.0 else delta_pct_out
+        delta_new_out = False
+        if delta_pct_out > 0.0:
+            direction = "up"
+        elif delta_pct_out < 0.0:
+            direction = "down"
+        else:
+            direction = "flat"
+    else:
+        delta_pct_out = None
+        delta_new_out = False
+        direction = "flat"
+
+    def _convert_rows(raw_rows, prefix, seen_map, fallback):
+        out = []
+        if not isinstance(raw_rows, list):
+            return out
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            name = _alias_lookup(row.get("name"), prefix, is_anon, seen_map, fallback=fallback)
+            r_cost = _finite_float(row.get("cost"), default=0.0)
+            if r_cost < 0.0:
+                r_cost = 0.0
+            share = _finite_float(row.get("share"), default=None)
+            if share is None:
+                share = (r_cost / cost_usd) if (cost_usd is not None and cost_usd > 0.0) else 0.0
+            if share < 0.0:
+                share = 0.0
+            elif share > 1.0:
+                share = 1.0
+            out.append({
+                "name": name,
+                "cost_usd": round(r_cost, 6),
+                "share": round(share, 6),
+            })
+        return out
+
+    tools = _convert_rows(payload.get("tools"), "Tool", tool_map, "unknown")
+    models = _convert_rows(payload.get("models"), "Model", model_map, "unknown")
+
+    projects = []
+    raw_projects = payload.get("projects")
+    if isinstance(raw_projects, list):
+        for row in raw_projects:
+            if not isinstance(row, dict):
+                continue
+            p_cost = _finite_float(row.get("cost"), default=0.0)
+            if p_cost < 0.0:
+                p_cost = 0.0
+            projects.append({
+                "name": _safe_project_label(row.get("label"), aliases, is_anon, project_map),
+                "cost_usd": round(p_cost, 6),
+                "repo": bool(row.get("repo")),
+                "commits": _non_neg_int(row.get("commits"), 0),
+                "surviving": _non_neg_int(row.get("surviving"), 0),
+            })
+
+    notable = []
+    raw_notable = payload.get("notable")
+    if isinstance(raw_notable, list):
+        for entry in raw_notable:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                continue
+            rule, value = entry
+            if rule == "tool_doubled" and isinstance(value, dict):
+                t_name = _alias_lookup(value.get("name"), "Tool", is_anon, tool_map, fallback="unknown")
+                t_cost = _finite_float(value.get("cost"), default=0.0)
+                if t_cost < 0.0:
+                    t_cost = 0.0
+                notable.append({
+                    "rule": "tool_doubled",
+                    "tool": t_name,
+                    "cost_usd": round(t_cost, 6),
+                })
+            elif rule in ("unpriced_tokens", "single_session", "unassigned_cost"):
+                share = _finite_float(value, default=None)
+                if share is not None and share >= 0.0:
+                    notable.append({
+                        "rule": rule,
+                        "share": round(min(1.0, share), 6),
+                    })
+
+    return {
+        "schema_version": 1,
+        "anonymized": is_anon,
+        "period": {
+            "since": since,
+            "until": until,
+            "days": days,
+            "previous_since": prev_since,
+            "previous_until": prev_until,
+        },
+        "totals": {
+            "cost_usd": round(cost_usd, 6) if cost_usd is not None else None,
+            "previous_cost_usd": round(prev_cost, 6) if prev_cost is not None else None,
+            "tokens": total_tokens,
+            "unpriced_tokens": unpriced_tokens,
+            "has_unpriced": unpriced_tokens > 0,
+            "pricing_status": pricing_status,
+        },
+        "delta": {
+            "pct": delta_pct_out,
+            "is_new": delta_new_out,
+            "direction": direction,
+        },
+        "top_tool": dict(tools[0]) if tools else None,
+        "top_model": dict(models[0]) if models else None,
+        "tools": tools,
+        "models": models,
+        "projects": projects,
+        "notable": notable,
+    }
+
+
+def render_json(data, aliases=None):
+    """Serialize ``render_json_payload`` to strict JSON (``allow_nan=False``)."""
+    import json
+
+    return json.dumps(
+        render_json_payload(data, aliases=aliases),
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=2,
+    )
 
 
 def build_digest(records, since, until, lang="en", anonymize=False, now=None,
