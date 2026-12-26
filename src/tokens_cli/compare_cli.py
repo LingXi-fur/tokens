@@ -3948,10 +3948,38 @@ def format_csv(report: Dict[str, Any]) -> str:
 
 
 def _build_help_parser(lang: str) -> argparse.ArgumentParser:
+    import os
+
+    def _terminal_width(default: int = 80) -> int:
+        cols_env = os.environ.get("COLUMNS")
+        if cols_env:
+            try:
+                cols = int(cols_env)
+                if cols > 0:
+                    return cols
+            except ValueError:
+                pass
+        for stream in (sys.__stdout__, sys.stdout):
+            if stream is None:
+                continue
+            try:
+                cols = os.get_terminal_size(stream.fileno()).columns
+                if cols > 0:
+                    return cols
+            except (AttributeError, OSError, ValueError):
+                continue
+        return default
+
+    class _FastRawDescriptionHelpFormatter(argparse.RawDescriptionHelpFormatter):
+        def __init__(self, prog: str, indent_increment: int = 2, max_help_position: int = 24, width: Optional[int] = None) -> None:
+            if width is None:
+                width = _terminal_width() - 2
+            super().__init__(prog, indent_increment=indent_increment, max_help_position=max_help_position, width=width)
+
     parser = argparse.ArgumentParser(
         prog="tokens compare",
         description=_t(lang, "help_desc"),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_FastRawDescriptionHelpFormatter,
         epilog=_t(lang, "help_examples"),
     )
     parser.add_argument("--by", choices=VALID_BYS, default="model", help=_t(lang, "help_by"))
@@ -4227,7 +4255,7 @@ def run_cli(
     today: Optional[date] = None,
 ) -> int:
     """Entry point for ``tokens compare``."""
-    from . import outcomes, pricing_catalog, pricing_overrides, readers, sources as source_registry
+    from . import sources as source_registry
 
     valid_sources = sorted(source_registry.NAMES)
     opts, rc = _parse_argv(raw_argv, valid_sources)
@@ -4257,6 +4285,7 @@ def run_cli(
         return _fail(opts["lang"], "err_invalid_date_range", since=since_bound, until=until_bound)
 
     if opts["route"] is not None:
+        from . import outcomes, pricing_catalog, pricing_overrides
         try:
             _resolve_route_target(
                 opts["route"],
@@ -4279,6 +4308,7 @@ def run_cli(
         if records_loader is not None:
             records = records_loader(sources=selected_sources, use_cache=not opts["no_cache"])
         else:
+            from . import readers
             try:
                 records = readers.read_all(sources=selected_sources, use_cache=not opts["no_cache"])
             except readers.CollectionIncompleteError:

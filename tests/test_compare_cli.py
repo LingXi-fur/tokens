@@ -3199,6 +3199,58 @@ class CompareBudgetFilterTests(unittest.TestCase):
                 self.assertEqual(report["budget_filter"]["matched_count"], 1)
                 self.assertEqual(report["models"][0]["model"], "glm-5.3-flash")
 
+    def test_help_does_not_import_heavy_stdlib_modules(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        forbidden = ("urllib", "sqlite3", "subprocess", "logging", "http", "email", "shutil", "hashlib")
+        src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        probe = (
+            "import contextlib, io, json, sys\n"
+            "import tokens_cli.cli as cli\n"
+            "before = set(sys.modules)\n"
+            "with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):\n"
+            "    try:\n"
+            "        rc = cli.main(['compare', '--help'])\n"
+            "    except SystemExit as exc:\n"
+            "        rc = exc.code\n"
+            "forbidden = sys.argv[1:]\n"
+            "leaked = [m for m in forbidden if m in sys.modules and m not in before]\n"
+            "print(json.dumps({'rc': rc, 'leaked': leaked}))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-compare-help-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home,
+                "USERPROFILE": home,
+                "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+                "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+                "PYTHONPATH": src_dir,
+                "TZ": "UTC",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": "/usr/bin:/bin",
+            }
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, *forbidden],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-800:])
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["rc"], 0)
+            self.assertEqual([], payload["leaked"], f"compare --help leaked stdlib module(s): {payload['leaked']}")
+
 
 if __name__ == "__main__":
     unittest.main()
