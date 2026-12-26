@@ -1063,6 +1063,24 @@ class ReportTermInsightsTests(unittest.TestCase):
         )
         self.assertIsNone(report_term._compute_report_insights([spoof], "day", spoof))
 
+        # Unicode line/paragraph separators are stripped cleanly.
+        self.assertEqual(
+            "abc",
+            report_term._sanitize_model_label("a\u2028b\u2029c"),
+        )
+
+        # Long-prefix distinct models (>40 chars) aggregate before truncation.
+        long_alpha = "provider-very-long-model-name-prefix-alpha"
+        long_beta = "provider-very-long-model-name-prefix-beta"
+        long_pair = (
+            "2026-11-01",
+            {"total": 2000, "calls": 2, "by_model": [(long_alpha, 1005), (long_beta, 995)]},
+        )
+        # 1005 / 2000 = 50.25% -> exact half-up integer rounding yields 50.3% (not 50.2%).
+        pair_insights = report_term._compute_report_insights([long_pair], "day", long_pair)
+        self.assertEqual(report_term._sanitize_model_label(long_alpha), pair_insights["top_model"])
+        self.assertEqual(50.3, pair_insights["top_model_share_pct"])
+
         # Long label is truncated with ASCII ellipsis.
         truncated = report_term._sanitize_model_label(long_name)
         self.assertEqual(report_term._INSIGHT_MODEL_MAX_LEN, len(truncated))

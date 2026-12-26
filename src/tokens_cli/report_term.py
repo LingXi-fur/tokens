@@ -367,15 +367,18 @@ def _find_peak_total(rows):
 
 
 def _sanitize_model_label(name, max_len=_INSIGHT_MODEL_MAX_LEN):
-    """Strip ANSI/control chars and cap length to guard terminal output."""
+    """Strip ANSI/control/line-sep chars and optionally cap length for terminal safety."""
     text = config.pretty_model(name)
     if not isinstance(text, str):
         text = str(text)
     text = _ANSI_ESCAPE_RE.sub("", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C").strip()
+    text = "".join(
+        ch for ch in text
+        if unicodedata.category(ch)[0] != "C" and ch not in ("\u2028", "\u2029")
+    ).strip()
     if not text:
         text = "(unknown)"
-    if max_len > 3 and len(text) > max_len:
+    if max_len is not None and max_len > 3 and len(text) > max_len:
         text = text[: max_len - 3] + "..."
     return text
 
@@ -434,7 +437,7 @@ def _compute_report_insights(rows, mode, focus_row):
                 model_name, value = entry[0], entry[1]
                 if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                     continue
-                label = _sanitize_model_label(model_name)
+                label = _sanitize_model_label(model_name, max_len=None)
                 model_totals[label] = model_totals.get(label, 0) + value
         if len(model_totals) >= 2:
             model_sum = sum(model_totals.values())
@@ -445,7 +448,7 @@ def _compute_report_insights(rows, mode, focus_row):
                 )[0]
                 tenths = (best_val * 1000 + model_sum // 2) // model_sum
                 tenths = max(0, min(1000, tenths))
-                top_model = best_model
+                top_model = _sanitize_model_label(best_model)
                 top_model_share_pct = tenths / 10.0
 
     if avg_tokens is None and top_model is None:
