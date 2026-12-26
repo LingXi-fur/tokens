@@ -1918,5 +1918,248 @@ class PricingComposeAndMarkdownTests(unittest.TestCase):
         md.encode("cp1252")
 
 
+class PricingOverridesLazyTempfileTests(unittest.TestCase):
+    def test_no_top_level_tempfile_import_in_ast(self) -> None:
+        import ast
+
+        source_path = SRC / "tokens_cli" / "pricing_overrides.py"
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "tempfile")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "tempfile")
+
+    def test_cold_import_does_not_load_tempfile_shutil_or_random(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tokens-ov-cold-") as tmp:
+            env = {
+                "HOME": tmp,
+                "XDG_CACHE_HOME": tmp,
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(SRC),
+                "PYTHONIOENCODING": "utf-8",
+            }
+            for win_key in ("USERPROFILE", "SystemRoot", "PATHEXT"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            script = (
+                "import json, sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.pricing_overrides\n"
+                "delta = sorted(set(sys.modules) - before)\n"
+                "forbidden = [m for m in ('tempfile', 'shutil', 'random') if m in delta]\n"
+                "print(json.dumps({'forbidden': forbidden, 'has_cached': 'tempfile' in tokens_cli.pricing_overrides.__dict__}))\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            info = json.loads(res.stdout)
+            self.assertEqual(info["forbidden"], [])
+            self.assertFalse(info["has_cached"])
+
+    def test_pep562_cache_and_mock_patch_transparency(self) -> None:
+        tf_first = pricing_overrides.tempfile
+        tf_second = pricing_overrides.tempfile
+        self.assertIs(tf_first, tf_second)
+        self.assertIs(tf_first, tempfile)
+        self.assertIs(pricing_overrides.__dict__.get("tempfile"), tempfile)
+        with self.assertRaises(AttributeError):
+            _ = pricing_overrides.no_such_lazy_attr  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory(prefix="tokens-ov-patch-") as tmp:
+            with mock.patch("tokens_cli.pricing_overrides.tempfile.mkstemp", wraps=tempfile.mkstemp) as m_mkstemp:
+                pricing_overrides.set_override("lazy-test", input_rate="1", output_rate="2", cache_dir=tmp)
+            self.assertEqual(m_mkstemp.call_count, 1)
+
+            calls: list[str] = []
+            orig_mkstemp = tempfile.mkstemp
+
+            class _FakeTempfile:
+                @staticmethod
+                def mkstemp(*args, **kwargs):
+                    calls.append("called")
+                    return orig_mkstemp(*args, **kwargs)
+
+            with mock.patch("tokens_cli.pricing_overrides.tempfile", _FakeTempfile):
+                pricing_overrides.set_override("lazy-test-2", input_rate="3", output_rate="4", cache_dir=tmp)
+            self.assertEqual(calls, ["called"])
+
+
+class PricingOverridesLintTests(unittest.TestCase):
+    def _assert_contract(self, result: dict) -> str:
+        self.assertEqual(set(result.keys()), {"ok", "error_count", "warning_count", "issues"})
+        self.assertIsInstance(result["ok"], bool)
+        self.assertIsInstance(result["error_count"], int)
+        self.assertIsInstance(result["warning_count"], int)
+        self.assertIsInstance(result["issues"], list)
+        errs = sum(1 for item in result["issues"] if item["severity"] == "error")
+        warns = sum(1 for item in result["issues"] if item["severity"] == "warning")
+        self.assertEqual(result["error_count"], errs)
+        self.assertEqual(result["warning_count"], warns)
+        self.assertEqual(result["ok"], errs == 0)
+        for item in result["issues"]:
+            self.assertEqual(set(item.keys()), {"severity", "code", "model", "en", "zh"})
+            self.assertIn(item["severity"], ("error", "warning"))
+            self.assertIsInstance(item["code"], str)
+            self.assertTrue(item["code"])
+            self.assertTrue(item["model"] is None or isinstance(item["model"], str))
+            self.assertIsInstance(item["en"], str)
+            self.assertTrue(item["en"].strip())
+            self.assertIsInstance(item["zh"], str)
+            self.assertTrue(item["zh"].strip())
+            for text in (item["en"], item["zh"], item["model"] or ""):
+                for ch in text:
+                    self.assertGreaterEqual(ord(ch), 32, repr(text))
+                    self.assertNotIn(ch, ("\x7f", "\u2028", "\u2029"))
+        return json.dumps(result, allow_nan=False, ensure_ascii=False)
+
+    def test_healthy_payloads_and_all_free_presets_have_zero_issues(self) -> None:
+        samples = [
+            {"schema_version": 1, "models": {"claude-sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.3}}},
+            {"schema": 1, "updated_at": "2026-12-20T00:00:00Z", "overrides": {"local-llm": {"free": True}}},
+            {"overrides": {"zero-paid": {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write": 0.0, "free": False}}},
+            {"models": {"tuple-model": [3.0, 15.0, 0.3, 3.75, None]}},
+            {"models": {"boundary-ok": {"input": 0.001, "output": 500.0, "cache_read": 0.001}}},
+            {"models": {"zero-in-nonzero-cr": {"input": 0.0, "output": 1.0, "cache_read": 0.5}}},
+            {},
+            {"openai/model-x": {"input": 1.0, "output": 2.0}, "anthropic/model-x": {"input": 1.5, "output": 3.0}},
+        ]
+        for pack in pricing_overrides.list_preset_packs():
+            samples.append(pricing_overrides.preset_pack_payload(pack["name"]))
+        samples.append(
+            pricing_overrides.compose_overrides_payloads(
+                {"models": {"a": {"input": 1, "output": 2}}},
+                {"models": {"a": {"input": 2, "output": 4}}},
+            )
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                snap = copy.deepcopy(sample)
+                res = pricing_overrides.lint_overrides_payload(sample)
+                self._assert_contract(res)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["error_count"], 0)
+                self.assertEqual(res["warning_count"], 0)
+                self.assertEqual(res["issues"], [])
+                self.assertEqual(sample, snap)
+
+    def test_error_categories(self) -> None:
+        cases = [
+            (None, "invalid_payload"),
+            ([], "invalid_payload"),
+            ("not-a-dict", "invalid_payload"),
+            (123, "invalid_payload"),
+            ({"schema_version": 1}, "missing_models"),
+            ({"schema_version": 1, "models": []}, "invalid_models"),
+            ({"schema": 1, "overrides": "bad"}, "invalid_models"),
+            ({"overrides": {}, "models": {}}, "ambiguous_payload"),
+            ({"schema_version": 2, "models": {}}, "invalid_schema_version"),
+            ({"schema_version": True, "models": {}}, "invalid_schema_version"),
+            ({"schema": 1, "schema_version": 2, "overrides": {}}, "invalid_schema_version"),
+            ({"models": {"   ": {"input": 1, "output": 2}}}, "invalid_model_id"),
+            ({"models": {"bad\x00id": {"input": 1, "output": 2}}}, "invalid_model_id"),
+            ({"models": {"x" * 161: {"input": 1, "output": 2}}}, "invalid_model_id"),
+            ({"models": {42: {"input": 1, "output": 2}}}, "invalid_model_id"),
+            ({"models": {"m": {"input": -1, "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": float("nan"), "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": float("inf"), "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": float("-inf"), "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": "NaN", "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": True, "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": "abc", "output": 2}}}, "invalid_rate"),
+            ({"models": {"m": {"input": 1}}}, "invalid_rate"),
+            ({"models": {"m": {"input": 1, "output": 2, "free": "yes"}}}, "invalid_free_flag"),
+            ({"models": {"m": {"input": 1, "output": 0, "free": True}}}, "free_rate_conflict"),
+            ({"models": {"m": [1, 2, 3]}}, "invalid_rate_structure"),
+            ({"models": {"m": [1, 2, 3, 4, 5, 6]}}, "invalid_rate_structure"),
+            ({"models": {"m": "scalar"}}, "invalid_rate_structure"),
+            ({"models": {"m": [1, -2, None, None, None]}}, "invalid_rate"),
+        ]
+        for payload, expected_code in cases:
+            with self.subTest(payload=repr(payload), expected=expected_code):
+                res = pricing_overrides.lint_overrides_payload(payload)
+                self._assert_contract(res)
+                self.assertFalse(res["ok"])
+                codes = [item["code"] for item in res["issues"] if item["severity"] == "error"]
+                self.assertIn(expected_code, codes)
+
+    def test_warning_categories(self) -> None:
+        payload = {
+            "schema_version": 1,
+            "model": {"typo": True},
+            "models": {
+                "tiny-scale": {"input": 0.000003, "output": 0.000015},
+                "huge-scale": {"input": 600.0, "output": 1000.0},
+                "swapped-cache": {"input": 2.0, "output": 10.0, "cache_read": 5.0},
+                "Claude-Sonnet-4": {"input": 3.0, "output": 15.0},
+                "claude-sonnet-4": {"input": 3.0, "output": 15.0},
+                "anthropic/claude-sonnet-4": {"input": 3.0, "output": 15.0},
+                "  My-Model  ": {"input": 1.0, "output": 2.0},
+                "my-model": {"input": 1.0, "output": 2.0},
+            },
+        }
+        res = pricing_overrides.lint_overrides_payload(payload)
+        self._assert_contract(res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["error_count"], 0)
+        codes = [item["code"] for item in res["issues"]]
+        self.assertIn("unknown_top_level_key", codes)
+        self.assertIn("unit_scale_suspect_low", codes)
+        self.assertIn("unit_scale_suspect_high", codes)
+        self.assertIn("cache_read_exceeds_input", codes)
+        self.assertEqual(codes.count("normalized_key_collision"), 2)
+
+        # Deterministic sorting regardless of insertion order.
+        reversed_models = dict(reversed(list(payload["models"].items())))
+        res_rev = pricing_overrides.lint_overrides_payload(
+            {"schema_version": 1, "model": {"typo": True}, "models": reversed_models}
+        )
+        self.assertEqual(res, res_rev)
+
+        # Errors sort before warnings.
+        mixed = {
+            "schema_version": 1,
+            "extra": 1,
+            "models": {"a": {"input": -1, "output": 2}, "b": {"input": 0.0001, "output": 1}},
+        }
+        res_mixed = pricing_overrides.lint_overrides_payload(mixed)
+        self._assert_contract(res_mixed)
+        severities = [item["severity"] for item in res_mixed["issues"]]
+        self.assertEqual(severities, sorted(severities, key=lambda s: 0 if s == "error" else 1))
+
+    def test_sanitizes_paths_control_chars_surrogates_and_bad_str(self) -> None:
+        class _Boom:
+            def __str__(self) -> str:
+                raise RuntimeError("boom")
+
+        secret_unix = "/Users/alice/private/overrides.json"
+        secret_win = "C:\\Users\\alice\\private.json"
+        payload = {
+            "schema_version": 1,
+            secret_unix: 1,
+            secret_win: 2,
+            "bad\x1b[31m\n\u2028key": 3,
+            "models": {
+                secret_unix: {"input": -1, "output": 2},
+                "ctrl\x00\u2028\ud800model": {"input": float("nan"), "output": 2},
+                "boom-model": {"input": _Boom(), "output": 2},
+            },
+        }
+        res = pricing_overrides.lint_overrides_payload(payload)
+        serialized = self._assert_contract(res)
+        for forbidden in ("/Users/alice", "C:\\Users\\alice", "private", "\x1b", "\u2028", "\x00"):
+            self.assertNotIn(forbidden, serialized)
+        self.assertIn("<redacted>", serialized)
+
+
 if __name__ == "__main__":
     unittest.main()
