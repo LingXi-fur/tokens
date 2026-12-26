@@ -441,7 +441,7 @@ def _normalize_model(model_id, provider=None) -> str | None:
         if lower_prefix in pricing_catalog_mod.FIRST_PARTY_VENDOR_PREFIXES and tail and "/" not in tail:
             return tail
         # Reuse pricing_catalog helper for exact canonical match.
-        bare = pricing_catalog.first_party_bare_name(cleaned)
+        bare = pricing_catalog_mod.first_party_bare_name(cleaned)
         if bare:
             return bare
         return cleaned
