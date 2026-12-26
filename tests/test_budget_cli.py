@@ -2794,5 +2794,419 @@ class TestBudgetStatusExports(_TempCacheMixin, unittest.TestCase):
             self.assertNotIn(self.cache_dir, csv_cfg)
 
 
+class TestBudgetSmartSuggest(_TempCacheMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        orig_tz = config.timezone_name()
+        self.addCleanup(config.set_timezone, orig_tz)
+        config.set_timezone("UTC")
+
+    def _save_simple_catalog(self, rate="10"):
+        pricing_catalog.save_catalog({
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["official"],
+            "prices": {
+                "synthetic-suggest-model": {
+                    "vendor": "synthetic",
+                    "rates": [rate, "0", "0", "0", "0"],
+                    "catalog": "official_catalog",
+                    "catalog_label": "tokens pricing.json",
+                    "date": "2026-12-26",
+                    "tier": "test",
+                }
+            },
+        }, cache_dir=self.cache_dir)
+
+    def test_round_up_tier_boundaries_and_monotonicity(self):
+        self.assertIsNone(budget_cli._round_up_tier(Decimal("0")))
+        self.assertIsNone(budget_cli._round_up_tier(Decimal("-5")))
+        self.assertIsNone(budget_cli._round_up_tier(Decimal("NaN")))
+        self.assertIsNone(budget_cli._round_up_tier(Decimal("Infinity")))
+
+        cases = [
+            ("0.0001", 1),
+            ("1", 1),
+            ("1.0001", 2),
+            ("2", 2),
+            ("2.01", 5),
+            ("5", 5),
+            ("5.01", 10),
+            ("10", 10),
+            ("10.01", 15),
+            ("24.99", 25),
+            ("25", 25),
+            ("25.01", 30),
+            ("49.99", 50),
+            ("50", 50),
+            ("74.83", 75),
+            ("75", 75),
+            ("75.01", 80),
+            ("80", 80),
+            ("80.01", 100),
+            ("100", 100),
+            ("100.01", 125),
+            ("120.90", 125),
+            ("125", 125),
+            ("125.01", 150),
+            ("200.01", 250),
+            ("999", 1000),
+            ("1000", 1000),
+            ("1000.01", 1250),
+            ("1000000000", 1_000_000_000),
+            ("9999999999", 1_000_000_000),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, budget_cli._round_up_tier(Decimal(raw)))
+
+        # Monotonicity across buffer percentages 0 <= 20 <= 50 <= 100.
+        prev_d = prev_m = 0
+        prev_tools = {}
+        for buf in (0, 20, 50, 100):
+            rep = budget_cli.build_demo_status(
+                today=date(2026, 12, 26),
+                tz_name="UTC",
+                budget_cfg=None,
+                suggest_buffer=buf,
+            )
+            sug = rep["suggestion"]
+            self.assertTrue(sug["has_data"])
+            self.assertEqual(buf, sug["buffer_percent"])
+            self.assertGreaterEqual(sug["daily_usd"], prev_d)
+            self.assertGreaterEqual(sug["monthly_usd"], prev_m)
+            for src, val in sug["tool_monthly_usd"].items():
+                self.assertGreaterEqual(val, prev_tools.get(src, 0))
+                prev_tools[src] = val
+            prev_d = sug["daily_usd"]
+            prev_m = sug["monthly_usd"]
+
+    def test_exact_decimal_math_and_bool_guards(self):
+        # Exact decimal boundary: daily = 0.1 + 0.2 = 0.3 over 1 day, dim = 30 -> monthly = 9.0.
+        # Buffer 0 -> daily 1, monthly 9 -> 10.
+        sug = budget_cli._compute_suggestion(
+            month_cost=Decimal("0.1") + Decimal("0.2"),
+            days_elapsed=1,
+            days_in_month=30,
+            source_buckets={
+                "claude": {"cost": Decimal("0.2")},
+                "codex": {"cost": Decimal("0.1")},
+            },
+            buffer_percent=0,
+        )
+        self.assertTrue(sug["has_data"])
+        self.assertEqual("current_month_pace", sug["basis"])
+        self.assertEqual(0.3, sug["observed_daily_usd"])
+        self.assertEqual(9.0, sug["observed_monthly_usd"])
+        self.assertEqual(1, sug["daily_usd"])
+        self.assertEqual(10, sug["monthly_usd"])
+        self.assertEqual({"claude": 10, "codex": 5}, sug["tool_monthly_usd"])
+        self.assertEqual(
+            "tokens budget set --daily 1 --monthly 10 --tool claude=10 --tool codex=5",
+            sug["command"],
+        )
+
+        # Generated command must be directly accepted by `tokens budget set`.
+        cmd_argv = sug["command"].split()[1:]  # drop leading 'tokens'
+        code, _out, err = _run_cli(cmd_argv)
+        self.assertEqual(0, code, err)
+        saved = budget_cli.load_budget(cache_dir=self.cache_dir)
+        self.assertEqual(1.0, saved["daily_usd"])
+        self.assertEqual(10.0, saved["monthly_usd"])
+        self.assertEqual({"claude": 10.0, "codex": 5.0}, saved["tool_monthly_usd"])
+
+        # Bool / out-of-range guards in Python API.
+        for bad_buf in (True, False, -1, 101, 20.5, "20"):
+            with self.subTest(bad_buf=bad_buf):
+                with self.assertRaises(ValueError):
+                    budget_cli._compute_suggestion(
+                        month_cost=Decimal("10"),
+                        days_elapsed=1,
+                        days_in_month=30,
+                        source_buckets={},
+                        buffer_percent=bad_buf,
+                    )
+                with self.assertRaises(ValueError):
+                    budget_cli.compute_status([], today=date(2026, 12, 26), tz_name="UTC", suggest_buffer=bad_buf)
+                with self.assertRaises(ValueError):
+                    budget_cli.build_demo_status(today=date(2026, 12, 26), tz_name="UTC", suggest_buffer=bad_buf)
+
+    def test_unconfigured_strictly_read_only_and_zero_writes(self):
+        # Point CACHE_DIR to a non-existent directory to guarantee zero writes and zero mkdir.
+        missing_dir = os.path.join(self.cache_dir, "never-created-subdir")
+        today = date(2026, 12, 10)
+        fixed_now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now.astimezone(tz) if tz is not None else fixed_now.replace(tzinfo=None)
+
+        # Save catalog in real temp dir BEFORE switching CACHE_DIR, or use built-in priced model.
+        table = outcomes._reference_rates()
+        model = next(m for m, r in sorted(table.items()) if r[0] is not None and r[0] > 0)
+        rate = table[model][0]
+        recs = [
+            _make_record("2026-12-05", model, 2_000_000, source="claude"),
+            _make_record("2026-12-10", model, 1_000_000, source="codex"),
+        ]
+        read_mock = mock.Mock(return_value=recs)
+        with (
+            mock.patch.object(config, "CACHE_DIR", missing_dir),
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude", "codex"], ["claude", "codex"], [], True)),
+            mock.patch("tokens_cli.readers.read_all", read_mock),
+            mock.patch("os.makedirs", side_effect=AssertionError("must not create directories")),
+        ):
+            code, out_json, err = _run_cli(["budget", "status", "--suggest", "--buffer", "20", "--json"])
+            self.assertEqual(0, code, err)
+            code, out_term_en, err = _run_cli(["budget", "status", "--suggest", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            code, out_term_zh, err = _run_cli(["budget", "status", "--suggest", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            code, out_md, err = _run_cli(["budget", "status", "--suggest", "--format", "md"])
+            self.assertEqual(0, code, err)
+            code, out_csv, err = _run_cli(["budget", "status", "--suggest", "--format", "csv"])
+            self.assertEqual(0, code, err)
+
+        self.assertFalse(os.path.exists(missing_dir))
+        self.assertTrue(all(call.kwargs.get("use_cache") is False for call in read_mock.call_args_list))
+
+        data = json.loads(out_json)
+        self.assertFalse(data["configured"])
+        sug = data["suggestion"]
+        self.assertTrue(sug["has_data"])
+        self.assertEqual("current_month_pace", sug["basis"])
+        self.assertEqual(20, sug["buffer_percent"])
+        expected_total = rate * Decimal(3)
+        self.assertAlmostEqual(float(expected_total / Decimal(10)), sug["observed_daily_usd"], places=5)
+        self.assertAlmostEqual(float(expected_total * Decimal(31) / Decimal(10)), sug["observed_monthly_usd"], places=5)
+        self.assertIsInstance(sug["daily_usd"], int)
+        self.assertIsInstance(sug["monthly_usd"], int)
+        self.assertEqual({"claude", "codex"}, set(sug["tool_monthly_usd"].keys()))
+        self.assertTrue(sug["command"].startswith("tokens budget set --daily "))
+
+        self.assertIn("Suggested budget (+20% buffer, current month pace):", out_term_en)
+        self.assertIn("Apply:", out_term_en)
+        self.assertIn("智能推荐预算（含 20% 安全余量，基于本月节奏）：", out_term_zh)
+        self.assertIn("应用：", out_term_zh)
+        self.assertIn("#### Suggested budget (+20% buffer, current month pace)", out_md)
+        out_md.encode("cp1252")
+        self.assertTrue(out_csv.startswith("scope,observed_usd,suggested_usd,buffer_percent,basis,has_data\r\n"))
+
+        # Without --suggest, `budget status --json` must NOT include "suggestion".
+        with (
+            mock.patch.object(budget_cli, "datetime", _FrozenDateTime),
+            mock.patch("tokens_cli.sources.resolve", return_value=([], [], [], False)),
+        ):
+            code, default_json, err = _run_cli(["budget", "status", "--json"])
+            self.assertEqual(0, code, err)
+            self.assertNotIn("suggestion", json.loads(default_json))
+
+    def test_recent_14d_fallback_and_zero_spend_honesty(self):
+        self._save_simple_catalog(rate="10")
+        # Dec 1 with spend in late November -> uses recent_14d fallback.
+        recs_nov = [
+            _make_record("2026-11-25", "synthetic-suggest-model", 1_400_000, source="claude"),
+            _make_record("2026-11-28", "synthetic-suggest-model", 1_400_000, source="gemini"),
+        ]
+        rep = budget_cli.compute_status(recs_nov, today=date(2026, 12, 1), tz_name="UTC", suggest_buffer=20)
+        sug = rep["suggestion"]
+        self.assertTrue(sug["has_data"])
+        self.assertEqual("recent_14d", sug["basis"])
+        self.assertEqual(14, sug["window_days"])
+        # $28 / 14d = $2.00/day; * 1.2 = $2.40 -> $5. Monthly: $62 * 1.2 = $74.40 -> $75.
+        self.assertEqual(2.0, sug["observed_daily_usd"])
+        self.assertEqual(62.0, sug["observed_monthly_usd"])
+        self.assertEqual(5, sug["daily_usd"])
+        self.assertEqual(75, sug["monthly_usd"])
+        # Each tool has 50% share: 62 * 0.5 * 1.2 = 37.2 -> $40.
+        self.assertEqual({"claude": 40, "gemini": 40}, sug["tool_monthly_usd"])
+
+        # Zero spend (empty and unpriced-only) -> honestly return None / no recommendation.
+        for label, empty_recs in (
+            ("empty", []),
+            ("unpriced_only", [_make_record("2026-12-10", "unknown-unpriced-xyz", 500_000, source="claude")]),
+        ):
+            with self.subTest(label=label):
+                rep_empty = budget_cli.compute_status(
+                    empty_recs, today=date(2026, 12, 10), tz_name="UTC", suggest_buffer=20
+                )
+                sug_e = rep_empty["suggestion"]
+                self.assertFalse(sug_e["has_data"])
+                self.assertEqual("no_spend", sug_e["basis"])
+                self.assertEqual(0, sug_e["window_days"])
+                self.assertEqual(0.0, sug_e["observed_daily_usd"])
+                self.assertEqual(0.0, sug_e["observed_monthly_usd"])
+                self.assertIsNone(sug_e["daily_usd"])
+                self.assertIsNone(sug_e["monthly_usd"])
+                self.assertEqual({}, sug_e["tool_monthly_usd"])
+                self.assertIsNone(sug_e["command"])
+
+                term_en = budget_cli.format_status(rep_empty, lang="en")
+                self.assertIn("No priced spend observed yet; no budget limits recommended.", term_en)
+                self.assertNotIn("Apply:", term_en)
+                term_en.encode("ascii")
+
+                term_zh = budget_cli.format_status(rep_empty, lang="zh")
+                self.assertIn("暂无已计价消费记录，暂不生成预算推荐。", term_zh)
+                self.assertNotIn("应用：", term_zh)
+
+                md_en = budget_cli.format_status_markdown(rep_empty, lang="en")
+                self.assertIn("No priced spend observed yet; no budget limits recommended.", md_en)
+                md_en.encode("cp1252")
+
+                import csv as _csv
+                csv_out = budget_cli.format_status_csv(rep_empty)
+                rows = list(_csv.reader(io.StringIO(csv_out, newline="")))
+                self.assertEqual(["daily", "0.0", "", "20", "no_spend", "false"], rows[1])
+                self.assertEqual(["monthly", "0.0", "", "20", "no_spend", "false"], rows[2])
+                self.assertEqual(3, len(rows))
+
+    def test_command_injection_defense_and_invalid_cli_flags(self):
+        self._save_simple_catalog(rate="10")
+        recs = [
+            _make_record("2026-12-10", "synthetic-suggest-model", 1_000_000, source="claude"),
+            _make_record("2026-12-10", "synthetic-suggest-model", 1_000_000, source="claude; rm -rf /"),
+            _make_record("2026-12-10", "synthetic-suggest-model", 1_000_000, source="$(id)"),
+            _make_record("2026-12-10", "synthetic-suggest-model", 1_000_000, source="=CMD|' /C calc'!A0"),
+        ]
+        rep = budget_cli.compute_status(recs, today=date(2026, 12, 10), tz_name="UTC", suggest_buffer=20)
+        sug = rep["suggestion"]
+        # Only canonical whitelisted tool 'claude' may appear in tool_monthly_usd and command.
+        self.assertEqual(["claude"], list(sug["tool_monthly_usd"].keys()))
+        self.assertNotIn("rm -rf", sug["command"])
+        self.assertNotIn("$(id)", sug["command"])
+        self.assertNotIn("CMD", sug["command"])
+        self.assertIn("--tool claude=", sug["command"])
+
+        # Direct call to _build_suggest_command with hostile input ignores non-whitelisted names.
+        self.assertIsNone(budget_cli._build_suggest_command(None, None, {"evil;ls": 50, "claude": True}))
+
+        # Strict CLI validation (EN & ZH, exit 2, single-line stderr).
+        bad_cases = [
+            ["budget", "status", "--buffer", "20"],
+            ["budget", "--buffer", "20"],
+            ["budget", "status", "--suggest", "--buffer", "10", "--buffer", "20"],
+            ["budget", "status", "--suggest", "--buffer", "-1"],
+            ["budget", "status", "--suggest", "--buffer=-1"],
+            ["budget", "status", "--suggest", "--buffer", "101"],
+            ["budget", "status", "--suggest", "--buffer", "20.5"],
+            ["budget", "status", "--suggest", "--buffer", "abc"],
+            ["budget", "status", "--suggest", "--buffer", "true"],
+            ["budget", "status", "--suggest", "--buffer", "False"],
+            ["budget", "status", "--suggest", "--buffer", "nan"],
+            ["budget", "status", "--suggest", "--buffer", "inf"],
+            ["budget", "status", "--suggest", "--buffer", ""],
+            ["budget", "status", "--suggest", "--buffer="],
+            ["budget", "status", "--suggest", "--buffer", "２０"],
+            ["budget", "status", "--suggest", "--json", "--format", "csv"],
+            ["budget", "set", "--monthly", "100", "--suggest"],
+            ["budget", "set", "--monthly", "100", "--buffer", "20"],
+            ["budget", "clear", "--suggest"],
+            ["budget", "check", "--suggest"],
+            ["budget", "check", "--buffer", "20"],
+        ]
+        for argv in bad_cases:
+            with self.subTest(argv=argv, lang="en"):
+                code, _out, err = _run_cli(argv)
+                self.assertEqual(2, code, f"expected exit 2 for {argv}, got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+            with self.subTest(argv=argv, lang="zh"):
+                code, _out, err = _run_cli([*argv, "--lang", "zh"])
+                self.assertEqual(2, code, f"expected exit 2 for {argv} (zh), got {code}")
+                lines = [ln for ln in err.splitlines() if ln.strip()]
+                self.assertEqual(1, len(lines), f"expected single-line stderr for {argv} (zh): {err!r}")
+                self.assertIn("参数错误：", err)
+
+    def test_demo_formats_implicit_status_source_filter_and_ascii_safety(self):
+        import csv as _csv
+
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        # Implicit status + `--buffer=25` + demo source filter.
+        code, raw_json, err = _run_cli(["budget", "--demo", "--source", "claude", "--buffer=25", "--suggest", "--json"])
+        self.assertEqual(0, code, err)
+        data = json.loads(raw_json)
+        sug = data["suggestion"]
+        self.assertTrue(sug["has_data"])
+        self.assertEqual(25, sug["buffer_percent"])
+        self.assertEqual(["claude"], list(sug["tool_monthly_usd"].keys()))
+        self.assertIn("--tool claude=", sug["command"])
+        self.assertNotIn("codex", sug["command"])
+
+        # Term ASCII stream degradation (suggestion block uses '|' and pure ASCII).
+        buf = _AsciiStream()
+        code = budget_cli.run_cli(["budget", "status", "--demo", "--suggest", "--lang", "en"], stream=buf)
+        self.assertEqual(0, code)
+        ascii_out = buf.getvalue()
+        sug_start = ascii_out.index("Suggested budget (+20% buffer, current month pace):")
+        sug_block = ascii_out[sug_start:]
+        sug_block.encode("ascii")
+        self.assertIn(" | ", sug_block)
+        self.assertIn("Suggested budget (+20% buffer, current month pace):", sug_block)
+
+        # Markdown (full + alias) EN/ZH + cp1252 + hostile dict safety.
+        code, md_en, err = _run_cli(["budget", "status", "--demo", "--suggest", "--format", "markdown", "--lang", "en"])
+        self.assertEqual(0, code, err)
+        code, md_alias, err = _run_cli(["budget", "status", "--demo", "--suggest", "--format", "md", "--lang", "en"])
+        self.assertEqual(0, code, err)
+        self.assertEqual(md_en, md_alias)
+        md_en.encode("cp1252")
+        self.assertIn("#### Suggested budget (+20% buffer, current month pace)", md_en)
+        self.assertIn("| Daily |", md_en)
+        self.assertIn("| Monthly |", md_en)
+        self.assertIn("| Tool: Claude Code |", md_en)
+        self.assertIn("- Apply: `tokens budget set --daily ", md_en)
+        self.assertNotIn(self.cache_dir, md_en)
+
+        code, md_zh, err = _run_cli(["budget", "status", "--demo", "--suggest", "--format", "md", "--lang", "zh"])
+        self.assertEqual(0, code, err)
+        self.assertIn("#### 智能推荐预算（含 20% 安全余量，基于本月节奏）", md_zh)
+        self.assertIn("- 应用：`tokens budget set --daily ", md_zh)
+
+        # CSV RFC 4180 + formula safety + numeric purity.
+        code, csv_demo, err = _run_cli(["budget", "status", "--demo", "--suggest", "--format", "csv"])
+        self.assertEqual(0, code, err)
+        self.assertFalse(csv_demo.startswith("\ufeff"))
+        self.assertTrue(csv_demo.endswith("\r\n"))
+        self.assertNotIn("\n", csv_demo.replace("\r\n", ""))
+        rows = list(_csv.reader(io.StringIO(csv_demo, newline="")))
+        self.assertEqual(["scope", "observed_usd", "suggested_usd", "buffer_percent", "basis", "has_data"], rows[0])
+        self.assertEqual("daily", rows[1][0])
+        self.assertEqual("monthly", rows[2][0])
+        self.assertEqual(["tool:claude", "tool:codex", "tool:gemini", "tool:opencode"], [r[0] for r in rows[3:]])
+
+        hostile_csv = budget_cli.format_status_csv({
+            "configured": False,
+            "suggestion": {
+                "has_data": True,
+                "basis": "=CMD|' /C calc'!A0",
+                "buffer_percent": True,
+                "observed_daily_usd": -0.0,
+                "daily_usd": float("nan"),
+                "observed_monthly_usd": float("inf"),
+                "monthly_usd": True,
+                "tool_monthly_usd": {"claude": 50},
+            },
+        })
+        h_rows = list(_csv.reader(io.StringIO(hostile_csv, newline="")))
+        self.assertEqual("0.0", h_rows[1][1])
+        self.assertEqual("", h_rows[1][2])
+        self.assertEqual("", h_rows[1][3])
+        self.assertEqual("'=CMD|' /C calc'!A0", h_rows[1][4])
+        self.assertEqual("", h_rows[2][1])
+        self.assertEqual("", h_rows[2][2])
+
+        # Help output covers --suggest and --buffer in both EN and ZH.
+        for lang in ("en", "zh"):
+            code, help_out, _ = _run_cli(["budget", "status", "--help", "--lang", lang])
+            self.assertEqual(0, code)
+            self.assertIn("--suggest", help_out)
+            self.assertIn("--buffer", help_out)
+
+
 if __name__ == "__main__":
     unittest.main()
