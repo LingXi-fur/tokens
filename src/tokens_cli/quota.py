@@ -1656,6 +1656,682 @@ def summarize_quota_fleet(entries, *, now=None):
     }
 
 
+_FLEET_ANSI_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
+)
+_FLEET_BIDI_CTRL_RE = re.compile(
+    r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]+"
+)
+_FLEET_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_FLEET_PATH_RE = re.compile(
+    r"(?i)(?:"
+    r"\bfile:[^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
+    r"|\\\\[^\\/\s|]+\\[^\\/\s|]+(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
+    r"|//[^\\/\s|]+/[^\\/\s|]+(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
+    r"|(?<![\w/])~[\\/][^\s|]+"
+    r"|/{1,2}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
+    r"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
+    r"|(?<![\w/])/(?:[A-Za-z._-][^/\s|]*/)+[^\s|]*"
+    r")"
+)
+_FLEET_WS_RE = re.compile(r"\s+")
+
+_FLEET_STATUS_RANK = {
+    "exhausted": 5,
+    "critical": 4,
+    "tight": 3,
+    "healthy": 2,
+    "event": 1,
+    "expired": 0,
+}
+
+_FLEET_STATUS_LABELS = {
+    "en": {
+        "healthy": "healthy",
+        "tight": "tight",
+        "critical": "critical",
+        "exhausted": "exhausted",
+        "expired": "expired",
+        "event": "limit event",
+        "empty": "no data",
+    },
+    "zh": {
+        "healthy": "健康",
+        "tight": "偏紧",
+        "critical": "危急",
+        "exhausted": "已满",
+        "expired": "已过期",
+        "event": "撞限事件",
+        "empty": "无数据",
+    },
+}
+
+_FLEET_SIGNAL_LABELS = {
+    "en": {
+        "official": "official",
+        "estimate": "estimate",
+        "event": "limit event",
+        "official+estimate": "official + estimate",
+    },
+    "zh": {
+        "official": "官方",
+        "estimate": "估算",
+        "event": "撞限事件",
+        "official+estimate": "官方 + 估算",
+    },
+}
+
+
+def _fleet_is_zh(lang):
+    return isinstance(lang, str) and lang.strip().lower().startswith("zh")
+
+
+def _fleet_md_cell(value, *, fallback="\u2014"):
+    """Sanitize untrusted text for a single Markdown table cell."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    if isinstance(value, float) and not math.isfinite(value):
+        return fallback
+    text = _FLEET_ANSI_RE.sub("", str(value))
+    text = _FLEET_BIDI_CTRL_RE.sub("", text)
+    if not text.isascii():
+        import unicodedata
+        text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = _FLEET_CTRL_RE.sub(" ", text)
+    text = _FLEET_PATH_RE.sub("", text)
+    text = _FLEET_WS_RE.sub(" ", text).strip()
+    if not text:
+        return fallback
+    # Escape backslashes before pipes so `\|` cannot unescape the cell delimiter.
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _fleet_str(value):
+    return value if isinstance(value, str) else None
+
+
+def _fleet_count(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _fleet_fmt_pct(value):
+    num = _number(value)
+    if num is None or num < 0.0:
+        return "\u2014"
+    rounded = round(num, 1)
+    if rounded == 0.0:
+        rounded = 0.0
+    return f"{_fmt_number(rounded)}%"
+
+
+def _fleet_status_key(raw_status):
+    if not isinstance(raw_status, str):
+        return None
+    norm = _FLEET_WS_RE.sub(" ", _FLEET_CTRL_RE.sub(" ", _FLEET_BIDI_CTRL_RE.sub("", _FLEET_ANSI_RE.sub("", raw_status)))).strip().lower()
+    if not norm:
+        return None
+    return {
+        "ok": "healthy",
+        "safe": "healthy",
+        "healthy": "healthy",
+        "warn": "tight",
+        "warning": "tight",
+        "caution": "tight",
+        "tight": "tight",
+        "critical": "critical",
+        "high": "critical",
+        "exhausted": "exhausted",
+        "hit": "exhausted",
+        "full": "exhausted",
+        "expired": "expired",
+        "stale": "expired",
+        "event": "event",
+        "limit_event": "event",
+        "empty": "empty",
+        "none": "empty",
+        "no_data": "empty",
+        "no data": "empty",
+    }.get(norm)
+
+
+def _fleet_status_text(key_or_raw, is_zh):
+    labels = _FLEET_STATUS_LABELS["zh" if is_zh else "en"]
+    key = _fleet_status_key(key_or_raw)
+    if key is not None:
+        return labels[key]
+    return _fleet_md_cell(key_or_raw) if isinstance(key_or_raw, str) else "\u2014"
+
+
+def _fleet_signal_key(raw_signal):
+    if not isinstance(raw_signal, str):
+        return None
+    norm = _FLEET_WS_RE.sub(" ", _FLEET_CTRL_RE.sub(" ", _FLEET_BIDI_CTRL_RE.sub("", _FLEET_ANSI_RE.sub("", raw_signal)))).strip().lower()
+    if norm in ("official", "estimate", "event", "none"):
+        return norm
+    if norm in ("official+estimate", "official + estimate"):
+        return "official+estimate"
+    if norm in ("limit event", "limit_event"):
+        return "event"
+    return None
+
+
+def _fleet_signal_text(raw_signal, is_zh):
+    labels = _FLEET_SIGNAL_LABELS["zh" if is_zh else "en"]
+    key = _fleet_signal_key(raw_signal)
+    if key in labels:
+        return labels[key]
+    if key == "none" or not isinstance(raw_signal, str):
+        return "\u2014"
+    return _fleet_md_cell(raw_signal)
+
+
+def _fleet_tool_label(source, explicit_label=None):
+    if isinstance(explicit_label, str):
+        cleaned = _fleet_md_cell(explicit_label, fallback="")
+        if cleaned:
+            return cleaned
+    if isinstance(source, str):
+        known = _SOURCE_LABELS.get(source.strip().lower())
+        if known:
+            return known
+        cleaned = _fleet_md_cell(source, fallback="")
+        if cleaned:
+            return cleaned
+    return "\u2014"
+
+
+def _fleet_reset_seconds(obj, now_ts):
+    if not isinstance(obj, dict):
+        return None
+    for sec_key in ("remaining_seconds", "resets_in_seconds", "reset_seconds"):
+        secs = _number(obj.get(sec_key))
+        if secs is not None and secs >= 0.0:
+            return secs
+    mins = _number(obj.get("remaining_minutes"))
+    if mins is not None and mins >= 0.0:
+        return mins * 60.0
+    if now_ts is not None:
+        reset_ts = _to_epoch(obj.get("resets_at"))
+        if reset_ts is not None:
+            diff = reset_ts - now_ts
+            if math.isfinite(diff) and diff >= 0.0:
+                return diff
+    return None
+
+
+def format_reset_countdown(seconds, *, lang="en") -> str:
+    """Format a remaining duration in seconds as a compact countdown string.
+
+    Returns ``"\u2014"`` for ``None``, ``bool``, non-numeric values, ``NaN``,
+    ``Inf``, or negative durations. English output is strictly cp1252-safe.
+    """
+    is_zh = _fleet_is_zh(lang)
+    num = _number(seconds)
+    if num is None or num < 0.0:
+        return "\u2014"
+    if num == 0.0:
+        return "已到期" if is_zh else "now"
+    if num < 60.0:
+        return "<1分" if is_zh else "<1m"
+    total_minutes = int(num // 60.0)
+    if total_minutes < 60:
+        return f"{total_minutes}分" if is_zh else f"{total_minutes}m"
+    if total_minutes < 1440:
+        hours, mins = divmod(total_minutes, 60)
+        if is_zh:
+            return f"{hours}小时 {mins}分" if mins else f"{hours}小时"
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem_minutes = divmod(total_minutes, 1440)
+    hours = rem_minutes // 60
+    if is_zh:
+        return f"{days}天 {hours}小时" if hours else f"{days}天"
+    return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+def _fleet_rows_from_entries(entries, now_ts):
+    grouped = {}
+    no_signal = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_source = _fleet_str(entry.get("source"))
+        if not raw_source or not raw_source.strip():
+            continue
+        source_key = raw_source.strip()
+        sig = _fleet_signal_key(entry.get("signal"))
+        status_raw = _fleet_str(entry.get("status"))
+        status_norm = status_raw.strip().lower() if status_raw else ""
+
+        if sig == "none" or status_norm == "unavailable":
+            no_signal.append((source_key, _fleet_str(entry.get("label"))))
+            continue
+
+        row = grouped.get(source_key)
+        if row is None:
+            row = {
+                "source": source_key,
+                "label": _fleet_str(entry.get("label")),
+                "signals": set(),
+                "peak_used": None,
+                "has_hit": False,
+                "has_active": False,
+                "has_event": False,
+                "has_expired": False,
+                "next_reset_seconds": None,
+            }
+            grouped[source_key] = row
+
+        if sig in ("official", "estimate", "event"):
+            row["signals"].add(sig)
+
+        reset_ts = _to_epoch(entry.get("resets_at"))
+        is_expired = (
+            status_norm in ("expired", "stale")
+            or (reset_ts is not None and now_ts is not None and reset_ts <= now_ts)
+        )
+        if is_expired:
+            row["has_expired"] = True
+            continue
+
+        if sig == "event":
+            row["has_event"] = True
+        has_hit = status_norm == "hit" or entry.get("has_hit") is True
+        used = _number(entry.get("used_percent"))
+        if used is not None and used < 0.0:
+            used = None
+        if has_hit or used is not None:
+            row["has_active"] = True
+        if has_hit:
+            row["has_hit"] = True
+        if used is not None and (row["peak_used"] is None or used > row["peak_used"]):
+            row["peak_used"] = used
+
+        secs = _fleet_reset_seconds(entry, now_ts)
+        if secs is not None and secs > 0.0:
+            if row["next_reset_seconds"] is None or secs < row["next_reset_seconds"]:
+                row["next_reset_seconds"] = secs
+
+    rows = []
+    for data in grouped.values():
+        sigs = data["signals"]
+        if "official" in sigs and "estimate" in sigs:
+            signal_val = "official+estimate"
+        elif "official" in sigs:
+            signal_val = "official"
+        elif "estimate" in sigs:
+            signal_val = "estimate"
+        elif "event" in sigs:
+            signal_val = "event"
+        else:
+            signal_val = None
+
+        if data["has_hit"] or (data["peak_used"] is not None and data["peak_used"] >= FLEET_EXHAUSTED_PERCENT):
+            status_key = "exhausted"
+        elif data["peak_used"] is not None and data["peak_used"] >= FLEET_TIGHT_PERCENT:
+            status_key = "tight"
+        elif data["has_active"]:
+            status_key = "healthy"
+        elif data["has_event"]:
+            status_key = "event"
+        elif data["has_expired"]:
+            status_key = "expired"
+        else:
+            status_key = None
+
+        rows.append({
+            "source": data["source"],
+            "label": _fleet_tool_label(data["source"], data["label"]),
+            "signal": signal_val,
+            "peak_used": data["peak_used"] if status_key != "expired" else None,
+            "status_key": status_key,
+            "status_raw": status_key,
+            "next_reset_seconds": data["next_reset_seconds"],
+        })
+    return rows, no_signal
+
+
+def _fleet_rows_from_tools(tools, now_ts):
+    rows = []
+    no_signal = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        raw_source = (
+            _fleet_str(item.get("source"))
+            or _fleet_str(item.get("tool"))
+            or _fleet_str(item.get("name"))
+            or _fleet_str(item.get("label"))
+        )
+        raw_label = _fleet_str(item.get("label")) or _fleet_str(item.get("name"))
+        if not raw_source and not raw_label:
+            continue
+        source_key = (raw_source or raw_label).strip()
+        raw_sig = (
+            _fleet_str(item.get("signal"))
+            or _fleet_str(item.get("source_type"))
+            or _fleet_str(item.get("kind"))
+        )
+        sig = _fleet_signal_key(raw_sig)
+        raw_status = _fleet_str(item.get("status")) or _fleet_str(item.get("status_level"))
+        status_key = _fleet_status_key(raw_status)
+        if sig == "none" or (raw_status and raw_status.strip().lower() in ("unavailable", "unsupported")):
+            no_signal.append((source_key, raw_label))
+            continue
+        peak = _number(item.get("peak_used"))
+        if peak is None:
+            peak = _number(item.get("used_percent"))
+        if peak is not None and peak < 0.0:
+            peak = None
+        if status_key is None:
+            if item.get("has_hit") is True or (peak is not None and peak >= FLEET_EXHAUSTED_PERCENT):
+                status_key = "exhausted"
+            elif peak is not None and peak >= FLEET_TIGHT_PERCENT:
+                status_key = "tight"
+            elif peak is not None:
+                status_key = "healthy"
+            elif sig == "event":
+                status_key = "event"
+        secs = _fleet_reset_seconds(item, now_ts)
+        if secs is None and isinstance(item.get("next_reset"), dict):
+            secs = _fleet_reset_seconds(item["next_reset"], now_ts)
+        elif secs is None:
+            nr = _number(item.get("next_reset"))
+            if nr is not None and nr >= 0.0:
+                secs = nr
+        rows.append({
+            "source": source_key,
+            "label": _fleet_tool_label(source_key, raw_label),
+            "signal": sig if sig is not None else raw_sig,
+            "peak_used": None if status_key == "expired" else peak,
+            "status_key": status_key,
+            "status_raw": status_key if status_key is not None else raw_status,
+            "next_reset_seconds": secs,
+        })
+    return rows, no_signal
+
+
+def _fleet_rows_from_summary(summary, now_ts):
+    merged = {}
+    best = summary.get("best_available")
+    if isinstance(best, dict):
+        src = _fleet_str(best.get("source")) or _fleet_str(best.get("label"))
+        if src:
+            src_key = src.strip()
+            used = _number(best.get("used_percent"))
+            if used is not None and used < 0.0:
+                used = None
+            raw_status = _fleet_str(best.get("status_level")) or _fleet_str(best.get("status"))
+            status_key = _fleet_status_key(raw_status)
+            raw_sig = _fleet_str(best.get("signal")) or _fleet_str(best.get("source_type"))
+            merged[src_key] = {
+                "source": src_key,
+                "label": _fleet_tool_label(src_key, _fleet_str(best.get("label"))),
+                "signal": _fleet_signal_key(raw_sig) or raw_sig,
+                "peak_used": used,
+                "status_key": status_key,
+                "status_raw": status_key if status_key is not None else raw_status,
+                "next_reset_seconds": _fleet_reset_seconds(best, now_ts),
+            }
+    nxt = summary.get("next_reset")
+    if isinstance(nxt, dict):
+        src = _fleet_str(nxt.get("source")) or _fleet_str(nxt.get("label"))
+        if src:
+            src_key = src.strip()
+            secs = _fleet_reset_seconds(nxt, now_ts)
+            existing = merged.get(src_key)
+            if existing is not None:
+                if existing["next_reset_seconds"] is None or (
+                    secs is not None and secs < existing["next_reset_seconds"]
+                ):
+                    existing["next_reset_seconds"] = secs
+            else:
+                raw_sig = _fleet_str(nxt.get("signal")) or _fleet_str(nxt.get("source_type"))
+                raw_status = _fleet_str(nxt.get("status_level")) or _fleet_str(nxt.get("status"))
+                status_key = _fleet_status_key(raw_status)
+                merged[src_key] = {
+                    "source": src_key,
+                    "label": _fleet_tool_label(src_key, _fleet_str(nxt.get("label"))),
+                    "signal": _fleet_signal_key(raw_sig) or raw_sig,
+                    "peak_used": None,
+                    "status_key": status_key,
+                    "status_raw": status_key if status_key is not None else raw_status,
+                    "next_reset_seconds": secs,
+                }
+    return list(merged.values())
+
+
+def render_quota_fleet_markdown(fleet_report, *, lang="en") -> str:
+    """Render a compact bilingual Markdown summary card for the quota fleet.
+
+    Accepts the dict returned by :func:`summarize_quota_fleet`, a full report
+    from :func:`summarize_sources` / :func:`collect`, or a dict containing a
+    ``tools`` list. Pure and read-only: strips 7-bit and 8-bit ANSI escapes,
+    Unicode bidi/``Cf``/control characters, redacts local paths, and escapes
+    Markdown table delimiters. Never mislabels estimates as official data.
+    """
+    is_zh = _fleet_is_zh(lang)
+    title = "### 配额舰队总览" if is_zh else "### Quota Fleet Summary"
+    empty_note = (
+        "暂无活跃的配额信号。"
+        if is_zh
+        else "No active quota signals found."
+    )
+
+    if not isinstance(fleet_report, dict):
+        summary_line = (
+            "**状态：** 无数据 | **活跃工具：** 0 | **下次重置：** \u2014"
+            if is_zh
+            else "**Status:** no data | **Active tools:** 0 | **Next reset:** \u2014"
+        )
+        return "\n".join((title, "", summary_line, "", empty_note))
+
+    now_ts = None
+    for now_key in ("now", "generated_at"):
+        if now_key in fleet_report:
+            candidate = _to_epoch(fleet_report.get(now_key))
+            if candidate is not None:
+                now_ts = candidate
+                break
+
+    summary = (
+        fleet_report["fleet_summary"]
+        if isinstance(fleet_report.get("fleet_summary"), dict)
+        else fleet_report
+    )
+
+    rows = []
+    no_signal_raw = []
+    raw_tools = fleet_report.get("tools")
+    raw_entries = fleet_report.get("entries")
+    if isinstance(raw_tools, (list, tuple)):
+        rows, no_signal_raw = _fleet_rows_from_tools(raw_tools, now_ts)
+    elif isinstance(raw_entries, (list, tuple)):
+        rows, no_signal_raw = _fleet_rows_from_entries(raw_entries, now_ts)
+        if not isinstance(fleet_report.get("fleet_summary"), dict):
+            summary = summarize_quota_fleet(raw_entries, now=now_ts)
+    else:
+        rows = _fleet_rows_from_summary(summary, now_ts)
+
+    for extra_key in ("unsupported", "unavailable", "no_signal"):
+        extras = fleet_report.get(extra_key)
+        if isinstance(extras, (list, tuple)):
+            for item in extras:
+                if isinstance(item, str) and item.strip():
+                    no_signal_raw.append((item.strip(), None))
+                elif isinstance(item, dict):
+                    src = _fleet_str(item.get("source")) or _fleet_str(item.get("tool")) or _fleet_str(item.get("name"))
+                    lbl = _fleet_str(item.get("label")) or _fleet_str(item.get("name"))
+                    if src or lbl:
+                        no_signal_raw.append(((src or lbl).strip(), lbl))
+
+    healthy_count = _fleet_count(summary.get("healthy_tools"))
+    tight_count = _fleet_count(summary.get("tight_tools"))
+    exhausted_count = _fleet_count(summary.get("exhausted_tools"))
+    active_count = _fleet_count(summary.get("active_tools"))
+    if active_count == 0 and (healthy_count or tight_count or exhausted_count):
+        active_count = healthy_count + tight_count + exhausted_count
+    if active_count == 0 and rows:
+        for row in rows:
+            sk = row.get("status_key")
+            if sk == "exhausted":
+                exhausted_count += 1
+            elif sk in ("tight", "critical"):
+                tight_count += 1
+            elif sk == "healthy":
+                healthy_count += 1
+        active_count = healthy_count + tight_count + exhausted_count
+
+    explicit_status = (
+        _fleet_str(fleet_report.get("highest_pressure"))
+        or _fleet_str(fleet_report.get("status"))
+        or _fleet_str(summary.get("highest_pressure"))
+        or _fleet_str(summary.get("status"))
+    )
+    if explicit_status is not None:
+        status_display = _fleet_status_text(explicit_status, is_zh)
+    elif exhausted_count > 0:
+        status_display = _fleet_status_text("exhausted", is_zh)
+    elif tight_count > 0:
+        status_display = _fleet_status_text("tight", is_zh)
+    elif healthy_count > 0:
+        status_display = _fleet_status_text("healthy", is_zh)
+    elif any(row.get("status_key") == "event" for row in rows):
+        status_display = _fleet_status_text("event", is_zh)
+    elif any(row.get("status_key") == "expired" for row in rows):
+        status_display = _fleet_status_text("expired", is_zh)
+    else:
+        status_display = _fleet_status_text("empty", is_zh)
+
+    breakdown_parts = []
+    if is_zh:
+        if healthy_count:
+            breakdown_parts.append(f"{healthy_count} 个健康")
+        if tight_count:
+            breakdown_parts.append(f"{tight_count} 个偏紧")
+        if exhausted_count:
+            breakdown_parts.append(f"{exhausted_count} 个已满")
+        active_display = f"{active_count}（{'，'.join(breakdown_parts)}）" if breakdown_parts else str(active_count)
+    else:
+        if healthy_count:
+            breakdown_parts.append(f"{healthy_count} healthy")
+        if tight_count:
+            breakdown_parts.append(f"{tight_count} tight")
+        if exhausted_count:
+            breakdown_parts.append(f"{exhausted_count} exhausted")
+        active_display = f"{active_count} ({', '.join(breakdown_parts)})" if breakdown_parts else str(active_count)
+
+    next_reset_display = "\u2014"
+    nxt = summary.get("next_reset")
+    if isinstance(nxt, dict):
+        secs = _fleet_reset_seconds(nxt, now_ts)
+        countdown = format_reset_countdown(secs, lang=lang)
+        if countdown != "\u2014":
+            nxt_label = _fleet_tool_label(
+                _fleet_str(nxt.get("source")),
+                _fleet_str(nxt.get("label")),
+            )
+            nxt_win_raw = _fleet_str(nxt.get("window"))
+            nxt_win = _fleet_md_cell(nxt_win_raw, fallback="") if nxt_win_raw else ""
+            if is_zh:
+                who = f"{nxt_label}（{nxt_win}）" if nxt_win else nxt_label
+                if countdown == "已到期":
+                    next_reset_display = f"{who}{countdown}" if nxt_win else f"{who} {countdown}"
+                else:
+                    next_reset_display = f"{who}约 {countdown}后" if nxt_win else f"{who} 约 {countdown}后"
+            else:
+                who = f"{nxt_label} ({nxt_win})" if nxt_win else nxt_label
+                next_reset_display = f"{who} {countdown}" if countdown == "now" else f"{who} in {countdown}"
+    elif rows:
+        timed = [r for r in rows if r.get("next_reset_seconds") is not None]
+        if timed:
+            soonest = min(timed, key=lambda r: (r["next_reset_seconds"], r["label"]))
+            countdown = format_reset_countdown(soonest["next_reset_seconds"], lang=lang)
+            if countdown != "\u2014":
+                if is_zh:
+                    next_reset_display = (
+                        f"{soonest['label']} {countdown}"
+                        if countdown == "已到期"
+                        else f"{soonest['label']} 约 {countdown}后"
+                    )
+                else:
+                    next_reset_display = (
+                        f"{soonest['label']} {countdown}"
+                        if countdown == "now"
+                        else f"{soonest['label']} in {countdown}"
+                    )
+
+    if is_zh:
+        summary_line = (
+            f"**状态：** {status_display} | **活跃工具：** {active_display} | **下次重置：** {next_reset_display}"
+        )
+    else:
+        summary_line = (
+            f"**Status:** {status_display} | **Active tools:** {active_display} | **Next reset:** {next_reset_display}"
+        )
+
+    lines = [title, "", summary_line]
+
+    if rows:
+        rows.sort(
+            key=lambda r: (
+                -_FLEET_STATUS_RANK.get(r.get("status_key"), -1),
+                -(r["peak_used"] if r["peak_used"] is not None else -1.0),
+                r["label"].lower(),
+            )
+        )
+        header = (
+            "| 工具 | 数据来源 | 峰值占用 | 状态 | 下次重置 |"
+            if is_zh
+            else "| Tool | Source Type | Peak Used | Status | Next Reset |"
+        )
+        separator = "| --- | --- | --- | --- | --- |"
+        lines.extend(["", header, separator])
+        for row in rows:
+            tool_cell = row["label"]
+            source_cell = _fleet_signal_text(row.get("signal"), is_zh)
+            used_cell = _fleet_fmt_pct(row.get("peak_used"))
+            status_cell = _fleet_status_text(row.get("status_raw"), is_zh)
+            reset_cell = format_reset_countdown(row.get("next_reset_seconds"), lang=lang)
+            lines.append(f"| {tool_cell} | {source_cell} | {used_cell} | {status_cell} | {reset_cell} |")
+    else:
+        lines.extend(["", empty_note])
+
+    active_sources = {r["source"].strip().lower() for r in rows if r.get("source")}
+    seen_missing = set()
+    missing_labels = []
+    for src_key, raw_label in no_signal_raw:
+        if src_key.strip().lower() in active_sources:
+            continue
+        label = _fleet_tool_label(src_key, raw_label)
+        if label == "\u2014":
+            continue
+        dedupe_key = label.lower()
+        if dedupe_key in seen_missing:
+            continue
+        seen_missing.add(dedupe_key)
+        missing_labels.append(label)
+    if missing_labels:
+        missing_labels.sort(key=lambda s: s.lower())
+        if is_zh:
+            lines.extend(["", f"> 暂无本地配额信号：{'、'.join(missing_labels)}"])
+        else:
+            lines.extend(["", f"> No local quota signal: {', '.join(missing_labels)}"])
+
+    return "\n".join(lines)
+
+
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
            status="unavailable", observed_at=None, reason=None, pace=None,
