@@ -2633,6 +2633,8 @@ class SavingsRadarTests(unittest.TestCase):
             rendered = audit_core.render_savings_radar_markdown(bad, lang="en")  # type: ignore[arg-type]
             self.assertIsInstance(rendered, str)
             low = rendered.lower().replace("insufficient", "").replace("info", "")
+            self.assertNotIn("nan", low)
+            self.assertNotIn("inf", low)
 
     def test_r159_unterminated_escapes_charset_and_space_path_redaction(self):
         hostile = (
@@ -2660,8 +2662,6 @@ class SavingsRadarTests(unittest.TestCase):
         for canary in ("OSC_UNTERM", "(B", "alice", "bob", "Alice", "John", "Doe", "secret", "file.txt", "Docs"):
             self.assertNotIn(canary, md, md)
         self.assertIn("openai/gpt-5", md)
-            self.assertNotIn("nan", low)
-            self.assertNotIn("inf", low)
 
 
 if __name__ == "__main__":
