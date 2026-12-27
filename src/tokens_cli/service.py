@@ -115,7 +115,7 @@ _WIN_ROOT_BS_RE = re.compile(
     r"(?i)\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]}]*|\b)"
 )
 _POSIX_ROOT_PATH_RE = re.compile(
-    r"(?i)(?:[^\s/:'\"<>|;,(\[{]*)?/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
+    r"(?i)(?:[^\s/:'\"<>|;,(\[{]{0,64})?/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
     r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*|\b)"
 )
 _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*")
