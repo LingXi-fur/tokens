@@ -543,7 +543,12 @@ def _peak_mb() -> float | None:
         value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     except Exception:
         return None
-    if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
         return None
     if sys.platform == "darwin":
         return round(float(value) / (1024 * 1024), 3)
@@ -651,6 +656,76 @@ def _format_rss(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.1f}"
 
 
+def _format_budget_status(
+    violations: list[dict[str, Any]],
+    budgets_configured: bool,
+) -> str:
+    if violations:
+        metrics = ", ".join(str(v["metric"]) for v in violations)
+        return f"FAIL ({metrics})"
+    if budgets_configured:
+        return "PASS"
+    return "PASS (no budget)"
+
+
+def _format_ms_range(values: list[float]) -> tuple[float, str]:
+    finite = [float(v) for v in values if math.isfinite(v)]
+    if not finite:
+        return 0.0, "0.0-0.0"
+    ordered = sorted(finite)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        median_val = ordered[mid]
+    else:
+        median_val = (ordered[mid - 1] + ordered[mid]) / 2.0
+    return median_val, f"{ordered[0]:.1f}-{ordered[-1]:.1f}"
+
+
+def _format_markdown(
+    selected_sources: list[str],
+    per_source_raw: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+    cold: dict[str, Any],
+    peak_rss_mb: float | None,
+    violations: list[dict[str, Any]],
+    *,
+    budget_cold_ms: float | None,
+    budget_warm_ms: float | None,
+    budget_rss_mb: float | None,
+) -> str:
+    budgets_configured = any(
+        b is not None for b in (budget_cold_ms, budget_warm_ms, budget_rss_mb)
+    )
+    budget_status = _format_budget_status(violations, budgets_configured)
+    rss_label = f"{_format_rss(peak_rss_mb)} MB" if peak_rss_mb is not None else "n/a"
+
+    lines = [
+        "| Source | Records | Median ms | Min-Max ms | Records/s |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for source in selected_sources:
+        s_cold, _s_warm, _s_inc = per_source_raw[source]
+        median_ms, range_ms = _format_ms_range([float(s_cold["ms"])])
+        rate = _records_per_sec(int(s_cold["records"]), float(s_cold["seconds"]))
+        lines.append(
+            f"| {source} | {int(s_cold['records'])} | {median_ms:.1f} | "
+            f"{range_ms} | {rate:.1f} |"
+        )
+
+    total_records = int(cold["records"])
+    total_median_ms, total_range_ms = _format_ms_range([float(cold["ms"])])
+    total_rate = _records_per_sec(total_records, float(cold["seconds"]))
+    lines.append(
+        f"| Total | {total_records} | {total_median_ms:.1f} | "
+        f"{total_range_ms} | {total_rate:.1f} |"
+    )
+    lines.append("")
+    lines.append(f"- Peak RSS MB: {rss_label}")
+    lines.append(f"- Budget Status: {budget_status}")
+    output = "\n".join(lines)
+    output.encode("ascii")
+    return output
+
+
 class _OnceAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         seen = getattr(namespace, "_seen_flags", None)
@@ -702,9 +777,26 @@ def _build_parser() -> argparse.ArgumentParser:
         action=_OnceStoreTrueAction,
         help="Benchmark all supported synthetic sources",
     )
-    parser.add_argument("--json", action=_OnceStoreTrueAction, help="Emit strict JSON summary without host paths")
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument(
+        "--json",
+        action=_OnceStoreTrueAction,
+        help="Emit strict JSON summary without host paths",
+    )
+    output_group.add_argument(
+        "--markdown",
+        action=_OnceStoreTrueAction,
+        help="Emit pure-ASCII GitHub Step Summary Markdown table without host paths",
+    )
     parser.add_argument("--budget-cold-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if cold_ms exceeds MS")
     parser.add_argument("--budget-warm-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if warm_ms exceeds MS")
+    parser.add_argument(
+        "--budget-rss-mb",
+        type=str,
+        default=None,
+        action=_OnceAction,
+        help="Fail (exit 1) if peak_rss_mb exceeds MB (skipped when RSS is unavailable)",
+    )
     parser.add_argument("--keep", action=_OnceStoreTrueAction)
     return parser
 
@@ -857,6 +949,7 @@ def main(argv: list[str] | None = None) -> int:
             selected_sources = ["claude"]
         budget_cold_ms = _parse_budget(args.budget_cold_ms, "--budget-cold-ms")
         budget_warm_ms = _parse_budget(args.budget_warm_ms, "--budget-warm-ms")
+        budget_rss_mb = _parse_budget(args.budget_rss_mb, "--budget-rss-mb")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -866,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
     old_config, old_rules, old_env = _snapshot_state()
     try:
         roots = _configure_sandbox(sandbox, cache_dir)
-        profile_default = (not args.json) and selected_sources == ["claude"]
+        profile_default = (not args.json) and (not args.markdown) and selected_sources == ["claude"]
 
         per_source_raw: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
         for source in selected_sources:
@@ -889,6 +982,13 @@ def main(argv: list[str] | None = None) -> int:
                 "incremental", [per_source_raw[s][2] for s in selected_sources]
             )
 
+        rss_candidates = [
+            item["peak_rss_mb"]
+            for item in (cold, warm, incremental)
+            if item["peak_rss_mb"] is not None
+        ]
+        overall_peak_rss_mb = max(rss_candidates) if rss_candidates else None
+
         violations: list[dict[str, Any]] = []
         if budget_cold_ms is not None and cold["ms"] > budget_cold_ms:
             violations.append({
@@ -901,6 +1001,16 @@ def main(argv: list[str] | None = None) -> int:
                 "metric": "warm_ms",
                 "actual_ms": round(float(warm["ms"]), 3),
                 "budget_ms": round(float(budget_warm_ms), 3),
+            })
+        if (
+            budget_rss_mb is not None
+            and overall_peak_rss_mb is not None
+            and overall_peak_rss_mb > budget_rss_mb
+        ):
+            violations.append({
+                "metric": "peak_rss_mb",
+                "actual_mb": round(float(overall_peak_rss_mb), 3),
+                "budget_mb": round(float(budget_rss_mb), 3),
             })
 
         if args.json:
@@ -954,11 +1064,25 @@ def main(argv: list[str] | None = None) -> int:
                 "budget": {
                     "cold_ms": budget_cold_ms,
                     "warm_ms": budget_warm_ms,
+                    "rss_mb": budget_rss_mb,
                     "passed": not violations,
                     "violations": violations,
                 },
             }
             print(json.dumps(payload, indent=2, allow_nan=False))
+        elif args.markdown:
+            print(
+                _format_markdown(
+                    selected_sources,
+                    per_source_raw,
+                    cold,
+                    overall_peak_rss_mb,
+                    violations,
+                    budget_cold_ms=budget_cold_ms,
+                    budget_warm_ms=budget_warm_ms,
+                    budget_rss_mb=budget_rss_mb,
+                )
+            )
         else:
             for item in (cold, warm, incremental):
                 print(
@@ -983,17 +1107,24 @@ def main(argv: list[str] | None = None) -> int:
 
         if violations:
             for violation in violations:
-                print(
-                    f"budget exceeded: {violation['metric']}="
-                    f"{violation['actual_ms']:.3f}ms > {violation['budget_ms']:.3f}ms",
-                    file=sys.stderr,
-                )
+                if violation["metric"] == "peak_rss_mb":
+                    print(
+                        f"budget exceeded: {violation['metric']}="
+                        f"{violation['actual_mb']:.3f}MB > {violation['budget_mb']:.3f}MB",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"budget exceeded: {violation['metric']}="
+                        f"{violation['actual_ms']:.3f}ms > {violation['budget_ms']:.3f}ms",
+                        file=sys.stderr,
+                    )
             return 1
         return 0
     finally:
         _restore_state(old_config, old_rules, old_env)
         if args.keep:
-            stream = sys.stderr if args.json else sys.stdout
+            stream = sys.stderr if (args.json or args.markdown) else sys.stdout
             print(f"kept synthetic sandbox: {sandbox}", file=stream)
         else:
             shutil.rmtree(sandbox, ignore_errors=True)
