@@ -110,11 +110,14 @@ _MONTHS_PER_YEAR = Decimal(12)
 _UNDER_USD_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _UNDER_USD_MAX = Decimal(1_000_000_000)
 _UNDER_USD_MAX_LEN = 64
+_CACHE_HIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_CACHE_HIT_MAX_LEN = 32
+_HUNDRED = Decimal(100)
 
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
     "--format", "--sort", "--top", "--route", "--ratio", "--plan",
-    "--seats", "--under-usd", "--lang", "--timezone",
+    "--seats", "--under-usd", "--cache-hit", "--lang", "--timezone",
 })
 
 _TEXT = {
@@ -150,6 +153,8 @@ _TEXT = {
         "top_line": "Limit:    top {top}",
         "budget_line": "Budget:   at most {limit} ({matched} of {total} candidate model(s) within budget)",
         "budget_none": "No candidate model fits within the {limit} budget; raise --under-usd or add cheaper models with --models.",
+        "cache_hit_line": "Simulated cache hit: {sim} (actual: {actual})",
+        "cache_hit_na": "n/a",
         "route_target_line": "Target:   {target} (lightest {ratio}% by output, then total tokens)",
         "optimize_ratio_line": "Strategy: lightest {ratio}% of calls by output, then total tokens",
         "optimize_vendor_line": "Vendor:   {vendor} (dominant spend)",
@@ -314,6 +319,10 @@ _TEXT = {
             "partial-rate models are compared on priced buckets only; "
             "cannot combine with --plan-roi, --by tool, --route, or --optimize)"
         ),
+        "help_cache_hit": (
+            "simulate prompt cache hit rate PCT (0 to 100, e.g. 80 or 75.5) over input + cache_read tokens; "
+            "keeps output, cache_write, and reasoning unchanged (cannot combine with --by tool)"
+        ),
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -321,6 +330,7 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --cache-hit 80\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
@@ -363,6 +373,9 @@ _TEXT = {
         "err_under_usd_by_tool_conflict": "--under-usd cannot be combined with --by tool",
         "err_under_usd_route_conflict": "--under-usd cannot be combined with --route",
         "err_under_usd_optimize_conflict": "--under-usd cannot be combined with --optimize",
+        "err_invalid_cache_hit": "invalid value for --cache-hit: {value}; expected a finite ASCII decimal between 0 and 100",
+        "err_duplicate_cache_hit": "--cache-hit may only be specified once",
+        "err_cache_hit_by_tool_conflict": "--cache-hit cannot be combined with --by tool",
         "err_seats_requires_plan_roi": "--seats requires --plan-roi",
         "err_plan_roi_route_conflict": "--plan-roi cannot be combined with --route",
         "err_plan_roi_optimize_conflict": "--plan-roi cannot be combined with --optimize",
@@ -410,6 +423,8 @@ _TEXT = {
         "top_line": "数量：前 {top}",
         "budget_line": "预算：不超过 {limit}（{total} 个候选模型中 {matched} 个符合）",
         "budget_none": "没有任何候选模型的总成本在 {limit} 预算内；请调高 --under-usd，或用 --models 加入更便宜的模型。",
+        "cache_hit_line": "模拟缓存命中率：{sim}（实际：{actual}）",
+        "cache_hit_na": "无",
         "route_target_line": "目标模型：{target}（按输出 token、再按总 token 取最轻 {ratio}%）",
         "optimize_ratio_line": "策略：按输出 token、再按总 token 取最轻 {ratio}% 调用",
         "optimize_vendor_line": "主力厂商：{vendor}（当前最大花费）",
@@ -566,6 +581,10 @@ _TEXT = {
             "未收录的模型不会匹配，部分估算模型仅按已有费率项比较；"
             "不可与 --plan-roi、--by tool、--route 或 --optimize 同时使用）"
         ),
+        "help_cache_hit": (
+            "模拟提示词缓存命中率 PCT（0 到 100，例如 80 或 75.5），按比例重分配 input + cache_read token，"
+            "保持输出、缓存写与推理 token 不变（不可与 --by tool 同时使用）"
+        ),
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -573,6 +592,7 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --cache-hit 80\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
@@ -615,6 +635,9 @@ _TEXT = {
         "err_under_usd_by_tool_conflict": "--under-usd 不能与 --by tool 同时使用",
         "err_under_usd_route_conflict": "--under-usd 不能与 --route 同时使用",
         "err_under_usd_optimize_conflict": "--under-usd 不能与 --optimize 同时使用",
+        "err_invalid_cache_hit": "--cache-hit 的值 {value} 无效；应为 0 到 100 之间的有限 ASCII 十进制数",
+        "err_duplicate_cache_hit": "--cache-hit 不能重复指定",
+        "err_cache_hit_by_tool_conflict": "--cache-hit 不能与 --by tool 同时使用",
         "err_seats_requires_plan_roi": "--seats 必须与 --plan-roi 同时使用",
         "err_plan_roi_route_conflict": "--plan-roi 不能与 --route 同时使用",
         "err_plan_roi_optimize_conflict": "--plan-roi 不能与 --optimize 同时使用",
@@ -829,6 +852,106 @@ def _coerce_under_usd(under_usd: Union[Decimal, int, float, str, None]) -> Optio
     if not val.is_finite() or val <= 0 or val > _UNDER_USD_MAX:
         raise ValueError(f"invalid under_usd: {under_usd!r}")
     return val
+
+
+def _parse_cache_hit_value(raw: str) -> Optional[Decimal]:
+    """Strict ASCII decimal percentage in ``[0, 100]``; no sign, exponent, or spaces."""
+    if not isinstance(raw, str) or not raw or len(raw) > _CACHE_HIT_MAX_LEN:
+        return None
+    if not raw.isascii() or not _CACHE_HIT_RE.fullmatch(raw):
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    if not value.is_finite() or value < 0 or value > _HUNDRED:
+        return None
+    return Decimal(0) if value == 0 else value
+
+
+def _coerce_cache_hit(cache_hit: Union[Decimal, int, float, str, None]) -> Optional[Decimal]:
+    if cache_hit is None:
+        return None
+    if isinstance(cache_hit, bool):
+        raise ValueError(f"invalid cache_hit: {cache_hit!r}")
+    if isinstance(cache_hit, str):
+        parsed = _parse_cache_hit_value(cache_hit)
+        if parsed is None:
+            raise ValueError(f"invalid cache_hit: {cache_hit!r}")
+        return parsed
+    if isinstance(cache_hit, Decimal):
+        val = cache_hit
+    elif isinstance(cache_hit, (int, float)):
+        try:
+            val = Decimal(str(cache_hit))
+        except InvalidOperation as exc:
+            raise ValueError(f"invalid cache_hit: {cache_hit!r}") from exc
+    else:
+        raise ValueError(f"invalid cache_hit: {cache_hit!r}")
+    if not val.is_finite() or val < 0 or val > _HUNDRED:
+        raise ValueError(f"invalid cache_hit: {cache_hit!r}")
+    if isinstance(cache_hit, float) and math.copysign(1.0, cache_hit) < 0:
+        val = Decimal(0)
+    return Decimal(0) if val == 0 else val
+
+
+def _apply_cache_hit(parts: Sequence[int], pct: Decimal) -> List[int]:
+    """Redistribute input + cache_read tokens to match ``pct``% hit rate.
+
+    Strictly conserves ``sim_input + sim_cache_read == input + cache_read``
+    while keeping output, cache_write, and reasoning tokens untouched.
+    """
+    inp = parts[0]
+    out = parts[1]
+    cr = parts[2]
+    cw = parts[3]
+    rs = parts[4]
+    prompt_total = inp + cr
+    if prompt_total <= 0:
+        return [0, out, 0, cw, rs]
+    raw_cr = int((Decimal(prompt_total) * pct / _HUNDRED).to_integral_value(rounding=ROUND_HALF_EVEN))
+    sim_cr = max(0, min(prompt_total, raw_cr))
+    sim_inp = prompt_total - sim_cr
+    return [sim_inp, out, sim_cr, cw, rs]
+
+
+def _has_missing_rate_for_parts(
+    parts: Sequence[int],
+    rates: Sequence[Optional[Decimal]],
+) -> bool:
+    """Return True if any non-zero token bucket lacks a vendor rate."""
+    return any(part > 0 and rate is None for part, rate in zip(parts, rates))
+
+
+def _prompt_cache_hit_pct(inp: int, cache_read: int) -> Optional[float]:
+    prompt_total = inp + cache_read
+    if prompt_total <= 0:
+        return None
+    return _safe_round_decimal(Decimal(cache_read) * _HUNDRED / Decimal(prompt_total), 2)
+
+
+def _attach_cache_simulation(
+    report: Dict[str, Any],
+    *,
+    actual_inp: int,
+    actual_cr: int,
+    sim_inp: int,
+    sim_cr: int,
+    target_pct: Decimal,
+) -> None:
+    sim_pct = _safe_round_decimal(target_pct, 4)
+    actual_pct = _prompt_cache_hit_pct(actual_inp, actual_cr)
+    report["simulated_cache_hit_pct"] = sim_pct
+    report["actual_cache_hit_pct"] = actual_pct
+    report["cache_simulation"] = {
+        "simulated_cache_hit_pct": sim_pct,
+        "actual_cache_hit_pct": actual_pct,
+        "prompt_tokens": actual_inp + actual_cr,
+        "actual_input_tokens": actual_inp,
+        "actual_cache_read_tokens": actual_cr,
+        "simulated_input_tokens": sim_inp,
+        "simulated_cache_read_tokens": sim_cr,
+    }
 
 
 def _parse_ratio_value(raw: str) -> Optional[Decimal]:
@@ -1521,10 +1644,14 @@ def _build_route_report(
     tz_label: str,
     demo: bool,
     allowed_sources: Optional[set],
+    cache_hit: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     parts_acc = [0, 0, 0, 0, 0]
+    sim_inp_acc = 0
+    sim_cr_acc = 0
     total_tokens = 0
     requests = 0
+    actual_cost_dec = Decimal(0)
     baseline_cost_dec = Decimal(0)
     actual_priced_tokens = 0
     unpriced_calls = 0
@@ -1541,21 +1668,44 @@ def _build_route_report(
         for idx in range(5):
             parts_acc[idx] += replay_parts[idx]
         total_tokens += rec_total
+        if cache_hit is not None:
+            replay_sim = _apply_cache_hit(replay_parts, cache_hit)
+            sim_inp_acc += replay_sim[0]
+            sim_cr_acc += replay_sim[2]
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
-            orig_cost = sum(
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
+            actual_call_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
                 Decimal(0),
             ) / _MILLION
+            actual_cost_dec += actual_call_cost
+            if cache_hit is not None:
+                orig_cost = sum(
+                    (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
+                     if rate is not None and part),
+                    Decimal(0),
+                ) / _MILLION
+            else:
+                orig_cost = actual_call_cost
             actual_priced_tokens += rec_total
             baseline_cost_dec += orig_cost
             priced_calls.append({
                 "model": rec_model,
                 "ts": str(record.get("ts") or record.get("date") or ""),
-                "parts": list(priced_parts),
-                "output_tokens": int(priced_parts[1]),
+                "parts": eff_parts,
+                "output_tokens": int(eff_parts[1]),
                 "total_tokens": rec_total,
                 "orig_cost": orig_cost,
             })
@@ -1646,7 +1796,7 @@ def _build_route_report(
 
     savings_dec = baseline_cost_dec - hybrid_cost_dec
     if n_priced > 0:
-        actual_cost_json: Optional[float] = round(float(baseline_cost_dec), 6)
+        actual_cost_json: Optional[float] = round(float(actual_cost_dec), 6)
     elif requests == 0:
         actual_cost_json = 0.0
     else:
@@ -1688,7 +1838,7 @@ def _build_route_report(
     if top is not None:
         breakdown_rows = breakdown_rows[:top]
 
-    return {
+    route_report: Dict[str, Any] = {
         "schema": COMPARE_SCHEMA,
         "by": "route",
         "period": period,
@@ -1740,6 +1890,16 @@ def _build_route_report(
         "sort": sort,
         "top": top,
     }
+    if cache_hit is not None:
+        _attach_cache_simulation(
+            route_report,
+            actual_inp=parts_acc[0],
+            actual_cr=parts_acc[2],
+            sim_inp=sim_inp_acc,
+            sim_cr=sim_cr_acc,
+            target_pct=cache_hit,
+        )
+    return route_report
 
 
 def _collect_optimize_candidates(
@@ -1824,10 +1984,14 @@ def _build_optimize_report(
     tz_label: str,
     demo: bool,
     allowed_sources: Optional[set],
+    cache_hit: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     parts_acc = [0, 0, 0, 0, 0]
+    sim_inp_acc = 0
+    sim_cr_acc = 0
     total_tokens = 0
     requests = 0
+    actual_cost_dec = Decimal(0)
     baseline_cost_dec = Decimal(0)
     actual_priced_tokens = 0
     unpriced_calls = 0
@@ -1847,21 +2011,44 @@ def _build_optimize_report(
         for idx in range(5):
             parts_acc[idx] += replay_parts[idx]
         total_tokens += rec_total
+        if cache_hit is not None:
+            replay_sim = _apply_cache_hit(replay_parts, cache_hit)
+            sim_inp_acc += replay_sim[0]
+            sim_cr_acc += replay_sim[2]
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
-            orig_cost = sum(
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
+            actual_call_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
                 Decimal(0),
             ) / _MILLION
+            actual_cost_dec += actual_call_cost
+            if cache_hit is not None:
+                orig_cost = sum(
+                    (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
+                     if rate is not None and part),
+                    Decimal(0),
+                ) / _MILLION
+            else:
+                orig_cost = actual_call_cost
             actual_priced_tokens += rec_total
             baseline_cost_dec += orig_cost
             priced_calls.append({
                 "model": rec_model,
                 "ts": str(record.get("ts") or record.get("date") or ""),
-                "parts": list(priced_parts),
-                "output_tokens": int(priced_parts[1]),
+                "parts": eff_parts,
+                "output_tokens": int(eff_parts[1]),
                 "total_tokens": rec_total,
                 "orig_cost": orig_cost,
             })
@@ -1895,7 +2082,7 @@ def _build_optimize_report(
         candidate_light_calls = 0
 
     if n_priced > 0:
-        actual_cost_json: Optional[float] = round(float(baseline_cost_dec), 6)
+        actual_cost_json: Optional[float] = round(float(actual_cost_dec), 6)
     elif requests == 0:
         actual_cost_json = 0.0
     else:
@@ -2006,7 +2193,7 @@ def _build_optimize_report(
     else:
         best_savings_pct = None
 
-    return {
+    opt_report: Dict[str, Any] = {
         "schema": COMPARE_SCHEMA,
         "by": "optimize",
         "period": period,
@@ -2050,6 +2237,16 @@ def _build_optimize_report(
         "sort": sort,
         "top": top,
     }
+    if cache_hit is not None:
+        _attach_cache_simulation(
+            opt_report,
+            actual_inp=parts_acc[0],
+            actual_cr=parts_acc[2],
+            sim_inp=sim_inp_acc,
+            sim_cr=sim_cr_acc,
+            target_pct=cache_hit,
+        )
+    return opt_report
 
 
 def _build_plan_roi_report(
@@ -2069,13 +2266,17 @@ def _build_plan_roi_report(
     tz_label: str,
     demo: bool,
     allowed_sources: Optional[set],
+    cache_hit: Optional[Decimal] = None,
 ) -> Dict[str, Any]:
     seats_dec = Decimal(seats)
     is_team = seats > 1
     parts_acc = [0, 0, 0, 0, 0]
+    sim_inp_acc = 0
+    sim_cr_acc = 0
     total_tokens = 0
     requests = 0
     actual_cost_dec = Decimal(0)
+    sim_api_cost_dec = Decimal(0)
     actual_priced_requests = 0
     actual_priced_tokens = 0
     unpriced_calls = 0
@@ -2092,6 +2293,10 @@ def _build_plan_roi_report(
         for idx in range(5):
             parts_acc[idx] += replay_parts[idx]
         total_tokens += rec_total
+        if cache_hit is not None:
+            replay_sim = _apply_cache_hit(replay_parts, cache_hit)
+            sim_inp_acc += replay_sim[0]
+            sim_cr_acc += replay_sim[2]
 
         bucket = source_buckets.get(source)
         if bucket is None:
@@ -2107,18 +2312,37 @@ def _build_plan_roi_report(
         bucket["calls"] += 1
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
             rec_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
                 Decimal(0),
             ) / _MILLION
+            if cache_hit is not None:
+                eff_cost = sum(
+                    (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
+                     if rate is not None and part),
+                    Decimal(0),
+                ) / _MILLION
+            else:
+                eff_cost = rec_cost
             actual_priced_requests += 1
             actual_priced_tokens += rec_total
             actual_cost_dec += rec_cost
+            sim_api_cost_dec += eff_cost
             bucket["priced_calls"] += 1
             bucket["priced_tokens"] += rec_total
-            bucket["api_spend_dec"] += rec_cost
+            bucket["api_spend_dec"] += eff_cost
         else:
             unpriced_calls += 1
             unpriced_tokens += rec_total
@@ -2168,7 +2392,7 @@ def _build_plan_roi_report(
             b_unpriced_calls = unpriced_calls
             b_priced_tokens = actual_priced_tokens
             b_unpriced_tokens = unpriced_tokens
-            spend_dec = actual_cost_dec
+            spend_dec = sim_api_cost_dec
         else:
             src_key = raw_src
             src_label = _source_label(raw_src)
@@ -2377,7 +2601,7 @@ def _build_plan_roi_report(
     if is_team:
         if computed_days > 0 and actual_priced_requests > 0:
             total_team_api_json: Optional[float] = _safe_round_decimal(
-                (actual_cost_dec * _SUBSCRIPTION_MONTH_DAYS * seats_dec) / Decimal(computed_days), 6
+                (sim_api_cost_dec * _SUBSCRIPTION_MONTH_DAYS * seats_dec) / Decimal(computed_days), 6
             )
         elif computed_days > 0 and requests == 0:
             total_team_api_json = 0.0
@@ -2410,6 +2634,15 @@ def _build_plan_roi_report(
             }
         report["seats"] = seats
         report["team_summary"] = team_summary
+    if cache_hit is not None:
+        _attach_cache_simulation(
+            report,
+            actual_inp=parts_acc[0],
+            actual_cr=parts_acc[2],
+            sim_inp=sim_inp_acc,
+            sim_cr=sim_cr_acc,
+            target_pct=cache_hit,
+        )
     return report
 
 
@@ -2430,6 +2663,7 @@ def build_compare(
     plans: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
     seats: int = 1,
     under_usd: Union[Decimal, int, float, str, None] = None,
+    cache_hit: Union[Decimal, int, float, str, None] = None,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
     demo: bool = False,
@@ -2449,6 +2683,9 @@ def build_compare(
         raise ValueError(f"invalid plan_roi: {plan_roi!r}")
     seats_val = _coerce_seats(seats)
     budget_limit = _coerce_under_usd(under_usd)
+    cache_hit_dec = _coerce_cache_hit(cache_hit)
+    if cache_hit_dec is not None and by == "tool":
+        raise ValueError("--cache-hit cannot be combined with --by tool")
     if budget_limit is not None:
         if plan_roi:
             raise ValueError("--under-usd cannot be combined with --plan-roi")
@@ -2554,6 +2791,7 @@ def build_compare(
             tz_label=tz_label,
             demo=demo,
             allowed_sources=allowed_sources,
+            cache_hit=cache_hit_dec,
         )
 
     if optimize:
@@ -2581,6 +2819,7 @@ def build_compare(
             tz_label=tz_label,
             demo=demo,
             allowed_sources=allowed_sources,
+            cache_hit=cache_hit_dec,
         )
 
     if route_model is not None:
@@ -2611,6 +2850,7 @@ def build_compare(
             tz_label=tz_label,
             demo=demo,
             allowed_sources=allowed_sources,
+            cache_hit=cache_hit_dec,
         )
 
     if by == "tool":
@@ -2753,11 +2993,16 @@ def build_compare(
     else:
         candidate_models = [m for m in DEFAULT_BASKET if m in rates_table]
 
+    if cache_hit_dec is not None:
+        sim_parts = _apply_cache_hit(parts_acc, cache_hit_dec)
+    else:
+        sim_parts = parts_acc
+
     exact_costs: Dict[str, Decimal] = {}
     model_rows = [
         _simulate_model(
             name,
-            parts_acc,
+            sim_parts,
             actual_cost_opt,
             rates_table,
             builtin_rates,
@@ -2853,6 +3098,15 @@ def build_compare(
     }
     if budget_filter is not None:
         report["budget_filter"] = budget_filter
+    if cache_hit_dec is not None:
+        _attach_cache_simulation(
+            report,
+            actual_inp=parts_acc[0],
+            actual_cr=parts_acc[2],
+            sim_inp=sim_parts[0],
+            sim_cr=sim_parts[2],
+            target_pct=cache_hit_dec,
+        )
     return report
 
 
@@ -2951,6 +3205,16 @@ def _fmt_hit_rate(rate: Optional[float], dash: str) -> str:
     if rate is None:
         return dash
     return f"{rate * 100:.1f}%"
+
+
+def _fmt_cache_hit_pct(value: Optional[float], lang: str) -> str:
+    if value is None:
+        return _t(lang, "cache_hit_na")
+    one_dp = f"{value:.1f}"
+    if float(one_dp) == value:
+        return f"{one_dp}%"
+    text = f"{value:.4f}".rstrip("0").rstrip(".")
+    return f"{text}%"
 
 
 def _fmt_unit_usd(value: Optional[float], dash: str) -> str:
@@ -3270,6 +3534,13 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
             limit=_fmt_limit_usd(budget["limit_usd"]),
             matched=_fmt_int(budget["matched_count"]),
             total=_fmt_int(budget["matched_count"] + budget["excluded_count"]),
+        ))
+    if "simulated_cache_hit_pct" in report:
+        lines.append(_t(
+            lang,
+            "cache_hit_line",
+            sim=_fmt_cache_hit_pct(report.get("simulated_cache_hit_pct"), lang),
+            actual=_fmt_cache_hit_pct(report.get("actual_cache_hit_pct"), lang),
         ))
     if is_tool and report.get("best_value_tool"):
         best_src = report["best_value_tool"]
@@ -4000,6 +4271,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--plan", metavar="SPEC", action="append", help=_t(lang, "help_plan"))
     parser.add_argument("--seats", metavar="N", help=_t(lang, "help_seats"))
     parser.add_argument("--under-usd", metavar="LIMIT", help=_t(lang, "help_under_usd"))
+    parser.add_argument("--cache-hit", metavar="PCT", help=_t(lang, "help_cache_hit"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -4047,6 +4319,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "plans": None,
         "seats": 1,
         "under_usd": None,
+        "cache_hit": None,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -4059,6 +4332,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     saw_plans = False
     saw_seats = False
     saw_under = False
+    saw_cache_hit = False
     saw_json = False
     saw_ratio = False
     format_raw: Optional[str] = None
@@ -4159,6 +4433,14 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if parsed_under is None:
                 return None, _fail(lang, "err_invalid_under_usd", value=repr(value))
             opts["under_usd"] = parsed_under
+        elif flag == "--cache-hit":
+            if saw_cache_hit:
+                return None, _fail(lang, "err_duplicate_cache_hit")
+            saw_cache_hit = True
+            parsed_cache_hit = _parse_cache_hit_value(value)
+            if parsed_cache_hit is None:
+                return None, _fail(lang, "err_invalid_cache_hit", value=repr(value))
+            opts["cache_hit"] = parsed_cache_hit
         elif flag == "--models":
             saw_models = True
             parsed = _parse_models_value(value)
@@ -4186,6 +4468,8 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
+    if saw_cache_hit and opts["by"] == "tool":
+        return None, _fail(lang, "err_cache_hit_by_tool_conflict")
     if saw_under:
         if opts["plan_roi"]:
             return None, _fail(lang, "err_under_usd_plan_roi_conflict")
@@ -4333,6 +4617,7 @@ def run_cli(
             plans=opts["plans"],
             seats=opts["seats"],
             under_usd=opts["under_usd"],
+            cache_hit=opts["cache_hit"],
             since_override=since_bound,
             until_override=until_bound,
             demo=opts["demo"],

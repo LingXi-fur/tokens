@@ -3482,5 +3482,326 @@ class TestBudgetCheckMarkdownAndMutex(_TempCacheMixin, unittest.TestCase):
                 budget_cli._days_in_month(2026, bad_month)
 
 
+class BudgetWeekdayForecastTests(_TempCacheMixin, unittest.TestCase):
+    def test_weekday_weekend_exact_math_friday_and_monday(self):
+        # December 2026: Dec 1 is Tuesday.
+        # Build exact daily totals: $5.00 on weekdays (Mon-Fri), $1.00 on weekends (Sat-Sun).
+        daily = {}
+        for day_num in range(1, 32):
+            cur = date(2026, 12, day_num)
+            daily[cur.isoformat()] = Decimal("5.00") if cur.weekday() < 5 else Decimal("1.00")
+
+        # Total Dec 2026 has 23 weekdays and 8 weekend days -> 23*5 + 8*1 = 123.00 exactly.
+        for today in (date(2026, 12, 11), date(2026, 12, 14)):  # Friday, Monday
+            with self.subTest(today=today.isoformat()):
+                wf = budget_cli.compute_weekday_forecast(
+                    daily,
+                    today=today,
+                    monthly_usd=150.0,
+                    unpriced_tokens=0,
+                )
+                self.assertEqual("weekday_weekend", wf["method"])
+                self.assertEqual(31, wf["days_in_month"])
+                self.assertEqual(today.day, wf["elapsed_days"])
+                self.assertEqual(31 - today.day, wf["remaining_days"])
+                self.assertEqual(23, wf["elapsed_weekdays"] + wf["remaining_weekdays"])
+                self.assertEqual(8, wf["elapsed_weekend_days"] + wf["remaining_weekend_days"])
+                self.assertEqual(5.0, wf["weekday_avg_usd"])
+                self.assertEqual(1.0, wf["weekend_avg_usd"])
+                self.assertEqual(123.0, wf["projected_month_usd"])
+                # Linear pace differs significantly from exact $123.00 weekday/weekend projection.
+                self.assertGreater(abs(wf["linear_projected_month_usd"] - 123.0), 3.0)
+                self.assertEqual(82.0, wf["projected_pct"])
+                self.assertEqual(-27.0, wf["projected_delta_usd"])
+                # Headroom covers remaining weekend spend at $1/d, leaving extra per weekday.
+                rem_wd = wf["remaining_weekdays"]
+                rem_we = wf["remaining_weekend_days"]
+                expected_safe = round((150.0 - wf["month_spent_usd"] - rem_we * 1.0) / rem_wd, 6)
+                self.assertEqual(expected_safe, wf["safe_remaining_weekday_usd"])
+                self.assertTrue(wf["priced_only"])
+                self.assertEqual(0, wf["unpriced_tokens"])
+
+        # Friday Dec 11: 9 weekdays + 2 weekend days elapsed ($47), 14 weekdays + 6 weekends left.
+        wf_fri = budget_cli.compute_weekday_forecast(daily, today=date(2026, 12, 11))
+        self.assertEqual(9, wf_fri["elapsed_weekdays"])
+        self.assertEqual(2, wf_fri["elapsed_weekend_days"])
+        self.assertEqual(14, wf_fri["remaining_weekdays"])
+        self.assertEqual(6, wf_fri["remaining_weekend_days"])
+        self.assertEqual(47.0, wf_fri["month_spent_usd"])
+        self.assertEqual(76.0, wf_fri["projected_remaining_usd"])
+        self.assertIsNone(wf_fri["monthly_usd"])
+        self.assertIsNone(wf_fri["projected_pct"])
+        self.assertIsNone(wf_fri["projected_delta_usd"])
+        self.assertIsNone(wf_fri["safe_remaining_weekday_usd"])
+
+        # Monday Dec 14: 10 weekdays + 4 weekend days elapsed ($54), 13 weekdays + 4 weekends left.
+        wf_mon = budget_cli.compute_weekday_forecast(daily, today=date(2026, 12, 14))
+        self.assertEqual(10, wf_mon["elapsed_weekdays"])
+        self.assertEqual(4, wf_mon["elapsed_weekend_days"])
+        self.assertEqual(13, wf_mon["remaining_weekdays"])
+        self.assertEqual(4, wf_mon["remaining_weekend_days"])
+        self.assertEqual(54.0, wf_mon["month_spent_usd"])
+        self.assertEqual(69.0, wf_mon["projected_remaining_usd"])
+
+    def test_linear_fallback_early_month_and_month_end_boundary(self):
+        # Dec 1, 2026 is Tuesday (weekday only).
+        wf_wd_only = budget_cli.compute_weekday_forecast(
+            {"2026-12-01": Decimal("10.00")},
+            today=date(2026, 12, 1),
+            monthly_usd=100.0,
+        )
+        self.assertEqual("linear_fallback", wf_wd_only["method"])
+        self.assertEqual(1, wf_wd_only["elapsed_weekdays"])
+        self.assertEqual(0, wf_wd_only["elapsed_weekend_days"])
+        self.assertEqual(10.0, wf_wd_only["weekday_avg_usd"])
+        self.assertIsNone(wf_wd_only["weekend_avg_usd"])
+        self.assertEqual(310.0, wf_wd_only["projected_month_usd"])
+        self.assertEqual(310.0, wf_wd_only["linear_projected_month_usd"])
+        self.assertEqual(300.0, wf_wd_only["projected_remaining_usd"])
+        self.assertEqual(310.0, wf_wd_only["projected_pct"])
+        self.assertEqual(210.0, wf_wd_only["projected_delta_usd"])
+        # Remaining budget $90 minus est. 8 weekend days * $10 = $10 across 22 remaining weekdays.
+        self.assertEqual(round(10.0 / 22.0, 6), wf_wd_only["safe_remaining_weekday_usd"])
+
+        # Nov 1, 2026 is Sunday (weekend only).
+        wf_we_only = budget_cli.compute_weekday_forecast(
+            {"2026-11-01": Decimal("2.00")},
+            today=date(2026, 11, 1),
+        )
+        self.assertEqual("linear_fallback", wf_we_only["method"])
+        self.assertEqual(0, wf_we_only["elapsed_weekdays"])
+        self.assertEqual(1, wf_we_only["elapsed_weekend_days"])
+        self.assertIsNone(wf_we_only["weekday_avg_usd"])
+        self.assertEqual(2.0, wf_we_only["weekend_avg_usd"])
+        self.assertEqual(60.0, wf_we_only["projected_month_usd"])
+        self.assertEqual(60.0, wf_we_only["linear_projected_month_usd"])
+
+        # Month-end last day (2026-12-31): remaining == 0, safe_remaining_weekday_usd == None.
+        full_month = {
+            date(2026, 12, d).isoformat(): Decimal("3.00")
+            for d in range(1, 32)
+        }
+        wf_end = budget_cli.compute_weekday_forecast(
+            full_month,
+            today=date(2026, 12, 31),
+            monthly_usd=93.0,
+        )
+        self.assertEqual("weekday_weekend", wf_end["method"])
+        self.assertEqual(0, wf_end["remaining_weekdays"])
+        self.assertEqual(0, wf_end["remaining_weekend_days"])
+        self.assertEqual(0.0, wf_end["projected_remaining_usd"])
+        self.assertEqual(93.0, wf_end["projected_month_usd"])
+        self.assertEqual(100.0, wf_end["projected_pct"])
+        self.assertEqual(0.0, wf_end["projected_delta_usd"])
+        self.assertEqual(1.0, math.copysign(1.0, wf_end["projected_delta_usd"]))
+        self.assertIsNone(wf_end["safe_remaining_weekday_usd"])
+
+    def test_budget_overspend_and_safe_weekday_clamping(self):
+        daily = {}
+        for d in range(1, 12):
+            cur = date(2026, 12, d)
+            daily[cur.isoformat()] = Decimal("10.00") if cur.weekday() < 5 else Decimal("4.00")
+        # Dec 1..11: 9 weekdays ($90) + 2 weekend days ($8) = $98 spent.
+        # Projected: $98 + 14*10 + 6*4 = $262.
+
+        # Case 1: monthly budget $110 -> remaining budget $12 < est. remaining weekend $24 -> safe weekday 0.0.
+        wf_tight = budget_cli.compute_weekday_forecast(daily, today=date(2026, 12, 11), monthly_usd=110.0)
+        self.assertGreater(wf_tight["projected_delta_usd"], 0.0)
+        self.assertEqual(152.0, wf_tight["projected_delta_usd"])
+        self.assertEqual(0.0, wf_tight["safe_remaining_weekday_usd"])
+
+        # Case 2: already over budget ($50) -> safe weekday 0.0.
+        wf_over = budget_cli.compute_weekday_forecast(daily, today=date(2026, 12, 11), monthly_usd=50.0)
+        self.assertEqual(0.0, wf_over["safe_remaining_weekday_usd"])
+        self.assertEqual(212.0, wf_over["projected_delta_usd"])
+
+        # Case 3: budget $130 -> remaining $32 - est weekend $24 = $8 across 14 weekdays.
+        wf_room = budget_cli.compute_weekday_forecast(daily, today=date(2026, 12, 11), monthly_usd=130.0)
+        self.assertEqual(round(8.0 / 14.0, 6), wf_room["safe_remaining_weekday_usd"])
+
+    def test_demo_formats_bilingual_cp1252_and_zero_path_leak(self):
+        fake_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        with (
+            mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")),
+        ):
+            mock_dt.now.return_value = fake_now
+            code, out_json, err = _run_cli(["budget", "status", "--forecast", "--demo", "--json"])
+            self.assertEqual(0, code, err)
+            code, out_implicit, err = _run_cli(["budget", "--forecast", "--demo", "--json"])
+            self.assertEqual(0, code, err)
+            code, out_term_en, err = _run_cli(["budget", "status", "--forecast", "--demo", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            code, out_term_zh, err = _run_cli(["budget", "status", "--forecast", "--demo", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            code, out_md_en, err = _run_cli(["budget", "status", "--forecast", "--demo", "--format", "markdown", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            code, out_md_zh, err = _run_cli(["budget", "status", "--forecast", "--demo", "--format", "md", "--lang", "zh"])
+            self.assertEqual(0, code, err)
+            code, out_csv, err = _run_cli(["budget", "status", "--forecast", "--demo", "--format", "csv"])
+            self.assertEqual(0, code, err)
+            code, plain_json, err = _run_cli(["budget", "status", "--demo", "--json"])
+            self.assertEqual(0, code, err)
+
+        self.assertEqual(out_json, out_implicit)
+        self.assertNotIn("weekday_forecast", json.loads(plain_json))
+
+        data = json.loads(out_json)
+        self.assertNotIn("config_path", data)
+        # Re-dump strictly with allow_nan=False.
+        json.dumps(data, allow_nan=False)
+        wf = data["weekday_forecast"]
+        self.assertEqual("weekday_weekend", wf["method"])
+        self.assertGreater(wf["weekday_avg_usd"], wf["weekend_avg_usd"])
+        self.assertEqual(budget_cli._DEMO_MONTH_UNPRICED_TOKENS, wf["unpriced_tokens"])
+        self.assertTrue(wf["priced_only"])
+        self.assertNotIn(self.cache_dir, out_json)
+
+        # EN forecast output and markdown must be cp1252-encodable and contain honest unpriced notice.
+        "\n".join(budget_cli._format_weekday_forecast_lines(wf, lang="en")).encode("cp1252")
+        out_md_en.encode("cp1252")
+        self.assertIn("Month-end forecast (weekday/weekend model):", out_term_en)
+        self.assertIn("priced usage only", out_term_en)
+        self.assertIn("#### Month-end forecast (weekday/weekend model)", out_md_en)
+        self.assertIn("priced usage only", out_md_en)
+        self.assertIn("| Bucket | Elapsed | Remaining | Spent | Avg/day |", out_md_en)
+
+        # ZH outputs.
+        self.assertIn("月末花费预测（工作日/周末差异化模型）：", out_term_zh)
+        self.assertIn("预测仅覆盖已计价用量", out_term_zh)
+        self.assertIn("#### 月末花费预测（工作日/周末差异化模型）", out_md_zh)
+        self.assertIn("| 分桶 | 已过天数 | 剩余天数 | 已花费 | 日均 |", out_md_zh)
+        self.assertIn("预测仅覆盖已计价用量", out_md_zh)
+
+        # No cache path leakage in any format.
+        for rendered in (out_term_en, out_term_zh, out_md_en, out_md_zh, out_csv):
+            self.assertNotIn(self.cache_dir, rendered)
+            self.assertNotIn("budget-v1.json", rendered)
+
+        # CSV format checks: CRLF, no BOM, expected rows.
+        self.assertFalse(out_csv.startswith("\ufeff"))
+        self.assertIn("\r\n", out_csv)
+        csv_lines = [ln for ln in out_csv.split("\r\n") if ln]
+        self.assertEqual("metric,value,method,month,as_of,priced_only", csv_lines[0])
+        self.assertTrue(any(ln.startswith("projected_month_usd,") for ln in csv_lines[1:]))
+        self.assertTrue(any(ln.startswith(f"unpriced_tokens,{budget_cli._DEMO_MONTH_UNPRICED_TOKENS},") for ln in csv_lines[1:]))
+
+        # ascii stream separator fallback.
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        ascii_out = _AsciiStream()
+        rendered_ascii = "\n".join(budget_cli._format_weekday_forecast_lines(wf, lang="en", stream=ascii_out))
+        rendered_ascii.encode("ascii")
+        self.assertIn(" | linear ", rendered_ascii)
+
+    def test_forecast_reads_logs_readonly_with_unpriced_and_unconfigured(self):
+        # Pick a built-in priced model so USD totals are deterministic and exact.
+        rates_table = outcomes._reference_rates()
+        model = None
+        input_rate = None
+        for candidate, rates in sorted(rates_table.items()):
+            if rates and rates[0] > 0:
+                model = candidate
+                input_rate = rates[0]
+                break
+        self.assertIsNotNone(model, "no built-in priced model found")
+
+        # Record priced weekday + weekend spend plus an unpriced record.
+        fake_now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+        records = [
+            _make_record("2026-12-01", model, 1_000_000),  # Tuesday (1 weekday unit)
+            _make_record("2026-12-05", model, 1_000_000),  # Saturday (1 weekend unit)
+            _make_record("2026-12-08", "unknown-unpriced-model", 50_000),
+        ]
+        # Verify unconfigured status --forecast still reads logs with use_cache=False.
+        with (
+            mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.sources.resolve", return_value=(["codex"], ["codex"], [], True)),
+            mock.patch("tokens_cli.readers.read_all", return_value=records) as mock_read,
+        ):
+            mock_dt.now.return_value = fake_now
+            code, out_term, err = _run_cli(["budget", "status", "--forecast", "--lang", "en"])
+            self.assertEqual(0, code, err)
+            mock_read.assert_called_once()
+            self.assertFalse(mock_read.call_args.kwargs.get("use_cache"))
+            self.assertIn("No budget configured yet.", out_term)
+            self.assertIn("Month-end forecast (weekday/weekend model):", out_term)
+            self.assertIn("50,000 unpriced tokens excluded", out_term)
+
+            code, out_json, err = _run_cli(["budget", "status", "--forecast", "--json"])
+            self.assertEqual(0, code, err)
+            wf = json.loads(out_json)["weekday_forecast"]
+            self.assertEqual("weekday_weekend", wf["method"])
+            self.assertEqual(50_000, wf["unpriced_tokens"])
+            self.assertEqual(round(float(input_rate), 6), wf["weekday_spent_usd"])
+            self.assertEqual(round(float(input_rate), 6), wf["weekend_spent_usd"])
+            self.assertIsNone(wf["monthly_usd"])
+            self.assertIsNone(wf["safe_remaining_weekday_usd"])
+
+    def test_forecast_csv_formula_injection_guard(self):
+        hostile = {
+            "configured": True,
+            "weekday_forecast": {
+                "method": "=CMD|'/C calc'!A0",
+                "month": "+2026-12",
+                "as_of": "@2026-12-11",
+                "elapsed_weekdays": 9,
+                "elapsed_weekend_days": 2,
+                "remaining_weekdays": 14,
+                "remaining_weekend_days": 6,
+                "weekday_spent_usd": 45.0,
+                "weekend_spent_usd": 2.0,
+                "weekday_avg_usd": 5.0,
+                "weekend_avg_usd": 1.0,
+                "month_spent_usd": 47.0,
+                "projected_remaining_usd": 76.0,
+                "projected_month_usd": 123.0,
+                "linear_projected_month_usd": float("nan"),
+                "monthly_usd": 150.0,
+                "projected_pct": 82.0,
+                "projected_delta_usd": -27.0,
+                "safe_remaining_weekday_usd": 6.928571,
+                "unpriced_tokens": 0,
+                "priced_only": True,
+            },
+        }
+        rendered = budget_cli.format_status_csv(hostile)
+        self.assertIn("'=CMD|'/C calc'!A0", rendered)
+        self.assertIn("'+2026-12", rendered)
+        self.assertIn("'@2026-12-11", rendered)
+        self.assertNotIn("nan", rendered.lower())
+
+    def test_forecast_invalid_flags_and_conflicts_exit_2_en_zh(self):
+        conflict_cases = [
+            (["budget", "status", "--forecast", "--forecast"], "--forecast"),
+            (["budget", "status", "--forecast", "--suggest"], "--suggest"),
+            (["budget", "status", "--suggest", "--forecast"], "--suggest"),
+            (["budget", "status", "--forecast", "--history"], "--history"),
+            (["budget", "status", "--history", "6", "--forecast"], "--history"),
+            (["budget", "status", "--forecast", "--json", "--format", "csv"], "--format"),
+            (["budget", "set", "--monthly", "100", "--forecast"], "--forecast"),
+            (["budget", "clear", "--forecast"], "--forecast"),
+            (["budget", "check", "--demo", "--forecast"], "--forecast"),
+        ]
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must fail before reading logs")):
+            for argv, needle in conflict_cases:
+                with self.subTest(argv=argv, lang="en"):
+                    code, out, err = _run_cli(argv)
+                    self.assertEqual(2, code, f"expected 2 for {argv}, got {code}")
+                    self.assertEqual("", out)
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(1, len(lines), f"expected single-line stderr: {err!r}")
+                    self.assertIn(needle, err)
+                with self.subTest(argv=argv, lang="zh"):
+                    code, out, err = _run_cli([*argv, "--lang", "zh"])
+                    self.assertEqual(2, code, f"expected 2 for {argv} (zh), got {code}")
+                    self.assertEqual("", out)
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(1, len(lines), f"expected single-line stderr: {err!r}")
+                    self.assertIn("参数错误：", err)
+                    self.assertIn(needle, err)
+
+
 if __name__ == "__main__":
     unittest.main()
