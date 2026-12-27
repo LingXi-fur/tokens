@@ -671,5 +671,218 @@ class CaptureReadmePreviewPlaywrightTests(unittest.TestCase):
                     self.assertIn(expected_dims, check.stdout)
 
 
+class BenchColdScanMarkdownTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import bench_cold_scan as bench  # noqa: E402
+
+        cls.bench = bench
+        cls.script_path = SCRIPTS / "bench_cold_scan.py"
+
+    def _run_bench(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = self.bench.main(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_script_is_python39_compatible_and_has_no_personal_paths(self):
+        source = self.script_path.read_text(encoding="utf-8")
+        ast.parse(source, filename=str(self.script_path), feature_version=(3, 9))
+        self.assertIn("from __future__ import annotations", source)
+        self.assertNotIn("/Users/", source)
+        self.assertNotIn("/home/", source)
+        self.assertNotIn("C:\\Users\\", source)
+        self.assertNotIn("newline=", source)
+
+    def test_markdown_table_structure_pure_ascii_and_no_path_leaks(self):
+        code, stdout, stderr = self._run_bench([
+            "--all-sources", "--small-files", "2", "--small-lines", "4",
+            "--big-mb", "", "--markdown",
+        ])
+        self.assertEqual(0, code, stderr)
+        # Must be strictly ASCII and encode cleanly as Windows cp1252.
+        stdout.encode("ascii")
+        stdout.encode("cp1252")
+        self.assertNotIn("\u2013", stdout)
+        self.assertNotIn("top functions", stdout)
+
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        self.assertEqual(
+            "| Source | Records | Median ms | Min-Max ms | Records/s |",
+            lines[0],
+        )
+        self.assertEqual("| --- | ---: | ---: | ---: | ---: |", lines[1])
+        for name in self.bench.SUPPORTED_SOURCES:
+            self.assertTrue(
+                any(line.startswith(f"| {name} | 8 | ") for line in lines),
+                f"missing row for {name} in:\n{stdout}",
+            )
+        self.assertTrue(
+            any(line.startswith("| Total | 56 | ") for line in lines),
+            stdout,
+        )
+        self.assertTrue(any(line.startswith("- Peak RSS MB: ") for line in lines), stdout)
+        self.assertTrue(
+            any(line == "- Budget Status: PASS (no budget)" for line in lines),
+            stdout,
+        )
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            "tokens-cold-scan-",
+        ):
+            if leak:
+                self.assertNotIn(leak, stdout)
+
+    def test_markdown_subprocess_decodes_as_cp1252(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.script_path),
+                "--all-sources",
+                "--small-files", "1",
+                "--small-lines", "2",
+                "--big-mb", "",
+                "--markdown",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=False,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr.decode("cp1252", errors="replace"))
+        decoded = proc.stdout.decode("cp1252")
+        decoded.encode("ascii")
+        self.assertIn("| Source | Records | Median ms | Min-Max ms | Records/s |", decoded)
+        self.assertIn("| Total | 14 | ", decoded)
+
+    def test_markdown_keep_writes_sandbox_path_to_stderr_only(self):
+        import shutil
+
+        code, stdout, stderr = self._run_bench([
+            "--sources", "claude", "--small-files", "1", "--small-lines", "1",
+            "--big-mb", "", "--markdown", "--keep",
+        ])
+        try:
+            self.assertEqual(0, code, stderr)
+            self.assertNotIn("tokens-cold-scan-", stdout)
+            self.assertNotIn(tempfile.gettempdir(), stdout)
+            self.assertIn("kept synthetic sandbox:", stderr)
+        finally:
+            for line in stderr.splitlines():
+                if line.startswith("kept synthetic sandbox: "):
+                    shutil.rmtree(line.split(": ", 1)[1].strip(), ignore_errors=True)
+
+    def test_json_and_markdown_are_mutually_exclusive_and_once_only(self):
+        for argv in (
+            ["--json", "--markdown"],
+            ["--markdown", "--json"],
+            ["--markdown", "--markdown"],
+        ):
+            with self.subTest(argv=argv):
+                code, _, stderr = self._run_bench(argv)
+                self.assertEqual(2, code)
+                self.assertTrue(stderr.strip())
+
+    def test_budget_rss_mb_validation_and_duplicate_rejection(self):
+        for bad in (
+            ["--budget-rss-mb", "-1"],
+            ["--budget-rss-mb", "-0"],
+            ["--budget-rss-mb", "-0.0"],
+            ["--budget-rss-mb=-0e2"],
+            ["--budget-rss-mb", "nan"],
+            ["--budget-rss-mb", "inf"],
+            ["--budget-rss-mb", "-inf"],
+            ["--budget-rss-mb", "abc"],
+            ["--budget-rss-mb", "10", "--budget-rss-mb", "20"],
+        ):
+            with self.subTest(argv=bad):
+                code, _, stderr = self._run_bench(bad)
+                self.assertEqual(2, code)
+                self.assertTrue(stderr.strip())
+
+    def test_budget_rss_mb_pass_and_exceeded_still_prints_markdown(self):
+        with mock.patch.object(self.bench, "_peak_mb", return_value=24.5):
+            code, stdout, stderr = self._run_bench([
+                "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+                "--big-mb", "", "--budget-rss-mb", "100", "--markdown",
+            ])
+            self.assertEqual(0, code, stderr)
+            self.assertIn("- Peak RSS MB: 24.5 MB", stdout)
+            self.assertIn("- Budget Status: PASS", stdout)
+            self.assertNotIn("no budget", stdout)
+
+            code, stdout, stderr = self._run_bench([
+                "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+                "--big-mb", "", "--budget-rss-mb", "10", "--markdown",
+            ])
+            self.assertEqual(1, code)
+            stdout.encode("cp1252")
+            self.assertIn("| Source | Records | Median ms | Min-Max ms | Records/s |", stdout)
+            self.assertIn("| claude | 2 | ", stdout)
+            self.assertIn("| Total | 2 | ", stdout)
+            self.assertIn("- Peak RSS MB: 24.5 MB", stdout)
+            self.assertIn("- Budget Status: FAIL (peak_rss_mb)", stdout)
+            self.assertIn("budget exceeded: peak_rss_mb=24.500MB > 10.000MB", stderr)
+
+            import json
+
+            code, stdout, stderr = self._run_bench([
+                "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+                "--big-mb", "", "--budget-rss-mb", "10", "--json",
+            ])
+            self.assertEqual(1, code)
+            payload = json.loads(stdout)
+            self.assertEqual(10.0, payload["budget"]["rss_mb"])
+            self.assertFalse(payload["budget"]["passed"])
+            self.assertEqual("peak_rss_mb", payload["budget"]["violations"][0]["metric"])
+            self.assertEqual(24.5, payload["budget"]["violations"][0]["actual_mb"])
+            self.assertEqual(10.0, payload["budget"]["violations"][0]["budget_mb"])
+
+    def test_windows_peak_rss_none_renders_na_and_skips_rss_budget(self):
+        import json
+
+        with mock.patch.object(self.bench, "resource", None):
+            code, stdout, stderr = self._run_bench([
+                "--sources", "claude,codex", "--small-files", "1", "--small-lines", "2",
+                "--big-mb", "", "--budget-rss-mb", "0", "--markdown",
+            ])
+            self.assertEqual(0, code, stderr)
+            stdout.encode("cp1252")
+            self.assertIn("- Peak RSS MB: n/a", stdout)
+            self.assertIn("- Budget Status: PASS", stdout)
+            self.assertNotIn("FAIL", stdout)
+
+            code, stdout, stderr = self._run_bench([
+                "--sources", "claude", "--small-files", "1", "--small-lines", "2",
+                "--big-mb", "", "--budget-rss-mb", "0", "--json",
+            ])
+            self.assertEqual(0, code, stderr)
+            payload = json.loads(stdout)
+            self.assertIsNone(payload["peak_rss_mb"])
+            self.assertEqual(0.0, payload["budget"]["rss_mb"])
+            self.assertTrue(payload["budget"]["passed"])
+            self.assertEqual([], payload["budget"]["violations"])
+
+    def test_peak_mb_rejects_bool_and_records_per_sec_guards_zero(self):
+        fake_res = mock.MagicMock()
+        fake_res.getrusage.return_value = type("U", (), {"ru_maxrss": True})()
+        with mock.patch.object(self.bench, "resource", fake_res):
+            self.assertIsNone(self.bench._peak_mb())
+        self.assertEqual(0.0, self.bench._records_per_sec(0, 1.0))
+        self.assertEqual(0.0, self.bench._records_per_sec(10, 0.0))
+        self.assertEqual(0.0, self.bench._records_per_sec(10, float("nan")))
+        self.assertEqual(0.0, self.bench._records_per_sec(10, -1.0))
+        self.assertEqual(20.0, self.bench._records_per_sec(10, 0.5))
+
+
 if __name__ == "__main__":
     unittest.main()
