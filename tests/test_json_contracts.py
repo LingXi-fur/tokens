@@ -1096,5 +1096,394 @@ class RenderServiceHealthMarkdownTests(unittest.TestCase):
         self.assertEqual(service.estimate_log_footprint(1024 * 1024 - 1)["human"], "1.0 MiB")
 
 
+class AlertsWebhookTests(unittest.TestCase):
+    def test_alerts_no_heavy_top_level_imports_ast(self):
+        import ast
+
+        src_path = SRC / "tokens_cli" / "alerts.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        top_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_imports.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top_imports.add(node.module.split(".")[0])
+        forbidden = {
+            "urllib", "ipaddress", "unicodedata", "logging",
+            "hashlib", "platform", "shutil", "subprocess",
+        }
+        self.assertEqual([], sorted(top_imports & forbidden))
+
+    def test_validate_webhook_url_accepts_valid_https_offline(self):
+        import socket
+        from unittest import mock
+        from tokens_cli import alerts
+
+        valid_urls = [
+            "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX",
+            "https://discord.com/api/webhooks/123456789012345678/abcdef123456",
+            "https://alerts.example.org/v1/webhook",
+            "https://alerts.example.org:8443/v1/webhook?channel=ops",
+            "HTTPS://hooks.example.com:443/tokens",
+            "https://hooks.example.com./tokens",
+            "https://93.184.216.34/webhook",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/webhook",
+        ]
+        with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")), \
+             mock.patch.object(socket, "socket", side_effect=AssertionError("network forbidden")):
+            for url in valid_urls:
+                with self.subTest(url=url):
+                    self.assertEqual((True, "ok"), alerts.validate_webhook_url(url))
+
+    def test_validate_webhook_url_rejects_ssrf_and_never_echoes_secret(self):
+        import socket
+        from unittest import mock
+        from tokens_cli import alerts
+
+        bad_cases = [
+            None,
+            123,
+            [],
+            "",
+            "https://hooks.example.com/" + ("a" * 2050),
+            "https://hooks.example.com/path with space",
+            "https://hooks.example.com/path\nnewline",
+            "https://hooks.example.com/path\r\ninjected",
+            "https://hooks.example.com/path\ttab",
+            "https://hooks.example.com/\x00null",
+            "https://hooks.example.com/\u202ebidi",
+            "https://hooks.example.com/\u200bzwsp",
+            "https://hooks.example.com/a\\@127.0.0.1",
+            "http://hooks.slack.com/services/T00/B00/XXX",
+            "file:///etc/passwd",
+            "ftp://hooks.example.com/file",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "gopher://127.0.0.1:6379/_INFO",
+            "https://user:supersecretpass@hooks.slack.com/services/x",
+            "https://alice@hooks.example.com/hook",
+            "https://@hooks.example.com/hook",
+            "https:///no-host",
+            "https:hooks.example.com/no-slashes",
+            "https://hooks.example.com:0/hook",
+            "https://hooks.example.com:65536/hook",
+            "https://hooks.example.com:abc/hook",
+            "https://hooks.example.com:/hook",
+            "https://hooks.example.com:80:80/hook",
+            "https://hooks.example.com:\u0664\u0664\u0663/hook",
+            "https://localhost/hook",
+            "https://LOCALHOST./hook",
+            "https://api.localhost/hook",
+            "https://printer.local/hook",
+            "https://service.internal/hook",
+            "https://host.localdomain/hook",
+            "https://nas.home.arpa/hook",
+            "https://metadata/computeMetadata/v1/",
+            "https://redis:6379/",
+            "https://intranet/hook",
+            "https://127.0.0.1/hook",
+            "https://127.255.255.254/hook",
+            "https://127.0.0.1./hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.0.1/hook",
+            "https://172.31.255.254/hook",
+            "https://192.168.1.10/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/hook",
+            "https://100.127.255.254/hook",
+            "https://0.0.0.0/hook",
+            "https://0.1.2.3/hook",
+            "https://224.0.0.1/hook",
+            "https://240.0.0.1/hook",
+            "https://198.18.0.1/hook",
+            "https://192.0.2.1/hook",
+            "https://198.51.100.1/hook",
+            "https://203.0.113.1/hook",
+            "https://[::1]/hook",
+            "https://[0:0:0:0:0:0:0:1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[fe80::1%25eth0]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fd12:3456:789a::1]/hook",
+            "https://[::]/hook",
+            "https://[ff02::1]/hook",
+            "https://[2001:db8::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "https://[::ffff:7f00:1]/hook",
+            "https://[::ffff:10.0.0.1]/hook",
+            "https://[::ffff:93.184.216.34]/hook",
+            "https://[64:ff9b::169.254.169.254]/hook",
+            "https://[2002:7f00:0001::]/hook",
+            "https://2130706433/hook",
+            "https://2852039166/hook",
+            "https://0x7f000001/hook",
+            "https://0177.0.0.1/hook",
+            "https://127.1/hook",
+            "https://127.0.1/hook",
+            "https://0x7f.0.0.1/hook",
+            "https://169.254.0xa9fe/hook",
+            "https://0177.0x0.0.1/hook",
+            "https://127.0.0.999/hook",
+            "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/hook",
+            "https://example..com/hook",
+            "https://bad_host.example.com/hook",
+        ]
+        self.assertGreaterEqual(len(bad_cases), 50)
+        with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")), \
+             mock.patch.object(socket, "socket", side_effect=AssertionError("network forbidden")):
+            for url in bad_cases:
+                with self.subTest(url=url):
+                    ok, reason = alerts.validate_webhook_url(url)
+                    self.assertFalse(ok)
+                    self.assertIsInstance(reason, str)
+                    self.assertTrue(reason)
+                    self.assertNotIn("supersecretpass", reason)
+                    self.assertNotIn("alice", reason)
+                    self.assertNotIn("127.0.0.1", reason)
+                    self.assertNotIn("169.254", reason)
+                    self.assertNotIn("slack.com", reason)
+                    self.assertNotIn("example.com", reason)
+
+    def test_format_webhook_payload_targets_and_bilingual(self):
+        from tokens_cli import alerts
+
+        event = {
+            "rule": "absolute",
+            "severity": "critical",
+            "session_key": "0123456789abcdef01234567",
+            "cost_usd": 24.5,
+            "threshold_usd": 10.0,
+            "baseline_usd": 3.2,
+            "tool": "claude",
+            "model": "claude-sonnet-4",
+            "message": "High spend detected",
+            "timestamp": "2026-12-27T05:00:00+00:00",
+        }
+
+        for lang in ("en", "zh"):
+            generic = alerts.format_webhook_payload(event, target="generic", lang=lang)
+            json.dumps(generic, allow_nan=False)
+            self.assertEqual(1, generic["schema_version"])
+            self.assertEqual("spend_alert", generic["event"])
+            self.assertEqual("critical", generic["severity"])
+            self.assertEqual("absolute", generic["rule"])
+            self.assertEqual("claude", generic["source"])
+            self.assertEqual("Claude Code", generic["tool"])
+            self.assertEqual("claude-sonnet-4", generic["model"])
+            self.assertEqual("0123456789abcdef01234567", generic["session_key"])
+            self.assertEqual(24.5, generic["cost_usd"])
+            self.assertEqual(10.0, generic["threshold_usd"])
+            self.assertEqual(3.2, generic["baseline_usd"])
+            self.assertEqual("2026-12-27T05:00:00+00:00", generic["timestamp"])
+            self.assertEqual(lang, generic["lang"])
+
+            slack = alerts.format_webhook_payload(event, target="slack", lang=lang)
+            json.dumps(slack, allow_nan=False)
+            self.assertIn("text", slack)
+            self.assertIsInstance(slack["blocks"], list)
+            self.assertEqual("header", slack["blocks"][0]["type"])
+            self.assertEqual("section", slack["blocks"][1]["type"])
+            self.assertEqual("section", slack["blocks"][2]["type"])
+            self.assertIn("fields", slack["blocks"][2])
+            if lang == "zh":
+                self.assertIn("严重", slack["blocks"][0]["text"]["text"])
+            else:
+                self.assertIn("Critical", slack["blocks"][0]["text"]["text"])
+
+            discord = alerts.format_webhook_payload(event, target="discord", lang=lang)
+            json.dumps(discord, allow_nan=False)
+            self.assertIn("content", discord)
+            self.assertEqual({"parse": []}, discord["allowed_mentions"])
+            self.assertEqual(1, len(discord["embeds"]))
+            embed = discord["embeds"][0]
+            self.assertEqual(0xD93025, embed["color"])
+            self.assertEqual("2026-12-27T05:00:00+00:00", embed["timestamp"])
+            self.assertTrue(len(embed["fields"]) >= 5)
+            if lang == "zh":
+                self.assertIn("严重", embed["title"])
+            else:
+                self.assertIn("Critical", embed["title"])
+
+        # Warning color and native recent-alert dict compatibility
+        native = {
+            "source": "codex",
+            "label": "Codex CLI",
+            "cost": 6.75,
+            "baseline": 1.5,
+            "reason": "p99",
+            "severity": "warning",
+            "message": "",
+            "at": "2026-12-27T04:00:00Z",
+        }
+        discord_warn = alerts.format_webhook_payload(native, target="discord", lang="en")
+        json.dumps(discord_warn, allow_nan=False)
+        self.assertEqual(0xF29900, discord_warn["embeds"][0]["color"])
+        self.assertIn("Warning", discord_warn["embeds"][0]["title"])
+        self.assertIn("$6.75", discord_warn["embeds"][0]["description"])
+
+        # AlertEvent 4-tuple compatibility hashes raw session ID
+        ev = alerts.AlertEvent(("claude", "raw-secret-session-xyz"), 12.0, 2.0, "p99", severity="critical")
+        ev_payload = alerts.format_webhook_payload(ev, target="generic", lang="zh")
+        dumped = json.dumps(ev_payload, allow_nan=False)
+        self.assertNotIn("raw-secret-session-xyz", dumped)
+        self.assertEqual(24, len(ev_payload["session_key"]))
+        self.assertIn("费用告警", ev_payload["message"])
+
+        # Invalid targets raise ValueError without leaking raw control chars
+        with self.assertRaises(ValueError):
+            alerts.format_webhook_payload(event, target="telegram")
+        with self.assertRaises(ValueError):
+            alerts.format_webhook_payload(event, target=None)
+        with self.assertRaises(ValueError) as ctx:
+            alerts.format_webhook_payload(event, target="\x1b[31mbadtarget\x1b[0m")
+        self.assertNotIn("\x1b", str(ctx.exception))
+
+    def test_format_webhook_payload_privacy_sanitization_and_mrkdwn(self):
+        from tokens_cli import alerts
+
+        hostile = {
+            "rule": "/Users/alice/evil",
+            "severity": "bogus",
+            "session_key": "raw-session-id-canary",
+            "session_id": "raw-session-id-canary",
+            "path": "/Users/alice/secret/file.jsonl",
+            "cwd": "/home/bob/project",
+            "prompt": "my private prompt canary",
+            "username": "alice_user",
+            "home": "/Users/alice",
+            "api_key": "sk-supersecret1234567890",
+            "source": "claude",
+            "model": "/Users/alice/model.bin",
+            "timestamp": "/Users/alice/not-a-ts",
+            "message": (
+                "\x1b[31mAlert\x1b[0m "
+                "\x1b]8;;https://osc-evil.example\x07click\x1b]8;;\x07 "
+                "\x1bP;DCS_CANARY\x1b\\ "
+                "\x1b_APC_CANARY\x1b\\ "
+                "\u202e\u2066\u200b\ufeff "
+                "/Users/alice/data.json "
+                r"C:\Users\bob\notes.txt "
+                "file:///Users/carol/db.sqlite "
+                r"\\fileserver\share\dave\secret.log "
+                "Authorization: Bearer tok_secret_999 "
+                "token=mysecretvalue123 "
+                "https://hooks.slack.com/services/T11/B22/SECRETKEY "
+                "raw-session-id-canary "
+                "<!channel> <https://spoof.example|spoof>"
+            ),
+        }
+        for target in ("generic", "slack", "discord"):
+            for lang in ("en", "zh"):
+                payload = alerts.format_webhook_payload(hostile, target=target, lang=lang)
+                dumped = json.dumps(payload, allow_nan=False)
+                for canary in (
+                    "alice",
+                    "bob",
+                    "carol",
+                    "dave",
+                    "fileserver",
+                    "private prompt canary",
+                    "raw-session-id-canary",
+                    "sk-supersecret1234567890",
+                    "tok_secret_999",
+                    "mysecretvalue123",
+                    "SECRETKEY",
+                    "DCS_CANARY",
+                    "APC_CANARY",
+                    "osc-evil.example",
+                    "[redacted]]",
+                    "\x1b",
+                    "\x9b",
+                    "\x9d",
+                    "\x07",
+                    "\u202e",
+                    "\u2066",
+                    "\u200b",
+                    "\ufeff",
+                ):
+                    self.assertNotIn(canary, dumped, f"canary leaked ({target}/{lang}): {canary}")
+                for forbidden_key in ('"path"', '"cwd"', '"prompt"', '"session_id"', '"username"', '"home"', '"api_key"'):
+                    self.assertNotIn(forbidden_key, dumped)
+                if target == "slack":
+                    self.assertIn("&lt;!channel&gt;", dumped)
+                    self.assertNotIn("<!channel>", dumped)
+                    self.assertIn("&lt;https://spoof.example|spoof&gt;", dumped)
+                    self.assertNotIn("<https://spoof.example|spoof>", dumped)
+
+    def test_format_webhook_payload_numeric_robustness(self):
+        import math
+        from decimal import Decimal
+        from tokens_cli import alerts
+
+        malformed_inputs = [
+            None,
+            [],
+            123,
+            "oops",
+            {},
+            {
+                "cost_usd": float("nan"),
+                "threshold_usd": float("inf"),
+                "baseline_usd": float("-inf"),
+            },
+            {
+                "cost_usd": -0.0,
+                "threshold_usd": -0.0,
+                "baseline_usd": -10.0,
+            },
+            {
+                "cost_usd": True,
+                "threshold_usd": False,
+                "baseline_usd": Decimal("NaN"),
+            },
+            {
+                "cost_usd": Decimal("1e50"),
+                "threshold_usd": "not-a-number",
+                "baseline_usd": "12_34",
+            },
+        ]
+        for raw in malformed_inputs:
+            for target in ("generic", "slack", "discord"):
+                with self.subTest(raw=raw, target=target):
+                    payload = alerts.format_webhook_payload(raw, target=target, lang="en")
+                    json.dumps(payload, allow_nan=False)
+                    if target == "generic":
+                        self.assertEqual(0.0, payload["cost_usd"])
+                        self.assertEqual(1.0, math.copysign(1.0, payload["cost_usd"]))
+                        if payload["threshold_usd"] is not None:
+                            self.assertEqual(1.0, math.copysign(1.0, payload["threshold_usd"]))
+                        self.assertIsNone(payload["baseline_usd"])
+
+    def test_r158_space_path_tails_trailing_ip_dot_and_leading_zero_port(self):
+        from tokens_cli import alerts
+
+        # P2-2: space-containing path tails must be fully scrubbed.
+        hostile_msg = (
+            "check /Users/John Doe/my file.txt and //server/share/my file.txt "
+            "and \\\\server\\share\\my file.txt and ~/my documents/secret.txt "
+            "and \\Users\\John Doe\\secret.txt"
+        )
+        payload = alerts.format_webhook_payload(
+            {"rule": "session_usd", "severity": "warning", "cost_usd": 5.0, "message": hostile_msg},
+            target="generic",
+            lang="en",
+        )
+        dumped = json.dumps(payload, allow_nan=False)
+        for canary in ("John", "Doe", "file.txt", "secret.txt", "documents", "server", "share"):
+            self.assertNotIn(canary, dumped, dumped)
+
+        # P3-3: IP literal with trailing dot and leading-zero port must be rejected.
+        for bad_url in (
+            "https://8.8.8.8./hook",
+            "https://hooks.slack.com:0443/services/T00/B00/XXX",
+            "https://[2606:4700:4700::1111]:0443/hook",
+        ):
+            ok, reason = alerts.validate_webhook_url(bad_url)
+            self.assertFalse(ok, f"should reject {bad_url!r}, got ok")
+            self.assertNotIn(bad_url, reason)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5023,5 +5023,486 @@ class SetupMcpEcosystemTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
 
+class SetupDoctorTests(unittest.TestCase):
+    ENV_KEYS = SetupStatusTests.ENV_KEYS
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tokens-setup-doctor-test-")
+        self.addCleanup(self._tmp.cleanup)
+        self.fake_home = Path(self._tmp.name) / "home"
+        self.fake_home.mkdir()
+
+        env_patch: dict[str, str] = {"HOME": str(self.fake_home)}
+        if os.name == "nt":
+            env_patch["USERPROFILE"] = str(self.fake_home)
+        env_patcher = mock.patch.dict(os.environ, env_patch, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        for key in self.ENV_KEYS:
+            os.environ.pop(key, None)
+
+        projects_dir = self.fake_home / ".claude" / "projects"
+        cfg_patcher = mock.patch.object(config, "CLAUDE_PROJECTS", str(projects_dir))
+        cfg_patcher.start()
+        self.addCleanup(cfg_patcher.stop)
+
+        # Default: `tokens` binary is present on PATH.
+        which_patcher = mock.patch.object(
+            setup_cli.shutil,
+            "which",
+            side_effect=lambda name: "/usr/local/bin/tokens" if name == "tokens" else None,
+        )
+        which_patcher.start()
+        self.addCleanup(which_patcher.stop)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli.main(argv)
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_doctor_healthy_empty_home_and_single_line_term(self) -> None:
+        rc, out, err = self._run_cli(["setup", "doctor", "--lang", "en"])
+        self.assertEqual(0, rc, err)
+        self.assertEqual("", err)
+        self.assertEqual(1, len(out.splitlines()), repr(out))
+        self.assertIn("OK", out)
+        self.assertIn("16 targets", out)
+
+        rc_zh, out_zh, err_zh = self._run_cli(["setup", "doctor", "--lang", "zh"])
+        self.assertEqual(0, rc_zh, err_zh)
+        self.assertEqual(1, len(out_zh.splitlines()), repr(out_zh))
+        self.assertIn("正常", out_zh)
+
+        rc_j, out_j, err_j = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc_j, err_j)
+        payload = json.loads(out_j)
+        self.assertEqual(1, payload["schema_version"])
+        self.assertEqual("setup doctor", payload["command"])
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["binary_on_path"])
+        self.assertEqual(
+            {"total": 16, "healthy": 0, "warning": 0, "error": 0, "not_detected": 16},
+            payload["summary"],
+        )
+        self.assertEqual([], payload["findings"])
+        self.assertEqual(16, len(payload["targets"]))
+        # Strict JSON serialization without NaN/Inf
+        json.dumps(payload, allow_nan=False)
+
+    def test_doctor_missing_tokens_binary_warning(self) -> None:
+        with mock.patch.object(setup_cli.shutil, "which", return_value=None):
+            rc, out, err = self._run_cli(["setup", "doctor", "--json", "--lang", "en"])
+            self.assertEqual(0, rc, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["binary_on_path"])
+            self.assertEqual(1, len(payload["findings"]))
+            finding = payload["findings"][0]
+            self.assertIsNone(finding["target"])
+            self.assertEqual("missing_tokens_binary", finding["code"])
+            self.assertEqual("warning", finding["severity"])
+            self.assertIn("pipx", finding["fix_hint"])
+
+            rc_t, out_t, _ = self._run_cli(["setup", "doctor", "--lang", "en"])
+            self.assertEqual(0, rc_t)
+            self.assertIn("PATH", out_t)
+            self.assertIn("pipx", out_t)
+
+            rc_md, out_md, _ = self._run_cli(["setup", "doctor", "--markdown", "--lang", "zh"])
+            self.assertEqual(0, rc_md)
+            self.assertIn("missing_tokens_binary", out_md)
+            self.assertIn("pipx", out_md)
+
+    def test_doctor_healthy_configured_targets_all_kinds(self) -> None:
+        setup_cli.plan_claude_statusline()
+        setup_cli.plan_starship()
+        setup_cli.plan_tmux()
+        setup_cli.plan_mcp_claude()
+        setup_cli.plan_mcp_codex()
+        setup_cli.plan_mcp_opencode()
+        setup_cli.plan_raycast()
+        setup_cli.plan_waybar()
+
+        rc, out, err = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            {"total": 16, "healthy": 8, "warning": 0, "error": 0, "not_detected": 8},
+            payload["summary"],
+        )
+        self.assertEqual([], payload["findings"])
+
+    def test_doctor_invalid_json_and_unexpected_shape_exit_1(self) -> None:
+        # 1. Corrupt JSON in gemini settings
+        gemini = self.fake_home / ".gemini" / "settings.json"
+        gemini.parent.mkdir(parents=True)
+        gemini.write_text("{bad json", encoding="utf-8")
+
+        # 2. Non-object JSON root in cursor mcp.json
+        cursor = self.fake_home / ".cursor" / "mcp.json"
+        cursor.parent.mkdir(parents=True)
+        cursor.write_text('["not", "an", "object"]', encoding="utf-8")
+
+        # 3. Non-object mcp container in opencode.json
+        opencode = self.fake_home / ".config" / "opencode" / "opencode.json"
+        opencode.parent.mkdir(parents=True)
+        opencode.write_text('{"mcp": "oops"}', encoding="utf-8")
+
+        # 4. Non-object JSON root in claude settings.json
+        claude = self.fake_home / ".claude" / "settings.json"
+        claude.parent.mkdir(parents=True)
+        claude.write_text("42", encoding="utf-8")
+
+        rc, out, err = self._run_cli(["setup", "doctor", "--json", "--lang", "en"])
+        self.assertEqual(1, rc, err)
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(4, payload["summary"]["error"])
+        by_target = {f["target"]: f for f in payload["findings"]}
+        self.assertEqual("invalid_config_syntax", by_target["mcp-gemini"]["code"])
+        self.assertEqual("error", by_target["mcp-gemini"]["severity"])
+        self.assertEqual("unexpected_config_shape", by_target["mcp-cursor"]["code"])
+        self.assertEqual("unexpected_config_shape", by_target["mcp-opencode"]["code"])
+        self.assertEqual("unexpected_config_shape", by_target["claude-statusline"]["code"])
+
+        # Markdown card exits 1 and includes table rows
+        rc_md, out_md, _ = self._run_cli(["setup", "doctor", "--markdown", "--lang", "en"])
+        self.assertEqual(1, rc_md)
+        self.assertIn("## Setup Integration Doctor - Issues found", out_md)
+        self.assertIn("| mcp-gemini | error | `invalid_config_syntax` |", out_md)
+
+    def test_doctor_toml_syntax_and_markers_validation(self) -> None:
+        # Valid multiline TOML array and triple-quoted string should be healthy (no false positive).
+        starship = self.fake_home / ".config" / "starship.toml"
+        starship.parent.mkdir(parents=True)
+        starship.write_text(
+            'format = """\n$all\n"""\n'
+            + setup_cli.render_starship_block()
+            + '\n',
+            encoding="utf-8",
+        )
+        codex = self.fake_home / ".codex" / "config.toml"
+        codex.parent.mkdir(parents=True)
+        codex.write_text(
+            '[profiles.default]\n'
+            'notes = [\n  "hello",\n  "world",\n]\n'
+            + setup_cli.render_codex_mcp_block()
+            + '\n',
+            encoding="utf-8",
+        )
+        rc_ok, out_ok, _ = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc_ok)
+        ok_payload = json.loads(out_ok)
+        self.assertEqual(2, ok_payload["summary"]["healthy"])
+        self.assertEqual(0, ok_payload["summary"]["error"])
+
+        # Helper unit checks for bad TOML forms
+        for bad_toml in (
+            "{bad",
+            "[unclosed.table",
+            'command = "unclosed',
+            'command = """unclosed',
+            'args = ["a", "b"',
+            "= value",
+            "not valid toml at all",
+        ):
+            with self.subTest(bad_toml=bad_toml):
+                self.assertFalse(setup_cli._check_toml_syntax(bad_toml))
+
+        # Corrupt managed marker block in tmux and corrupt TOML in starship
+        starship.write_text("{corrupt toml\n", encoding="utf-8")
+        codex.write_text(
+            f"{setup_cli.CODEX_MCP_MARKER_END}\n{setup_cli.CODEX_MCP_MARKER_START}\n",
+            encoding="utf-8",
+        )
+        tmux = self.fake_home / ".tmux.conf"
+        tmux.write_text(f"{setup_cli.TMUX_MARKER_START}\nset -ag status-right x\n", encoding="utf-8")
+
+        rc_bad, out_bad, _ = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(1, rc_bad)
+        bad_payload = json.loads(out_bad)
+        self.assertFalse(bad_payload["ok"])
+        self.assertEqual(3, bad_payload["summary"]["error"])
+        by_target = {f["target"]: f for f in bad_payload["findings"]}
+        for t in ("starship", "mcp-codex", "tmux"):
+            self.assertEqual("invalid_config_syntax", by_target[t]["code"])
+
+    def test_doctor_conflicts_and_script_exec_bit(self) -> None:
+        # Unmanaged statusLine conflict
+        claude = self.fake_home / ".claude" / "settings.json"
+        claude.parent.mkdir(parents=True)
+        claude.write_text(
+            json.dumps({"statusLine": {"type": "command", "command": "other-tool"}}),
+            encoding="utf-8",
+        )
+        # Unmanaged raycast script conflict
+        raycast = self.fake_home / ".config" / "tokens" / "raycast" / setup_cli.RAYCAST_SCRIPT_NAME
+        raycast.parent.mkdir(parents=True)
+        raycast.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+
+        # Managed waybar script missing exec bit (POSIX only)
+        setup_cli.plan_waybar()
+        waybar = Path(setup_cli.waybar_script_path())
+        if os.name == "posix":
+            os.chmod(waybar, 0o644)
+
+        rc, out, err = self._run_cli(["setup", "doctor", "--json"])
+        self.assertEqual(0, rc, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        by_target = {f["target"]: f for f in payload["findings"]}
+        self.assertEqual("target_conflict", by_target["claude-statusline"]["code"])
+        self.assertEqual("warning", by_target["claude-statusline"]["severity"])
+        self.assertEqual("tokens setup claude-statusline --dry-run", by_target["claude-statusline"]["fix_hint"])
+        self.assertEqual("target_conflict", by_target["raycast"]["code"])
+        if os.name == "posix":
+            self.assertEqual("script_not_executable", by_target["waybar"]["code"])
+            self.assertEqual("warning", by_target["waybar"]["severity"])
+            self.assertEqual("tokens setup waybar", by_target["waybar"]["fix_hint"])
+            self.assertEqual(3, payload["summary"]["warning"])
+        else:
+            self.assertEqual(2, payload["summary"]["warning"])
+
+    def test_doctor_unreadable_and_broken_symlink_privacy_canary(self) -> None:
+        canary_dir = self.fake_home / "CANARY_USER_SECRET_DIR"
+        canary_dir.mkdir(parents=True)
+        secret_key = "sk-ant-CANARY-DO-NOT-LEAK-99999"
+        sibling_server = "CANARY_SIBLING_MCP"
+
+        gemini = self.fake_home / ".gemini" / "settings.json"
+        gemini.parent.mkdir(parents=True)
+        gemini.write_text(
+            json.dumps({
+                "apiKey": secret_key,
+                "mcpServers": {
+                    sibling_server: {"command": "secret-cmd"},
+                    "tokens": {"command": "custom-unmanaged"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        # Directory in place of file -> unreadable error
+        cursor = self.fake_home / ".cursor" / "mcp.json"
+        cursor.mkdir(parents=True)
+
+        # Broken symlink pointing to canary path (POSIX)
+        if os.name == "posix":
+            windsurf = self.fake_home / ".codeium" / "windsurf" / "mcp_config.json"
+            windsurf.parent.mkdir(parents=True)
+            os.symlink(str(canary_dir / "missing-target.json"), str(windsurf))
+
+        before_gemini = gemini.read_text(encoding="utf-8")
+        before_mtime = gemini.stat().st_mtime_ns
+        before_files = sorted(str(p.relative_to(self.fake_home)) for p in self.fake_home.rglob("*"))
+
+        for extra in (["--json"], ["--markdown"], []):
+            for lang in ("en", "zh"):
+                with self.subTest(extra=extra, lang=lang):
+                    rc, out, err = self._run_cli(["setup", "doctor", *extra, "--lang", lang])
+                    self.assertEqual(1, rc, err)
+                    combined = out + err
+                    for leak in (
+                        str(self.fake_home),
+                        "CANARY_USER_SECRET_DIR",
+                        "missing-target.json",
+                        secret_key,
+                        sibling_server,
+                        "custom-unmanaged",
+                    ):
+                        self.assertNotIn(leak, combined)
+
+        # Verify strictly read-only
+        self.assertEqual(before_gemini, gemini.read_text(encoding="utf-8"))
+        self.assertEqual(before_mtime, gemini.stat().st_mtime_ns)
+        after_files = sorted(str(p.relative_to(self.fake_home)) for p in self.fake_home.rglob("*"))
+        self.assertEqual(before_files, after_files)
+
+    def test_doctor_flag_validation_mutex_duplicates_and_help(self) -> None:
+        # 1. --json and --markdown mutually exclusive
+        for lang, needle in (("en", "cannot be used together"), ("zh", "不能同时使用")):
+            with self.subTest(case="mutex", lang=lang):
+                rc, out, err = self._run_cli(["setup", "doctor", "--json", "--markdown", "--lang", lang])
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn(needle, err)
+
+        # 2. Duplicate options rejected
+        for argv in (
+            ["setup", "doctor", "--json", "--json"],
+            ["setup", "doctor", "--markdown", "--markdown"],
+            ["setup", "doctor", "--lang", "en", "--lang", "zh"],
+            ["setup", "--lang", "en", "doctor", "--lang=zh"],
+        ):
+            with self.subTest(case="dup", argv=argv):
+                rc, out, err = self._run_cli(argv)
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+
+        # 3. Mutation flags rejected on doctor
+        for flag in ("--dry-run", "--uninstall", "--force", "--print", "--command", "--command=echo"):
+            with self.subTest(case="forbidden", flag=flag):
+                rc_en, out_en, err_en = self._run_cli(["setup", "doctor", flag, "--lang", "en"])
+                self.assertEqual(2, rc_en)
+                self.assertEqual("", out_en)
+                self.assertEqual(1, len(err_en.splitlines()), repr(err_en))
+                self.assertIn("cannot be used", err_en)
+
+                rc_zh, out_zh, err_zh = self._run_cli(["setup", "doctor", flag, "--lang", "zh"])
+                self.assertEqual(2, rc_zh)
+                self.assertEqual("", out_zh)
+                self.assertEqual(1, len(err_zh.splitlines()), repr(err_zh))
+                self.assertIn("只读命令", err_zh)
+
+        # 4. Status-only flags rejected on doctor
+        for flag in ("--strict", "--fix-hints", "--export-script", "--export-uninstall", "--include-available"):
+            with self.subTest(case="status_only", flag=flag):
+                rc, out, err = self._run_cli(["setup", "doctor", flag, "--lang", "en"])
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), repr(err))
+                self.assertIn("only supported", err)
+
+        # 5. --markdown rejected on non-doctor targets
+        for target in ("status", "list", "claude-statusline", "mcp-claude"):
+            for flag in ("--markdown", "--markdown=1"):
+                with self.subTest(case="doctor_only", target=target, flag=flag):
+                    rc_en, out_en, err_en = self._run_cli(["setup", target, flag, "--lang", "en"])
+                    self.assertEqual(2, rc_en)
+                    self.assertEqual("", out_en)
+                    self.assertEqual(1, len(err_en.splitlines()), repr(err_en))
+                    self.assertIn("only supported", err_en)
+
+                    rc_zh, out_zh, err_zh = self._run_cli(["setup", target, flag, "--lang", "zh"])
+                    self.assertEqual(2, rc_zh)
+                    self.assertEqual("", out_zh)
+                    self.assertEqual(1, len(err_zh.splitlines()), repr(err_zh))
+                    self.assertIn("仅支持", err_zh)
+
+        # 6. --help takes precedence
+        rc_h, out_h, err_h = self._run_cli(["setup", "doctor", "--help", "--json", "--markdown", "--dry-run"])
+        self.assertEqual(0, rc_h, err_h)
+        self.assertIn("--markdown", out_h)
+        rc_h_zh, out_h_zh, _ = self._run_cli(["setup", "doctor", "--help", "--lang", "zh"])
+        self.assertEqual(0, rc_h_zh)
+        self.assertIn("健康体检", out_h_zh)
+
+    def test_doctor_markdown_sanitization_cp1252_and_zero_heavy_imports(self) -> None:
+        # Direct sanitizer check against CSI/OSC/bidi/control chars and Markdown escaping
+        malicious = (
+            "\x1b[31mred\x1b[0m \x1b]0;title\x07 "
+            "\x1b]8;;http://evil\x1b\\link\x1b]8;;\x1b\\ "
+            "\u202erev\u2066iso "
+            "a\\b|c\r\nd\x00e"
+        )
+        sanitized = setup_cli._escape_markdown_cell(malicious)
+        for bad in ("\x1b", "\x07", "\u202e", "\u2066", "\r", "\n", "\x00"):
+            self.assertNotIn(bad, sanitized)
+        self.assertIn("a\\\\b\\|c", sanitized)
+
+        fake_report = {
+            "schema_version": 1,
+            "command": "setup doctor",
+            "ok": False,
+            "binary_on_path": True,
+            "summary": {"total": 16, "healthy": 0, "warning": 0, "error": 1, "not_detected": 15},
+            "targets": [],
+            "findings": [{
+                "target": "mcp-gemini",
+                "code": "invalid_config_syntax",
+                "severity": "error",
+                "message": malicious,
+                "fix_hint": "tokens setup mcp-gemini --dry-run | cat",
+            }],
+        }
+        md = setup_cli.format_setup_doctor_markdown(fake_report, lang="en")
+        for bad in ("\x1b", "\x07", "\u202e", "\u2066", "\x00"):
+            self.assertNotIn(bad, md)
+        self.assertIn("a\\\\b\\|c", md)
+        self.assertIn("\\| cat", md)
+
+        # cp1252 strict encoding check for EN term & markdown (healthy and unhealthy)
+        gemini = self.fake_home / ".gemini" / "settings.json"
+        gemini.parent.mkdir(parents=True)
+        gemini.write_text("{bad", encoding="utf-8")
+        for argv in (
+            ["setup", "doctor", "--lang", "en"],
+            ["setup", "doctor", "--markdown", "--lang", "en"],
+            ["setup", "doctor", "--help", "--lang", "en"],
+        ):
+            buf = io.BytesIO()
+            cp_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+            with contextlib.redirect_stdout(cp_stream):
+                try:
+                    rc = setup_cli.run_cli(argv, stream=cp_stream)
+                except SystemExit as exc:
+                    rc = exc.code
+            cp_stream.flush()
+            self.assertIn(rc, (0, 1))
+            decoded = buf.getvalue().decode("cp1252")
+            self.assertTrue(decoded.strip())
+
+        # Zero heavy imports in a fresh subprocess
+        code = (
+            "import sys\n"
+            "from tokens_cli import cli\n"
+            "for argv in (['setup', 'doctor'], ['setup', 'doctor', '--json'], ['setup', 'doctor', '--markdown']):\n"
+            "    try:\n"
+            "        cli.main(argv)\n"
+            "    except SystemExit as e:\n"
+            "        assert e.code == 0, e.code\n"
+            "heavy = [m for m in ('tokens_cli.readers', 'tokens_cli.outcomes', "
+            "'tokens_cli.report_dashboard', 'tokens_cli.doctor', 'tokens_cli.mcp_server') "
+            "if m in sys.modules]\n"
+            "assert not heavy, heavy\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=_subprocess_env(self.fake_home),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+    def test_r158_toml_syntax_edge_cases_and_c1_escape_stripping(self):
+        # Valid TOML cases must pass both _check_toml_syntax and Py3.9/3.10 fallback.
+        valid_cases = [
+            "  [custom.tokens]\n  command = \"tokens line\"\n",
+            '["a]b"]\nk = 1\n',
+            'a = """hello""""\n',
+            "\ufeff[custom.tokens]\nwhen = true\n",
+        ]
+        for raw in valid_cases:
+            with self.subTest(valid=raw):
+                self.assertTrue(setup_cli._check_toml_syntax(raw))
+                self.assertTrue(setup_cli._check_toml_syntax_fallback(raw))
+
+        # Invalid TOML cases must fail both _check_toml_syntax and fallback.
+        invalid_cases = [
+            "a =\n",
+            "a = # only comment\n",
+            'a = """hi""" garbage\n',
+            "[unclosed\nk = 1\n",
+        ]
+        for raw in invalid_cases:
+            with self.subTest(invalid=raw):
+                self.assertFalse(setup_cli._check_toml_syntax(raw))
+                self.assertFalse(setup_cli._check_toml_syntax_fallback(raw))
+
+        # P3-1: 8-bit C1 OSC / DCS / APC / PM / unterminated OSC stripped cleanly.
+        dirty = "\x9d0;OSC_C1\x9c\x1bPDCS_LEAK\x1b\\\x9fAPC_LEAK\x9c\x1b]0;UNTERM_OSC"
+        cleaned = setup_cli._strip_ansi_bidi_ctrl(dirty)
+        for canary in ("OSC_C1", "DCS_LEAK", "APC_LEAK", "UNTERM_OSC"):
+            self.assertNotIn(canary, cleaned)
+
+
 if __name__ == "__main__":
     unittest.main()
