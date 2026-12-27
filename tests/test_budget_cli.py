@@ -3717,6 +3717,7 @@ class BudgetWeekdayForecastTests(_TempCacheMixin, unittest.TestCase):
         # Verify unconfigured status --forecast still reads logs with use_cache=False.
         with (
             mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.sources.resolve", return_value=(["codex"], ["codex"], [], True)),
             mock.patch("tokens_cli.readers.read_all", return_value=records) as mock_read,
         ):
             mock_dt.now.return_value = fake_now
