@@ -1440,7 +1440,13 @@ def compare_efficiency_periods(
 
 
 _MD_ANSI_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
 )
 _MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
 _MD_SEV_EN = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
@@ -1916,24 +1922,32 @@ _MD_C1_ESC_RE = re.compile(
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
 )
 _MD_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
-_MD_PATH_NODOT = r"[^\s\\/`\"'<>|,;\])\n.]"
-_MD_PATH_DIR = rf"(?:{_MD_PATH_NODOT}+(?:[ ]{_MD_PATH_NODOT}+)*|{_MD_PATH_SEG}+)"
+_MD_PATH_DIR_WORD = rf"(?!{_MD_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_MD_PATH_SEG}+"
+_MD_PATH_DIR = rf"(?:{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_DIR_WORD}){{0,4}}|{_MD_PATH_SEG}+)"
+_MD_PATH_TAIL = rf"{_MD_PATH_SEG}+(?:[ ]{_MD_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
 _MD_PATH_FILE_RE = re.compile(
-    rf"(?i)\bfile://(?:{_MD_PATH_DIR}(?:\\|/))+{_MD_PATH_SEG}*"
+    rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL})?)?"
 )
 _MD_PATH_UNC_RE = re.compile(
     rf"(?<![A-Za-z0-9:])(?:\\\\|//){_MD_PATH_SEG}+(?:\\|/)"
-    rf"(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_SEG}+(?:\\|/)?)?"
+    rf"(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL}(?:\\|/)?)?"
 )
 _MD_PATH_WIN_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_SEG}+"
+    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
+)
+_MD_PATH_TILDE_RE = re.compile(
+    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_ROOT_RE = re.compile(
-    r"(?<![A-Za-z0-9._:-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
-    rf"(?:{_MD_PATH_DIR}/)*{_MD_PATH_SEG}+"
+    r"(?i)(?<![A-Za-z0-9._:-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    rf"(?:{_MD_PATH_DIR}/)*{_MD_PATH_TAIL}"
+)
+_MD_PATH_WIN_ROOT_BS_RE = re.compile(
+    r"(?i)\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
+    rf"(?:{_MD_PATH_DIR}\\)*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_MULTI_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:-])/(?:{_MD_PATH_SEG}+/)+{_MD_PATH_SEG}+"
+    rf"(?<![A-Za-z0-9._:-])/(?:{_MD_PATH_SEG}+/)+{_MD_PATH_TAIL}"
 )
 
 
@@ -1949,7 +1963,9 @@ def _redact_embedded_paths(text: str) -> str:
     out = _MD_PATH_FILE_RE.sub("[path]", text)
     out = _MD_PATH_UNC_RE.sub("[path]", out)
     out = _MD_PATH_WIN_RE.sub("[path]", out)
+    out = _MD_PATH_TILDE_RE.sub("[path]", out)
     out = _MD_PATH_POSIX_ROOT_RE.sub("[path]", out)
+    out = _MD_PATH_WIN_ROOT_BS_RE.sub("[path]", out)
     out = _MD_PATH_POSIX_MULTI_RE.sub("[path]", out)
     return out
 

@@ -1672,16 +1672,20 @@ _FLEET_BIDI_CTRL_RE = re.compile(
     r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]+"
 )
 _FLEET_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_FLEET_PATH_SEG = r"[^\s\\/|]"
+_FLEET_PATH_DIR_WORD = rf"(?!{_FLEET_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_FLEET_PATH_SEG}+"
+_FLEET_PATH_DIR = rf"(?:{_FLEET_PATH_DIR_WORD}(?:[ ]{_FLEET_PATH_DIR_WORD}){{0,4}}|{_FLEET_PATH_SEG}+)"
+_FLEET_PATH_TAIL = rf"{_FLEET_PATH_SEG}+(?:[ ]{_FLEET_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
 _FLEET_PATH_RE = re.compile(
     r"(?i)(?:"
-    r"\bfile:[^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
-    r"|\\\\[^\\/\s|]+\\[^\\/\s|]+(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
-    r"|//[^\\/\s|]+/[^\\/\s|]+(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
-    r"|(?<![\w/])~[\\/][^\s|]+"
-    r"|/{1,2}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
-    r"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
-    r"|(?<![\w/])/(?:[A-Za-z._-][^/\s|]*/)+[^\s|]*"
+    rf"\bfile:(?://|/)[^\s\\/|]*(?:(?:\\|/)(?:{_FLEET_PATH_DIR}(?:\\|/))*({_FLEET_PATH_TAIL})?)?"
+    rf"|\\\\{_FLEET_PATH_SEG}+\\(?:{_FLEET_PATH_DIR}\\)*({_FLEET_PATH_TAIL})?"
+    rf"|(?<![A-Za-z0-9:])//{_FLEET_PATH_SEG}+/(?:{_FLEET_PATH_DIR}/)*({_FLEET_PATH_TAIL})?"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:{_FLEET_PATH_DIR}[\\/])*{_FLEET_PATH_TAIL}"
+    rf"|(?<![\w/])~[A-Za-z0-9._-]*[\\/](?:{_FLEET_PATH_DIR}[\\/])*{_FLEET_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9:])/{{1,2}}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/(?:{_FLEET_PATH_DIR}/)*{_FLEET_PATH_TAIL})?"
+    rf"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\(?:{_FLEET_PATH_DIR}\\)*{_FLEET_PATH_TAIL})?"
+    rf"|(?<![\w/:])/(?:[A-Za-z._-][^/\s|]*/)+{_FLEET_PATH_TAIL}"
     r")"
 )
 _FLEET_WS_RE = re.compile(r"\s+")

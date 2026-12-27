@@ -2633,6 +2633,33 @@ class SavingsRadarTests(unittest.TestCase):
             rendered = audit_core.render_savings_radar_markdown(bad, lang="en")  # type: ignore[arg-type]
             self.assertIsInstance(rendered, str)
             low = rendered.lower().replace("insufficient", "").replace("info", "")
+
+    def test_r159_unterminated_escapes_charset_and_space_path_redaction(self):
+        hostile = (
+            "ok \x1b]0;OSC_UNTERM \x1b(Bafter file:/Users/alice/secret.log "
+            "file:///tmp/a.log openai/gpt-5 ~bob/my docs/secret.key "
+            "C:\\Users\\Alice v2.0\\My Docs\\secret.log /Users/John Doe/my file.txt"
+        )
+        rep = {
+            "priced_records": 1,
+            "total_priced_spend_usd": 5.0,
+            "total_estimated_savings_usd": 1.0,
+            "savings_pct": 20.0,
+            "levers": [
+                {
+                    "code": "cache_optimization",
+                    "estimated_savings_usd": 1.0,
+                    "affected_records": 1,
+                    "confidence": "high",
+                    "en": hostile,
+                    "zh": hostile,
+                }
+            ],
+        }
+        md = audit_core.render_savings_radar_markdown(rep, lang="en")
+        for canary in ("OSC_UNTERM", "(B", "alice", "bob", "Alice", "John", "Doe", "secret", "file.txt", "Docs"):
+            self.assertNotIn(canary, md, md)
+        self.assertIn("openai/gpt-5", md)
             self.assertNotIn("nan", low)
             self.assertNotIn("inf", low)
 

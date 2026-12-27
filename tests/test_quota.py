@@ -3318,5 +3318,18 @@ class QuotaFleetMarkdownTests(unittest.TestCase):
             for line in row_lines:
                 self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols for payload {idx}")
 
+    def test_r159_multiword_space_paths_tilde_user_and_https_preservation(self):
+        hostile_tools = [
+            {"label": "/Users/alice/My Big Secret Repo/secret.py", "signal": "estimate", "peak_used": 10},
+            {"label": "C:\\Users\\Alice Marie Smith\\My Docs\\secret.log", "signal": "estimate", "peak_used": 20},
+            {"label": "\\\\fileserver\\shared folder\\payroll.xlsx", "signal": "estimate", "peak_used": 30},
+            {"label": "~alice/my docs/key.pem", "signal": "estimate", "peak_used": 40},
+            {"label": "https://example.com/a/b", "signal": "official", "peak_used": 50},
+        ]
+        md = quota.render_quota_fleet_markdown({"tools": hostile_tools}, lang="en")
+        for canary in ("alice", "Big", "Secret", "Repo", "secret.py", "Alice", "Marie", "Smith", "Docs", "secret.log", "fileserver", "shared", "folder", "payroll", "key.pem"):
+            self.assertNotIn(canary, md, md)
+        self.assertIn("https://example.com/a/b", md)
+
 
 
