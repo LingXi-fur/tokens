@@ -1076,3 +1076,560 @@ def doctor_status():
         "window_minutes": int(WINDOW.total_seconds() // 60),
         "cooldown_hours": int(NOTIFY_AGAIN.total_seconds() // 3600),
     }
+
+
+WEBHOOK_SCHEMA_VERSION = 1
+_MAX_WEBHOOK_URL_LEN = 2048
+_WEBHOOK_TARGETS = ("generic", "slack", "discord")
+_FORBIDDEN_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+)
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9a-fA-F]+)$")
+_SAFE_RULE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_SAFE_ISO_TS_RE = re.compile(r"^[0-9T:.+\- Z]{4,64}$")
+_WEBHOOK_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_WEBHOOK_DCS_APC_PM_RE = re.compile(
+    r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
+)
+_WEBHOOK_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_WEBHOOK_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_WEBHOOK_LINE_BREAKS_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
+_WEBHOOK_FILE_URI_RE = re.compile(
+    r"(?i)\bfile:[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*"
+)
+_WEBHOOK_UNC_RE = re.compile(
+    r"\\\\[^\\/\s'\"<>|;,)\]}]+\\[^\\/\s'\"<>|;,)\]}]+(?:\\[^\s'\"<>|;,)\]}]*)*"
+)
+_WEBHOOK_UNC_FWD_RE = re.compile(
+    r"//[^\\/\s'\"<>|;,)\]}]+/[^\\/\s'\"<>|;,)\]}]+(?:/[^\s'\"<>|;,)\]}]*)*"
+)
+_WEBHOOK_WIN_ABS_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*"
+)
+_WEBHOOK_WIN_ROOT_BS_RE = re.compile(
+    r"(?i)\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]}]*|\b)"
+)
+_WEBHOOK_POSIX_ROOT_RE = re.compile(
+    r"(?i)(?:[^\s/:'\"<>|;,(\[{]{0,64})?/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
+    r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*|\b)"
+)
+_WEBHOOK_TILDE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*")
+_WEBHOOK_POSIX_MULTI_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])/(?:[^\s/'\"<>|;,)\]}]+/)+[^\s'\"<>|;,)\]}]*")
+_WEBHOOK_AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)(?!\[redacted\])\S+")
+_WEBHOOK_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)(?!\[redacted\])([^\s\"',;)\]}]+)")
+_WEBHOOK_URL_SECRET_RE = re.compile(
+    r"(?i)https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s'\"<>|;,)\]}]+"
+)
+_WEBHOOK_KNOWN_SECRET_RE = re.compile(
+    r"\b(?:"
+    r"sk-[A-Za-z0-9_-]{8,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")\b"
+)
+_WEBHOOK_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<kq>[\"']?)"
+    r"(?P<key>[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|webhook[_-]?url|secret|password|passwd|token))"
+    r"(?P=kq)(?P<sep>\s*[:=]\s*)"
+    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?P<bare>[^\s\"'&,;}{]+))"
+)
+_DISCORD_COLORS = {
+    SEVERITY_CRITICAL: 0xD93025,
+    SEVERITY_WARNING: 0xF29900,
+}
+
+
+def _is_public_ip_address(ip_obj, ipaddress_mod):
+    """Return True only when ``ip_obj`` is a globally routable public address."""
+    if isinstance(ip_obj, ipaddress_mod.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return False
+        if ip_obj in ipaddress_mod.IPv6Network("64:ff9b::/96"):
+            return False
+        if ip_obj in ipaddress_mod.IPv6Network("64:ff9b:1::/48"):
+            return False
+        if ip_obj.sixtofour is not None and not _is_public_ip_address(ip_obj.sixtofour, ipaddress_mod):
+            return False
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if (not _is_public_ip_address(server_ip, ipaddress_mod)
+                    or not _is_public_ip_address(client_ip, ipaddress_mod)):
+                return False
+        if (not ip_obj.is_global
+                or ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+                or ip_obj.is_site_local):
+            return False
+        return True
+    if (not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified):
+        return False
+    for blocked in (
+        "0.0.0.0/8",
+        "100.64.0.0/10",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+    ):
+        if ip_obj in ipaddress_mod.IPv4Network(blocked):
+            return False
+    return True
+
+
+def validate_webhook_url(url):
+    """Validate an outbound webhook URL purely offline with SSRF protections.
+
+    Returns ``(True, "ok")`` or ``(False, reason_code)`` without performing any
+    network or DNS lookups and without echoing the raw URL, credentials, or path
+    in ``reason_code``.
+    """
+    if not isinstance(url, str):
+        return False, "invalid_type"
+    if not url:
+        return False, "empty"
+    if len(url) > _MAX_WEBHOOK_URL_LEN:
+        return False, "too_long"
+
+    import unicodedata
+    for ch in url:
+        if ch.isspace():
+            return False, "contains_whitespace"
+        cat = unicodedata.category(ch)
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or cat in ("Cc", "Cf", "Zs", "Zl", "Zp"):
+            return False, "invalid_control_char"
+    if "\\" in url:
+        return False, "backslash_not_allowed"
+
+    from urllib.parse import urlsplit
+    import ipaddress
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False, "invalid_url"
+
+    if parts.scheme != "https":
+        return False, "scheme_not_https"
+    netloc = parts.netloc
+    if not netloc:
+        return False, "missing_host"
+    if parts.username is not None or parts.password is not None or "@" in netloc:
+        return False, "embedded_credentials"
+
+    # Reject empty/malformed ports (e.g. ``host:``, ``host:0``, ``host:abc``).
+    if netloc.startswith("["):
+        close_idx = netloc.find("]")
+        if close_idx < 0:
+            return False, "invalid_host"
+        after_bracket = netloc[close_idx + 1:]
+        if after_bracket:
+            port_text = after_bracket[1:]
+            if not after_bracket.startswith(":") or not (port_text.isascii() and port_text.isdigit()):
+                return False, "invalid_port"
+    elif ":" in netloc:
+        host_part, sep, port_part = netloc.partition(":")
+        if not host_part or not sep or not (port_part.isascii() and port_part.isdigit()):
+            return False, "invalid_port"
+
+    try:
+        port = parts.port
+    except ValueError:
+        return False, "invalid_port"
+    if port is not None and not (1 <= port <= 65535):
+        return False, "invalid_port"
+
+    host = parts.hostname
+    if not host:
+        return False, "missing_host"
+    if "%" in host:
+        return False, "invalid_host"
+
+    host_check = host[:-1] if host.endswith(".") else host
+    if not host_check or host_check.startswith(".") or host_check.endswith(".") or ".." in host_check:
+        return False, "invalid_host"
+    if not host_check.isascii():
+        return False, "invalid_host"
+
+    # Try strict IP literal parsing first (covers standard IPv4 and IPv6).
+    try:
+        ip_obj = ipaddress.ip_address(host_check)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if not _is_public_ip_address(ip_obj, ipaddress):
+            return False, "non_public_ip"
+        return True, "ok"
+
+    labels = host_check.split(".")
+    # Reject decimal/hex/octal integer IP bypasses and non-canonical dotted IPs.
+    if all(_NUMERIC_LABEL_RE.match(label) for label in labels):
+        return False, "non_standard_ip"
+    if _NUMERIC_LABEL_RE.match(labels[-1]):
+        return False, "non_standard_ip"
+
+    if host_check == "localhost" or host_check.endswith(".localhost"):
+        return False, "local_host"
+    if host_check.endswith(".internal"):
+        return False, "internal_host"
+    if host_check.endswith(_FORBIDDEN_HOST_SUFFIXES):
+        return False, "local_host"
+    if len(labels) < 2:
+        return False, "single_label_host"
+    if len(host_check) > 253:
+        return False, "invalid_host"
+    for label in labels:
+        if not _DNS_LABEL_RE.match(label):
+            return False, "invalid_host"
+
+    return True, "ok"
+
+
+def _replace_webhook_kv_secret(match):
+    kq = match.group("kq")
+    key = match.group("key")
+    sep = match.group("sep")
+    if match.group("dq") is not None:
+        return f'{kq}{key}{kq}{sep}"[redacted]"'
+    if match.group("sq") is not None:
+        return f"{kq}{key}{kq}{sep}'[redacted]'"
+    return f"{kq}{key}{kq}{sep}[redacted]"
+
+
+def _scrub_webhook_text(value, *, max_len=_MAX_TEXT_LEN, raw_session=None):
+    """Strip escape/control/bidi chars and redact local paths and secrets."""
+    if value is None or isinstance(value, bool):
+        return ""
+    import unicodedata
+
+    cleaned = str(value)
+    cleaned = _WEBHOOK_OSC_RE.sub("", cleaned)
+    cleaned = _WEBHOOK_DCS_APC_PM_RE.sub("", cleaned)
+    cleaned = _WEBHOOK_CSI_RE.sub("", cleaned)
+    cleaned = _WEBHOOK_SINGLE_ESC_RE.sub("", cleaned)
+    cleaned = _WEBHOOK_LINE_BREAKS_RE.sub(" ", cleaned)
+    cleaned = "".join(
+        ch for ch in cleaned
+        if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    cleaned = _WEBHOOK_URL_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_FILE_URI_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_UNC_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_UNC_FWD_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_WIN_ABS_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_WIN_ROOT_BS_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_POSIX_ROOT_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_TILDE_PATH_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_POSIX_MULTI_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_AUTH_BEARER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _WEBHOOK_BEARER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _WEBHOOK_KNOWN_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_KV_SECRET_RE.sub(_replace_webhook_kv_secret, cleaned)
+    if isinstance(raw_session, str) and raw_session:
+        cleaned = cleaned.replace(raw_session, "[redacted]")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned
+
+
+def _escape_slack_mrkdwn(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _norm_webhook_usd(raw, *, default=None):
+    """Normalize a USD value to a finite non-negative float (``-0.0`` -> ``0.0``)."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or len(text) > _MAX_THRESHOLD_LEN or "_" in text:
+            return default
+        try:
+            dec = Decimal(text)
+        except (InvalidOperation, ValueError, OverflowError):
+            return default
+    else:
+        dec = _to_finite_nonneg_decimal(raw)
+        if dec is None:
+            return default
+    if not dec.is_finite() or dec < 0 or dec > _MAX_SAFE_COST:
+        return default
+    val = _safe_float(dec, default=None)
+    if val is None or not math.isfinite(val) or val < 0:
+        return default
+    val = round(val, 2)
+    if not math.isfinite(val) or val == 0.0:
+        return 0.0
+    return val
+
+
+def _extract_webhook_alert(alert_event, *, is_zh):
+    """Extract a strictly allowlisted, privacy-scrubbed summary from ``alert_event``."""
+    raw_session = None
+    if isinstance(alert_event, AlertEvent):
+        (src, raw_session), cost_val, base_val, rsn = alert_event
+        raw = {
+            "source": src,
+            "cost": cost_val,
+            "baseline": base_val,
+            "reason": rsn,
+            "severity": getattr(alert_event, "severity", SEVERITY_WARNING),
+            "session_key": _session_key(src, raw_session),
+        }
+    elif isinstance(alert_event, dict):
+        raw = alert_event
+        if isinstance(raw.get("session_id"), str) and raw.get("session_id"):
+            raw_session = raw["session_id"]
+        elif isinstance(raw.get("session"), str) and raw.get("session"):
+            raw_session = raw["session"]
+    else:
+        raw = {}
+
+    sev_raw = raw.get("severity")
+    severity = sev_raw if isinstance(sev_raw, str) and sev_raw in _VALID_SEVERITIES else SEVERITY_WARNING
+
+    rule_raw = raw.get("rule") if raw.get("rule") is not None else raw.get("reason")
+    rule = "p99"
+    if isinstance(rule_raw, str):
+        cleaned_rule = _scrub_webhook_text(rule_raw, max_len=32, raw_session=raw_session).lower()
+        if cleaned_rule in ("p99", "absolute") or _SAFE_RULE_RE.match(cleaned_rule):
+            rule = cleaned_rule
+
+    source = "unknown"
+    tool_label = "Unknown"
+    raw_source = raw.get("source")
+    raw_tool = raw.get("tool")
+    raw_label = raw.get("label")
+    if isinstance(raw_source, str) and raw_source in source_registry.BY_NAME:
+        source = raw_source
+        tool_label = source_registry.BY_NAME[raw_source].label
+    elif isinstance(raw_tool, str) and raw_tool.strip():
+        cleaned_tool = _scrub_webhook_text(raw_tool, max_len=64, raw_session=raw_session)
+        lower_tool = cleaned_tool.lower()
+        if lower_tool in source_registry.BY_NAME:
+            source = lower_tool
+            tool_label = source_registry.BY_NAME[lower_tool].label
+        elif cleaned_tool and cleaned_tool != "[redacted]":
+            tool_label = _source_label(cleaned_tool)
+    elif raw_label is not None:
+        cleaned_label = _scrub_webhook_text(raw_label, max_len=64, raw_session=raw_session)
+        if cleaned_label and cleaned_label != "[redacted]":
+            tool_label = _source_label(cleaned_label)
+
+    model = None
+    raw_model = raw.get("model")
+    if isinstance(raw_model, str):
+        cleaned_model = _scrub_webhook_text(raw_model, max_len=64, raw_session=raw_session)
+        if (cleaned_model
+                and cleaned_model != "[redacted]"
+                and "/" not in cleaned_model
+                and "\\" not in cleaned_model
+                and ":" not in cleaned_model):
+            model = cleaned_model
+
+    session_key = None
+    raw_skey = raw.get("session_key")
+    if isinstance(raw_skey, str) and _SESSION_KEY_RE.match(raw_skey):
+        session_key = raw_skey
+
+    raw_cost = raw.get("cost_usd") if raw.get("cost_usd") is not None else raw.get("cost")
+    cost_usd = _norm_webhook_usd(raw_cost, default=0.0)
+    raw_thr = raw.get("threshold_usd") if raw.get("threshold_usd") is not None else raw.get("threshold")
+    threshold_usd = _norm_webhook_usd(raw_thr, default=None)
+    raw_base = raw.get("baseline_usd") if raw.get("baseline_usd") is not None else raw.get("baseline")
+    baseline_usd = _norm_webhook_usd(raw_base, default=None)
+
+    timestamp = None
+    raw_ts = raw.get("timestamp") if raw.get("timestamp") is not None else raw.get("at")
+    if isinstance(raw_ts, str):
+        cleaned_ts = _scrub_webhook_text(raw_ts, max_len=64, raw_session=raw_session)
+        if cleaned_ts and _SAFE_ISO_TS_RE.match(cleaned_ts):
+            timestamp = cleaned_ts
+
+    msg_raw = raw.get("message")
+    summary_msg = _scrub_webhook_text(msg_raw, max_len=_MAX_TEXT_LEN, raw_session=raw_session)
+    if not summary_msg:
+        if is_zh:
+            if threshold_usd is not None and threshold_usd > 0:
+                summary_msg = f"{tool_label} 会话费用告警：${cost_usd:,.2f}（阈值 ${threshold_usd:,.2f}）"
+            elif baseline_usd is not None and baseline_usd > 0:
+                summary_msg = f"{tool_label} 会话费用告警：${cost_usd:,.2f}（基线 ${baseline_usd:,.2f}）"
+            else:
+                summary_msg = f"{tool_label} 会话费用告警：${cost_usd:,.2f}"
+        else:
+            if threshold_usd is not None and threshold_usd > 0:
+                summary_msg = f"{tool_label} session spend alert: ${cost_usd:,.2f} (threshold ${threshold_usd:,.2f})"
+            elif baseline_usd is not None and baseline_usd > 0:
+                summary_msg = f"{tool_label} session spend alert: ${cost_usd:,.2f} (baseline ${baseline_usd:,.2f})"
+            else:
+                summary_msg = f"{tool_label} session spend alert: ${cost_usd:,.2f}"
+
+    return {
+        "severity": severity,
+        "rule": rule,
+        "source": source,
+        "tool": tool_label,
+        "model": model,
+        "session_key": session_key,
+        "cost_usd": cost_usd,
+        "threshold_usd": threshold_usd,
+        "baseline_usd": baseline_usd,
+        "message": summary_msg,
+        "timestamp": timestamp,
+    }
+
+
+def format_webhook_payload(alert_event, *, target="generic", lang="en"):
+    """Format a spend alert into a strict, privacy-scrubbed webhook payload.
+
+    Supports ``target`` values ``"generic"`` (``schema_version: 1``),
+    ``"slack"`` (Block Kit), and ``"discord"`` (Embed) in ``"en"`` or ``"zh"``.
+    Performs zero network I/O and guarantees strict JSON serializability
+    (``json.dumps(..., allow_nan=False)``).
+    """
+    if not isinstance(target, str):
+        raise ValueError("unsupported webhook target: expected 'generic', 'slack', or 'discord'")
+    norm_target = target.strip().lower()
+    if norm_target not in _WEBHOOK_TARGETS:
+        safe_target = _scrub_webhook_text(norm_target, max_len=32)
+        raise ValueError(
+            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', or 'discord'"
+        )
+
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    lang_code = "zh" if is_zh else "en"
+    summary = _extract_webhook_alert(alert_event, is_zh=is_zh)
+
+    if norm_target == "generic":
+        return {
+            "schema_version": WEBHOOK_SCHEMA_VERSION,
+            "event": "spend_alert",
+            "severity": summary["severity"],
+            "rule": summary["rule"],
+            "source": summary["source"],
+            "tool": summary["tool"],
+            "model": summary["model"],
+            "session_key": summary["session_key"],
+            "cost_usd": summary["cost_usd"],
+            "threshold_usd": summary["threshold_usd"],
+            "baseline_usd": summary["baseline_usd"],
+            "message": summary["message"],
+            "timestamp": summary["timestamp"],
+            "lang": lang_code,
+        }
+
+    is_crit = summary["severity"] == SEVERITY_CRITICAL
+    if is_zh:
+        sev_label = "严重" if is_crit else "警告"
+        title = f"Tokens 费用告警（{sev_label}）"
+        pairs = [
+            ("级别", sev_label),
+            ("规则", summary["rule"]),
+            ("工具", summary["tool"]),
+            ("费用", f"${summary['cost_usd']:,.2f}"),
+        ]
+        if summary["threshold_usd"] is not None:
+            pairs.append(("阈值", f"${summary['threshold_usd']:,.2f}"))
+        if summary["baseline_usd"] is not None:
+            pairs.append(("基线", f"${summary['baseline_usd']:,.2f}"))
+        if summary["model"] is not None:
+            pairs.append(("模型", summary["model"]))
+        if summary["session_key"] is not None:
+            pairs.append(("会话键", summary["session_key"]))
+        if summary["timestamp"] is not None:
+            pairs.append(("时间", summary["timestamp"]))
+    else:
+        sev_label = "Critical" if is_crit else "Warning"
+        title = f"Tokens Spend Alert ({sev_label})"
+        pairs = [
+            ("Severity", sev_label),
+            ("Rule", summary["rule"]),
+            ("Tool", summary["tool"]),
+            ("Spend", f"${summary['cost_usd']:,.2f}"),
+        ]
+        if summary["threshold_usd"] is not None:
+            pairs.append(("Threshold", f"${summary['threshold_usd']:,.2f}"))
+        if summary["baseline_usd"] is not None:
+            pairs.append(("Baseline", f"${summary['baseline_usd']:,.2f}"))
+        if summary["model"] is not None:
+            pairs.append(("Model", summary["model"]))
+        if summary["session_key"] is not None:
+            pairs.append(("Session", summary["session_key"]))
+        if summary["timestamp"] is not None:
+            pairs.append(("Time", summary["timestamp"]))
+
+    fallback_text = f"{title}: {summary['message']}"
+
+    if norm_target == "slack":
+        slack_fields = [
+            {
+                "type": "mrkdwn",
+                "text": f"*{label}*\n{_escape_slack_mrkdwn(val)}",
+            }
+            for label, val in pairs[:10]
+        ]
+        return {
+            "text": _escape_slack_mrkdwn(fallback_text),
+            "blocks": [
+                {
+                    "type": "header",
+                    "text": {"type": "plain_text", "text": title[:150], "emoji": False},
+                },
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": _escape_slack_mrkdwn(summary["message"])[:3000],
+                    },
+                },
+                {
+                    "type": "section",
+                    "fields": slack_fields,
+                },
+            ],
+        }
+
+    # target == "discord"
+    embed = {
+        "title": title[:256],
+        "description": summary["message"][:4096],
+        "color": _DISCORD_COLORS[summary["severity"]],
+        "fields": [
+            {
+                "name": label[:256],
+                "value": val[:1024],
+                "inline": True,
+            }
+            for label, val in pairs
+        ],
+    }
+    if summary["timestamp"] is not None:
+        embed["timestamp"] = summary["timestamp"]
+    return {
+        "content": fallback_text[:2000],
+        "allowed_mentions": {"parse": []},
+        "embeds": [embed],
+    }
