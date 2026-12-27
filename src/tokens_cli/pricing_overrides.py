@@ -22,11 +22,18 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import json
 import os
 import re
-import tempfile
 import unicodedata
 from typing import Any
 
 from . import config
+
+
+def __getattr__(name: str) -> Any:
+    if name == "tempfile":
+        import tempfile as _tempfile
+        globals()["tempfile"] = _tempfile
+        return _tempfile
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 CACHE_NAME = "pricing-overrides-v1.json"
 ENV_OVERRIDES_FILE = "TOKENS_PRICING_OVERRIDES_FILE"
@@ -271,7 +278,10 @@ def load_overrides(cache_dir: str | None = None) -> dict[str, Any]:
 def _atomic_write_payload(payload: dict[str, Any], path: str) -> str:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".pricing-overrides-", suffix=".tmp", dir=directory)
+    tf = globals().get("tempfile")
+    if tf is None:
+        tf = __getattr__("tempfile")
+    fd, tmp_path = tf.mkstemp(prefix=".pricing-overrides-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(
@@ -1233,3 +1243,481 @@ def render_overrides_markdown(
         cells.append(" ".join(note_parts))
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
+
+
+_LINT_KNOWN_TOP_KEYS = frozenset(
+    {"schema", "schema_version", "models", "overrides", "updated_at", "conflicts"}
+)
+_LINT_UNIT_LOW_THRESHOLD = Decimal("0.001")
+_LINT_UNIT_HIGH_THRESHOLD = Decimal("500")
+_LINT_ZERO = Decimal("0")
+_LINT_FIRST_PARTY_PREFIXES = (
+    "anthropic/",
+    "openai/",
+    "google/",
+    "deepseek/",
+    "xai/",
+    "moonshot/",
+    "qwen/",
+    "cohere/",
+    "mistralai/",
+    "meta-llama/",
+    "zhipu/",
+    "zai/",
+)
+_LINT_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~)")
+_LINT_EMBEDDED_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\s\\]+\\|(?:^|[\s'\"(=])(?:/(?:Users|home|var|tmp|etc|private|opt|root)/|~/))",
+    re.IGNORECASE,
+)
+_LINT_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+)
+
+
+def _lint_clean_text(
+    value: Any,
+    *,
+    max_len: int = MAX_MODEL_LEN,
+    redact_paths: bool = False,
+    redact_separators: bool = False,
+) -> str:
+    try:
+        raw = value if isinstance(value, str) else str(value)
+    except Exception:
+        return "<invalid>"
+    raw = _LINT_ANSI_RE.sub("", raw)
+    out: list[str] = []
+    for ch in raw:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        elif cat == "Cf":
+            continue
+        elif cat == "Cs":
+            out.append("?")
+        else:
+            out.append(ch)
+    cleaned = " ".join("".join(out).split())
+    if redact_separators and ("/" in cleaned or "\\" in cleaned or cleaned.startswith("~")):
+        return "<redacted>"
+    if redact_paths and (_LINT_ABS_PATH_RE.match(cleaned) or _LINT_EMBEDDED_PATH_RE.search(cleaned)):
+        return "<redacted>"
+    return cleaned[:max_len]
+
+
+def _lint_rate_error_reason(value: Any) -> tuple[str, str]:
+    if isinstance(value, bool):
+        return "boolean is not a valid rate", "布尔值不是有效费率"
+    if isinstance(value, (float, Decimal)):
+        try:
+            is_finite = value.is_finite() if isinstance(value, Decimal) else (value == value and abs(value) != float("inf"))
+        except Exception:
+            is_finite = False
+        if not is_finite:
+            return "non-finite rate (NaN/Inf)", "非有限费率（NaN/Inf）"
+        try:
+            if value < 0:
+                return "negative rate", "负数费率"
+        except Exception:
+            pass
+    if isinstance(value, int) and not isinstance(value, bool) and value < 0:
+        return "negative rate", "负数费率"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("nan", "snan", "-nan", "+nan", "inf", "-inf", "+inf", "infinity", "-infinity", "+infinity"):
+            return "non-finite rate (NaN/Inf)", "非有限费率（NaN/Inf）"
+        if low.startswith("-"):
+            return "negative rate", "负数费率"
+    return "invalid rate value", "无效费率值"
+
+
+def _lint_add_issue(
+    issues: list[dict[str, Any]],
+    severity: str,
+    code: str,
+    model: str | None,
+    en: str,
+    zh: str,
+) -> None:
+    issues.append(
+        {
+            "severity": severity,
+            "code": code,
+            "model": model,
+            "en": _lint_clean_text(en, max_len=240),
+            "zh": _lint_clean_text(zh, max_len=240),
+        }
+    )
+
+
+def _lint_strip_known_prefix(base_key: str) -> str | None:
+    for prefix in _LINT_FIRST_PARTY_PREFIXES:
+        if base_key.startswith(prefix) and len(base_key) > len(prefix):
+            return base_key[len(prefix):]
+    return None
+
+
+def _lint_check_collisions(
+    issues: list[dict[str, Any]],
+    valid_keys: list[str],
+) -> None:
+    by_base: dict[str, list[str]] = {}
+    bare_bases: set[str] = set()
+    prefixed_to_bare: dict[str, str] = {}
+    for key in valid_keys:
+        base = key.strip().lower()
+        by_base.setdefault(base, []).append(key)
+        bare = _lint_strip_known_prefix(base)
+        if bare is None:
+            bare_bases.add(base)
+        else:
+            prefixed_to_bare[base] = bare
+
+    merged_groups: dict[str, set[str]] = {}
+    consumed_bases: set[str] = set()
+    for pref_base, bare in sorted(prefixed_to_bare.items()):
+        if bare in bare_bases:
+            group = merged_groups.setdefault(bare, set())
+            group.update(by_base[bare])
+            group.update(by_base[pref_base])
+            consumed_bases.add(bare)
+            consumed_bases.add(pref_base)
+
+    for base, keys in sorted(by_base.items()):
+        if base in consumed_bases:
+            continue
+        if len(keys) > 1:
+            merged_groups[base] = set(keys)
+
+    for canonical in sorted(merged_groups.keys()):
+        colliding = sorted(
+            _lint_clean_text(k, max_len=MAX_MODEL_LEN, redact_paths=True)
+            for k in merged_groups[canonical]
+        )
+        safe_canon = _lint_clean_text(canonical, max_len=MAX_MODEL_LEN, redact_paths=True)
+        joined = ", ".join(colliding[:6])
+        if len(colliding) > 6:
+            joined += ", ..."
+        _lint_add_issue(
+            issues,
+            "warning",
+            "normalized_key_collision",
+            safe_canon,
+            f"Multiple keys normalize to '{safe_canon}' and may overwrite each other: {joined}.",
+            f"多个键归一化后均指向 '{safe_canon}'，可能互相覆盖：{joined}。",
+        )
+
+
+def _lint_model_rates(
+    issues: list[dict[str, Any]],
+    safe_model: str | None,
+    parsed_rates: dict[str, Decimal | None],
+) -> None:
+    low_fields: list[str] = []
+    high_fields: list[str] = []
+    for field in _DIFF_RATE_FIELDS:
+        dec = parsed_rates.get(field)
+        if dec is None:
+            continue
+        if _LINT_ZERO < dec < _LINT_UNIT_LOW_THRESHOLD:
+            low_fields.append(field)
+        elif dec > _LINT_UNIT_HIGH_THRESHOLD:
+            high_fields.append(field)
+
+    if low_fields:
+        fields_str = ", ".join(low_fields)
+        _lint_add_issue(
+            issues,
+            "warning",
+            "unit_scale_suspect_low",
+            safe_model,
+            f"Positive rate below $0.001/1M for {fields_str}; verify it is per-1M USD, not per-token.",
+            f"{fields_str} 的正费率低于 $0.001/1M，请确认单位是美元/百万 Token 而非单 Token。",
+        )
+    if high_fields:
+        fields_str = ", ".join(high_fields)
+        _lint_add_issue(
+            issues,
+            "warning",
+            "unit_scale_suspect_high",
+            safe_model,
+            f"Rate above $500/1M for {fields_str}; verify scale and currency (USD/1M tokens).",
+            f"{fields_str} 的费率高于 $500/1M，请确认量级与币种（美元/百万 Token）。",
+        )
+    inp = parsed_rates.get("input")
+    cr = parsed_rates.get("cache_read")
+    if inp is not None and cr is not None and inp > _LINT_ZERO and cr > inp:
+        _lint_add_issue(
+            issues,
+            "warning",
+            "cache_read_exceeds_input",
+            safe_model,
+            "cache_read rate is higher than input rate; double-check if values are swapped.",
+            "cache_read 单价高于 input 单价，请检查是否填反。",
+        )
+
+
+def lint_overrides_payload(payload: Any) -> dict[str, Any]:
+    """Read-only offline linter for a parsed pricing overrides payload.
+
+    Returns ``{"ok": bool, "error_count": int, "warning_count": int, "issues": [...]}``
+    where each issue carries ``severity``, ``code``, ``model``, ``en``, and ``zh``.
+    Never accesses disk or network, never mutates ``payload``, never raises, and
+    always emits strictly finite JSON-serializable output (``allow_nan=False``).
+    """
+    issues: list[dict[str, Any]] = []
+    try:
+        if not isinstance(payload, dict):
+            _lint_add_issue(
+                issues,
+                "error",
+                "invalid_payload",
+                None,
+                "Top-level payload must be a JSON object.",
+                "顶层配置必须是 JSON 对象。",
+            )
+            return _finalize_lint_result(issues)
+
+        has_sv = "schema_version" in payload
+        has_s = "schema" in payload
+        has_overrides = "overrides" in payload
+        has_models = "models" in payload
+        is_wrapped = any(
+            isinstance(key, str) and key in _LINT_KNOWN_TOP_KEYS for key in payload.keys()
+        )
+
+        schema_invalid = False
+        if has_sv:
+            sv = payload["schema_version"]
+            if isinstance(sv, bool) or sv != EXPORT_SCHEMA_VERSION:
+                schema_invalid = True
+        if has_s:
+            s = payload["schema"]
+            if isinstance(s, bool) or s != OVERRIDES_SCHEMA:
+                schema_invalid = True
+        if has_sv and has_s and not schema_invalid and payload["schema_version"] != payload["schema"]:
+            schema_invalid = True
+        if schema_invalid:
+            _lint_add_issue(
+                issues,
+                "error",
+                "invalid_schema_version",
+                None,
+                f"Unsupported schema version; expected {EXPORT_SCHEMA_VERSION}.",
+                f"不支持的 schema 版本，应为 {EXPORT_SCHEMA_VERSION}。",
+            )
+
+        if is_wrapped:
+            for key in payload.keys():
+                if not isinstance(key, str) or key not in _LINT_KNOWN_TOP_KEYS:
+                    safe_key = _lint_clean_text(key, max_len=40, redact_separators=True)
+                    _lint_add_issue(
+                        issues,
+                        "warning",
+                        "unknown_top_level_key",
+                        None,
+                        f"Unrecognized top-level key '{safe_key}' (possible typo).",
+                        f"未识别的顶层字段 '{safe_key}'（可能存在拼写错误）。",
+                    )
+
+        if has_overrides and has_models:
+            _lint_add_issue(
+                issues,
+                "error",
+                "ambiguous_payload",
+                None,
+                "Payload cannot contain both 'overrides' and 'models'.",
+                "配置不能同时包含 'overrides' 和 'models'。",
+            )
+            return _finalize_lint_result(issues)
+
+        if has_overrides:
+            raw_map = payload["overrides"]
+            map_name = "overrides"
+        elif has_models:
+            raw_map = payload["models"]
+            map_name = "models"
+        elif is_wrapped:
+            _lint_add_issue(
+                issues,
+                "error",
+                "missing_models",
+                None,
+                "Payload is missing a 'models' or 'overrides' mapping.",
+                "配置缺少 'models' 或 'overrides' 映射。",
+            )
+            return _finalize_lint_result(issues)
+        else:
+            raw_map = payload
+            map_name = "models"
+
+        if not isinstance(raw_map, dict):
+            _lint_add_issue(
+                issues,
+                "error",
+                "invalid_models",
+                None,
+                f"'{map_name}' must be a JSON object mapping model IDs to rates.",
+                f"'{map_name}' 必须是模型 ID 到费率的 JSON 对象。",
+            )
+            return _finalize_lint_result(issues)
+
+        valid_keys: list[str] = []
+        for raw_model, raw_spec in raw_map.items():
+            safe_model: str | None
+            if not isinstance(raw_model, str):
+                safe_model = None
+                _lint_add_issue(
+                    issues,
+                    "error",
+                    "invalid_model_id",
+                    None,
+                    "Model ID must be a non-empty string.",
+                    "模型 ID 必须是非空字符串。",
+                )
+            else:
+                cleaned_model = _lint_clean_text(raw_model, max_len=MAX_MODEL_LEN, redact_paths=True)
+                safe_model = cleaned_model or None
+                try:
+                    validate_model_id(raw_model)
+                    valid_keys.append(raw_model)
+                except ValueError:
+                    _lint_add_issue(
+                        issues,
+                        "error",
+                        "invalid_model_id",
+                        safe_model,
+                        "Invalid model ID (empty, too long, or contains control characters).",
+                        "无效的模型 ID（为空、过长或包含控制字符）。",
+                    )
+
+            parsed_rates: dict[str, Decimal | None] = {}
+            if isinstance(raw_spec, dict):
+                raw_free = raw_spec.get("free", False)
+                is_free = raw_free is True
+                if "free" in raw_spec and not isinstance(raw_free, bool):
+                    _lint_add_issue(
+                        issues,
+                        "error",
+                        "invalid_free_flag",
+                        safe_model,
+                        "'free' must be a boolean.",
+                        "'free' 必须是布尔值。",
+                    )
+                for field in _DIFF_RATE_FIELDS:
+                    val = raw_spec.get(field)
+                    if val is None:
+                        if not is_free and field in ("input", "output"):
+                            _lint_add_issue(
+                                issues,
+                                "error",
+                                "invalid_rate",
+                                safe_model,
+                                f"Missing required rate '{field}'.",
+                                f"缺少必填费率 '{field}'。",
+                            )
+                        parsed_rates[field] = None
+                        continue
+                    try:
+                        dec = _parse_rate_decimal(val)
+                    except ValueError:
+                        reason_en, reason_zh = _lint_rate_error_reason(val)
+                        _lint_add_issue(
+                            issues,
+                            "error",
+                            "invalid_rate",
+                            safe_model,
+                            f"Invalid rate for '{field}': {reason_en}.",
+                            f"'{field}' 费率无效：{reason_zh}。",
+                        )
+                        continue
+                    if is_free and dec != _LINT_ZERO:
+                        _lint_add_issue(
+                            issues,
+                            "error",
+                            "free_rate_conflict",
+                            safe_model,
+                            f"Model marked free must not set non-zero '{field}' rate.",
+                            f"标记为免费的模型的 '{field}' 费率不能非零。",
+                        )
+                    parsed_rates[field] = dec
+            elif isinstance(raw_spec, (list, tuple)):
+                if len(raw_spec) != 5:
+                    _lint_add_issue(
+                        issues,
+                        "error",
+                        "invalid_rate_structure",
+                        safe_model,
+                        "Rate list must have exactly 5 elements [input, output, cache_read, cache_write, reasoning].",
+                        "费率列表必须包含 5 个元素 [input, output, cache_read, cache_write, reasoning]。",
+                    )
+                else:
+                    for field, val in zip(_DIFF_RATE_FIELDS, raw_spec):
+                        if val is None:
+                            if field in ("input", "output"):
+                                _lint_add_issue(
+                                    issues,
+                                    "error",
+                                    "invalid_rate",
+                                    safe_model,
+                                    f"Missing required rate '{field}'.",
+                                    f"缺少必填费率 '{field}'。",
+                                )
+                            parsed_rates[field] = None
+                            continue
+                        try:
+                            parsed_rates[field] = _parse_rate_decimal(val)
+                        except ValueError:
+                            reason_en, reason_zh = _lint_rate_error_reason(val)
+                            _lint_add_issue(
+                                issues,
+                                "error",
+                                "invalid_rate",
+                                safe_model,
+                                f"Invalid rate for '{field}': {reason_en}.",
+                                f"'{field}' 费率无效：{reason_zh}。",
+                            )
+            else:
+                _lint_add_issue(
+                    issues,
+                    "error",
+                    "invalid_rate_structure",
+                    safe_model,
+                    "Model entry must be a rate object or a 5-element rate list.",
+                    "模型条目必须是费率对象或 5 元素费率列表。",
+                )
+
+            _lint_model_rates(issues, safe_model, parsed_rates)
+
+        _lint_check_collisions(issues, valid_keys)
+    except Exception:
+        _lint_add_issue(
+            issues,
+            "error",
+            "invalid_payload",
+            None,
+            "Payload could not be validated safely.",
+            "无法安全校验该配置。",
+        )
+
+    return _finalize_lint_result(issues)
+
+
+def _finalize_lint_result(issues: list[dict[str, Any]]) -> dict[str, Any]:
+    issues.sort(
+        key=lambda item: (
+            0 if item["severity"] == "error" else 1,
+            item["code"],
+            item["model"] or "",
+            item["en"],
+        )
+    )
+    error_count = sum(1 for item in issues if item["severity"] == "error")
+    warning_count = len(issues) - error_count
+    return {
+        "ok": error_count == 0,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "issues": issues,
+    }
