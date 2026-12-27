@@ -2933,4 +2933,66 @@ class OfficialQuotaHeadroomAndMarkdownTests(unittest.TestCase):
                 i += 1
             self.assertEqual(7, unescaped_pipes, msg=f"bad column count in: {line!r}")
 
+    def test_r156_unc_c1_space_paths_and_uppercase_file_uri_redaction(self):
+        hostile_rows = [
+            {
+                "window": "//server/share/secret.txt",
+                "utilization": 20.0,
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            {
+                "window": "\\\\server\\share\\secret.txt",
+                "utilization": 25.0,
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            {
+                "window": "//Users/alice/secret.txt",
+                "utilization": 30.0,
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            {
+                "window": "\x9d0;C1_OSC_LEAK\x9c\x90C1_DCS_LEAK\x9c\x9fC1_APC_LEAK\x9c\x9eC1_PM_LEAK\x9c\x1b(Bsafe_win",
+                "utilization": 35.0,
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+            {
+                "window": "C:\\Program Files\\Secret\\a.txt /Users/alice/My Documents/key.pem FILE://localhost/tmp/secret.json",
+                "utilization": 40.0,
+                "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                "window_seconds": 5 * 3600,
+            },
+        ]
+        md = quota_official.render_official_quota_markdown(hostile_rows, lang="en", now=NOW)
+        for canary in (
+            "server",
+            "share",
+            "secret",
+            "alice",
+            "C1_OSC_LEAK",
+            "C1_DCS_LEAK",
+            "C1_APC_LEAK",
+            "C1_PM_LEAK",
+            "(B",
+            "Program",
+            "Files",
+            "Secret",
+            "Documents",
+            "key.pem",
+            "FIL",
+            "localhost",
+            "\x9d",
+            "\x90",
+            "\x9f",
+            "\x9e",
+            "\x9c",
+            "\x1b",
+        ):
+            self.assertNotIn(canary, md, msg=f"canary {canary!r} leaked in:\n{md}")
+        self.assertIn("safe_win", md)
+
+
 

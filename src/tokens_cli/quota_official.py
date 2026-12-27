@@ -34,18 +34,24 @@ _MD_ANSI_RE = re.compile(
     r"\[[0-?]*[ -/]*[@-~]"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
     r"|[@-Z\\-_]"
     r")"
     r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
 )
 _MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
 _MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MD_PATH_RE = re.compile(
-    r"(?:"
-    r"file://[^\s|]+"
-    r"|[A-Za-z]:[\\/][^\s|]+"
+    r"(?i)(?:"
+    r"\bfile:[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*"
+    r"|\\\\[^\\/\s|]+\\[^\\/\s|]+(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
+    r"|//[^\\/\s|]+/[^\\/\s|]+(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
     r"|(?<![\w/])~[\\/][^\s|]+"
-    r"|(?<![\w/])/(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*)?"
+    r"|/{1,2}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
+    r"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
     r"|(?<![\w/])/(?:[A-Za-z._-][^/\s|]*/)+[^\s|]*"
     r")"
 )
