@@ -2535,6 +2535,7 @@ class WatchOnelineTicksTests(unittest.TestCase):
             self.assertEqual(en_ph, zh_ph, key)
         for key in (
             "err_max_ticks", "err_max_ticks_once", "err_oneline_conflict",
+            "err_compact_conflict",
             "oneline_prefix", "oneline_unavailable", "oneline_tokens",
             "oneline_rate", "oneline_cap", "oneline_alert",
         ):
@@ -2626,6 +2627,267 @@ class WatchOnelineTicksTests(unittest.TestCase):
         dec_med = watch_cli._median([Decimal("1.1"), Decimal("2.2"), Decimal("5.0"), Decimal("0.1")])
         self.assertEqual(dec_med, Decimal("1.65"))
         self.assertIsInstance(dec_med, Decimal)
+
+
+class WatchCompactQuietHudTests(unittest.TestCase):
+    """Tests for compact 3-4 line HUD and ``--quiet`` alert-only mode."""
+
+    def test_compact_hud_3_to_4_lines_en_zh_and_width_48(self) -> None:
+        with mock.patch.dict(os.environ, {"COLUMNS": "48"}, clear=False):
+            for lang in ("en", "zh"):
+                with self.subTest(lang=lang, alert=False):
+                    code, out, err = _invoke_watch_non_tty(
+                        ["--demo", "--once", "--compact", "--lang", lang]
+                    )
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    lines = out.splitlines()
+                    self.assertEqual(len(lines), 3, out)
+                    self.assertIn("$1.62", lines[0])
+                    self.assertIn("[OK]", lines[0])
+                    self.assertIn("tok", lines[1])
+                    self.assertIn("%", lines[1])
+                    for line in lines:
+                        self.assertLessEqual(watch_cli._display_width(line), 56)
+                    if lang == "en":
+                        out.encode("ascii")
+                        out.encode("cp1252")
+                        self.assertIn("cache ", lines[1])
+                        self.assertIn("Pk 09:00", lines[2])
+                    else:
+                        self.assertIn("缓存 ", lines[1])
+                        self.assertIn("峰 09:00", lines[2])
+
+                with self.subTest(lang=lang, alert=True):
+                    code, out, err = _invoke_watch_non_tty(
+                        [
+                            "--demo", "--once", "--compact",
+                            "--alert-usd", "1.00", "--lang", lang,
+                        ]
+                    )
+                    self.assertEqual(code, 0, err)
+                    lines = out.splitlines()
+                    self.assertEqual(len(lines), 4, out)
+                    if lang == "en":
+                        out.encode("ascii")
+                        out.encode("cp1252")
+                        self.assertIn("ALERT $1.62>=$1.00", lines[3])
+                    else:
+                        self.assertIn("告警 $1.62>=$1.00", lines[3])
+
+        # Explicit 48-col rendering keeps every line <= 48 display columns
+        hourly = [0] * 6 + [20_000, 20_000, 20_000, 64_000] + [0] * 14
+        snap = _make_snapshot(
+            day="2026-12-26",
+            generated_at="2026-12-26T10:00:00+00:00",
+            tokens=124_000,
+            cost_usd=1.82,
+            cache_hit_rate=0.842,
+            hourly_tokens=hourly,
+            budget={"monthly_usd": 100.0, "month_spent_usd": 42.5, "month_percent": 42.5, "status": "ok"},
+        )
+        for lang in ("en", "zh"):
+            frame = watch_cli.render_frame(
+                snap, None, width=48, lang=lang, alert_usd=Decimal("1.50"), compact=True
+            )
+            lines = frame.splitlines()
+            self.assertEqual(len(lines), 4, frame)
+            for line in lines:
+                self.assertLessEqual(watch_cli._display_width(line), 48, line)
+            if lang == "en":
+                frame.encode("ascii")
+                frame.encode("cp1252")
+                self.assertIn("SPIKE 3.2x", lines[2])
+            else:
+                self.assertIn("突增 3.2x", lines[2])
+
+    def test_compact_unavailable_is_concise_and_narrow(self) -> None:
+        with _patch_fetch_line(mock.Mock(return_value=(None, "offline"))):
+            code_en, out_en, _ = _invoke_watch_non_tty(["--compact", "--once", "--lang", "en"])
+            code_zh, out_zh, _ = _invoke_watch_non_tty(["--compact", "--once", "--lang", "zh"])
+        self.assertEqual(code_en, 1)
+        self.assertEqual(code_zh, 1)
+        self.assertEqual(len(out_en.splitlines()), 2)
+        self.assertEqual(len(out_zh.splitlines()), 2)
+        out_en.encode("ascii")
+        out_en.encode("cp1252")
+        self.assertIn("tokens serve", out_en)
+        self.assertIn("tokens serve", out_zh)
+
+    def test_compact_conflicts_with_json_and_oneline_exit_two(self) -> None:
+        for lang, needle in (("en", "error:"), ("zh", "错误：")):
+            for argv in (
+                ["--demo", "--compact", "--json", "--lang", lang],
+                ["--demo", "--compact", "--oneline", "--lang", lang],
+            ):
+                with self.subTest(lang=lang, argv=argv):
+                    code, out, err = _invoke_watch_non_tty(argv)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertEqual(err.count("\n"), 1, err)
+                    self.assertTrue(err.startswith(needle), err)
+                    self.assertIn("--compact", err)
+
+    def test_quiet_once_mode_all_triggers_and_silence(self) -> None:
+        # Calm demo snapshot stays completely silent on stdout
+        code, out, err = _invoke_watch_non_tty(["--demo", "--once", "--quiet"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
+
+        # Unavailable snapshot stays silent on stdout with exit 1
+        with _patch_fetch_line(mock.Mock(return_value=(None, "unavailable"))):
+            code_u, out_u, _ = _invoke_watch_non_tty(["--once", "--quiet"])
+        self.assertEqual(code_u, 1)
+        self.assertEqual(out_u, "")
+
+        # Each alert trigger emits output
+        cases = [
+            ("usd_alert", _make_snapshot(cost_usd=2.50), ["--alert-usd", "2.00"]),
+            ("tok_alert", _make_snapshot(tokens=250_000), ["--alert-tokens", "200k"]),
+            (
+                "budget_warn",
+                _make_snapshot(
+                    cost_usd=8.50,
+                    budget={"daily_usd": 10.0, "today_spent_usd": 8.50, "daily_percent": 85.0},
+                ),
+                [],
+            ),
+            (
+                "budget_over",
+                _make_snapshot(
+                    cost_usd=12.0,
+                    budget={"daily_usd": 10.0, "today_spent_usd": 12.0, "daily_percent": 120.0},
+                ),
+                [],
+            ),
+            ("spike", _spike_snapshot(), []),
+        ]
+        for label, snap, extra in cases:
+            with self.subTest(trigger=label):
+                with _patch_fetch_line(mock.Mock(return_value=(snap, None))), \
+                        mock.patch.object(budget_cli, "load_budget", return_value=None):
+                    c, o, e = _invoke_watch_non_tty(["--once", "--quiet", *extra])
+                self.assertEqual(c, 0, e)
+                self.assertTrue(o.strip(), f"expected output for {label}")
+
+    def test_quiet_with_json_compact_oneline_and_no_budget(self) -> None:
+        # --quiet --json: calm -> empty stdout; triggered -> valid JSON
+        code_q, out_q, err_q = _invoke_watch_non_tty(["--demo", "--once", "--quiet", "--json"])
+        self.assertEqual(code_q, 0, err_q)
+        self.assertEqual(out_q, "")
+
+        code_a, out_a, err_a = _invoke_watch_non_tty(
+            ["--demo", "--once", "--quiet", "--json", "--alert-usd", "1.00"]
+        )
+        self.assertEqual(code_a, 0, err_a)
+        self.assertTrue(json.loads(out_a)["alert_triggered"])
+
+        # --quiet --compact
+        code_cq, out_cq, _ = _invoke_watch_non_tty(["--demo", "--once", "--quiet", "--compact"])
+        self.assertEqual(code_cq, 0)
+        self.assertEqual(out_cq, "")
+
+        code_ca, out_ca, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--quiet", "--compact", "--alert-tokens", "100k"]
+        )
+        self.assertEqual(code_ca, 0)
+        self.assertEqual(len(out_ca.splitlines()), 4)
+        self.assertIn("ALERT 128,400>=100,000", out_ca)
+
+        # --quiet --oneline
+        code_oq, out_oq, _ = _invoke_watch_non_tty(["--demo", "--once", "--quiet", "--oneline"])
+        self.assertEqual(code_oq, 0)
+        self.assertEqual(out_oq, "")
+
+        code_oa, out_oa, _ = _invoke_watch_non_tty(
+            ["--demo", "--once", "--quiet", "--oneline", "--alert-usd", "1.00"]
+        )
+        self.assertEqual(code_oa, 0)
+        self.assertEqual(out_oa.count("\n"), 1)
+        self.assertIn("ALERT", out_oa)
+
+        # --no-budget prevents budget warn/over from waking --quiet
+        over_snap = _make_snapshot(
+            cost_usd=12.0,
+            budget={"daily_usd": 10.0, "today_spent_usd": 12.0, "daily_percent": 120.0},
+        )
+        with _patch_fetch_line(mock.Mock(return_value=(over_snap, None))):
+            code_nb, out_nb, _ = _invoke_watch_non_tty(["--once", "--quiet", "--no-budget"])
+        self.assertEqual(code_nb, 0)
+        self.assertEqual(out_nb, "")
+
+    def test_quiet_max_ticks_filters_calm_and_exports_every_tick(self) -> None:
+        snaps = [
+            (_make_snapshot(tokens=10_000, cost_usd=0.50), None),
+            (_make_snapshot(tokens=20_000, cost_usd=2.50), None),
+            (_spike_snapshot(tokens=300_000, cost_usd=0.80), None),
+            (_make_snapshot(tokens=310_000, cost_usd=0.90), None),
+        ]
+        poll_iter = iter(snaps)
+        exported_tokens: List[int] = []
+        real_export = watch_cli._export_snapshot_file
+
+        def spy_export(path, payload, *, lang="en"):
+            exported_tokens.append(payload["tokens"])
+            return real_export(path, payload, lang=lang)
+
+        with tempfile.TemporaryDirectory(prefix="watch-quiet-") as tmp:
+            out_path = os.path.join(tmp, "quiet.json")
+            with _patch_fetch_line(lambda port=None: next(poll_iter)), \
+                    mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                    mock.patch.object(watch_cli, "_export_snapshot_file", side_effect=spy_export), \
+                    mock.patch.object(watch_cli.time, "sleep") as sleeper:
+                code, out, err = _invoke_watch_non_tty(
+                    [
+                        "--quiet", "--oneline", "--max-ticks", "4",
+                        "--interval", "1", "--alert-usd", "2.00",
+                        "--export-snapshot", out_path,
+                    ]
+                )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(sleeper.call_count, 3)
+            self.assertEqual(exported_tokens, [10_000, 20_000, 300_000, 310_000])
+            lines = out.splitlines()
+            self.assertEqual(len(lines), 2, out)
+            self.assertIn("ALERT", lines[0])
+            self.assertIn("SPIKE", lines[1])
+            with open(out_path, "r", encoding="utf-8") as handle:
+                self.assertEqual(json.loads(handle.read())["tokens"], 310_000)
+
+    def test_quiet_help_and_live_tty_silence(self) -> None:
+        code, out, err = _invoke_watch_non_tty(["--compact", "--json", "--help"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--compact", out)
+        self.assertIn("--quiet", out)
+
+        snaps = [
+            (_make_snapshot(cost_usd=0.50), True),
+            (_make_snapshot(cost_usd=2.50), True),
+            (_make_snapshot(cost_usd=0.60), True),
+        ]
+        poll_iter = iter(snaps)
+        quit_answers = iter([False, False, True])
+        stdout_buf = _NonTtyStringIO()
+        with mock.patch.object(sys, "stdout", stdout_buf), \
+                mock.patch.object(sys, "stdin", _NonTtyStringIO()), \
+                mock.patch.object(watch_cli, "_poll_snapshot", side_effect=lambda *a, **k: next(poll_iter)), \
+                mock.patch.object(watch_cli, "_load_readonly_budget_config", return_value=None), \
+                mock.patch.object(watch_cli, "_wait_or_quit_posix", side_effect=lambda *a, **k: next(quit_answers)), \
+                mock.patch.object(watch_cli, "_wait_or_quit_windows", side_effect=lambda *a, **k: next(quit_answers)):
+            tty_code = watch_cli._run_live_tty(
+                port=8765,
+                interval=1.0,
+                lang="en",
+                demo=False,
+                alert_usd=Decimal("2.00"),
+                compact=True,
+                quiet=True,
+            )
+        self.assertEqual(tty_code, 0)
+        rendered = stdout_buf.getvalue()
+        self.assertEqual(rendered.count(watch_cli._SCREEN_HOME_CLEAR), 1)
+        self.assertIn("ALERT $2.50>=$2.00", rendered)
 
 
 if __name__ == "__main__":
