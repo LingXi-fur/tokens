@@ -101,17 +101,25 @@ _KV_SECRET_RE = re.compile(
 )
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _OSC_SEQ_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_DCS_APC_PM_RE = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)")
 _CSI_SEQ_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 _SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 _LINE_BREAKS_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
+_FILE_URI_RE = re.compile(r"(?i)\bfile:[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*")
 _UNC_PATH_RE = re.compile(r"\\\\[^\\/\s'\"<>|;,)\]}]+\\[^\\/\s'\"<>|;,)\]}]+(?:\\[^\s'\"<>|;,)\]}]*)*")
-_WIN_ABS_PATH_RE = re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]}]*")
+_UNC_FWD_PATH_RE = re.compile(r"//[^\\/\s'\"<>|;,)\]}]+/[^\\/\s'\"<>|;,)\]}]+(?:/[^\s'\"<>|;,)\]}]*)*")
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*"
+)
+_WIN_ROOT_BS_RE = re.compile(
+    r"(?i)\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]}]*|\b)"
+)
 _POSIX_ROOT_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
-    r"(?:/[^\s'\"<>|;,)\]}]*|\b)"
+    r"(?i)(?:[^\s/:'\"<>|;,(\[{]*)?/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
+    r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*|\b)"
 )
 _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*")
-_POSIX_MULTI_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/\-])/(?:[^\s/'\"<>|;,)\]}]+/)+[^\s'\"<>|;,)\]}]*")
+_POSIX_MULTI_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.\-])/(?:[^\s/'\"<>|;,)\]}]+/)+[^\s'\"<>|;,)\]}]*")
 _VALUE_FLAGS_BEFORE_SERVICE = frozenset({
     "--since", "--until", "--days", "--weeks", "--months", "--source",
     "--output", "--timezone", "--lang", "--interval", "--port", "--format",
@@ -145,8 +153,8 @@ def run_service_command(cmd, *, check=False):
 
     Tests patch this function so no real service manager is ever invoked.
     """
-    import subprocess
-    return subprocess.run(
+    subprocess_mod = _get_lazy("subprocess")
+    return subprocess_mod.run(
         list(cmd),
         capture_output=True,
         text=True,
@@ -537,9 +545,9 @@ def _detect_auto_start(path, platform, *, file_exists, managed):
     if platform not in ("macos", "linux") or not (file_exists and managed):
         return False
     if platform == "macos" and path is not None:
-        import plistlib
+        plistlib_mod = _get_lazy("plistlib")
         try:
-            data = plistlib.loads(Path(path).read_bytes())
+            data = plistlib_mod.loads(Path(path).read_bytes())
         except Exception:
             return True
         if isinstance(data, dict) and "RunAtLoad" in data:
@@ -695,8 +703,8 @@ def render_macos_plist(*, label=DEFAULT_MACOS_LABEL, serve_args=(), env=None,
     }
     if env:
         payload["EnvironmentVariables"] = {k: env[k] for k in sorted(env)}
-    import plistlib
-    xml_text = plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
+    plistlib_mod = _get_lazy("plistlib")
+    xml_text = plistlib_mod.dumps(payload, fmt=plistlib_mod.FMT_XML, sort_keys=True).decode("utf-8")
     anchor = '<plist version="1.0">'
     if anchor in xml_text:
         xml_text = xml_text.replace(anchor, f"{PLIST_MARKER_LINE}\n{anchor}", 1)
@@ -762,8 +770,8 @@ def render_windows_instructions(*, serve_args=(), env=None, python_executable=No
         serve_args=serve_args,
         python_executable=python_executable,
     )
-    import subprocess
-    quoted_cmd = subprocess.list2cmdline(argv)
+    subprocess_mod = _get_lazy("subprocess")
+    quoted_cmd = subprocess_mod.list2cmdline(argv)
     task_name = "TokensServe"
     env_lines = []
     if env:
@@ -876,10 +884,10 @@ def _backup_path_for(target_path, stamp=None):
 
 
 def _write_text_atomic(path, content):
-    import tempfile
+    tempfile_mod = _get_lazy("tempfile")
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    fd, tmp_name = tempfile_mod.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
@@ -907,9 +915,9 @@ def _infer_port_from_file(path, platform):
         return None
     tokens = []
     if platform == "macos":
-        import plistlib
+        plistlib_mod = _get_lazy("plistlib")
         try:
-            data = plistlib.loads(raw)
+            data = plistlib_mod.loads(raw)
         except Exception:
             return None
         prog_args = data.get("ProgramArguments")
@@ -1029,9 +1037,9 @@ def _parse_macos_plist_bytes(raw_bytes):
 
     Returns ``(valid, parsed_dict_or_none)``.
     """
-    import plistlib
+    plistlib_mod = _get_lazy("plistlib")
     try:
-        data = plistlib.loads(raw_bytes)
+        data = plistlib_mod.loads(raw_bytes)
     except Exception:
         return False, None
     if not isinstance(data, dict):
@@ -1378,9 +1386,9 @@ def _format_byte_size(num_bytes):
     val = _to_finite_float(num_bytes)
     if val is None or val < 0.0:
         return None
-    if val < _BYTES_PER_KIB:
+    if round(val) < _BYTES_PER_KIB:
         return f"{int(round(val))} B"
-    if val < _BYTES_PER_MIB:
+    if round(val / _BYTES_PER_KIB, 1) < 1024.0:
         return f"{val / _BYTES_PER_KIB:.1f} KiB"
     return f"{val / _BYTES_PER_MIB:.1f} MiB"
 
@@ -1411,6 +1419,7 @@ def estimate_log_footprint(log_bytes, *, daily_growth_bytes=None, warn_mb=DEFAUL
     valid_bytes = None
     human = None
     if size_float is not None and size_float >= 0.0:
+        size_float = 0.0 if size_float == 0.0 else size_float
         valid_bytes = int(log_bytes) if isinstance(log_bytes, int) else size_float
         human = _format_byte_size(size_float)
 
@@ -1455,6 +1464,7 @@ def estimate_log_footprint(log_bytes, *, daily_growth_bytes=None, warn_mb=DEFAUL
 
 def _strip_controls_and_escapes(text):
     cleaned = _OSC_SEQ_RE.sub("", text)
+    cleaned = _DCS_APC_PM_RE.sub("", cleaned)
     cleaned = _CSI_SEQ_RE.sub("", cleaned)
     cleaned = _SINGLE_ESC_RE.sub("", cleaned)
     cleaned = _LINE_BREAKS_RE.sub(" ", cleaned)
@@ -1469,8 +1479,11 @@ def _sanitize_markdown_cell(value, *, max_len=_MAX_HEALTH_CELL_CHARS):
     if value is None:
         return ""
     cleaned = _strip_controls_and_escapes(str(value))
+    cleaned = _FILE_URI_RE.sub("<path>", cleaned)
     cleaned = _UNC_PATH_RE.sub("<path>", cleaned)
+    cleaned = _UNC_FWD_PATH_RE.sub("<path>", cleaned)
     cleaned = _WIN_ABS_PATH_RE.sub("<path>", cleaned)
+    cleaned = _WIN_ROOT_BS_RE.sub("<path>", cleaned)
     cleaned = _POSIX_ROOT_PATH_RE.sub("<path>", cleaned)
     cleaned = _TILDE_PATH_RE.sub("<path>", cleaned)
     cleaned = _POSIX_MULTI_PATH_RE.sub("<path>", cleaned)
@@ -1642,10 +1655,10 @@ def render_service_health_markdown(drift_report, *, lang="en") -> str:
 
     if installed is False or exists is False:
         cmd_text = "`tokens service print`" if plat_norm == "windows" else "`tokens service install`"
-    elif managed_file_valid is False:
-        cmd_text = "`tokens service print` / `tokens service install`"
     elif exists is True and managed is False:
         cmd_text = "`tokens service status`"
+    elif managed_file_valid is False:
+        cmd_text = "`tokens service print` / `tokens service install`"
     elif drifted_items or in_sync is False:
         cmd_text = "`tokens service install`"
     else:
@@ -1759,9 +1772,9 @@ def install_service(*, label=None, serve_args=(), env=None, force=False,
                     f"Refusing to overwrite. Pass --force to back up and replace it, or choose another --label.\n"
                 )
             return 1
-        import shutil
+        shutil_mod = _get_lazy("shutil")
         backup_path = _backup_path_for(target, stamp=stamp)
-        shutil.copy2(target, backup_path)
+        shutil_mod.copy2(target, backup_path)
 
     if plat == "macos":
         content = render_macos_plist(

@@ -1034,6 +1034,67 @@ class RenderServiceHealthMarkdownTests(unittest.TestCase):
                     md = service.render_service_health_markdown(payload, lang=lang)
                     self._assert_valid_table(md)
 
+    def test_r155_unmanaged_corrupt_path_redaction_dcs_and_lazy_mocks(self):
+        import math
+        from unittest import mock
+        from tokens_cli import service
+
+        # P1-1: Unmanaged file that is also invalid/corrupt must suggest status, never install.
+        unmanaged_bad = {
+            "platform": "macos",
+            "exists": True,
+            "managed": False,
+            "managed_file_valid": False,
+            "in_sync": False,
+            "drifted_fields": ["exec"],
+            "log_bytes": 128,
+        }
+        md_unmanaged = service.render_service_health_markdown(unmanaged_bad, lang="en")
+        self._assert_valid_table(md_unmanaged)
+        self.assertIn("`tokens service status`", md_unmanaged)
+        self.assertNotIn("`tokens service install`", md_unmanaged)
+
+        # P1-2 & P2-2: Mixed-case/URI/UNC/space paths and DCS/APC/PM sequences must be redacted.
+        hostile_paths = [
+            "file:///users/alice/secret.plist",
+            "file:/users/alice/secret.plist",
+            "foo:/HOME/bob/cfg",
+            "dir:/TMP/alice_secret",
+            "//server/share/eve/secret.log",
+            "\\Users\\alice\\secret",
+            "prefix/Users/alice/a.plist",
+            "/Users/Alice Smith/secret.plist",
+            "\x1bP;DCS_LEAK\x1b\\after",
+            "\x1b_APC_LEAK\x1b\\ok",
+            "\x1b^PM_LEAK\x1b\\done",
+        ]
+        md_paths = service.render_service_health_markdown(
+            {
+                "platform": "macos",
+                "exists": True,
+                "managed": True,
+                "managed_file_valid": True,
+                "in_sync": False,
+                "drifted_fields": hostile_paths,
+            },
+            lang="en",
+        )
+        self._assert_valid_table(md_paths)
+        for canary in ("alice", "bob", "eve", "Alice", "Smith", "secret", "DCS_LEAK", "APC_LEAK", "PM_LEAK"):
+            self.assertNotIn(canary, md_paths)
+
+        # P2-1: Lazy helpers must honor mock.patch on service.<mod>.
+        with mock.patch.dict(service.__dict__, {"subprocess": None}):
+            with self.assertRaises(AttributeError):
+                service.run_service_command(["true"])
+
+        # P3: -0.0 normalized and rounding boundaries stay clean.
+        neg_zero = service.estimate_log_footprint(-0.0)
+        self.assertEqual(neg_zero["bytes"], 0.0)
+        self.assertEqual(math.copysign(1.0, neg_zero["bytes"]), 1.0)
+        self.assertEqual(service.estimate_log_footprint(1023.6)["human"], "1.0 KiB")
+        self.assertEqual(service.estimate_log_footprint(1024 * 1024 - 1)["human"], "1.0 MiB")
+
 
 if __name__ == "__main__":
     unittest.main()
