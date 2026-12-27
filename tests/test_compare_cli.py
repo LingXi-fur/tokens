@@ -3567,6 +3567,96 @@ class CompareCacheWhatIfTests(unittest.TestCase):
             )
             en_text[key].encode("ascii")
 
+    def test_r157_cache_hit_honest_pricing_in_route_optimize_plan_roi(self):
+        # Source model with input+output rates but NO cache_read rate must NEVER be silently
+        # treated as $0 for simulated cache_read tokens in --route, --optimize, or --plan-roi.
+        rates_no_cr = {
+            "no-cache-model": [Decimal("10.0"), Decimal("20.0"), None, None, None],
+            "cheap-full-model": [Decimal("0.5"), Decimal("1.5"), Decimal("0.05"), Decimal("0.6"), Decimal("1.5")],
+        }
+        recs = [
+            _make_record(
+                ts=f"{self.today.isoformat()}T12:00:00Z",
+                model="no-cache-model",
+                source="claude",
+                inp=1_000_000,
+                out=100_000,
+                cache_read=0,
+            ),
+        ]
+        # Under --cache-hit 80, sim_cache_read = 800_000 > 0, rate is None -> must be counted unpriced!
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=rates_no_cr), \
+                mock.patch("tokens_cli.outcomes._builtin_reference_rates", return_value=rates_no_cr), \
+                mock.patch("tokens_cli.pricing_catalog.builtin_reference_entries", return_value={}), \
+                mock.patch("tokens_cli.pricing_catalog.load_catalog", return_value={}), \
+                mock.patch("tokens_cli.pricing_overrides.to_decimal_rates", return_value={}):
+            route_rep = compare_cli.build_compare(
+                recs,
+                route="cheap-full-model",
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(route_rep["routing"]["unpriced_calls"], 1)
+            self.assertEqual(route_rep["routing"]["total_priced_calls"], 0)
+            self.assertEqual(route_rep["routing"]["baseline_cost_usd"], 0.0)
+
+            opt_rep = compare_cli.build_compare(
+                recs,
+                optimize=True,
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(opt_rep["optimization"]["unpriced_calls"], 1)
+            self.assertEqual(opt_rep["optimization"]["total_priced_calls"], 0)
+
+            roi_rep = compare_cli.build_compare(
+                recs,
+                plan_roi=True,
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(roi_rep["plan_roi"]["unpriced_calls"], 1)
+            self.assertTrue(roi_rep["plans"])
+            for row in roi_rep["plans"]:
+                self.assertEqual(row["priced_calls"], 0)
+                self.assertEqual(row["unpriced_calls"], 1)
+                self.assertEqual(row["verdict"], "unpriced")
+                self.assertIsNone(row["api_spend_usd"])
+
+        # Also verify missing input rate under --cache-hit 0 is marked unpriced (not $0).
+        rates_no_inp = {
+            "cache-only-model": [None, Decimal("10.0"), Decimal("1.0"), None, None],
+        }
+        recs_cr = [
+            _make_record(
+                ts=f"{self.today.isoformat()}T12:00:00Z",
+                model="cache-only-model",
+                source="claude",
+                inp=0,
+                out=100_000,
+                cache_read=1_000_000,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=rates_no_inp), \
+                mock.patch("tokens_cli.outcomes._builtin_reference_rates", return_value=rates_no_inp), \
+                mock.patch("tokens_cli.pricing_catalog.builtin_reference_entries", return_value={}), \
+                mock.patch("tokens_cli.pricing_catalog.load_catalog", return_value={}), \
+                mock.patch("tokens_cli.pricing_overrides.to_decimal_rates", return_value={}):
+            roi_zero = compare_cli.build_compare(
+                recs_cr,
+                plan_roi=True,
+                cache_hit=0,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(roi_zero["plan_roi"]["unpriced_calls"], 1)
+            for row in roi_zero["plans"]:
+                self.assertEqual(row["priced_calls"], 0)
+                self.assertEqual(row["verdict"], "unpriced")
+
 
 if __name__ == "__main__":
     unittest.main()

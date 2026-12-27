@@ -915,6 +915,14 @@ def _apply_cache_hit(parts: Sequence[int], pct: Decimal) -> List[int]:
     return [sim_inp, out, sim_cr, cw, rs]
 
 
+def _has_missing_rate_for_parts(
+    parts: Sequence[int],
+    rates: Sequence[Optional[Decimal]],
+) -> bool:
+    """Return True if any non-zero token bucket lacks a vendor rate."""
+    return any(part > 0 and rate is None for part, rate in zip(parts, rates))
+
+
 def _prompt_cache_hit_pct(inp: int, cache_read: int) -> Optional[float]:
     prompt_total = inp + cache_read
     if prompt_total <= 0:
@@ -1666,7 +1674,17 @@ def _build_route_report(
             sim_cr_acc += replay_sim[2]
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
             actual_call_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
@@ -1674,14 +1692,12 @@ def _build_route_report(
             ) / _MILLION
             actual_cost_dec += actual_call_cost
             if cache_hit is not None:
-                eff_parts = _apply_cache_hit(priced_parts, cache_hit)
                 orig_cost = sum(
                     (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
                      if rate is not None and part),
                     Decimal(0),
                 ) / _MILLION
             else:
-                eff_parts = list(priced_parts)
                 orig_cost = actual_call_cost
             actual_priced_tokens += rec_total
             baseline_cost_dec += orig_cost
@@ -2001,7 +2017,17 @@ def _build_optimize_report(
             sim_cr_acc += replay_sim[2]
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
             actual_call_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
@@ -2009,14 +2035,12 @@ def _build_optimize_report(
             ) / _MILLION
             actual_cost_dec += actual_call_cost
             if cache_hit is not None:
-                eff_parts = _apply_cache_hit(priced_parts, cache_hit)
                 orig_cost = sum(
                     (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
                      if rate is not None and part),
                     Decimal(0),
                 ) / _MILLION
             else:
-                eff_parts = list(priced_parts)
                 orig_cost = actual_call_cost
             actual_priced_tokens += rec_total
             baseline_cost_dec += orig_cost
@@ -2288,14 +2312,23 @@ def _build_plan_roi_report(
         bucket["calls"] += 1
 
         priced_parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
-        if priced_parts is not None and resolved_rates is not None:
+        eff_parts = (
+            _apply_cache_hit(priced_parts, cache_hit)
+            if (priced_parts is not None and cache_hit is not None)
+            else (list(priced_parts) if priced_parts is not None else None)
+        )
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and eff_parts is not None
+            and not _has_missing_rate_for_parts(eff_parts, resolved_rates)
+        ):
             rec_cost = sum(
                 (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
                  if rate is not None and part),
                 Decimal(0),
             ) / _MILLION
             if cache_hit is not None:
-                eff_parts = _apply_cache_hit(priced_parts, cache_hit)
                 eff_cost = sum(
                     (Decimal(part) * rate for part, rate in zip(eff_parts, resolved_rates)
                      if rate is not None and part),
