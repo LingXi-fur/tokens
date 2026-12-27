@@ -2997,4 +2997,326 @@ class OfficialQuotaHeadroomAndMarkdownTests(unittest.TestCase):
         self.assertIn("safe_win", md)
 
 
+def _count_unescaped_pipes(line):
+    count = 0
+    i = 0
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == "|":
+            count += 1
+        i += 1
+    return count
+
+
+class QuotaFleetMarkdownTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_format_reset_countdown_granularities_and_boundaries(self):
+        cases = [
+            (0, "now", "已到期"),
+            (0.0, "now", "已到期"),
+            (0.5, "<1m", "<1分"),
+            (30, "<1m", "<1分"),
+            (59.9, "<1m", "<1分"),
+            (60, "1m", "1分"),
+            (2520, "42m", "42分"),
+            (3599, "59m", "59分"),
+            (3600, "1h", "1小时"),
+            (3660, "1h 1m", "1小时 1分"),
+            (11700, "3h 15m", "3小时 15分"),
+            (86399, "23h 59m", "23小时 59分"),
+            (86400, "1d", "1天"),
+            (90000, "1d 1h", "1天 1小时"),
+            (187200, "2d 4h", "2天 4小时"),
+        ]
+        for secs, exp_en, exp_zh in cases:
+            en = quota.format_reset_countdown(secs, lang="en")
+            zh = quota.format_reset_countdown(secs, lang="zh")
+            self.assertEqual(exp_en, en, msg=f"seconds={secs}")
+            self.assertEqual(exp_zh, zh, msg=f"seconds={secs}")
+            en.encode("cp1252")
+
+        for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), -5, -0.01, "60"):
+            en = quota.format_reset_countdown(bad, lang="en")
+            zh = quota.format_reset_countdown(bad, lang="zh")
+            self.assertEqual("\u2014", en, msg=f"bad={bad!r}")
+            self.assertEqual("\u2014", zh, msg=f"bad={bad!r}")
+            en.encode("cp1252")
+
+        self.assertEqual("1h 1m", quota.format_reset_countdown(3660, lang=None))
+        self.assertEqual("1小时 1分", quota.format_reset_countdown(3660, lang="zh-CN"))
+
+    def test_render_quota_fleet_markdown_from_summarize_quota_fleet_en_zh(self):
+        # Empty fleet
+        empty_summary = quota.summarize_quota_fleet([], now=NOW)
+        en_empty = quota.render_quota_fleet_markdown(empty_summary, lang="en")
+        zh_empty = quota.render_quota_fleet_markdown(empty_summary, lang="zh")
+        self.assertIn("### Quota Fleet Summary", en_empty)
+        self.assertIn("**Status:** no data", en_empty)
+        self.assertIn("**Active tools:** 0", en_empty)
+        self.assertIn("No active quota signals found.", en_empty)
+        en_empty.encode("cp1252")
+        self.assertIn("### 配额舰队总览", zh_empty)
+        self.assertIn("**状态：** 无数据", zh_empty)
+        self.assertIn("暂无活跃的配额信号。", zh_empty)
+
+        # Multi-tool summary directly from summarize_quota_fleet()
+        entries = [
+            {
+                "source": "codex",
+                "window": "5h",
+                "signal": "official",
+                "status": "current",
+                "used_percent": 85.0,
+                "resets_at": (NOW + timedelta(seconds=3660)).isoformat(),
+            },
+            {
+                "source": "claude",
+                "window": "5h",
+                "signal": "estimate",
+                "status": "current",
+                "used_percent": 32.0,
+                "resets_at": (NOW + timedelta(hours=3)).isoformat(),
+            },
+        ]
+        summary = quota.summarize_quota_fleet(entries, now=NOW)
+        md_en = quota.render_quota_fleet_markdown(summary, lang="en")
+        md_zh = quota.render_quota_fleet_markdown(summary, lang="zh")
+        md_en.encode("cp1252")
+        self.assertIn("**Status:** tight", md_en)
+        self.assertIn("**Active tools:** 2 (1 healthy, 1 tight)", md_en)
+        self.assertIn("Codex (5h) in 1h 1m", md_en)
+        self.assertIn("| Tool | Source Type | Peak Used | Status | Next Reset |", md_en)
+        self.assertIn("| Claude Code |", md_en)
+        self.assertIn("| Codex |", md_en)
+        # Bare summary carries no signal field, so it must never fabricate "official".
+        self.assertNotIn("| official |", md_en)
+        self.assertIn("**状态：** 偏紧", md_zh)
+        self.assertIn("Codex（5h）约 1小时 1分后", md_zh)
+        self.assertIn("| 工具 | 数据来源 | 峰值占用 | 状态 | 下次重置 |", md_zh)
+        for md in (md_en, md_zh):
+            row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+            self.assertGreaterEqual(len(row_lines), 3)
+            for line in row_lines:
+                self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+    def test_render_quota_fleet_markdown_from_summarize_sources_mixed_signals_and_missing(self):
+        scan = {
+            "claude_events": [
+                {
+                    "at": (NOW - timedelta(hours=10)).timestamp(),
+                    "type": "five_hour",
+                    "resets_at": (NOW - timedelta(hours=9)).timestamp(),
+                }
+            ],
+            "claude_official": None,
+            "codex_snapshots": [
+                snapshot(NOW - timedelta(minutes=10), 80, resets=NOW + timedelta(hours=2, minutes=15)),
+                snapshot(NOW, 90, resets=NOW + timedelta(hours=2, minutes=15)),
+            ],
+            "opencode_events": [],
+            "antigravity": None,
+            "claude_files": 1,
+            "codex_files": 1,
+            "parsed_files": 2,
+        }
+        records = [
+            {"source": "claude", "ts": (NOW - timedelta(hours=12)).isoformat(),
+             "model": "claude-opus-5.5", "request_model": "claude-opus-5-5", "total": 1000},
+            {"source": "claude", "ts": (NOW - timedelta(minutes=40)).isoformat(),
+             "model": "claude-opus-5.5", "request_model": "claude-opus-5-5", "total": 400},
+        ]
+        report = quota.summarize_sources(
+            ["claude", "codex", "antigravity", "gemini", "opencode", "cline"],
+            scan,
+            records,
+            NOW,
+        )
+        md_en = quota.render_quota_fleet_markdown(report, lang="en")
+        md_zh = quota.render_quota_fleet_markdown(report, lang="zh")
+        md_en.encode("cp1252")
+
+        self.assertIn("| Codex | official | 90% | tight | 2h 15m |", md_en)
+        self.assertIn("| Claude Code | estimate |", md_en)
+        self.assertNotIn("| Claude Code | official |", md_en)
+        self.assertIn("> No local quota signal: Antigravity, Cline, Gemini CLI, OpenCode", md_en)
+
+        self.assertIn("| Codex | 官方 | 90% | 偏紧 | 2小时 15分 |", md_zh)
+        self.assertIn("| Claude Code | 估算 |", md_zh)
+        self.assertNotIn("| Claude Code | 官方 |", md_zh)
+        self.assertIn("> 暂无本地配额信号：Antigravity、Cline、Gemini CLI、OpenCode", md_zh)
+
+        # Codex (tight) must appear before Claude Code (healthy).
+        self.assertLess(md_en.index("| Codex |"), md_en.index("| Claude Code |"))
+
+    def test_render_quota_fleet_markdown_tools_shape_single_empty_and_malformed(self):
+        for bad in (None, [], "not-a-dict", 123, {}):
+            en = quota.render_quota_fleet_markdown(bad, lang="en")
+            zh = quota.render_quota_fleet_markdown(bad, lang="zh")
+            self.assertIn("No active quota signals found.", en)
+            self.assertIn("暂无活跃的配额信号。", zh)
+            en.encode("cp1252")
+
+        # Single tool + malformed numeric values
+        single = {
+            "tools": [
+                {
+                    "source": "codex",
+                    "signal": "official",
+                    "peak_used": 100.0,
+                    "remaining_seconds": 90000,
+                },
+                {
+                    "source": "expired_tool",
+                    "signal": "official",
+                    "peak_used": 88.0,
+                    "status": "expired",
+                },
+                {
+                    "source": "bad_float_tool",
+                    "signal": "estimate",
+                    "peak_used": float("nan"),
+                    "remaining_seconds": float("inf"),
+                },
+                {
+                    "source": "bad_flag_tool",
+                    "signal": "estimate",
+                    "peak_used": True,
+                    "remaining_seconds": False,
+                },
+                "not-a-dict",
+            ],
+            "active_tools": True,
+            "healthy_tools": float("nan"),
+            "tight_tools": -3,
+            "exhausted_tools": 1,
+            "unsupported": ["cline", "gemini"],
+        }
+        md = quota.render_quota_fleet_markdown(single, lang=None)
+        md.encode("cp1252")
+        self.assertIn("**Status:** exhausted", md)
+        self.assertIn("| Codex | official | 100% | exhausted | 1d 1h |", md)
+        self.assertIn("| expired_tool | official | \u2014 | expired | \u2014 |", md)
+        self.assertIn("| bad_float_tool | estimate | \u2014 | \u2014 | \u2014 |", md)
+        self.assertIn("| bad_flag_tool | estimate | \u2014 | \u2014 | \u2014 |", md)
+        self.assertIn("> No local quota signal: Cline, Gemini CLI", md)
+        for forbidden in ("NaN", "nan", "Infinity", "inf", "True", "False", "88%"):
+            self.assertNotIn(forbidden, md)
+        # Verify exact 5 columns on every table row.
+        row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+        self.assertEqual(5, len(row_lines))  # header + 4 valid rows
+        for line in row_lines:
+            self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+    def test_render_quota_fleet_markdown_sanitizes_ansi_c1_bidi_paths_and_table_injection(self):
+        hostile = {
+            "status": "\x1b[31m\x9d0;ST_LEAK\x9c/Users/alice/secret",
+            "tools": [
+                {
+                    "label": (
+                        "ToolA\x1b[31m\x1b]8;;file:///Users/alice/secret\x07\x1b]0;osc\x1b\\"
+                        "\x9b1m\x9d0;C1_OSC\x9c\x90C1_DCS\x9c\x98C1_SOS\x9c\x9eC1_PM\x9c\x9fC1_APC\x9c"
+                        "\x1b(B\u00ad\u061c\u200b\u202e\u2066\ufeff\ufff9\u2028\u2029\r\n"
+                        "/Users/alice/My Documents/key.pem /home/bob/x C:\\Users\\bob\\f.json "
+                        "C:\\Program Files\\Secret\\a.txt //server/share/s.txt "
+                        "\\\\srv\\share\\k.txt //Users/alice/p.txt ~/secret/cache "
+                        "FILE://localhost/tmp/leak.json \\| injected"
+                    ),
+                    "signal": "estimate",
+                    "peak_used": 42.5,
+                    "remaining_seconds": 3600,
+                },
+            ],
+            "unsupported": [
+                "\x1b[31m\u202e/Users/alice/only_path",
+                "Safe\\|Tool",
+            ],
+        }
+        md = quota.render_quota_fleet_markdown(hostile, lang="en")
+        for canary in (
+            "\x1b",
+            "\x9b",
+            "\x9d",
+            "\x90",
+            "\x98",
+            "\x9e",
+            "\x9f",
+            "\x9c",
+            "\x07",
+            "\u00ad",
+            "\u061c",
+            "\u200b",
+            "\u202e",
+            "\u2066",
+            "\ufeff",
+            "\ufff9",
+            "\u2028",
+            "\u2029",
+            "ST_LEAK",
+            "C1_OSC",
+            "C1_DCS",
+            "C1_SOS",
+            "C1_PM",
+            "C1_APC",
+            "(B",
+            "alice",
+            "bob",
+            "Documents",
+            "key.pem",
+            "Program",
+            "Files",
+            "Secret",
+            "server",
+            "srv",
+            "share",
+            "~/secret",
+            "FILE://",
+            "localhost",
+            "leak.json",
+            "only_path",
+        ):
+            self.assertNotIn(canary, md, msg=f"canary {canary!r} leaked in:\n{md}")
+        self.assertIn("ToolA \\\\\\| injected", md)
+        self.assertIn("Safe\\\\\\|Tool", md)
+        row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+        self.assertEqual(2, len(row_lines))  # header + 1 tool row
+        for line in row_lines:
+            self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+    def test_render_quota_fleet_markdown_redos_20kb(self):
+        import time
+
+        payloads = [
+            "\x1b[" + "1;" * 10000,
+            "\x1b]" + "a" * 20000,
+            "\x1bP" + "x" * 20000,
+            "\x9d" + "a" * 20000,
+            "/Users/" + "a/b " * 4000,
+            "C:\\" + "dir\\" * 4000,
+            "C:\\" + "a " * 10000,
+            "file:" + "a" * 20000,
+            "//" + "a/" * 5000,
+            "\\\\" + "a\\" * 5000,
+            "\u202e" * 20000,
+            "a\\|b" * 4000,
+        ]
+        for idx, payload in enumerate(payloads):
+            t0 = time.monotonic()
+            md = quota.render_quota_fleet_markdown(
+                {"tools": [{"label": payload, "signal": "estimate", "peak_used": 10}]},
+                lang="en",
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, msg=f"payload {idx} took {elapsed:.3f}s")
+            row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+            self.assertEqual(2, len(row_lines))
+            for line in row_lines:
+                self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols for payload {idx}")
+
+
 
