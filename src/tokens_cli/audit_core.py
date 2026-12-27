@@ -1440,7 +1440,13 @@ def compare_efficiency_periods(
 
 
 _MD_ANSI_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])"
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
 )
 _MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
 _MD_SEV_EN = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
@@ -1879,3 +1885,656 @@ def render_efficiency_markdown(report: Dict[str, Any], lang: str = "en") -> str:
     if is_comparison:
         return _render_comparison_efficiency_md(report, is_zh=is_zh)
     return _render_single_efficiency_md(report, is_zh=is_zh)
+
+
+_SAVINGS_SHORT_MAX_OUTPUT = 200
+_SAVINGS_SHORT_MAX_CONTEXT = 4000
+_SAVINGS_REASONING_RATIO = 3
+_SAVINGS_LEVER_ORDER = ("cache_optimization", "short_turn_routing", "reasoning_overhead")
+_SAVINGS_CONF_EN = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW"}
+_SAVINGS_CONF_ZH = {"high": "高", "medium": "中", "low": "低"}
+_SAVINGS_LEVER_LABEL_EN = {
+    "cache_optimization": "Cache optimization",
+    "short_turn_routing": "Short-turn routing",
+    "reasoning_overhead": "Reasoning overhead",
+}
+_SAVINGS_LEVER_LABEL_ZH = {
+    "cache_optimization": "缓存命中优化",
+    "short_turn_routing": "短轮次降级路由",
+    "reasoning_overhead": "高推理开销诊断",
+}
+_SAVINGS_KNOWN_FAMILIES = (
+    ("claude-", "claude"),
+    ("gpt-", "gpt"),
+    ("gemini-", "gemini"),
+    ("deepseek-", "deepseek"),
+    ("glm-", "glm"),
+    ("kimi-", "kimi"),
+    ("step-", "step"),
+    ("qwen-", "qwen"),
+    ("llama-", "llama"),
+    ("mistral-", "mistral"),
+    ("mixtral-", "mistral"),
+)
+_MD_C1_ESC_RE = re.compile(
+    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
+)
+_MD_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
+_MD_PATH_DIR_WORD = rf"(?!{_MD_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_MD_PATH_SEG}+"
+_MD_PATH_DIR = rf"(?:{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_DIR_WORD}){{0,4}}|{_MD_PATH_SEG}+)"
+_MD_PATH_TAIL = rf"{_MD_PATH_SEG}+(?:[ ]{_MD_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
+_MD_PATH_FILE_RE = re.compile(
+    rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL})?)?"
+)
+_MD_PATH_UNC_RE = re.compile(
+    rf"(?<![A-Za-z0-9:])(?:\\\\|//){_MD_PATH_SEG}+(?:\\|/)"
+    rf"(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL}(?:\\|/)?)?"
+)
+_MD_PATH_WIN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
+)
+_MD_PATH_TILDE_RE = re.compile(
+    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
+)
+_MD_PATH_POSIX_ROOT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._:-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    rf"(?:{_MD_PATH_DIR}/)*{_MD_PATH_TAIL}"
+)
+_MD_PATH_WIN_ROOT_BS_RE = re.compile(
+    r"(?i)\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
+    rf"(?:{_MD_PATH_DIR}\\)*{_MD_PATH_TAIL}"
+)
+_MD_PATH_POSIX_MULTI_RE = re.compile(
+    rf"(?<![A-Za-z0-9._:-])/(?:{_MD_PATH_SEG}+/)+{_MD_PATH_TAIL}"
+)
+
+
+def _strip_ansi_bidi_ctrl(text: str) -> str:
+    cleaned = _MD_ANSI_RE.sub("", text)
+    cleaned = _MD_C1_ESC_RE.sub("", cleaned)
+    cleaned = _MD_BIDI_RE.sub("", cleaned)
+    cleaned = _CTRL_RE.sub(" ", cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def _redact_embedded_paths(text: str) -> str:
+    out = _MD_PATH_FILE_RE.sub("[path]", text)
+    out = _MD_PATH_UNC_RE.sub("[path]", out)
+    out = _MD_PATH_WIN_RE.sub("[path]", out)
+    out = _MD_PATH_TILDE_RE.sub("[path]", out)
+    out = _MD_PATH_POSIX_ROOT_RE.sub("[path]", out)
+    out = _MD_PATH_WIN_ROOT_BS_RE.sub("[path]", out)
+    out = _MD_PATH_POSIX_MULTI_RE.sub("[path]", out)
+    return out
+
+
+def _md_radar_line(value: Any) -> str:
+    if value is None:
+        return ""
+    cleaned = _strip_ansi_bidi_ctrl(str(value))
+    if not cleaned:
+        return ""
+    return _redact_embedded_paths(cleaned)
+
+
+def _md_radar_cell(value: Any, *, fallback: str = "—") -> str:
+    cleaned = _md_radar_line(value)
+    if not cleaned:
+        return fallback
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _md_radar_usd(value: Any) -> str:
+    fval = _non_neg_finite(value)
+    if fval is None:
+        return "—"
+    if fval == 0.0:
+        return "$0.00"
+    if fval < 0.0001:
+        return f"${fval:,.6f}"
+    if fval < 0.01:
+        return f"${fval:,.4f}"
+    return f"${fval:,.2f}"
+
+
+def _clean_radar_en(text: str) -> str:
+    redacted = _redact_embedded_paths(_strip_ansi_bidi_ctrl(text))
+    return redacted.encode("cp1252", errors="replace").decode("cp1252")
+
+
+def _clean_radar_zh(text: str) -> str:
+    return _redact_embedded_paths(_strip_ansi_bidi_ctrl(text))
+
+
+def _validate_target_cache_hit(target_cache_hit: Any) -> Decimal:
+    dec = _to_finite_decimal(target_cache_hit)
+    if dec is None or dec < _ZERO or dec > _ONE:
+        raise ValueError("target_cache_hit must be a finite number between 0.0 and 1.0")
+    return dec
+
+
+def _record_token_count(record: Dict[str, Any]) -> int:
+    if _has_invalid_token_field(record):
+        return 0
+    total = record.get("total")
+    if type(total) is int and total >= 0:
+        return total
+    billing = record.get("billing")
+    if isinstance(billing, dict):
+        parts = billing.get("parts")
+        if isinstance(parts, list) and len(parts) == 5:
+            if all(type(p) is int and p >= 0 for p in parts):
+                return sum(parts)
+    acc = 0
+    for key in ("input", "output", "cache_read", "cache_write", "reasoning"):
+        val = record.get(key)
+        if type(val) is int and val >= 0:
+            acc += val
+    return acc
+
+
+def _model_vendor_and_family(model: str) -> Tuple[str, str]:
+    raw = model.strip()
+    if "/" in raw:
+        vendor, _, tail = raw.partition("/")
+        vendor_key = vendor.strip().lower()
+    else:
+        vendor_key = ""
+        tail = raw
+    low = tail.strip().lower()
+    for prefix, family in _SAVINGS_KNOWN_FAMILIES:
+        if low.startswith(prefix):
+            return vendor_key, family
+    if "-" in low:
+        head = low.split("-", 1)[0]
+        if head:
+            return vendor_key, head
+    if "_" in low:
+        head = low.split("_", 1)[0]
+        if head:
+            return vendor_key, head
+    return vendor_key, low
+
+
+def _validate_rate_entry(raw_entry: Any) -> Optional[List[Optional[Decimal]]]:
+    if not isinstance(raw_entry, (list, tuple)) or len(raw_entry) != 5:
+        return None
+    checked: List[Optional[Decimal]] = []
+    for raw_r in raw_entry:
+        if raw_r is None:
+            checked.append(None)
+            continue
+        dec_r = _to_finite_decimal(raw_r)
+        if dec_r is None or dec_r < _ZERO:
+            return None
+        checked.append(dec_r)
+    return checked
+
+
+def _build_family_candidates(
+    rates_table: Dict[str, Any],
+) -> Dict[str, List[Tuple[str, str, List[Optional[Decimal]]]]]:
+    by_family: Dict[str, List[Tuple[str, str, List[Optional[Decimal]]]]] = {}
+    if not isinstance(rates_table, dict):
+        return by_family
+    for raw_model, raw_entry in rates_table.items():
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            continue
+        checked = _validate_rate_entry(raw_entry)
+        if checked is None:
+            continue
+        vendor_key, family = _model_vendor_and_family(raw_model)
+        if not family:
+            continue
+        by_family.setdefault(family, []).append((raw_model, vendor_key, checked))
+    for family in by_family:
+        by_family[family].sort(key=lambda item: item[0])
+    return by_family
+
+
+def _best_economy_candidate(
+    model: str,
+    parts: List[int],
+    current_cost_dec: Decimal,
+    family_candidates: Dict[str, List[Tuple[str, str, List[Optional[Decimal]]]]],
+) -> Optional[Tuple[str, Decimal]]:
+    vendor_key, family = _model_vendor_and_family(model)
+    cands = family_candidates.get(family)
+    if not cands:
+        return None
+    best_model: Optional[str] = None
+    best_cost: Optional[Decimal] = None
+    best_vendor_mismatch = 1
+    for cand_model, cand_vendor, cand_rates in cands:
+        if cand_model == model:
+            continue
+        cand_cost = _ZERO
+        complete = True
+        for part, rate in zip(parts, cand_rates):
+            if part and rate is None:
+                complete = False
+                break
+            if part and rate is not None:
+                cand_cost += Decimal(part) * rate
+        if not complete or not cand_cost.is_finite():
+            continue
+        cand_usd = cand_cost / _MILLION
+        if not cand_usd.is_finite() or cand_usd >= current_cost_dec:
+            continue
+        vendor_mismatch = 0 if cand_vendor == vendor_key else 1
+        if best_cost is None or (
+            cand_usd < best_cost
+            or (cand_usd == best_cost and vendor_mismatch < best_vendor_mismatch)
+            or (
+                cand_usd == best_cost
+                and vendor_mismatch == best_vendor_mismatch
+                and cand_model < (best_model or "")
+            )
+        ):
+            best_cost = cand_usd
+            best_model = cand_model
+            best_vendor_mismatch = vendor_mismatch
+    if best_model is None or best_cost is None:
+        return None
+    return best_model, current_cost_dec - best_cost
+
+
+def _dec_to_clean_float(val: Decimal, ndigits: int = 6) -> float:
+    if not val.is_finite():
+        return 0.0
+    rounded = _safe_round_float(val, ndigits)
+    if rounded is None:
+        return 0.0
+    norm = _norm_zero(rounded)
+    return 0.0 if norm is None else norm
+
+
+def _savings_lever_sort_key(item: Tuple[Decimal, Decimal, Dict[str, Any]]) -> Tuple[Any, ...]:
+    savings_dec, diag_cost_dec, lever = item
+    code = str(lever.get("code") or "")
+    order = _SAVINGS_LEVER_ORDER.index(code) if code in _SAVINGS_LEVER_ORDER else len(_SAVINGS_LEVER_ORDER)
+    return (-savings_dec, -diag_cost_dec, order, code)
+
+
+def estimate_savings_potential(
+    records: Sequence[Dict[str, Any]],
+    rates_table: Optional[Dict[str, Any]] = None,
+    *,
+    target_cache_hit: float = 0.75,
+    anonymize: bool = False,
+) -> Dict[str, Any]:
+    """Estimate deterministic, honestly priced FinOps savings levers from local records."""
+    target_dec = _validate_target_cache_hit(target_cache_hit)
+    target_f = _dec_to_clean_float(target_dec, 6)
+    target_pct_disp = _dec_to_clean_float(target_dec * _HUNDRED, 1)
+    anon = bool(anonymize)
+
+    table = _resolve_rates_table(rates_table)
+    family_candidates = _build_family_candidates(table)
+
+    total_spend_dec = _ZERO
+    priced_records = 0
+    unpriced_records = 0
+    unpriced_tokens = 0
+
+    cache_savings_dec = _ZERO
+    cache_affected = 0
+    cache_aff_inp = 0
+    cache_aff_cr = 0
+    cache_model_savings: Dict[str, Decimal] = {}
+
+    routing_savings_dec = _ZERO
+    routing_affected = 0
+    routing_pairs: Dict[Tuple[str, str], List[Any]] = {}
+
+    reas_cost_dec = _ZERO
+    reas_affected = 0
+    reas_tokens_total = 0
+    reas_output_total = 0
+    reas_model_costs: Dict[str, Decimal] = {}
+
+    if _is_record_sequence(records):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            tok_count = _record_token_count(record)
+            raw_model = record.get("model")
+            if not isinstance(raw_model, str) or not raw_model.strip():
+                if tok_count > 0:
+                    unpriced_records += 1
+                    unpriced_tokens += tok_count
+                continue
+            parts, rates, cost_dec = _extract_priced_record(record, table)
+            if parts is None or rates is None or cost_dec is None:
+                unpriced_records += 1
+                unpriced_tokens += tok_count
+                continue
+            priced_records += 1
+            total_spend_dec += cost_dec
+            inp, out, cache_read, _cache_write, reasoning = parts
+            in_rate, _out_rate, cr_rate, _cw_rate, reas_rate = rates
+
+            # 1. Cache optimization: input + cache_read > 0, hit < target, cr_rate < in_rate
+            prompt_ic = inp + cache_read
+            if (
+                prompt_ic > 0
+                and in_rate is not None
+                and cr_rate is not None
+                and cr_rate < in_rate
+            ):
+                d_prompt = Decimal(prompt_ic)
+                d_cr = Decimal(cache_read)
+                cur_hit = d_cr / d_prompt
+                if cur_hit < target_dec:
+                    shiftable = min(Decimal(inp), target_dec * d_prompt - d_cr)
+                    if shiftable > _ZERO:
+                        saving = shiftable * (in_rate - cr_rate) / _MILLION
+                        if saving.is_finite() and saving > _ZERO:
+                            cache_savings_dec += saving
+                            cache_affected += 1
+                            cache_aff_inp += inp
+                            cache_aff_cr += cache_read
+                            cache_model_savings[raw_model] = cache_model_savings.get(raw_model, _ZERO) + saving
+
+            # 2. Short-turn routing: short output and small context to cheaper same-family model
+            if out <= _SAVINGS_SHORT_MAX_OUTPUT and prompt_ic <= _SAVINGS_SHORT_MAX_CONTEXT and cost_dec > _ZERO:
+                cand = _best_economy_candidate(raw_model, parts, cost_dec, family_candidates)
+                if cand is not None:
+                    cand_model, route_saving = cand
+                    if route_saving.is_finite() and route_saving > _ZERO:
+                        routing_savings_dec += route_saving
+                        routing_affected += 1
+                        pkey = (raw_model, cand_model)
+                        entry = routing_pairs.get(pkey)
+                        if entry is None:
+                            routing_pairs[pkey] = [1, route_saving]
+                        else:
+                            entry[0] += 1
+                            entry[1] += route_saving
+
+            # 3. Reasoning overhead diagnostic: reasoning > 0 and reasoning > 3 * max(output, 1)
+            if reasoning > 0 and reasoning > _SAVINGS_REASONING_RATIO * max(out, 1) and reas_rate is not None:
+                r_cost = Decimal(reasoning) * reas_rate / _MILLION
+                if r_cost.is_finite() and r_cost > _ZERO:
+                    reas_cost_dec += r_cost
+                    reas_affected += 1
+                    reas_tokens_total += reasoning
+                    reas_output_total += out
+                    reas_model_costs[raw_model] = reas_model_costs.get(raw_model, _ZERO) + r_cost
+
+    # Alias map for anonymization so model references stay consistent within one report
+    anon_alias_map: Dict[str, str] = {}
+
+    def _display_model(raw: str, *, prefix: str = "Model") -> str:
+        if not anon:
+            return _safe_model_label(raw)
+        existing = anon_alias_map.get(raw)
+        if existing is not None:
+            return existing
+        alias = f"{prefix}-{len(anon_alias_map) + 1}"
+        anon_alias_map[raw] = alias
+        return alias
+
+    # Lever 1 payload
+    cache_saving_f = _dec_to_clean_float(cache_savings_dec, 6)
+    cache_total_ic = cache_aff_inp + cache_aff_cr
+    cur_cache_hit_f: Optional[float] = None
+    if cache_total_ic > 0:
+        cur_cache_hit_f = _dec_to_clean_float(Decimal(cache_aff_cr) / Decimal(cache_total_ic), 6)
+    cache_top_models = [
+        _display_model(m)
+        for m, _s in sorted(cache_model_savings.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    ]
+    cache_conf = "high" if cache_affected >= 5 else ("medium" if cache_affected > 0 else "low")
+    if cache_affected > 0 and cur_cache_hit_f is not None:
+        cur_pct_disp = _dec_to_clean_float(Decimal(str(cur_cache_hit_f)) * _HUNDRED, 1)
+        cache_en = (
+            f"{cache_affected} call(s) averaged {cur_pct_disp:.1f}% cache hit; "
+            f"lifting to {target_pct_disp:.1f}% could save {_md_radar_usd(cache_saving_f)}."
+        )
+        cache_zh = (
+            f"{cache_affected} 次调用平均缓存命中率为 {cur_pct_disp:.1f}%，"
+            f"提升至 {target_pct_disp:.1f}% 预计可省 {_md_radar_usd(cache_saving_f)}。"
+        )
+    else:
+        cache_en = f"No eligible priced calls fell below the {target_pct_disp:.1f}% cache hit target."
+        cache_zh = f"未发现低于 {target_pct_disp:.1f}% 目标缓存命中率的可优化已定价调用。"
+    cache_lever = {
+        "code": "cache_optimization",
+        "estimated_savings_usd": cache_saving_f,
+        "affected_records": cache_affected,
+        "confidence": cache_conf,
+        "diagnostic": False,
+        "en": _clean_radar_en(cache_en),
+        "zh": _clean_radar_zh(cache_zh),
+        "evidence": {
+            "target_cache_hit": target_f,
+            "current_cache_hit_rate": cur_cache_hit_f,
+            "input_tokens": cache_aff_inp,
+            "cache_read_tokens": cache_aff_cr,
+            "models": cache_top_models,
+        },
+    }
+
+    # Lever 2 payload
+    routing_saving_f = _dec_to_clean_float(routing_savings_dec, 6)
+    sorted_routes = sorted(routing_pairs.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[:5]
+    route_rows = []
+    for (src_m, dst_m), (cnt, sav_d) in sorted_routes:
+        route_rows.append(
+            {
+                "from_model": _display_model(src_m),
+                "to_model": _display_model(dst_m, prefix="Economy"),
+                "calls": cnt,
+                "estimated_savings_usd": _dec_to_clean_float(sav_d, 6),
+            }
+        )
+    routing_conf = "medium" if routing_affected > 0 else "low"
+    if routing_affected > 0 and route_rows:
+        top_r = route_rows[0]
+        routing_en = (
+            f"{routing_affected} short turn(s) (output <= {_SAVINGS_SHORT_MAX_OUTPUT}, "
+            f"context <= {_SAVINGS_SHORT_MAX_CONTEXT}) could route to cheaper same-family models "
+            f"(e.g. {top_r['from_model']} -> {top_r['to_model']}), saving up to {_md_radar_usd(routing_saving_f)}."
+        )
+        routing_zh = (
+            f"{routing_affected} 次短轮次调用（输出 <= {_SAVINGS_SHORT_MAX_OUTPUT}，"
+            f"上下文 <= {_SAVINGS_SHORT_MAX_CONTEXT}）可路由至同族经济模型"
+            f"（如 {top_r['from_model']} -> {top_r['to_model']}），最高预计可省 {_md_radar_usd(routing_saving_f)}。"
+        )
+    else:
+        routing_en = "No short-turn calls had a cheaper same-family model candidate in the rate table."
+        routing_zh = "费率表中未发现可替代现有短轮次调用的更便宜同族候选模型。"
+    routing_lever = {
+        "code": "short_turn_routing",
+        "estimated_savings_usd": routing_saving_f,
+        "affected_records": routing_affected,
+        "confidence": routing_conf,
+        "diagnostic": False,
+        "en": _clean_radar_en(routing_en),
+        "zh": _clean_radar_zh(routing_zh),
+        "evidence": {
+            "max_output_tokens": _SAVINGS_SHORT_MAX_OUTPUT,
+            "max_context_tokens": _SAVINGS_SHORT_MAX_CONTEXT,
+            "routes": route_rows,
+        },
+    }
+
+    # Lever 3 payload (diagnostic only: never assume 100% of reasoning tokens can be removed)
+    reas_cost_f = _dec_to_clean_float(reas_cost_dec, 6)
+    reas_top_models = [
+        _display_model(m)
+        for m, _c in sorted(reas_model_costs.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    ]
+    if reas_affected > 0:
+        reas_en = (
+            f"{reas_affected} call(s) had reasoning > {_SAVINGS_REASONING_RATIO}x output "
+            f"({reas_tokens_total:,} reasoning tokens, {_md_radar_usd(reas_cost_f)} reasoning spend); "
+            "diagnostic only—not assumed 100% removable."
+        )
+        reas_zh = (
+            f"{reas_affected} 次调用推理 token 超过输出的 {_SAVINGS_REASONING_RATIO} 倍"
+            f"（共 {reas_tokens_total:,} 推理 token，推理成本 {_md_radar_usd(reas_cost_f)}）；"
+            "仅作诊断提示，不假定可全部节省。"
+        )
+    else:
+        reas_en = f"No priced calls exceeded { _SAVINGS_REASONING_RATIO }x reasoning-to-output ratio."
+        reas_zh = f"未发现推理 token 超过输出 {_SAVINGS_REASONING_RATIO} 倍的已定价调用。"
+    reas_lever = {
+        "code": "reasoning_overhead",
+        "estimated_savings_usd": 0.0,
+        "affected_records": reas_affected,
+        "confidence": "low",
+        "diagnostic": True,
+        "en": _clean_radar_en(reas_en),
+        "zh": _clean_radar_zh(reas_zh),
+        "evidence": {
+            "ratio_threshold": _SAVINGS_REASONING_RATIO,
+            "reasoning_tokens": reas_tokens_total,
+            "output_tokens": reas_output_total,
+            "reasoning_cost_usd": reas_cost_f,
+            "diagnostic_only": True,
+            "models": reas_top_models,
+        },
+    }
+
+    lever_entries = [
+        (cache_savings_dec, _ZERO, cache_lever),
+        (routing_savings_dec, _ZERO, routing_lever),
+        (_ZERO, reas_cost_dec, reas_lever),
+    ]
+    lever_entries.sort(key=_savings_lever_sort_key)
+    levers = [item[2] for item in lever_entries]
+
+    raw_total_savings_dec = cache_savings_dec + routing_savings_dec
+    levers_overlap = raw_total_savings_dec > total_spend_dec and total_spend_dec > _ZERO
+    total_savings_dec = min(total_spend_dec, raw_total_savings_dec) if total_spend_dec > _ZERO else _ZERO
+
+    total_spend_f = _dec_to_clean_float(total_spend_dec, 6)
+    total_savings_f = _dec_to_clean_float(total_savings_dec, 6)
+    savings_pct_f = 0.0
+    if total_spend_dec > _ZERO and total_savings_dec > _ZERO:
+        savings_pct_f = _dec_to_clean_float((total_savings_dec / total_spend_dec) * _HUNDRED, 2)
+
+    return {
+        "schema_version": 1,
+        "anonymized": anon,
+        "target_cache_hit": target_f,
+        "total_priced_spend_usd": total_spend_f,
+        "total_estimated_savings_usd": total_savings_f,
+        "savings_pct": savings_pct_f,
+        "levers_overlap": levers_overlap,
+        "priced_records": priced_records,
+        "unpriced_records": unpriced_records,
+        "unpriced_tokens": unpriced_tokens,
+        "levers": levers,
+    }
+
+
+def render_savings_radar_markdown(report: Dict[str, Any], lang: str = "en") -> str:
+    """Render an ``estimate_savings_potential`` report as a compact bilingual Markdown card."""
+    is_zh = lang == "zh"
+    title = "### 省钱雷达" if is_zh else "### Savings Radar"
+    if not isinstance(report, dict):
+        body = "数据不足，暂无法生成省钱雷达估算。" if is_zh else "Insufficient data to estimate savings potential."
+        return f"{title}\n\n{body}"
+
+    priced_records = _count(report.get("priced_records"))
+    unpriced_records = _count(report.get("unpriced_records"))
+    unpriced_tokens = _count(report.get("unpriced_tokens"))
+    raw_levers = report.get("levers")
+    levers = [lv for lv in raw_levers if isinstance(lv, dict)] if isinstance(raw_levers, list) else []
+
+    if priced_records == 0 and unpriced_records == 0 and unpriced_tokens == 0 and not levers:
+        body = "数据不足，暂无法生成省钱雷达估算。" if is_zh else "Insufficient data to estimate savings potential."
+        return f"{title}\n\n{body}"
+
+    total_spend = _non_neg_finite(report.get("total_priced_spend_usd"))
+    total_savings = _non_neg_finite(report.get("total_estimated_savings_usd"))
+    savings_pct = _non_neg_finite(report.get("savings_pct"))
+    target_hit = _rate_value(report.get("target_cache_hit"))
+    levers_overlap = bool(report.get("levers_overlap"))
+
+    unpriced_only = priced_records == 0 and (unpriced_records > 0 or unpriced_tokens > 0)
+    lines = [title, ""]
+    if unpriced_only:
+        if is_zh:
+            lines.append("**预计可省：** 未定价 · **已定价花费：** 未定价")
+        else:
+            lines.append("**Estimated savings:** unpriced · **Priced spend:** unpriced")
+    else:
+        sav_txt = _md_radar_usd(total_savings)
+        spend_txt = _md_radar_usd(total_spend)
+        pct_txt = f"{savings_pct:.1f}%" if savings_pct is not None else "—"
+        target_part = ""
+        if target_hit is not None:
+            target_part = (
+                f" · **目标缓存命中率：** {target_hit * 100:.1f}%"
+                if is_zh
+                else f" · **Target cache hit:** {target_hit * 100:.1f}%"
+            )
+        if is_zh:
+            lines.append(f"**预计可省：** {sav_txt} / {spend_txt}（{pct_txt}）{target_part}")
+        else:
+            lines.append(f"**Estimated savings:** {sav_txt} / {spend_txt} ({pct_txt}){target_part}")
+
+    if levers:
+        lines.append("")
+        if is_zh:
+            lines.append("| 优化杠杆 | 预计可省 | 调用数 | 置信度 | 说明 |")
+        else:
+            lines.append("| Lever | Est. Savings | Calls | Confidence | Summary |")
+        lines.append("| :--- | ---: | ---: | :---: | :--- |")
+        for lv in levers:
+            code_raw = _strip_ansi_bidi_ctrl(str(lv.get("code") or "")).lower()
+            label_map = _SAVINGS_LEVER_LABEL_ZH if is_zh else _SAVINGS_LEVER_LABEL_EN
+            label = label_map.get(code_raw) or _md_radar_cell(lv.get("code"), fallback="—")
+            sav_val = _non_neg_finite(lv.get("estimated_savings_usd"))
+            ev = _sub(lv, "evidence")
+            if code_raw == "reasoning_overhead" or bool(lv.get("diagnostic")) or bool(ev.get("diagnostic_only")):
+                reas_cost = _non_neg_finite(ev.get("reasoning_cost_usd"))
+                if reas_cost is not None and reas_cost > 0.0:
+                    sav_cell = (
+                        f"{_md_radar_usd(0.0 if sav_val is None else sav_val)}（推理成本：{_md_radar_usd(reas_cost)}）"
+                        if is_zh
+                        else f"{_md_radar_usd(0.0 if sav_val is None else sav_val)} (diag: {_md_radar_usd(reas_cost)})"
+                    )
+                else:
+                    sav_cell = _md_radar_usd(0.0 if sav_val is None else sav_val)
+            else:
+                sav_cell = _md_radar_usd(sav_val)
+            calls_cell = _md_int_fmt(lv.get("affected_records"))
+            conf_raw = _strip_ansi_bidi_ctrl(str(lv.get("confidence") or "")).lower()
+            conf_map = _SAVINGS_CONF_ZH if is_zh else _SAVINGS_CONF_EN
+            conf_cell = _md_radar_cell(conf_map.get(conf_raw, conf_raw.upper() if conf_raw else "—"))
+            summary_raw = lv.get("zh") if is_zh else lv.get("en")
+            summary_cell = _md_radar_cell(summary_raw, fallback="")
+            if not summary_cell:
+                summary_cell = _md_radar_cell(lv.get("en") if is_zh else lv.get("zh"), fallback="—")
+            lines.append(f"| {label} | {_md_radar_cell(sav_cell)} | {calls_cell} | {conf_cell} | {summary_cell} |")
+
+    if unpriced_records > 0 or unpriced_tokens > 0:
+        lines.append("")
+        parts_desc = []
+        if unpriced_records > 0:
+            parts_desc.append(f"{unpriced_records:,} 条记录" if is_zh else f"{unpriced_records:,} record(s)")
+        if unpriced_tokens > 0:
+            parts_desc.append(f"{unpriced_tokens:,} 个 token" if is_zh else f"{unpriced_tokens:,} token(s)")
+        joined = "、".join(parts_desc) if is_zh else ", ".join(parts_desc)
+        if is_zh:
+            lines.append(f"> 定价提示：存在未定价用量（{joined}），已从省钱估算中排除。")
+        else:
+            lines.append(f"> Pricing note: {joined} unpriced; excluded from savings estimates.")
+
+    if levers_overlap:
+        lines.append("")
+        if is_zh:
+            lines.append("> 说明：多个优化杠杆可能作用于同一批调用，总预计可省金额已以已定价花费为上限。")
+        else:
+            lines.append("> Note: Savings levers may overlap on the same calls; total is capped at priced spend.")
+
+    lines.append("")
+    lines.append("> 基于参考价格估算，非实际账单。" if is_zh else "> Estimated from reference pricing, not actual billing.")
+    return "\n".join(lines)

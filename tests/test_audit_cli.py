@@ -2275,5 +2275,394 @@ class AuditCoreLazyHashlibAndMarkdownTests(unittest.TestCase):
         self.assertNotIn("\u202e", md_cmp_en)
 
 
+def _assert_no_neg_zero(testcase: unittest.TestCase, obj: object, path: str = "$") -> None:
+    import math
+
+    if isinstance(obj, float):
+        if obj == 0.0:
+            testcase.assertFalse(math.copysign(1.0, obj) < 0.0, f"Found -0.0 at {path}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _assert_no_neg_zero(testcase, v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            _assert_no_neg_zero(testcase, v, f"{path}[{idx}]")
+
+
+class SavingsRadarTests(unittest.TestCase):
+    """Tests for estimate_savings_potential and render_savings_radar_markdown."""
+
+    def test_exact_decimal_levers_and_boundaries(self):
+        rates = {
+            "acme-pro": [3.0, 15.0, 0.3, 3.75, 15.0],
+            "acme-mini": [0.3, 1.5, 0.03, 0.375, 1.5],
+            "acme-equal-cache": [2.0, 10.0, 2.0, 2.5, 10.0],
+            "solo-model": [10.0, 50.0, 1.0, 12.5, 50.0],
+        }
+        records = [
+            # 1) Cache lever: inp=800, cr=200, out=500 (not short turn), hit=20% < 75%
+            #    shiftable = 0.75 * 1000 - 200 = 550; saving = 550 * (3.0 - 0.3) / 1e6 = 0.001485
+            _make_record(
+                ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+                model="acme-pro", inp=800, cache_read=200, out=500,
+            ),
+            # 2) Cache hit already == 75% (excluded from cache lever), out=201 (excluded from short turn)
+            _make_record(
+                ts="2026-12-23T10:01:00Z", day="2026-12-23", source="claude",
+                model="acme-pro", inp=250, cache_read=750, out=201,
+            ),
+            # 3) Equal cache_read_rate == input_rate (excluded from cache lever), short turn boundary out=200, ctx=4000
+            _make_record(
+                ts="2026-12-23T10:02:00Z", day="2026-12-23", source="claude",
+                model="acme-equal-cache", inp=4000, cache_read=0, out=200,
+            ),
+            # 4) Short turn excluded by context == 4001
+            _make_record(
+                ts="2026-12-23T10:03:00Z", day="2026-12-23", source="claude",
+                model="acme-pro", inp=3001, cache_read=1000, out=100,
+            ),
+            # 5) Short turn with reasoning=0, routed solo-model has no cheaper same-family model
+            _make_record(
+                ts="2026-12-23T10:04:00Z", day="2026-12-23", source="claude",
+                model="solo-model", inp=1000, cache_read=0, out=50,
+            ),
+            # 6) Reasoning boundary: out=100, reasoning=300 (== 3*100, NOT > 3*100)
+            _make_record(
+                ts="2026-12-23T10:05:00Z", day="2026-12-23", source="claude",
+                model="solo-model", inp=0, cache_read=1000, out=100, reasoning=300,
+            ),
+            # 7) Reasoning triggered: out=100, reasoning=301 (> 3*100), cost = 301 * 50 / 1e6 = 0.01505
+            _make_record(
+                ts="2026-12-23T10:06:00Z", day="2026-12-23", source="claude",
+                model="solo-model", inp=0, cache_read=1000, out=100, reasoning=301,
+            ),
+            # 8) Reasoning triggered with out=0: max(0,1)=1, reasoning=4 (> 3*1), cost = 4 * 50 / 1e6 = 0.0002
+            _make_record(
+                ts="2026-12-23T10:07:00Z", day="2026-12-23", source="claude",
+                model="solo-model", inp=0, cache_read=1000, out=0, reasoning=4,
+            ),
+            # 9) Reasoning NOT triggered with out=0: reasoning=3 (== 3*1)
+            _make_record(
+                ts="2026-12-23T10:08:00Z", day="2026-12-23", source="claude",
+                model="solo-model", inp=0, cache_read=1000, out=0, reasoning=3,
+            ),
+        ]
+
+        report = audit_core.estimate_savings_potential(records, rates_table=rates, target_cache_hit=0.75)
+        self.assertEqual(1, report["schema_version"])
+        self.assertFalse(report["anonymized"])
+        self.assertEqual(9, report["priced_records"])
+        self.assertEqual(0, report["unpriced_records"])
+        self.assertEqual(0, report["unpriced_tokens"])
+
+        by_code = {lv["code"]: lv for lv in report["levers"]}
+        self.assertEqual(
+            {"cache_optimization", "short_turn_routing", "reasoning_overhead"},
+            set(by_code.keys()),
+        )
+
+        # Cache lever: recs #1 (550*2.7), #4 (2000.75*2.7), #5 (750*9)
+        expected_cache = (550 * 2.7 + 2000.75 * 2.7 + 750 * 9.0) / 1_000_000
+        self.assertAlmostEqual(expected_cache, by_code["cache_optimization"]["estimated_savings_usd"], places=6)
+        self.assertEqual(3, by_code["cache_optimization"]["affected_records"])
+        # Weighted hit across #1 (200/1000), #4 (1000/4001), #5 (0/1000) -> 1200/6001
+        self.assertAlmostEqual(1200 / 6001, by_code["cache_optimization"]["evidence"]["current_cache_hit_rate"], places=6)
+
+        # Short-turn routing lever: only rec #3 (acme-equal-cache -> acme-mini)
+        # current = (4000*2 + 200*10)/1e6 = 0.010; mini = (4000*0.3 + 200*1.5)/1e6 = 0.0015 -> saving = 0.0085
+        self.assertAlmostEqual(0.0085, by_code["short_turn_routing"]["estimated_savings_usd"], places=6)
+        self.assertEqual(1, by_code["short_turn_routing"]["affected_records"])
+        self.assertEqual(
+            [{"from_model": "acme-equal-cache", "to_model": "acme-mini", "calls": 1, "estimated_savings_usd": 0.0085}],
+            by_code["short_turn_routing"]["evidence"]["routes"],
+        )
+
+        # Reasoning overhead: diagnostic only (estimated_savings_usd == 0.0), recs #7 and #8
+        self.assertEqual(0.0, by_code["reasoning_overhead"]["estimated_savings_usd"])
+        self.assertTrue(by_code["reasoning_overhead"]["diagnostic"])
+        self.assertEqual(2, by_code["reasoning_overhead"]["affected_records"])
+        self.assertAlmostEqual(0.01525, by_code["reasoning_overhead"]["evidence"]["reasoning_cost_usd"], places=6)
+
+        # Levers sorted descending by estimated_savings_usd
+        savings_seq = [lv["estimated_savings_usd"] for lv in report["levers"]]
+        self.assertEqual(sorted(savings_seq, reverse=True), savings_seq)
+
+        # Strict JSON & no -0.0
+        json.dumps(report, allow_nan=False)
+        _assert_no_neg_zero(self, report)
+
+    def test_honest_pricing_missing_cache_and_reasoning_rates(self):
+        rates = {
+            "no-cache-rate": [3.0, 15.0, None, 3.75, 15.0],
+            "no-reasoning-rate": [3.0, 15.0, 0.3, 3.75, None],
+            "priced-ok": [3.0, 15.0, 0.3, 3.75, 15.0],
+        }
+        records = [
+            # Non-zero cache_read with cache_read_rate=None -> MUST be unpriced
+            _make_record(ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude", model="no-cache-rate", inp=1000, cache_read=500, out=100),
+            # Non-zero reasoning with reasoning_rate=None -> MUST be unpriced
+            _make_record(ts="2026-12-23T10:01:00Z", day="2026-12-23", source="claude", model="no-reasoning-rate", inp=1000, reasoning=400, out=100),
+            # Unknown model -> MUST be unpriced
+            _make_record(ts="2026-12-23T10:02:00Z", day="2026-12-23", source="claude", model="ghost-model", inp=2000, out=300),
+            # Zero cache_read on no-cache-rate -> priced honestly, NOT eligible for cache_optimization
+            _make_record(ts="2026-12-23T10:03:00Z", day="2026-12-23", source="claude", model="no-cache-rate", inp=1000, cache_read=0, out=500),
+            # Valid priced record with reasoning
+            _make_record(ts="2026-12-23T10:04:00Z", day="2026-12-23", source="claude", model="priced-ok", inp=1000, cache_read=0, out=100, reasoning=500),
+        ]
+        report = audit_core.estimate_savings_potential(records, rates_table=rates)
+        self.assertEqual(2, report["priced_records"])
+        self.assertEqual(3, report["unpriced_records"])
+        self.assertEqual(1600 + 1500 + 2300, report["unpriced_tokens"])
+
+        by_code = {lv["code"]: lv for lv in report["levers"]}
+        # Only priced-ok (not no-cache-rate) contributes to cache_optimization
+        self.assertEqual(1, by_code["cache_optimization"]["affected_records"])
+        # Only priced-ok (not no-reasoning-rate) contributes to reasoning_overhead
+        self.assertEqual(1, by_code["reasoning_overhead"]["affected_records"])
+
+        # Candidate missing cache_write rate must be skipped for short_turn_routing
+        partial_cand_rates = {
+            "acme-pro": [5.0, 25.0, 0.5, 6.25, None],
+            "acme-mini": [0.5, 2.5, 0.05, None, None],  # missing cache_write rate
+        }
+        cw_rec = [
+            _make_record(
+                ts="2026-12-23T10:05:00Z", day="2026-12-23", source="claude",
+                model="acme-pro", inp=500, out=50, cache_write=100,
+            )
+        ]
+        cw_report = audit_core.estimate_savings_potential(cw_rec, rates_table=partial_cand_rates)
+        cw_by_code = {lv["code"]: lv for lv in cw_report["levers"]}
+        self.assertEqual(0, cw_by_code["short_turn_routing"]["affected_records"])
+        self.assertEqual(0.0, cw_by_code["short_turn_routing"]["estimated_savings_usd"])
+
+        # Unpriced-only report stays honest in Markdown
+        unpriced_only = audit_core.estimate_savings_potential(records[:3], rates_table=rates)
+        md_en = audit_core.render_savings_radar_markdown(unpriced_only, lang="en")
+        md_zh = audit_core.render_savings_radar_markdown(unpriced_only, lang="zh")
+        self.assertIn("unpriced", md_en)
+        self.assertIn("Pricing note:", md_en)
+        self.assertIn("3 record(s)", md_en)
+        self.assertIn("5,400 token(s)", md_en)
+        self.assertIn("未定价", md_zh)
+        self.assertIn("定价提示：", md_zh)
+
+    def test_overlap_cap_and_builtin_family_routing(self):
+        # Built-in official table (rates_table=None) routes claude-opus-5 short turns to claude-haiku-5.5
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="claude-opus-5", inp=1000, cache_read=0, out=100,
+        )
+        report = audit_core.estimate_savings_potential([rec], rates_table=None, target_cache_hit=0.90)
+        self.assertEqual(1, report["priced_records"])
+        by_code = {lv["code"]: lv for lv in report["levers"]}
+        self.assertGreater(by_code["cache_optimization"]["estimated_savings_usd"], 0.0)
+        self.assertGreater(by_code["short_turn_routing"]["estimated_savings_usd"], 0.0)
+        # Overlap capped honestly at total priced spend
+        self.assertTrue(report["levers_overlap"])
+        self.assertLessEqual(report["total_estimated_savings_usd"], report["total_priced_spend_usd"])
+        self.assertEqual(report["total_priced_spend_usd"], report["total_estimated_savings_usd"])
+        self.assertEqual(100.0, report["savings_pct"])
+        self.assertIn("overlap", audit_core.render_savings_radar_markdown(report, lang="en").lower())
+        self.assertIn("上限", audit_core.render_savings_radar_markdown(report, lang="zh"))
+
+        # Vendor-prefixed family routing (zhipu/glm-5.3 -> zhipu/glm-5.3-flash)
+        glm_rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="zhipu/glm-5.3", inp=1000, cache_read=0, out=100,
+        )
+        glm_rep = audit_core.estimate_savings_potential([glm_rec], rates_table=None)
+        glm_routes = {lv["code"]: lv for lv in glm_rep["levers"]}["short_turn_routing"]["evidence"]["routes"]
+        self.assertEqual(1, len(glm_routes))
+        self.assertEqual("zhipu/glm-5.3", glm_routes[0]["from_model"])
+        self.assertEqual("zhipu/glm-5.3-flash", glm_routes[0]["to_model"])
+
+    def test_anonymize_privacy_canary_and_malformed_inputs(self):
+        rates = {
+            "secret-flagship": [10.0, 50.0, 1.0, 12.5, 50.0],
+            "secret-economy": [0.5, 2.5, 0.05, 0.625, 2.5],
+        }
+        records = [
+            _make_record(
+                ts="2026-12-23T10:00:00Z", day="2026-12-23",
+                source="/Users/canary/My Secret/src",
+                session="CANARY-SESSION-999",
+                model="secret-flagship",
+                inp=1000, cache_read=0, out=100, reasoning=500,
+            ),
+        ]
+        report = audit_core.estimate_savings_potential(records, rates_table=rates, anonymize=True)
+        dumped = json.dumps(report, allow_nan=False)
+        md_en = audit_core.render_savings_radar_markdown(report, lang="en")
+        md_zh = audit_core.render_savings_radar_markdown(report, lang="zh")
+        for canary in ("secret-flagship", "secret-economy", "CANARY-SESSION-999", "/Users/canary"):
+            self.assertNotIn(canary, dumped)
+            self.assertNotIn(canary, md_en)
+            self.assertNotIn(canary, md_zh)
+
+        # Invalid target_cache_hit must raise ValueError
+        for bad_target in (True, False, -0.01, 1.01, float("nan"), float("inf"), float("-inf"), "0.75", None):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_target!r}"):
+                audit_core.estimate_savings_potential([], rates_table=rates, target_cache_hit=bad_target)  # type: ignore[arg-type]
+
+        # Valid target_cache_hit boundaries 0.0 and 1.0
+        for ok_target in (0.0, 1.0, 0, 1):
+            rep_ok = audit_core.estimate_savings_potential(records, rates_table=rates, target_cache_hit=ok_target)
+            json.dumps(rep_ok, allow_nan=False)
+            _assert_no_neg_zero(self, rep_ok)
+
+        # Empty & malformed record containers / records
+        for bad_records in (None, "not-a-list", 42, {}, [None, "bad", {"model": "secret-flagship", "total": float("nan")}]):
+            rep_bad = audit_core.estimate_savings_potential(bad_records, rates_table=rates)  # type: ignore[arg-type]
+            json.dumps(rep_bad, allow_nan=False)
+            _assert_no_neg_zero(self, rep_bad)
+
+        # Non-dict rates_table treats token-bearing records as unpriced
+        rep_bad_rates = audit_core.estimate_savings_potential(records, rates_table="invalid")  # type: ignore[arg-type]
+        self.assertEqual(0, rep_bad_rates["priced_records"])
+        self.assertEqual(1, rep_bad_rates["unpriced_records"])
+        self.assertEqual(1600, rep_bad_rates["unpriced_tokens"])
+
+    def test_render_savings_radar_markdown_bilingual_and_injection_defense(self):
+        # Full EN/ZH rendering with tiny positive USD not masked as $0.00
+        rates = {"acme-pro": [3.0, 15.0, 0.3, 3.75, 15.0]}
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="acme-pro", inp=800, cache_read=200, out=500,
+        )
+        rep = audit_core.estimate_savings_potential([rec], rates_table=rates)
+        en = audit_core.render_savings_radar_markdown(rep, lang="en")
+        zh = audit_core.render_savings_radar_markdown(rep, lang="zh")
+        self.assertIn("### Savings Radar", en)
+        self.assertIn("$0.0015", en)
+        self.assertIn("Cache optimization", en)
+        self.assertIn("Short-turn routing", en)
+        self.assertIn("Reasoning overhead", en)
+        self.assertIn("Estimated from reference pricing, not actual billing.", en)
+
+        self.assertIn("### 省钱雷达", zh)
+        self.assertIn("$0.0015", zh)
+        self.assertIn("缓存命中优化", zh)
+        self.assertIn("短轮次降级路由", zh)
+        self.assertIn("高推理开销诊断", zh)
+        self.assertIn("基于参考价格估算，非实际账单。", zh)
+
+        # Injection: 7-bit CSI/OSC/DCS/APC/PM/SOS, 8-bit C1, bidi, ZWSP-split path, UNC/Win/POSIX/file: paths, pipes
+        evil_summary = (
+            "ok \x1b[31mCSI\x1b[0m \x1b]0;OSC7\x07 \x1b]0;OSCST\x1b\\ "
+            "\x1bPDCS7\x1b\\ \x1b_APC7\x1b\\ \x1b^PM7\x1b\\ \x1bXSOS7\x1b\\ "
+            "\x9b31mC1CSI\x9b0m \x9d0;C1OSC\x9c \x90C1DCS\x9c \x9fC1APC\x9c \x9eC1PM\x9c \x98C1SOS\x9c "
+            "\u202e\u2066\ufeff "
+            "/Users/alice/My Project/secret.py "
+            "/Us\u200bers/bob/hidden.txt "
+            "C:\\Users\\Alice Smith\\My Docs\\secret.log "
+            "\\\\fileserver\\shared folder\\payroll.xlsx "
+            "file:///Users/carol/My%20Repo/token.txt "
+            "file:///Users/dave/My Repo/key.txt "
+            "zhipu/glm-5.3-flash evil\\|col\n|injected|"
+        )
+        injected = {
+            "schema_version": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "unpriced_tokens": 0,
+            "total_priced_spend_usd": 1.0,
+            "total_estimated_savings_usd": 0.5,
+            "savings_pct": 50.0,
+            "target_cache_hit": 0.75,
+            "levers": [
+                {
+                    "code": "cache_optimization",
+                    "estimated_savings_usd": 0.5,
+                    "affected_records": 1,
+                    "confidence": "medium",
+                    "en": evil_summary,
+                    "zh": evil_summary,
+                    "evidence": {},
+                }
+            ],
+        }
+        safe = audit_core.render_savings_radar_markdown(injected, lang="en")
+        row_lines = [ln for ln in safe.splitlines() if ln.startswith("| Cache optimization |")]
+        self.assertEqual(1, len(row_lines))
+        row = row_lines[0]
+        for forbidden in (
+            "\x1b", "\x9b", "\x9d", "\x90", "\x9f", "\x9e", "\x98", "\x9c", "\x07",
+            "\u202e", "\u2066", "\u200b", "\ufeff",
+            "OSC7", "OSCST", "DCS7", "APC7", "PM7", "SOS7",
+            "C1OSC", "C1DCS", "C1APC", "C1PM", "C1SOS", "31m",
+            "/Users/alice", "My Project", "secret.py",
+            "bob/hidden.txt", "Alice Smith", "secret.log",
+            "fileserver", "shared folder", "payroll.xlsx",
+            "carol", "token.txt", "dave", "key.txt",
+        ):
+            self.assertNotIn(forbidden, row, f"Leaked {forbidden!r} in {row!r}")
+        # Legitimate vendor/model preserved; table column count stays exact (6 unescaped pipes)
+        self.assertIn("zhipu/glm-5.3-flash", row)
+        self.assertIn("evil\\\\\\|col", row)
+        self.assertEqual(6, len(re.findall(r"(?<!\\)\|", row)))
+
+        # Malformed / NaN / Inf / negative reports never crash or emit nan/inf
+        for bad in (
+            None, "bad", 42, {},
+            {
+                "priced_records": 1,
+                "total_priced_spend_usd": float("nan"),
+                "total_estimated_savings_usd": float("-inf"),
+                "savings_pct": -5.0,
+                "target_cache_hit": float("nan"),
+                "levers": [
+                    None,
+                    {
+                        "code": "cache_optimization",
+                        "estimated_savings_usd": -0.0,
+                        "affected_records": float("inf"),
+                        "confidence": "high",
+                        "en": "ok",
+                    },
+                    {
+                        "code": "bad\n|code|",
+                        "estimated_savings_usd": float("nan"),
+                        "affected_records": -3,
+                        "confidence": "unknown",
+                        "en": None,
+                    },
+                ],
+            },
+        ):
+            rendered = audit_core.render_savings_radar_markdown(bad, lang="en")  # type: ignore[arg-type]
+            self.assertIsInstance(rendered, str)
+            low = rendered.lower().replace("insufficient", "").replace("info", "")
+            self.assertNotIn("nan", low)
+            self.assertNotIn("inf", low)
+
+    def test_r159_unterminated_escapes_charset_and_space_path_redaction(self):
+        hostile = (
+            "ok \x1b]0;OSC_UNTERM \x1b(Bafter file:/Users/alice/secret.log "
+            "file:///tmp/a.log openai/gpt-5 ~bob/my docs/secret.key "
+            "C:\\Users\\Alice v2.0\\My Docs\\secret.log /Users/John Doe/my file.txt"
+        )
+        rep = {
+            "priced_records": 1,
+            "total_priced_spend_usd": 5.0,
+            "total_estimated_savings_usd": 1.0,
+            "savings_pct": 20.0,
+            "levers": [
+                {
+                    "code": "cache_optimization",
+                    "estimated_savings_usd": 1.0,
+                    "affected_records": 1,
+                    "confidence": "high",
+                    "en": hostile,
+                    "zh": hostile,
+                }
+            ],
+        }
+        md = audit_core.render_savings_radar_markdown(rep, lang="en")
+        for canary in ("OSC_UNTERM", "(B", "alice", "bob", "Alice", "John", "Doe", "secret", "file.txt", "Docs"):
+            self.assertNotIn(canary, md, md)
+        self.assertIn("openai/gpt-5", md)
+
+
 if __name__ == "__main__":
     unittest.main()
