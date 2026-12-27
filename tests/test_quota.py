@@ -2934,6 +2934,8 @@ class OfficialQuotaHeadroomAndMarkdownTests(unittest.TestCase):
             self.assertEqual(7, unescaped_pipes, msg=f"bad column count in: {line!r}")
 
     def test_r156_unc_c1_space_paths_and_uppercase_file_uri_redaction(self):
+        from tokens_cli import quota_official
+
         hostile_rows = [
             {
                 "window": "//server/share/secret.txt",
