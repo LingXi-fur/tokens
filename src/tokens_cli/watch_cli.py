@@ -128,6 +128,7 @@ _STRINGS = {
         "err_max_ticks": "error: --max-ticks requires a single integer between 1 and 100000",
         "err_max_ticks_once": "error: --max-ticks cannot be combined with --once",
         "err_oneline_conflict": "error: --oneline cannot be combined with --json or --compact",
+        "err_compact_conflict": "error: --compact cannot be combined with --json or --oneline",
         "oneline_prefix": "tokens:",
         "oneline_unavailable": "tokens: data unavailable",
         "oneline_tokens": "{count} tok",
@@ -177,6 +178,7 @@ _STRINGS = {
         "err_max_ticks": "错误：--max-ticks 需要且仅需一个 1 到 100000 之间的整数",
         "err_max_ticks_once": "错误：--max-ticks 不能与 --once 同时使用",
         "err_oneline_conflict": "错误：--oneline 不能与 --json 或 --compact 同时使用",
+        "err_compact_conflict": "错误：--compact 不能与 --json 或 --oneline 同时使用",
         "oneline_prefix": "用量:",
         "oneline_unavailable": "用量: 数据不可用",
         "oneline_tokens": "{count} tok",
@@ -1097,6 +1099,48 @@ def _evaluate_alert(snapshot, alert_usd, alert_tokens=None) -> dict:
         "tokens_triggered": tokens_triggered,
         "reasons": reasons,
     }
+
+
+def _has_quiet_alert(
+    snapshot,
+    *,
+    budget_cfg=None,
+    no_budget: bool = False,
+    alert_usd=None,
+    alert_tokens=None,
+    alert_state=None,
+    resolved_budget=None,
+    anomaly=None,
+) -> bool:
+    """Return True when a snapshot warrants output under ``--quiet`` mode.
+
+    Triggers on USD/token alert thresholds, budget ``warn``/``over`` status,
+    or a burn-rate spike anomaly. Unavailable snapshots stay silent.
+    """
+    if not _has_snapshot(snapshot):
+        return False
+    if alert_state is None:
+        alert_state = _evaluate_alert(snapshot, alert_usd, alert_tokens)
+    if alert_state.get("triggered"):
+        return True
+    if resolved_budget is None:
+        resolved_budget = _resolve_budget(snapshot, budget_cfg, no_budget=no_budget)
+    if isinstance(resolved_budget, dict) and (
+        resolved_budget.get("status") in ("warn", "over")
+        or bool(resolved_budget.get("warn"))
+    ):
+        return True
+    if anomaly is None:
+        tokens_per_hour = _compute_tokens_per_hour(snapshot)
+        burn_rate, _est_eod = _compute_burn_rate(snapshot)
+        anomaly = compute_burn_anomaly(
+            _extract_hourly_series_raw(snapshot),
+            tokens_per_hour,
+            burn_rate,
+        )
+    if isinstance(anomaly, dict) and bool(anomaly.get("is_spike")):
+        return True
+    return False
 
 
 class _BellTracker:
@@ -2183,6 +2227,142 @@ def render_oneline(
     return " ".join(" | ".join(parts).split())
 
 
+def _render_compact_frame(
+    current,
+    previous,
+    *,
+    cols: int,
+    lang: str,
+    strings: dict,
+    use_unicode: bool,
+    budget_cfg=None,
+    no_budget: bool = False,
+    alert_usd=None,
+    alert_tokens=None,
+    no_sparkline: bool = False,
+) -> str:
+    """Render a high-density 3-4 line compact HUD for narrow sidebars/panes."""
+    is_demo = isinstance(current, dict) and bool(current.get("demo"))
+
+    if not _has_snapshot(current):
+        err = _sanitize_text(current.get("error")) if isinstance(current, dict) else ""
+        status_val = strings["unavailable"]
+        if err:
+            status_val = f"{status_val} ({err})"
+        return "\n".join(
+            (
+                _truncate_line(f"{strings['title']} | {status_val}", cols),
+                _truncate_line(f"{strings['hint']}: {strings['serve_hint']}", cols),
+            )
+        )
+
+    resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
+    has_both_budgets = bool(
+        resolved_budget is not None
+        and resolved_budget.get("monthly_usd") is not None
+        and resolved_budget.get("daily_usd") is not None
+    )
+
+    # Line 1: title + today spend + single-budget status + optional demo marker.
+    header_parts = [strings["title"]]
+    cost_text = _format_cost(current.get("cost_usd"))
+    if cost_text != DASH:
+        header_parts.append(cost_text)
+    if resolved_budget is not None and not has_both_budgets:
+        pct = _non_negative_number(resolved_budget.get("month_percent"))
+        if pct is None:
+            pct = _non_negative_number(resolved_budget.get("daily_percent"))
+        badge = _budget_status_badge(resolved_budget, strings)
+        if pct is not None:
+            header_parts.append(f"{min(int(round(pct)), 9999)}% {badge}")
+        else:
+            header_parts.append(badge)
+    if is_demo:
+        header_parts.append(strings["demo_banner"])
+    lines = [_truncate_line(" | ".join(header_parts), cols)]
+
+    # Preserve untruncated dual-budget scope rows + badge when both limits exist.
+    if has_both_budgets:
+        budget_rows = _format_budget_rows(
+            resolved_budget,
+            strings,
+            compact=True,
+            show_bar=cols >= 48,
+        )
+        if budget_rows:
+            label_width = max(_display_width(label) for label, _ in budget_rows)
+            for label, value in budget_rows:
+                if label:
+                    row_text = f"{_pad_right(label, label_width)}: {value}"
+                else:
+                    row_text = f"{' ' * (label_width + 2)}{value}"
+                lines.append(_truncate_line(row_text, cols))
+
+    # Line 2: tokens + cache hit rate + throughput rate.
+    tokens_per_min, _usd_per_hour = _compute_rates(current, previous)
+    tokens_per_hour = _compute_tokens_per_hour(current)
+    cache_hit_rate = _compute_cache_hit_rate(current)
+    tok_count = _format_oneline_count(current.get("tokens"))
+    metric_parts = []
+    if tok_count != DASH:
+        metric_parts.append(strings["oneline_tokens"].format(count=tok_count))
+    else:
+        metric_parts.append(DASH)
+    hit = _finite_number(cache_hit_rate)
+    if hit is not None and 0.0 <= hit <= 1.0:
+        metric_parts.append(f"{strings['cache_label']} {hit * 100.0:.1f}%")
+    vel_text = _format_tokens_per_hour(tokens_per_hour, lang=lang)
+    if vel_text:
+        metric_parts.append(vel_text)
+    elif tokens_per_min is not None:
+        metric_parts.append(_format_token_rate(tokens_per_min))
+    lines.append(_truncate_line(" | ".join(metric_parts), cols))
+
+    # Line 3: mini sparkline + peak and/or burn spike badge (omitted if empty).
+    burn_rate, _est_eod = _compute_burn_rate(current)
+    anomaly = compute_burn_anomaly(
+        _extract_hourly_series_raw(current),
+        tokens_per_hour,
+        burn_rate,
+    )
+    spike_badge = _format_spike_badge(anomaly, strings)
+    activity_data = _extract_activity_sparkline(current, no_sparkline=no_sparkline)
+    line3 = ""
+    if activity_data is not None and spike_badge:
+        suffix = f" | {spike_badge}"
+        spark_avail = cols - _display_width(suffix)
+        if spark_avail >= 4:
+            act_text = _format_activity_line(
+                activity_data,
+                strings,
+                avail_width=spark_avail,
+                unicode_ok=use_unicode,
+            )
+            line3 = (act_text + suffix) if act_text else spike_badge
+        else:
+            line3 = spike_badge
+    elif activity_data is not None:
+        line3 = _format_activity_line(
+            activity_data,
+            strings,
+            avail_width=cols,
+            unicode_ok=use_unicode,
+        )
+    elif spike_badge:
+        line3 = spike_badge
+    if line3:
+        lines.append(_truncate_line(line3, cols))
+
+    # Line 4: alert banner (only when threshold is triggered).
+    alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
+    if alert_state["triggered"]:
+        banner = _format_alert_banner(alert_state, strings)
+        if banner:
+            lines.append(_truncate_line(banner, cols))
+
+    return "\n".join(lines)
+
+
 def render_frame(
     current,
     previous=None,
@@ -2214,6 +2394,21 @@ def render_frame(
             cols = max(MIN_WIDTH, int(width))
         except (TypeError, ValueError):
             cols = COMPACT_WIDTH if is_compact else DEFAULT_WIDTH
+
+    if is_compact:
+        return _render_compact_frame(
+            current,
+            previous,
+            cols=cols,
+            lang=lang,
+            strings=strings,
+            use_unicode=use_unicode,
+            budget_cfg=budget_cfg,
+            no_budget=no_budget,
+            alert_usd=alert_usd,
+            alert_tokens=alert_tokens,
+            no_sparkline=no_sparkline,
+        )
 
     heavy_rule = "=" * cols
     light_rule = "-" * cols
@@ -2543,6 +2738,7 @@ def _run_live_tty(
     alert_tokens=None,
     bell: bool = False,
     compact: bool = False,
+    quiet: bool = False,
     no_sparkline: bool = False,
     export_snapshot=None,
     max_ticks=None,
@@ -2632,10 +2828,19 @@ def _run_live_tty(
                 except (OSError, ValueError):
                     _safe_write(sys.stderr, strings["err_export_write"] + "\n")
                     return 1
+            should_emit = (not quiet) or _has_quiet_alert(
+                current,
+                budget_cfg=budget_cfg,
+                no_budget=no_budget,
+                alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
+                alert_state=alert_state,
+            )
             previous = current if ok else None
-            footer = _truncate_line(strings["quit_hint"], cols)
-            _safe_write(stdout, bell_prefix + _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
-            stdout.flush()
+            if should_emit:
+                footer = _truncate_line(strings["quit_hint"], cols)
+                _safe_write(stdout, bell_prefix + _SCREEN_HOME_CLEAR + frame + "\n" + footer + "\n")
+                stdout.flush()
 
             if max_ticks is not None and step >= max_ticks:
                 return 0
@@ -2676,6 +2881,7 @@ def _run_poll_plain(
     alert_tokens=None,
     bell: bool = False,
     compact: bool = False,
+    quiet: bool = False,
     no_sparkline: bool = False,
     export_snapshot=None,
     oneline: bool = False,
@@ -2720,37 +2926,46 @@ def _run_poll_plain(
 
             alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
             bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
-            if oneline:
-                frame = render_oneline(
-                    current,
-                    previous if ok else None,
-                    lang=lang,
-                    budget_cfg=budget_cfg,
-                    no_budget=no_budget,
-                    alert_usd=alert_usd,
-                    alert_tokens=alert_tokens,
-                )
-            else:
-                raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
-                width = min(raw_width, COMPACT_WIDTH) if compact else raw_width
-                frame = render_frame(
-                    current,
-                    previous if ok else None,
-                    width=width,
-                    lang=lang,
-                    budget_cfg=budget_cfg,
-                    no_budget=no_budget,
-                    alert_usd=alert_usd,
-                    alert_tokens=alert_tokens,
-                    compact=compact,
-                    no_sparkline=no_sparkline,
-                    unicode_ok=_stream_supports_unicode_sparkline(
-                        sys.stdout, lang=lang, compact=compact
-                    ),
-                )
+            should_emit = (not quiet) or _has_quiet_alert(
+                current,
+                budget_cfg=budget_cfg,
+                no_budget=no_budget,
+                alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
+                alert_state=alert_state,
+            )
+            if should_emit:
+                if oneline:
+                    frame = render_oneline(
+                        current,
+                        previous if ok else None,
+                        lang=lang,
+                        budget_cfg=budget_cfg,
+                        no_budget=no_budget,
+                        alert_usd=alert_usd,
+                        alert_tokens=alert_tokens,
+                    )
+                else:
+                    raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
+                    width = min(raw_width, COMPACT_WIDTH) if compact else raw_width
+                    frame = render_frame(
+                        current,
+                        previous if ok else None,
+                        width=width,
+                        lang=lang,
+                        budget_cfg=budget_cfg,
+                        no_budget=no_budget,
+                        alert_usd=alert_usd,
+                        alert_tokens=alert_tokens,
+                        compact=compact,
+                        no_sparkline=no_sparkline,
+                        unicode_ok=_stream_supports_unicode_sparkline(
+                            sys.stdout, lang=lang, compact=compact
+                        ),
+                    )
+                _safe_write(sys.stdout, bell_prefix + frame + "\n")
+                sys.stdout.flush()
             previous = current if ok else None
-            _safe_write(sys.stdout, bell_prefix + frame + "\n")
-            sys.stdout.flush()
 
             if max_ticks is not None and tick >= max_ticks:
                 break
@@ -2858,7 +3073,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compact",
         action="store_true",
-        help="Use narrow-screen layout suited for tmux split panes (<60 cols).",
+        help="Use compact 3-4 line narrow-screen HUD for sidebars/tmux panes (<60 cols).",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress output unless an alert, budget warn/over, or burn spike triggers.",
     )
     parser.add_argument(
         "--oneline",
@@ -3008,6 +3228,9 @@ def run_cli(raw_argv=None) -> int:
     if args.oneline and (args.json or args.compact):
         _safe_write(sys.stderr, _STRINGS[err_lang]["err_oneline_conflict"] + "\n")
         return 2
+    if args.compact and args.json:
+        _safe_write(sys.stderr, _STRINGS[err_lang]["err_compact_conflict"] + "\n")
+        return 2
 
     alert_usd = None
     if args.alert_usd is not None:
@@ -3073,14 +3296,35 @@ def run_cli(raw_argv=None) -> int:
                 return 1
 
         if args.json:
-            _safe_write(
-                sys.stdout,
-                json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
-            )
-            sys.stdout.flush()
+            if not args.quiet or _has_quiet_alert(
+                current,
+                budget_cfg=budget_cfg,
+                no_budget=args.no_budget,
+                alert_usd=alert_usd,
+                alert_tokens=alert_tokens,
+                resolved_budget=payload.get("budget") if payload else None,
+                anomaly=payload.get("anomaly") if payload else None,
+            ):
+                _safe_write(
+                    sys.stdout,
+                    json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
+                )
+                sys.stdout.flush()
             return 0 if ok else 1
 
         alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
+        if args.quiet and not _has_quiet_alert(
+            current,
+            budget_cfg=budget_cfg,
+            no_budget=args.no_budget,
+            alert_usd=alert_usd,
+            alert_tokens=alert_tokens,
+            alert_state=alert_state,
+            resolved_budget=payload.get("budget") if payload else None,
+            anomaly=payload.get("anomaly") if payload else None,
+        ):
+            return 0 if ok else 1
+
         bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
         if args.oneline:
             line = render_oneline(
@@ -3118,7 +3362,7 @@ def run_cli(raw_argv=None) -> int:
         sys.stdout.flush()
         return 0 if ok else 1
 
-    if args.oneline or not interactive:
+    if args.oneline or args.quiet or not interactive:
         return _run_poll_plain(
             port=args.port,
             interval=args.interval,
@@ -3130,6 +3374,7 @@ def run_cli(raw_argv=None) -> int:
             alert_tokens=alert_tokens,
             bell=args.bell,
             compact=args.compact,
+            quiet=args.quiet,
             no_sparkline=args.no_sparkline,
             export_snapshot=export_snapshot,
             oneline=args.oneline,
@@ -3146,6 +3391,7 @@ def run_cli(raw_argv=None) -> int:
         alert_tokens=alert_tokens,
         bell=args.bell,
         compact=args.compact,
+        quiet=args.quiet,
         no_sparkline=args.no_sparkline,
         export_snapshot=export_snapshot,
         max_ticks=max_ticks,
