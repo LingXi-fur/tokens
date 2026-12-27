@@ -5472,6 +5472,37 @@ class SetupDoctorTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
 
+    def test_r158_toml_syntax_edge_cases_and_c1_escape_stripping(self):
+        # Valid TOML cases must pass both _check_toml_syntax and Py3.9/3.10 fallback.
+        valid_cases = [
+            "  [custom.tokens]\n  command = \"tokens line\"\n",
+            '["a]b"]\nk = 1\n',
+            'a = """hello""""\n',
+            "\ufeff[custom.tokens]\nwhen = true\n",
+        ]
+        for raw in valid_cases:
+            with self.subTest(valid=raw):
+                self.assertTrue(setup_cli._check_toml_syntax(raw))
+                self.assertTrue(setup_cli._check_toml_syntax_fallback(raw))
+
+        # Invalid TOML cases must fail both _check_toml_syntax and fallback.
+        invalid_cases = [
+            "a =\n",
+            "a = # only comment\n",
+            'a = """hi""" garbage\n',
+            "[unclosed\nk = 1\n",
+        ]
+        for raw in invalid_cases:
+            with self.subTest(invalid=raw):
+                self.assertFalse(setup_cli._check_toml_syntax(raw))
+                self.assertFalse(setup_cli._check_toml_syntax_fallback(raw))
+
+        # P3-1: 8-bit C1 OSC / DCS / APC / PM / unterminated OSC stripped cleanly.
+        dirty = "\x9d0;OSC_C1\x9c\x1bPDCS_LEAK\x1b\\\x9fAPC_LEAK\x9c\x1b]0;UNTERM_OSC"
+        cleaned = setup_cli._strip_ansi_bidi_ctrl(dirty)
+        for canary in ("OSC_C1", "DCS_LEAK", "APC_LEAK", "UNTERM_OSC"):
+            self.assertNotIn(canary, cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

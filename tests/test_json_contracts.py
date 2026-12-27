@@ -1456,6 +1456,34 @@ class AlertsWebhookTests(unittest.TestCase):
                             self.assertEqual(1.0, math.copysign(1.0, payload["threshold_usd"]))
                         self.assertIsNone(payload["baseline_usd"])
 
+    def test_r158_space_path_tails_trailing_ip_dot_and_leading_zero_port(self):
+        from tokens_cli import alerts
+
+        # P2-2: space-containing path tails must be fully scrubbed.
+        hostile_msg = (
+            "check /Users/John Doe/my file.txt and //server/share/my file.txt "
+            "and \\\\server\\share\\my file.txt and ~/my documents/secret.txt "
+            "and \\Users\\John Doe\\secret.txt"
+        )
+        payload = alerts.format_webhook_payload(
+            {"rule": "session_usd", "severity": "warning", "cost_usd": 5.0, "message": hostile_msg},
+            target="generic",
+            lang="en",
+        )
+        dumped = json.dumps(payload, allow_nan=False)
+        for canary in ("John", "Doe", "file.txt", "secret.txt", "documents", "server", "share"):
+            self.assertNotIn(canary, dumped, dumped)
+
+        # P3-3: IP literal with trailing dot and leading-zero port must be rejected.
+        for bad_url in (
+            "https://8.8.8.8./hook",
+            "https://hooks.slack.com:0443/services/T00/B00/XXX",
+            "https://[2606:4700:4700::1111]:0443/hook",
+        ):
+            ok, reason = alerts.validate_webhook_url(bad_url)
+            self.assertFalse(ok, f"should reject {bad_url!r}, got ok")
+            self.assertNotIn(bad_url, reason)
+
 
 if __name__ == "__main__":
     unittest.main()

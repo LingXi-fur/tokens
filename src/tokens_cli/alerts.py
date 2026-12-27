@@ -1100,26 +1100,27 @@ _WEBHOOK_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 _WEBHOOK_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 _WEBHOOK_LINE_BREAKS_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
 _WEBHOOK_FILE_URI_RE = re.compile(
-    r"(?i)\bfile:[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*"
+    r"(?i)\bfile:[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
 )
 _WEBHOOK_UNC_RE = re.compile(
-    r"\\\\[^\\/\s'\"<>|;,)\]}]+\\[^\\/\s'\"<>|;,)\]}]+(?:\\[^\s'\"<>|;,)\]}]*)*"
+    r"\\\\[^\\/\s'\"<>|;,)\]}]+\\[^\\/\s'\"<>|;,)\]}]+(?:\\[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+\\[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?)?"
 )
 _WEBHOOK_UNC_FWD_RE = re.compile(
-    r"//[^\\/\s'\"<>|;,)\]}]+/[^\\/\s'\"<>|;,)\]}]+(?:/[^\s'\"<>|;,)\]}]*)*"
+    r"//[^\\/\s'\"<>|;,)\]}]+/[^\\/\s'\"<>|;,)\]}]+(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?)?"
 )
 _WEBHOOK_WIN_ABS_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*"
+    r"(?i)(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
 )
 _WEBHOOK_WIN_ROOT_BS_RE = re.compile(
-    r"(?i)\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]}]*|\b)"
+    r"(?i)\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+\\[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?|\b)"
 )
 _WEBHOOK_POSIX_ROOT_RE = re.compile(
     r"(?i)(?:[^\s/:'\"<>|;,(\[{]{0,64})?/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)"
-    r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*|\b)"
+    r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?|\b)"
 )
 _WEBHOOK_TILDE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*")
+    r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
+)
 _WEBHOOK_POSIX_MULTI_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])/(?:[^\s/'\"<>|;,)\]}]+/)+[^\s'\"<>|;,)\]}]*")
 _WEBHOOK_AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)(?!\[redacted\])\S+")
@@ -1247,11 +1248,20 @@ def validate_webhook_url(url):
         after_bracket = netloc[close_idx + 1:]
         if after_bracket:
             port_text = after_bracket[1:]
-            if not after_bracket.startswith(":") or not (port_text.isascii() and port_text.isdigit()):
+            if (
+                not after_bracket.startswith(":")
+                or not (port_text.isascii() and port_text.isdigit())
+                or port_text.startswith("0")
+            ):
                 return False, "invalid_port"
     elif ":" in netloc:
         host_part, sep, port_part = netloc.partition(":")
-        if not host_part or not sep or not (port_part.isascii() and port_part.isdigit()):
+        if (
+            not host_part
+            or not sep
+            or not (port_part.isascii() and port_part.isdigit())
+            or port_part.startswith("0")
+        ):
             return False, "invalid_port"
 
     try:
@@ -1279,6 +1289,8 @@ def validate_webhook_url(url):
     except ValueError:
         ip_obj = None
     if ip_obj is not None:
+        if host.endswith("."):
+            return False, "invalid_host"
         if not _is_public_ip_address(ip_obj, ipaddress):
             return False, "non_public_ip"
         return True, "ok"

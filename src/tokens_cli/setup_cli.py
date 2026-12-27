@@ -5123,8 +5123,9 @@ def format_setup_export_uninstall_script(
     return "\n".join(lines) + "\n"
 
 
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_ANSI_DCS_RE = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 _BIDI_CHARS = frozenset((
     "\u061c",
     "\u200e",
@@ -5150,6 +5151,7 @@ def _resolve_which(which=None):
 
 def _strip_ansi_bidi_ctrl(value):
     text = _ANSI_OSC_RE.sub("", str(value))
+    text = _ANSI_DCS_RE.sub("", text)
     text = _ANSI_CSI_RE.sub("", text)
     return "".join(
         " " if (
@@ -5168,11 +5170,55 @@ def _escape_markdown_cell(value):
     return cleaned.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def _check_toml_syntax(raw):
-    """Return True if *raw* passes basic TOML structural checks, else False.
+def _valid_toml_header_line(stripped):
+    """Validate a TOML table (`[...]`) or array-of-tables (`[[...]]`) header line."""
+    is_array = stripped.startswith("[[")
+    open_len = 2 if is_array else 1
+    close_tok = "]]" if is_array else "]"
+    i = open_len
+    n = len(stripped)
+    quote = None
+    escaped = False
+    found_close = -1
+    while i < n:
+        ch = stripped[i]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            return False
+        if stripped[i:i + open_len] == close_tok:
+            found_close = i
+            break
+        i += 1
+    if quote is not None or found_close < 0:
+        return False
+    inner = stripped[open_len:found_close].strip()
+    if not inner:
+        return False
+    rest = stripped[found_close + open_len:].strip()
+    return not rest or rest.startswith("#")
 
-    Pure stdlib and Python 3.9+ compatible (no ``tomllib`` required).
-    """
+
+def _check_toml_syntax_fallback(raw):
+    """Pure-stdlib Python 3.9/3.10 TOML structural checker."""
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
     in_str = None
     escaped = False
     array_depth = 0
@@ -5183,25 +5229,32 @@ def _check_toml_syntax(raw):
                 continue
             if array_depth == 0:
                 if stripped.startswith("["):
-                    if stripped.startswith("[["):
-                        if not re.match(r"^\[\[\s*[^\]]+?\s*\]\]\s*(?:#.*)?$", line):
-                            return False
-                    elif not re.match(r"^\[\s*[^\]]+?\s*\]\s*(?:#.*)?$", line):
+                    if not _valid_toml_header_line(stripped):
                         return False
                     continue
                 if "=" not in stripped:
                     return False
-                key_part = stripped.split("=", 1)[0].strip()
-                if not key_part:
+                key_part, rhs = stripped.split("=", 1)
+                if not key_part.strip():
+                    return False
+                rhs_stripped = rhs.strip()
+                if not rhs_stripped or rhs_stripped.startswith("#"):
                     return False
         i = 0
         n = len(line)
+        closed_triple_at = None
         while i < n:
             ch = line[i]
             if in_str in ('"""', "'''"):
                 if line[i:i + 3] == in_str and not escaped:
+                    qch = in_str[0]
+                    # TOML allows 1 or 2 trailing quotes before closing triple-quote (e.g. `""""` / `"""""`).
+                    run_end = i + 3
+                    while run_end < n and line[run_end] == qch and (run_end - i) < 5:
+                        run_end += 1
                     in_str = None
-                    i += 3
+                    i = run_end
+                    closed_triple_at = i
                     continue
                 if in_str == '"""' and ch == "\\":
                     escaped = not escaped
@@ -5225,6 +5278,9 @@ def _check_toml_syntax(raw):
                 continue
             if ch == "#":
                 break
+            if closed_triple_at is not None and array_depth == 0:
+                if ch not in (" ", "\t", "\r", "\n"):
+                    return False
             if line[i:i + 3] in ('"""', "'''"):
                 in_str = line[i:i + 3]
                 escaped = False
@@ -5245,6 +5301,29 @@ def _check_toml_syntax(raw):
         if in_str in ('"', "'"):
             return False
     return in_str is None and array_depth == 0
+
+
+def _check_toml_syntax(raw):
+    """Return True if *raw* passes TOML syntax validation, else False.
+
+    Uses stdlib ``tomllib`` on Python 3.11+ and a hardened pure-stdlib fallback
+    on Python 3.9/3.10.
+    """
+    if not isinstance(raw, str):
+        return False
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
+    try:
+        import tomllib as _tomllib
+    except ImportError:
+        _tomllib = None
+    if _tomllib is not None:
+        try:
+            _tomllib.loads(raw)
+            return True
+        except Exception:
+            return False
+    return _check_toml_syntax_fallback(raw)
 
 
 def _doctor_finding(target, code, severity, lang, msg_key, fix_key, *, msg_kwargs=None, fix_kwargs=None):
