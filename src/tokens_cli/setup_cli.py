@@ -53,6 +53,22 @@ TARGET_SKETCHYBAR = "sketchybar"
 TARGET_WAYBAR = "waybar"
 TARGET_STATUS = "status"
 TARGET_LIST = "list"
+TARGET_DOCTOR = "doctor"
+
+DOCTOR_SCHEMA_VERSION = 1
+DOCTOR_HEALTH_HEALTHY = "healthy"
+DOCTOR_HEALTH_WARNING = "warning"
+DOCTOR_HEALTH_ERROR = "error"
+DOCTOR_HEALTH_NOT_DETECTED = "not_detected"
+DOCTOR_SEVERITY_WARNING = "warning"
+DOCTOR_SEVERITY_ERROR = "error"
+DOCTOR_CODE_MISSING_BINARY = "missing_tokens_binary"
+DOCTOR_CODE_INVALID_SYNTAX = "invalid_config_syntax"
+DOCTOR_CODE_UNEXPECTED_SHAPE = "unexpected_config_shape"
+DOCTOR_CODE_UNREADABLE = "unreadable_config"
+DOCTOR_CODE_CONFLICT = "target_conflict"
+DOCTOR_CODE_NOT_EXECUTABLE = "script_not_executable"
+_DOCTOR_ONLY_FLAGS = ("--markdown",)
 
 STATUS_SCHEMA_VERSION = 1
 STATUS_STATE_CONFIGURED = "configured"
@@ -356,6 +372,73 @@ _SETUP_TEXT = {
         "export_uninstall_empty": "No installed tokens-managed integrations to uninstall.",
         "export_uninstall_conflicts_heading": "Skipped conflicts (externally managed; never touched automatically):",
         "export_uninstall_conflict_item": "conflict: {target} (inspect manually before making changes)",
+        "doctor_title": "Setup integration doctor",
+        "doctor_subtitle": "read-only · no files modified · no paths or secrets shown",
+        "doctor_subtitle_ascii": "read-only - no files modified - no paths or secrets shown",
+        "doctor_all_ok": (
+            "Setup doctor: OK ({total} targets · {healthy} healthy · "
+            "{not_detected} not detected · tokens on PATH)"
+        ),
+        "doctor_all_ok_ascii": (
+            "Setup doctor: OK ({total} targets - {healthy} healthy - "
+            "{not_detected} not detected - tokens on PATH)"
+        ),
+        "doctor_summary": (
+            "Summary: {total} targets · {healthy} healthy · "
+            "{warning} warning · {error} error · {not_detected} not detected"
+        ),
+        "doctor_summary_ascii": (
+            "Summary: {total} targets - {healthy} healthy - "
+            "{warning} warning - {error} error - {not_detected} not detected"
+        ),
+        "doctor_findings_heading": "Findings:",
+        "doctor_severity_warning": "warning",
+        "doctor_severity_error": "error",
+        "doctor_scope_global": "cli",
+        "doctor_fix_label": "Fix",
+        "doctor_binary_ok": "on PATH",
+        "doctor_binary_missing": "missing from PATH",
+        "doctor_msg_missing_binary": "`tokens` command was not found on PATH.",
+        "doctor_fix_missing_binary": "Install via pipx/brew or use an absolute path to the `tokens` binary.",
+        "doctor_msg_invalid_json": "Config file contains invalid JSON syntax.",
+        "doctor_msg_invalid_toml": "Config file contains invalid TOML syntax.",
+        "doctor_msg_invalid_markers": "Tokens-managed marker block is malformed.",
+        "doctor_msg_unexpected_root": "Top-level JSON value must be an object.",
+        "doctor_msg_unexpected_container": "MCP server container key `{container}` must be a JSON object.",
+        "doctor_msg_unreadable": "Config file could not be read (permission, encoding, or symlink error).",
+        "doctor_msg_conflict": "Existing unmanaged or conflicting configuration detected.",
+        "doctor_msg_not_executable": "Managed plugin script is missing executable permission.",
+        "doctor_fix_inspect_target": "tokens setup {target} --dry-run",
+        "doctor_fix_dry_run_target": "tokens setup {target} --dry-run",
+        "doctor_fix_repair_script": "tokens setup {target}",
+        "doctor_fix_repair_config": "Repair the file syntax manually, then run `tokens setup {target} --dry-run`.",
+        "doctor_fix_unreadable": "Check file permissions, encoding, or symlink target, then re-run `tokens setup doctor`.",
+        "doctor_forbidden_flag": (
+            "error: {flag} cannot be used with `tokens setup doctor` (read-only)"
+        ),
+        "doctor_only_flag": (
+            "error: {flag} is only supported with `tokens setup doctor`"
+        ),
+        "doctor_format_mutex": (
+            "error: --json and --markdown cannot be used together"
+        ),
+        "doctor_duplicate_flag": (
+            "error: duplicate option {flag} for `tokens setup doctor`"
+        ),
+        "doctor_md_title": "## Setup Integration Doctor",
+        "doctor_md_status_ok": "OK",
+        "doctor_md_status_warn": "OK (with warnings)",
+        "doctor_md_status_fail": "Issues found",
+        "doctor_md_col_target": "Target",
+        "doctor_md_col_severity": "Severity",
+        "doctor_md_col_code": "Code",
+        "doctor_md_col_issue": "Issue",
+        "doctor_md_col_fix": "Fix",
+        "doctor_md_summary": (
+            "Targets: {total} | Healthy: {healthy} | Warning: {warning} | "
+            "Error: {error} | Not detected: {not_detected} | `tokens` binary: {binary}"
+        ),
+        "doctor_md_all_ok": "All checked integrations look healthy.",
     },
     "zh": {
         "installed": "已在 {path} 配置 Claude Code statusLine",
@@ -569,6 +652,73 @@ _SETUP_TEXT = {
         "export_uninstall_empty": "没有可卸载的已安装 tokens 管理集成项。",
         "export_uninstall_conflicts_heading": "已跳过的冲突项（由外部管理，绝不自动触碰）：",
         "export_uninstall_conflict_item": "冲突：{target}（请先手动核查后再调整）",
+        "doctor_title": "集成健康体检",
+        "doctor_subtitle": "只读检测 · 不修改任何文件 · 不输出路径或密钥",
+        "doctor_subtitle_ascii": "只读检测 - 不修改任何文件 - 不输出路径或密钥",
+        "doctor_all_ok": (
+            "集成健康体检：正常（共 {total} 项 · {healthy} 健康 · "
+            "{not_detected} 未检测到 · PATH 中已找到 tokens）"
+        ),
+        "doctor_all_ok_ascii": (
+            "集成健康体检：正常（共 {total} 项 - {healthy} 健康 - "
+            "{not_detected} 未检测到 - PATH 中已找到 tokens）"
+        ),
+        "doctor_summary": (
+            "汇总：共 {total} 项 · {healthy} 健康 · "
+            "{warning} 告警 · {error} 错误 · {not_detected} 未检测到"
+        ),
+        "doctor_summary_ascii": (
+            "汇总：共 {total} 项 - {healthy} 健康 - "
+            "{warning} 告警 - {error} 错误 - {not_detected} 未检测到"
+        ),
+        "doctor_findings_heading": "发现的问题：",
+        "doctor_severity_warning": "告警",
+        "doctor_severity_error": "错误",
+        "doctor_scope_global": "CLI",
+        "doctor_fix_label": "建议修复",
+        "doctor_binary_ok": "已在 PATH 中",
+        "doctor_binary_missing": "未在 PATH 中找到",
+        "doctor_msg_missing_binary": "未在当前 PATH 中找到 `tokens` 命令。",
+        "doctor_fix_missing_binary": "请通过 pipx/brew 安装，或使用 `tokens` 的绝对路径。",
+        "doctor_msg_invalid_json": "配置文件包含无效的 JSON 语法。",
+        "doctor_msg_invalid_toml": "配置文件包含无效的 TOML 语法。",
+        "doctor_msg_invalid_markers": "tokens 托管标记块格式异常。",
+        "doctor_msg_unexpected_root": "顶层 JSON 值必须是对象（object）。",
+        "doctor_msg_unexpected_container": "MCP 服务容器字段 `{container}` 必须是 JSON 对象。",
+        "doctor_msg_unreadable": "配置文件无法读取（权限、编码或符号链接异常）。",
+        "doctor_msg_conflict": "检测到现有的未托管或冲突配置。",
+        "doctor_msg_not_executable": "托管插件脚本缺少可执行权限。",
+        "doctor_fix_inspect_target": "tokens setup {target} --dry-run",
+        "doctor_fix_dry_run_target": "tokens setup {target} --dry-run",
+        "doctor_fix_repair_script": "tokens setup {target}",
+        "doctor_fix_repair_config": "请先手动修复配置文件语法，再运行 `tokens setup {target} --dry-run`。",
+        "doctor_fix_unreadable": "请检查文件权限、编码或符号链接目标后重试 `tokens setup doctor`。",
+        "doctor_forbidden_flag": (
+            "参数错误：`tokens setup doctor` 为只读命令，不能与 {flag} 同时使用"
+        ),
+        "doctor_only_flag": (
+            "参数错误：{flag} 仅支持与 `tokens setup doctor` 同时使用"
+        ),
+        "doctor_format_mutex": (
+            "参数错误：--json 与 --markdown 不能同时使用"
+        ),
+        "doctor_duplicate_flag": (
+            "参数错误：`tokens setup doctor` 不允许重复传入 {flag}"
+        ),
+        "doctor_md_title": "## 集成健康体检",
+        "doctor_md_status_ok": "正常",
+        "doctor_md_status_warn": "正常（含告警）",
+        "doctor_md_status_fail": "发现错误",
+        "doctor_md_col_target": "目标",
+        "doctor_md_col_severity": "级别",
+        "doctor_md_col_code": "代码",
+        "doctor_md_col_issue": "问题",
+        "doctor_md_col_fix": "修复建议",
+        "doctor_md_summary": (
+            "目标总数：{total} | 健康：{healthy} | 告警：{warning} | "
+            "错误：{error} | 未检测到：{not_detected} | `tokens` 命令：{binary}"
+        ),
+        "doctor_md_all_ok": "所有受检集成均健康。",
     },
 }
 
@@ -577,6 +727,17 @@ _SETUP_HELP = {
         "description": "Configure local integrations safely and reversibly.",
         "target_help": "integration to configure",
         "status_help": "show read-only detection status for all 16 integrations",
+        "doctor_help": "run read-only health diagnostics across all 16 integrations",
+        "doctor_desc": (
+            "Strictly read-only health checker for all 16 setup targets. "
+            "Checks whether `tokens` is on PATH, detects corrupt JSON/TOML/marker "
+            "syntax, unexpected config shapes, unreadable/broken symlinks, "
+            "unmanaged conflicts, and missing executable bits on managed plugin "
+            "scripts. Never modifies files, never reads AI CLI logs, and never "
+            "outputs local paths or secrets. Exits 0 when no error-level findings "
+            "are present, 1 when errors are found, and 2 on invalid arguments."
+        ),
+        "doctor_markdown": "print a compact GitHub Markdown diagnostic card",
         "status_desc": (
             "Strictly read-only inspector for all 16 setup targets (alias: list). "
             "Makes zero network calls and zero file writes, never prints file paths, "
@@ -736,6 +897,9 @@ _SETUP_HELP = {
             "Examples:\n"
             "  tokens setup status\n"
             "  tokens setup status --json\n"
+            "  tokens setup doctor\n"
+            "  tokens setup doctor --json\n"
+            "  tokens setup doctor --markdown\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
@@ -766,6 +930,13 @@ _SETUP_HELP = {
             "  tokens setup status --export-uninstall powershell\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
+        ),
+        "ex_doctor": (
+            "Examples:\n"
+            "  tokens setup doctor\n"
+            "  tokens setup doctor --json\n"
+            "  tokens setup doctor --markdown\n"
+            "  tokens setup doctor --lang zh"
         ),
         "ex_claude": (
             "Examples:\n"
@@ -883,6 +1054,15 @@ _SETUP_HELP = {
         "description": "安全、可逆地配置本地集成。",
         "target_help": "要配置的集成目标",
         "status_help": "只读检测全部 16 项集成的配置状态",
+        "doctor_help": "对全部 16 项集成执行只读健康体检",
+        "doctor_desc": (
+            "严格只读的集成健康体检命令，覆盖全部 16 个受支持目标。"
+            "检查 `tokens` 是否位于 PATH、检测损坏的 JSON/TOML/标记块语法、"
+            "异常配置根结构、不可读文件或失效符号链接、未托管冲突配置以及"
+            "托管插件脚本缺失可执行位。绝不修改文件、绝不读取 AI 对话日志、"
+            "绝不输出本地路径或密钥。无错误级问题时退出码 0，有错误时 1，参数非法时 2。"
+        ),
+        "doctor_markdown": "输出紧凑的 GitHub Markdown 诊断卡片",
         "status_desc": (
             "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
             "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
@@ -1018,6 +1198,9 @@ _SETUP_HELP = {
             "示例：\n"
             "  tokens setup status\n"
             "  tokens setup status --json\n"
+            "  tokens setup doctor\n"
+            "  tokens setup doctor --json\n"
+            "  tokens setup doctor --markdown\n"
             "  tokens setup claude-statusline --dry-run\n"
             "  tokens setup starship --dry-run\n"
             "  tokens setup tmux --dry-run\n"
@@ -1048,6 +1231,13 @@ _SETUP_HELP = {
             "  tokens setup status --export-uninstall powershell\n"
             "  tokens setup status --json\n"
             "  tokens setup status --lang zh"
+        ),
+        "ex_doctor": (
+            "示例：\n"
+            "  tokens setup doctor\n"
+            "  tokens setup doctor --json\n"
+            "  tokens setup doctor --markdown\n"
+            "  tokens setup doctor --lang zh"
         ),
         "ex_claude": (
             "示例：\n"
@@ -4933,6 +5123,824 @@ def format_setup_export_uninstall_script(
     return "\n".join(lines) + "\n"
 
 
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_ANSI_DCS_RE = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_BIDI_CHARS = frozenset((
+    "\u061c",
+    "\u200e",
+    "\u200f",
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+))
+
+
+def _resolve_which(which=None):
+    if which is not None:
+        return which
+    shutil_mod = globals().get("shutil") or __getattr__("shutil")
+    return shutil_mod.which
+
+
+def _strip_ansi_bidi_ctrl(value):
+    text = _ANSI_OSC_RE.sub("", str(value))
+    text = _ANSI_DCS_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    return "".join(
+        " " if (
+            ch < " "
+            or "\x7f" <= ch <= "\x9f"
+            or ch in ("\u2028", "\u2029")
+            or ch in _BIDI_CHARS
+        )
+        else ch
+        for ch in text
+    )
+
+
+def _escape_markdown_cell(value):
+    cleaned = _strip_ansi_bidi_ctrl(value).strip()
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _valid_toml_header_line(stripped):
+    """Validate a TOML table (`[...]`) or array-of-tables (`[[...]]`) header line."""
+    is_array = stripped.startswith("[[")
+    open_len = 2 if is_array else 1
+    close_tok = "]]" if is_array else "]"
+    i = open_len
+    n = len(stripped)
+    quote = None
+    escaped = False
+    found_close = -1
+    while i < n:
+        ch = stripped[i]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#":
+            return False
+        if stripped[i:i + open_len] == close_tok:
+            found_close = i
+            break
+        i += 1
+    if quote is not None or found_close < 0:
+        return False
+    inner = stripped[open_len:found_close].strip()
+    if not inner:
+        return False
+    rest = stripped[found_close + open_len:].strip()
+    return not rest or rest.startswith("#")
+
+
+def _check_toml_syntax_fallback(raw):
+    """Pure-stdlib Python 3.9/3.10 TOML structural checker."""
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
+    in_str = None
+    escaped = False
+    array_depth = 0
+    for line in _split_ascii_lines(raw, keepends=True):
+        if in_str is None:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if array_depth == 0:
+                if stripped.startswith("["):
+                    if not _valid_toml_header_line(stripped):
+                        return False
+                    continue
+                if "=" not in stripped:
+                    return False
+                key_part, rhs = stripped.split("=", 1)
+                if not key_part.strip():
+                    return False
+                rhs_stripped = rhs.strip()
+                if not rhs_stripped or rhs_stripped.startswith("#"):
+                    return False
+        i = 0
+        n = len(line)
+        closed_triple_at = None
+        while i < n:
+            ch = line[i]
+            if in_str in ('"""', "'''"):
+                if line[i:i + 3] == in_str and not escaped:
+                    qch = in_str[0]
+                    # TOML allows 1 or 2 trailing quotes before closing triple-quote (e.g. `""""` / `"""""`).
+                    run_end = i + 3
+                    while run_end < n and line[run_end] == qch and (run_end - i) < 5:
+                        run_end += 1
+                    in_str = None
+                    i = run_end
+                    closed_triple_at = i
+                    continue
+                if in_str == '"""' and ch == "\\":
+                    escaped = not escaped
+                else:
+                    escaped = False
+                i += 1
+                continue
+            if in_str == '"':
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = None
+                i += 1
+                continue
+            if in_str == "'":
+                if ch == "'":
+                    in_str = None
+                i += 1
+                continue
+            if ch == "#":
+                break
+            if closed_triple_at is not None and array_depth == 0:
+                if ch not in (" ", "\t", "\r", "\n"):
+                    return False
+            if line[i:i + 3] in ('"""', "'''"):
+                in_str = line[i:i + 3]
+                escaped = False
+                i += 3
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                escaped = False
+                i += 1
+                continue
+            if ch == "[":
+                array_depth += 1
+            elif ch == "]":
+                array_depth -= 1
+                if array_depth < 0:
+                    return False
+            i += 1
+        if in_str in ('"', "'"):
+            return False
+    return in_str is None and array_depth == 0
+
+
+def _check_toml_syntax(raw):
+    """Return True if *raw* passes TOML syntax validation, else False.
+
+    Uses stdlib ``tomllib`` on Python 3.11+ and a hardened pure-stdlib fallback
+    on Python 3.9/3.10.
+    """
+    if not isinstance(raw, str):
+        return False
+    if raw.startswith("\ufeff"):
+        raw = raw[1:]
+    try:
+        import tomllib as _tomllib
+    except ImportError:
+        _tomllib = None
+    if _tomllib is not None:
+        try:
+            _tomllib.loads(raw)
+            return True
+        except Exception:
+            return False
+    return _check_toml_syntax_fallback(raw)
+
+
+def _doctor_finding(target, code, severity, lang, msg_key, fix_key, *, msg_kwargs=None, fix_kwargs=None):
+    return {
+        "target": target,
+        "code": code,
+        "severity": severity,
+        "message": _text(lang, msg_key, **(msg_kwargs or {})),
+        "fix_hint": _text(lang, fix_key, **(fix_kwargs or {})),
+    }
+
+
+def _diagnose_claude_statusline(target, lang):
+    path = _status_claude_settings_path()
+    exists, data, _mode, err_state, _err_detail = _read_json_file(path)
+    if err_state == "unreadable":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNREADABLE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unreadable", "doctor_fix_unreadable",
+            )
+        ]
+    if err_state == "invalid_json":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_INVALID_SYNTAX, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_invalid_json", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if err_state == "invalid_settings":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNEXPECTED_SHAPE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unexpected_root", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if exists and "statusLine" in data:
+        if is_tokens_managed_statusline(data.get("statusLine")):
+            return DOCTOR_HEALTH_HEALTHY, []
+        return DOCTOR_HEALTH_WARNING, [
+            _doctor_finding(
+                target, DOCTOR_CODE_CONFLICT, DOCTOR_SEVERITY_WARNING,
+                lang, "doctor_msg_conflict", "doctor_fix_inspect_target",
+                fix_kwargs={"target": target},
+            )
+        ]
+    return DOCTOR_HEALTH_NOT_DETECTED, []
+
+
+def _diagnose_json_mcp(
+    target,
+    path,
+    lang,
+    *,
+    container_key="mcpServers",
+    managed_checker=is_tokens_managed_mcp_entry,
+):
+    exists, data, _mode, err_state, _err_detail = _read_json_file(path)
+    if err_state == "unreadable":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNREADABLE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unreadable", "doctor_fix_unreadable",
+            )
+        ]
+    if err_state == "invalid_json":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_INVALID_SYNTAX, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_invalid_json", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if err_state == "invalid_settings":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNEXPECTED_SHAPE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unexpected_root", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if exists and container_key in data:
+        servers = data.get(container_key)
+        if not isinstance(servers, dict):
+            return DOCTOR_HEALTH_ERROR, [
+                _doctor_finding(
+                    target, DOCTOR_CODE_UNEXPECTED_SHAPE, DOCTOR_SEVERITY_ERROR,
+                    lang, "doctor_msg_unexpected_container", "doctor_fix_repair_config",
+                    msg_kwargs={"container": container_key},
+                    fix_kwargs={"target": target},
+                )
+            ]
+        if MCP_SERVER_NAME in servers:
+            if managed_checker(servers.get(MCP_SERVER_NAME)):
+                return DOCTOR_HEALTH_HEALTHY, []
+            return DOCTOR_HEALTH_WARNING, [
+                _doctor_finding(
+                    target, DOCTOR_CODE_CONFLICT, DOCTOR_SEVERITY_WARNING,
+                    lang, "doctor_msg_conflict", "doctor_fix_inspect_target",
+                    fix_kwargs={"target": target},
+                )
+            ]
+    return DOCTOR_HEALTH_NOT_DETECTED, []
+
+
+def _diagnose_toml_block(target, path, start_marker, end_marker, ext_scanner, lang):
+    exists, raw, _mode, err_state, _err_detail = _read_text_file(path)
+    if err_state == "unreadable":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNREADABLE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unreadable", "doctor_fix_unreadable",
+            )
+        ]
+    if not exists:
+        return DOCTOR_HEALTH_NOT_DETECTED, []
+    lines = _split_ascii_lines(raw, keepends=True)
+    marker_state, _marker_info = _find_managed_block(lines, start_marker, end_marker)
+    if marker_state == "corrupt":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_INVALID_SYNTAX, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_invalid_markers", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if not _check_toml_syntax(raw):
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_INVALID_SYNTAX, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_invalid_toml", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if marker_state == "found":
+        return DOCTOR_HEALTH_HEALTHY, []
+    ext_kind, _ext_info = ext_scanner(lines)
+    if ext_kind != "none":
+        return DOCTOR_HEALTH_WARNING, [
+            _doctor_finding(
+                target, DOCTOR_CODE_CONFLICT, DOCTOR_SEVERITY_WARNING,
+                lang, "doctor_msg_conflict", "doctor_fix_inspect_target",
+                fix_kwargs={"target": target},
+            )
+        ]
+    return DOCTOR_HEALTH_NOT_DETECTED, []
+
+
+def _diagnose_tmux(target, lang):
+    path = tmux_config_path()
+    exists, raw, _mode, err_state, _err_detail = _read_text_file(path)
+    if err_state == "unreadable":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNREADABLE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unreadable", "doctor_fix_unreadable",
+            )
+        ]
+    if not exists:
+        return DOCTOR_HEALTH_NOT_DETECTED, []
+    lines = _split_ascii_lines(raw, keepends=True)
+    marker_state, _marker_info = _find_managed_block(
+        lines, TMUX_MARKER_START, TMUX_MARKER_END
+    )
+    if marker_state == "corrupt":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_INVALID_SYNTAX, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_invalid_markers", "doctor_fix_repair_config",
+                fix_kwargs={"target": target},
+            )
+        ]
+    if marker_state == "found":
+        return DOCTOR_HEALTH_HEALTHY, []
+    if _scan_external_tmux_tokens(lines) is not None:
+        return DOCTOR_HEALTH_WARNING, [
+            _doctor_finding(
+                target, DOCTOR_CODE_CONFLICT, DOCTOR_SEVERITY_WARNING,
+                lang, "doctor_msg_conflict", "doctor_fix_inspect_target",
+                fix_kwargs={"target": target},
+            )
+        ]
+    return DOCTOR_HEALTH_NOT_DETECTED, []
+
+
+def _diagnose_script(target, path, marker, lang):
+    exists, raw, mode, err_state, _err_detail = _read_text_file(path)
+    if err_state == "unreadable":
+        return DOCTOR_HEALTH_ERROR, [
+            _doctor_finding(
+                target, DOCTOR_CODE_UNREADABLE, DOCTOR_SEVERITY_ERROR,
+                lang, "doctor_msg_unreadable", "doctor_fix_unreadable",
+            )
+        ]
+    if not exists:
+        return DOCTOR_HEALTH_NOT_DETECTED, []
+    if is_tokens_managed_script(raw, marker):
+        if os.name == "posix" and mode is not None and not (mode & 0o111):
+            return DOCTOR_HEALTH_WARNING, [
+                _doctor_finding(
+                    target, DOCTOR_CODE_NOT_EXECUTABLE, DOCTOR_SEVERITY_WARNING,
+                    lang, "doctor_msg_not_executable", "doctor_fix_repair_script",
+                    fix_kwargs={"target": target},
+                )
+            ]
+        return DOCTOR_HEALTH_HEALTHY, []
+    return DOCTOR_HEALTH_WARNING, [
+        _doctor_finding(
+            target, DOCTOR_CODE_CONFLICT, DOCTOR_SEVERITY_WARNING,
+            lang, "doctor_msg_conflict", "doctor_fix_inspect_target",
+            fix_kwargs={"target": target},
+        )
+    ]
+
+
+def diagnose_setup_health(*, which=None, lang="en"):
+    """Run strictly read-only health diagnostics across all 16 setup targets.
+
+    Never modifies files, never reads AI CLI logs, and never exposes local file
+    paths, secrets, or raw exception strings. Returns a JSON-safe dictionary
+    conforming to ``schema_version: 1``.
+    """
+    lang = "zh" if lang == "zh" else "en"
+    which_fn = _resolve_which(which)
+    binary_on_path = bool(which_fn("tokens"))
+
+    findings = []
+    if not binary_on_path:
+        findings.append(
+            _doctor_finding(
+                None,
+                DOCTOR_CODE_MISSING_BINARY,
+                DOCTOR_SEVERITY_WARNING,
+                lang,
+                "doctor_msg_missing_binary",
+                "doctor_fix_missing_binary",
+            )
+        )
+
+    specs = (
+        (
+            TARGET_CLAUDE_STATUSLINE,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_claude_statusline(TARGET_CLAUDE_STATUSLINE, lang),
+        ),
+        (
+            TARGET_STARSHIP,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_toml_block(
+                TARGET_STARSHIP,
+                starship_config_path(),
+                STARSHIP_MARKER_START,
+                STARSHIP_MARKER_END,
+                _scan_external_starship_tokens,
+                lang,
+            ),
+        ),
+        (
+            TARGET_TMUX,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_tmux(TARGET_TMUX, lang),
+        ),
+        (
+            TARGET_SWIFTBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_script(
+                TARGET_SWIFTBAR, swiftbar_script_path(), SWIFTBAR_MARKER, lang
+            ),
+        ),
+        (
+            TARGET_RAYCAST,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_script(
+                TARGET_RAYCAST, raycast_script_path(), RAYCAST_MARKER, lang
+            ),
+        ),
+        (
+            TARGET_SKETCHYBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_script(
+                TARGET_SKETCHYBAR, sketchybar_script_path(), SKETCHYBAR_MARKER, lang
+            ),
+        ),
+        (
+            TARGET_WAYBAR,
+            STATUS_CATEGORY_STATUSBAR,
+            lambda: _diagnose_script(
+                TARGET_WAYBAR, waybar_script_path(), WAYBAR_MARKER, lang
+            ),
+        ),
+        (
+            TARGET_MCP_CLAUDE,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_CLAUDE, claude_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_CURSOR,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_CURSOR, cursor_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_CODEX,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_toml_block(
+                TARGET_MCP_CODEX,
+                codex_mcp_config_path(),
+                CODEX_MCP_MARKER_START,
+                CODEX_MCP_MARKER_END,
+                _scan_external_codex_mcp_tokens,
+                lang,
+            ),
+        ),
+        (
+            TARGET_MCP_GEMINI,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_GEMINI, gemini_settings_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_WINDSURF,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_WINDSURF, windsurf_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_CLAUDE_DESKTOP,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_CLAUDE_DESKTOP, claude_desktop_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_OPENCODE,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_OPENCODE,
+                opencode_mcp_config_path(),
+                lang,
+                container_key="mcp",
+                managed_checker=is_tokens_managed_opencode_mcp_entry,
+            ),
+        ),
+        (
+            TARGET_MCP_CLINE,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_CLINE, cline_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_ROO,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_ROO, roo_mcp_config_path(), lang
+            ),
+        ),
+    )
+
+    counts = {
+        DOCTOR_HEALTH_HEALTHY: 0,
+        DOCTOR_HEALTH_WARNING: 0,
+        DOCTOR_HEALTH_ERROR: 0,
+        DOCTOR_HEALTH_NOT_DETECTED: 0,
+    }
+    targets = []
+    for target_name, target_category, checker in specs:
+        health, target_findings = checker()
+        counts[health] += 1
+        findings.extend(target_findings)
+        targets.append({
+            "target": target_name,
+            "category": target_category,
+            "health": health,
+        })
+
+    ok = not any(item["severity"] == DOCTOR_SEVERITY_ERROR for item in findings)
+    return {
+        "schema_version": DOCTOR_SCHEMA_VERSION,
+        "command": "setup doctor",
+        "ok": ok,
+        "binary_on_path": binary_on_path,
+        "summary": {
+            "total": len(targets),
+            "healthy": counts[DOCTOR_HEALTH_HEALTHY],
+            "warning": counts[DOCTOR_HEALTH_WARNING],
+            "error": counts[DOCTOR_HEALTH_ERROR],
+            "not_detected": counts[DOCTOR_HEALTH_NOT_DETECTED],
+        },
+        "binary_status": "ok" if binary_on_path else "missing",
+        "targets": targets,
+        "findings": findings,
+    }
+
+
+def format_setup_doctor(report, *, lang="en", unicode_ok=True):
+    """Render a concise, privacy-safe bilingual terminal summary for ``tokens setup doctor``."""
+    summary = report["summary"]
+    findings = report.get("findings", ())
+    if not findings and report.get("ok") and report.get("binary_on_path"):
+        key = "doctor_all_ok" if unicode_ok else "doctor_all_ok_ascii"
+        return _text(lang, key, **summary) + "\n"
+
+    subtitle_key = "doctor_subtitle" if unicode_ok else "doctor_subtitle_ascii"
+    summary_key = "doctor_summary" if unicode_ok else "doctor_summary_ascii"
+    lines = [
+        f"{_text(lang, 'doctor_title')} ({_text(lang, subtitle_key)})",
+        _text(lang, summary_key, **summary),
+    ]
+    if findings:
+        lines.append("")
+        lines.append(_text(lang, "doctor_findings_heading"))
+        global_scope = _text(lang, "doctor_scope_global")
+        fix_label = _text(lang, "doctor_fix_label")
+        for item in findings:
+            severity = item.get("severity", DOCTOR_SEVERITY_WARNING)
+            if unicode_ok:
+                icon = "x" if severity == DOCTOR_SEVERITY_ERROR else "!"
+            else:
+                icon = "[x]" if severity == DOCTOR_SEVERITY_ERROR else "[!]"
+            sev_label = _text(
+                lang,
+                "doctor_severity_error"
+                if severity == DOCTOR_SEVERITY_ERROR
+                else "doctor_severity_warning",
+            )
+            target_label = _strip_ansi_bidi_ctrl(item.get("target") or global_scope)
+            msg = _strip_ansi_bidi_ctrl(item.get("message", ""))
+            fix = _strip_ansi_bidi_ctrl(item.get("fix_hint", ""))
+            lines.append(f"  {icon} [{sev_label}] {target_label}: {msg}")
+            if fix:
+                lines.append(f"      {fix_label}: {fix}")
+    return "\n".join(lines) + "\n"
+
+
+def format_setup_doctor_markdown(report, *, lang="en"):
+    """Render a compact, sanitized GitHub Markdown card for ``tokens setup doctor``."""
+    summary = report["summary"]
+    findings = report.get("findings", ())
+    if not report.get("ok"):
+        status_label = _text(lang, "doctor_md_status_fail")
+    elif findings:
+        status_label = _text(lang, "doctor_md_status_warn")
+    else:
+        status_label = _text(lang, "doctor_md_status_ok")
+    binary_label = _text(
+        lang, "doctor_binary_ok" if report.get("binary_on_path") else "doctor_binary_missing"
+    )
+    lines = [
+        f"{_text(lang, 'doctor_md_title')} - {_escape_markdown_cell(status_label)}",
+        "",
+        _text(
+            lang,
+            "doctor_md_summary",
+            total=summary["total"],
+            healthy=summary["healthy"],
+            warning=summary["warning"],
+            error=summary["error"],
+            not_detected=summary["not_detected"],
+            binary=_escape_markdown_cell(binary_label),
+        ),
+    ]
+    if not findings:
+        lines.append("")
+        lines.append(_text(lang, "doctor_md_all_ok"))
+        return "\n".join(lines) + "\n"
+
+    global_scope = _text(lang, "doctor_scope_global")
+    col_target = _escape_markdown_cell(_text(lang, "doctor_md_col_target"))
+    col_sev = _escape_markdown_cell(_text(lang, "doctor_md_col_severity"))
+    col_code = _escape_markdown_cell(_text(lang, "doctor_md_col_code"))
+    col_issue = _escape_markdown_cell(_text(lang, "doctor_md_col_issue"))
+    col_fix = _escape_markdown_cell(_text(lang, "doctor_md_col_fix"))
+    lines.extend([
+        "",
+        f"| {col_target} | {col_sev} | {col_code} | {col_issue} | {col_fix} |",
+        "| --- | --- | --- | --- | --- |",
+    ])
+    for item in findings:
+        severity = item.get("severity", DOCTOR_SEVERITY_WARNING)
+        sev_label = _text(
+            lang,
+            "doctor_severity_error"
+            if severity == DOCTOR_SEVERITY_ERROR
+            else "doctor_severity_warning",
+        )
+        t_cell = _escape_markdown_cell(item.get("target") or global_scope)
+        s_cell = _escape_markdown_cell(sev_label)
+        c_cell = _escape_markdown_cell(item.get("code", ""))
+        m_cell = _escape_markdown_cell(item.get("message", ""))
+        f_cell = _escape_markdown_cell(item.get("fix_hint", ""))
+        lines.append(f"| {t_cell} | {s_cell} | `{c_cell}` | {m_cell} | {f_cell} |")
+    return "\n".join(lines) + "\n"
+
+
+def _emit_doctor(
+    report,
+    *,
+    lang="en",
+    as_json=False,
+    as_markdown=False,
+    stream=None,
+):
+    out = sys.stdout if stream is None else stream
+    unicode_ok = _stream_supports_unicode(out)
+    exit_code = 0 if report.get("ok") else 1
+    if as_json:
+        out.write(
+            json.dumps(
+                report,
+                ensure_ascii=not unicode_ok,
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n"
+        )
+        return exit_code
+    if as_markdown:
+        out.write(format_setup_doctor_markdown(report, lang=lang))
+        return exit_code
+    out.write(format_setup_doctor(report, lang=lang, unicode_ok=unicode_ok))
+    return exit_code
+
+
+def _extract_setup_target(setup_argv):
+    """Return ``(target_idx, target_name)`` or ``(None, None)`` before ``--``/help."""
+    i = 0
+    n = len(setup_argv)
+    while i < n:
+        tok = setup_argv[i]
+        if tok == "--":
+            return None, None
+        if tok in ("-h", "--help"):
+            return None, None
+        if tok == "--lang" and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("--lang="):
+            i += 1
+            continue
+        if not tok.startswith("-"):
+            return i, tok
+        i += 1
+    return None, None
+
+
+def _find_doctor_only_flag(setup_argv):
+    """Return the first doctor-only flag passed to a non-doctor target, or None."""
+    target_idx, target_name = _extract_setup_target(setup_argv)
+    if target_idx is None or target_name == TARGET_DOCTOR:
+        return None
+    j = target_idx + 1
+    n = len(setup_argv)
+    found = None
+    while j < n:
+        tok = setup_argv[j]
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            return None
+        if tok in ("--command", "--lang") and j + 1 < n and setup_argv[j + 1] not in _DOCTOR_ONLY_FLAGS:
+            j += 2
+            continue
+        if found is None:
+            if tok in _DOCTOR_ONLY_FLAGS:
+                found = tok
+            else:
+                for flag in _DOCTOR_ONLY_FLAGS:
+                    if tok.startswith(flag + "="):
+                        found = flag
+                        break
+        j += 1
+    return found
+
+
+def _find_doctor_duplicate_flag(setup_argv):
+    """Return the first duplicated option for ``tokens setup doctor``, or None."""
+    target_idx, target_name = _extract_setup_target(setup_argv)
+    if target_idx is None or target_name != TARGET_DOCTOR:
+        return None
+    counts = {}
+    i = 0
+    n = len(setup_argv)
+    dup = None
+    while i < n:
+        tok = setup_argv[i]
+        if tok == "--":
+            break
+        if tok in ("-h", "--help"):
+            return None
+        if i == target_idx:
+            i += 1
+            continue
+        key = None
+        if tok in ("--json", "--markdown"):
+            key = tok
+        elif tok == "--lang":
+            key = "--lang"
+            if i + 1 < n and not setup_argv[i + 1].startswith("-"):
+                i += 1
+        elif tok.startswith("--lang="):
+            key = "--lang"
+        if key is not None:
+            counts[key] = counts.get(key, 0) + 1
+            if dup is None and counts[key] > 1:
+                dup = key
+        i += 1
+    return dup
+
+
 def _emit_status(
     report,
     *,
@@ -4982,7 +5990,7 @@ def _find_status_forbidden_flag(setup_argv):
             break
         i += 1
 
-    if target_idx is None or setup_argv[target_idx] not in (TARGET_STATUS, TARGET_LIST):
+    if target_idx is None or setup_argv[target_idx] not in (TARGET_STATUS, TARGET_LIST, TARGET_DOCTOR):
         return None
 
     j = target_idx + 1
@@ -5155,7 +6163,7 @@ def _terminal_width(default=80):
     return default
 
 
-def build_parser(lang="en"):
+def build_parser(lang="en", *, include_doctor=False):
     import argparse
     from .cli import parser_class
 
@@ -5225,6 +6233,21 @@ def build_parser(lang="en"):
     p_status.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                           help=text("lang"))
     p_status.add_argument("-h", "--help", action="help", help=text("help"))
+
+    if include_doctor:
+        p_doctor = subparsers.add_parser(
+            TARGET_DOCTOR,
+            help=text("doctor_help"),
+            description=text("doctor_desc"),
+            epilog=text("ex_doctor"),
+            add_help=False,
+            formatter_class=formatter_cls,
+        )
+        p_doctor.add_argument("--json", action="store_true", help=text("json"))
+        p_doctor.add_argument("--markdown", action="store_true", help=text("doctor_markdown"))
+        p_doctor.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                              help=text("lang"))
+        p_doctor.add_argument("-h", "--help", action="help", help=text("help"))
 
     p_claude = subparsers.add_parser(
         TARGET_CLAUDE_STATUSLINE,
@@ -5472,22 +6495,48 @@ def run_cli(argv, *, stream=None, err_stream=None):
     raw = list(argv)
     error_lang = cli_error_language(cli_lang_hint(raw))
     setup_argv = _strip_setup_command(raw)
+    _target_idx, raw_target = _extract_setup_target(setup_argv)
     forbidden = _find_status_forbidden_flag(setup_argv)
     if forbidden is not None:
         err = sys.stderr if err_stream is None else err_stream
-        err.write(_text(error_lang, "status_forbidden_flag", flag=forbidden) + "\n")
+        msg_key = "doctor_forbidden_flag" if raw_target == TARGET_DOCTOR else "status_forbidden_flag"
+        err.write(_text(error_lang, msg_key, flag=forbidden) + "\n")
         return 2
     status_only = _find_status_only_flag(setup_argv)
     if status_only is not None:
         err = sys.stderr if err_stream is None else err_stream
         err.write(_text(error_lang, "status_only_flag", flag=status_only) + "\n")
         return 2
-    parser = build_parser(error_lang)
+    doctor_only = _find_doctor_only_flag(setup_argv)
+    if doctor_only is not None:
+        err = sys.stderr if err_stream is None else err_stream
+        err.write(_text(error_lang, "doctor_only_flag", flag=doctor_only) + "\n")
+        return 2
+    doctor_dup = _find_doctor_duplicate_flag(setup_argv)
+    if doctor_dup is not None:
+        err = sys.stderr if err_stream is None else err_stream
+        err.write(_text(error_lang, "doctor_duplicate_flag", flag=doctor_dup) + "\n")
+        return 2
+    parser = build_parser(error_lang, include_doctor=(raw_target == TARGET_DOCTOR))
     args = parser.parse_args(setup_argv)
     try:
         resolved_lang = lang_module.resolve_lang(getattr(args, "lang", None))
     except ValueError as exc:
         parser.error(str(exc))
+
+    if args.target == TARGET_DOCTOR:
+        if args.json and args.markdown:
+            err = sys.stderr if err_stream is None else err_stream
+            err.write(_text(resolved_lang, "doctor_format_mutex") + "\n")
+            return 2
+        report = diagnose_setup_health(lang=resolved_lang)
+        return _emit_doctor(
+            report,
+            lang=resolved_lang,
+            as_json=args.json,
+            as_markdown=args.markdown,
+            stream=stream,
+        )
 
     if args.target in (TARGET_STATUS, TARGET_LIST):
         if args.export_uninstall is not None:
