@@ -142,6 +142,34 @@ _BUDGET_TEXT = {
         "err_format_duplicate": "--format cannot be specified more than once",
         "err_format_invalid": "invalid --format value {value!r}; choose from {choices}",
         "err_suggest_history_conflict": "--suggest cannot be combined with --history",
+        "err_forecast_duplicate": "--forecast cannot be specified more than once",
+        "err_forecast_suggest_conflict": "--forecast cannot be combined with --suggest",
+        "err_forecast_history_conflict": "--forecast cannot be combined with --history",
+        "wf_method_weekday_weekend": "weekday/weekend model",
+        "wf_method_linear_fallback": "linear fallback; need both weekday and weekend data",
+        "wf_heading": "  Month-end forecast ({method}):",
+        "wf_weekday_line": "    Weekday:  {avg}/day ({spent} across {elapsed}d, {rem}d left)",
+        "wf_weekend_line": "    Weekend:  {avg}/day ({spent} across {elapsed}d, {rem}d left)",
+        "wf_projected_line": "    Projected: {projected} (remaining {remaining} {sep} linear {linear})",
+        "wf_budget_over": "    Budget:   {pct}% of {limit} (projected overspend +{delta})",
+        "wf_budget_under": "    Budget:   {pct}% of {limit} (projected headroom {delta})",
+        "wf_budget_exact": "    Budget:   {pct}% of {limit} (on target)",
+        "wf_safe_weekday": "    Safe weekday: {allowance}/day across {days} weekdays left (after est. weekend spend)",
+        "wf_safe_weekday_one": "    Safe weekday: {allowance}/day across {days} weekday left (after est. weekend spend)",
+        "wf_priced_only": "    Note: Forecast covers priced usage only ({tokens:,} unpriced tokens excluded).",
+        "wf_md_heading": "#### Month-end forecast ({method})",
+        "wf_md_headers": "| Bucket | Elapsed | Remaining | Spent | Avg/day |",
+        "wf_md_sep": "| --- | ---: | ---: | ---: | ---: |",
+        "wf_md_row": "| {bucket} | {elapsed} | {rem} | {spent} | {avg} |",
+        "wf_md_bucket_weekday": "Weekday",
+        "wf_md_bucket_weekend": "Weekend",
+        "wf_md_projected": "- Projected month-end: {projected} (remaining {remaining}; linear ref {linear})",
+        "wf_md_budget_over": "- Budget impact: {pct}% of {limit} (projected overspend +{delta})",
+        "wf_md_budget_under": "- Budget impact: {pct}% of {limit} (projected headroom {delta})",
+        "wf_md_budget_exact": "- Budget impact: {pct}% of {limit} (on target)",
+        "wf_md_safe_weekday": "- Safe remaining weekday allowance: {allowance}/day across {days} weekdays left (after est. weekend spend)",
+        "wf_md_safe_weekday_one": "- Safe remaining weekday allowance: {allowance}/day across {days} weekday left (after est. weekend spend)",
+        "wf_md_priced_only": "- Forecast covers priced usage only ({tokens:,} unpriced tokens excluded).",
         "err_buffer_percent": "invalid --buffer value {value!r}; expected an ASCII integer between 0 and {max_pct}",
         "err_buffer_requires_suggest": "--buffer can only be used together with --suggest",
         "err_buffer_duplicate": "--buffer cannot be specified more than once",
@@ -280,6 +308,34 @@ _BUDGET_TEXT = {
         "err_format_duplicate": "--format 不能重复指定",
         "err_format_invalid": "无效的 --format 参数 {value!r}；可选：{choices}",
         "err_suggest_history_conflict": "--suggest 不能与 --history 同时使用",
+        "err_forecast_duplicate": "--forecast 不能重复指定",
+        "err_forecast_suggest_conflict": "--forecast 不能与 --suggest 同时使用",
+        "err_forecast_history_conflict": "--forecast 不能与 --history 同时使用",
+        "wf_method_weekday_weekend": "工作日/周末差异化模型",
+        "wf_method_linear_fallback": "线性回退；需同时包含工作日与周末数据",
+        "wf_heading": "  月末花费预测（{method}）：",
+        "wf_weekday_line": "    工作日：  {avg}/天（已过 {elapsed} 天合计 {spent}，剩余 {rem} 天）",
+        "wf_weekend_line": "    周末：    {avg}/天（已过 {elapsed} 天合计 {spent}，剩余 {rem} 天）",
+        "wf_projected_line": "    预计月末：{projected}（预计剩余 {remaining} {sep} 线性参考 {linear}）",
+        "wf_budget_over": "    预算对比：占 {limit} 的 {pct}%（预计超支 +{delta}）",
+        "wf_budget_under": "    预算对比：占 {limit} 的 {pct}%（预计结余 {delta}）",
+        "wf_budget_exact": "    预算对比：占 {limit} 的 {pct}%（预计持平）",
+        "wf_safe_weekday": "    安全工作日日均：{allowance}/天（扣减预计周末开销，剩余 {days} 个工作日）",
+        "wf_safe_weekday_one": "    安全工作日日均：{allowance}/天（扣减预计周末开销，剩余 {days} 个工作日）",
+        "wf_priced_only": "    说明：预测仅覆盖已计价用量（已排除 {tokens:,} 个未定价 token）。",
+        "wf_md_heading": "#### 月末花费预测（{method}）",
+        "wf_md_headers": "| 分桶 | 已过天数 | 剩余天数 | 已花费 | 日均 |",
+        "wf_md_sep": "| --- | ---: | ---: | ---: | ---: |",
+        "wf_md_row": "| {bucket} | {elapsed} | {rem} | {spent} | {avg} |",
+        "wf_md_bucket_weekday": "工作日",
+        "wf_md_bucket_weekend": "周末",
+        "wf_md_projected": "- 预计月末：{projected}（预计剩余 {remaining}；线性参考 {linear}）",
+        "wf_md_budget_over": "- 预算对比：占 {limit} 的 {pct}%（预计超支 +{delta}）",
+        "wf_md_budget_under": "- 预算对比：占 {limit} 的 {pct}%（预计结余 {delta}）",
+        "wf_md_budget_exact": "- 预算对比：占 {limit} 的 {pct}%（预计持平）",
+        "wf_md_safe_weekday": "- 安全工作日日均：{allowance}/天（扣减预计周末开销，剩余 {days} 个工作日）",
+        "wf_md_safe_weekday_one": "- 安全工作日日均：{allowance}/天（扣减预计周末开销，剩余 {days} 个工作日）",
+        "wf_md_priced_only": "- 预测仅覆盖已计价用量（已排除 {tokens:,} 个未定价 token）。",
         "err_buffer_percent": "无效的 --buffer 参数 {value!r}；请输入 0 到 {max_pct} 之间的 ASCII 整数",
         "err_buffer_requires_suggest": "--buffer 只能与 --suggest 同时使用",
         "err_buffer_duplicate": "--buffer 不能重复指定",
@@ -403,6 +459,7 @@ _BUDGET_HELP = {
         "allow_unconfigured": "exit 0 with unconfigured status instead of exit 2 when no limits are set",
         "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
         "suggest": "recommend daily, monthly, and per-tool budgets from recent spend (read-only)",
+        "forecast": "project month-end spend with weekday/weekend split (read-only)",
         "buffer": "safety margin percentage for --suggest (ASCII integer 0..100, default: 20)",
         "demo": "use deterministic synthetic demo data without reading local logs or config",
         "json": "print machine-readable JSON",
@@ -419,6 +476,7 @@ _BUDGET_HELP = {
         "ex_status": (
             "Examples:\n"
             "  tokens budget status\n"
+            "  tokens budget status --forecast --demo\n"
             "  tokens budget status --suggest --buffer 20\n"
             "  tokens budget status --history\n"
             "  tokens budget status --demo --history 12 --format markdown\n"
@@ -474,6 +532,7 @@ _BUDGET_HELP = {
         "allow_unconfigured": "未配置预算时返回退出码 0（unconfigured），而非退出码 2",
         "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
         "suggest": "基于近期花费只读推荐每日、月度及按工具预算上限",
+        "forecast": "按工作日/周末差异化预测月末花费（只读）",
         "buffer": "配合 --suggest 使用的安全余量百分比（0..100 ASCII 整数，默认：20）",
         "demo": "使用确定性示例数据，不读取本地日志或预算配置",
         "json": "输出机器可读 JSON",
@@ -490,6 +549,7 @@ _BUDGET_HELP = {
         "ex_status": (
             "示例：\n"
             "  tokens budget status\n"
+            "  tokens budget status --forecast --demo\n"
             "  tokens budget status --suggest --buffer 20\n"
             "  tokens budget status --history\n"
             "  tokens budget status --demo --history 12 --format markdown\n"
@@ -1023,6 +1083,309 @@ def _build_demo_daily_totals(today):
         cur += timedelta(days=1)
 
     return daily_totals
+
+
+def _nonneg_dec(value):
+    if isinstance(value, Decimal):
+        return value if (value.is_finite() and value > _ZERO) else _ZERO
+    if _is_finite_number(value) and float(value) > 0.0:
+        return Decimal(str(value))
+    return _ZERO
+
+
+def compute_weekday_forecast(
+    daily_totals,
+    *,
+    today,
+    monthly_usd=None,
+    unpriced_tokens=0,
+):
+    """Compute Decimal-exact month-end spend forecast split by weekday vs weekend.
+
+    Uses ``weekday_weekend`` model when both weekday (Mon-Fri) and weekend
+    (Sat-Sun) elapsed days exist in the current calendar month; otherwise falls
+    back honestly to ``linear_fallback`` using overall daily pace.
+    """
+    days_in_month = _days_in_month(today.year, today.month)
+    totals = daily_totals if isinstance(daily_totals, dict) else {}
+
+    elapsed_weekdays = 0
+    elapsed_weekend_days = 0
+    remaining_weekdays = 0
+    remaining_weekend_days = 0
+    weekday_spent = _ZERO
+    weekend_spent = _ZERO
+
+    for day_num in range(1, days_in_month + 1):
+        cur = date(today.year, today.month, day_num)
+        is_weekday = cur.weekday() < 5
+        if day_num <= today.day:
+            day_cost = _nonneg_dec(totals.get(cur.isoformat(), _ZERO))
+            if is_weekday:
+                elapsed_weekdays += 1
+                weekday_spent += day_cost
+            else:
+                elapsed_weekend_days += 1
+                weekend_spent += day_cost
+        else:
+            if is_weekday:
+                remaining_weekdays += 1
+            else:
+                remaining_weekend_days += 1
+
+    elapsed_days = elapsed_weekdays + elapsed_weekend_days
+    remaining_days = remaining_weekdays + remaining_weekend_days
+    month_spent_dec = weekday_spent + weekend_spent
+
+    linear_projected_dec = (
+        (month_spent_dec * Decimal(days_in_month)) / Decimal(elapsed_days)
+        if elapsed_days > 0
+        else _ZERO
+    )
+    weekday_avg_dec = weekday_spent / Decimal(elapsed_weekdays) if elapsed_weekdays > 0 else None
+    weekend_avg_dec = weekend_spent / Decimal(elapsed_weekend_days) if elapsed_weekend_days > 0 else None
+
+    if elapsed_weekdays > 0 and elapsed_weekend_days > 0:
+        method = "weekday_weekend"
+        if remaining_weekdays == 0 and remaining_weekend_days == 0:
+            projected_remaining_dec = _ZERO
+            projected_month_dec = month_spent_dec
+            est_rem_weekend_dec = _ZERO
+        else:
+            est_rem_weekday_dec = (
+                (weekday_spent * Decimal(remaining_weekdays)) / Decimal(elapsed_weekdays)
+            )
+            est_rem_weekend_dec = (
+                (weekend_spent * Decimal(remaining_weekend_days)) / Decimal(elapsed_weekend_days)
+            )
+            projected_remaining_dec = est_rem_weekday_dec + est_rem_weekend_dec
+            projected_month_dec = month_spent_dec + projected_remaining_dec
+    else:
+        method = "linear_fallback"
+        if remaining_days == 0:
+            projected_remaining_dec = _ZERO
+            projected_month_dec = month_spent_dec
+            est_rem_weekend_dec = _ZERO
+        else:
+            projected_month_dec = linear_projected_dec
+            projected_remaining_dec = projected_month_dec - month_spent_dec
+            est_rem_weekend_dec = (
+                (weekend_spent * Decimal(remaining_weekend_days)) / Decimal(elapsed_weekend_days)
+                if elapsed_weekend_days > 0
+                else (
+                    (month_spent_dec * Decimal(remaining_weekend_days)) / Decimal(elapsed_days)
+                    if elapsed_days > 0
+                    else _ZERO
+                )
+            )
+
+    if monthly_usd is not None and _is_finite_number(monthly_usd) and float(monthly_usd) > 0.0:
+        limit_val = float(monthly_usd)
+        limit_dec = Decimal(str(limit_val))
+        projected_pct = _round_dec(projected_month_dec / limit_dec * Decimal(100), 1)
+        projected_delta_usd = _round_dec(projected_month_dec - limit_dec, 6)
+        if remaining_weekdays <= 0:
+            safe_remaining_weekday_usd = None
+        else:
+            remaining_budget_dec = limit_dec - month_spent_dec
+            if remaining_budget_dec <= _ZERO:
+                safe_remaining_weekday_usd = 0.0
+            else:
+                weekday_budget_dec = remaining_budget_dec - est_rem_weekend_dec
+                if weekday_budget_dec <= _ZERO:
+                    safe_remaining_weekday_usd = 0.0
+                else:
+                    safe_remaining_weekday_usd = _round_dec(
+                        weekday_budget_dec / Decimal(remaining_weekdays), 6
+                    )
+    else:
+        limit_val = None
+        projected_pct = None
+        projected_delta_usd = None
+        safe_remaining_weekday_usd = None
+
+    clean_unpriced = (
+        unpriced_tokens
+        if not isinstance(unpriced_tokens, bool) and isinstance(unpriced_tokens, int) and unpriced_tokens > 0
+        else 0
+    )
+
+    return {
+        "method": method,
+        "month": today.strftime("%Y-%m"),
+        "as_of": today.isoformat(),
+        "days_in_month": days_in_month,
+        "elapsed_days": elapsed_days,
+        "remaining_days": remaining_days,
+        "elapsed_weekdays": elapsed_weekdays,
+        "elapsed_weekend_days": elapsed_weekend_days,
+        "remaining_weekdays": remaining_weekdays,
+        "remaining_weekend_days": remaining_weekend_days,
+        "weekday_spent_usd": _round_dec(weekday_spent, 6),
+        "weekend_spent_usd": _round_dec(weekend_spent, 6),
+        "weekday_avg_usd": _round_dec(weekday_avg_dec, 6) if weekday_avg_dec is not None else None,
+        "weekend_avg_usd": _round_dec(weekend_avg_dec, 6) if weekend_avg_dec is not None else None,
+        "month_spent_usd": _round_dec(month_spent_dec, 6),
+        "projected_remaining_usd": _round_dec(projected_remaining_dec, 6),
+        "projected_month_usd": _round_dec(projected_month_dec, 6),
+        "linear_projected_month_usd": _round_dec(linear_projected_dec, 6),
+        "monthly_usd": limit_val,
+        "projected_pct": projected_pct,
+        "projected_delta_usd": projected_delta_usd,
+        "safe_remaining_weekday_usd": safe_remaining_weekday_usd,
+        "unpriced_tokens": clean_unpriced,
+        "priced_only": True,
+    }
+
+
+def _format_weekday_forecast_lines(wf, *, lang="en", stream=None):
+    """Render weekday/weekend month-end forecast section for terminal output."""
+    if not isinstance(wf, dict):
+        return []
+    sep = _stream_separator(stream)
+    dash = "—" if sep == "·" else "-"
+    method = wf.get("method")
+    method_key = (
+        "wf_method_weekday_weekend"
+        if method == "weekday_weekend"
+        else "wf_method_linear_fallback"
+    )
+    lines = [_text(lang, "wf_heading", method=_text(lang, method_key))]
+
+    def _safe_int(key):
+        val = wf.get(key)
+        return val if (not isinstance(val, bool) and isinstance(val, int) and val >= 0) else 0
+
+    def _safe_usd(key):
+        val = wf.get(key)
+        return _format_usd(float(val)) if _is_finite_number(val) else dash
+
+    lines.append(_text(
+        lang,
+        "wf_weekday_line",
+        avg=_safe_usd("weekday_avg_usd"),
+        spent=_format_usd(float(wf["weekday_spent_usd"])) if _is_finite_number(wf.get("weekday_spent_usd")) else _format_usd(0.0),
+        elapsed=_safe_int("elapsed_weekdays"),
+        rem=_safe_int("remaining_weekdays"),
+    ))
+    lines.append(_text(
+        lang,
+        "wf_weekend_line",
+        avg=_safe_usd("weekend_avg_usd"),
+        spent=_format_usd(float(wf["weekend_spent_usd"])) if _is_finite_number(wf.get("weekend_spent_usd")) else _format_usd(0.0),
+        elapsed=_safe_int("elapsed_weekend_days"),
+        rem=_safe_int("remaining_weekend_days"),
+    ))
+    lines.append(_text(
+        lang,
+        "wf_projected_line",
+        projected=_format_usd(float(wf["projected_month_usd"])) if _is_finite_number(wf.get("projected_month_usd")) else _format_usd(0.0),
+        remaining=_format_usd(float(wf["projected_remaining_usd"])) if _is_finite_number(wf.get("projected_remaining_usd")) else _format_usd(0.0),
+        linear=_format_usd(float(wf["linear_projected_month_usd"])) if _is_finite_number(wf.get("linear_projected_month_usd")) else _format_usd(0.0),
+        sep=sep,
+    ))
+
+    limit = wf.get("monthly_usd")
+    if _is_finite_number(limit) and float(limit) > 0.0:
+        pct = float(wf["projected_pct"]) if _is_finite_number(wf.get("projected_pct")) else 0.0
+        delta = float(wf["projected_delta_usd"]) if _is_finite_number(wf.get("projected_delta_usd")) else 0.0
+        limit_str = _format_usd(float(limit), trim_whole=True)
+        pct_str = f"{pct:.1f}"
+        if delta > 0.0:
+            lines.append(_text(lang, "wf_budget_over", pct=pct_str, limit=limit_str, delta=_format_usd(delta)))
+        elif delta < 0.0:
+            lines.append(_text(lang, "wf_budget_under", pct=pct_str, limit=limit_str, delta=_format_usd(abs(delta))))
+        else:
+            lines.append(_text(lang, "wf_budget_exact", pct=pct_str, limit=limit_str))
+
+        safe_wd = wf.get("safe_remaining_weekday_usd")
+        rem_wd = _safe_int("remaining_weekdays")
+        if _is_finite_number(safe_wd) and rem_wd > 0:
+            key = "wf_safe_weekday_one" if rem_wd == 1 else "wf_safe_weekday"
+            lines.append(_text(lang, key, allowance=_format_usd(float(safe_wd)), days=rem_wd))
+
+    raw_unpriced = wf.get("unpriced_tokens")
+    if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0:
+        lines.append(_text(lang, "wf_priced_only", tokens=raw_unpriced))
+    return lines
+
+
+def _format_weekday_forecast_markdown(wf, *, lang="en"):
+    """Render weekday/weekend month-end forecast section as GFM Markdown."""
+    if not isinstance(wf, dict):
+        return []
+    method = wf.get("method")
+    method_key = (
+        "wf_method_weekday_weekend"
+        if method == "weekday_weekend"
+        else "wf_method_linear_fallback"
+    )
+
+    def _safe_int(key):
+        val = wf.get(key)
+        return val if (not isinstance(val, bool) and isinstance(val, int) and val >= 0) else 0
+
+    def _safe_usd(key):
+        val = wf.get(key)
+        return _md_cell(_format_usd(float(val))) if _is_finite_number(val) else "—"
+
+    lines = [
+        "",
+        _text(lang, "wf_md_heading", method=_text(lang, method_key)),
+        "",
+        _text(lang, "wf_md_headers"),
+        _text(lang, "wf_md_sep"),
+        _text(
+            lang,
+            "wf_md_row",
+            bucket=_md_cell(_text(lang, "wf_md_bucket_weekday")),
+            elapsed=_safe_int("elapsed_weekdays"),
+            rem=_safe_int("remaining_weekdays"),
+            spent=_md_cell(_format_usd(float(wf["weekday_spent_usd"])) if _is_finite_number(wf.get("weekday_spent_usd")) else _format_usd(0.0)),
+            avg=_safe_usd("weekday_avg_usd"),
+        ),
+        _text(
+            lang,
+            "wf_md_row",
+            bucket=_md_cell(_text(lang, "wf_md_bucket_weekend")),
+            elapsed=_safe_int("elapsed_weekend_days"),
+            rem=_safe_int("remaining_weekend_days"),
+            spent=_md_cell(_format_usd(float(wf["weekend_spent_usd"])) if _is_finite_number(wf.get("weekend_spent_usd")) else _format_usd(0.0)),
+            avg=_safe_usd("weekend_avg_usd"),
+        ),
+        "",
+        _text(
+            lang,
+            "wf_md_projected",
+            projected=_md_cell(_format_usd(float(wf["projected_month_usd"])) if _is_finite_number(wf.get("projected_month_usd")) else _format_usd(0.0)),
+            remaining=_md_cell(_format_usd(float(wf["projected_remaining_usd"])) if _is_finite_number(wf.get("projected_remaining_usd")) else _format_usd(0.0)),
+            linear=_md_cell(_format_usd(float(wf["linear_projected_month_usd"])) if _is_finite_number(wf.get("linear_projected_month_usd")) else _format_usd(0.0)),
+        ),
+    ]
+
+    limit = wf.get("monthly_usd")
+    if _is_finite_number(limit) and float(limit) > 0.0:
+        pct = float(wf["projected_pct"]) if _is_finite_number(wf.get("projected_pct")) else 0.0
+        delta = float(wf["projected_delta_usd"]) if _is_finite_number(wf.get("projected_delta_usd")) else 0.0
+        limit_str = _md_cell(_format_usd(float(limit), trim_whole=True))
+        pct_str = _md_cell(f"{pct:.1f}")
+        if delta > 0.0:
+            lines.append(_text(lang, "wf_md_budget_over", pct=pct_str, limit=limit_str, delta=_md_cell(_format_usd(delta))))
+        elif delta < 0.0:
+            lines.append(_text(lang, "wf_md_budget_under", pct=pct_str, limit=limit_str, delta=_md_cell(_format_usd(abs(delta)))))
+        else:
+            lines.append(_text(lang, "wf_md_budget_exact", pct=pct_str, limit=limit_str))
+
+        safe_wd = wf.get("safe_remaining_weekday_usd")
+        rem_wd = _safe_int("remaining_weekdays")
+        if _is_finite_number(safe_wd) and rem_wd > 0:
+            key = "wf_md_safe_weekday_one" if rem_wd == 1 else "wf_md_safe_weekday"
+            lines.append(_text(lang, key, allowance=_md_cell(_format_usd(float(safe_wd))), days=rem_wd))
+
+    raw_unpriced = wf.get("unpriced_tokens")
+    if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0:
+        lines.append(_text(lang, "wf_md_priced_only", tokens=raw_unpriced))
+    return lines
 
 
 def _format_forecast_lines(forecast, *, lang="en", sep="·", markdown=False):
@@ -1734,7 +2097,8 @@ def _format_reason_text(code, lang="en"):
 
 
 def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=None,
-                   sources_filter=None, history_months=None, suggest_buffer=None):
+                   sources_filter=None, history_months=None, suggest_buffer=None,
+                   include_forecast=False):
     """Compute current month & today estimated spend, burn rate, attribution, and projection."""
     from . import outcomes
 
@@ -1959,6 +2323,13 @@ def compute_status(records, *, today, tz_name=None, budget_cfg=None, cache_dir=N
             recent_source_costs=recent_source_costs,
             buffer_percent=suggest_buffer,
         )
+    if include_forecast:
+        report["weekday_forecast"] = compute_weekday_forecast(
+            daily_totals,
+            today=today,
+            monthly_usd=monthly_usd,
+            unpriced_tokens=month_unpriced_tokens,
+        )
     return report
 
 
@@ -1984,7 +2355,14 @@ def format_status(report, lang="en", stream=None):
         )
         if suggestion_lines:
             lines.extend(suggestion_lines)
-        if history_lines or suggestion_lines:
+        wf_lines = _format_weekday_forecast_lines(
+            report.get("weekday_forecast"),
+            lang=lang,
+            stream=stream,
+        )
+        if wf_lines:
+            lines.extend(wf_lines)
+        if history_lines or suggestion_lines or wf_lines:
             raw_unpriced = report.get("unpriced_tokens")
             if not isinstance(raw_unpriced, bool) and isinstance(raw_unpriced, int) and raw_unpriced > 0:
                 lines.append(_text(lang, "unpriced_note", tokens=raw_unpriced))
@@ -2059,6 +2437,11 @@ def format_status(report, lang="en", stream=None):
     ))
     lines.extend(_format_suggestion_lines(
         report.get("suggestion"),
+        lang=lang,
+        stream=stream,
+    ))
+    lines.extend(_format_weekday_forecast_lines(
+        report.get("weekday_forecast"),
         lang=lang,
         stream=stream,
     ))
@@ -2324,6 +2707,10 @@ def format_status_markdown(report, lang="en"):
         report.get("suggestion"),
         lang=lang,
     ))
+    lines.extend(_format_weekday_forecast_markdown(
+        report.get("weekday_forecast"),
+        lang=lang,
+    ))
 
     raw_unpriced = report.get("unpriced_tokens")
     unpriced_tokens = (
@@ -2345,6 +2732,43 @@ def format_status_csv(report):
     import csv
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
+    wf = report.get("weekday_forecast")
+    if isinstance(wf, dict):
+        writer.writerow(["metric", "value", "method", "month", "as_of", "priced_only"])
+        method_cell = _csv_text_cell(wf.get("method") or "linear_fallback")
+        month_cell = _csv_text_cell(wf.get("month") or "")
+        as_of_cell = _csv_text_cell(wf.get("as_of") or "")
+        priced_cell = "true" if wf.get("priced_only", True) else "false"
+        metric_keys = (
+            "elapsed_weekdays",
+            "elapsed_weekend_days",
+            "remaining_weekdays",
+            "remaining_weekend_days",
+            "weekday_spent_usd",
+            "weekend_spent_usd",
+            "weekday_avg_usd",
+            "weekend_avg_usd",
+            "month_spent_usd",
+            "projected_remaining_usd",
+            "projected_month_usd",
+            "linear_projected_month_usd",
+            "monthly_usd",
+            "projected_pct",
+            "projected_delta_usd",
+            "safe_remaining_weekday_usd",
+            "unpriced_tokens",
+        )
+        for key in metric_keys:
+            writer.writerow([
+                _csv_text_cell(key),
+                _csv_num_cell(wf.get(key)),
+                method_cell,
+                month_cell,
+                as_of_cell,
+                priced_cell,
+            ])
+        return buf.getvalue()
+
     suggestion = report.get("suggestion")
     if isinstance(suggestion, dict):
         writer.writerow([
@@ -2543,7 +2967,8 @@ def resolve_effective_budget(
 
 
 def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=None,
-                      history_months=None, suggest_buffer=None):
+                      history_months=None, suggest_buffer=None,
+                      include_forecast=False):
     """Build a deterministic offline demo spend status without reading logs or cache."""
     if suggest_buffer is not None:
         suggest_buffer = _validate_buffer_percent(suggest_buffer)
@@ -2568,8 +2993,9 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
         today, days_in_month, monthly_usd, month_spent_usd, daily_burn_usd
     )
     demo_total = Decimal(str(month_spent_usd))
+    demo_daily_totals = _build_demo_daily_totals(today)
     forecast = _compute_forecast(
-        _build_demo_daily_totals(today),
+        demo_daily_totals,
         today=today,
         month_cost=demo_total,
         monthly_usd=monthly_usd,
@@ -2675,6 +3101,13 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
             days_in_month=days_in_month,
             source_buckets=suggest_buckets,
             buffer_percent=suggest_buffer,
+        )
+    if include_forecast:
+        report["weekday_forecast"] = compute_weekday_forecast(
+            demo_daily_totals,
+            today=today,
+            monthly_usd=monthly_usd,
+            unpriced_tokens=_DEMO_MONTH_UNPRICED_TOKENS,
         )
     return report
 
@@ -3407,6 +3840,7 @@ def build_parser(lang="en"):
     p_status.add_argument("--history", nargs="?", const=str(DEFAULT_HISTORY_MONTHS),
                           default=None, metavar="MONTHS", type=str, help=text("history"))
     p_status.add_argument("--suggest", action="store_true", help=text("suggest"))
+    p_status.add_argument("--forecast", action="count", default=0, help=text("forecast"))
     p_status.add_argument("--buffer", action="append", default=[],
                           metavar="PCT", type=str, help=text("buffer"))
     p_status.add_argument("--format", choices=_STATUS_FORMATS, default=None,
@@ -3629,8 +4063,15 @@ def run_cli(argv, *, stream=None, err_stream=None):
     if action == "status":
         if args.json and args.format is not None and args.format != "json":
             parser.error(_text(resolved_lang, "err_format_conflict", fmt=args.format))
+        if args.forecast > 1:
+            parser.error(_text(resolved_lang, "err_forecast_duplicate"))
+        include_forecast = args.forecast == 1
         if args.suggest and args.history is not None:
             parser.error(_text(resolved_lang, "err_suggest_history_conflict"))
+        if include_forecast and args.suggest:
+            parser.error(_text(resolved_lang, "err_forecast_suggest_conflict"))
+        if include_forecast and args.history is not None:
+            parser.error(_text(resolved_lang, "err_forecast_history_conflict"))
         output_format = "json" if args.json else (args.format or "term")
         if output_format == "md":
             output_format = "markdown"
@@ -3660,6 +4101,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 sources_filter=demo_sources_filter,
                 history_months=history_months,
                 suggest_buffer=suggest_buffer,
+                include_forecast=include_forecast,
             )
             if output_format == "json":
                 out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
@@ -3671,7 +4113,13 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 out.write(format_status(report, lang=resolved_lang, stream=out) + "\n")
             return 0
         cfg = load_budget()
-        if cfg is None and output_format == "term" and history_months is None and suggest_buffer is None:
+        if (
+            cfg is None
+            and output_format == "term"
+            and history_months is None
+            and suggest_buffer is None
+            and not include_forecast
+        ):
             out.write(format_status(compute_status([], today=today, tz_name=tz_name, budget_cfg=None),
                                     lang=resolved_lang) + "\n")
             return 0
@@ -3680,10 +4128,10 @@ def run_cli(argv, *, stream=None, err_stream=None):
             args.source or config.DEFAULT_SOURCES)
         if selected_sources:
             try:
-                # --suggest is strictly read-only: never load or write the scan cache.
+                # --suggest / --forecast are strictly read-only: never load or write the scan cache.
                 records = readers.read_all(
                     sources=selected_sources,
-                    use_cache=(suggest_buffer is None),
+                    use_cache=(suggest_buffer is None and not include_forecast),
                 )
             except readers.CollectionIncompleteError:
                 err.write(_text(resolved_lang, "err_incomplete") + "\n")
@@ -3698,6 +4146,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             sources_filter=None if _auto else selected_sources,
             history_months=history_months,
             suggest_buffer=suggest_buffer,
+            include_forecast=include_forecast,
         )
         if output_format == "json":
             out.write(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n")

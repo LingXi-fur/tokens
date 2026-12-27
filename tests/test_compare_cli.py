@@ -3253,5 +3253,410 @@ class CompareBudgetFilterTests(unittest.TestCase):
             self.assertEqual([], payload["leaked"], f"compare --help leaked stdlib module(s): {payload['leaked']}")
 
 
+class CompareCacheWhatIfTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def test_exact_decimal_math_and_token_conservation(self):
+        # glm-5.4: [1.40, 4.40, 0.26, 0, 4.40]
+        # glm-5.3-flash: [0.15, 0.50, 0.03, 0, 0.50]
+        rec = _make_record(
+            ts="2026-12-23T12:00:00Z",
+            model="glm-5.4",
+            source="opencode",
+            inp=600_000,
+            out=200_000,
+            cache_read=400_000,
+            cache_write=300_000,
+            reasoning=100_000,
+        )
+        # prompt_total = 1_000_000, actual cache hit = 40.0%
+        expected_actual = (
+            Decimal(600_000) * Decimal("1.40")
+            + Decimal(200_000) * Decimal("4.40")
+            + Decimal(400_000) * Decimal("0.26")
+            + Decimal(300_000) * Decimal("0")
+            + Decimal(100_000) * Decimal("4.40")
+        ) / Decimal(1_000_000)
+
+        for pct_str in ("0", "50", "75.5", "80", "100"):
+            with self.subTest(pct=pct_str):
+                pct = Decimal(pct_str)
+                report = compare_cli.build_compare(
+                    [rec],
+                    period="day",
+                    models=["glm-5.4", "glm-5.3-flash"],
+                    cache_hit=pct_str,
+                    today=self.today,
+                    tz_name="UTC",
+                )
+                sim_cr = int((Decimal(1_000_000) * pct / Decimal(100)).to_integral_value())
+                sim_inp = 1_000_000 - sim_cr
+                self.assertEqual(sim_inp + sim_cr, 1_000_000)
+
+                self.assertEqual(report["simulated_cache_hit_pct"], float(pct))
+                self.assertEqual(report["actual_cache_hit_pct"], 40.0)
+                meta = report["cache_simulation"]
+                self.assertEqual(meta["prompt_tokens"], 1_000_000)
+                self.assertEqual(meta["actual_input_tokens"], 600_000)
+                self.assertEqual(meta["actual_cache_read_tokens"], 400_000)
+                self.assertEqual(meta["simulated_input_tokens"], sim_inp)
+                self.assertEqual(meta["simulated_cache_read_tokens"], sim_cr)
+                self.assertEqual(meta["simulated_input_tokens"] + meta["simulated_cache_read_tokens"], meta["prompt_tokens"])
+
+                # Actual workload remains untouched for honest delta comparison
+                w = report["workload"]
+                self.assertEqual(w["input_tokens"], 600_000)
+                self.assertEqual(w["cache_read_tokens"], 400_000)
+                self.assertEqual(w["output_tokens"], 200_000)
+                self.assertEqual(w["cache_write_tokens"], 300_000)
+                self.assertEqual(w["reasoning_tokens"], 100_000)
+                self.assertAlmostEqual(w["actual_cost_usd"], float(expected_actual), places=6)
+
+                expected_base = (
+                    Decimal(sim_inp) * Decimal("1.40")
+                    + Decimal(200_000) * Decimal("4.40")
+                    + Decimal(sim_cr) * Decimal("0.26")
+                    + Decimal(300_000) * Decimal("0")
+                    + Decimal(100_000) * Decimal("4.40")
+                ) / Decimal(1_000_000)
+                expected_flash = (
+                    Decimal(sim_inp) * Decimal("0.15")
+                    + Decimal(200_000) * Decimal("0.50")
+                    + Decimal(sim_cr) * Decimal("0.03")
+                    + Decimal(300_000) * Decimal("0")
+                    + Decimal(100_000) * Decimal("0.50")
+                ) / Decimal(1_000_000)
+
+                by_name = {m["model"]: m for m in report["models"]}
+                self.assertAlmostEqual(by_name["glm-5.4"]["simulated_cost_usd"], float(expected_base), places=6)
+                self.assertAlmostEqual(by_name["glm-5.4"]["delta_usd"], float(expected_base - expected_actual), places=6)
+                self.assertAlmostEqual(by_name["glm-5.3-flash"]["simulated_cost_usd"], float(expected_flash), places=6)
+                self.assertAlmostEqual(by_name["glm-5.3-flash"]["delta_usd"], float(expected_flash - expected_actual), places=6)
+
+                # Strict finite JSON
+                json.dumps(report, allow_nan=False)
+
+    def test_honest_pricing_for_missing_cache_read_and_input_rates(self):
+        rec = _make_record(
+            ts="2026-12-23T12:00:00Z",
+            model="glm-5.4",
+            inp=500_000,
+            out=100_000,
+            cache_read=500_000,
+            cache_write=0,
+            reasoning=0,
+        )
+        fake_rates = {
+            "glm-5.4": [Decimal("1.40"), Decimal("4.40"), Decimal("0.26"), Decimal("0"), Decimal("4.40")],
+            "no-cache-read": [Decimal("2.00"), Decimal("4.00"), None, Decimal("0"), Decimal("0")],
+            "no-input": [None, Decimal("4.00"), Decimal("0.20"), Decimal("0"), Decimal("0")],
+        }
+        with mock.patch.object(outcomes, "_reference_rates", return_value=fake_rates), \
+             mock.patch.object(outcomes, "_builtin_reference_rates", return_value=fake_rates), \
+             mock.patch.object(pricing_catalog, "builtin_reference_entries", return_value={}), \
+             mock.patch.object(pricing_catalog, "load_catalog", return_value=None), \
+             mock.patch.object(pricing_overrides, "to_decimal_rates", return_value={}):
+            r80 = compare_cli.build_compare(
+                [rec], period="day", models=["glm-5.4", "no-cache-read", "no-input"],
+                cache_hit="80", today=self.today, tz_name="UTC",
+            )
+            by80 = {m["model"]: m for m in r80["models"]}
+            self.assertFalse(by80["no-cache-read"]["complete"])
+            self.assertEqual(by80["no-cache-read"]["missing_parts"], ["cache_read"])
+            self.assertAlmostEqual(by80["no-cache-read"]["simulated_cost_usd"], 0.8, places=6)
+            self.assertFalse(by80["no-input"]["complete"])
+            self.assertEqual(by80["no-input"]["missing_parts"], ["input"])
+            self.assertEqual(r80["cheapest_complete"], "glm-5.4")
+
+            r0 = compare_cli.build_compare(
+                [rec], period="day", models=["glm-5.4", "no-cache-read", "no-input"],
+                cache_hit="0", today=self.today, tz_name="UTC",
+            )
+            by0 = {m["model"]: m for m in r0["models"]}
+            self.assertTrue(by0["no-cache-read"]["complete"])
+            self.assertEqual(by0["no-cache-read"]["missing_parts"], [])
+            self.assertFalse(by0["no-input"]["complete"])
+            self.assertEqual(by0["no-input"]["missing_parts"], ["input"])
+
+            r100 = compare_cli.build_compare(
+                [rec], period="day", models=["glm-5.4", "no-cache-read", "no-input"],
+                cache_hit="100", today=self.today, tz_name="UTC",
+            )
+            by100 = {m["model"]: m for m in r100["models"]}
+            self.assertFalse(by100["no-cache-read"]["complete"])
+            self.assertEqual(by100["no-cache-read"]["missing_parts"], ["cache_read"])
+            self.assertTrue(by100["no-input"]["complete"])
+            self.assertEqual(by100["no-input"]["missing_parts"], [])
+
+    def test_zero_prompt_tokens_and_empty_workload_boundaries(self):
+        out_only = _make_record(
+            ts="2026-12-23T12:00:00Z",
+            model="glm-5.4",
+            inp=0,
+            out=100_000,
+            cache_read=0,
+            cache_write=0,
+            reasoning=0,
+        )
+        r_out = compare_cli.build_compare(
+            [out_only], period="day", models=["glm-5.4"],
+            cache_hit="80", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(r_out["simulated_cache_hit_pct"], 80.0)
+        self.assertIsNone(r_out["actual_cache_hit_pct"])
+        self.assertEqual(r_out["cache_simulation"]["prompt_tokens"], 0)
+        self.assertEqual(r_out["cache_simulation"]["simulated_input_tokens"], 0)
+        self.assertEqual(r_out["cache_simulation"]["simulated_cache_read_tokens"], 0)
+        self.assertAlmostEqual(r_out["models"][0]["simulated_cost_usd"], 0.44, places=6)
+        self.assertAlmostEqual(r_out["models"][0]["delta_usd"], 0.0, places=6)
+
+        term_en = compare_cli.format_terminal(r_out, lang="en")
+        term_en.encode("cp1252")
+        self.assertIn("Simulated cache hit: 80.0% (actual: n/a)", term_en)
+        term_zh = compare_cli.format_terminal(r_out, lang="zh")
+        self.assertIn("模拟缓存命中率：80.0%（实际：无）", term_zh)
+
+        r_empty = compare_cli.build_compare(
+            [], period="day", models=["glm-5.4"],
+            cache_hit="80", today=self.today, tz_name="UTC",
+        )
+        self.assertEqual(r_empty["simulated_cache_hit_pct"], 80.0)
+        self.assertIsNone(r_empty["actual_cache_hit_pct"])
+        json.dumps(r_empty, allow_nan=False)
+
+    def test_backwards_compatibility_omits_cache_simulation_keys_when_unset(self):
+        rc, out, err = _run_cli(["compare", "--demo", "--format", "json"], today=self.today)
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertNotIn("simulated_cache_hit_pct", payload)
+        self.assertNotIn("actual_cache_hit_pct", payload)
+        self.assertNotIn("cache_simulation", payload)
+
+    def test_demo_integration_all_formats_and_modes(self):
+        # Model mode: table, markdown, json, csv
+        for fmt in ("table", "markdown", "json", "csv"):
+            for lang in ("en", "zh"):
+                with self.subTest(fmt=fmt, lang=lang):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--cache-hit", "80", "--format", fmt, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 0, err)
+                    if lang == "en":
+                        out.encode("cp1252")
+                    if fmt == "json":
+                        payload = json.loads(out)
+                        self.assertEqual(payload["simulated_cache_hit_pct"], 80.0)
+                        self.assertIsInstance(payload["actual_cache_hit_pct"], float)
+                        self.assertEqual(
+                            payload["cache_simulation"]["simulated_input_tokens"]
+                            + payload["cache_simulation"]["simulated_cache_read_tokens"],
+                            payload["cache_simulation"]["prompt_tokens"],
+                        )
+                        json.dumps(payload, allow_nan=False)
+                    elif fmt in ("table", "markdown"):
+                        expected = "Simulated cache hit: 80.0%" if lang == "en" else "模拟缓存命中率：80.0%"
+                        self.assertIn(expected, out)
+                    elif fmt == "csv":
+                        rows = list(csv.DictReader(io.StringIO(out)))
+                        self.assertGreater(len(rows), 0)
+                        self.assertIn("simulated_cost_usd", rows[0])
+                        self.assertIn("delta_usd", rows[0])
+                        for r in rows:
+                            for value in r.values():
+                                self.assertFalse(value[:1] in ("=", "+", "@"), value)
+
+        # Seamless collaboration with --models, --under-usd, --route, --optimize, --plan-roi
+        mode_argvs = [
+            ["compare", "--demo", "--models", "glm-5.3-flash,claude-opus-5.5", "--cache-hit", "95", "--json"],
+            ["compare", "--demo", "--under-usd", "5", "--cache-hit", "95", "--json"],
+            ["compare", "--demo", "--route", "claude-haiku-5.5", "--cache-hit", "95", "--json"],
+            ["compare", "--demo", "--optimize", "--top", "2", "--cache-hit", "95", "--json"],
+            ["compare", "--demo", "--plan-roi", "--cache-hit", "95", "--json"],
+        ]
+        for argv in mode_argvs:
+            with self.subTest(argv=argv):
+                rc, out, err = _run_cli(argv, today=self.today)
+                self.assertEqual(rc, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(payload["simulated_cache_hit_pct"], 95.0)
+                self.assertIn("cache_simulation", payload)
+                json.dumps(payload, allow_nan=False)
+
+    def test_validation_errors_single_line_en_and_zh(self):
+        bad_values = [
+            "", "-1", "-0", "-0.0", "-0.1", "100.1", "101", "1000", "NaN", "nan",
+            "Inf", "-Inf", "Infinity", "abc", " 80", "80 ", "80.", ".5", "1e2",
+            "1_0", "+80", "80%", "８０", "1.2.3", "2\n3", "0x10", "9" * 40,
+        ]
+        for lang in ("en", "zh"):
+            for raw in bad_values:
+                with self.subTest(lang=lang, value=raw):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--cache-hit", raw, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 2, (raw, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+                    self.assertIn("--cache-hit", lines[0])
+
+        for raw in ("0", "0.0", "0.001", "50", "75.5", "100", "100.0"):
+            with self.subTest(accepted=raw):
+                rc, out, err = _run_cli(["compare", "--demo", "--cache-hit", raw, "--json"], today=self.today)
+                self.assertEqual(rc, 0, (raw, err))
+
+        conflicts = [
+            ["compare", "--demo", "--cache-hit", "80", "--by", "tool"],
+            ["compare", "--demo", "--cache-hit", "80", "--cache-hit", "90"],
+            ["compare", "--demo", "--cache-hit", "80", "--cache-hit=80"],
+            ["compare", "--demo", "--cache-hit=80", "--cache-hit", "80"],
+            ["compare", "--demo", "--cache-hit"],
+            ["compare", "--demo", "--cache-hit="],
+        ]
+        for lang in ("en", "zh"):
+            for argv in conflicts:
+                with self.subTest(lang=lang, argv=argv):
+                    rc, out, err = _run_cli(argv + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2, (argv, err))
+                    self.assertEqual(out, "")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(len(lines), 1, err)
+
+    def test_programmatic_validation_and_help_and_i18n(self):
+        for bad in (-1, -0.001, 100.001, 101, True, False, "-0", "-0.0", "abc", "1e2",
+                    float("nan"), float("inf"), Decimal("NaN"), Decimal("Infinity"),
+                    Decimal("-1"), Decimal("101"), [], {}, b"50"):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError):
+                    compare_cli.build_compare([], cache_hit=bad, today=self.today, tz_name="UTC")
+
+        for ok in (0, -0.0, Decimal("-0.0"), 0.0, 50, 75.5, "80", Decimal("100")):
+            with self.subTest(ok=repr(ok)):
+                report = compare_cli.build_compare([], cache_hit=ok, today=self.today, tz_name="UTC")
+                self.assertIn("cache_simulation", report)
+                json.dumps(report, allow_nan=False)
+
+        with self.assertRaises(ValueError):
+            compare_cli.build_compare([], by="tool", cache_hit=80, today=self.today, tz_name="UTC")
+
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["compare", "--cache-hit", "bogus", "--help", "--lang", lang])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("--cache-hit PCT", out)
+            if lang == "en":
+                out.encode("cp1252")
+
+        en_text = compare_cli._TEXT["en"]
+        zh_text = compare_cli._TEXT["zh"]
+        self.assertEqual(set(en_text), set(zh_text))
+        placeholder_re = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+        keys = [k for k in en_text if "cache_hit" in k]
+        self.assertGreaterEqual(len(keys), 6)
+        for key in keys:
+            self.assertEqual(
+                set(placeholder_re.findall(en_text[key])),
+                set(placeholder_re.findall(zh_text[key])),
+                key,
+            )
+            en_text[key].encode("ascii")
+
+    def test_r157_cache_hit_honest_pricing_in_route_optimize_plan_roi(self):
+        # Source model with input+output rates but NO cache_read rate must NEVER be silently
+        # treated as $0 for simulated cache_read tokens in --route, --optimize, or --plan-roi.
+        rates_no_cr = {
+            "no-cache-model": [Decimal("10.0"), Decimal("20.0"), None, None, None],
+            "cheap-full-model": [Decimal("0.5"), Decimal("1.5"), Decimal("0.05"), Decimal("0.6"), Decimal("1.5")],
+        }
+        recs = [
+            _make_record(
+                ts=f"{self.today.isoformat()}T12:00:00Z",
+                model="no-cache-model",
+                source="claude",
+                inp=1_000_000,
+                out=100_000,
+                cache_read=0,
+            ),
+        ]
+        # Under --cache-hit 80, sim_cache_read = 800_000 > 0, rate is None -> must be counted unpriced!
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=rates_no_cr), \
+                mock.patch("tokens_cli.outcomes._builtin_reference_rates", return_value=rates_no_cr), \
+                mock.patch("tokens_cli.pricing_catalog.builtin_reference_entries", return_value={}), \
+                mock.patch("tokens_cli.pricing_catalog.load_catalog", return_value={}), \
+                mock.patch("tokens_cli.pricing_overrides.to_decimal_rates", return_value={}):
+            route_rep = compare_cli.build_compare(
+                recs,
+                route="cheap-full-model",
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(route_rep["routing"]["unpriced_calls"], 1)
+            self.assertEqual(route_rep["routing"]["total_priced_calls"], 0)
+            self.assertEqual(route_rep["routing"]["baseline_cost_usd"], 0.0)
+
+            opt_rep = compare_cli.build_compare(
+                recs,
+                optimize=True,
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(opt_rep["optimization"]["unpriced_calls"], 1)
+            self.assertEqual(opt_rep["optimization"]["total_priced_calls"], 0)
+
+            roi_rep = compare_cli.build_compare(
+                recs,
+                plan_roi=True,
+                cache_hit=80,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(roi_rep["plan_roi"]["unpriced_calls"], 1)
+            self.assertTrue(roi_rep["plans"])
+            for row in roi_rep["plans"]:
+                self.assertEqual(row["priced_calls"], 0)
+                self.assertEqual(row["unpriced_calls"], 1)
+                self.assertEqual(row["verdict"], "unpriced")
+                self.assertIsNone(row["api_spend_usd"])
+
+        # Also verify missing input rate under --cache-hit 0 is marked unpriced (not $0).
+        rates_no_inp = {
+            "cache-only-model": [None, Decimal("10.0"), Decimal("1.0"), None, None],
+        }
+        recs_cr = [
+            _make_record(
+                ts=f"{self.today.isoformat()}T12:00:00Z",
+                model="cache-only-model",
+                source="claude",
+                inp=0,
+                out=100_000,
+                cache_read=1_000_000,
+            ),
+        ]
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=rates_no_inp), \
+                mock.patch("tokens_cli.outcomes._builtin_reference_rates", return_value=rates_no_inp), \
+                mock.patch("tokens_cli.pricing_catalog.builtin_reference_entries", return_value={}), \
+                mock.patch("tokens_cli.pricing_catalog.load_catalog", return_value={}), \
+                mock.patch("tokens_cli.pricing_overrides.to_decimal_rates", return_value={}):
+            roi_zero = compare_cli.build_compare(
+                recs_cr,
+                plan_roi=True,
+                cache_hit=0,
+                today=self.today,
+                tz_name="UTC",
+            )
+            self.assertEqual(roi_zero["plan_roi"]["unpriced_calls"], 1)
+            for row in roi_zero["plans"]:
+                self.assertEqual(row["priced_calls"], 0)
+                self.assertEqual(row["verdict"], "unpriced")
+
+
 if __name__ == "__main__":
     unittest.main()
