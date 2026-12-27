@@ -6163,7 +6163,7 @@ def _terminal_width(default=80):
     return default
 
 
-def build_parser(lang="en"):
+def build_parser(lang="en", *, include_doctor=False):
     import argparse
     from .cli import parser_class
 
@@ -6234,19 +6234,20 @@ def build_parser(lang="en"):
                           help=text("lang"))
     p_status.add_argument("-h", "--help", action="help", help=text("help"))
 
-    p_doctor = subparsers.add_parser(
-        TARGET_DOCTOR,
-        help=text("doctor_help"),
-        description=text("doctor_desc"),
-        epilog=text("ex_doctor"),
-        add_help=False,
-        formatter_class=formatter_cls,
-    )
-    p_doctor.add_argument("--json", action="store_true", help=text("json"))
-    p_doctor.add_argument("--markdown", action="store_true", help=text("doctor_markdown"))
-    p_doctor.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
-                          help=text("lang"))
-    p_doctor.add_argument("-h", "--help", action="help", help=text("help"))
+    if include_doctor:
+        p_doctor = subparsers.add_parser(
+            TARGET_DOCTOR,
+            help=text("doctor_help"),
+            description=text("doctor_desc"),
+            epilog=text("ex_doctor"),
+            add_help=False,
+            formatter_class=formatter_cls,
+        )
+        p_doctor.add_argument("--json", action="store_true", help=text("json"))
+        p_doctor.add_argument("--markdown", action="store_true", help=text("doctor_markdown"))
+        p_doctor.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                              help=text("lang"))
+        p_doctor.add_argument("-h", "--help", action="help", help=text("help"))
 
     p_claude = subparsers.add_parser(
         TARGET_CLAUDE_STATUSLINE,
@@ -6516,7 +6517,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
         err = sys.stderr if err_stream is None else err_stream
         err.write(_text(error_lang, "doctor_duplicate_flag", flag=doctor_dup) + "\n")
         return 2
-    parser = build_parser(error_lang)
+    parser = build_parser(error_lang, include_doctor=(raw_target == TARGET_DOCTOR))
     args = parser.parse_args(setup_argv)
     try:
         resolved_lang = lang_module.resolve_lang(getattr(args, "lang", None))
