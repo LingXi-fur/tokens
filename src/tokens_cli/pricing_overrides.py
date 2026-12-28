@@ -23,7 +23,7 @@ import json
 import os
 import re
 import unicodedata
-from typing import Any
+from typing import Any, Iterable
 
 from . import config
 
@@ -1721,3 +1721,505 @@ def _finalize_lint_result(issues: list[dict[str, Any]]) -> dict[str, Any]:
         "warning_count": warning_count,
         "issues": issues,
     }
+
+
+# ---------------------------------------------------------------------------
+# Red-team Markdown sanitizer + Lint card + Discount tiers matrix
+# ---------------------------------------------------------------------------
+
+_RT_ANSI_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
+)
+_RT_C1_ESC_RE = re.compile(
+    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
+)
+_RT_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
+_RT_PATH_DIR_WORD = rf"(?!{_RT_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_RT_PATH_SEG}+"
+_RT_PATH_DIR = rf"(?:{_RT_PATH_DIR_WORD}(?:[ ]{_RT_PATH_DIR_WORD}){{0,4}}|{_RT_PATH_SEG}+)"
+_RT_PATH_TAIL = (
+    rf"(?:{_RT_PATH_DIR_WORD}[ ]{_RT_PATH_SEG}+\.[A-Za-z0-9]{{1,8}}|{_RT_PATH_SEG}+)"
+)
+_RT_PATH_FILE_RE = re.compile(
+    rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_RT_PATH_DIR}(?:\\|/))*({_RT_PATH_TAIL})?)?"
+)
+_RT_PATH_UNC_RE = re.compile(
+    rf"(?<![A-Za-z0-9:])(?:\\\\|//){_RT_PATH_SEG}+(?:\\|/)"
+    rf"(?:{_RT_PATH_DIR}(?:\\|/))*({_RT_PATH_TAIL}(?:\\|/)?)?"
+)
+_RT_PATH_WIN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_RT_PATH_DIR}[\\/])*{_RT_PATH_TAIL}"
+)
+_RT_PATH_TILDE_RE = re.compile(
+    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_RT_PATH_DIR}[\\/])*{_RT_PATH_TAIL}"
+)
+_RT_PATH_POSIX_ROOT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9._:/-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    rf"(?:{_RT_PATH_DIR}/)*{_RT_PATH_TAIL}"
+)
+_RT_PATH_WIN_ROOT_BS_RE = re.compile(
+    r"(?i)\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
+    rf"(?:{_RT_PATH_DIR}\\)*{_RT_PATH_TAIL}"
+)
+_RT_PATH_POSIX_MULTI_RE = re.compile(
+    rf"(?<![A-Za-z0-9._:/-])/(?:{_RT_PATH_SEG}+/)+{_RT_PATH_TAIL}"
+)
+_RT_WS_RE = re.compile(r"\s+")
+
+_DISCOUNT_TIERS_SCHEMA = "tokens.pricing_discount_tiers.v1"
+_DISCOUNT_RATE_LABELS = {
+    "en": {
+        "input": "input",
+        "output": "output",
+        "cache_read": "cache_read",
+        "cache_write": "cache_write",
+        "reasoning": "reasoning",
+    },
+    "zh": {
+        "input": "输入",
+        "output": "输出",
+        "cache_read": "缓存读取",
+        "cache_write": "缓存写入",
+        "reasoning": "推理",
+    },
+}
+
+
+def _rt_strip_and_redact(value: Any, lang: str, *, redact_paths: bool = True) -> str:
+    try:
+        raw = value if isinstance(value, str) else str(value)
+    except Exception:
+        return "<invalid>"
+    cleaned = _RT_ANSI_RE.sub("", raw)
+    cleaned = _RT_C1_ESC_RE.sub("", cleaned)
+    out: list[str] = []
+    for ch in cleaned:
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        elif cat == "Cf":
+            continue
+        elif cat == "Cs":
+            out.append("\ufffd" if lang != "en" else "?")
+        else:
+            out.append(ch)
+    cleaned = _RT_WS_RE.sub(" ", "".join(out)).strip()
+    if redact_paths and cleaned:
+        cleaned = _RT_PATH_FILE_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_UNC_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_WIN_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_TILDE_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_POSIX_ROOT_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_WIN_ROOT_BS_RE.sub("[path]", cleaned)
+        cleaned = _RT_PATH_POSIX_MULTI_RE.sub("[path]", cleaned)
+    if lang == "en":
+        folded: list[str] = []
+        for ch in cleaned:
+            if ord(ch) > 0x7E:
+                folded.append(" " if ch.isspace() else "{U+%04X}" % ord(ch))
+            else:
+                folded.append(ch)
+        cleaned = _RT_WS_RE.sub(" ", "".join(folded)).strip()
+    return cleaned
+
+
+def _rt_md_cell(value: Any, lang: str, *, fallback: str = "", redact_paths: bool = True) -> str:
+    if value is None:
+        return fallback
+    cleaned = _rt_strip_and_redact(value, lang, redact_paths=redact_paths)
+    if not cleaned:
+        return fallback
+    cleaned = cleaned.replace("`", "'")
+    # Escape backslashes before pipes so `\|` cannot break out of a GFM cell.
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _rt_md_code_cell(value: Any, lang: str, *, fallback: str) -> str:
+    if value is None:
+        return fallback
+    cleaned = _rt_md_cell(value, lang, fallback="", redact_paths=True)
+    if not cleaned:
+        return fallback
+    return "`" + cleaned + "`"
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _validate_md_lang(lang: Any) -> str:
+    if not isinstance(lang, str) or lang not in _MD_LANGS:
+        raise ValueError(f"invalid lang {lang!r}; expected one of: " + ", ".join(_MD_LANGS))
+    return lang
+
+
+def render_lint_markdown(lint_result: Any, *, lang: str = "en") -> str:
+    """Render a ``lint_overrides_payload()`` dict as an EN/ZH Markdown diagnostic card.
+
+    Safely degrades malformed / ``None`` / non-dict inputs and guards summary counters
+    against ``bool``/``NaN``/``Inf``/negative/string pollution. Applies red-team
+    sanitization (7-bit & 8-bit C1 ANSI including unterminated OSC/DCS/APC/PM/SOS and
+    3-byte charset escapes, bidi/``Cf``, C0/C1/line separators, embedded paths while
+    preserving URLs, ``vendor/model`` IDs and ``YYYY/MM/DD`` dates, backticks, and
+    ``\\``-before-``|`` table escaping). EN output is pure ASCII (``cp1252``-safe).
+    Never mutates ``lint_result``.
+    """
+    _validate_md_lang(lang)
+    dash = _MD_NONE[lang]
+
+    if not isinstance(lint_result, dict):
+        if lang == "en":
+            return "\n".join(
+                (
+                    "### Pricing Overrides Lint [FAIL]",
+                    "",
+                    "Checked models: -; Errors: -; Warnings: -",
+                    "",
+                    "Malformed lint result: expected a JSON object.",
+                )
+            ) + "\n"
+        return "\n".join(
+            (
+                "### 定价覆盖校验 [失败]",
+                "",
+                "已检查模型：—；错误：—；警告：—",
+                "",
+                "校验结果格式异常：预期为 JSON 对象。",
+            )
+        ) + "\n"
+
+    raw_issues = lint_result.get("issues")
+    issue_rows: list[tuple[str, str, str, str, str]] = []
+    issue_errors = 0
+    issue_warnings = 0
+    if isinstance(raw_issues, list):
+        for item in raw_issues:
+            if not isinstance(item, dict):
+                issue_errors += 1
+                issue_rows.append(
+                    (
+                        "error",
+                        "ERROR" if lang == "en" else "错误",
+                        "`invalid_issue`",
+                        dash,
+                        "Malformed issue entry." if lang == "en" else "畸形问题条目。",
+                    )
+                )
+                continue
+            raw_sev = item.get("severity")
+            sev_norm = raw_sev.strip().lower() if isinstance(raw_sev, str) else ""
+            if sev_norm == "error":
+                issue_errors += 1
+                sev_label = "ERROR" if lang == "en" else "错误"
+            elif sev_norm == "warning":
+                issue_warnings += 1
+                sev_label = "WARNING" if lang == "en" else "警告"
+            else:
+                sev_label = _rt_md_cell(raw_sev, lang, fallback="UNKNOWN" if lang == "en" else "未知")
+            code_cell = _rt_md_code_cell(item.get("code"), lang, fallback=dash)
+            model_cell = _rt_md_code_cell(item.get("model"), lang, fallback=dash)
+            if lang == "en":
+                raw_msg = item.get("en")
+                if raw_msg is None or (isinstance(raw_msg, str) and not raw_msg.strip()):
+                    raw_msg = item.get("message")
+                if raw_msg is None or (isinstance(raw_msg, str) and not raw_msg.strip()):
+                    raw_msg = item.get("zh")
+            else:
+                raw_msg = item.get("zh")
+                if raw_msg is None or (isinstance(raw_msg, str) and not raw_msg.strip()):
+                    raw_msg = item.get("message")
+                if raw_msg is None or (isinstance(raw_msg, str) and not raw_msg.strip()):
+                    raw_msg = item.get("en")
+            msg_cell = _rt_md_cell(raw_msg, lang, fallback=dash)
+            issue_rows.append((sev_norm, sev_label, code_cell, model_cell, msg_cell))
+
+    checked_models = _safe_nonneg_int(lint_result.get("checked_models"))
+    raw_err_count = _safe_nonneg_int(lint_result.get("error_count"))
+    raw_warn_count = _safe_nonneg_int(lint_result.get("warning_count"))
+    errors = issue_errors if raw_err_count is None else max(raw_err_count, issue_errors)
+    warnings = issue_warnings if raw_warn_count is None else max(raw_warn_count, issue_warnings)
+    ok_flag = lint_result.get("ok")
+
+    if errors > 0 or ok_flag is False:
+        status = "FAIL" if lang == "en" else "失败"
+        state = "fail"
+    elif warnings > 0:
+        status = "WARN" if lang == "en" else "警告"
+        state = "warn"
+    else:
+        status = "PASS" if lang == "en" else "通过"
+        state = "pass"
+
+    checked_str = dash if checked_models is None else str(checked_models)
+    if lang == "en":
+        lines = [
+            f"### Pricing Overrides Lint [{status}]",
+            "",
+            f"Checked models: {checked_str}; Errors: {errors}; Warnings: {warnings}",
+            "",
+        ]
+    else:
+        lines = [
+            f"### 定价覆盖校验 [{status}]",
+            "",
+            f"已检查模型：{checked_str}；错误：{errors}；警告：{warnings}",
+            "",
+        ]
+
+    if issue_rows:
+        if lang == "en":
+            lines.append("| Severity | Code | Model | Message |")
+        else:
+            lines.append("| 级别 | 错误码 | 模型 | 说明 |")
+        lines.append("| --- | --- | --- | --- |")
+        for _sev_norm, sev_label, code_cell, model_cell, msg_cell in issue_rows:
+            lines.append(f"| {sev_label} | {code_cell} | {model_cell} | {msg_cell} |")
+    else:
+        if state == "pass":
+            lines.append(
+                "All checks passed with no issues."
+                if lang == "en"
+                else "全部检查已通过，未发现问题。"
+            )
+        elif state == "warn":
+            lines.append(
+                "Warnings were reported, but no issue details were provided."
+                if lang == "en"
+                else "存在警告，但未提供具体问题详情。"
+            )
+        else:
+            lines.append(
+                "Validation failed, but no issue details were provided."
+                if lang == "en"
+                else "校验未通过，但未提供具体问题详情。"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def _parse_tier_pct(value: Any) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ValueError("invalid_discount_tier")
+    if isinstance(value, float):
+        text = repr(value)
+    else:
+        text = str(value)
+    try:
+        dec = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("invalid_discount_tier") from exc
+    if not dec.is_finite() or dec < _LINT_ZERO or dec >= Decimal("100"):
+        raise ValueError("invalid_discount_tier")
+    return dec
+
+
+def _format_tier_number(dec: Decimal) -> int | float:
+    if dec == dec.to_integral_value():
+        return int(dec)
+    return _dec_to_float(dec)
+
+
+def _format_tier_pct_str(value: Any, lang: str) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        dec = Decimal(repr(value)) if isinstance(value, float) else Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < _LINT_ZERO or dec >= Decimal("100"):
+        return None
+    if dec == _LINT_ZERO:
+        return "0% (Base)" if lang == "en" else "0% (基线)"
+    fixed = format(dec, "f")
+    if "." in fixed:
+        fixed = fixed.rstrip("0").rstrip(".") or "0"
+    return f"-{fixed}%"
+
+
+def suggest_discount_tiers(
+    payload: Any,
+    *,
+    tiers: Iterable[float | int | Decimal] = (10, 20, 30, 50),
+    include_baseline: bool = True,
+) -> dict[str, Any]:
+    """Compute an offline enterprise / Batch discount tier pricing matrix.
+
+    Reuses ``_parse_payload_with_reasoning()`` and exact ``Decimal`` scaling
+    semantics (``factor = (100 - pct) / 100``, rounded to 6 decimal places,
+    no ``-0.0``, strictly ``allow_nan=False`` JSON-safe). Never mutates ``payload``.
+    """
+    if not isinstance(include_baseline, bool):
+        raise ValueError("invalid_include_baseline")
+    if tiers is None or isinstance(tiers, (str, bytes, bytearray, dict)):
+        raise ValueError("invalid_discount_tiers")
+    try:
+        tier_iter = iter(tiers)
+    except TypeError as exc:
+        raise ValueError("invalid_discount_tiers") from exc
+
+    tier_decs: dict[Decimal, Decimal] = {}
+    for raw in tier_iter:
+        dec = _parse_tier_pct(raw)
+        key = _LINT_ZERO if dec == _LINT_ZERO else dec
+        if key not in tier_decs:
+            tier_decs[key] = key
+
+    if include_baseline and _LINT_ZERO not in tier_decs:
+        tier_decs[_LINT_ZERO] = _LINT_ZERO
+
+    if not tier_decs:
+        raise ValueError("empty_discount_tiers")
+
+    sorted_decs = [tier_decs[k] for k in sorted(tier_decs.keys())]
+    parsed = _parse_payload_with_reasoning(payload)
+
+    tier_specs: list[tuple[int | float, Decimal, float]] = []
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for dec in sorted_decs:
+            pct_out = _format_tier_number(dec)
+            factor_dec = (Decimal("100") - dec) / Decimal("100")
+            factor_out = _dec_to_float(factor_dec)
+            tier_specs.append((pct_out, factor_dec, factor_out))
+
+    models_out: dict[str, dict[str, Any]] = {}
+    for model in sorted(parsed.keys()):
+        entry = parsed[model]
+        rate_keys = [field for field in _DIFF_RATE_FIELDS if field in entry]
+        model_tiers: list[dict[str, Any]] = []
+        for pct_out, factor_dec, factor_out in tier_specs:
+            rates: dict[str, float | None] = {}
+            for field in rate_keys:
+                val = entry[field]
+                rates[field] = None if val is None else _scale_rate_value(val, factor_dec)
+            model_tiers.append(
+                {
+                    "discount_pct": pct_out,
+                    "factor": factor_out,
+                    "rates": rates,
+                }
+            )
+        models_out[model] = {"tiers": model_tiers}
+
+    return {
+        "schema": _DISCOUNT_TIERS_SCHEMA,
+        "tiers_pct": [pct for pct, _fdec, _fout in tier_specs],
+        "model_count": len(models_out),
+        "models": models_out,
+    }
+
+
+def _safe_tier_rate_cell(value: Any, lang: str) -> str:
+    dash = _MD_NONE[lang]
+    if value is None:
+        return dash
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return dash
+    try:
+        return "$" + format_rate_str(value)
+    except ValueError:
+        return dash
+
+
+def render_discount_tiers_markdown(matrix: Any, *, lang: str = "en") -> str:
+    """Render a ``suggest_discount_tiers()`` matrix as an EN/ZH Markdown comparison table.
+
+    Applies full red-team sanitization (ANSI/C1/unterminated escapes, bidi/``Cf``,
+    path redaction preserving URLs/``vendor/model``/dates, backticks, and ``\\``-before-``|``
+    table escaping). Safely degrades malformed inputs. EN output is pure ASCII
+    (``cp1252``-safe). Never mutates ``matrix``.
+    """
+    _validate_md_lang(lang)
+    title = "### Pricing Discount Tiers" if lang == "en" else "### 定价折扣阶梯"
+    unit = "Unit: USD / 1M tokens" if lang == "en" else "单位：USD / 1M tokens"
+    dash = _MD_NONE[lang]
+
+    if not isinstance(matrix, dict):
+        msg = (
+            "Malformed discount tiers matrix: expected a JSON object."
+            if lang == "en"
+            else "折扣阶梯矩阵格式异常：预期为 JSON 对象。"
+        )
+        return "\n".join((title, "", msg)) + "\n"
+
+    raw_tiers = matrix.get("tiers_pct")
+    raw_models = matrix.get("models")
+    if not isinstance(raw_tiers, list) or not isinstance(raw_models, dict):
+        msg = (
+            "Malformed discount tiers matrix: missing tiers_pct or models."
+            if lang == "en"
+            else "折扣阶梯矩阵格式异常：缺少 tiers_pct 或 models。"
+        )
+        return "\n".join((title, "", msg)) + "\n"
+
+    if not raw_models or not raw_tiers:
+        msg = "_No models to display._" if lang == "en" else "_暂无可展示的模型。_"
+        return "\n".join((title, "", unit, "", msg)) + "\n"
+
+    tier_headers: list[str] = []
+    for raw_pct in raw_tiers:
+        formatted = _format_tier_pct_str(raw_pct, lang)
+        if formatted is not None:
+            tier_headers.append(formatted)
+        elif isinstance(raw_pct, (bool, int, float, Decimal)):
+            tier_headers.append(dash)
+        else:
+            tier_headers.append(_rt_md_cell(raw_pct, lang, fallback=dash))
+
+    header_cols = (["Model", "Rate"] if lang == "en" else ["模型", "费率项"]) + tier_headers
+    align_cols = ["---", "---"] + ["---:" for _ in tier_headers]
+    num_tiers = len(raw_tiers)
+
+    lines = [
+        title,
+        "",
+        unit,
+        "",
+        "| " + " | ".join(header_cols) + " |",
+        "| " + " | ".join(align_cols) + " |",
+    ]
+    rate_labels = _DISCOUNT_RATE_LABELS[lang]
+
+    for model_name in sorted(raw_models.keys(), key=lambda k: str(k)):
+        model_spec = raw_models[model_name]
+        model_cell = _rt_md_code_cell(model_name, lang, fallback=dash)
+        if not isinstance(model_spec, dict):
+            continue
+        tier_entries = model_spec.get("tiers")
+        if not isinstance(tier_entries, list):
+            continue
+        present_fields: list[str] = []
+        for field in _DIFF_RATE_FIELDS:
+            if any(
+                isinstance(te, dict)
+                and isinstance(te.get("rates"), dict)
+                and te["rates"].get(field) is not None
+                for te in tier_entries
+            ):
+                present_fields.append(field)
+        if not present_fields:
+            continue
+        for field in present_fields:
+            label = rate_labels.get(field, _rt_md_cell(field, lang, fallback=dash))
+            cells = [model_cell, label]
+            for idx in range(num_tiers):
+                val: Any = None
+                if idx < len(tier_entries) and isinstance(tier_entries[idx], dict):
+                    rates_map = tier_entries[idx].get("rates")
+                    if isinstance(rates_map, dict):
+                        val = rates_map.get(field)
+                cells.append(_safe_tier_rate_cell(val, lang))
+            lines.append("| " + " | ".join(cells) + " |")
+
+    return "\n".join(lines) + "\n"
