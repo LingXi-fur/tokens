@@ -276,6 +276,7 @@ def _build_query(
         "created_at",
         "request_id" if "request_id" in columns else "''",
         "path" if "path" in columns else "NULL",
+        "provider" if "provider" in columns else "''",
         "logical_model" if "logical_model" in columns else "''",
         "model",
         "cache_read_tokens" if "cache_read_tokens" in columns else "NULL",
@@ -378,11 +379,32 @@ def _parse_timestamp_utc(value) -> str | None:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _resolve_model(logical_model, model) -> str:
+def _resolve_model(logical_model, model, provider=None) -> str:
+    """Resolve the executed canonical model ID from CCR router metadata.
+
+    CCR stores the client-requested alias in ``model`` and the routed upstream
+    target (often ``<provider>/<model>``) in ``logical_model``. Preferring
+    ``logical_model`` captures the true routed model even when a client spoofs
+    another model name, while stripping a matching router ``provider/`` prefix
+    keeps custom proxy names (e.g. ``zigu/glm-5``, ``foriel/gpt-5.6-sol``)
+    canonical so they match reference pricing and merge cleanly with ``claude``
+    and ``opencode`` records.
+    """
+    prov = provider.strip() if isinstance(provider, str) else ""
+    prov_lower = prov.lower()
     if isinstance(logical_model, str):
         stripped = logical_model.strip()
         if stripped:
-            return stripped
+            if prov and prov_lower != "unknown" and "/" in stripped:
+                prefix, rest = stripped.split("/", 1)
+                if prefix.lower() == prov_lower:
+                    rest = rest.strip()
+                    if rest:
+                        return rest
+                    # Degenerate "<provider>/" with empty suffix falls back to model.
+                    stripped = ""
+            if stripped:
+                return stripped
     if isinstance(model, str):
         stripped = model.strip()
         if stripped:
@@ -490,6 +512,7 @@ def parse_state(
         created_at,
         request_id,
         raw_path,
+        provider,
         logical_model,
         model,
         raw_cache_read,
@@ -578,7 +601,7 @@ def parse_state(
             "source": "ccr",
             "ts": ts_utc,
             "date": local_date,
-            "model": _resolve_model(logical_model, model),
+            "model": _resolve_model(logical_model, model, provider),
             "input": inp,
             "output": outp,
             "cache_read": cache_read,

@@ -1250,7 +1250,7 @@ class CcrUsageReaderTests(unittest.TestCase):
 
             first, second = records
             self.assertEqual("ccr", first["source"])
-            self.assertEqual("zhipu/glm-5.4", first["model"])
+            self.assertEqual("glm-5.4", first["model"])
             self.assertEqual(100, first["input"])
             self.assertEqual(40, first["output"])
             self.assertEqual(20, first["cache_read"])
@@ -1632,6 +1632,54 @@ class CcrUsageReaderTests(unittest.TestCase):
             expected_total = 330 if any(r["date"] == "9999-12-31" for r in recs_default) else 310
             self.assertEqual(expected_total, item["reader_total"])
             self.assertEqual(expected_total, item["raw_total"])
+
+    def test_provider_prefix_canonical_model_resolution_and_pricing(self):
+        from tokens_cli import ccr_usage, outcomes
+
+        # Strip matching router provider/ prefix while preserving true routed model
+        # (even when client-requested `model` is a spoofed alias).
+        cases = [
+            ("zhipu/glm-5.4", "glm-5.4", "zhipu", "glm-5.4"),
+            ("ZHIPU/glm-5.3-flash", "glm-5.3-flash", "zhipu", "glm-5.3-flash"),
+            ("zigu/glm-5", "glm-5", "zigu", "glm-5"),
+            ("foriel/gpt-5.6-sol", "gpt-5.6-sol", "foriel", "gpt-5.6-sol"),
+            ("zhipu/glm-5.3", "claude-opus-5-5", "zhipu", "glm-5.3"),
+            ("deepseek/deepseek-v4-flash", "claude-sonnet-5", "deepseek", "deepseek-v4-flash"),
+            ("openrouter/anthropic/claude-sonnet-4", "claude-sonnet-4", "openrouter", "anthropic/claude-sonnet-4"),
+            # Degenerate "<provider>/" with empty suffix falls back to model
+            ("zhipu/", "glm-5.4", "zhipu", "glm-5.4"),
+            ("zhipu/   ", "glm-5.4", "zhipu", "glm-5.4"),
+            # Missing / unknown / non-matching provider preserves logical_model verbatim
+            ("zhipu/glm-5.4", "glm-5.4", None, "zhipu/glm-5.4"),
+            ("zhipu/glm-5.4", "glm-5.4", "unknown", "zhipu/glm-5.4"),
+            ("anthropic/claude-sonnet-4", "claude-sonnet-4", "proxy-a", "anthropic/claude-sonnet-4"),
+            # Empty logical_model falls back to model, then ccr-unknown
+            ("", "glm-5.3-flash", "zhipu", "glm-5.3-flash"),
+            ("", "", "zhipu", "ccr-unknown"),
+        ]
+        for logical, raw_model, prov, expected in cases:
+            with self.subTest(logical=logical, raw_model=raw_model, prov=prov):
+                self.assertEqual(expected, ccr_usage._resolve_model(logical, raw_model, prov))
+
+        # End-to-end DB parse: custom proxy prefixes resolve to reference-priced canonical models.
+        rates = outcomes._builtin_reference_rates()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "proxy-models.sqlite"
+            self._create_ccr_db(db, [
+                ("2026-12-10T10:00:00Z", "r1", "codex", "POST", "/v1/chat/completions",
+                 "glm-5", "zigu/glm-5", "zigu", "", 200, 10, 100, 50, 0, 0, 150),
+                ("2026-12-10T10:01:00Z", "r2", "codex", "POST", "/v1/chat/completions",
+                 "gpt-5.6-sol", "foriel/gpt-5.6-sol", "foriel", "", 200, 10, 100, 50, 0, 0, 150),
+                ("2026-12-10T10:02:00Z", "r3", "codex", "POST", "/v1/chat/completions",
+                 "claude-opus-5-5", "zhipu/glm-5.3", "zhipu", "", 200, 10, 100, 50, 0, 0, 150),
+            ])
+            recs, partial = ccr_usage.parse_state(str(db))
+            self.assertEqual(0, partial)
+            self.assertEqual(["glm-5", "gpt-5.6-sol", "glm-5.3"], [r["model"] for r in recs])
+            for rec in recs:
+                parts, model_rates = outcomes._model_rates(rec, rates)
+                self.assertIsNotNone(parts, f"unpriced CCR model: {rec['model']}")
+                self.assertIsNotNone(model_rates, f"unpriced CCR model: {rec['model']}")
 
 
 if __name__ == "__main__":
