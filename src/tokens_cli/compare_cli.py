@@ -113,6 +113,9 @@ _UNDER_USD_MAX_LEN = 64
 _CACHE_HIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _CACHE_HIT_MAX_LEN = 32
 _HUNDRED = Decimal(100)
+DEFAULT_CACHE_SWEEP_POINTS: Tuple[int, ...] = (0, 25, 50, 75, 90)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|.)")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
@@ -133,6 +136,8 @@ _TEXT = {
         "title_optimize_demo": "Auto hybrid routing optimizer ({period}, demo)",
         "title_plan_roi": "Subscription vs API ROI ({period})",
         "title_plan_roi_demo": "Subscription vs API ROI ({period}, demo)",
+        "title_cache_sweep": "Prompt cache hit sweep ({period})",
+        "title_cache_sweep_demo": "Prompt cache hit sweep ({period}, demo)",
         "window_line": "Window:   {since} .. {until} ({days}d)",
         "window_line_all": "Window:   {since} .. {until} (all history)",
         "plan_roi_window_line": "Scale:    30d monthly equiv. (from {days}d window)",
@@ -155,6 +160,12 @@ _TEXT = {
         "budget_none": "No candidate model fits within the {limit} budget; raise --under-usd or add cheaper models with --models.",
         "cache_hit_line": "Simulated cache hit: {sim} (actual: {actual})",
         "cache_hit_na": "n/a",
+        "cache_sweep_line": "Sweep:    {points} (conserves input + cache_read; keeps output, cache_write, reasoning)",
+        "cache_sweep_na": "n/a",
+        "cache_sweep_total": "Total",
+        "cache_sweep_total_partial": "Total (partial)",
+        "col_actual": "Actual",
+        "col_save_sweep": "Save ({lo}%->{hi}%)",
         "route_target_line": "Target:   {target} (lightest {ratio}% by output, then total tokens)",
         "optimize_ratio_line": "Strategy: lightest {ratio}% of calls by output, then total tokens",
         "optimize_vendor_line": "Vendor:   {vendor} (dominant spend)",
@@ -288,6 +299,14 @@ _TEXT = {
             "Reference subscription prices are indicative USD/month list estimates. "
             "Pure dollar math ignores rolling rate-limit windows (e.g. 5h/weekly caps), priority access, and bundled features."
         ),
+        "footnote_cache_sweep": (
+            "Exact Decimal conservation over input + cache_read tokens using offline USD/1M reference rates "
+            "(plus local catalog cache). Missing rate buckets are shown as n/a instead of $0."
+        ),
+        "footnote_cache_sweep_demo": (
+            "Synthetic demo workload only; no local AI CLI logs were read. "
+            "Exact Decimal conservation over input + cache_read tokens; missing rate buckets are shown as n/a instead of $0."
+        ),
         "help_desc": (
             "Compare candidate model costs on your workload, simulate hybrid routing savings, "
             "auto-rank the best lightweight routing targets, compare subscription vs API ROI, "
@@ -323,6 +342,10 @@ _TEXT = {
             "simulate prompt cache hit rate PCT (0 to 100, e.g. 80 or 75.5) over input + cache_read tokens; "
             "keeps output, cache_write, and reasoning unchanged (cannot combine with --by tool)"
         ),
+        "help_cache_sweep": (
+            "sweep prompt cache hit rate sensitivity across 0%%, 25%%, 50%%, 75%%, and 90%% "
+            "(cannot combine with --cache-hit, --route, --optimize, --plan-roi, or --by tool)"
+        ),
         "help_demo": "use a deterministic sample workload without reading local AI CLI logs",
         "help_lang": "output language (en or zh)",
         "help_timezone": "IANA timezone name (e.g. UTC, Asia/Shanghai)",
@@ -331,6 +354,7 @@ _TEXT = {
             "Examples:\n"
             "  tokens compare --demo\n"
             "  tokens compare --demo --cache-hit 80\n"
+            "  tokens compare --demo --cache-sweep\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
@@ -376,6 +400,16 @@ _TEXT = {
         "err_invalid_cache_hit": "invalid value for --cache-hit: {value}; expected a finite ASCII decimal between 0 and 100",
         "err_duplicate_cache_hit": "--cache-hit may only be specified once",
         "err_cache_hit_by_tool_conflict": "--cache-hit cannot be combined with --by tool",
+        "err_cache_sweep_cache_hit_conflict": "--cache-sweep cannot be combined with --cache-hit",
+        "err_cache_sweep_route_conflict": "--cache-sweep cannot be combined with --route",
+        "err_cache_sweep_optimize_conflict": "--cache-sweep cannot be combined with --optimize",
+        "err_cache_sweep_plan_roi_conflict": "--cache-sweep cannot be combined with --plan-roi",
+        "err_cache_sweep_by_tool_conflict": "--cache-sweep cannot be combined with --by tool",
+        "err_cache_sweep_same_vendor_conflict": "--cache-sweep cannot be combined with --same-vendor",
+        "err_cache_sweep_ratio_conflict": "--cache-sweep cannot be combined with --ratio",
+        "err_cache_sweep_plan_conflict": "--cache-sweep cannot be combined with --plan",
+        "err_cache_sweep_seats_conflict": "--cache-sweep cannot be combined with --seats",
+        "err_cache_sweep_under_usd_conflict": "--cache-sweep cannot be combined with --under-usd",
         "err_seats_requires_plan_roi": "--seats requires --plan-roi",
         "err_plan_roi_route_conflict": "--plan-roi cannot be combined with --route",
         "err_plan_roi_optimize_conflict": "--plan-roi cannot be combined with --optimize",
@@ -403,6 +437,8 @@ _TEXT = {
         "title_optimize_demo": "自动混合路由优化器（{period}，演示数据）",
         "title_plan_roi": "订阅制 vs API 回本 ROI（{period}）",
         "title_plan_roi_demo": "订阅制 vs API 回本 ROI（{period}，演示数据）",
+        "title_cache_sweep": "提示词缓存命中率敏感度扫描（{period}）",
+        "title_cache_sweep_demo": "提示词缓存命中率敏感度扫描（{period}，演示数据）",
         "window_line": "周期：{since} .. {until}（{days} 天）",
         "window_line_all": "周期：{since} .. {until}（全部历史）",
         "plan_roi_window_line": "折算口径：按 30 天月化（统计窗口：{days} 天）",
@@ -425,6 +461,12 @@ _TEXT = {
         "budget_none": "没有任何候选模型的总成本在 {limit} 预算内；请调高 --under-usd，或用 --models 加入更便宜的模型。",
         "cache_hit_line": "模拟缓存命中率：{sim}（实际：{actual}）",
         "cache_hit_na": "无",
+        "cache_sweep_line": "扫频点：{points}（守恒重分配 input + cache_read；保持 output、cache_write、reasoning 不变）",
+        "cache_sweep_na": "无定价",
+        "cache_sweep_total": "合计",
+        "cache_sweep_total_partial": "合计（部分）",
+        "col_actual": "实际",
+        "col_save_sweep": "{lo}%->{hi}% 可省",
         "route_target_line": "目标模型：{target}（按输出 token、再按总 token 取最轻 {ratio}%）",
         "optimize_ratio_line": "策略：按输出 token、再按总 token 取最轻 {ratio}% 调用",
         "optimize_vendor_line": "主力厂商：{vendor}（当前最大花费）",
@@ -555,6 +597,14 @@ _TEXT = {
             "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
             "内置参考套餐价为公开 USD/月 估算值；纯金额回本未计入滚动速率窗口及附带功能。"
         ),
+        "footnote_cache_sweep": (
+            "基于官方 USD/百万 token 参考价（及本地缓存价目表），按精确 Decimal 守恒重分配 input + cache_read。"
+            "缺失费率项显示为“无定价”，绝不按 $0 伪造。"
+        ),
+        "footnote_cache_sweep_demo": (
+            "仅使用确定性合成示例负载，未读取任何本机 AI CLI 日志。"
+            "按精确 Decimal 守恒重分配 input + cache_read；缺失费率项显示为“无定价”，绝不按 $0 伪造。"
+        ),
         "help_desc": "使用本地官方参考价，离线模拟不同模型的成本、自动推荐最佳混合路由方案、对比订阅制与 API 按量回本 ROI、模拟指定目标路由省钱效果或横向对比各来源工具。",
         "help_by": "对比维度：model（默认，模型成本模拟）或 tool（按来源工具横向对比）",
         "help_period": "统计周期：day（1天）、week（7天，默认；--plan-roi 下默认为 month）、month（30天）或 all（全部）",
@@ -585,6 +635,10 @@ _TEXT = {
             "模拟提示词缓存命中率 PCT（0 到 100，例如 80 或 75.5），按比例重分配 input + cache_read token，"
             "保持输出、缓存写与推理 token 不变（不可与 --by tool 同时使用）"
         ),
+        "help_cache_sweep": (
+            "扫描提示词缓存命中率 0%% / 25%% / 50%% / 75%% / 90%% 敏感度曲线"
+            "（不可与 --cache-hit、--route、--optimize、--plan-roi 或 --by tool 同时使用）"
+        ),
         "help_demo": "使用确定性示例负载，不读取本机 AI CLI 日志",
         "help_lang": "输出语言（en 或 zh）",
         "help_timezone": "IANA 时区名称（例如 UTC、Asia/Shanghai）",
@@ -593,6 +647,7 @@ _TEXT = {
             "示例：\n"
             "  tokens compare --demo\n"
             "  tokens compare --demo --cache-hit 80\n"
+            "  tokens compare --demo --cache-sweep\n"
             "  tokens compare --demo --optimize\n"
             "  tokens compare --demo --optimize --same-vendor --ratio 0.5\n"
             "  tokens compare --demo --plan-roi\n"
@@ -638,6 +693,16 @@ _TEXT = {
         "err_invalid_cache_hit": "--cache-hit 的值 {value} 无效；应为 0 到 100 之间的有限 ASCII 十进制数",
         "err_duplicate_cache_hit": "--cache-hit 不能重复指定",
         "err_cache_hit_by_tool_conflict": "--cache-hit 不能与 --by tool 同时使用",
+        "err_cache_sweep_cache_hit_conflict": "--cache-sweep 不能与 --cache-hit 同时使用",
+        "err_cache_sweep_route_conflict": "--cache-sweep 不能与 --route 同时使用",
+        "err_cache_sweep_optimize_conflict": "--cache-sweep 不能与 --optimize 同时使用",
+        "err_cache_sweep_plan_roi_conflict": "--cache-sweep 不能与 --plan-roi 同时使用",
+        "err_cache_sweep_by_tool_conflict": "--cache-sweep 不能与 --by tool 同时使用",
+        "err_cache_sweep_same_vendor_conflict": "--cache-sweep 不能与 --same-vendor 同时使用",
+        "err_cache_sweep_ratio_conflict": "--cache-sweep 不能与 --ratio 同时使用",
+        "err_cache_sweep_plan_conflict": "--cache-sweep 不能与 --plan 同时使用",
+        "err_cache_sweep_seats_conflict": "--cache-sweep 不能与 --seats 同时使用",
+        "err_cache_sweep_under_usd_conflict": "--cache-sweep 不能与 --under-usd 同时使用",
         "err_seats_requires_plan_roi": "--seats 必须与 --plan-roi 同时使用",
         "err_plan_roi_route_conflict": "--plan-roi 不能与 --route 同时使用",
         "err_plan_roi_optimize_conflict": "--plan-roi 不能与 --optimize 同时使用",
@@ -951,6 +1016,322 @@ def _attach_cache_simulation(
         "actual_cache_read_tokens": actual_cr,
         "simulated_input_tokens": sim_inp,
         "simulated_cache_read_tokens": sim_cr,
+    }
+
+
+def _coerce_cache_sweep_points(
+    points: Optional[Sequence[Union[int, float, Decimal]]],
+) -> List[Decimal]:
+    """Validate, deduplicate, and sort cache-hit sweep percentages ascending."""
+    if points is None:
+        return [Decimal(p) for p in DEFAULT_CACHE_SWEEP_POINTS]
+    if isinstance(points, (str, bytes, bytearray, dict)):
+        raise ValueError(f"invalid cache sweep points: {points!r}")
+    try:
+        raw_items = list(points)
+    except TypeError as exc:
+        raise ValueError(f"invalid cache sweep points: {points!r}") from exc
+    if not raw_items:
+        raise ValueError("cache sweep points must not be empty")
+    seen: Dict[Decimal, Decimal] = {}
+    for item in raw_items:
+        if isinstance(item, bool) or not isinstance(item, (int, float, Decimal)):
+            raise ValueError(f"invalid cache sweep point: {item!r}")
+        if isinstance(item, Decimal):
+            val = item
+        else:
+            try:
+                val = Decimal(str(item))
+            except InvalidOperation as exc:
+                raise ValueError(f"invalid cache sweep point: {item!r}") from exc
+        if not val.is_finite() or val < 0 or val > _HUNDRED:
+            raise ValueError(f"invalid cache sweep point: {item!r}")
+        if val == 0:
+            val = Decimal(0)
+        if val not in seen:
+            seen[val] = val
+    return sorted(seen.values())
+
+
+def _format_point_pct(pct: Decimal) -> Union[int, float]:
+    if pct == pct.to_integral_value():
+        return int(pct)
+    rounded = _safe_round_decimal(pct, 4)
+    return 0.0 if rounded is None else rounded
+
+
+def _fmt_sweep_point_label(value: Union[int, float]) -> str:
+    if isinstance(value, int):
+        return f"{value}%"
+    if value == int(value):
+        return f"{int(value)}%"
+    text = f"{value:.4f}".rstrip("0").rstrip(".")
+    return f"{text}%"
+
+
+def _summarize_cache_sweep_totals(
+    rows: Sequence[Dict[str, Any]],
+    sweep_points: Sequence[Decimal],
+    exact_map: Optional[Dict[str, Tuple[Optional[Decimal], List[Optional[Decimal]]]]] = None,
+) -> Dict[str, Any]:
+    """Summarize exact Decimal totals across displayed cache-sweep rows."""
+    row_count = len(rows)
+    all_rows_complete = all(bool(r.get("complete")) for r in rows)
+    actual_all_complete = row_count > 0 and all(r.get("actual_cost_usd") is not None for r in rows)
+
+    if row_count == 0:
+        actual_total_usd: Optional[float] = 0.0
+    elif actual_all_complete:
+        if exact_map is not None:
+            actual_sum = sum(
+                (exact_map[r["model"]][0] for r in rows if exact_map[r["model"]][0] is not None),
+                Decimal(0),
+            )
+        else:
+            actual_sum = sum(
+                (Decimal(str(r["actual_cost_usd"])) for r in rows),
+                Decimal(0),
+            )
+        actual_total_usd = _safe_round_decimal(actual_sum, 6)
+    else:
+        actual_total_usd = None
+
+    point_totals: List[Dict[str, Any]] = []
+    exact_point_totals: List[Optional[Decimal]] = []
+    for idx, pct_dec in enumerate(sweep_points):
+        pct_out = _format_point_pct(pct_dec)
+        pt_complete = all(bool(r["points"][idx]["complete"]) for r in rows)
+        if row_count == 0:
+            pt_sum: Optional[Decimal] = Decimal(0)
+            pt_cost_usd: Optional[float] = 0.0
+            delta_usd: Optional[float] = 0.0
+        elif pt_complete:
+            if exact_map is not None:
+                pt_sum = sum(
+                    (exact_map[r["model"]][1][idx] for r in rows if exact_map[r["model"]][1][idx] is not None),
+                    Decimal(0),
+                )
+            else:
+                pt_sum = sum(
+                    (Decimal(str(r["points"][idx]["cost_usd"])) for r in rows),
+                    Decimal(0),
+                )
+            pt_cost_usd = _safe_round_decimal(pt_sum, 6)
+            if actual_all_complete:
+                if exact_map is not None:
+                    act_sum = sum(
+                        (exact_map[r["model"]][0] for r in rows if exact_map[r["model"]][0] is not None),
+                        Decimal(0),
+                    )
+                else:
+                    act_sum = sum(
+                        (Decimal(str(r["actual_cost_usd"])) for r in rows),
+                        Decimal(0),
+                    )
+                delta_usd = _safe_round_decimal(pt_sum - act_sum, 6)
+            else:
+                delta_usd = None
+        else:
+            pt_sum = None
+            pt_cost_usd = None
+            delta_usd = None
+        exact_point_totals.append(pt_sum)
+        point_totals.append({
+            "cache_hit_pct": pct_out,
+            "cost_usd": pt_cost_usd,
+            "delta_vs_actual_usd": delta_usd,
+            "complete": pt_complete,
+        })
+
+    if row_count == 0:
+        max_savings_usd: Optional[float] = 0.0
+        max_savings_pct: Optional[float] = None
+    elif (
+        exact_point_totals
+        and exact_point_totals[0] is not None
+        and exact_point_totals[-1] is not None
+    ):
+        lo_total = exact_point_totals[0]
+        hi_total = exact_point_totals[-1]
+        savings_dec = lo_total - hi_total
+        max_savings_usd = _safe_round_decimal(savings_dec, 6)
+        max_savings_pct = (
+            _safe_round_decimal(savings_dec / lo_total * _HUNDRED, 2)
+            if lo_total > 0
+            else None
+        )
+    else:
+        max_savings_usd = None
+        max_savings_pct = None
+
+    return {
+        "row_count": row_count,
+        "complete": all_rows_complete,
+        "partial": not all_rows_complete,
+        "actual_cost_usd": actual_total_usd,
+        "points": point_totals,
+        "max_savings_usd": max_savings_usd,
+        "max_savings_pct": max_savings_pct,
+    }
+
+
+def compute_cache_sweep(
+    workload_parts: Sequence[int],
+    models: Sequence[str],
+    rates_table: Dict[str, List[Optional[Decimal]]],
+    builtin_rates: Dict[str, List[Optional[Decimal]]],
+    builtin_entries: Dict[str, Dict[str, Any]],
+    catalog: Optional[Dict[str, Any]],
+    *,
+    overrides: Optional[Dict[str, List[Optional[Decimal]]]] = None,
+    points: Optional[Sequence[Union[int, float, Decimal]]] = None,
+    _exact_out: Optional[Dict[str, Tuple[Optional[Decimal], List[Optional[Decimal]]]]] = None,
+) -> Dict[str, Any]:
+    """Compute exact Decimal prompt-cache hit-rate sensitivity curves.
+
+    Reuses ``_apply_cache_hit`` conservation over ``input + cache_read`` tokens
+    and ``_has_missing_rate_for_parts`` honest pricing so missing vendor rate
+    slots are never silently treated as ``$0``.
+    """
+    if isinstance(workload_parts, (str, bytes)) or len(workload_parts) != len(PART_NAMES):
+        raise ValueError(f"invalid workload_parts: expected {len(PART_NAMES)} integers")
+    parts: List[int] = []
+    for raw_part in workload_parts:
+        if isinstance(raw_part, bool) or not isinstance(raw_part, int) or raw_part < 0:
+            raise ValueError(f"invalid workload_parts entry: {raw_part!r}")
+        parts.append(raw_part)
+
+    sweep_points = _coerce_cache_sweep_points(points)
+    points_pct_out = [_format_point_pct(p) for p in sweep_points]
+    actual_inp = parts[0]
+    actual_cr = parts[2]
+    cacheable_tokens = actual_inp + actual_cr
+    actual_cache_hit_pct = _prompt_cache_hit_pct(actual_inp, actual_cr)
+
+    candidate_models = _dedupe_keep_order(models)
+    exact_map: Dict[str, Tuple[Optional[Decimal], List[Optional[Decimal]]]] = {}
+    rows: List[Dict[str, Any]] = []
+
+    for model in candidate_models:
+        rates, rate_source, vendor = _resolve_model_rates(
+            model, rates_table, builtin_rates, builtin_entries, catalog,
+            overrides=overrides,
+        )
+        known = rates is not None and len(rates) == len(PART_NAMES)
+        if not known:
+            actual_missing: List[str] = []
+            actual_cost_dec: Optional[Decimal] = None
+            actual_complete = False
+        else:
+            assert rates is not None
+            actual_missing = [
+                slot_name
+                for slot_name, tokens, rate in zip(PART_NAMES, parts, rates)
+                if tokens > 0 and rate is None
+            ]
+            if _has_missing_rate_for_parts(parts, rates):
+                actual_cost_dec = None
+                actual_complete = False
+            else:
+                actual_cost_dec = sum(
+                    (Decimal(tokens) * rate for tokens, rate in zip(parts, rates)
+                     if tokens > 0 and rate is not None),
+                    Decimal(0),
+                ) / _MILLION
+                actual_complete = True
+
+        point_entries: List[Dict[str, Any]] = []
+        point_exact_costs: List[Optional[Decimal]] = []
+        unpriced_points: List[Union[int, float]] = []
+        missing_union = set(actual_missing)
+
+        for pct_dec, pct_out in zip(sweep_points, points_pct_out):
+            if not known:
+                pt_missing: List[str] = []
+                pt_complete = False
+                pt_cost_dec: Optional[Decimal] = None
+            else:
+                assert rates is not None
+                sim_parts = _apply_cache_hit(parts, pct_dec)
+                pt_missing = [
+                    slot_name
+                    for slot_name, tokens, rate in zip(PART_NAMES, sim_parts, rates)
+                    if tokens > 0 and rate is None
+                ]
+                missing_union.update(pt_missing)
+                if _has_missing_rate_for_parts(sim_parts, rates):
+                    pt_complete = False
+                    pt_cost_dec = None
+                else:
+                    pt_complete = True
+                    pt_cost_dec = sum(
+                        (Decimal(tokens) * rate for tokens, rate in zip(sim_parts, rates)
+                         if tokens > 0 and rate is not None),
+                        Decimal(0),
+                    ) / _MILLION
+
+            if not pt_complete:
+                unpriced_points.append(pct_out)
+
+            delta_vs_actual_usd: Optional[float] = None
+            if pt_cost_dec is not None and actual_cost_dec is not None:
+                delta_vs_actual_usd = _safe_round_decimal(pt_cost_dec - actual_cost_dec, 6)
+
+            point_exact_costs.append(pt_cost_dec)
+            point_entries.append({
+                "cache_hit_pct": pct_out,
+                "cost_usd": _safe_round_decimal(pt_cost_dec, 6) if pt_cost_dec is not None else None,
+                "delta_vs_actual_usd": delta_vs_actual_usd,
+                "complete": pt_complete,
+                "missing_parts": pt_missing,
+            })
+
+        lo_cost = point_exact_costs[0] if point_exact_costs else None
+        hi_cost = point_exact_costs[-1] if point_exact_costs else None
+        if lo_cost is not None and hi_cost is not None:
+            savings_dec = lo_cost - hi_cost
+            max_savings_usd: Optional[float] = _safe_round_decimal(savings_dec, 6)
+            max_savings_pct: Optional[float] = (
+                _safe_round_decimal(savings_dec / lo_cost * _HUNDRED, 2)
+                if lo_cost > 0
+                else None
+            )
+        else:
+            max_savings_usd = None
+            max_savings_pct = None
+
+        row_complete = bool(known and actual_complete and all(p["complete"] for p in point_entries))
+        missing_ordered = [slot for slot in PART_NAMES if slot in missing_union]
+        exact_map[model] = (actual_cost_dec, point_exact_costs)
+        if _exact_out is not None:
+            _exact_out[model] = (actual_cost_dec, point_exact_costs)
+
+        rows.append({
+            "model": model,
+            "label": model,
+            "vendor": vendor,
+            "known": known,
+            "rate_source": rate_source,
+            "complete": row_complete,
+            "missing_parts": missing_ordered,
+            "unpriced_points": unpriced_points,
+            "cacheable_tokens": cacheable_tokens,
+            "actual_cache_hit_pct": actual_cache_hit_pct,
+            "actual_cost_usd": _safe_round_decimal(actual_cost_dec, 6) if actual_cost_dec is not None else None,
+            "points": point_entries,
+            "max_savings_usd": max_savings_usd,
+            "max_savings_pct": max_savings_pct,
+        })
+
+    totals = _summarize_cache_sweep_totals(rows, sweep_points, exact_map=exact_map)
+    return {
+        "points_pct": points_pct_out,
+        "cacheable_tokens": cacheable_tokens,
+        "actual_cache_hit_pct": actual_cache_hit_pct,
+        "complete": totals["complete"],
+        "partial": totals["partial"],
+        "models": rows,
+        "totals": totals,
     }
 
 
@@ -2664,6 +3045,7 @@ def build_compare(
     seats: int = 1,
     under_usd: Union[Decimal, int, float, str, None] = None,
     cache_hit: Union[Decimal, int, float, str, None] = None,
+    cache_sweep: bool = False,
     since_override: Optional[str] = None,
     until_override: Optional[str] = None,
     demo: bool = False,
@@ -2681,9 +3063,32 @@ def build_compare(
         raise ValueError(f"invalid same_vendor: {same_vendor!r}")
     if not isinstance(plan_roi, bool):
         raise ValueError(f"invalid plan_roi: {plan_roi!r}")
+    if not isinstance(cache_sweep, bool):
+        raise ValueError(f"invalid cache_sweep: {cache_sweep!r}")
     seats_val = _coerce_seats(seats)
     budget_limit = _coerce_under_usd(under_usd)
     cache_hit_dec = _coerce_cache_hit(cache_hit)
+    if cache_sweep:
+        if cache_hit_dec is not None:
+            raise ValueError("--cache-sweep cannot be combined with --cache-hit")
+        if route is not None:
+            raise ValueError("--cache-sweep cannot be combined with --route")
+        if optimize:
+            raise ValueError("--cache-sweep cannot be combined with --optimize")
+        if plan_roi:
+            raise ValueError("--cache-sweep cannot be combined with --plan-roi")
+        if by == "tool":
+            raise ValueError("--cache-sweep cannot be combined with --by tool")
+        if same_vendor:
+            raise ValueError("--cache-sweep cannot be combined with --same-vendor")
+        if ratio is not None:
+            raise ValueError("--cache-sweep cannot be combined with --ratio")
+        if plans is not None:
+            raise ValueError("--cache-sweep cannot be combined with --plan")
+        if seats_val != 1:
+            raise ValueError("--cache-sweep cannot be combined with --seats")
+        if budget_limit is not None:
+            raise ValueError("--cache-sweep cannot be combined with --under-usd")
     if cache_hit_dec is not None and by == "tool":
         raise ValueError("--cache-hit cannot be combined with --by tool")
     if budget_limit is not None:
@@ -2993,6 +3398,85 @@ def build_compare(
     else:
         candidate_models = [m for m in DEFAULT_BASKET if m in rates_table]
 
+    if cache_sweep:
+        sweep_exact: Dict[str, Tuple[Optional[Decimal], List[Optional[Decimal]]]] = {}
+        sweep_data = compute_cache_sweep(
+            parts_acc,
+            candidate_models,
+            rates_table,
+            builtin_rates,
+            builtin_entries,
+            catalog,
+            overrides=override_rates,
+            _exact_out=sweep_exact,
+        )
+        sweep_rows = list(sweep_data["models"])
+        if sort == "delta":
+            sweep_rows.sort(
+                key=lambda row: (
+                    0 if row["max_savings_usd"] is not None else 1,
+                    -(row["max_savings_usd"] if row["max_savings_usd"] is not None else 0.0),
+                    0 if row["actual_cost_usd"] is not None else 1,
+                    row["actual_cost_usd"] if row["actual_cost_usd"] is not None else float("inf"),
+                    row["model"],
+                )
+            )
+        elif sort == "name":
+            sweep_rows.sort(key=lambda row: (row["model"].lower(), row["model"]))
+        else:
+            sweep_rows.sort(
+                key=lambda row: (
+                    0 if row["actual_cost_usd"] is not None else 1,
+                    row["actual_cost_usd"] if row["actual_cost_usd"] is not None else float("inf"),
+                    0 if row["complete"] else 1,
+                    row["model"],
+                )
+            )
+        if top is not None:
+            sweep_rows = sweep_rows[:top]
+        sweep_points = [Decimal(p) for p in DEFAULT_CACHE_SWEEP_POINTS]
+        sweep_totals = _summarize_cache_sweep_totals(sweep_rows, sweep_points, exact_map=sweep_exact)
+        sweep_payload = {
+            "points_pct": sweep_data["points_pct"],
+            "cacheable_tokens": sweep_data["cacheable_tokens"],
+            "actual_cache_hit_pct": sweep_data["actual_cache_hit_pct"],
+            "complete": sweep_totals["complete"],
+            "partial": sweep_totals["partial"],
+            "models": sweep_rows,
+            "totals": sweep_totals,
+        }
+        return {
+            "schema": COMPARE_SCHEMA,
+            "by": "model",
+            "mode": "cache_sweep",
+            "period": effective_period,
+            "period_start": period_start,
+            "period_end": period_end,
+            "days": computed_days,
+            "timezone": tz_label,
+            "demo": bool(demo),
+            "sources_filter": sorted(allowed_sources) if allowed_sources is not None else [],
+            "workload": {
+                "input_tokens": parts_acc[0],
+                "output_tokens": parts_acc[1],
+                "cache_read_tokens": parts_acc[2],
+                "cache_write_tokens": parts_acc[3],
+                "reasoning_tokens": parts_acc[4],
+                "total_tokens": total_tokens,
+                "requests": requests,
+                "actual_cost_usd": actual_cost_json,
+                "actual_priced_tokens": actual_priced_tokens,
+                "actual_unpriced_tokens": actual_unpriced_tokens,
+                "actual_models": sorted(actual_models_seen),
+            },
+            "cache_sweep": sweep_payload,
+            "points_pct": sweep_data["points_pct"],
+            "models": sweep_rows,
+            "totals": sweep_totals,
+            "sort": sort,
+            "top": top,
+        }
+
     if cache_hit_dec is not None:
         sim_parts = _apply_cache_hit(parts_acc, cache_hit_dec)
     else:
@@ -3140,6 +3624,25 @@ def _clean_label(value: Any) -> str:
 
 def _md_cell(value: Any) -> str:
     return _clean_label(value).replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
+def _strip_ansi_and_ctrl(value: Any) -> str:
+    text = _ANSI_ESCAPE_RE.sub("", str(value))
+    text = text.replace("\r\n", " ").replace("\u2028", " ").replace("\u2029", " ").replace("\u0085", " ")
+    return _CTRL_CHARS_RE.sub("", text)
+
+
+def _sweep_md_cell(value: Any) -> str:
+    return _md_cell(_strip_ansi_and_ctrl(value))
+
+
+def _fmt_sweep_savings(usd: Optional[float], pct: Optional[float], na_text: str) -> str:
+    if usd is None:
+        return na_text
+    base = f"-${abs(usd):,.2f}" if usd < 0 else _fmt_usd(usd)
+    if pct is not None:
+        return f"{base} ({pct:.1f}%)"
+    return base
 
 
 def _fmt_int(value: int) -> str:
@@ -3477,6 +3980,7 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
     is_route = mode == "route"
     is_optimize = mode == "optimize"
     is_plan_roi = mode == "plan_roi"
+    is_cache_sweep = report.get("mode") == "cache_sweep"
     period_label = _PERIOD_LABELS[lang].get(report["period"], report["period"])
     if is_tool:
         title_key = "title_tool_demo" if report.get("demo") else "title_tool"
@@ -3486,6 +3990,8 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
         title_key = "title_optimize_demo" if report.get("demo") else "title_optimize"
     elif is_plan_roi:
         title_key = "title_plan_roi_demo" if report.get("demo") else "title_plan_roi"
+    elif is_cache_sweep:
+        title_key = "title_cache_sweep_demo" if report.get("demo") else "title_cache_sweep"
     else:
         title_key = "title_demo" if report.get("demo") else "title"
     lines = [_t(lang, title_key, period=period_label)]
@@ -3542,6 +4048,9 @@ def _header_lines(report: Dict[str, Any], lang: str) -> List[str]:
             sim=_fmt_cache_hit_pct(report.get("simulated_cache_hit_pct"), lang),
             actual=_fmt_cache_hit_pct(report.get("actual_cache_hit_pct"), lang),
         ))
+    if is_cache_sweep:
+        pts_labels = ", ".join(_fmt_sweep_point_label(p) for p in report.get("points_pct", DEFAULT_CACHE_SWEEP_POINTS))
+        lines.append(_t(lang, "cache_sweep_line", points=pts_labels))
     if is_tool and report.get("best_value_tool"):
         best_src = report["best_value_tool"]
         best_label = _clean_label(_source_label(best_src))
@@ -3569,6 +4078,52 @@ def format_terminal(report: Dict[str, Any], lang: str = "en") -> str:
     w = report["workload"]
     if w["requests"] == 0:
         lines.extend(["", _t(lang, "empty")])
+        return "\n".join(lines)
+
+    if report.get("mode") == "cache_sweep":
+        na_text = _t(lang, "cache_sweep_na")
+        pts = list(report.get("points_pct") or DEFAULT_CACHE_SWEEP_POINTS)
+        lo_lbl = pts[0] if pts else 0
+        hi_lbl = pts[-1] if pts else 0
+        headers: List[str] = [_t(lang, "col_model"), _t(lang, "col_actual")]
+        headers.extend(_fmt_sweep_point_label(p) for p in pts)
+        headers.append(_t(lang, "col_save_sweep", lo=lo_lbl, hi=hi_lbl))
+        sweep_table: List[List[str]] = []
+        for row in report["models"]:
+            cells = [
+                _strip_ansi_and_ctrl(row["label"]),
+                _fmt_usd(row["actual_cost_usd"]) if row["actual_cost_usd"] is not None else na_text,
+            ]
+            for pt in row["points"]:
+                cells.append(_fmt_usd(pt["cost_usd"]) if pt["complete"] and pt["cost_usd"] is not None else na_text)
+            cells.append(_fmt_sweep_savings(row["max_savings_usd"], row["max_savings_pct"], na_text))
+            sweep_table.append(cells)
+        totals = report.get("totals")
+        if isinstance(totals, dict) and report["models"]:
+            total_lbl = _t(lang, "cache_sweep_total" if totals.get("complete") else "cache_sweep_total_partial")
+            total_cells = [
+                total_lbl,
+                _fmt_usd(totals["actual_cost_usd"]) if totals.get("actual_cost_usd") is not None else na_text,
+            ]
+            for pt in totals.get("points", ()):
+                total_cells.append(_fmt_usd(pt["cost_usd"]) if pt.get("complete") and pt.get("cost_usd") is not None else na_text)
+            total_cells.append(_fmt_sweep_savings(totals.get("max_savings_usd"), totals.get("max_savings_pct"), na_text))
+            sweep_table.append(total_cells)
+        ncols = len(headers)
+        widths = [
+            max([_display_width(headers[i])] + [_display_width(r[i]) for r in sweep_table])
+            for i in range(ncols)
+        ]
+        lines.append("")
+        hdr_parts = [_pad(headers[0], widths[0])]
+        hdr_parts.extend(_rpad(headers[i], widths[i]) for i in range(1, ncols))
+        lines.append("  " + "  ".join(hdr_parts))
+        for r in sweep_table:
+            row_parts = [_pad(r[0], widths[0])]
+            row_parts.extend(_rpad(r[i], widths[i]) for i in range(1, ncols))
+            lines.append("  " + "  ".join(row_parts))
+        footnote_key = "footnote_cache_sweep_demo" if report.get("demo") else "footnote_cache_sweep"
+        lines.extend(["", _t(lang, footnote_key)])
         return "\n".join(lines)
 
     if report.get("by") == "plan_roi":
@@ -3862,6 +4417,41 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
         lines.append(_t(lang, "empty"))
         return "\n".join(lines)
 
+    if report.get("mode") == "cache_sweep":
+        na_text = _t(lang, "cache_sweep_na")
+        pts = list(report.get("points_pct") or DEFAULT_CACHE_SWEEP_POINTS)
+        lo_lbl = pts[0] if pts else 0
+        hi_lbl = pts[-1] if pts else 0
+        md_headers = [_t(lang, "col_model"), _t(lang, "col_actual")]
+        md_headers.extend(_fmt_sweep_point_label(p) for p in pts)
+        md_headers.append(_t(lang, "col_save_sweep", lo=lo_lbl, hi=hi_lbl))
+        lines.append("| " + " | ".join(_sweep_md_cell(h) for h in md_headers) + " |")
+        aligns = ["---"] + ["---:"] * (len(md_headers) - 1)
+        lines.append("|" + "|".join(aligns) + "|")
+        for row in report["models"]:
+            cells = [
+                f"`{_sweep_md_cell(row['label'])}`",
+                _fmt_usd(row["actual_cost_usd"]) if row["actual_cost_usd"] is not None else na_text,
+            ]
+            for pt in row["points"]:
+                cells.append(_fmt_usd(pt["cost_usd"]) if pt["complete"] and pt["cost_usd"] is not None else na_text)
+            cells.append(_sweep_md_cell(_fmt_sweep_savings(row["max_savings_usd"], row["max_savings_pct"], na_text)))
+            lines.append("| " + " | ".join(cells) + " |")
+        totals = report.get("totals")
+        if isinstance(totals, dict) and report["models"]:
+            total_lbl = _t(lang, "cache_sweep_total" if totals.get("complete") else "cache_sweep_total_partial")
+            total_cells = [
+                f"**{_sweep_md_cell(total_lbl)}**",
+                _fmt_usd(totals["actual_cost_usd"]) if totals.get("actual_cost_usd") is not None else na_text,
+            ]
+            for pt in totals.get("points", ()):
+                total_cells.append(_fmt_usd(pt["cost_usd"]) if pt.get("complete") and pt.get("cost_usd") is not None else na_text)
+            total_cells.append(_sweep_md_cell(_fmt_sweep_savings(totals.get("max_savings_usd"), totals.get("max_savings_pct"), na_text)))
+            lines.append("| " + " | ".join(total_cells) + " |")
+        footnote_key = "footnote_cache_sweep_demo" if report.get("demo") else "footnote_cache_sweep"
+        lines.extend(["", f"> {_t(lang, footnote_key)}"])
+        return "\n".join(lines)
+
     if report.get("by") == "plan_roi":
         is_team = int(report.get("seats", 1)) > 1
         headline, notes = _plan_roi_note_lines(report, lang)
@@ -4055,7 +4645,37 @@ def format_csv(report: Dict[str, Any]) -> str:
     import csv
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\r\n")
-    if report.get("by") == "plan_roi":
+    if report.get("mode") == "cache_sweep":
+        pts = list(report.get("points_pct") or DEFAULT_CACHE_SWEEP_POINTS)
+        csv_headers = [
+            "model", "vendor", "known", "rate_source", "complete",
+            "missing_parts", "unpriced_points", "cacheable_tokens",
+            "actual_cache_hit_pct", "actual_cost_usd",
+        ]
+        csv_headers.extend(f"cost_{str(p).replace('.', '_')}pct_usd" for p in pts)
+        csv_headers.extend(["max_savings_usd", "max_savings_pct"])
+        writer.writerow(csv_headers)
+        for row in report["models"]:
+            csv_row = [
+                _csv_text_cell(row["model"]),
+                _csv_text_cell(row["vendor"]),
+                _csv_num_cell(row["known"]),
+                _csv_text_cell(row["rate_source"]),
+                _csv_num_cell(row["complete"]),
+                _csv_text_cell(";".join(row["missing_parts"])),
+                _csv_text_cell(";".join(str(p) for p in row["unpriced_points"])),
+                _csv_num_cell(row["cacheable_tokens"]),
+                _csv_num_cell(row["actual_cache_hit_pct"]),
+                _csv_num_cell(row["actual_cost_usd"]),
+            ]
+            for pt in row["points"]:
+                csv_row.append(_csv_num_cell(pt["cost_usd"] if pt["complete"] else None))
+            csv_row.extend([
+                _csv_num_cell(row["max_savings_usd"]),
+                _csv_num_cell(row["max_savings_pct"]),
+            ])
+            writer.writerow(csv_row)
+    elif report.get("by") == "plan_roi":
         meta = report["plan_roi"]
         seats_val = int(report.get("seats", 1))
         is_team = seats_val > 1
@@ -4272,6 +4892,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--seats", metavar="N", help=_t(lang, "help_seats"))
     parser.add_argument("--under-usd", metavar="LIMIT", help=_t(lang, "help_under_usd"))
     parser.add_argument("--cache-hit", metavar="PCT", help=_t(lang, "help_cache_hit"))
+    parser.add_argument("--cache-sweep", action="store_true", help=_t(lang, "help_cache_sweep"))
     parser.add_argument("--demo", action="store_true", help=_t(lang, "help_demo"))
     parser.add_argument("--lang", choices=lang_module.SUPPORTED, help=_t(lang, "help_lang"))
     parser.add_argument("--timezone", metavar="ZONE", help=_t(lang, "help_timezone"))
@@ -4320,6 +4941,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "seats": 1,
         "under_usd": None,
         "cache_hit": None,
+        "cache_sweep": False,
         "demo": False,
         "lang": None,
         "timezone": None,
@@ -4362,6 +4984,10 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             continue
         if tok == "--plan-roi":
             opts["plan_roi"] = True
+            i += 1
+            continue
+        if tok == "--cache-sweep":
+            opts["cache_sweep"] = True
             i += 1
             continue
         if tok in _VALUE_FLAGS:
@@ -4468,6 +5094,27 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
 
+    if opts["cache_sweep"]:
+        if saw_cache_hit:
+            return None, _fail(lang, "err_cache_sweep_cache_hit_conflict")
+        if opts["route"] is not None:
+            return None, _fail(lang, "err_cache_sweep_route_conflict")
+        if opts["optimize"]:
+            return None, _fail(lang, "err_cache_sweep_optimize_conflict")
+        if opts["plan_roi"]:
+            return None, _fail(lang, "err_cache_sweep_plan_roi_conflict")
+        if opts["by"] == "tool":
+            return None, _fail(lang, "err_cache_sweep_by_tool_conflict")
+        if opts["same_vendor"]:
+            return None, _fail(lang, "err_cache_sweep_same_vendor_conflict")
+        if saw_ratio:
+            return None, _fail(lang, "err_cache_sweep_ratio_conflict")
+        if saw_plans:
+            return None, _fail(lang, "err_cache_sweep_plan_conflict")
+        if saw_seats:
+            return None, _fail(lang, "err_cache_sweep_seats_conflict")
+        if saw_under:
+            return None, _fail(lang, "err_cache_sweep_under_usd_conflict")
     if saw_cache_hit and opts["by"] == "tool":
         return None, _fail(lang, "err_cache_hit_by_tool_conflict")
     if saw_under:
@@ -4618,6 +5265,7 @@ def run_cli(
             seats=opts["seats"],
             under_usd=opts["under_usd"],
             cache_hit=opts["cache_hit"],
+            cache_sweep=opts["cache_sweep"],
             since_override=since_bound,
             until_override=until_bound,
             demo=opts["demo"],
