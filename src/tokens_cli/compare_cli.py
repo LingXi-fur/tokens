@@ -114,8 +114,18 @@ _CACHE_HIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _CACHE_HIT_MAX_LEN = 32
 _HUNDRED = Decimal(100)
 DEFAULT_CACHE_SWEEP_POINTS: Tuple[int, ...] = (0, 25, 50, 75, 90)
-_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|.)")
-_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\)?"
+    r"|[\x90\x98\x9e\x9f][^\x9c\x1b]*(?:\x9c|\x1b\\)?"
+)
 
 _VALUE_FLAGS = frozenset({
     "--by", "--period", "--since", "--until", "--models", "--source",
@@ -3628,8 +3638,19 @@ def _md_cell(value: Any) -> str:
 
 def _strip_ansi_and_ctrl(value: Any) -> str:
     text = _ANSI_ESCAPE_RE.sub("", str(value))
-    text = text.replace("\r\n", " ").replace("\u2028", " ").replace("\u2029", " ").replace("\u0085", " ")
-    return _CTRL_CHARS_RE.sub("", text)
+    text = (
+        text.replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+        .replace("\u0085", " ")
+    )
+    return "".join(
+        ch for ch in text
+        if unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+    )
 
 
 def _sweep_md_cell(value: Any) -> str:
@@ -3639,9 +3660,15 @@ def _sweep_md_cell(value: Any) -> str:
 def _fmt_sweep_savings(usd: Optional[float], pct: Optional[float], na_text: str) -> str:
     if usd is None:
         return na_text
-    base = f"-${abs(usd):,.2f}" if usd < 0 else _fmt_usd(usd)
+    usd_disp = round(float(usd), 2)
+    if usd_disp == 0.0:
+        usd_disp = 0.0
+    base = f"-${abs(usd_disp):,.2f}" if usd_disp < 0 else _fmt_usd(usd_disp)
     if pct is not None:
-        return f"{base} ({pct:.1f}%)"
+        pct_disp = round(float(pct), 1)
+        if pct_disp == 0.0:
+            pct_disp = 0.0
+        return f"{base} ({pct_disp:.1f}%)"
     return base
 
 

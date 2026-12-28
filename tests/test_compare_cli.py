@@ -4005,6 +4005,35 @@ class CompareCacheSweepTests(unittest.TestCase):
             self.assertEqual(rc, 0, msg=err)
             self.assertIn("--cache-sweep", out)
 
+    def test_r161_strip_ansi_c1_bidi_newline_and_neg_zero_savings(self):
+        # 7-bit unterminated OSC/DCS/APC/PM/SOS, 3-byte charset, 8-bit C1, bidi/Cf, whitespace
+        vectors = [
+            ("ok \x1b]0;EVIL_OSC", "ok "),
+            ("ok \x1bPEVIL_DCS\x1b\\end", "ok end"),
+            ("ok \x1bPEVIL_DCS_UNTERM", "ok "),
+            ("ok \x1b_EVIL_APC\x1b\\end", "ok end"),
+            ("ok \x1b^EVIL_PM_UNTERM", "ok "),
+            ("ok \x1bXEVIL_SOS_UNTERM", "ok "),
+            ("ok \x1b(Bafter", "ok after"),
+            ("ok \x9b31mRED\x9b0m", "ok RED"),
+            ("ok \x9d0;C1_OSC\x9cgood", "ok good"),
+            ("ok \x90C1_DCS\x9cgood", "ok good"),
+            ("ok \x9fC1_APC_UNTERM", "ok "),
+            ("ok \u202e\u202c\u200b\u200f\u2066\ufeff\u061cclean", "ok clean"),
+            ("pipe\nline2\r\nline3\tline4", "pipe line2 line3 line4"),
+        ]
+        for raw, expected in vectors:
+            with self.subTest(raw=raw):
+                cleaned = compare_cli._strip_ansi_and_ctrl(raw)
+                self.assertEqual(cleaned, expected)
+                for forbidden in ("EVIL_OSC", "EVIL_DCS", "EVIL_APC", "EVIL_PM", "EVIL_SOS", "C1_OSC", "C1_DCS", "C1_APC"):
+                    self.assertNotIn(forbidden, cleaned)
+
+        # Tiny negative values rounding to 0.00 / 0.0% must not render "-$0.00 (-0.0%)"
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.0001, -0.01, "n/a"), "$0.00 (0.0%)")
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.0, -0.0, "n/a"), "$0.00 (0.0%)")
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.05, -0.5, "n/a"), "-$0.05 (-0.5%)")
+
 
 if __name__ == "__main__":
     unittest.main()
