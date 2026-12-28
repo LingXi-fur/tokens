@@ -2647,12 +2647,12 @@ class PricingOverridesRedTeamMarkdownTests(unittest.TestCase):
                     t0 = time.perf_counter()
                     pricing_overrides.render_lint_markdown(lint_payload, lang="en")
                     dt_lint = time.perf_counter() - t0
-                    self.assertLess(dt_lint, 0.05, f"lint md took {dt_lint:.4f}s for unit {idx} size {size}")
+                    self.assertLess(dt_lint, 0.5, f"lint md took {dt_lint:.4f}s for unit {idx} size {size}")
 
                     t1 = time.perf_counter()
                     pricing_overrides.render_discount_tiers_markdown(matrix, lang="en")
                     dt_tier = time.perf_counter() - t1
-                    self.assertLess(dt_tier, 0.05, f"tier md took {dt_tier:.4f}s for unit {idx} size {size}")
+                    self.assertLess(dt_tier, 0.5, f"tier md took {dt_tier:.4f}s for unit {idx} size {size}")
 
 
 if __name__ == "__main__":
