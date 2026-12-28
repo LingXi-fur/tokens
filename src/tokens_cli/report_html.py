@@ -38,6 +38,7 @@ TEXT = {
         "insight_avg": {"day": "日均：{v}", "week": "周均：{v}", "month": "月均：{v}"},
         "insight_top_model": "主力模型：{name}（{pct}）",
         "peak": "峰值：{period} · {value}",
+        "peak_tag": "峰值",
         "trend": "{pt}总 token 趋势",
         "model_mix": "本期模型分布",
         "source_mix": "本期来源分布",
@@ -72,6 +73,7 @@ TEXT = {
         "insight_avg": {"day": "Avg/day: {v}", "week": "Avg/week: {v}", "month": "Avg/month: {v}"},
         "insight_top_model": "Top model: {name} ({pct})",
         "peak": "Peak: {period} · {value}",
+        "peak_tag": "Peak",
         "trend": "{pt} total token trend",
         "model_mix": "Model mix this period",
         "source_mix": "Source mix this period",
@@ -377,6 +379,19 @@ def _pct(frac):
     return f"{f * 100:.1f}%"
 
 
+def _clamp_pct(ratio):
+    """Clamp a unit-interval ratio into [0.0, 100.0]; reject bool/NaN/Inf/negative."""
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        return 0.0
+    if isinstance(ratio, int):
+        if ratio <= 0:
+            return 0.0
+        return 100.0 if ratio >= 1 else 0.0
+    if not math.isfinite(ratio) or ratio <= 0:
+        return 0.0
+    return min(100.0, ratio * 100.0)
+
+
 def _fmt_label(period, mode, rows):
     """与 dashboard fmtLabel 一致：月期去 '-01'；日/周单年压成 MM-DD。"""
     s = "" if period is None else str(period)
@@ -538,7 +553,10 @@ def _insight_html(t, mode, bar_rows, focus, units):
 
 # ---------- 柱状图（周/月）----------
 
-def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"], no_data="无数据"):
+def _svg_bar_chart(
+    rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
+    no_data="无数据", focus_key=None, peak_label="峰值", aria_label="Bar chart",
+):
     """rows: [(period, value)]。标签按 mode 美化；过密则倾斜。描边/填色走 CSS 类，自动随主题。"""
     bars = [(str(l), _safe_value(v)) for l, v in (rows or ())]
     if not bars:
@@ -547,6 +565,20 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
     w = int(max(240.0, _safe_pos_dim(width, 820)))
     h_svg = int(max(160.0, _safe_pos_dim(height, 300)))
     vmax = max((v for _, v in bars), default=0) or 1
+
+    # 识别非当前 focus 的全局峰值柱，赋予克制的高亮呼应（focus 即峰值时不冲突）。
+    focus_idx = len(bars) - 1
+    if focus_key is not None:
+        fkey = str(focus_key)
+        for idx, (label, _v) in enumerate(bars):
+            if label == fkey:
+                focus_idx = idx
+                break
+    peak_idx = None
+    if len(bars) >= 2:
+        cand_idx, cand_val = max(enumerate(v for _, v in bars), key=lambda item: item[1])
+        if cand_val > 0 and cand_idx != focus_idx and bars[focus_idx][1] < cand_val:
+            peak_idx = cand_idx
 
     # 整图锁定单一单位，避免 y 轴混用单位造成歧义（zh：万/亿；en：K/M/B）
     ulabel, udiv = "", 1
@@ -594,14 +626,23 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         h_svg = int(round(pad_t + plot_h + pad_b))
     bw = max(2.0, min(44.0, step * 0.62))
 
+    safe_aria = _esc(aria_label if aria_label else "Bar chart")
+    peak_grad = (
+        '<linearGradient id="bar-peak-grad" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0%" class="bar-peak-top"/>'
+        '<stop offset="100%" class="bar-peak-bot"/>'
+        '</linearGradient>'
+        if peak_idx is not None
+        else ""
+    )
     parts = [
         f'<svg viewBox="0 0 {w} {h_svg}" class="chart" role="img" '
-        'aria-label="Bar chart" '
+        f'aria-label="{safe_aria}" '
         'preserveAspectRatio="xMidYMid meet">'
         '<defs><linearGradient id="bar-fill-grad" x1="0" y1="0" x2="0" y2="1">'
         '<stop offset="0%" class="bar-stop-top"/>'
         '<stop offset="100%" class="bar-stop-bot"/>'
-        '</linearGradient></defs>'
+        f'</linearGradient>{peak_grad}</defs>'
     ]
     for i in range(5):
         frac = i / 4
@@ -627,10 +668,15 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
         bh = _safe_ratio(v, vmax) * plot_h
         y = pad_t + plot_h - bh
         bar_frac = _safe_ratio(v, total_bars)
+        is_peak = i == peak_idx
+        bar_cls = "bar bar-peak" if is_peak else "bar"
+        tip_text = f"{_esc(label)}: {_fmt(v)} ({_pct(bar_frac)})"
+        if is_peak:
+            tip_text += f" · {_esc(peak_label)}"
         parts.append(
-            f'<rect class="bar" x="{_fmt_num(x)}" y="{_fmt_num(y)}" width="{_fmt_num(bw)}" '
+            f'<rect class="{bar_cls}" x="{_fmt_num(x)}" y="{_fmt_num(y)}" width="{_fmt_num(bw)}" '
             f'height="{_fmt_num(bh)}" rx="4">'
-            f'<title>{_esc(label)}: {_fmt(v)} ({_pct(bar_frac)})</title></rect>'
+            f'<title>{tip_text}</title></rect>'
         )
         lx = pad_l + step * i + step / 2
         if ang == 0:
@@ -655,7 +701,7 @@ def _svg_bar_chart(rows, mode, width=820, height=300, units=TEXT["zh"]["units"],
 
 # ---------- 饼图 ----------
 
-def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
+def _svg_pie(slices, size=240, units=TEXT["zh"]["units"], aria_label=None):
     """slices: [(label, value)]。分片描边 / 中心孔走 CSS 类，随主题。"""
     s = _safe_pos_dim(size, 240)
     s = max(120.0, s)
@@ -665,8 +711,9 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
     clean = [(str(label), _safe_value(v)) for label, v in (slices or ())]
     total = _safe_sum(v for _, v in clean)
     if total <= 0:
+        pie_aria = f"{_esc(aria_label)}: 0 tokens" if aria_label else "0 TOKENS"
         return (
-            f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" aria-label="0 TOKENS">'
+            f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" aria-label="{pie_aria}">'
             f'<circle class="pie-empty" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(r)}"/>'
             f'<circle class="pie-hole" cx="{_fmt_num(cx)}" cy="{_fmt_num(cy)}" r="{_fmt_num(hole_r)}"/>'
             f'<text x="{_fmt_num(cx)}" y="{_fmt_num(cy - 2)}" text-anchor="middle" class="pie-center">0</text>'
@@ -675,9 +722,14 @@ def _svg_pie(slices, size=240, units=TEXT["zh"]["units"]):
         )
 
     angle = -math.pi / 2
+    pie_aria = (
+        f"{_esc(aria_label)}: {_esc(_human(total, units))} tokens"
+        if aria_label
+        else f"{_esc(_human(total, units))} TOKENS"
+    )
     parts = [
         f'<svg viewBox="0 0 {s:.0f} {s:.0f}" class="pie" role="img" '
-        f'aria-label="{_esc(_human(total, units))} TOKENS">'
+        f'aria-label="{pie_aria}">'
     ]
     for i, (label, v) in enumerate(clean):
         frac = _safe_ratio(v, total)
@@ -742,8 +794,11 @@ _LIGHT_VARS = """
   --accent:#005fc4;
   --accent-2:#3b7cf0;
   --cache-dot:#2b9f82;
+  --cache-fill:linear-gradient(90deg,#007affcc,#32ade6d1);
   --peak-bg:rgba(0,95,196,.08);
   --peak-border:rgba(0,95,196,.18);
+  --peak-top:#f0a83a;
+  --peak-bot:#c97612;
   --bar-top:#4c89f5;
   --bar-bot:#1f5fd1;
   --hover-bg:rgba(29,29,31,.04);
@@ -784,8 +839,11 @@ _DARK_VARS = """
   --accent:#6ea8ff;
   --accent-2:#5b96f5;
   --cache-dot:#4cc9a6;
+  --cache-fill:linear-gradient(90deg,#64b5ffe0,#4cd1e0d9);
   --peak-bg:rgba(110,168,255,.12);
   --peak-border:rgba(110,168,255,.26);
+  --peak-top:#ffbe5c;
+  --peak-bot:#d9841b;
   --bar-top:#7db3ff;
   --bar-bot:#3b74d6;
   --hover-bg:rgba(255,255,255,.055);
@@ -1094,9 +1152,16 @@ h1{
 .axis{stroke:var(--edge-strong);stroke-width:1}
 .bar-stop-top{stop-color:var(--bar-top)}
 .bar-stop-bot{stop-color:var(--bar-bot)}
+.bar-peak-top{stop-color:var(--peak-top)}
+.bar-peak-bot{stop-color:var(--peak-bot)}
 .bar{
   fill:url(#bar-fill-grad);
   transition:filter .18s ease,opacity .18s ease;
+}
+.bar.bar-peak{
+  fill:url(#bar-peak-grad);
+  stroke:var(--delta-down-bd);
+  stroke-width:1;
 }
 .bar:hover{filter:brightness(1.12);opacity:.96}
 .tick{fill:var(--faint);font-size:10.5px}
@@ -1183,6 +1248,25 @@ h1{
   transition:width .3s ease,filter .18s ease;
 }
 .legend li:hover .share-fill{filter:brightness(1.08)}
+.cache-track{
+  width:100%;
+  max-width:100%;
+  height:4px;
+  border-radius:999px;
+  background:var(--track);
+  box-shadow:var(--track-shadow);
+  overflow:hidden;
+  margin-top:8px;
+}
+.cache-fill{
+  display:block;
+  height:100%;
+  max-width:100%;
+  border-radius:999px;
+  background:var(--cache-fill);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.42);
+  transition:width .3s ease;
+}
 .hm-wrap{display:flex;flex-direction:column;gap:20px}
 .hm-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
 .hm-month{font-size:13.5px;font-weight:700}
@@ -1257,8 +1341,11 @@ a{color:var(--accent)}
     --accent:#0b4ea2;
     --accent-2:#1d5bc6;
     --cache-dot:#1f7a63;
+    --cache-fill:#0b4ea2;
     --peak-bg:#f0f5fc;
     --peak-border:#b7cceb;
+    --peak-top:#b4690e;
+    --peak-bot:#8a4a00;
     --bar-top:#2f6fed;
     --bar-bot:#1b4ea8;
     --edge-line:#d0d7de;
@@ -1278,7 +1365,7 @@ a{color:var(--accent)}
     color-scheme:light;
   }
   .theme-toggle-input,.theme-pill,.page-bg{display:none!important}
-  body,.wrap,.card,.kpi,.insight,.bar,.slice,.pie-hole,.share-fill{transition:none!important}
+  body,.wrap,.card,.kpi,.insight,.bar,.slice,.pie-hole,.share-fill,.cache-fill{transition:none!important}
   body{
     background:#fff!important;
     background-image:none!important;
@@ -1308,7 +1395,7 @@ a{color:var(--accent)}
   .ins-item{color:#111827}
   .delta{background-image:none;box-shadow:none}
   .peak-pill,.delta{break-inside:avoid;page-break-inside:avoid}
-  .share-track,.share-fill{box-shadow:none}
+  .share-track,.share-fill,.cache-track,.cache-fill{box-shadow:none}
   .share-fill{background-image:none}
   .legend-more summary,.table-more summary{box-shadow:none;background-image:none;border-color:#d0d7de;color:#374151;-webkit-backdrop-filter:none;backdrop-filter:none}
   @supports selector(::details-content){
@@ -1454,12 +1541,15 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     cache_share = focus.get("cache_read_share")
     if cache_share is not None:
         cache_read, cache_ratio = cache_share
+        clamped_pct = _clamp_pct(cache_ratio)
         cache_kpi_html = (
             f'\n <div class="kpi kpi-cache">'
             f'<div class="l">{_esc(t["kpi_cache"])}</div>'
             f'<div class="v">{_pct(cache_ratio)}</div>'
             f'<div class="m">{_esc(t["kpi_cache_sub"].format(v=_fmt(cache_read)))}</div>'
-            f'</div>'
+            f'<div class="cache-track" aria-hidden="true">'
+            f'<span class="cache-fill" style="width:{clamped_pct:.1f}%"></span>'
+            f'</div></div>'
         )
         kpis_cls = " kpis-4"
     else:
@@ -1508,7 +1598,10 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     )
 
     trend_title = t["trend"].format(pt=pt)
-    trend_body = _svg_bar_chart(bar_rows, mode, units=t["units"], no_data=t["no_data"])
+    trend_body = _svg_bar_chart(
+        bar_rows, mode, units=t["units"], no_data=t["no_data"],
+        focus_key=focus_key, peak_label=t["peak_tag"], aria_label=trend_title,
+    )
 
     focus_disp = _fmt_label(focus_key, mode, clean_rows)
     title = t["title"].format(pt=pt, focus=str(focus_label), date=focus_disp)
@@ -1562,12 +1655,12 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 <section class="grid">
  <div class="card">
   <h2>{_esc(t['model_mix'])}</h2>
-  {_svg_pie(model_slices, units=t['units'])}
+  {_svg_pie(model_slices, units=t['units'], aria_label=t['model_mix'])}
   {legend_models}
  </div>
  <div class="card">
   <h2>{_esc(t['source_mix'])}</h2>
-  {_svg_pie(src_slices, units=t['units'])}
+  {_svg_pie(src_slices, units=t['units'], aria_label=t['source_mix'])}
   {legend_sources}
  </div>
 </section>

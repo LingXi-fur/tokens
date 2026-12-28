@@ -1764,6 +1764,121 @@ class ReportHtmlGlassAndSecurityTests(unittest.TestCase):
         self.assertIn("</head><body>", out)
         self.assertIn("</div><pre>", out)
 
+    def test_cache_progress_bar_clamped_and_print_safe(self):
+        valid_rows = [("2026-12-18", {
+            "total": 2_000_000,
+            "calls": 18,
+            "cache_read": 1_368_000,
+            "by_model": [("claude-sonnet-4-5", 2_000_000)],
+            "by_source": [("claude", 2_000_000)],
+        })]
+        _, en_doc = self._render("day", valid_rows, "2026-12-18", "Focus", ["claude"], lang="en")
+        self.assertIn(
+            '<div class="cache-track" aria-hidden="true">'
+            '<span class="cache-fill" style="width:68.4%"></span></div>',
+            en_doc,
+        )
+        cache_track_css = en_doc.split(".cache-track{", 1)[1].split("}", 1)[0]
+        self.assertIn("height:4px", cache_track_css)
+        self.assertIn("max-width:100%", cache_track_css)
+        self.assertIn("overflow:hidden", cache_track_css)
+        cache_fill_css = en_doc.split(".cache-fill{", 1)[1].split("}", 1)[0]
+        self.assertIn("max-width:100%", cache_fill_css)
+        print_block = en_doc.split("@media print{", 1)[1].split("</style>", 1)[0]
+        self.assertIn(".cache-track,.cache-fill{box-shadow:none}", print_block)
+        self.assertIn("#0b4ea2", print_block)
+        self.assertIn(".cache-fill{transition:none!important}", print_block)
+
+        # 100.0% boundary renders width:100.0%.
+        full_rows = [("2026-12-18", {
+            "total": 1000, "calls": 1, "cache_read": 1000,
+            "by_model": [], "by_source": [],
+        })]
+        _, full_doc = self._render("day", full_rows, "2026-12-18", "Focus", ["claude"], lang="en")
+        self.assertIn('<span class="cache-fill" style="width:100.0%"></span>', full_doc)
+
+        # Missing cache_read omits .cache-track markup entirely.
+        no_cache_rows = [("2026-12-18", {
+            "total": 1000, "calls": 1, "by_model": [], "by_source": [],
+        })]
+        _, no_cache_doc = self._render("day", no_cache_rows, "2026-12-18", "Focus", ["claude"], lang="en")
+        self.assertNotIn('<div class="cache-track"', no_cache_doc)
+
+        # Direct helper clamping covers extreme/malformed ratios safely.
+        self.assertEqual(0.0, report_html._clamp_pct(0))
+        self.assertEqual(0.0, report_html._clamp_pct(0.0))
+        self.assertEqual(0.0, report_html._clamp_pct(-0.5))
+        self.assertEqual(0.0, report_html._clamp_pct(-10))
+        self.assertEqual(100.0, report_html._clamp_pct(1))
+        self.assertEqual(100.0, report_html._clamp_pct(1.0))
+        self.assertEqual(100.0, report_html._clamp_pct(1.75))
+        self.assertEqual(100.0, report_html._clamp_pct(10 ** 400))
+        self.assertEqual(0.0, report_html._clamp_pct(float("nan")))
+        self.assertEqual(0.0, report_html._clamp_pct(float("inf")))
+        self.assertEqual(0.0, report_html._clamp_pct(float("-inf")))
+        self.assertEqual(0.0, report_html._clamp_pct(True))
+        self.assertEqual(0.0, report_html._clamp_pct(False))
+        self.assertEqual(0.0, report_html._clamp_pct("50%;background:red"))
+        self.assertEqual(0.0, report_html._clamp_pct(None))
+        self.assertAlmostEqual(68.4, report_html._clamp_pct(0.684), places=6)
+
+    def test_svg_bar_peak_highlight_and_bilingual_a11y_escaping(self):
+        rows = [
+            ("2026-12-16", {"total": 200, "calls": 2, "by_model": [("m1", 200)], "by_source": [("claude", 200)]}),
+            ("2026-12-17", {"total": 900, "calls": 9, "by_model": [("m1", 900)], "by_source": [("claude", 900)]}),
+            ("2026-12-18", {"total": 400, "calls": 4, "by_model": [("m1", 400)], "by_source": [("claude", 400)]}),
+        ]
+        for lang, peak_word, trend_aria, model_aria, src_aria in (
+            ("en", "Peak", "Daily total token trend", "Model mix this period: 400 tokens", "Source mix this period: 400 tokens"),
+            ("zh", "峰值", "每日总 token 趋势", "本期模型分布: 400 tokens", "本期来源分布: 400 tokens"),
+        ):
+            with self.subTest(lang=lang):
+                _, doc = self._render("day", rows, "2026-12-18", "Focus", ["claude"], lang=lang)
+                self.assertEqual(1, doc.count('class="bar bar-peak"'))
+                self.assertIn('id="bar-peak-grad"', doc)
+                self.assertRegex(
+                    doc,
+                    rf'<rect class="bar bar-peak"[^>]*><title>2026-12-17: 900 \(60\.0%\) · {peak_word}</title></rect>',
+                )
+                self.assertIn(f'role="img" aria-label="{trend_aria}"', doc)
+                self.assertIn(f'role="img" aria-label="{model_aria}"', doc)
+                self.assertIn(f'role="img" aria-label="{src_aria}"', doc)
+                self.assertNotIn("<script", doc.lower())
+                self.assertIsNone(re.search(r"\son[a-z]+\s*=", doc.lower()))
+                self.assertIsNone(re.search(r"https?://", doc.lower()))
+
+        # Peak is the focus bar (or tied with focus bar): no bar-peak highlight conflict.
+        for label, bar_data, fkey in (
+            ("single", [("2026-12-18", 500)], "2026-12-18"),
+            ("all_zero", [("2026-12-17", 0), ("2026-12-18", 0)], "2026-12-18"),
+            ("focus_is_peak", [("2026-12-17", 200), ("2026-12-18", 800)], "2026-12-18"),
+            ("tied_with_focus", [("2026-12-17", 800), ("2026-12-18", 800)], "2026-12-18"),
+        ):
+            with self.subTest(case=label):
+                svg = report_html._svg_bar_chart(bar_data, "day", focus_key=fkey, peak_label="Peak")
+                self.assertNotIn("bar-peak", svg)
+                self.assertNotIn("bar-peak-grad", svg)
+
+        # Explicit non-last focus highlights the highest other bar.
+        svg_mid = report_html._svg_bar_chart(
+            [("2026-12-16", 100), ("2026-12-17", 500), ("2026-12-18", 900)],
+            "day", focus_key="2026-12-17", peak_label="Peak",
+        )
+        self.assertEqual(1, svg_mid.count('class="bar bar-peak"'))
+        self.assertIn("2026-12-18: 900 (60.0%) · Peak", svg_mid)
+
+        # Adversarial payloads in aria_label and peak_label are strictly escaped.
+        evil = '</svg><script>alert(1)</script>" onmouseover="x()'
+        evil_bar = report_html._svg_bar_chart(
+            [("a", 900), ("b", 100)], "day", peak_label=evil, aria_label=evil,
+        )
+        evil_pie = report_html._svg_pie([("m", 100)], aria_label=evil)
+        evil_empty_pie = report_html._svg_pie([], aria_label=evil)
+        for frag in (evil_bar, evil_pie, evil_empty_pie):
+            self.assertNotIn("</svg><script>", frag.lower())
+            self.assertNotIn('onmouseover="x()"', frag)
+            self.assertIn("&lt;/svg&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot; onmouseover=&quot;x()", frag)
+
     @unittest.skipIf(sync_playwright is None, "Playwright not installed")
     def test_pure_css_theme_toggle_mobile_overflow_and_print_clean(self):
         rows = [
