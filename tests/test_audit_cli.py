@@ -2664,5 +2664,531 @@ class SavingsRadarTests(unittest.TestCase):
         self.assertIn("openai/gpt-5", md)
 
 
+def _md_cols(line: str) -> int:
+    """Count unescaped pipes in one Markdown table row (escape-aware)."""
+    count = 0
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "|":
+            count += 1
+        index += 1
+    return count
+
+
+class DigestMarkdownCardTests(unittest.TestCase):
+    """render_markdown: honest pricing, anonymization, red-team sanitization."""
+
+    NOW = None
+
+    def _record(self, day, *, source="claude", model="gpt-5.6-luna",
+                parts=(1_000_000, 1_000_000, 0, 0, 0), session="ses-1",
+                cwd="/synthetic/project-a"):
+        return {
+            "source": source, "ts": f"{day}T12:00:00Z", "date": day,
+            "model": model, "input": parts[0], "output": parts[1],
+            "cache_read": parts[2], "cache_write": parts[3],
+            "total": sum(parts), "session": session, "cwd": cwd,
+            "billing": {
+                "v": 1,
+                "present": {"input": True, "output": True, "cache_read": True,
+                            "cache_write": True, "thoughts": True},
+                "raw": {"input": parts[0], "output": parts[1],
+                        "cache_read": parts[2], "cache_write": parts[3],
+                        "thoughts": parts[4]},
+                "parts": list(parts), "uncertain": False, "reasons": [],
+            },
+        }
+
+    def _data(self, records):
+        from datetime import datetime, timezone
+        from tokens_cli import digest, outcomes
+
+        now = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+        with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                mock.patch.object(outcomes, "_load_outcomes_cache",
+                                  return_value=outcomes._empty_cache()), \
+                mock.patch.object(outcomes, "_store_outcomes_cache"):
+            return digest.build_data(records, "2026-12-03", "2026-12-09", now=now)
+
+    @staticmethod
+    def _tables(md):
+        """Return {header_line: [row lines]} for every table in ``md``."""
+        tables, current = {}, None
+        for line in md.splitlines():
+            if line.startswith("| ") and current is None:
+                current = line
+                tables[current] = []
+            elif line.startswith("|") and current is not None:
+                tables[current].append(line)
+            else:
+                current = None
+        return tables
+
+    def _assert_constant_columns(self, md):
+        for header, rows in self._tables(md).items():
+            expected = _md_cols(header)
+            self.assertEqual(5, expected, header)
+            for row in rows:
+                self.assertEqual(expected, _md_cols(row), row)
+
+    def _md(self, **fields):
+        base = {"since": "2026-12-03", "until": "2026-12-09", "days": 7,
+                "total_cost": 10.0, "total_tokens": 1000, "unpriced_tokens": 0,
+                "delta_pct": 5.0, "delta_new": False, "tools": [], "models": [],
+                "projects": []}
+        base.update(fields)
+        return base
+
+    # -- real build_data wiring --------------------------------------------
+
+    def test_priced_partial_unpriced_and_empty_with_real_build_data(self):
+        from tokens_cli import digest
+
+        priced = self._data([
+            self._record("2026-12-03", source="claude", session="c1"),
+            self._record("2026-12-04", source="codex", session="x1", cwd="/synthetic/project-b"),
+            self._record("2026-11-30", source="claude", session="p1"),
+        ])
+        before = copy.deepcopy(priced)
+        en = digest.render_markdown(priced)
+        self.assertEqual(before, priced)
+        self.assertTrue(en.startswith("### AI Coding Digest (2026-12-03..2026-12-09)\n"), en)
+        for header in ("| Tool | Tokens | Est. Spend | Share |",
+                       "| Model | Tokens | Est. Spend | Share |",
+                       "| Project | Tokens | Est. Spend | Share |"):
+            self.assertIn(header, en)
+        self.assertRegex(en, r"\*\*Est\. spend\*\* \$\d")
+        self.assertIn("vs prev 7d", en)
+        self.assertNotIn("partial", en)
+        self.assertIn("| claude | 2.0M | $", en)
+        self.assertIn("| project-a | 2.0M | $", en)
+        self._assert_constant_columns(en)
+        en.encode("cp1252")
+        zh = digest.render_markdown(priced, lang="zh")
+        for header in ("| 工具 | Tokens | 估算花费 | 占比 |",
+                       "| 模型 | Tokens | 估算花费 | 占比 |",
+                       "| 项目 | Tokens | 估算花费 | 占比 |"):
+            self.assertIn(header, zh)
+        self.assertTrue(zh.startswith("### AI 编程用量摘要 (2026-12-03..2026-12-09)\n"), zh)
+        self.assertIn("较上期 7 天", zh)
+        self._assert_constant_columns(zh)
+
+        partial = self._data([
+            self._record("2026-12-03", source="claude", session="c1"),
+            self._record("2026-12-04", source="codex", session="x1", model="totally-unknown-model"),
+        ])
+        self.assertGreater(partial["unpriced_tokens"], 0)
+        en_p = digest.render_markdown(partial)
+        zh_p = digest.render_markdown(partial, lang="zh")
+        self.assertIn("partial", en_p)
+        self.assertIn("unpriced", en_p)
+        self.assertIn("部分定价", zh_p)
+        self.assertIn("| totally-unknown-model | 2.0M | unpriced | ", en_p)
+        self._assert_constant_columns(en_p)
+        en_p.encode("cp1252")
+
+        none_priced = self._data([
+            self._record("2026-12-03", source="codex", session="x1", model="totally-unknown-model"),
+            self._record("2026-11-30", source="claude", session="p1"),  # priced previous period
+        ])
+        self.assertGreater(none_priced["previous_cost"], 0)
+        en_u = digest.render_markdown(none_priced)
+        zh_u = digest.render_markdown(none_priced, lang="zh")
+        overview = [line for line in en_u.splitlines() if line.startswith("**Tokens**")][0]
+        self.assertIn("unpriced (2.0M tokens)", overview)
+        self.assertNotIn("$", overview)
+        self.assertNotIn("%", overview)
+        self.assertNotIn("vs prev", en_u)
+        self.assertNotIn("$0.00", en_u)
+        self.assertNotIn("$", en_u.replace("Est. Spend", ""))
+        self.assertIn("无定价", zh_u)
+        self.assertNotIn("$0.00", zh_u)
+        self.assertNotIn("较上期", zh_u)
+        self._assert_constant_columns(en_u)
+
+        for empty in (self._data([]), {}, None, "x", 7, [], {"since": "2026-12-03"}):
+            for lang, text in (("en", "No usage recorded in this period."),
+                               ("zh", "本期暂无用量记录。")):
+                out = digest.render_markdown(empty, lang=lang)
+                self.assertIn(text, out)
+                self.assertNotIn("| ---", out)
+                self.assertNotIn("$0.00", out)
+        digest.render_markdown(self._data([]), lang="en").encode("cp1252")
+        self.assertTrue(digest.render_markdown({}).startswith("### AI Coding Digest\n"))
+
+    def test_delta_rendering_and_suppression(self):
+        from tokens_cli import digest
+
+        def overview(**fields):
+            out = digest.render_markdown(self._md(**fields))
+            return [line for line in out.splitlines() if line.startswith("**Tokens**")][0]
+
+        self.assertIn("**vs prev 7d** +5.0%", overview())
+        self.assertIn("**vs prev 7d** -25.4%", overview(delta_pct=-25.44))
+        self.assertIn("**vs prev 7d** 0.0%", overview(delta_pct=-0.00001))
+        self.assertIn("**vs prev 7d** new", overview(delta_pct=None, delta_new=True))
+        for none_delta in (None, float("nan"), float("inf"), "12", True):
+            self.assertNotIn("vs prev", overview(delta_pct=none_delta), none_delta)
+        self.assertNotIn("vs prev", overview(total_cost=None))
+        self.assertNotIn("%", overview(total_cost=0.0, total_tokens=500, unpriced_tokens=500))
+        self.assertIn(">+1000000%", overview(delta_pct=1e300))
+        self.assertNotIn("-0.0", overview(delta_pct=-0.0))
+        self.assertNotIn("nan", digest.render_markdown(self._md(total_cost=float("nan"))).lower())
+
+    # -- anonymization -------------------------------------------------------
+
+    def test_anonymize_and_aliases_leak_no_names(self):
+        from tokens_cli import digest
+        from tokens_cli.dashboard_payload import _ReportAliases
+
+        data = self._data([
+            self._record("2026-12-03", source="claude", model="gpt-5.6-luna",
+                         cwd="/Users/alice/CanaryProject"),
+            self._record("2026-12-04", source="codex", model="totally-unknown-canary-model",
+                         session="x1", cwd="C:\\Users\\bob\\CanaryWinRepo"),
+        ])
+        canaries = ("claude", "codex", "gpt-5.6-luna", "canary-model", "CanaryProject",
+                    "CanaryWinRepo", "alice", "bob", "Users")
+        plain = digest.render_markdown(data)
+        for canary in ("claude", "codex", "gpt-5.6-luna", "CanaryProject"):
+            self.assertIn(canary, plain)
+        variants = {
+            "flag": digest.render_markdown(dict(data, anonymize=True)),
+            "flag2": digest.render_markdown(dict(data, anonymized=True), lang="zh"),
+            "report_aliases": digest.render_markdown(data, aliases=_ReportAliases()),
+            "dict_aliases": digest.render_markdown(
+                data, aliases={"/Users/alice/CanaryProject": "Alpha"}),
+        }
+        for name, md in variants.items():
+            for canary in canaries:
+                self.assertNotIn(canary, md, f"{name}: {canary}\n{md}")
+            self.assertIn("Tool-1", md)
+            self.assertIn("Model-1", md)
+            self.assertIn("Project-", md.replace("Alpha", "Project-"))
+            self._assert_constant_columns(md)
+        self.assertIn("| Alpha |", variants["dict_aliases"])
+        self.assertIn("| Project-1 |", variants["dict_aliases"])
+        # Same name keeps the same alias; the order of appearance numbers them.
+        again = digest.render_markdown(dict(data, anonymize=True))
+        self.assertEqual(variants["flag"], again)
+
+        hostile_alias = digest.render_markdown(
+            self._md(projects=[{"label": "/x/y", "cost": 1.0}]),
+            aliases={"/x/y": "A\x1b]0;ALIAS_UNTERM|B\n/Users/zed/p"})
+        self.assertNotIn("ALIAS_UNTERM", hostile_alias)
+        self.assertNotIn("zed", hostile_alias)
+        self._assert_constant_columns(hostile_alias)
+        for broken in (object(), 5, [], "x"):
+            out = digest.render_markdown(
+                self._md(projects=[{"label": "/x/secret", "cost": 1.0}]), aliases=broken)
+            self.assertNotIn("secret", out)
+
+    # -- red-team sanitization ----------------------------------------------
+
+    def _one_tool(self, name, **kwargs):
+        from tokens_cli import digest
+
+        return digest.render_markdown(
+            self._md(tools=[{"name": name, "cost": 10.0, "share": 1.0}]), **kwargs)
+
+    def test_terminal_escape_bidi_and_control_stripping(self):
+        cases = {
+            "a\x1b[31mred\x1b[0mb": "[31m",
+            "x\x1b]0;OSC_UNTERM": "OSC_UNTERM",
+            "x\x1bPDCS_UNTERM": "DCS_UNTERM",
+            "x\x1b_APC_UNTERM": "APC_UNTERM",
+            "x\x1b^PM_UNTERM": "PM_UNTERM",
+            "x\x1bXSOS_UNTERM": "SOS_UNTERM",
+            "x\x1b]0;T\x07y": ";T",
+            "x\x1b]0;T\x1b\\y": ";T",
+            "x\x1bP1;2|payload\x1b\\y": "payload",
+            "x\x9b31my": "31m",
+            "x\x9d0;TITLE\x9cy": "TITLE",
+            "x\x90DCS8\x9cy": "DCS8",
+            "x\x98SOS8\x9cy": "SOS8",
+            "x\x9ePM8\x9cy": "PM8",
+            "x\x9fAPC8\x9cy": "APC8",
+            "x\x1b(By": "(B",
+            "x\x1b)0y": ")0",
+            "x\x1b\u200b[31my": "[31m",
+        }
+        for raw, canary in cases.items():
+            md = self._one_tool(raw)
+            self.assertNotIn(canary, md, repr(raw))
+            self.assertTrue(md.startswith("### "), repr(raw))
+            for ch in md:
+                self.assertFalse(ord(ch) < 32 and ch != "\n", repr(raw))
+                self.assertFalse(0x7F <= ord(ch) <= 0x9F, repr(raw))
+        self.assertIn("| xy |", self._one_tool("x\x1b]0;T\x07y"))
+        self.assertIn("| x |", self._one_tool("x\x1b]0;OSC_UNTERM"))
+
+        md = self._one_tool("a\nb\tc\u2028d\u2029e\u0085f\rg\x0bh\x0ci\u00a0j\u3000k")
+        self.assertIn("| a b c d e f g h i j k |", md)
+        hostile = "s\u202eafe\u202a\u2066\u2069\u200b\u200d\u2060\ufeff\u00ad\u061c\U000e0041-name\ud800"
+        md = self._one_tool(hostile)
+        self.assertIn("| safe-name |", md)
+        for ch in "\u202e\u202a\u2066\u2069\u200b\u200d\u2060\ufeff\u00ad\u061c\U000e0041\ud800":
+            self.assertNotIn(ch, md)
+        md_zh = self._one_tool(hostile, lang="zh")
+        md_zh.encode("utf-8")
+
+    def test_path_redaction_keeps_models_urls_and_dates(self):
+        hostile = (
+            "ok \x1b]0;OSC_UNTERM \x1b(Bafter file:/Users/alice/secret.log "
+            "file:///tmp/a.log openai/gpt-5 ~bob/my docs/secret.key "
+            "C:\\Users\\Alice v2.0\\My Docs\\secret.log /Users/John Doe/my file.txt"
+        )
+        md = self._one_tool(hostile)
+        for canary in ("OSC_UNTERM", "(B", "alice", "bob", "Alice", "John", "Doe",
+                       "secret", "file.txt", "Docs", "tmp", "a.log"):
+            self.assertNotIn(canary, md, md)
+        self.assertIn("openai/gpt-5", md)
+        self.assertIn("(path)", md)
+        self.assertIn("ok after", md)
+
+        redacted = {
+            "file:/Users/alice/s.log": "alice",
+            "file:///Users/alice/s.log": "alice",
+            "FILE:///C:/Users/alice/s.log": "alice",
+            "\\\\fileserver\\share\\conf.ini": "fileserver",
+            "\\\\\\\\fileserver\\\\share\\\\conf.ini": "share",
+            "//fileserver/share/conf.ini": "fileserver",
+            "C:\\Users\\Alice v2.0\\My Docs\\secret.log": "Alice",
+            "D:/work/My Secret Repo/x.py": "Secret",
+            "/Users/John Doe/my file.txt": "John",
+            "/opt/My Big Secret Repo/secret.py": "Secret",
+            "/home/zed/proj": "zed",
+            "~/.ssh/id_rsa": "ssh",
+            "~bob/my docs/secret.key": "bob",
+            "see /var/log/app/error.log now": "error.log",
+            "path:/Users/zed/p": "zed",
+        }
+        for raw, canary in redacted.items():
+            out = self._one_tool(raw)
+            self.assertNotIn(canary, out, raw)
+            self.assertIn("(path)", out, raw)
+        self.assertIn("| see (path) now |", self._one_tool("see /var/log/app/error.log now"))
+        after = self._one_tool("/opt/My Big Secret Repo/secret.py openai/gpt-5")
+        self.assertIn("| (path) openai/gpt-5 |", after)
+        self.assertIn("| (path) openai/gpt-5 |", self._one_tool("/Users/alice/proj openai/gpt-5"))
+
+        kept = ["openai/gpt-5", "anthropic/claude-sonnet-4-6", "vendor/model", "2026/12/27",
+                "https://example.com/a/b", "http://example.com/x/y?z=1", "google/gemini-2.5-pro",
+                "meta-llama/llama-3.1-70b", "a/b", "1/2", "and/or"]
+        for raw in kept:
+            self.assertIn(f"| {raw} |", self._one_tool(raw), raw)
+        mixed = self._one_tool("https://example.com/a/b openai/gpt-5 2026/12/27")
+        self.assertIn("| https://example.com/a/b openai/gpt-5 2026/12/27 |", mixed)
+
+    def test_table_injection_keeps_columns_constant(self):
+        from tokens_cli import digest
+
+        nasty = [
+            "evil\\|model\n|injected|\x1b[31m\x07",
+            "a|b|c|d|e|f", "||||", "\\", "\\\\", "\\|", "`|`", "end\\",
+            "[x](http://evil.example/p) <img src=x onerror=alert(1)>",
+            "| --- | --- |\n| x | y |", "x\u2028| y |",
+        ]
+        data = self._md(
+            tools=[{"name": n, "cost": 1.0 + i, "share": 0.1, "tokens": 5}
+                   for i, n in enumerate(nasty)],
+            models=[{"name": n, "cost": 1.0} for n in nasty],
+            projects=[{"label": f"/x/{n}", "cost": 1.0} for n in nasty])
+        for lang in ("en", "zh"):
+            md = digest.render_markdown(data, lang=lang)
+            self._assert_constant_columns(md)
+            tables = self._tables(md)
+            self.assertEqual(3, len(tables))
+            self.assertEqual([10, 5, 5], [len(rows) - 1 for rows in tables.values()])
+            self.assertNotIn("<img", md)
+            self.assertNotIn("[x](http", md)
+            self.assertIn("\\[x\\](http://evil.example/p)", md)
+            self.assertNotIn("\n| x | y |", md)
+        md = self._one_tool("evil\\|model\n|injected|")
+        self.assertIn("evil\\\\\\|model \\|injected\\|", md)
+        self.assertNotIn("\x07", md)
+        self.assertEqual(
+            [5, 5], [_md_cols(line) for line in md.splitlines() if line.startswith("| evil")] * 2)
+
+    def test_redos_bounded_inputs_are_fast(self):
+        import time
+        from tokens_cli import digest
+
+        patterns = [
+            "/a b " , "\x1b]", "/a", "C:\\a b\\", "~/", "/", "\\\\", "file:/", "a ", "\x1b[",
+            "/a b c d e f g h/", "\x9d", "\x1bP", "//", "x/y/", "\u202e", "|", "\\", "`",
+            "/Users/John Doe/my file ", "C:\\Users\\a v2.0\\", "~bob/my docs/",
+        ]
+        for size in (20_000, 50_000):
+            for pattern in patterns:
+                hostile = (pattern * (size // len(pattern) + 1))[:size]
+                data = self._md(
+                    since=hostile, until=hostile,
+                    tools=[{"name": hostile, "cost": 1.0}],
+                    models=[{"name": hostile, "cost": 1.0}],
+                    projects=[{"label": hostile, "cost": 1.0}])
+                best = min(self._timed(digest.render_markdown, data) for _ in range(3))
+                self.assertLess(best, 0.015, f"{size} {pattern!r}: {best * 1000:.1f}ms")
+        many = self._md(tools=[{"name": f"t{i}", "cost": float(i)} for i in range(200_000)])
+        self.assertLess(min(self._timed(digest.render_markdown, many) for _ in range(3)), 0.5)
+        del time
+
+    @staticmethod
+    def _timed(func, *args):
+        import time
+
+        start = time.perf_counter()
+        func(*args)
+        return time.perf_counter() - start
+
+    # -- malformed input -------------------------------------------------------
+
+    def test_malformed_inputs_degrade_safely_without_mutation(self):
+        from decimal import Decimal as D
+        from tokens_cli import digest
+
+        for bad in (None, "str", 123, 1.5, [], (), {}, object(), b"bytes"):
+            for lang in ("en", "zh", None, "fr", 5):
+                self.assertIsInstance(digest.render_markdown(bad, lang=lang), str)  # type: ignore[arg-type]
+
+        bool_nan = {
+            "since": None, "until": True, "days": True, "total_cost": True,
+            "total_tokens": float("nan"), "unpriced_tokens": float("inf"),
+            "delta_pct": float("-inf"), "delta_new": "yes",
+            "tools": "oops", "models": [None, 1, "x", [], {"name": None, "cost": "bad"}],
+            "projects": [{"label": None, "cost": float("nan"), "tokens": True, "share": "x"},
+                         {"label": ["list"], "cost": -5, "tokens": -1},
+                         {"label": b"bytes", "cost": D("NaN")},
+                         {"label": 10 ** 400, "cost": 10 ** 400}],
+        }
+        snapshot = copy.deepcopy(bool_nan)
+        out = digest.render_markdown(bool_nan)
+        self.assertEqual(repr(snapshot), repr(bool_nan))
+        self.assertNotIn("nan", out.lower())
+        self.assertNotIn("inf", out.lower())
+        self.assertNotIn("-0.0", out)
+        self.assertNotIn("True", out)
+        self._assert_constant_columns(out)
+
+        weird = self._md(
+            total_cost=-3.0, total_tokens=-5,
+            tools=[{"name": "t", "cost": -1.0, "share": float("nan"), "tokens": float("inf")},
+                   {"name": "u", "cost": 1e300, "share": 5.0},
+                   {"name": "v", "cost": D("1.5"), "share": -2}])
+        md = digest.render_markdown(weird)
+        self.assertNotIn("-0.0", md)
+        self.assertNotIn("-$1", md)
+        self.assertNotIn("-$3", md)
+        self.assertNotIn("| -1", md)
+        self.assertNotIn("nan", md.lower())
+        self.assertIn("100.0%", md)
+        self.assertIn("| u | - | $>1,000,000,000,000 | 100.0% |", md)
+        self._assert_constant_columns(md)
+
+        # numeric strings, booleans and negatives never count as numbers
+        strings = digest.render_markdown(self._md(total_cost="9.99", total_tokens="500"))
+        self.assertNotIn("9.99", strings)
+        self.assertNotIn("500", strings)
+
+        class Boom:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        out = digest.render_markdown(self._md(tools=[{"name": Boom(), "cost": 1.0}]))
+        self.assertIsInstance(out, str)
+        self._assert_constant_columns(out)
+
+    def test_row_limits_ordering_and_default_signature(self):
+        import inspect
+        from tokens_cli import digest
+
+        sig = inspect.signature(digest.render_markdown)
+        self.assertEqual(["data", "lang", "aliases"], list(sig.parameters))
+        self.assertEqual(inspect.Parameter.KEYWORD_ONLY, sig.parameters["lang"].kind)
+        self.assertEqual("en", sig.parameters["lang"].default)
+        self.assertIsNone(sig.parameters["aliases"].default)
+
+        data = self._md(
+            tools=[{"name": f"tool{i}", "cost": float(i)} for i in range(30)],
+            models=[{"name": f"model{i}", "cost": float(i)} for i in range(30)],
+            projects=[{"label": f"/x/p{i}", "cost": float(i)} for i in range(30)])
+        md = digest.render_markdown(data)
+        rows = [len(r) - 1 for r in self._tables(md).values()]
+        self.assertEqual([10, 5, 5], rows)
+        self.assertIn("| tool29 |", md)
+        self.assertNotIn("| tool19 |", md)
+        self.assertLess(md.index("| tool29 |"), md.index("| tool28 |"))
+        anon = digest.render_markdown(dict(data, anonymize=True))
+        self.assertIn("| Tool-1 |", anon)
+        self.assertNotIn("Tool-11", anon)
+        self.assertNotIn("tool29", anon)
+
+    def test_existing_renderers_unchanged_and_rows_gain_tokens(self):
+        from tokens_cli import digest
+
+        data = self._data([self._record("2026-12-03")])
+        self.assertEqual(2_000_000, data["tools"][0]["tokens"])
+        self.assertEqual(2_000_000, data["models"][0]["tokens"])
+        self.assertEqual(2_000_000, data["projects"][0]["tokens"])
+        self.assertIn("AI coding weekly digest", digest.render(data))
+        self.assertIn("|", digest.render_oneline(data))
+        self.assertEqual(1, digest.render_json_payload(data)["schema_version"])
+        self.assertIn("| claude | 2.0M |", digest.render_markdown(data))
+
+    # -- lightweight import guard ----------------------------------------------
+
+    def test_digest_keeps_light_imports_after_render_markdown(self):
+        import ast
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parents[1]
+        src_dir = repo_root / "src"
+        path = src_dir / "tokens_cli" / "digest.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        top = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                top.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top.add(node.module.split(".")[0])
+        heavy = {"urllib", "http", "plistlib", "sqlite3", "csv", "statistics", "tempfile",
+                 "shutil", "subprocess", "platform", "email", "ssl", "socket", "unicodedata",
+                 "json", "logging", "hashlib", "difflib", "calendar", "textwrap"}
+        self.assertEqual([], sorted(top & heavy))
+        self.assertEqual({"__future__", "collections", "decimal", "math", "os", "re", "sys",
+                          "datetime"}, top - {"config"})
+
+        probe = (
+            "import importlib, json, sys\n"
+            "importlib.import_module('tokens_cli.config')\n"
+            "before = set(sys.modules)\n"
+            "digest = importlib.import_module('tokens_cli.digest')\n"
+            "digest.render_markdown({'since': 'a', 'tools': [{'name': '/Users/a b/c', 'cost': 1}]})\n"
+            "digest.render_markdown(None, lang='zh')\n"
+            "forbidden = sys.argv[1:]\n"
+            "print(json.dumps(sorted(m for m in forbidden if m in sys.modules and m not in before)))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-digest-md-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {"HOME": home, "USERPROFILE": home, "PYTHONPATH": str(src_dir), "TZ": "UTC",
+                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"}
+            for hint in ("SystemRoot", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            proc = subprocess.run([sys.executable, "-c", probe, *sorted(heavy)], cwd=tmp, env=env,
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(0, proc.returncode, proc.stderr[-800:])
+            self.assertEqual([], json.loads(proc.stdout))
+
+
 if __name__ == "__main__":
     unittest.main()
