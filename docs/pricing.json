@@ -1,8 +1,13 @@
 {
   "schema": 1,
-  "date": "2026-11-19",
+  "date": "2026-12-28",
   "currency": "USD",
   "vendors": {
+    "alibaba": {
+      "label": "Alibaba Qwen",
+      "date": "2026-12-28",
+      "url": "https://www.alibabacloud.com/help/en/model-studio/getting-started/models"
+    },
     "anthropic": {
       "label": "Anthropic",
       "date": "2026-12-11",
@@ -40,6 +45,18 @@
     }
   },
   "prices": {
+    "claude-fable-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "12.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "claude-fable-5-1": {
       "vendor": "anthropic",
       "date": "2026-11-15",
@@ -51,6 +68,42 @@
         ""
       ],
       "tier": "官方价（Legacy）；缓存写取 5 分钟档"
+    },
+    "claude-fable-5-2": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.2",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-haiku-4-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "1",
+        "5",
+        "0.1",
+        "1.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-haiku-4-5-20251001": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "1",
+        "5",
+        "0.1",
+        "1.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "claude-haiku-4.5": {
       "vendor": "anthropic",
@@ -64,6 +117,18 @@
       ],
       "tier": "官方价；缓存写取 5 分钟档"
     },
+    "claude-haiku-5-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.5",
+        "0.01",
+        "0.125",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "claude-haiku-5.5": {
       "vendor": "anthropic",
       "date": "2026-11-06",
@@ -75,6 +140,138 @@
         ""
       ],
       "tier": "官方价 ≤100K 上下文档；>100K 为 $0.50/$2.50；缓存写取 5 分钟档"
+    },
+    "claude-mythos-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "12.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-mythos-5-1": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "0.25",
+        "12.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-mythos-5-2": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.2",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-mythos-preview": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "12.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-5-20251101": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-6": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-6-20260205": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-7": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-7-20260416": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-4-8": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "claude-opus-4.7": {
       "vendor": "anthropic",
@@ -112,6 +309,30 @@
       ],
       "tier": "官方价；缓存写取 5 分钟档"
     },
+    "claude-opus-5-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "4",
+        "20",
+        "0.2",
+        "5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-opus-5-6": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "4",
+        "20",
+        "0.2",
+        "5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "claude-opus-5.5": {
       "vendor": "anthropic",
       "date": "2026-11-06",
@@ -123,6 +344,54 @@
         ""
       ],
       "tier": "官方价，缓存读 0.05×基础输入；缓存写取 5 分钟档"
+    },
+    "claude-sonnet-4-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "3",
+        "15",
+        "0.3",
+        "3.75",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-sonnet-4-5-20250929": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "3",
+        "15",
+        "0.3",
+        "3.75",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-sonnet-4-5-20250929-v1:0": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "3",
+        "15",
+        "0.3",
+        "3.75",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-sonnet-4-6": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "3",
+        "15",
+        "0.3",
+        "3.75",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "claude-sonnet-4.6": {
       "vendor": "anthropic",
@@ -148,6 +417,30 @@
       ],
       "tier": "官方价（原促销价已转正式）；缓存写取 5 分钟档"
     },
+    "claude-sonnet-5-5": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "10",
+        "0.1",
+        "2.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "claude-sonnet-5-6": {
+      "vendor": "anthropic",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "10",
+        "0.1",
+        "2.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "claude-sonnet-5.5": {
       "vendor": "anthropic",
       "date": "2026-11-06",
@@ -159,6 +452,18 @@
         ""
       ],
       "tier": "官方价，缓存读 0.05×基础输入；缓存写取 5 分钟档"
+    },
+    "deepseek-chat": {
+      "vendor": "deepseek",
+      "date": "2026-12-28",
+      "rates": [
+        "0.28",
+        "0.42",
+        "0.028",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "deepseek-flash": {
       "vendor": "deepseek",
@@ -172,6 +477,18 @@
       ],
       "tier": "峰时基准（off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计"
     },
+    "deepseek-reasoner": {
+      "vendor": "deepseek",
+      "date": "2026-12-28",
+      "rates": [
+        "0.28",
+        "0.42",
+        "0.028",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "deepseek-v4-flash": {
       "vendor": "deepseek",
       "date": "2026-11-18",
@@ -183,6 +500,18 @@
         "1.20"
       ],
       "tier": "峰时基准（off-peak 五折；官网注明由 V4.1-Flash 按同价服务）；官网按输入、输出 token 总量计费，思考内容按输出计"
+    },
+    "deepseek-v4-flash-vision-exp": {
+      "vendor": "deepseek",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "1.2",
+        "0.006",
+        "0",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "deepseek-v4-pro": {
       "vendor": "deepseek",
@@ -208,6 +537,18 @@
       ],
       "tier": "峰时基准（即 deepseek-flash，DeepSeek-V4.1-Flash-1017；off-peak 五折）；官网按输入、输出 token 总量计费，思考内容按输出计"
     },
+    "gemini-2.5-computer-use-preview-10-2025": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gemini-2.5-flash": {
       "vendor": "google",
       "date": "2026-11-19",
@@ -219,6 +560,42 @@
         "2.50"
       ],
       "tier": "Standard Paid 文本/图像/视频档（音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.5-flash-lite 计价"
+    },
+    "gemini-2.5-flash-lite": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.4",
+        "0.01",
+        "",
+        "0.4"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-2.5-flash-lite-preview-09-2025": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.4",
+        "0.01",
+        "",
+        "0.4"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-2.5-flash-preview-09-2025": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "2.5",
+        "0.03",
+        "",
+        "2.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "gemini-2.5-pro": {
       "vendor": "google",
@@ -244,6 +621,126 @@
       ],
       "tier": "Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计"
     },
+    "gemini-3.1-flash-lite": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.25",
+        "1.5",
+        "0.025",
+        "",
+        "1.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.1-flash-lite-preview": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.25",
+        "1.5",
+        "0.025",
+        "",
+        "1.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.1-pro-preview": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "12",
+        "0.2",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.1-pro-preview-customtools": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "12",
+        "0.2",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.5-flash": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "1.5",
+        "9",
+        "0.15",
+        "",
+        "9"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.5-flash-lite": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "2.5",
+        "0.03",
+        "",
+        "2.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.6-flash": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "3.75",
+        "0.075",
+        "",
+        "3.75"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.7-flash": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "3.75",
+        "0.075",
+        "",
+        "3.75"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.8-flash": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "3.75",
+        "0.075",
+        "",
+        "3.75"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-3.8-flash-cyber": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "1.5",
+        "7.5",
+        "0.15",
+        "",
+        "7.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gemini-4-hydrogen": {
       "vendor": "google",
       "date": "2026-11-19",
@@ -267,6 +764,90 @@
         "15"
       ],
       "tier": "Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）"
+    },
+    "gemini-exp-1206": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "2.5",
+        "0.03",
+        "",
+        "2.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-flash-latest": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "3.75",
+        "0.075",
+        "",
+        "3.75"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-flash-lite-latest": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "2.5",
+        "0.03",
+        "",
+        "2.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-omni-flash-preview": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "1.5",
+        "9",
+        "",
+        "",
+        "9"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-pro-latest": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "12",
+        "0.2",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-robotics-er-1.5-preview": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "0.3",
+        "2.5",
+        "0",
+        "",
+        "2.5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gemini-robotics-er-2-preview": {
+      "vendor": "google",
+      "date": "2026-12-28",
+      "rates": [
+        "1",
+        "5",
+        "0.1",
+        "",
+        "5"
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "glm-5": {
       "vendor": "zai",
@@ -352,6 +933,642 @@
       ],
       "tier": "Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计"
     },
+    "gpt-3.5-turbo": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.5",
+        "1.5",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-3.5-turbo-0125": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.5",
+        "1.5",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-3.5-turbo-1106": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1",
+        "2",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-3.5-turbo-16k": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "3",
+        "4",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-3.5-turbo-instruct": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.5",
+        "2",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-3.5-turbo-instruct-0914": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.5",
+        "2",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "60",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4-0613": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "60",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4-1106-preview": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "30",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4-turbo": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "30",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4-turbo-2024-04-09": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "30",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1-2025-04-14": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.4",
+        "1.6",
+        "0.1",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1-mini-2025-04-14": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.4",
+        "1.6",
+        "0.1",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1-nano": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.4",
+        "0.025",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4.1-nano-2025-04-14": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.4",
+        "0.025",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "10",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-2024-05-13": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "15",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-2024-08-06": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "10",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-2024-11-20": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "10",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-mini-2024-07-18": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-mini-search-preview": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-mini-search-preview-2025-03-11": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-search-preview": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "10",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-4o-search-preview-2025-03-11": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "10",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-2025-08-07": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-chat": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-chat-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-codex": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.25",
+        "2",
+        "0.025",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-mini-2025-08-07": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.25",
+        "2",
+        "0.025",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-nano": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.05",
+        "0.4",
+        "0.005",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-nano-2025-08-07": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.05",
+        "0.4",
+        "0.005",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "15",
+        "120",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-pro-2025-10-06": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "15",
+        "120",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-search-api": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5-search-api-2025-10-14": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1-2025-11-13": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1-chat-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1-codex": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1-codex-max": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.25",
+        "10",
+        "0.125",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.1-codex-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.25",
+        "2",
+        "0.025",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2-2025-12-11": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2-chat-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2-codex": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "21",
+        "168",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.2-pro-2025-12-11": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "21",
+        "168",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.3-chat-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.75",
+        "14",
+        "0.175",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gpt-5.3-codex": {
       "vendor": "openai",
       "date": "2026-11-15",
@@ -364,6 +1581,102 @@
       ],
       "tier": "Standard；官网未单列缓存写"
     },
+    "gpt-5.4": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "15",
+        "0.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-2026-03-05": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2.5",
+        "15",
+        "0.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "4.5",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-mini-2026-03-17": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.75",
+        "4.5",
+        "0.075",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-nano": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.2",
+        "1.25",
+        "0.02",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-nano-2026-03-17": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.2",
+        "1.25",
+        "0.02",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "180",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.4-pro-2026-03-05": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "180",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gpt-5.5": {
       "vendor": "openai",
       "date": "2026-12-11",
@@ -375,6 +1688,90 @@
         ""
       ],
       "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-5.5-2026-04-23": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "30",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.5-cyber": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "12.5",
+        "75",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.5-cyber-preview": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "12.5",
+        "75",
+        "1.25",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.5-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "180",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.5-pro-2026-04-23": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "30",
+        "180",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.6": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "30",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-5.6-cyber": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "12.5",
+        "75",
+        "1.25",
+        "15.625",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "gpt-5.6-luna": {
       "vendor": "openai",
@@ -424,6 +1821,42 @@
       ],
       "tier": "Standard 短上下文档 ≤272K"
     },
+    "gpt-6-astra-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6-astra-law": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6-cyber": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "20",
+        "100",
+        "2",
+        "25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gpt-6-luna": {
       "vendor": "openai",
       "date": "2026-11-06",
@@ -435,6 +1868,30 @@
         ""
       ],
       "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6-luna-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "0.1",
+        "0.5",
+        "0.01",
+        "0.125",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6-rosalind": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "50",
+        "1",
+        "12.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "gpt-6-sol": {
       "vendor": "openai",
@@ -460,6 +1917,18 @@
       ],
       "tier": "Standard 短上下文档 ≤272K"
     },
+    "gpt-6.1-sol-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "10",
+        "0.1",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "gpt-6.1-terra": {
       "vendor": "openai",
       "date": "2026-11-06",
@@ -471,6 +1940,66 @@
         ""
       ],
       "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6.1-terra-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1",
+        "5",
+        "0.05",
+        "1.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.2-astra": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.2-astra-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.2-astra-law": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.2-cyber": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "40",
+        "200",
+        "2",
+        "50",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "gpt-6.2-sol": {
       "vendor": "openai",
@@ -484,6 +2013,102 @@
       ],
       "tier": "Standard 短上下文档 ≤272K"
     },
+    "gpt-6.2-sol-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "10",
+        "0.1",
+        "2.5",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.3-astra": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.3-astra-healthcare": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-6.3-astra-law": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "8",
+        "40",
+        "0.4",
+        "10",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-daybreak-blue-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "30",
+        "0.5",
+        "6.25",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-daybreak-red-latest": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "12.5",
+        "75",
+        "1.25",
+        "15.625",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-rosalind-discovery": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "gpt-rosalind-research": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "5",
+        "25",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
     "kimi-k3": {
       "vendor": "moonshot",
       "date": "2026-11-06",
@@ -495,6 +2120,282 @@
         ""
       ],
       "tier": "官方价；缓存写取 5 分钟档"
+    },
+    "o1": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "15",
+        "60",
+        "7.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o1-2024-12-17": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "15",
+        "60",
+        "7.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o1-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "150",
+        "600",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o1-pro-2025-03-19": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "150",
+        "600",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-2025-04-16": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-deep-research": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "40",
+        "2.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-deep-research-2025-06-26": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "10",
+        "40",
+        "2.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.1",
+        "4.4",
+        "0.55",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-mini-2025-01-31": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.1",
+        "4.4",
+        "0.55",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-pro": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "20",
+        "80",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o3-pro-2025-06-10": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "20",
+        "80",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o4-mini": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.1",
+        "4.4",
+        "0.275",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o4-mini-2025-04-16": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "1.1",
+        "4.4",
+        "0.275",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o4-mini-deep-research": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "o4-mini-deep-research-2025-06-26": {
+      "vendor": "openai",
+      "date": "2026-12-28",
+      "rates": [
+        "2",
+        "8",
+        "0.5",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-235b-a22b-2507-v1:0": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.22",
+        "0.88",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-32b-v1:0": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-coder-30b-a3b-v1:0": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.15",
+        "0.6",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-coder-480b-a35b-v1:0": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.45",
+        "1.8",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-coder-next": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.5",
+        "1.2",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-next-80b-a3b": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.14",
+        "1.2",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
+    },
+    "qwen.qwen3-vl-235b-a22b": {
+      "vendor": "alibaba",
+      "date": "2026-12-28",
+      "rates": [
+        "0.53",
+        "2.66",
+        "",
+        "",
+        ""
+      ],
+      "tier": "Catalog rate (LiteLLM)"
     },
     "step-5": {
       "vendor": "stepfun",
