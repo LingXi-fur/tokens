@@ -1436,7 +1436,26 @@ class ServiceInstallChecklistTests(unittest.TestCase):
         with mock.patch.object(service, "run_service_command", side_effect=AssertionError("subprocess")):
             service.diagnose_service_environment(platform="darwin", home="/nonexistent-tokens-home")
             service.render_service_install_checklist_markdown("linux")
-        self.assertNotIn("subprocess", service.__dict__)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from tokens_cli import service; "
+                    "service.diagnose_service_environment(platform='darwin', home='/nonexistent-tokens-home'); "
+                    "service.render_service_install_checklist_markdown('linux'); "
+                    "assert 'subprocess' not in service.__dict__, 'subprocess in service.__dict__'; "
+                    "assert 'subprocess' not in sys.modules, 'subprocess in sys.modules'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 class AlertsWebhookTests(unittest.TestCase):
