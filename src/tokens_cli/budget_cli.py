@@ -216,7 +216,18 @@ _BUDGET_TEXT = {
         "reason_daily_warn": "Daily spend reached warning threshold",
         "reason_tool_over": "{label} monthly spend reached or exceeded limit",
         "reason_tool_warn": "{label} monthly spend reached warning threshold",
+        "reason_forecast_over": "Projected month-end spend reached or exceeded monthly limit",
+        "reason_forecast_warn": "Projected month-end spend reached warning threshold",
         "reason_unconfigured": "No budget limits configured",
+        "check_wf_method_weekday_weekend": "weekday/weekend",
+        "check_wf_method_linear_fallback": "linear fallback",
+        "check_wf_budget_part": " ({pct}% of {limit})",
+        "check_wf_split_part": "{sep} weekday {wd_avg}/day, weekend {we_avg}/day",
+        "check_wf_split_wd_only": "{sep} weekday {wd_avg}/day",
+        "check_wf_split_we_only": "{sep} weekend {we_avg}/day",
+        "check_wf_line": "  Forecast gate ({method}): {projected}{budget_part}{split_part}",
+        "gh_wf_line": "- Forecast gate ({method}): {projected}{budget_part}{split_part}",
+        "check_md_wf_line": "- Forecast gate ({method}): {projected}{budget_part}{split_part}",
         "gh_title": "### tokens budget check — {verdict}{demo_tag}",
         "gh_headers": "| Scope | Spent | Limit | Utilization | Status |",
         "gh_sep": "| --- | ---: | ---: | ---: | --- |",
@@ -382,7 +393,18 @@ _BUDGET_TEXT = {
         "reason_daily_warn": "今日花费已达到提醒阈值",
         "reason_tool_over": "{label} 本月花费已达到或超过工具上限",
         "reason_tool_warn": "{label} 本月花费已达到工具提醒阈值",
+        "reason_forecast_over": "预计月末花费将达到或超过月度上限",
+        "reason_forecast_warn": "预计月末花费将达到提醒阈值",
         "reason_unconfigured": "尚未配置预算上限",
+        "check_wf_method_weekday_weekend": "工作日/周末",
+        "check_wf_method_linear_fallback": "线性回退",
+        "check_wf_budget_part": "（占 {limit} 的 {pct}%）",
+        "check_wf_split_part": "{sep} 工作日 {wd_avg}/天，周末 {we_avg}/天",
+        "check_wf_split_wd_only": "{sep} 工作日 {wd_avg}/天",
+        "check_wf_split_we_only": "{sep} 周末 {we_avg}/天",
+        "check_wf_line": "  预测门禁（{method}）：{projected}{budget_part}{split_part}",
+        "gh_wf_line": "- 预测门禁（{method}）：{projected}{budget_part}{split_part}",
+        "check_md_wf_line": "- 预测门禁（{method}）：{projected}{budget_part}{split_part}",
         "gh_title": "### tokens budget check — {verdict}{demo_tag}",
         "gh_headers": "| 范围 | 花费 | 上限 | 占比 | 状态 |",
         "gh_sep": "| --- | ---: | ---: | ---: | --- |",
@@ -460,6 +482,7 @@ _BUDGET_HELP = {
         "history": "show multi-month budget history ledger and streak summary (ASCII integer 1..12, default: 6)",
         "suggest": "recommend daily, monthly, and per-tool budgets from recent spend (read-only)",
         "forecast": "project month-end spend with weekday/weekend split (read-only)",
+        "forecast_check": "evaluate weekday/weekend month-end forecast as part of the spend gate (read-only)",
         "buffer": "safety margin percentage for --suggest (ASCII integer 0..100, default: 20)",
         "demo": "use deterministic synthetic demo data without reading local logs or config",
         "json": "print machine-readable JSON",
@@ -533,6 +556,7 @@ _BUDGET_HELP = {
         "history": "显示多月预算达标历史账本与守约连胜统计（1..12 ASCII 整数，默认 6）",
         "suggest": "基于近期花费只读推荐每日、月度及按工具预算上限",
         "forecast": "按工作日/周末差异化预测月末花费（只读）",
+        "forecast_check": "将工作日/周末月末花费预测纳入预算门禁判定（只读）",
         "buffer": "配合 --suggest 使用的安全余量百分比（0..100 ASCII 整数，默认：20）",
         "demo": "使用确定性示例数据，不读取本地日志或预算配置",
         "json": "输出机器可读 JSON",
@@ -3112,6 +3136,51 @@ def build_demo_status(*, today, tz_name=None, budget_cfg=None, sources_filter=No
     return report
 
 
+def _forecast_nonneg_decimal(value):
+    """Return a finite non-negative Decimal for forecast gate checks, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value < _ZERO:
+            return None
+        return _ZERO if value == _ZERO else value
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num < 0.0:
+            return None
+        return _ZERO if num == 0.0 else Decimal(str(value))
+    return None
+
+
+def _sanitize_forecast_copy(raw_wf):
+    """Return a shallow copy of weekday_forecast with non-finite floats -> None and -0.0 -> 0.0."""
+    if not isinstance(raw_wf, dict):
+        return None
+    cleaned = {}
+    for key, val in raw_wf.items():
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                cleaned[key] = None
+            elif val == 0.0:
+                cleaned[key] = 0.0
+            else:
+                cleaned[key] = val
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def _forecast_projected_pct_decimal(wf, proj_dec, limit_dec):
+    """Read projected_pct/projected_percent from wf or compute Decimal ratio."""
+    raw_pct = wf.get("projected_pct")
+    if raw_pct is None:
+        raw_pct = wf.get("projected_percent")
+    pct_dec = _forecast_nonneg_decimal(raw_pct)
+    if pct_dec is None and limit_dec is not None and limit_dec > _ZERO:
+        pct_dec = (proj_dec / limit_dec) * Decimal(100)
+    return pct_dec
+
+
 def compute_check(
     status_report,
     *,
@@ -3119,6 +3188,7 @@ def compute_check(
     allow_unconfigured=False,
     demo=False,
     ephemeral_overrides=None,
+    forecast_gate=False,
 ):
     """Evaluate a privacy-safe spend gate verdict from a status dict.
 
@@ -3126,6 +3196,10 @@ def compute_check(
     - ``over`` triggers inclusively when ``spent >= limit`` for monthly or daily.
     - ``warn`` triggers inclusively when ``percent >= warn_percent`` (consistent
       with ``compute_status``) and the corresponding scope is not already ``over``.
+    - When ``forecast_gate=True`` and ``monthly_usd`` is configured, a valid
+      ``weekday_forecast.projected_month_usd`` escalates to ``forecast_over``
+      (``EXIT_OVER``) when ``>= monthly_usd`` or ``forecast_warn`` when projected
+      utilization ``>= warn_percent`` (skipped when ``monthly_over`` already fired).
     """
     configured = bool(status_report.get("configured"))
     monthly_usd = status_report.get("monthly_usd")
@@ -3138,6 +3212,7 @@ def compute_check(
     today_spent_usd = status_report.get("today_spent_usd", 0.0)
     month_percent = status_report.get("month_percent")
     daily_percent = status_report.get("daily_percent")
+    wf_copy = _sanitize_forecast_copy(status_report.get("weekday_forecast")) if forecast_gate else None
 
     reasons = []
     if not configured:
@@ -3185,17 +3260,33 @@ def compute_check(
                 reasons.append(f"tool_warn:{src}")
                 tool_warn_any = True
 
-        if monthly_over or daily_over or tool_over_any:
+        forecast_over = False
+        forecast_warn = False
+        if forecast_gate and not monthly_over and wf_copy is not None:
+            monthly_dec = _forecast_nonneg_decimal(monthly_usd)
+            proj_dec = _forecast_nonneg_decimal(wf_copy.get("projected_month_usd"))
+            if monthly_dec is not None and monthly_dec > _ZERO and proj_dec is not None:
+                if proj_dec >= monthly_dec:
+                    forecast_over = True
+                    reasons.append("forecast_over")
+                else:
+                    warn_dec = _forecast_nonneg_decimal(warn_percent)
+                    pct_dec = _forecast_projected_pct_decimal(wf_copy, proj_dec, monthly_dec)
+                    if warn_dec is not None and pct_dec is not None and pct_dec >= warn_dec:
+                        forecast_warn = True
+                        reasons.append("forecast_warn")
+
+        if monthly_over or daily_over or tool_over_any or forecast_over:
             status = "over"
             exit_code = EXIT_OVER
-        elif monthly_warn or daily_warn or tool_warn_any:
+        elif monthly_warn or daily_warn or tool_warn_any or forecast_warn:
             status = "warn"
             exit_code = EXIT_WARN if fail_on == "warn" else EXIT_OK
         else:
             status = "ok"
             exit_code = EXIT_OK
 
-    return {
+    result = {
         "schema": BUDGET_SCHEMA,
         "action": "check",
         "status": status,
@@ -3239,6 +3330,10 @@ def compute_check(
         "demo": bool(demo),
         "ephemeral_overrides": dict(ephemeral_overrides or {}),
     }
+    if forecast_gate:
+        result["forecast_gate"] = True
+        result["weekday_forecast"] = wf_copy
+    return result
 
 
 def _scope_badge(reasons, limit, over_code, warn_code):
@@ -3251,19 +3346,96 @@ def _scope_badge(reasons, limit, over_code, warn_code):
     return "OK"
 
 
+def _format_check_forecast_gate_line(result, *, lang="en", sep=";", markdown=False, template_key="check_wf_line"):
+    """Render one restrained summary line for ``budget check --forecast``."""
+    if not result.get("forecast_gate"):
+        return None
+    wf = result.get("weekday_forecast")
+    if not isinstance(wf, dict):
+        return None
+    proj_dec = _forecast_nonneg_decimal(wf.get("projected_month_usd"))
+    if proj_dec is None:
+        return None
+    method_key = (
+        "check_wf_method_weekday_weekend"
+        if wf.get("method") == "weekday_weekend"
+        else "check_wf_method_linear_fallback"
+    )
+    fmt_cell = _md_cell if markdown else (lambda s: s)
+    projected_str = fmt_cell(_format_usd(float(proj_dec)))
+
+    raw_limit = wf.get("monthly_usd")
+    if raw_limit is None and isinstance(result.get("limits"), dict):
+        raw_limit = result["limits"].get("monthly_usd")
+    limit_dec = _forecast_nonneg_decimal(raw_limit)
+    budget_part = ""
+    if limit_dec is not None and limit_dec > _ZERO:
+        pct_dec = _forecast_projected_pct_decimal(wf, proj_dec, limit_dec)
+        if pct_dec is not None:
+            budget_part = _text(
+                lang,
+                "check_wf_budget_part",
+                pct=fmt_cell(f"{float(pct_dec):.1f}"),
+                limit=fmt_cell(_format_usd(float(limit_dec), trim_whole=True)),
+            )
+
+    wd_dec = _forecast_nonneg_decimal(wf.get("weekday_avg_usd"))
+    we_dec = _forecast_nonneg_decimal(wf.get("weekend_avg_usd"))
+    sep_token = f" {sep}" if sep in ("·", "|") else sep
+    if wd_dec is not None and we_dec is not None:
+        split_part = _text(
+            lang,
+            "check_wf_split_part",
+            sep=sep_token,
+            wd_avg=fmt_cell(_format_usd(float(wd_dec))),
+            we_avg=fmt_cell(_format_usd(float(we_dec))),
+        )
+    elif wd_dec is not None:
+        split_part = _text(
+            lang,
+            "check_wf_split_wd_only",
+            sep=sep_token,
+            wd_avg=fmt_cell(_format_usd(float(wd_dec))),
+        )
+    elif we_dec is not None:
+        split_part = _text(
+            lang,
+            "check_wf_split_we_only",
+            sep=sep_token,
+            we_avg=fmt_cell(_format_usd(float(we_dec))),
+        )
+    else:
+        split_part = ""
+
+    return _text(
+        lang,
+        template_key,
+        method=_text(lang, method_key),
+        projected=projected_str,
+        budget_part=budget_part,
+        split_part=split_part,
+    )
+
+
 def format_check_term(result, lang="en", stream=None):
     """Format a ``budget check`` verdict for terminal output (never leaks paths)."""
     status = result["status"]
     verdict = _text(lang, f"check_verdict_{status}")
     demo_tag = _text(lang, "check_demo_tag") if result.get("demo") else ""
+    sep = _stream_separator(stream)
     if status == "unconfigured":
-        return "\n".join([
+        lines = [
             _text(lang, "check_unconfigured_heading", verdict=verdict, demo_tag=demo_tag),
             _text(lang, "check_unconfigured_hint"),
-            _text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
-        ])
+        ]
+        wf_line = _format_check_forecast_gate_line(
+            result, lang=lang, sep=sep, markdown=False, template_key="check_wf_line"
+        )
+        if wf_line is not None:
+            lines.append(wf_line)
+        lines.append(_text(lang, "check_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]))
+        return "\n".join(lines)
 
-    sep = _stream_separator(stream)
     limits = result["limits"]
     spend = result["spend"]
     lines = [
@@ -3322,6 +3494,11 @@ def format_check_term(result, lang="en", stream=None):
     )
     lines.append(pace_line)
     lines.extend(_format_forecast_lines(result.get("forecast"), lang=lang, sep=sep))
+    wf_line = _format_check_forecast_gate_line(
+        result, lang=lang, sep=sep, markdown=False, template_key="check_wf_line"
+    )
+    if wf_line is not None:
+        lines.append(wf_line)
     sources_items = _format_sources_items(result.get("by_source"), sep=sep)
     if sources_items:
         lines.append(_text(lang, "sources_line", items=sources_items))
@@ -3343,13 +3520,19 @@ def format_check_github_summary(result, lang="en"):
     demo_tag = _text(lang, "check_demo_tag") if result.get("demo") else ""
     title = _text(lang, "gh_title", verdict=verdict, demo_tag=demo_tag)
     if status == "unconfigured":
-        return "\n".join([
+        lines = [
             title,
             "",
             _text(lang, "gh_unconfigured"),
             "",
-            _text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]),
-        ])
+        ]
+        wf_line = _format_check_forecast_gate_line(
+            result, lang=lang, sep=";", markdown=True, template_key="gh_wf_line"
+        )
+        if wf_line is not None:
+            lines.append(wf_line)
+        lines.append(_text(lang, "gh_policy", fail_on=result["fail_on"], exit_code=result["exit_code"]))
+        return "\n".join(lines)
 
     limits = result["limits"]
     spend = result["spend"]
@@ -3421,6 +3604,11 @@ def format_check_github_summary(result, lang="en"):
         ),
     ])
     lines.extend(_format_forecast_lines(result.get("forecast"), lang=lang, markdown=True))
+    wf_line = _format_check_forecast_gate_line(
+        result, lang=lang, sep=";", markdown=True, template_key="gh_wf_line"
+    )
+    if wf_line is not None:
+        lines.append(wf_line)
     sources_items = _format_sources_items(result.get("by_source"), markdown=True)
     if sources_items:
         lines.append(_text(lang, "gh_sources", items=sources_items))
@@ -3461,13 +3649,19 @@ def format_check_markdown(result, lang="en"):
     raw_exit = result.get("exit_code")
     exit_code = raw_exit if not isinstance(raw_exit, bool) and isinstance(raw_exit, int) else 0
     if status == "unconfigured":
-        return "\n".join([
+        lines = [
             title,
             "",
             _text(lang, "check_md_unconfigured"),
             "",
-            _text(lang, "check_md_policy", fail_on=fail_on, exit_code=exit_code),
-        ])
+        ]
+        wf_line = _format_check_forecast_gate_line(
+            result, lang=lang, sep=";", markdown=True, template_key="check_md_wf_line"
+        )
+        if wf_line is not None:
+            lines.append(wf_line)
+        lines.append(_text(lang, "check_md_policy", fail_on=fail_on, exit_code=exit_code))
+        return "\n".join(lines)
 
     dash = "-" if lang != "zh" else "—"
     limits = result.get("limits") if isinstance(result.get("limits"), dict) else {}
@@ -3610,6 +3804,11 @@ def format_check_markdown(result, lang="en"):
     forecast_lines = _format_forecast_lines(result.get("forecast"), lang=lang, sep="|", markdown=True)
     for fc_line in forecast_lines:
         lines.append(fc_line.replace(" | ", "; "))
+    wf_line = _format_check_forecast_gate_line(
+        result, lang=lang, sep=";", markdown=True, template_key="check_md_wf_line"
+    )
+    if wf_line is not None:
+        lines.append(wf_line)
     source_parts = []
     for row in (result.get("by_source") or ()):
         if not isinstance(row, dict):
@@ -3911,6 +4110,8 @@ def build_parser(lang="en"):
     p_check.add_argument("--json", action="store_true", help=text("json"))
     p_check.add_argument("--allow-unconfigured", action="store_true",
                          help=text("allow_unconfigured"))
+    p_check.add_argument("--forecast", action="store_true",
+                         help=text("forecast_check"))
     p_check.add_argument("--demo", action="store_true", help=text("demo"))
     p_check.add_argument("--source", action="append",
                          choices=sorted(source_registry.NAMES) + ["auto"],
@@ -4172,6 +4373,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 parser.fail("invalid_value", flag="--timezone", value=repr(args.timezone),
                             expected=cli_message(resolved_lang, "expected_timezone"))
         tool_overrides = _parse_tool_limit_specs(args.tool, resolved_lang, parser)
+        include_forecast = bool(args.forecast)
         today = datetime.now(config.TZ).date()
         tz_name = config.timezone_name()
         if args.demo:
@@ -4193,6 +4395,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                 tz_name=tz_name,
                 budget_cfg=effective_cfg,
                 sources_filter=demo_sources_filter,
+                include_forecast=include_forecast,
             )
         else:
             saved_cfg = load_budget()
@@ -4262,6 +4465,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
                     tz_name=tz_name,
                     budget_cfg=effective_cfg,
                     sources_filter=None if _auto else selected_sources,
+                    include_forecast=include_forecast,
                 )
 
         result = compute_check(
@@ -4270,6 +4474,7 @@ def run_cli(argv, *, stream=None, err_stream=None):
             allow_unconfigured=args.allow_unconfigured,
             demo=args.demo,
             ephemeral_overrides=overrides,
+            forecast_gate=include_forecast,
         )
         if output_format == "json":
             out.write(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
