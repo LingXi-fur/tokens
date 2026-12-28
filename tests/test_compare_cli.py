@@ -3658,5 +3658,382 @@ class CompareCacheWhatIfTests(unittest.TestCase):
                 self.assertEqual(row["verdict"], "unpriced")
 
 
+class CompareCacheSweepTests(unittest.TestCase):
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def _has_neg_zero(self, obj):
+        import math
+
+        if isinstance(obj, float):
+            return obj == 0.0 and math.copysign(1.0, obj) < 0
+        if isinstance(obj, dict):
+            return any(self._has_neg_zero(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(self._has_neg_zero(v) for v in obj)
+        return False
+
+    def test_exact_decimal_conservation_and_monotonicity(self):
+        # Model rates: [input, output, cache_read, cache_write, reasoning] per 1M
+        rates = {
+            "m-cheap-cache": [Decimal("3.00"), Decimal("15.00"), Decimal("0.30"), Decimal("3.75"), Decimal("15.00")],
+            "m-same-cache": [Decimal("2.00"), Decimal("8.00"), Decimal("2.00"), Decimal("0.00"), Decimal("8.00")],
+        }
+        parts = [600_000, 100_000, 400_000, 50_000, 20_000]
+        parts_snapshot = list(parts)
+        models = ["m-cheap-cache", "m-same-cache"]
+        models_snapshot = list(models)
+        res = compare_cli.compute_cache_sweep(
+            parts, models, rates, rates, {}, {},
+        )
+        # No input mutation
+        self.assertEqual(parts, parts_snapshot)
+        self.assertEqual(models, models_snapshot)
+        self.assertEqual(res["points_pct"], [0, 25, 50, 75, 90])
+        self.assertEqual(res["cacheable_tokens"], 1_000_000)
+        self.assertEqual(res["actual_cache_hit_pct"], 40.0)
+        self.assertTrue(res["complete"])
+        self.assertFalse(res["partial"])
+
+        cheap = res["models"][0]
+        self.assertTrue(cheap["complete"])
+        self.assertEqual(cheap["unpriced_points"], [])
+        costs = [p["cost_usd"] for p in cheap["points"]]
+        # Fixed non-cacheable cost:
+        # output: 0.1 * 15 = 1.50; cw: 0.05 * 3.75 = 0.1875; rs: 0.02 * 15 = 0.30 => 1.9875
+        # cacheable = 1M:
+        #   0%:  3.00 + 1.9875 = 4.9875
+        #   25%: 2.25 + 0.075 + 1.9875 = 4.3125
+        #   50%: 1.50 + 0.15 + 1.9875 = 3.6375
+        #   75%: 0.75 + 0.225 + 1.9875 = 2.9625
+        #   90%: 0.30 + 0.27 + 1.9875 = 2.5575
+        # actual (40%): 1.80 + 0.12 + 1.9875 = 3.9075
+        self.assertEqual(cheap["actual_cost_usd"], 3.9075)
+        self.assertEqual(costs, [4.9875, 4.3125, 3.6375, 2.9625, 2.5575])
+        self.assertTrue(all(costs[i] >= costs[i + 1] for i in range(len(costs) - 1)))
+        self.assertEqual(cheap["max_savings_usd"], round(4.9875 - 2.5575, 6))
+        self.assertEqual(cheap["max_savings_pct"], round((4.9875 - 2.5575) / 4.9875 * 100, 2))
+        for pt in cheap["points"]:
+            self.assertEqual(pt["delta_vs_actual_usd"], round(pt["cost_usd"] - 3.9075, 6))
+
+        same = res["models"][1]
+        self.assertEqual([p["cost_usd"] for p in same["points"]], [same["actual_cost_usd"]] * 5)
+        self.assertEqual(same["max_savings_usd"], 0.0)
+        self.assertEqual(same["max_savings_pct"], 0.0)
+
+        # Totals check (exact sum of both complete rows)
+        totals = res["totals"]
+        self.assertTrue(totals["complete"])
+        self.assertFalse(totals["partial"])
+        self.assertEqual(totals["row_count"], 2)
+        self.assertEqual(totals["actual_cost_usd"], round(cheap["actual_cost_usd"] + same["actual_cost_usd"], 6))
+        self.assertEqual(totals["max_savings_usd"], cheap["max_savings_usd"])
+
+    def test_custom_points_dedupe_sort_and_invalid_values(self):
+        rates = {"m": [Decimal("2"), Decimal("4"), Decimal("0.2"), Decimal("0"), Decimal("0")]}
+        res = compare_cli.compute_cache_sweep(
+            [1_000_000, 0, 0, 0, 0], ["m"], rates, rates, {}, {},
+            points=[100, Decimal("0"), 50.0, 0, 50, Decimal("12.5")],
+        )
+        self.assertEqual(res["points_pct"], [0, 12.5, 50, 100])
+        self.assertEqual(res["models"][0]["max_savings_usd"], 1.8)
+        self.assertEqual(res["models"][0]["max_savings_pct"], 90.0)
+
+        bad_points_list = [
+            [],
+            "50",
+            b"50",
+            {"pct": 50},
+            [True],
+            [False],
+            [-1],
+            [100.01],
+            [float("nan")],
+            [float("inf")],
+            [float("-inf")],
+            [Decimal("NaN")],
+            [Decimal("Infinity")],
+            ["50"],
+            [None],
+        ]
+        for bad in bad_points_list:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    compare_cli.compute_cache_sweep([100, 0, 0, 0, 0], ["m"], rates, rates, {}, {}, points=bad)
+
+        for bad_parts in ([1, 2, 3], [True, 0, 0, 0, 0], [-1, 0, 0, 0, 0], "12345"):
+            with self.subTest(bad_parts=bad_parts):
+                with self.assertRaises(ValueError):
+                    compare_cli.compute_cache_sweep(bad_parts, ["m"], rates, rates, {}, {})
+
+    def test_honest_pricing_missing_cache_read_input_and_unknown_model(self):
+        rates = {
+            "no-cr": [Decimal("2.0"), Decimal("8.0"), None, Decimal("0"), Decimal("0")],
+            "no-in": [None, Decimal("8.0"), Decimal("0.2"), Decimal("0"), Decimal("0")],
+        }
+        parts = [500_000, 100_000, 500_000, 0, 0]
+        res = compare_cli.compute_cache_sweep(
+            parts, ["no-cr", "no-in", "ghost-model"], rates, rates, {}, {},
+            points=[0, 25, 50, 75, 90, 100],
+        )
+        self.assertFalse(res["complete"])
+        self.assertTrue(res["partial"])
+        self.assertFalse(res["totals"]["complete"])
+        self.assertTrue(res["totals"]["partial"])
+        self.assertIsNone(res["totals"]["actual_cost_usd"])
+        self.assertIsNone(res["totals"]["max_savings_usd"])
+        self.assertIsNone(res["totals"]["max_savings_pct"])
+
+        no_cr, no_in, ghost = res["models"]
+        # no-cr: actual has cache_read > 0 => None; 0% has sim_cr=0 => priced! Others => None.
+        self.assertFalse(no_cr["complete"])
+        self.assertIsNone(no_cr["actual_cost_usd"])
+        self.assertEqual(no_cr["unpriced_points"], [25, 50, 75, 90, 100])
+        self.assertEqual(no_cr["points"][0]["cost_usd"], 2.8)
+        self.assertTrue(no_cr["points"][0]["complete"])
+        for pt in no_cr["points"][1:]:
+            self.assertIsNone(pt["cost_usd"])
+            self.assertFalse(pt["complete"])
+            self.assertEqual(pt["missing_parts"], ["cache_read"])
+        self.assertIsNone(no_cr["max_savings_usd"])
+        self.assertIsNone(no_cr["max_savings_pct"])
+
+        # no-in: 100% has sim_input=0 => priced! 0..90% have sim_input > 0 => None.
+        self.assertFalse(no_in["complete"])
+        self.assertIsNone(no_in["actual_cost_usd"])
+        self.assertEqual(no_in["unpriced_points"], [0, 25, 50, 75, 90])
+        self.assertTrue(no_in["points"][-1]["complete"])
+        self.assertEqual(no_in["points"][-1]["cost_usd"], 1.0)
+        self.assertIsNone(no_in["max_savings_usd"])
+
+        # ghost: unknown model
+        self.assertFalse(ghost["known"])
+        self.assertFalse(ghost["complete"])
+        self.assertIsNone(ghost["actual_cost_usd"])
+        self.assertEqual(ghost["unpriced_points"], [0, 25, 50, 75, 90, 100])
+        self.assertIsNone(ghost["max_savings_usd"])
+
+        # No cacheable tokens: missing cache_read/input rates do NOT fail pricing.
+        res_nocache = compare_cli.compute_cache_sweep(
+            [0, 500_000, 0, 0, 0], ["no-cr", "no-in"], rates, rates, {}, {},
+        )
+        self.assertTrue(res_nocache["complete"])
+        self.assertIsNone(res_nocache["actual_cache_hit_pct"])
+        for row in res_nocache["models"]:
+            self.assertIsNone(row["actual_cache_hit_pct"])
+            self.assertEqual(row["actual_cost_usd"], 4.0)
+            self.assertEqual([p["cost_usd"] for p in row["points"]], [4.0] * 5)
+            self.assertEqual(row["max_savings_usd"], 0.0)
+            self.assertEqual(row["max_savings_pct"], 0.0)
+
+    def test_cli_demo_all_six_formats_bilingual_cp1252_and_json_contract(self):
+        for fmt in ("table", "term", "json", "markdown", "md", "csv"):
+            for lang in ("en", "zh"):
+                with self.subTest(fmt=fmt, lang=lang):
+                    rc, out, err = _run_cli(
+                        ["--cache-sweep", "--demo", "--format", fmt, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 0, msg=err)
+                    self.assertEqual(err, "")
+                    self.assertTrue(out.strip())
+                    if lang == "en":
+                        out.encode("cp1252")
+                        self.assertNotIn("\u2013", out)
+                        self.assertNotIn("\u2192", out)
+                    if fmt == "json":
+                        payload = json.loads(out)
+                        json.dumps(payload, allow_nan=False)
+                        self.assertFalse(self._has_neg_zero(payload))
+                        self.assertEqual(payload["mode"], "cache_sweep")
+                        self.assertEqual(payload["points_pct"], [0, 25, 50, 75, 90])
+                        self.assertIn("cache_sweep", payload)
+                        self.assertEqual(payload["cache_sweep"]["points_pct"], [0, 25, 50, 75, 90])
+                        self.assertIn("totals", payload)
+                        self.assertEqual(len(payload["models"]), len(payload["cache_sweep"]["models"]))
+                    elif fmt in ("table", "term"):
+                        for col in ("0%", "25%", "50%", "75%", "90%"):
+                            self.assertIn(col, out)
+                        self.assertIn("0%->90%", out)
+                    elif fmt in ("markdown", "md"):
+                        table_lines = [ln for ln in out.splitlines() if ln.startswith("|")]
+                        self.assertGreaterEqual(len(table_lines), 4)
+                        col_counts = {ln.count("|") for ln in table_lines}
+                        self.assertEqual(len(col_counts), 1)
+                    elif fmt == "csv":
+                        rows = list(csv.reader(io.StringIO(out)))
+                        self.assertGreaterEqual(len(rows), 2)
+                        self.assertIn("cost_0pct_usd", rows[0])
+                        self.assertIn("cost_90pct_usd", rows[0])
+                        self.assertIn("max_savings_usd", rows[0])
+
+        # --json shortcut and backward compatibility without --cache-sweep
+        rc, out, _ = _run_cli(["--cache-sweep", "--demo", "--json"], today=self.today)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["mode"], "cache_sweep")
+
+        rc_base, out_base, _ = _run_cli(["--demo", "--json"], today=self.today)
+        self.assertEqual(rc_base, 0)
+        base_payload = json.loads(out_base)
+        self.assertNotIn("mode", base_payload)
+        self.assertNotIn("cache_sweep", base_payload)
+        self.assertNotIn("points_pct", base_payload)
+        self.assertNotIn("totals", base_payload)
+
+    def test_markdown_and_csv_sanitization_and_na_display(self):
+        evil_model = "=SUM(A1)|\\`bad\x1b[31mRED\x1b[0m\nline2"
+        rates = {evil_model: [Decimal("1.0"), Decimal("2.0"), None, Decimal("0"), Decimal("0")]}
+        with mock.patch("tokens_cli.outcomes._reference_rates", return_value=rates), \
+                mock.patch("tokens_cli.outcomes._builtin_reference_rates", return_value=rates), \
+                mock.patch("tokens_cli.pricing_catalog.builtin_reference_entries", return_value={}), \
+                mock.patch("tokens_cli.pricing_catalog.load_catalog", return_value={}), \
+                mock.patch("tokens_cli.pricing_overrides.to_decimal_rates", return_value={}):
+            recs = [_make_record(ts=f"{self.today.isoformat()}T12:00:00Z", model="m", inp=500_000, out=100_000, cache_read=500_000)]
+            rep = compare_cli.build_compare(
+                recs, models=[evil_model], cache_sweep=True, today=self.today, tz_name="UTC",
+            )
+            md_en = compare_cli.format_markdown(rep, lang="en")
+            md_zh = compare_cli.format_markdown(rep, lang="zh")
+            self.assertNotIn("\x1b", md_en)
+            self.assertNotIn("\x1b", md_zh)
+            self.assertIn("n/a", md_en)
+            self.assertIn("无定价", md_zh)
+            self.assertNotIn("$0.00", md_en.split("\n\n")[1])
+            md_en.encode("cp1252")
+            table_lines = [ln for ln in md_en.splitlines() if ln.startswith("|")]
+            # Escaped pipes must keep unescaped pipe count constant.
+            unesc_counts = {len(re.findall(r"(?<!\\)\|", ln)) for ln in table_lines}
+            self.assertEqual(len(unesc_counts), 1)
+            self.assertNotIn("/secret/project", md_en)
+
+            term_en = compare_cli.format_terminal(rep, lang="en")
+            self.assertNotIn("\x1b", term_en)
+            self.assertIn("Total (partial)", term_en)
+            self.assertIn("n/a", term_en)
+            term_en.encode("cp1252")
+
+            csv_out = compare_cli.format_csv(rep)
+            rows = list(csv.reader(io.StringIO(csv_out)))
+            self.assertEqual(len(rows), 2)
+            # Formula injection prefix guard
+            self.assertTrue(rows[1][0].startswith("'="))
+            # Unpriced 25%..90% cells must be empty strings, never "0"
+            idx_25 = rows[0].index("cost_25pct_usd")
+            idx_90 = rows[0].index("cost_90pct_usd")
+            idx_sav = rows[0].index("max_savings_usd")
+            self.assertEqual(rows[1][idx_25], "")
+            self.assertEqual(rows[1][idx_90], "")
+            self.assertEqual(rows[1][idx_sav], "")
+
+    def test_conflict_flags_exit_2_bilingual(self):
+        conflicts = [
+            ["--cache-sweep", "--cache-hit", "80"],
+            ["--cache-sweep", "--route", "claude-haiku-5.5"],
+            ["--cache-sweep", "--optimize"],
+            ["--cache-sweep", "--plan-roi"],
+            ["--cache-sweep", "--by", "tool"],
+            ["--cache-sweep", "--same-vendor"],
+            ["--cache-sweep", "--ratio", "0.5"],
+            ["--cache-sweep", "--plan", "Custom=20"],
+            ["--cache-sweep", "--seats", "2"],
+            ["--cache-sweep", "--under-usd", "5"],
+        ]
+        for args in conflicts:
+            for lang in ("en", "zh"):
+                with self.subTest(args=args, lang=lang):
+                    rc, out, err = _run_cli(args + ["--lang", lang], today=self.today)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("--cache-sweep", err)
+                    if lang == "en":
+                        self.assertIn("cannot be combined", err)
+                        err.encode("cp1252")
+                    else:
+                        self.assertIn("不能与", err)
+
+    def test_hermetic_live_path_and_sort_top_filters(self):
+        mock_recs = [
+            _make_record(
+                ts=f"{self.today.isoformat()}T10:00:00Z",
+                source="claude",
+                model="claude-opus-5.5",
+                inp=400_000,
+                out=100_000,
+                cache_read=600_000,
+            ),
+        ]
+        with mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], [], [], False)) as m_res, \
+                mock.patch("tokens_cli.readers.read_all", return_value=mock_recs) as m_read:
+            rc, out, err = _run_cli(
+                [
+                    "--cache-sweep",
+                    "--period", "month",
+                    "--models", "claude-opus-5.5,claude-haiku-5.5,gpt-6-luna",
+                    "--sort", "delta",
+                    "--top", "2",
+                    "--source", "claude",
+                    "--timezone", "UTC",
+                    "--no-cache",
+                    "--json",
+                ],
+                today=self.today,
+            )
+            self.assertEqual(rc, 0, msg=err)
+            m_res.assert_called_once()
+            m_read.assert_called_once_with(sources=["claude"], use_cache=False)
+            payload = json.loads(out)
+            self.assertEqual(payload["mode"], "cache_sweep")
+            self.assertEqual(payload["sort"], "delta")
+            self.assertEqual(payload["top"], 2)
+            self.assertEqual(len(payload["models"]), 2)
+            self.assertEqual(payload["totals"]["row_count"], 2)
+            # Sorted by max_savings_usd descending
+            s0 = payload["models"][0]["max_savings_usd"]
+            s1 = payload["models"][1]["max_savings_usd"]
+            if s0 is not None and s1 is not None:
+                self.assertGreaterEqual(s0, s1)
+            self.assertNotIn("/secret/project", out)
+            self.assertNotIn("CANARY_SECRET_PROMPT", out)
+
+        # Also confirm --help lists --cache-sweep in EN and ZH without heavy imports
+        for lang in ("en", "zh"):
+            rc, out, err = _run_cli(["--help", "--lang", lang], today=self.today)
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("--cache-sweep", out)
+
+    def test_r161_strip_ansi_c1_bidi_newline_and_neg_zero_savings(self):
+        # 7-bit unterminated OSC/DCS/APC/PM/SOS, 3-byte charset, 8-bit C1, bidi/Cf, whitespace
+        vectors = [
+            ("ok \x1b]0;EVIL_OSC", "ok "),
+            ("ok \x1bPEVIL_DCS\x1b\\end", "ok end"),
+            ("ok \x1bPEVIL_DCS_UNTERM", "ok "),
+            ("ok \x1b_EVIL_APC\x1b\\end", "ok end"),
+            ("ok \x1b^EVIL_PM_UNTERM", "ok "),
+            ("ok \x1bXEVIL_SOS_UNTERM", "ok "),
+            ("ok \x1b(Bafter", "ok after"),
+            ("ok \x9b31mRED\x9b0m", "ok RED"),
+            ("ok \x9d0;C1_OSC\x9cgood", "ok good"),
+            ("ok \x90C1_DCS\x9cgood", "ok good"),
+            ("ok \x9fC1_APC_UNTERM", "ok "),
+            ("ok \u202e\u202c\u200b\u200f\u2066\ufeff\u061cclean", "ok clean"),
+            ("pipe\nline2\r\nline3\tline4", "pipe line2 line3 line4"),
+        ]
+        for raw, expected in vectors:
+            with self.subTest(raw=raw):
+                cleaned = compare_cli._strip_ansi_and_ctrl(raw)
+                self.assertEqual(cleaned, expected)
+                for forbidden in ("EVIL_OSC", "EVIL_DCS", "EVIL_APC", "EVIL_PM", "EVIL_SOS", "C1_OSC", "C1_DCS", "C1_APC"):
+                    self.assertNotIn(forbidden, cleaned)
+
+        # Tiny negative values rounding to 0.00 / 0.0% must not render "-$0.00 (-0.0%)"
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.0001, -0.01, "n/a"), "$0.00 (0.0%)")
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.0, -0.0, "n/a"), "$0.00 (0.0%)")
+        self.assertEqual(compare_cli._fmt_sweep_savings(-0.05, -0.5, "n/a"), "-$0.05 (-0.5%)")
+
+
 if __name__ == "__main__":
     unittest.main()
