@@ -6,8 +6,8 @@ the same local store, and lists field/event names that carried usage but are
 not handled.  It prints only counts, dates, field names and token totals —
 never message text, paths, prompts or session ids.
 
-Sources: gemini, opencode, antigravity (default) plus claude, codex, pi, qwen
-(opt in with ``--sources``).  A source whose store cannot be counted
+Sources: gemini, opencode, antigravity (default) plus claude, codex, pi, qwen,
+ccr (opt in with ``--sources``).  A source whose store cannot be counted
 independently is reported as ``unsupported`` rather than faked.
 """
 from __future__ import annotations
@@ -440,6 +440,9 @@ _QWEN_JSON_KEYS = _GEMINI_KEYS
 _QWEN_JSONL_KEYS = frozenset(("input_tokens", "output_tokens", "cached_tokens",
                               "cache_read_input_tokens",
                               "cache_creation_input_tokens", "total_tokens"))
+_CCR_TOKEN_KEYS = frozenset(("input_tokens", "output_tokens",
+                             "cache_read_tokens", "cache_write_tokens",
+                             "total_tokens"))
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _FRACTION_RE = re.compile(r"\.(\d+)")
 _SAFE_MAX = 2 ** 53 - 1
@@ -874,6 +877,158 @@ def check_qwen(since30):
     return result
 
 
+# ---- Claude Code Router (CCR) -----------------------------------------------
+def _ccr_include_anthropic():
+    raw = os.environ.get("TOKENS_CCR_INCLUDE_ANTHROPIC", "")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _ccr_raw(path, since30, result):
+    """Independent read-only SQLite count for CCR ``usage_events``."""
+    include_anth = _ccr_include_anthropic()
+    wal_path = path + "-wal"
+    wal_exists = os.path.isfile(wal_path)
+    base_uri = "file:" + quote(os.path.abspath(path)) + "?mode=ro"
+    con = None
+    try:
+        try:
+            uri = base_uri if wal_exists else base_uri + "&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=2)
+            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
+        except sqlite3.Error:
+            if con is not None:
+                con.close()
+            con = sqlite3.connect(base_uri + "&immutable=1", uri=True, timeout=2)
+            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
+        if not info:
+            return
+        cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
+        path_nullable = any(
+            len(row) > 3 and row[1] == "path" and not bool(row[3])
+            for row in info
+        )
+        for col in sorted(cols):
+            if col not in _CCR_TOKEN_KEYS and "token" in col.lower():
+                result["unhandled"][_safe_name(col)] += 1
+        for req in ("created_at", "model", "input_tokens", "output_tokens"):
+            if req not in cols:
+                return
+        order_expr = "id" if "id" in cols else "rowid"
+        select_sql = ", ".join([
+            order_expr,
+            "created_at",
+            "request_id" if "request_id" in cols else "''",
+            "path" if "path" in cols else "NULL",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens" if "cache_read_tokens" in cols else "NULL",
+            "cache_write_tokens" if "cache_write_tokens" in cols else "NULL",
+            "total_tokens" if "total_tokens" in cols else "NULL",
+            "status_code" if "status_code" in cols else "200",
+        ])
+        has_status = "status_code" in cols
+        status_cond = "status_code >= 200 AND status_code <= 299" if has_status else ""
+        if "path" in cols and not include_anth:
+            suffix = f" AND {status_cond}" if status_cond else ""
+            branches = [
+                f"SELECT {select_sql} FROM usage_events WHERE path < ?{suffix}",
+                f"SELECT {select_sql} FROM usage_events WHERE path > ?{suffix}",
+            ]
+            if path_nullable:
+                branches.append(
+                    f"SELECT {select_sql} FROM usage_events WHERE path IS NULL{suffix}"
+                )
+            sql = " UNION ALL ".join(branches)
+            params = ("/v1/messages", "/v1/messages")
+        else:
+            where = f" WHERE {status_cond}" if status_cond else ""
+            sql = f"SELECT {select_sql} FROM usage_events{where}"
+            params = ()
+        rows = con.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return
+    finally:
+        if con is not None:
+            con.close()
+
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            0 if type(row[0]) is int else 1,
+            row[0] if type(row[0]) is int else 0,
+            str(row[1]) if row[1] is not None else "",
+        ),
+    )
+
+    seen = set()
+    for _ord, created_at, req_id, raw_path, raw_in, raw_out, raw_cr, raw_cw, raw_tot, status in rows:
+        if not include_anth and isinstance(raw_path, str):
+            if raw_path.strip().split("?", 1)[0].rstrip("/") == "/v1/messages":
+                continue
+        if has_status and (type(status) is not int or status < 200 or status > 299):
+            continue
+        rid = req_id.strip() if isinstance(req_id, str) else ""
+        if rid and rid in seen:
+            continue
+        if not _uint(raw_in) or not _uint(raw_out):
+            continue
+        cr = 0
+        if "cache_read_tokens" in cols and raw_cr is not None:
+            if not _uint(raw_cr):
+                continue
+            cr = raw_cr
+        cw = 0
+        if "cache_write_tokens" in cols and raw_cw is not None:
+            if not _uint(raw_cw):
+                continue
+            cw = raw_cw
+        tot_raw = 0
+        if "total_tokens" in cols and raw_tot is not None:
+            if not _uint(raw_tot):
+                continue
+            tot_raw = raw_tot
+        row_total = raw_in + raw_out + cr + cw
+        if row_total == 0 or not _uint(row_total):
+            continue
+        ts_val = created_at
+        if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+            if ts_val == ts_val and 0 < ts_val < 1e11:
+                ts_val = ts_val * 1000.0
+        day = _stamp_day(ts_val)
+        if not day:
+            continue
+        if rid:
+            seen.add(rid)
+        if day >= since30:
+            result["raw_by_day"][day] += row_total
+
+
+def check_ccr(since30):
+    from tokens_cli import ccr_usage
+
+    result = _blank([])
+    files = _discover(result, ccr_usage.discover)
+    result["files"] = len(files)
+    if result["status"] != "error":
+        result["status"] = "ok" if files else "missing"
+    for path in files:
+        mode = "all" if _ccr_include_anthropic() else "non_anthropic"
+        result["event_types"][mode] += 1
+        try:
+            records, partial = ccr_usage.parse_state(path)
+        except (OSError, readers.CorruptSourceFile):
+            result["skipped"] += 1
+            result["skip_reasons"]["file_unreadable"] += 1
+            result["status"] = "error"
+            continue
+        result["skipped"] += partial
+        if partial:
+            result["skip_reasons"]["partial_rows"] += partial
+        _add_records(result, records, since30)
+        _ccr_raw(path, since30, result)
+    return result
+
+
 # ---- reporting --------------------------------------------------------------
 def _diff(reader, raw):
     days = {}
@@ -907,6 +1062,7 @@ CHECKS = {
     "codex": (check_codex, "raw_by_day"),
     "pi": (check_pi, "raw_by_day"),
     "qwen": (check_qwen, "raw_by_day"),
+    "ccr": (check_ccr, "raw_by_day"),
 }
 DEFAULT_SOURCES = ("gemini", "opencode", "antigravity")
 SCHEMA = 1
