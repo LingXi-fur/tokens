@@ -923,6 +923,9 @@ class StartupBenchScriptTests(unittest.TestCase):
                 "watch_demo_once_oneline",
                 "compare_help",
                 "setup_status_json",
+                "budget_check_forecast_demo",
+                "setup_doctor_json",
+                "watch_compact_once",
             ],
         )
         for preset in selected:
@@ -931,6 +934,355 @@ class StartupBenchScriptTests(unittest.TestCase):
         self.assertIsNotNone(self.mod._parse_budget_float(parsed.budget_ms, "--budget-ms"))
         self.assertIsNotNone(self.mod._parse_budget_int(parsed.budget_modules, "--budget-modules"))
         self.assertIsNotNone(self.mod._parse_budget_float(parsed.budget_rss_mb, "--budget-rss-mb"))
+
+    def test_wave36_presets_isolated_exit_zero(self):
+        import json
+
+        expected = {
+            "budget_check_forecast_demo": ("budget", "check", "--forecast", "--demo"),
+            "setup_doctor_json": ("setup", "doctor", "--json"),
+            "watch_compact_once": ("watch", "--demo", "--once", "--compact"),
+        }
+        for name, cmd_args in expected.items():
+            self.assertEqual(self.mod.COMMAND_PRESETS[name], cmd_args)
+            self.assertNotIn(name, self.mod.DEFAULT_COMMANDS)
+
+        proc = self._run_cli(
+            "--commands", "budget_check_forecast_demo,setup_doctor_json,watch_compact_once",
+            "--runs", "1",
+            "--top-imports", "0",
+            "--json",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual([item["name"] for item in payload["commands"]], list(expected))
+        for item in payload["commands"]:
+            self.assertEqual(item["exit_code"], 0)
+            self.assertGreater(item["modules_count"], 0)
+
+    def test_compare_against_baseline_unit_edge_cases(self):
+        import copy
+        import json
+
+        current = [
+            {"name": "cmd_ok", "median_ms": 100.0, "modules_count": 105, "peak_rss_mb": 34.0},
+            {"name": "cmd_neg", "median_ms": 80.0, "modules_count": 96, "peak_rss_mb": 29.5},
+            {"name": "cmd_zero", "median_ms": 50.0, "modules_count": 80, "peak_rss_mb": 20.0},
+            {"name": "cmd_new", "median_ms": 40.0, "modules_count": 70, "peak_rss_mb": 18.0},
+            {"name": "cmd_win_cur", "median_ms": 60.0, "modules_count": 90, "peak_rss_mb": None},
+            {"name": "cmd_win_base", "median_ms": 60.0, "modules_count": 90, "peak_rss_mb": 25.0},
+            {"name": "cmd_malformed", "median_ms": 75.0, "modules_count": 85, "peak_rss_mb": 22.0},
+        ]
+        baseline = {
+            "commands": [
+                {"name": "cmd_ok", "median_ms": 75.0, "modules_count": 100, "peak_rss_mb": 30.0},
+                {"name": "cmd_neg", "median_ms": 90.0, "modules_count": 100, "peak_rss_mb": 30.0},
+                {"name": "cmd_zero", "median_ms": 50.0, "modules_count": 80, "peak_rss_mb": 20.0},
+                {"name": "cmd_win_cur", "median_ms": 60.0, "modules_count": 90, "peak_rss_mb": 25.0},
+                {"name": "cmd_win_base", "median_ms": 60.0, "modules_count": 90, "peak_rss_mb": None},
+                {
+                    "name": "cmd_malformed",
+                    "median_ms": float("nan"),
+                    "modules_count": True,
+                    "peak_rss_mb": "bad",
+                },
+                {"name": "ignored_bad_entry"},
+                "not-a-dict",
+            ]
+        }
+        cur_snap = copy.deepcopy(current)
+        base_snap = copy.deepcopy(baseline)
+
+        # Exact boundary (delta == max_delta) passes.
+        res_pass = self.mod.compare_against_baseline(
+            current,
+            baseline,
+            max_delta_ms=25.0,
+            max_delta_modules=5,
+            max_delta_rss_mb=4.0,
+        )
+        self.assertEqual(current, cur_snap)
+        self.assertEqual(baseline["commands"][0], base_snap["commands"][0])
+        self.assertTrue(res_pass["passed"])
+        self.assertEqual(res_pass["regressions"], [])
+
+        dumped = json.dumps(res_pass, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+
+        by_cmd = {entry["command"]: entry for entry in res_pass["commands"]}
+        self.assertEqual(by_cmd["cmd_ok"]["delta_ms"], 25.0)
+        self.assertEqual(by_cmd["cmd_ok"]["delta_modules"], 5)
+        self.assertEqual(by_cmd["cmd_ok"]["delta_rss_mb"], 4.0)
+        self.assertFalse(by_cmd["cmd_ok"]["baseline_missing"])
+        self.assertEqual(by_cmd["cmd_neg"]["delta_ms"], -10.0)
+        self.assertEqual(by_cmd["cmd_neg"]["delta_modules"], -4)
+        self.assertEqual(by_cmd["cmd_neg"]["delta_rss_mb"], -0.5)
+        self.assertEqual(by_cmd["cmd_zero"]["delta_ms"], 0.0)
+        self.assertTrue(by_cmd["cmd_new"]["baseline_missing"])
+        self.assertIsNone(by_cmd["cmd_new"]["delta_ms"])
+        self.assertIsNone(by_cmd["cmd_win_cur"]["delta_rss_mb"])
+        self.assertIsNone(by_cmd["cmd_win_base"]["delta_rss_mb"])
+        self.assertIsNone(by_cmd["cmd_malformed"]["delta_ms"])
+        self.assertIsNone(by_cmd["cmd_malformed"]["delta_modules"])
+        self.assertIsNone(by_cmd["cmd_malformed"]["delta_rss_mb"])
+
+        # Strict over-limit triggers regressions for all three metrics.
+        res_fail = self.mod.compare_against_baseline(
+            current,
+            baseline,
+            max_delta_ms=24.999,
+            max_delta_modules=4,
+            max_delta_rss_mb=3.999,
+        )
+        self.assertFalse(res_fail["passed"])
+        self.assertEqual(
+            {(r["command"], r["metric"]) for r in res_fail["regressions"]},
+            {
+                ("cmd_ok", "median_ms"),
+                ("cmd_ok", "modules_count"),
+                ("cmd_ok", "peak_rss_mb"),
+            },
+        )
+
+        # Negative and infinite baseline values are safely ignored.
+        neg_base = {
+            "commands": [
+                {"name": "cmd_ok", "median_ms": -5.0, "modules_count": -1, "peak_rss_mb": float("inf")},
+            ]
+        }
+        res_neg = self.mod.compare_against_baseline(
+            [current[0]],
+            neg_base,
+            max_delta_ms=0.0,
+            max_delta_modules=0,
+            max_delta_rss_mb=0.0,
+        )
+        self.assertTrue(res_neg["passed"])
+        self.assertIsNone(res_neg["commands"][0]["delta_ms"])
+        self.assertIsNone(res_neg["commands"][0]["delta_modules"])
+        self.assertIsNone(res_neg["commands"][0]["delta_rss_mb"])
+
+        # Markdown formatting with deltas is pure ASCII / cp1252-safe and escapes control chars.
+        md = self.mod.format_markdown_report(
+            [
+                {"name": "cmd_ok", "median_ms": 100.0, "min_ms": 95.0, "max_ms": 105.0, "modules_count": 105, "peak_rss_mb": 34.0},
+                {"name": "cmd_new", "median_ms": 40.0, "min_ms": 39.0, "max_ms": 41.0, "modules_count": 70, "peak_rss_mb": None},
+            ],
+            [],
+            has_budget=False,
+            baseline_comparison=res_fail,
+            baseline_label="/secret/host/path/base\x1b[31m|a.json",
+        )
+        self.assertEqual(md.encode("cp1252").decode("cp1252"), md)
+        self.assertTrue(all(ord(ch) < 128 for ch in md))
+        self.assertNotIn("/secret/host/path", md)
+        self.assertNotIn("\x1b", md)
+        self.assertIn("Delta ms", md)
+        self.assertIn("Delta Mods", md)
+        self.assertIn("Delta RSS", md)
+        self.assertIn("+25.000ms", md)
+        self.assertIn("+5", md)
+        self.assertIn("+4.000MB", md)
+        self.assertIn("| new |", md)
+        self.assertIn("FAIL (delta_median_ms, delta_modules_count, delta_peak_rss_mb)", md)
+        self.assertIn("Baseline: `base\\|a.json`", md)
+        self.assertEqual(
+            self.mod._safe_baseline_label("C:\\Users\\alice\\dir\\snap.json"),
+            "snap.json",
+        )
+        self.assertEqual(self.mod._sanitize_md_cell("a\\b|c\x1b[31m"), "a\\\\b\\|c")
+
+    def test_compare_baseline_cli_e2e_and_error_handling(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(prefix="tokens-bl-test-") as td:
+            td_path = Path(td)
+            base_ok = td_path / "baseline_ok.json"
+            base_ok.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "commands": [
+                            {
+                                "name": "version",
+                                "median_ms": 5000.0,
+                                "modules_count": 5000,
+                                "peak_rss_mb": 500.0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # JSON PASS (exit 0), baseline_file uses basename only (no host path leak).
+            proc_json = self._run_cli(
+                "--commands", "version",
+                "--runs", "1",
+                "--top-imports", "0",
+                "--compare-baseline", str(base_ok),
+                "--max-delta-ms", "25",
+                "--max-delta-modules", "5",
+                "--max-delta-rss-mb", "4",
+                "--json",
+            )
+            self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+            payload = json.loads(
+                proc_json.stdout,
+                parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+            )
+            self.assertTrue(payload["baseline"]["passed"])
+            self.assertEqual(payload["baseline"]["baseline_file"], "baseline_ok.json")
+            self.assertNotIn(str(td_path), proc_json.stdout)
+            self.assertNotIn("-0.0", proc_json.stdout)
+
+            # Markdown PASS (exit 0), pure ASCII / cp1252-safe, no host path leak.
+            proc_md = self._run_cli(
+                "--commands", "version",
+                "--runs", "1",
+                "--top-imports", "0",
+                "--compare-baseline", str(base_ok),
+                "--max-delta-ms", "25",
+                "--markdown",
+            )
+            self.assertEqual(proc_md.returncode, 0, msg=proc_md.stderr)
+            proc_md.stdout.encode("cp1252")
+            self.assertNotIn(str(td_path), proc_md.stdout)
+            self.assertIn("Baseline: `baseline_ok.json`", proc_md.stdout)
+            self.assertIn("Delta ms", proc_md.stdout)
+
+            # Text PASS (exit 0), cp1252-safe, no host path leak.
+            proc_txt = self._run_cli(
+                "--commands", "version",
+                "--runs", "1",
+                "--top-imports", "0",
+                "--compare-baseline", str(base_ok),
+                "--max-delta-ms", "25",
+            )
+            self.assertEqual(proc_txt.returncode, 0, msg=proc_txt.stderr)
+            proc_txt.stdout.encode("cp1252")
+            self.assertNotIn(str(td_path), proc_txt.stdout)
+            self.assertIn("delta_ms=", proc_txt.stdout)
+            self.assertIn("baseline: baseline_ok.json", proc_txt.stdout)
+
+            # Regression FAIL (exit 1) when baseline values are 0.
+            base_low = td_path / "baseline_low.json"
+            base_low.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "commands": [
+                            {
+                                "name": "version",
+                                "median_ms": 0.0,
+                                "modules_count": 0,
+                                "peak_rss_mb": 0.0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc_reg = self._run_cli(
+                "--commands", "version",
+                "--runs", "1",
+                "--top-imports", "0",
+                "--compare-baseline", str(base_low),
+                "--max-delta-ms", "0",
+                "--max-delta-modules", "0",
+                "--markdown",
+            )
+            self.assertEqual(proc_reg.returncode, 1)
+            proc_reg.stdout.encode("cp1252")
+            self.assertIn("FAIL (delta_median_ms, delta_modules_count)", proc_reg.stdout)
+            self.assertIn("baseline regression:", proc_reg.stderr)
+
+            # Error cases: exit 2 with no traceback and no leaked host path.
+            corrupt = td_path / "corrupt.json"
+            corrupt.write_text("{not json\x1b[31m", encoding="utf-8")
+            nan_json = td_path / "nan.json"
+            nan_json.write_text('{"commands": [{"name": "version", "median_ms": NaN}]}', encoding="utf-8")
+            non_dict = td_path / "list.json"
+            non_dict.write_text("[]", encoding="utf-8")
+            no_cmds = td_path / "no_cmds.json"
+            no_cmds.write_text('{"schema_version": 1}', encoding="utf-8")
+
+            bad_cli_cases = (
+                ("--max-delta-ms", "10"),
+                ("--max-delta-modules", "2"),
+                ("--max-delta-rss-mb", "1"),
+                ("--compare-baseline", str(base_ok), "--compare-baseline", str(base_ok)),
+                ("--compare-baseline", str(td_path / "missing.json")),
+                ("--compare-baseline", str(td_path)),
+                ("--compare-baseline", str(corrupt)),
+                ("--compare-baseline", str(nan_json)),
+                ("--compare-baseline", str(non_dict)),
+                ("--compare-baseline", str(no_cmds)),
+                ("--compare-baseline", str(base_ok), "--max-delta-ms", "-1"),
+                ("--compare-baseline", str(base_ok), "--max-delta-ms", "nan"),
+                ("--compare-baseline", str(base_ok), "--max-delta-modules", "1.5"),
+                ("--compare-baseline", str(base_ok), "--max-delta-rss-mb", "inf"),
+            )
+            for args in bad_cli_cases:
+                with self.subTest(args=args):
+                    proc = self._run_cli(*args)
+                    self.assertEqual(proc.returncode, 2, msg=(args, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertNotIn("\x1b", proc.stderr)
+                    proc.stderr.encode("cp1252")
+
+            # Oversized baseline (> 5 MiB) rejected with exit 2.
+            oversized = td_path / "oversized.json"
+            with open(oversized, "wb") as fh:
+                fh.seek(5 * 1024 * 1024 + 10)
+                fh.write(b" ")
+            proc_big = self._run_cli("--compare-baseline", str(oversized))
+            self.assertEqual(proc_big.returncode, 2)
+            self.assertIn("5 MiB", proc_big.stderr)
+
+            # Deeply nested JSON (RecursionError) rejected with exit 2 and no traceback.
+            deep_nested = td_path / "deep.json"
+            deep_nested.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            proc_deep = self._run_cli("--compare-baseline", str(deep_nested))
+            self.assertEqual(proc_deep.returncode, 2)
+            self.assertNotIn("Traceback", proc_deep.stderr)
+            self.assertIn("deep.json", proc_deep.stderr)
+            self.assertNotIn(str(td_path), proc_deep.stderr)
+
+    def test_r162_overflow_int_and_unterminated_osc_baseline_label(self) -> None:
+        import json
+
+        bench = self.mod
+        huge_int = int("9" * 400)
+        self.assertIsNone(bench._safe_nonneg_float(huge_int))
+        comp = bench.compare_against_baseline(
+            [{"name": "version", "median_ms": 100.0, "modules_count": 200, "peak_rss_mb": 20.0}],
+            {"commands": [{"name": "version", "median_ms": huge_int, "modules_count": 200, "peak_rss_mb": huge_int}]},
+            max_delta_ms=10.0,
+            max_delta_rss_mb=2.0,
+        )
+        self.assertTrue(comp["passed"])
+        self.assertIsNone(comp["commands"][0]["baseline_median_ms"])
+        self.assertIsNone(comp["commands"][0]["delta_ms"])
+        self.assertIsNone(comp["commands"][0]["baseline_peak_rss_mb"])
+        self.assertIsNone(comp["commands"][0]["delta_rss_mb"])
+        json.dumps(comp, allow_nan=False)
+
+        # Unterminated 7-bit OSC/DCS/APC and 8-bit C1 sequences stripped cleanly from label.
+        for raw, forbidden in (
+            ("/tmp/safe\x1b]0;pwn", "pwn"),
+            ("/tmp/safe\x1bPDCS_PWN", "DCS_PWN"),
+            ("/tmp/safe\x1b_APC_PWN", "APC_PWN"),
+            ("/tmp/safe\x9d0;C1_PWN", "C1_PWN"),
+        ):
+            lbl = bench._safe_baseline_label(raw)
+            self.assertNotIn(forbidden, lbl)
+            self.assertNotIn("\x1b", lbl)
+            lbl.encode("cp1252")
+
 
 
 if __name__ == "__main__":
