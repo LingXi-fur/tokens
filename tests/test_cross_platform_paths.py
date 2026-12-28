@@ -1243,6 +1243,46 @@ class StartupBenchScriptTests(unittest.TestCase):
             self.assertEqual(proc_big.returncode, 2)
             self.assertIn("5 MiB", proc_big.stderr)
 
+            # Deeply nested JSON (RecursionError) rejected with exit 2 and no traceback.
+            deep_nested = td_path / "deep.json"
+            deep_nested.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+            proc_deep = self._run_cli("--compare-baseline", str(deep_nested))
+            self.assertEqual(proc_deep.returncode, 2)
+            self.assertNotIn("Traceback", proc_deep.stderr)
+            self.assertIn("deep.json", proc_deep.stderr)
+            self.assertNotIn(str(td_path), proc_deep.stderr)
+
+    def test_r162_overflow_int_and_unterminated_osc_baseline_label(self) -> None:
+        import json
+
+        bench = self.mod
+        huge_int = int("9" * 400)
+        self.assertIsNone(bench._safe_nonneg_float(huge_int))
+        comp = bench.compare_against_baseline(
+            [{"name": "version", "median_ms": 100.0, "modules_count": 200, "peak_rss_mb": 20.0}],
+            {"commands": [{"name": "version", "median_ms": huge_int, "modules_count": 200, "peak_rss_mb": huge_int}]},
+            max_delta_ms=10.0,
+            max_delta_rss_mb=2.0,
+        )
+        self.assertTrue(comp["passed"])
+        self.assertIsNone(comp["commands"][0]["baseline_median_ms"])
+        self.assertIsNone(comp["commands"][0]["delta_ms"])
+        self.assertIsNone(comp["commands"][0]["baseline_peak_rss_mb"])
+        self.assertIsNone(comp["commands"][0]["delta_rss_mb"])
+        json.dumps(comp, allow_nan=False)
+
+        # Unterminated 7-bit OSC/DCS/APC and 8-bit C1 sequences stripped cleanly from label.
+        for raw, forbidden in (
+            ("/tmp/safe\x1b]0;pwn", "pwn"),
+            ("/tmp/safe\x1bPDCS_PWN", "DCS_PWN"),
+            ("/tmp/safe\x1b_APC_PWN", "APC_PWN"),
+            ("/tmp/safe\x9d0;C1_PWN", "C1_PWN"),
+        ):
+            lbl = bench._safe_baseline_label(raw)
+            self.assertNotIn(forbidden, lbl)
+            self.assertNotIn("\x1b", lbl)
+            lbl.encode("cp1252")
+
 
 
 if __name__ == "__main__":

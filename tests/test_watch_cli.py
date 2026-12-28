@@ -3242,6 +3242,17 @@ class WatchBurnRunwayTrendTests(unittest.TestCase):
         self.assertIn("tok/时 ^", ol_zh)
         self.assertIn("~1时7分", ol_zh)
 
+    def test_r162_runway_seconds_overflow_guard(self) -> None:
+        # Huge daily limit / tiny burn rate (~1e306 hours) must not raise OverflowError.
+        snap = _make_snapshot(cost_usd=1.0, generated_at="2026-11-12T10:00:00+00:00")
+        res = watch_cli.compute_budget_runway(snap, budget_cfg={"daily_usd": 1e306})
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["status"], "healthy")
+        self.assertIsNone(res["runway_hours"])
+        self.assertIsNone(res["runway_seconds"])
+        json.dumps(res, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,7 +57,18 @@ _SUBPROCESS_TIMEOUT_S = 60.0
 _PROBE_SENTINEL = "__TOKENS_STARTUP_PROBE_END__"
 _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
 _IMPORTTIME_RE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|\s+(.+?)\s*$")
-_ANSI_ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_ESC_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|[()*+][ -~]"
+    r"|[@-Z\\-_]"
+    r")"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\)?"
+    r"|[\x90\x98\x9e\x9f][^\x9c\x1b]*(?:\x9c|\x1b\\)?"
+)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 _PROBE_SCRIPT = (
@@ -355,7 +366,10 @@ def _safe_baseline_label(path_str: str) -> str:
 def _safe_nonneg_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fval = float(value)
+    try:
+        fval = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
     if not math.isfinite(fval) or fval < 0.0:
         return None
     return _normalize_zero(fval)
@@ -403,7 +417,7 @@ def load_baseline_file(path_str: str) -> dict[str, Any]:
         raise ValueError(f"baseline file is not valid UTF-8: {label}") from exc
     try:
         payload = json.loads(raw_text, parse_constant=_reject_json_constant)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"invalid baseline JSON: {label}") from exc
     if not isinstance(payload, dict):
         raise ValueError(f"baseline JSON root must be an object: {label}")

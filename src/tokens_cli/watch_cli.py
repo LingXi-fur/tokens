@@ -887,7 +887,22 @@ def compute_budget_runway(
         }
 
     runway_hours = _no_neg_zero(round(ratio_hours, 4))
-    runway_seconds = int(round(runway_hours * 3600.0))
+    try:
+        seconds_raw = runway_hours * 3600.0
+    except OverflowError:
+        seconds_raw = float("inf")
+    if not math.isfinite(seconds_raw) or seconds_raw < 0.0:
+        return {
+            "basis": basis,
+            "limit_usd": limit_out,
+            "cost_usd": cost_out,
+            "remaining_usd": remaining_usd,
+            "burn_rate_usd_per_hour": burn_out,
+            "runway_hours": None,
+            "runway_seconds": None,
+            "status": "healthy",
+        }
+    runway_seconds = int(round(seconds_raw))
     if runway_hours < RUNWAY_CRITICAL_HOURS:
         status = "critical"
     elif runway_hours < RUNWAY_TIGHT_HOURS:
