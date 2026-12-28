@@ -3782,7 +3782,6 @@ class BudgetWeekdayForecastTests(_TempCacheMixin, unittest.TestCase):
             (["budget", "status", "--forecast", "--json", "--format", "csv"], "--format"),
             (["budget", "set", "--monthly", "100", "--forecast"], "--forecast"),
             (["budget", "clear", "--forecast"], "--forecast"),
-            (["budget", "check", "--demo", "--forecast"], "--forecast"),
         ]
         with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must fail before reading logs")):
             for argv, needle in conflict_cases:
@@ -3801,6 +3800,356 @@ class BudgetWeekdayForecastTests(_TempCacheMixin, unittest.TestCase):
                     self.assertEqual(1, len(lines), f"expected single-line stderr: {err!r}")
                     self.assertIn("参数错误：", err)
                     self.assertIn(needle, err)
+
+
+class BudgetCheckForecastTests(_TempCacheMixin, unittest.TestCase):
+    def _base_status(self, **overrides):
+        base = {
+            "schema": 1,
+            "configured": True,
+            "timezone": "UTC",
+            "month": "2026-12",
+            "today": "2026-12-15",
+            "days_elapsed": 15,
+            "days_in_month": 31,
+            "days_left": 16,
+            "monthly_usd": 100.0,
+            "month_spent_usd": 85.0,
+            "month_percent": 85.0,
+            "daily_usd": 10.0,
+            "today_spent_usd": 5.0,
+            "daily_percent": 50.0,
+            "tool_monthly_usd": {},
+            "tool_budgets": [],
+            "warn_percent": 80,
+            "warn": True,
+            "daily_burn_usd": 5.666667,
+            "projected_month_usd": 175.666667,
+            "projected_cap_day": "2026-12-18",
+            "days_until_cap": 3,
+            "forecast": None,
+            "by_source": [
+                {"source": "claude", "spent_usd": 60.0, "share_pct": 70.6, "priced_tokens": 100, "unpriced_tokens": 0},
+                {"source": "codex", "spent_usd": 25.0, "share_pct": 29.4, "priced_tokens": 50, "unpriced_tokens": 0},
+            ],
+            "unpriced_tokens": 0,
+            "today_unpriced_tokens": 0,
+            "priced_tokens": 150,
+            "today_priced_tokens": 10,
+            "updated_at": None,
+            "weekday_forecast": {
+                "method": "weekday_weekend",
+                "month": "2026-12",
+                "as_of": "2026-12-15",
+                "days_in_month": 31,
+                "elapsed_days": 15,
+                "remaining_days": 16,
+                "elapsed_weekdays": 11,
+                "elapsed_weekend_days": 4,
+                "remaining_weekdays": 12,
+                "remaining_weekend_days": 4,
+                "weekday_spent_usd": 77.0,
+                "weekend_spent_usd": 8.0,
+                "weekday_avg_usd": 7.0,
+                "weekend_avg_usd": 2.0,
+                "month_spent_usd": 85.0,
+                "projected_remaining_usd": 45.0,
+                "projected_month_usd": 130.0,
+                "linear_projected_month_usd": 175.666667,
+                "monthly_usd": 100.0,
+                "projected_pct": 130.0,
+                "projected_delta_usd": 30.0,
+                "safe_remaining_weekday_usd": 0.583333,
+                "unpriced_tokens": 0,
+                "priced_only": True,
+            },
+        }
+        base.update(overrides)
+        return base
+
+    def test_backward_compat_without_forecast_flag(self):
+        status = self._base_status()
+        res = budget_cli.compute_check(status, fail_on="over")
+        self.assertNotIn("forecast_gate", res)
+        self.assertNotIn("weekday_forecast", res)
+        self.assertEqual("warn", res["status"])
+        self.assertEqual(budget_cli.EXIT_OK, res["exit_code"])
+        self.assertEqual(["monthly_warn"], res["reasons"])
+        self.assertNotIn("Forecast gate", budget_cli.format_check_term(res, lang="en"))
+        self.assertNotIn("Forecast gate", budget_cli.format_check_github_summary(res, lang="en"))
+        self.assertNotIn("Forecast gate", budget_cli.format_check_markdown(res, lang="en"))
+
+        fake_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        with (
+            mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")),
+        ):
+            mock_dt.now.return_value = fake_now
+            code, out, err = _run_cli(["budget", "check", "--demo", "--json"])
+        self.assertEqual(0, code, err)
+        data = json.loads(out)
+        self.assertNotIn("forecast_gate", data)
+        self.assertNotIn("weekday_forecast", data)
+
+    def test_compute_check_forecast_over_escalates_warn_and_no_mutation(self):
+        status = self._base_status()
+        snapshot = json.loads(json.dumps(status))
+        res = budget_cli.compute_check(status, fail_on="over", forecast_gate=True)
+        self.assertEqual(snapshot, status)
+        self.assertTrue(res["forecast_gate"])
+        self.assertEqual(status["weekday_forecast"], res["weekday_forecast"])
+        self.assertIsNot(status["weekday_forecast"], res["weekday_forecast"])
+        self.assertEqual("over", res["status"])
+        self.assertEqual(budget_cli.EXIT_OVER, res["exit_code"])
+        self.assertEqual(["monthly_warn", "forecast_over"], res["reasons"])
+        json.dumps(res, allow_nan=False)
+
+    def test_compute_check_forecast_warn_and_exact_boundaries(self):
+        # Projected 85.0% with warn_percent=80 -> forecast_warn.
+        wf_warn = dict(self._base_status()["weekday_forecast"], projected_month_usd=85.0, projected_pct=85.0, projected_delta_usd=-15.0)
+        status = self._base_status(month_spent_usd=50.0, month_percent=50.0, warn=False, weekday_forecast=wf_warn)
+        res_over_policy = budget_cli.compute_check(status, fail_on="over", forecast_gate=True)
+        self.assertEqual("warn", res_over_policy["status"])
+        self.assertEqual(budget_cli.EXIT_OK, res_over_policy["exit_code"])
+        self.assertEqual(["forecast_warn"], res_over_policy["reasons"])
+        res_warn_policy = budget_cli.compute_check(status, fail_on="warn", forecast_gate=True)
+        self.assertEqual("warn", res_warn_policy["status"])
+        self.assertEqual(budget_cli.EXIT_WARN, res_warn_policy["exit_code"])
+        self.assertEqual(["forecast_warn"], res_warn_policy["reasons"])
+
+        # Exact inclusive boundary: projected == monthly -> forecast_over.
+        wf_eq_cap = dict(wf_warn, projected_month_usd=100.0, projected_pct=100.0, projected_delta_usd=0.0)
+        res_eq_cap = budget_cli.compute_check(
+            self._base_status(month_spent_usd=50.0, month_percent=50.0, weekday_forecast=wf_eq_cap),
+            fail_on="over",
+            forecast_gate=True,
+        )
+        self.assertEqual("over", res_eq_cap["status"])
+        self.assertEqual(budget_cli.EXIT_OVER, res_eq_cap["exit_code"])
+        self.assertEqual(["forecast_over"], res_eq_cap["reasons"])
+
+        # Exact inclusive boundary: projected_pct == warn_percent (with projected_pct=None fallback).
+        wf_eq_warn = dict(wf_warn, projected_month_usd=80.0, projected_pct=None, projected_delta_usd=-20.0)
+        res_eq_warn = budget_cli.compute_check(
+            self._base_status(month_spent_usd=50.0, month_percent=50.0, weekday_forecast=wf_eq_warn),
+            fail_on="warn",
+            forecast_gate=True,
+        )
+        self.assertEqual("warn", res_eq_warn["status"])
+        self.assertEqual(budget_cli.EXIT_WARN, res_eq_warn["exit_code"])
+        self.assertEqual(["forecast_warn"], res_eq_warn["reasons"])
+
+        # Below warn_percent -> ok.
+        wf_ok = dict(wf_warn, projected_month_usd=79.99, projected_pct=79.99, projected_delta_usd=-20.01)
+        res_ok = budget_cli.compute_check(
+            self._base_status(month_spent_usd=50.0, month_percent=50.0, weekday_forecast=wf_ok),
+            fail_on="warn",
+            forecast_gate=True,
+        )
+        self.assertEqual("ok", res_ok["status"])
+        self.assertEqual(budget_cli.EXIT_OK, res_ok["exit_code"])
+        self.assertEqual([], res_ok["reasons"])
+
+    def test_compute_check_forecast_no_noise_on_monthly_over_daily_only_unconfigured(self):
+        # monthly_over already fired -> no redundant forecast_over / forecast_warn.
+        already_over = self._base_status(month_spent_usd=105.0, month_percent=105.0)
+        res_over = budget_cli.compute_check(already_over, fail_on="over", forecast_gate=True)
+        self.assertEqual(["monthly_over"], res_over["reasons"])
+        self.assertTrue(res_over["forecast_gate"])
+        self.assertIsInstance(res_over["weekday_forecast"], dict)
+
+        # daily_usd-only (monthly_usd is None) -> no forecast trigger.
+        daily_only = self._base_status(monthly_usd=None, month_percent=None, warn=False)
+        res_daily = budget_cli.compute_check(daily_only, fail_on="warn", forecast_gate=True)
+        self.assertEqual("ok", res_daily["status"])
+        self.assertEqual([], res_daily["reasons"])
+        self.assertTrue(res_daily["forecast_gate"])
+        self.assertIsInstance(res_daily["weekday_forecast"], dict)
+
+        # unconfigured with/without allow_unconfigured.
+        unconf = self._base_status(configured=False, monthly_usd=None, daily_usd=None, month_percent=None, daily_percent=None)
+        res_u_fail = budget_cli.compute_check(unconf, allow_unconfigured=False, forecast_gate=True)
+        self.assertEqual("unconfigured", res_u_fail["status"])
+        self.assertEqual(budget_cli.EXIT_USAGE, res_u_fail["exit_code"])
+        self.assertTrue(res_u_fail["forecast_gate"])
+        self.assertIsInstance(res_u_fail["weekday_forecast"], dict)
+        res_u_ok = budget_cli.compute_check(unconf, allow_unconfigured=True, forecast_gate=True)
+        self.assertEqual("unconfigured", res_u_ok["status"])
+        self.assertEqual(budget_cli.EXIT_OK, res_u_ok["exit_code"])
+        self.assertTrue(res_u_ok["forecast_gate"])
+
+    def test_compute_check_forecast_malformed_inputs_safe(self):
+        bad_forecasts = [
+            None,
+            "not-a-dict",
+            {},
+            {"projected_month_usd": None},
+            {"projected_month_usd": True},
+            {"projected_month_usd": False},
+            {"projected_month_usd": float("nan")},
+            {"projected_month_usd": float("inf")},
+            {"projected_month_usd": float("-inf")},
+            {"projected_month_usd": -10.0},
+            {"projected_month_usd": "130.0"},
+        ]
+        for bad_wf in bad_forecasts:
+            with self.subTest(bad_wf=bad_wf):
+                status = self._base_status(
+                    month_spent_usd=50.0,
+                    month_percent=50.0,
+                    warn=False,
+                    weekday_forecast=bad_wf,
+                )
+                res = budget_cli.compute_check(status, fail_on="warn", forecast_gate=True)
+                self.assertEqual("ok", res["status"])
+                self.assertEqual(budget_cli.EXIT_OK, res["exit_code"])
+                self.assertEqual([], res["reasons"])
+                self.assertTrue(res["forecast_gate"])
+                dumped = json.dumps(res, allow_nan=False)
+                self.assertNotIn("-0.0", dumped)
+                # Renderers must not crash or fabricate $0.00 forecast gate line.
+                self.assertNotIn("Forecast gate", budget_cli.format_check_term(res, lang="en"))
+                self.assertNotIn("Forecast gate", budget_cli.format_check_github_summary(res, lang="en"))
+                self.assertNotIn("Forecast gate", budget_cli.format_check_markdown(res, lang="en"))
+
+        # Negative zero must be normalized to +0.0.
+        wf_neg_zero = dict(self._base_status()["weekday_forecast"], projected_month_usd=-0.0, projected_pct=-0.0)
+        res_nz = budget_cli.compute_check(
+            self._base_status(month_spent_usd=0.0, month_percent=0.0, warn=False, weekday_forecast=wf_neg_zero),
+            fail_on="warn",
+            forecast_gate=True,
+        )
+        self.assertEqual(1.0, math.copysign(1.0, res_nz["weekday_forecast"]["projected_month_usd"]))
+        self.assertNotIn("-0.0", json.dumps(res_nz, allow_nan=False))
+
+    def test_cli_demo_all_formats_bilingual_and_cp1252(self):
+        fake_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        with (
+            mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")),
+        ):
+            mock_dt.now.return_value = fake_now
+            code_j, out_j, err_j = _run_cli(["budget", "check", "--forecast", "--demo", "--json"])
+            code_t_en, out_t_en, err_t_en = _run_cli(["budget", "check", "--forecast", "--demo", "--lang", "en"])
+            code_t_zh, out_t_zh, err_t_zh = _run_cli(["budget", "check", "--forecast", "--demo", "--lang", "zh"])
+            code_g_en, out_g_en, err_g_en = _run_cli(["budget", "check", "--forecast", "--demo", "--format", "github-summary", "--lang", "en"])
+            code_g_zh, out_g_zh, err_g_zh = _run_cli(["budget", "check", "--forecast", "--demo", "--format", "github-summary", "--lang", "zh"])
+            code_m_en, out_m_en, err_m_en = _run_cli(["budget", "check", "--forecast", "--demo", "--format", "markdown", "--lang", "en"])
+            code_m_zh, out_m_zh, err_m_zh = _run_cli(["budget", "check", "--forecast", "--demo", "--format", "md", "--lang", "zh"])
+
+        for c, e in (
+            (code_j, err_j),
+            (code_t_en, err_t_en),
+            (code_t_zh, err_t_zh),
+            (code_g_en, err_g_en),
+            (code_g_zh, err_g_zh),
+            (code_m_en, err_m_en),
+            (code_m_zh, err_m_zh),
+        ):
+            self.assertEqual(budget_cli.EXIT_OVER, c, e)
+            self.assertEqual("", e)
+
+        data = json.loads(out_j)
+        json.dumps(data, allow_nan=False)
+        self.assertTrue(data["forecast_gate"])
+        self.assertEqual("over", data["status"])
+        self.assertIn("forecast_over", data["reasons"])
+        self.assertEqual("weekday_weekend", data["weekday_forecast"]["method"])
+
+        # EN outputs must be strictly cp1252-encodable.
+        out_t_en.encode("cp1252")
+        out_g_en.encode("cp1252")
+        out_m_en.encode("cp1252")
+        self.assertIn("Forecast gate (weekday/weekend):", out_t_en)
+        self.assertIn("Projected month-end spend reached or exceeded monthly limit", out_t_en)
+        self.assertIn("- Forecast gate (weekday/weekend):", out_g_en)
+        self.assertIn("`forecast_over`", out_g_en)
+        self.assertIn("- Forecast gate (weekday/weekend):", out_m_en)
+        self.assertIn("`forecast_over`", out_m_en)
+
+        # ZH outputs.
+        self.assertIn("预测门禁（工作日/周末）：", out_t_zh)
+        self.assertIn("预计月末花费将达到或超过月度上限", out_t_zh)
+        self.assertIn("- 预测门禁（工作日/周末）：", out_g_zh)
+        self.assertIn("- 预测门禁（工作日/周末）：", out_m_zh)
+
+        # Constant Markdown table column counts and no cache path leak.
+        for rendered in (out_j, out_t_en, out_t_zh, out_g_en, out_g_zh, out_m_en, out_m_zh):
+            self.assertNotIn(self.cache_dir, rendered)
+            self.assertNotIn("budget-v1.json", rendered)
+        for md in (out_g_en, out_g_zh, out_m_en, out_m_zh):
+            table_rows = [ln for ln in md.splitlines() if ln.startswith("|")]
+            self.assertTrue(table_rows)
+            col_counts = {ln.count("|") for ln in table_rows}
+            self.assertEqual(1, len(col_counts), f"inconsistent table columns: {table_rows}")
+
+        # ASCII stream fallback separator.
+        class _AsciiStream(io.StringIO):
+            encoding = "ascii"
+
+        term_ascii = budget_cli.format_check_term(data, lang="en", stream=_AsciiStream())
+        term_ascii.encode("ascii")
+        self.assertIn(" | weekday ", term_ascii)
+
+    def test_cli_live_readonly_hermetic_and_no_config_write(self):
+        rates_table = outcomes._reference_rates()
+        model = next(m for m, r in sorted(rates_table.items()) if r and r[0] > 0)
+        rate = float(rates_table[model][0])
+
+        # Dec 1..15, 2026: 11 weekdays, 4 weekend days; 12 weekdays + 4 weekend days left.
+        # Heavy weekday spend puts month-to-date under cap (e.g. 85%) while weekday projection >= 100%.
+        monthly_limit = round(rate * 100.0 / 0.85, 6)
+        # Put 80 units on weekday Dec 1 + 20 units on weekend Dec 5 -> 100 units total = 85% of monthly_limit.
+        # Weekday avg = 80/11, weekend avg = 20/4 = 5.
+        # Projected = 100 + 12*(80/11) + 4*5 = 207.27 > 117.65 -> forecast_over!
+        records = [
+            _make_record("2026-12-01", model, 80_000_000),  # Tuesday
+            _make_record("2026-12-05", model, 20_000_000),  # Saturday
+        ]
+        fake_now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+        with (
+            mock.patch.object(budget_cli, "datetime") as mock_dt,
+            mock.patch("tokens_cli.sources.resolve", return_value=(["claude"], ["claude"], [], True)),
+            mock.patch("tokens_cli.readers.read_all", return_value=records) as mock_read,
+        ):
+            mock_dt.now.return_value = fake_now
+            code, out, err = _run_cli([
+                "budget", "check", "--forecast",
+                "--monthly", str(monthly_limit),
+                "--json",
+            ])
+        self.assertEqual(budget_cli.EXIT_OVER, code, err)
+        self.assertEqual("", err)
+        mock_read.assert_called_once()
+        self.assertFalse(mock_read.call_args.kwargs.get("use_cache"))
+        self.assertFalse(cfg_path.exists())
+        data = json.loads(out)
+        self.assertTrue(data["forecast_gate"])
+        self.assertEqual("over", data["status"])
+        self.assertIn("monthly_warn", data["reasons"])
+        self.assertIn("forecast_over", data["reasons"])
+        self.assertEqual("weekday_weekend", data["weekday_forecast"]["method"])
+
+    def test_budget_cli_top_level_imports_stay_lightweight(self):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "import tokens_cli.budget_cli\n"
+                "for mod in ('calendar', 'shutil', 'tempfile', 'subprocess', 'urllib'):\n"
+                "    assert mod not in sys.modules, mod\n",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
 
 
 if __name__ == "__main__":
