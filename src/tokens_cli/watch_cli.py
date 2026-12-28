@@ -49,6 +49,10 @@ MAX_DAILY_BUCKETS = 14
 ANOMALY_MIN_HISTORY_BUCKETS = 3
 ANOMALY_SPIKE_MULTIPLIER = 2.5
 ANOMALY_MIN_TOKENS = 50_000
+RUNWAY_CRITICAL_HOURS = 1.0
+RUNWAY_TIGHT_HOURS = 3.0
+RUNWAY_MAX_DISPLAY_HOURS = 100
+BURN_TREND_DEADZONE_PCT = 5.0
 EXPORT_MARKDOWN_SUFFIXES = (".md", ".markdown")
 MIN_MAX_TICKS = 1
 MAX_MAX_TICKS = 100_000
@@ -772,6 +776,281 @@ def _format_spike_badge(anomaly, strings: dict) -> str:
     return strings["spike_badge"].format(multiplier=f"{mult:.1f}")
 
 
+def _no_neg_zero(value):
+    """Replace negative zero (-0.0) with positive zero (0.0)."""
+    if not isinstance(value, bool) and value == 0.0:
+        return 0.0
+    return value
+
+
+def _positive_limit_float(value):
+    """Return finite positive float from Decimal/int/float (non-bool), else None."""
+    if isinstance(value, Decimal):
+        val = _decimal_to_float(value)
+        return val if val is not None and val > 0.0 else None
+    return _positive_number(value)
+
+
+def compute_budget_runway(
+    snapshot,
+    *,
+    budget_cfg=None,
+    alert_usd=None,
+):
+    """Estimate remaining daily budget runway from current spend and burn rate.
+
+    Prefers ``budget_cfg["daily_usd"]`` (basis ``"daily_budget"``), then falls
+    back to a positive ``alert_usd`` (basis ``"alert_usd"``). Returns ``None``
+    when no daily limit is configured or ``cost_usd`` is unavailable. Never
+    mutates its inputs or emits ``NaN``/``Inf``/``-0.0``.
+    """
+    if not _has_snapshot(snapshot):
+        return None
+    cost_usd = _non_negative_number(snapshot.get("cost_usd"))
+    if cost_usd is None:
+        return None
+
+    daily_limit = (
+        _positive_number(budget_cfg.get("daily_usd"))
+        if isinstance(budget_cfg, dict)
+        else None
+    )
+    if daily_limit is not None:
+        basis = "daily_budget"
+        limit_usd = daily_limit
+    else:
+        alert_limit = _positive_limit_float(alert_usd)
+        if alert_limit is None:
+            return None
+        basis = "alert_usd"
+        limit_usd = alert_limit
+
+    burn_rate, _est_eod = _compute_burn_rate(snapshot)
+    try:
+        raw_remaining = limit_usd - cost_usd
+    except OverflowError:
+        return None
+    if not math.isfinite(raw_remaining):
+        return None
+    remaining_usd = _no_neg_zero(round(max(0.0, raw_remaining), 6))
+    limit_out = _no_neg_zero(round(limit_usd, 6))
+    cost_out = _no_neg_zero(round(cost_usd, 6))
+    burn_out = _no_neg_zero(burn_rate) if burn_rate is not None else None
+
+    if Decimal(str(cost_usd)) >= Decimal(str(limit_usd)):
+        return {
+            "basis": basis,
+            "limit_usd": limit_out,
+            "cost_usd": cost_out,
+            "remaining_usd": 0.0,
+            "burn_rate_usd_per_hour": burn_out,
+            "runway_hours": 0.0,
+            "runway_seconds": 0,
+            "status": "exhausted",
+        }
+
+    if burn_rate is None or burn_rate <= 0.0:
+        return {
+            "basis": basis,
+            "limit_usd": limit_out,
+            "cost_usd": cost_out,
+            "remaining_usd": remaining_usd,
+            "burn_rate_usd_per_hour": burn_out,
+            "runway_hours": None,
+            "runway_seconds": None,
+            "status": "idle",
+        }
+
+    try:
+        ratio_hours = remaining_usd / burn_rate
+    except (OverflowError, ZeroDivisionError):
+        return {
+            "basis": basis,
+            "limit_usd": limit_out,
+            "cost_usd": cost_out,
+            "remaining_usd": remaining_usd,
+            "burn_rate_usd_per_hour": burn_out,
+            "runway_hours": None,
+            "runway_seconds": None,
+            "status": "healthy",
+        }
+    if not math.isfinite(ratio_hours) or ratio_hours < 0.0:
+        return {
+            "basis": basis,
+            "limit_usd": limit_out,
+            "cost_usd": cost_out,
+            "remaining_usd": remaining_usd,
+            "burn_rate_usd_per_hour": burn_out,
+            "runway_hours": None,
+            "runway_seconds": None,
+            "status": "healthy",
+        }
+
+    runway_hours = _no_neg_zero(round(ratio_hours, 4))
+    runway_seconds = int(round(runway_hours * 3600.0))
+    if runway_hours < RUNWAY_CRITICAL_HOURS:
+        status = "critical"
+    elif runway_hours < RUNWAY_TIGHT_HOURS:
+        status = "tight"
+    else:
+        status = "healthy"
+    return {
+        "basis": basis,
+        "limit_usd": limit_out,
+        "cost_usd": cost_out,
+        "remaining_usd": remaining_usd,
+        "burn_rate_usd_per_hour": burn_out,
+        "runway_hours": runway_hours,
+        "runway_seconds": runway_seconds,
+        "status": status,
+    }
+
+
+def format_budget_runway(runway, *, lang: str = "en", compact: bool = False) -> str:
+    """Format a budget runway dict into a concise localized string.
+
+    English output is strictly ASCII / cp1252-safe (uses ``~`` rather than
+    non-ASCII symbols). Returns ``""`` for missing or malformed input.
+    """
+    if not isinstance(runway, dict):
+        return ""
+    is_zh = lang == "zh"
+    status = runway.get("status")
+    if status == "exhausted":
+        return "\u5df2\u8d85\u989d" if is_zh else "over"
+    if status == "idle":
+        return "\u7a7a\u95f2" if is_zh else "idle"
+
+    secs = _non_negative_number(runway.get("runway_seconds"))
+    if secs is None:
+        hours_val = _non_negative_number(runway.get("runway_hours"))
+        if hours_val is None:
+            return ""
+        try:
+            secs = hours_val * 3600.0
+        except OverflowError:
+            return ""
+        if not math.isfinite(secs):
+            return ""
+
+    if secs < 60.0:
+        if is_zh:
+            return "<1\u5206" if compact else "<1\u5206\u4f59\u91cf"
+        return "<1m" if compact else "<1m left"
+
+    total_minutes = int(round(secs / 60.0))
+    hours, mins = divmod(total_minutes, 60)
+    if hours >= RUNWAY_MAX_DISPLAY_HOURS:
+        if is_zh:
+            return ">99\u5c0f\u65f6"
+        return ">99h" if compact else ">99h left"
+
+    if is_zh:
+        if compact:
+            if hours > 0 and mins > 0:
+                return f"~{hours}\u65f6{mins}\u5206"
+            if hours > 0:
+                return f"~{hours}\u65f6"
+            return f"~{mins}\u5206"
+        if hours > 0 and mins > 0:
+            return f"\u4f59\u91cf~{hours}\u5c0f\u65f6{mins}\u5206"
+        if hours > 0:
+            return f"\u4f59\u91cf~{hours}\u5c0f\u65f6"
+        return f"\u4f59\u91cf~{mins}\u5206"
+
+    if compact:
+        if hours > 0 and mins > 0:
+            return f"~{hours}h{mins}m"
+        if hours > 0:
+            return f"~{hours}h"
+        return f"~{mins}m"
+    if hours > 0 and mins > 0:
+        return f"~{hours}h {mins}m left"
+    if hours > 0:
+        return f"~{hours}h left"
+    return f"~{mins}m left"
+
+
+def _build_burn_trend(cur_val: float, prev_val: float, source: str) -> dict:
+    """Compute trend direction and rounded delta percentage between two rates."""
+    if prev_val == 0.0:
+        if cur_val > 0.0:
+            return {"direction": "up", "delta_pct": None, "source": source}
+        return {"direction": "flat", "delta_pct": 0.0, "source": source}
+    try:
+        raw_pct = ((cur_val - prev_val) / prev_val) * 100.0
+    except (OverflowError, ZeroDivisionError):
+        return {"direction": "flat", "delta_pct": 0.0, "source": source}
+    if not math.isfinite(raw_pct):
+        return {
+            "direction": "up" if cur_val > prev_val else "down",
+            "delta_pct": None,
+            "source": source,
+        }
+    delta_pct = _no_neg_zero(round(raw_pct, 1))
+    if abs(delta_pct) < BURN_TREND_DEADZONE_PCT:
+        direction = "flat"
+    elif delta_pct > 0.0:
+        direction = "up"
+    else:
+        direction = "down"
+    return {"direction": direction, "delta_pct": delta_pct, "source": source}
+
+
+def compute_burn_trend(current, previous=None):
+    """Compare current vs previous burn velocity or last two active hourly buckets.
+
+    Returns ``{"direction": "up"|"down"|"flat", "delta_pct": float|None,
+    "source": "poll"|"hourly"}`` or ``None`` when insufficient valid data
+    exists. Applies a 5% deadzone for ``"flat"``, handles zero baselines
+    without dividing by zero, never emits ``-0.0`` or non-finite values, and
+    never mutates its inputs.
+    """
+    if not _has_snapshot(current):
+        return None
+
+    cur_rate, _ = _compute_burn_rate(current)
+    prev_rate, _ = _compute_burn_rate(previous)
+    if cur_rate is not None and prev_rate is not None:
+        return _build_burn_trend(cur_rate, prev_rate, "poll")
+
+    raw_series = _extract_hourly_series_raw(current)
+    if not isinstance(raw_series, (list, tuple)) or not raw_series:
+        return None
+    sliced = (
+        raw_series[-MAX_HOURLY_BUCKETS:]
+        if len(raw_series) > MAX_HOURLY_BUCKETS
+        else raw_series
+    )
+    vals = []
+    for item in sliced:
+        num = _bucket_item_number(item)
+        if num is not None:
+            vals.append(num)
+    if len(vals) < 2:
+        return None
+
+    last_nz = None
+    for idx, val in enumerate(vals):
+        if val > 0.0:
+            last_nz = idx
+    if last_nz is None:
+        return _build_burn_trend(0.0, 0.0, "hourly")
+    if last_nz < 1:
+        return None
+    return _build_burn_trend(vals[last_nz], vals[last_nz - 1], "hourly")
+
+
+def format_burn_trend_glyph(trend, *, unicode_ok: bool = False) -> str:
+    """Return a 1-char direction glyph for a burn trend dict."""
+    if not isinstance(trend, dict):
+        return ""
+    direction = trend.get("direction")
+    if unicode_ok:
+        return {"up": "\u2191", "down": "\u2193", "flat": "\u2192"}.get(direction, "")
+    return {"up": "^", "down": "v", "flat": "="}.get(direction, "")
+
+
 def _extract_non_negative_field(snapshot, keys):
     """Return ``(present, is_none, value)`` for the first present key in ``keys``."""
     for key in keys:
@@ -1441,14 +1720,32 @@ def _format_budget_line(budget_data, strings, *, compact: bool = False, show_bar
     return f"{rows[0][1]} | {rows[1][1]}"
 
 
-def _format_burn_line(burn_rate, est_eod, strings, *, compact: bool = False) -> str:
-    """Format today's hourly burn rate and projected end-of-day spend."""
+def _format_burn_line(
+    burn_rate,
+    est_eod,
+    strings,
+    *,
+    compact: bool = False,
+    runway=None,
+    trend=None,
+    lang: str = "en",
+    unicode_ok: bool = False,
+) -> str:
+    """Format today's hourly burn rate, trend glyph, EOD projection, and runway."""
     rate_val = _non_negative_number(burn_rate)
     eod_val = _non_negative_number(est_eod)
     if rate_val is None or eod_val is None:
         return ""
+    rate_text = _format_cost_rate(rate_val)
+    glyph = format_burn_trend_glyph(trend, unicode_ok=unicode_ok)
+    if glyph:
+        rate_text = f"{rate_text} {glyph}"
     sep = " | " if compact else " \u00b7 "
-    return f"{_format_cost_rate(rate_val)}{sep}{strings['est_eod']} {_format_cost(eod_val)}"
+    parts = [rate_text, f"{strings['est_eod']} {_format_cost(eod_val)}"]
+    runway_text = format_budget_runway(runway, lang=lang, compact=compact)
+    if runway_text:
+        parts.append(runway_text)
+    return sep.join(parts)
 
 
 def _format_tokens_per_hour(rate, *, lang: str = "en") -> str:
@@ -2071,6 +2368,17 @@ def build_payload(
             burn_rate,
         )
         resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
+        runway_cfg = (
+            resolved_budget
+            if (not no_budget and resolved_budget is not None)
+            else None
+        )
+        budget_runway = compute_budget_runway(
+            current,
+            budget_cfg=runway_cfg,
+            alert_usd=alert_usd,
+        )
+        burn_trend = compute_burn_trend(current, previous)
         raw_tokens = current.get("tokens")
         if not isinstance(raw_tokens, bool) and isinstance(raw_tokens, int) and raw_tokens >= 0:
             tokens_val = raw_tokens
@@ -2085,6 +2393,8 @@ def build_payload(
         activity_sparkline = None
         anomaly = compute_burn_anomaly(None, None, None)
         resolved_budget = None
+        budget_runway = None
+        burn_trend = None
         tokens_val = None
 
     alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
@@ -2106,7 +2416,9 @@ def build_payload(
         "top_source_label": (_sanitize_text(current.get("top_source_label")) or None) if has_snap else None,
         "top_share": _non_negative_number(current.get("top_share")) if has_snap else None,
         "budget": resolved_budget,
+        "budget_runway": budget_runway,
         "burn_rate_usd_per_hour": burn_rate,
+        "burn_trend": burn_trend,
         "est_eod_usd": est_eod,
         "anomaly": anomaly,
         "activity_sparkline": activity_sparkline,
@@ -2173,9 +2485,12 @@ def render_oneline(
 ) -> str:
     """Render a strictly single-line, restrained status summary.
 
-    Example: ``tokens: 1.2M tok | $4.82 | 420k tok/h | 62% cap``. Appends
-    ``ALERT`` on a triggered alert threshold or an over-budget state and
-    ``SPIKE 3.2x`` on a burn anomaly. Never emits newlines or escape bytes.
+    Example: ``tokens: 1.2M tok | $4.82 | 420k tok/h | 62% cap``. Appends a
+    1-char ASCII trend glyph (``^``/``v``/``=``) after ``tok/h`` when trend
+    data exists, compact runway when actionable (``tight``/``critical``/
+    ``exhausted``), ``ALERT`` on a triggered alert threshold or an over-budget
+    state, and ``SPIKE 3.2x`` on a burn anomaly. Never emits newlines or
+    escape bytes.
     """
     strings = _strings_for(lang)
     if not _has_snapshot(current):
@@ -2188,11 +2503,16 @@ def render_oneline(
     parts.append(f"{strings['oneline_prefix']} {tokens_text}")
     parts.append(_format_cost(current.get("cost_usd")))
 
+    burn_trend = compute_burn_trend(current, previous)
+    trend_glyph = format_burn_trend_glyph(burn_trend, unicode_ok=False)
     tokens_per_hour = _compute_tokens_per_hour(current)
     if _non_negative_number(tokens_per_hour) is not None:
-        parts.append(
-            strings["oneline_rate"].format(rate=_format_oneline_count(tokens_per_hour))
+        rate_part = strings["oneline_rate"].format(
+            rate=_format_oneline_count(tokens_per_hour)
         )
+        if trend_glyph:
+            rate_part = f"{rate_part} {trend_glyph}"
+        parts.append(rate_part)
 
     over_budget = False
     resolved_budget = _resolve_budget(current, budget_cfg, no_budget=no_budget)
@@ -2208,6 +2528,25 @@ def render_oneline(
         if pcts:
             parts.append(strings["oneline_cap"].format(pct=min(int(round(max(pcts))), 9999)))
         over_budget = resolved_budget.get("status") == "over"
+
+    runway_cfg = (
+        resolved_budget
+        if (not no_budget and resolved_budget is not None)
+        else None
+    )
+    budget_runway = compute_budget_runway(
+        current,
+        budget_cfg=runway_cfg,
+        alert_usd=alert_usd,
+    )
+    if isinstance(budget_runway, dict) and budget_runway.get("status") in (
+        "critical",
+        "tight",
+        "exhausted",
+    ):
+        runway_text = format_budget_runway(budget_runway, lang=lang, compact=True)
+        if runway_text:
+            parts.append(runway_text)
 
     alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
     if alert_state["triggered"] or over_budget:
@@ -2298,10 +2637,23 @@ def _render_compact_frame(
                     row_text = f"{' ' * (label_width + 2)}{value}"
                 lines.append(_truncate_line(row_text, cols))
 
-    # Line 2: tokens + cache hit rate + throughput rate.
+    # Line 2: tokens + cache hit rate + throughput rate (+ trend glyph / runway).
     tokens_per_min, _usd_per_hour = _compute_rates(current, previous)
     tokens_per_hour = _compute_tokens_per_hour(current)
     cache_hit_rate = _compute_cache_hit_rate(current)
+    burn_trend = compute_burn_trend(current, previous)
+    trend_glyph = format_burn_trend_glyph(burn_trend, unicode_ok=False)
+    runway_cfg = (
+        resolved_budget
+        if (not no_budget and resolved_budget is not None)
+        else None
+    )
+    budget_runway = compute_budget_runway(
+        current,
+        budget_cfg=runway_cfg,
+        alert_usd=alert_usd,
+    )
+    runway_text = format_budget_runway(budget_runway, lang=lang, compact=True)
     tok_count = _format_oneline_count(current.get("tokens"))
     metric_parts = []
     if tok_count != DASH:
@@ -2313,9 +2665,12 @@ def _render_compact_frame(
         metric_parts.append(f"{strings['cache_label']} {hit * 100.0:.1f}%")
     vel_text = _format_tokens_per_hour(tokens_per_hour, lang=lang)
     if vel_text:
-        metric_parts.append(vel_text)
+        metric_parts.append(f"{vel_text} {trend_glyph}" if trend_glyph else vel_text)
     elif tokens_per_min is not None:
-        metric_parts.append(_format_token_rate(tokens_per_min))
+        rate_text = _format_token_rate(tokens_per_min)
+        metric_parts.append(f"{rate_text} {trend_glyph}" if trend_glyph else rate_text)
+    if runway_text:
+        metric_parts.append(runway_text)
     lines.append(_truncate_line(" | ".join(metric_parts), cols))
 
     # Line 3: mini sparkline + peak and/or burn spike badge (omitted if empty).
@@ -2473,7 +2828,27 @@ def render_frame(
             rows.extend(budget_rows)
 
         burn_rate, est_eod = _compute_burn_rate(current)
-        burn_text = _format_burn_line(burn_rate, est_eod, strings, compact=is_compact)
+        runway_cfg = (
+            resolved_budget
+            if (not no_budget and resolved_budget is not None)
+            else None
+        )
+        budget_runway = compute_budget_runway(
+            current,
+            budget_cfg=runway_cfg,
+            alert_usd=alert_usd,
+        )
+        burn_trend = compute_burn_trend(current, previous)
+        burn_text = _format_burn_line(
+            burn_rate,
+            est_eod,
+            strings,
+            compact=is_compact,
+            runway=budget_runway,
+            trend=burn_trend,
+            lang=lang,
+            unicode_ok=(use_unicode and lang == "zh"),
+        )
         tokens_per_hour = _compute_tokens_per_hour(current)
         anomaly = compute_burn_anomaly(
             _extract_hourly_series_raw(current),
