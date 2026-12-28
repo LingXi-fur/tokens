@@ -2176,5 +2176,484 @@ class PricingOverridesLintTests(unittest.TestCase):
         self.assertIn("<redacted>", ser_emb)
 
 
+class PricingOverridesLintMarkdownTests(unittest.TestCase):
+    @staticmethod
+    def _assert_table_cols(md: str, expected_cols: int) -> None:
+        table_lines = [ln for ln in md.splitlines() if ln.startswith("| ")]
+        assert table_lines, f"expected table rows in:\n{md}"
+        for ln in table_lines:
+            unescaped = ln.replace("\\\\", "").replace("\\|", "")
+            assert unescaped.count("|") == expected_cols + 1, (
+                f"expected {expected_cols} cols ({expected_cols + 1} pipes), got "
+                f"{unescaped.count('|')} in: {ln!r}"
+            )
+
+    def test_lint_markdown_pass_warn_fail_en_zh(self) -> None:
+        pass_res = pricing_overrides.lint_overrides_payload(
+            {"schema_version": 1, "models": {"openai/gpt-5": {"input": 1.25, "output": 10.0}}}
+        )
+        pass_res_with_count = {**pass_res, "checked_models": 1}
+        snap = copy.deepcopy(pass_res_with_count)
+        en_pass = pricing_overrides.render_lint_markdown(pass_res_with_count, lang="en")
+        self.assertEqual(pass_res_with_count, snap)
+        self.assertIn("[PASS]", en_pass)
+        self.assertIn("Checked models: 1", en_pass)
+        self.assertIn("Errors: 0", en_pass)
+        self.assertIn("Warnings: 0", en_pass)
+        self.assertNotIn("| Severity |", en_pass)
+        self.assertNotIn("\u2013", en_pass)
+        self.assertNotIn("\u2014", en_pass)
+        en_pass.encode("ascii")
+        en_pass.encode("cp1252")
+
+        zh_pass = pricing_overrides.render_lint_markdown(pass_res_with_count, lang="zh")
+        self.assertIn("[通过]", zh_pass)
+        self.assertIn("已检查模型：1", zh_pass)
+        self.assertNotIn("| 级别 |", zh_pass)
+
+        # Without checked_models (raw lint_overrides_payload output) degrades cleanly.
+        raw_pass_md = pricing_overrides.render_lint_markdown(pass_res, lang="en")
+        self.assertIn("[PASS]", raw_pass_md)
+        self.assertIn("Checked models: -", raw_pass_md)
+        raw_pass_md.encode("cp1252")
+
+        warn_res = pricing_overrides.lint_overrides_payload(
+            {"models": {"tiny": {"input": 0.0001, "output": 1.0}}}
+        )
+        en_warn = pricing_overrides.render_lint_markdown(warn_res, lang="en")
+        self.assertIn("[WARN]", en_warn)
+        self.assertIn("| Severity | Code | Model | Message |", en_warn)
+        self.assertIn("unit_scale_suspect_low", en_warn)
+        self._assert_table_cols(en_warn, 4)
+        en_warn.encode("cp1252")
+
+        zh_warn = pricing_overrides.render_lint_markdown(warn_res, lang="zh")
+        self.assertIn("[警告]", zh_warn)
+        self.assertIn("| 级别 | 错误码 | 模型 | 说明 |", zh_warn)
+        self._assert_table_cols(zh_warn, 4)
+
+        fail_res = pricing_overrides.lint_overrides_payload(
+            {
+                "models": {
+                    "bad": {"input": -1.0, "output": 2.0},
+                    "swapped": {"input": 2.0, "output": 10.0, "cache_read": 5.0},
+                }
+            }
+        )
+        en_fail = pricing_overrides.render_lint_markdown(fail_res, lang="en")
+        self.assertIn("[FAIL]", en_fail)
+        self.assertIn("invalid_rate", en_fail)
+        self.assertIn("cache_read_exceeds_input", en_fail)
+        self._assert_table_cols(en_fail, 4)
+        en_fail.encode("cp1252")
+
+        zh_fail = pricing_overrides.render_lint_markdown(fail_res, lang="zh")
+        self.assertIn("[失败]", zh_fail)
+        self._assert_table_cols(zh_fail, 4)
+
+    def test_lint_markdown_degrades_malformed_and_polluted_counts(self) -> None:
+        for bad in (None, [], "bad", 42, True):
+            for lang in ("en", "zh"):
+                with self.subTest(bad=bad, lang=lang):
+                    md = pricing_overrides.render_lint_markdown(bad, lang=lang)
+                    self.assertIn("[FAIL]" if lang == "en" else "[失败]", md)
+                    if lang == "en":
+                        md.encode("ascii")
+                        md.encode("cp1252")
+
+        polluted = {
+            "ok": True,
+            "checked_models": True,
+            "error_count": float("nan"),
+            "warning_count": float("inf"),
+            "issues": [],
+        }
+        md_pol = pricing_overrides.render_lint_markdown(polluted, lang="en")
+        self.assertIn("[PASS]", md_pol)
+        self.assertIn("Checked models: -; Errors: 0; Warnings: 0", md_pol)
+        for bad_tok in ("nan", "inf", "True"):
+            self.assertNotIn(bad_tok, md_pol)
+        md_pol.encode("cp1252")
+
+        neg_str = {
+            "ok": False,
+            "checked_models": -3,
+            "error_count": "99",
+            "warning_count": -1,
+            "issues": [],
+        }
+        md_neg = pricing_overrides.render_lint_markdown(neg_str, lang="en")
+        self.assertIn("[FAIL]", md_neg)
+        self.assertIn("Checked models: -; Errors: 0; Warnings: 0", md_neg)
+        self.assertNotIn("99", md_neg)
+        self.assertNotIn("-3", md_neg)
+
+        warn_empty = {"ok": True, "warning_count": 2, "issues": []}
+        md_we = pricing_overrides.render_lint_markdown(warn_empty, lang="en")
+        self.assertIn("[WARN]", md_we)
+        self.assertNotIn("| Severity |", md_we)
+
+        bad_issue_item = {"ok": True, "issues": ["not-a-dict", {"severity": "other", "code": "c1"}]}
+        md_bi = pricing_overrides.render_lint_markdown(bad_issue_item, lang="en")
+        self.assertIn("[FAIL]", md_bi)
+        self.assertIn("invalid_issue", md_bi)
+        self._assert_table_cols(md_bi, 4)
+
+        for bad_lang in ("fr", "EN", None, 1):
+            with self.subTest(bad_lang=bad_lang):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.render_lint_markdown(polluted, lang=bad_lang)  # type: ignore[arg-type]
+
+    def test_cold_import_guard_zero_heavy_stdlib(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tokens-ov-lint-cold-") as tmp:
+            env = {
+                "HOME": tmp,
+                "XDG_CACHE_HOME": tmp,
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(SRC),
+                "PYTHONIOENCODING": "utf-8",
+            }
+            for win_key in ("USERPROFILE", "SystemRoot", "PATHEXT"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            script = (
+                "import json, sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.pricing_overrides\n"
+                "delta = sorted(set(sys.modules) - before)\n"
+                "forbidden = [m for m in ('tempfile', 'shutil', 'subprocess', 'urllib', 'random', 'hashlib') if m in delta]\n"
+                "print(json.dumps({'forbidden': forbidden}))\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            info = json.loads(res.stdout)
+            self.assertEqual(info["forbidden"], [])
+
+
+class PricingOverridesDiscountTiersTests(unittest.TestCase):
+    def test_suggest_discount_tiers_exact_decimal_and_schema(self) -> None:
+        import math
+
+        payload = {
+            "schema_version": 1,
+            "overrides": {
+                "openai/gpt-5": {
+                    "input": 1.25,
+                    "output": 10.0,
+                    "cache_read": 0.125,
+                    "cache_write": None,
+                    "reasoning": 15.0,
+                },
+                "local/free-model": {"free": True},
+            },
+        }
+        snap = copy.deepcopy(payload)
+        matrix = pricing_overrides.suggest_discount_tiers(
+            payload,
+            tiers=[50, 10, Decimal("12.5"), 10.0, Decimal("10.00"), 20],
+        )
+        self.assertEqual(payload, snap)
+        self.assertEqual(matrix["schema"], "tokens.pricing_discount_tiers.v1")
+        self.assertEqual(matrix["tiers_pct"], [0, 10, 12.5, 20, 50])
+        self.assertEqual(matrix["model_count"], 2)
+        self.assertEqual(list(matrix["models"].keys()), ["local/free-model", "openai/gpt-5"])
+
+        gpt_tiers = matrix["models"]["openai/gpt-5"]["tiers"]
+        self.assertEqual(gpt_tiers[0]["discount_pct"], 0)
+        self.assertEqual(gpt_tiers[0]["factor"], 1.0)
+        self.assertEqual(
+            gpt_tiers[0]["rates"],
+            {"input": 1.25, "output": 10.0, "cache_read": 0.125, "cache_write": None, "reasoning": 15.0},
+        )
+        # 12.5% off => factor = 0.875
+        self.assertEqual(gpt_tiers[2]["discount_pct"], 12.5)
+        self.assertEqual(gpt_tiers[2]["factor"], 0.875)
+        self.assertEqual(gpt_tiers[2]["rates"]["input"], 1.09375)
+        self.assertEqual(gpt_tiers[2]["rates"]["output"], 8.75)
+        self.assertEqual(gpt_tiers[2]["rates"]["cache_read"], 0.109375)
+        self.assertIsNone(gpt_tiers[2]["rates"]["cache_write"])
+        self.assertEqual(gpt_tiers[2]["rates"]["reasoning"], 13.125)
+        # 50% off
+        self.assertEqual(gpt_tiers[4]["rates"]["input"], 0.625)
+        self.assertEqual(gpt_tiers[4]["rates"]["reasoning"], 7.5)
+
+        # Free model keeps 0.0 with positive sign (no -0.0).
+        for te in matrix["models"]["local/free-model"]["tiers"]:
+            for val in te["rates"].values():
+                if val is not None:
+                    self.assertEqual(val, 0.0)
+                    self.assertGreater(math.copysign(1.0, val), 0.0)
+
+        # Strictly JSON serializable with allow_nan=False.
+        encoded = json.dumps(matrix, allow_nan=False)
+        self.assertEqual(json.loads(encoded), matrix)
+
+        # include_baseline=False omits 0% when not specified.
+        no_base = pricing_overrides.suggest_discount_tiers(
+            payload, tiers=(20, 40), include_baseline=False
+        )
+        self.assertEqual(no_base["tiers_pct"], [20, 40])
+
+        # preset_pack_payload integration.
+        preset = pricing_overrides.preset_pack_payload("local-ollama")
+        preset_matrix = pricing_overrides.suggest_discount_tiers(preset)
+        self.assertEqual(preset_matrix["tiers_pct"], [0, 10, 20, 30, 50])
+        self.assertEqual(preset_matrix["model_count"], len(preset["overrides"]))
+
+    def test_suggest_discount_tiers_validation_errors(self) -> None:
+        good = {"m": {"input": 1.0, "output": 2.0}}
+        bad_tiers_cases = (
+            None,
+            "10",
+            b"10",
+            123,
+            {"10": 1},
+            [True],
+            [False],
+            [float("nan")],
+            [float("inf")],
+            [float("-inf")],
+            [Decimal("NaN")],
+            [Decimal("Inf")],
+            [-1],
+            [-0.001],
+            [100],
+            [100.5],
+            ["10"],
+            [None],
+        )
+        for bad in bad_tiers_cases:
+            with self.subTest(tiers=repr(bad)):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.suggest_discount_tiers(good, tiers=bad)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            pricing_overrides.suggest_discount_tiers(good, tiers=(), include_baseline=False)
+        with self.assertRaises(ValueError):
+            pricing_overrides.suggest_discount_tiers(good, include_baseline="yes")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            pricing_overrides.suggest_discount_tiers({"m": {"input": -1, "output": 2}})
+
+    def test_render_discount_tiers_markdown_en_zh_and_degradation(self) -> None:
+        payload = {
+            "overrides": {
+                "anthropic/claude-sonnet-4-6": {
+                    "input": 3.0,
+                    "output": 15.0,
+                    "cache_read": 0.3,
+                    "reasoning": 12.0,
+                }
+            }
+        }
+        matrix = pricing_overrides.suggest_discount_tiers(payload, tiers=(10, 25, 50))
+        snap = copy.deepcopy(matrix)
+
+        en_md = pricing_overrides.render_discount_tiers_markdown(matrix, lang="en")
+        self.assertEqual(matrix, snap)
+        self.assertIn("### Pricing Discount Tiers", en_md)
+        self.assertIn("USD / 1M tokens", en_md)
+        self.assertIn("0% (Base)", en_md)
+        self.assertIn("-10%", en_md)
+        self.assertIn("-25%", en_md)
+        self.assertIn("-50%", en_md)
+        self.assertIn("`anthropic/claude-sonnet-4-6`", en_md)
+        self.assertIn("$2.7", en_md)
+        self.assertIn("$1.5", en_md)
+        self.assertNotIn("\u2013", en_md)
+        self.assertNotIn("\u2014", en_md)
+        en_md.encode("ascii")
+        en_md.encode("cp1252")
+        PricingOverridesLintMarkdownTests._assert_table_cols(en_md, 6)
+
+        zh_md = pricing_overrides.render_discount_tiers_markdown(matrix, lang="zh")
+        self.assertIn("### 定价折扣阶梯", zh_md)
+        self.assertIn("0% (基线)", zh_md)
+        self.assertIn("输入", zh_md)
+        self.assertIn("推理", zh_md)
+        PricingOverridesLintMarkdownTests._assert_table_cols(zh_md, 6)
+
+        for bad in (None, [], "bad", {}):
+            for lang in ("en", "zh"):
+                md = pricing_overrides.render_discount_tiers_markdown(bad, lang=lang)
+                self.assertIn("Pricing Discount Tiers" if lang == "en" else "定价折扣阶梯", md)
+                if lang == "en":
+                    md.encode("cp1252")
+
+        empty_md = pricing_overrides.render_discount_tiers_markdown(
+            {"schema": "tokens.pricing_discount_tiers.v1", "tiers_pct": [0, 10], "models": {}}
+        )
+        self.assertIn("No models to display", empty_md)
+        empty_md.encode("cp1252")
+
+        bad_tier_vals = {
+            "tiers_pct": [0, True, float("nan"), float("inf"), "10%"],
+            "models": {
+                "m": {
+                    "tiers": [
+                        {"discount_pct": 0, "rates": {"input": 1.0}},
+                        {"discount_pct": True, "rates": {"input": float("nan")}},
+                        {"discount_pct": 0, "rates": {"input": True}},
+                        {"discount_pct": 0, "rates": {"input": "bad"}},
+                        {"discount_pct": 0, "rates": {"input": 0.9}},
+                    ]
+                }
+            },
+        }
+        md_bv = pricing_overrides.render_discount_tiers_markdown(bad_tier_vals, lang="en")
+        self.assertNotIn("nan", md_bv.lower())
+        self.assertNotIn("inf", md_bv.lower())
+        self.assertNotIn("True", md_bv)
+        PricingOverridesLintMarkdownTests._assert_table_cols(md_bv, 7)
+
+
+class PricingOverridesRedTeamMarkdownTests(unittest.TestCase):
+    def _evil_sample(self) -> str:
+        return (
+            "ok \x1b[31mCSI\x1b[0m "
+            "\x1b]0;OSC_TITLE\x07 "
+            "\x1b]0;OSC_UNTERM "
+            "\x1b(Bafter "
+            "\x1bP1qDCS_SECRET\x1b\\ "
+            "\x1b_APC_SECRET\x1b\\ "
+            "\x1b^PM_SECRET\x1b\\ "
+            "\x1bXSOS_SECRET\x1b\\ "
+            "\x9b31mC1CSI\x9b0m "
+            "\x9d0;C1OSC_TERM\x07 "
+            "\x9d0;C1OSC_UNTERM "
+            "\x90C1DCS\x9c \x98C1SOS\x9c \x9eC1PM\x9c \x9fC1APC\x9c "
+            "\u202eBIDI\u2066ISO\u2069\u200b\ufeff\u061c "
+            "a\x00b\x85c\u2028d\u2029e\nf\rg "
+            "file:/Users/alice/secret.log "
+            "file:///Users/bob/topsecret.log "
+            "\\\\fileserver\\shared folder\\payroll.xlsx "
+            "//server/share/my file.txt "
+            "//server/onlyshare "
+            "C:\\Users\\Alice v2.0\\My Docs\\secret.log "
+            "/Users/John Doe/my file.txt "
+            "/opt/My Big Secret Repo/secret.py "
+            "~/dotsecret "
+            "~alice/sshkeys "
+            "https://example.com/a/b "
+            "http://example.com/opt/foo "
+            "openai/gpt-5 "
+            "anthropic/claude-sonnet-4-6 "
+            "vendor/model "
+            "2026/12/27 "
+            "tbl|brk \\| esc \\\\| dbl `backtick`"
+        )
+
+    def _assert_sanitized(self, md: str, *, lang: str) -> None:
+        forbidden = (
+            "OSC_TITLE", "OSC_UNTERM", "(Bafter", "DCS_SECRET", "APC_SECRET",
+            "PM_SECRET", "SOS_SECRET", "C1OSC_TERM", "C1OSC_UNTERM",
+            "C1DCS", "C1SOS", "C1PM", "C1APC",
+            "\x1b", "\x9b", "\x9d", "\x90", "\x98", "\x9e", "\x9f", "\x9c",
+            "\x00", "\x85", "\u2028", "\u2029", "\u202e", "\u2066", "\u2069",
+            "\u200b", "\ufeff", "\u061c", "`backtick`",
+            "fileserver", "shared folder", "payroll.xlsx",
+            "onlyshare", "Alice v2.0", "My Docs", "John Doe",
+            "My Big Secret Repo", "secret.py", "secret.log", "topsecret.log",
+            "dotsecret", "sshkeys",
+        )
+        for token in forbidden:
+            self.assertNotIn(token, md, f"leaked {token!r} in:\n{md}")
+
+        preserved = (
+            "https://example.com/a/b",
+            "http://example.com/opt/foo",
+            "openai/gpt-5",
+            "anthropic/claude-sonnet-4-6",
+            "vendor/model",
+            "2026/12/27",
+        )
+        for token in preserved:
+            self.assertIn(token, md, f"lost safe token {token!r} in:\n{md}")
+
+        if lang == "en":
+            md.encode("ascii")
+            md.encode("cp1252")
+
+    def test_red_team_lint_and_discount_tiers_markdown(self) -> None:
+        evil = self._evil_sample()
+        lint_payload = {
+            "ok": False,
+            "checked_models": 1,
+            "error_count": 1,
+            "warning_count": 0,
+            "issues": [
+                {
+                    "severity": "error",
+                    "code": "red|team\\|`c`",
+                    "model": "C:\\Users\\Alice v2.0\\My Docs\\secret.log openai/gpt-5",
+                    "en": evil,
+                    "zh": evil,
+                }
+            ],
+        }
+        matrix = {
+            "tiers_pct": [0, 10],
+            "models": {
+                evil: {
+                    "tiers": [
+                        {"discount_pct": 0, "rates": {"input": 1.0}},
+                        {"discount_pct": 10, "rates": {"input": 0.9}},
+                    ]
+                }
+            },
+        }
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                lint_md = pricing_overrides.render_lint_markdown(lint_payload, lang=lang)
+                self._assert_sanitized(lint_md, lang=lang)
+                PricingOverridesLintMarkdownTests._assert_table_cols(lint_md, 4)
+
+                tier_md = pricing_overrides.render_discount_tiers_markdown(matrix, lang=lang)
+                self._assert_sanitized(tier_md, lang=lang)
+                PricingOverridesLintMarkdownTests._assert_table_cols(tier_md, 4)
+
+    def test_redos_timing_20kb_and_50kb(self) -> None:
+        import time
+
+        adversarial_units = (
+            "/a " * 6000,
+            "C:\\" + "word " * 4000,
+            "//" + "seg/" * 5000,
+            "file:///" + "dir " * 5000,
+            "\x1b[" + "1;" * 10000,
+            "\x1b]0;" + "x" * 20000,
+            "\\|" * 10000,
+        )
+        for idx, blob in enumerate(adversarial_units):
+            for size in (20_000, 50_000):
+                sample = (blob * (size // max(len(blob), 1) + 1))[:size]
+                lint_payload = {
+                    "ok": False,
+                    "issues": [{"severity": "error", "code": "c", "model": "m", "en": sample, "zh": sample}],
+                }
+                matrix = {
+                    "tiers_pct": [0, 10],
+                    "models": {sample: {"tiers": [{"rates": {"input": 1.0}}, {"rates": {"input": 0.9}}]}},
+                }
+                with self.subTest(unit=idx, size=size):
+                    t0 = time.perf_counter()
+                    pricing_overrides.render_lint_markdown(lint_payload, lang="en")
+                    dt_lint = time.perf_counter() - t0
+                    self.assertLess(dt_lint, 0.05, f"lint md took {dt_lint:.4f}s for unit {idx} size {size}")
+
+                    t1 = time.perf_counter()
+                    pricing_overrides.render_discount_tiers_markdown(matrix, lang="en")
+                    dt_tier = time.perf_counter() - t1
+                    self.assertLess(dt_tier, 0.05, f"tier md took {dt_tier:.4f}s for unit {idx} size {size}")
+
+
 if __name__ == "__main__":
     unittest.main()
