@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -1094,6 +1095,367 @@ class RenderServiceHealthMarkdownTests(unittest.TestCase):
         self.assertEqual(math.copysign(1.0, neg_zero["bytes"]), 1.0)
         self.assertEqual(service.estimate_log_footprint(1023.6)["human"], "1.0 KiB")
         self.assertEqual(service.estimate_log_footprint(1024 * 1024 - 1)["human"], "1.0 MiB")
+
+
+class ServiceEnvDiagnosisTests(unittest.TestCase):
+    def _tree(self, root):
+        return sorted(
+            (os.path.relpath(os.path.join(d, n), root), os.path.getsize(os.path.join(d, n)))
+            if os.path.isfile(os.path.join(d, n)) else (os.path.relpath(os.path.join(d, n), root), -1)
+            for d, dirs, files in os.walk(root) for n in dirs + files
+        )
+
+    def _write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    def _diag(self, service, **kwargs):
+        from unittest import mock
+        with mock.patch.object(service, "run_service_command", side_effect=AssertionError("no subprocess")):
+            result = service.diagnose_service_environment(**kwargs)
+        dumped = json.dumps(result, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+        self.assertEqual("tokens.service_env_diag.v1", result["schema"])
+        return result
+
+    def test_platform_matrix(self):
+        from tokens_cli import service
+
+        cases = {
+            "darwin": ("darwin", "launchd", "~/Library/LaunchAgents/io.github.tokens.serve.plist"),
+            "macOS": ("darwin", "launchd", "~/Library/LaunchAgents/io.github.tokens.serve.plist"),
+            "Linux": ("linux", "systemd-user", "~/.config/systemd/user/tokens-serve.service"),
+            "linux2": ("linux", "systemd-user", "~/.config/systemd/user/tokens-serve.service"),
+            "WIN32": ("win32", "task-scheduler", "%LOCALAPPDATA%\\tokens\\TokensServe.vbs"),
+            " Windows ": ("win32", "task-scheduler", "%LOCALAPPDATA%\\tokens\\TokensServe.vbs"),
+        }
+        with tempfile.TemporaryDirectory(prefix="tokens-diag-") as tmp:
+            for raw, (plat, manager, loc) in cases.items():
+                with self.subTest(platform=raw):
+                    r = self._diag(service, platform=raw, home=tmp)
+                    self.assertEqual(plat, r["platform"])
+                    self.assertEqual(manager, r["manager"])
+                    self.assertEqual(loc, r["unit_location"])
+                    self.assertTrue(r["supported"])
+                    self.assertEqual(8765, r["port"])
+                    self.assertTrue(r["port_valid"])
+                    self.assertFalse(r["installed"])
+                    self.assertEqual("ready", r["status"])
+                    self.assertEqual([], r["issues"])
+            for raw in ("plan9", "", None.__class__, 42, True, "\x1b]0;x", "/Users/bob"):
+                with self.subTest(unsupported=raw):
+                    r = self._diag(service, platform=raw, home=tmp)
+                    self.assertEqual("unsupported", r["platform"])
+                    self.assertEqual("none", r["manager"])
+                    self.assertFalse(r["supported"])
+                    self.assertEqual("unsupported", r["status"])
+                    self.assertIsNone(r["unit_location"])
+                    self.assertIn("unsupported_platform", r["issues"])
+                    self.assertNotIn("bob", json.dumps(r))
+
+    def test_port_validation(self):
+        from tokens_cli import service
+
+        for bad in (True, False, 0, 65536, 70000, -1, "8765", float("nan"), float("inf"), -0.0, 8765.0, [], {}):
+            with self.subTest(port=bad):
+                r = self._diag(service, platform="linux", port=bad, home=tempfile.gettempdir() + "/nonexistent-tokens-home")
+                self.assertFalse(r["port_valid"])
+                self.assertIsNone(r["port"])
+                self.assertIn("invalid_port", r["issues"])
+                self.assertEqual("invalid_config", r["status"])
+        for good in (1, 8765, 65535):
+            r = self._diag(service, platform="linux", port=good, home=tempfile.gettempdir() + "/nonexistent-tokens-home")
+            self.assertEqual(good, r["port"])
+            self.assertTrue(r["port_valid"])
+            self.assertEqual("ready", r["status"])
+        r = self._diag(service, platform="plan9", port=0)
+        self.assertEqual("unsupported", r["status"])
+        self.assertIn("invalid_port", r["issues"])
+
+    def test_label_validation(self):
+        from tokens_cli import service
+
+        r = self._diag(service, platform="darwin", label="my.label-1", home="/nonexistent-tokens-home")
+        self.assertEqual("my.label-1", r["label"])
+        self.assertEqual("~/Library/LaunchAgents/my.label-1.plist", r["unit_location"])
+        r = self._diag(service, platform="linux", label="mine.service", home="/nonexistent-tokens-home")
+        self.assertEqual("mine", r["label"])
+        for bad in ("../evil", "a/b", "a\\b", "a;rm -rf /", "`x`", "a\x1b[31m", "a\nb", "", "  ", 5, True,
+                    "~/x", "/Users/bob/x", "x" * 500, ".hidden", "a|b"):
+            with self.subTest(label=bad):
+                r = self._diag(service, platform="darwin", label=bad, home="/nonexistent-tokens-home")
+                self.assertIn("invalid_label", r["issues"])
+                self.assertEqual("invalid_config", r["status"])
+                self.assertEqual("io.github.tokens.serve", r["label"])
+                self.assertNotIn("bob", json.dumps(r))
+                self.assertNotIn("..", json.dumps(r))
+
+    def test_installed_drift_and_privacy_with_temp_home(self):
+        from tokens_cli import service
+
+        with tempfile.TemporaryDirectory(prefix="tokens-diag-home-") as tmp:
+            home = Path(tmp) / "secret-user-home"
+            home.mkdir()
+            before = self._tree(tmp)
+            r = self._diag(service, platform="darwin", home=home)
+            self.assertFalse(r["installed"])
+            self.assertEqual("ready", r["status"])
+            self.assertEqual(before, self._tree(tmp))
+
+            label = service.DEFAULT_MACOS_LABEL
+            plist = service.render_macos_plist(label=label, serve_args=service.build_serve_args(port=8765), home=home)
+            self._write(home / "Library" / "LaunchAgents" / f"{label}.plist", plist)
+            unit = service.render_linux_unit(serve_args=service.build_serve_args(port=8765))
+            self._write(home / ".config" / "systemd" / "user" / "tokens-serve.service", unit)
+            before = self._tree(tmp)
+
+            r = self._diag(service, platform="darwin", home=home)
+            self.assertTrue(r["installed"])
+            self.assertEqual("installed", r["status"])
+            self.assertEqual([], r["issues"])
+            r = self._diag(service, platform="linux", home=str(home))
+            self.assertTrue(r["installed"])
+            self.assertEqual("installed", r["status"])
+
+            for plat in ("darwin", "linux"):
+                r = self._diag(service, platform=plat, port=9100, home=home)
+                self.assertTrue(r["installed"])
+                self.assertEqual("drift", r["status"], r)
+                self.assertIn("config_drift", r["issues"])
+
+            # Windows never inspects the filesystem.
+            r = self._diag(service, platform="win32", home=home)
+            self.assertFalse(r["installed"])
+
+            # Corrupt and unmanaged units.
+            self._write(home / ".config" / "systemd" / "user" / "tokens-serve.service", "\x00garbage\n")
+            r = self._diag(service, platform="linux", home=home)
+            self.assertTrue(r["installed"])
+            self.assertEqual("invalid_config", r["status"])
+            self.assertIn("invalid_unit_file", r["issues"])
+            unmanaged = unit.replace(service.SYSTEMD_MARKER_LINE, "# custom")
+            self._write(home / ".config" / "systemd" / "user" / "tokens-serve.service", unmanaged)
+            r = self._diag(service, platform="linux", home=home)
+            self.assertEqual("drift", r["status"])
+            self.assertIn("unmanaged_unit", r["issues"])
+            before = self._tree(tmp)
+
+            # Oversized file is reported invalid, never read in full.
+            self._write(home / ".config" / "systemd" / "user" / "tokens-serve.service", "#" * (600 * 1024))
+            r = self._diag(service, platform="linux", home=home)
+            self.assertEqual("invalid_config", r["status"])
+            before = self._tree(tmp)
+            self._diag(service, platform="linux", home=home)
+            self.assertEqual(before, self._tree(tmp))
+
+            for plat in ("darwin", "linux", "win32", "plan9"):
+                for kw in ({}, {"port": 9100}, {"label": "../x"}):
+                    dumped = json.dumps(self._diag(service, platform=plat, home=home, **kw))
+                    for canary in (tmp, str(home), "secret-user-home", Path(tmp).name):
+                        self.assertNotIn(canary, dumped)
+
+    def test_symlink_unit_is_invalid_and_inputs_not_mutated(self):
+        from tokens_cli import service
+
+        with tempfile.TemporaryDirectory(prefix="tokens-diag-link-") as tmp:
+            home = Path(tmp)
+            target = home / "elsewhere.service"
+            target.write_text("[Service]\n", encoding="utf-8")
+            unit_dir = home / ".config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True)
+            try:
+                os.symlink(str(target), str(unit_dir / "tokens-serve.service"))
+            except (OSError, NotImplementedError, AttributeError):
+                self.skipTest("symlinks unavailable")
+            r = self._diag(service, platform="linux", home=home)
+            self.assertTrue(r["installed"])
+            self.assertEqual("invalid_config", r["status"])
+            self.assertNotIn("elsewhere", json.dumps(r))
+        kwargs = {"platform": "Linux", "port": 8765, "label": "abc", "home": "/nonexistent-tokens-home"}
+        snapshot = dict(kwargs)
+        self._diag(service, **kwargs)
+        self.assertEqual(snapshot, kwargs)
+
+    def test_bad_home_does_not_crash(self):
+        from tokens_cli import service
+
+        for bad_home in (123, "bad\x00home", "/nonexistent-tokens-home"):
+            with self.subTest(home=bad_home):
+                r = self._diag(service, platform="linux", home=bad_home)
+                self.assertFalse(r["installed"])
+                self.assertEqual("ready", r["status"])
+
+
+class ServiceInstallChecklistTests(unittest.TestCase):
+    _SECTIONS_EN = ("#### 1. Install", "#### 2. Verify", "#### 3. Log & Drift Check", "#### 4. Rollback")
+    _SECTIONS_ZH = ("#### 1. 安装", "#### 2. 验证", "#### 3. 日志与漂移检查", "#### 4. 卸载回滚")
+
+    def test_platform_language_matrix(self):
+        from tokens_cli import service
+
+        for plat, manager_hint in (("darwin", "launchd"), ("macos", "launchd"), ("linux", "systemd"),
+                                   ("win32", "Task Scheduler"), ("windows", "Task Scheduler"),
+                                   ("plan9", None), (None, None)):
+            for lang, sections in (("en", self._SECTIONS_EN), ("zh", self._SECTIONS_ZH), ("zh-CN", self._SECTIONS_ZH)):
+                with self.subTest(platform=plat, lang=lang):
+                    md = service.render_service_install_checklist_markdown(plat, port=9000, lang=lang)
+                    self.assertTrue(md.endswith("\n"))
+                    for heading in sections:
+                        self.assertIn(heading, md)
+                    self.assertIn("http://127.0.0.1:9000", md)
+                    if plat in ("darwin", "macos", "linux", "win32", "windows"):
+                        self.assertIn("tokens service install --port 9000", md)
+                        self.assertIn("tokens service status --port 9000", md)
+                        self.assertIn("tokens service uninstall", md)
+                        self.assertIn(manager_hint, md)
+                    if plat == "plan9":
+                        self.assertNotIn("launchctl", md)
+                        self.assertNotIn("systemctl", md)
+                        self.assertNotIn("tokens service install --port", md)
+                        self.assertIn("tokens serve --port 9000", md)
+                    if lang == "en":
+                        md.encode("cp1252")
+                        md.encode("ascii")
+                    self.assertNotIn("\u2013", md)
+                    self.assertNotIn("\u2192", md)
+                    self.assertNotIn(str(Path.home()), md)
+
+    def test_unit_placeholders_and_custom_label(self):
+        from tokens_cli import service
+
+        mac = service.render_service_install_checklist_markdown("darwin", label="my.app-1")
+        self.assertIn("~/Library/LaunchAgents/my.app-1.plist", mac)
+        self.assertIn("--label my.app-1", mac)
+        linux = service.render_service_install_checklist_markdown("linux", label="svc.service")
+        self.assertIn("~/.config/systemd/user/svc.service", linux)
+        win = service.render_service_install_checklist_markdown("win32")
+        self.assertIn("%LOCALAPPDATA%\\tokens\\TokensServe.vbs", win)
+        default = service.render_service_install_checklist_markdown("darwin")
+        self.assertNotIn("--label", default)
+
+    def test_invalid_ports_fall_back_with_warning(self):
+        from tokens_cli import service
+
+        for bad in (True, False, 0, 65536, -5, "8765", "8765; rm -rf /", float("nan"), float("inf"), [], b"1"):
+            for lang in ("en", "zh"):
+                with self.subTest(port=bad, lang=lang):
+                    md = service.render_service_install_checklist_markdown("linux", port=bad, lang=lang)
+                    self.assertIn("--port 8765", md)
+                    self.assertIn("http://127.0.0.1:8765", md)
+                    self.assertTrue(md.count("\n> ") + md.startswith("> ") >= 1, md)
+                    self.assertNotIn("rm -rf", md)
+                    self.assertNotIn("nan", md.lower())
+                    self.assertNotIn("inf", md.lower().replace("info", ""))
+
+    def test_adversarial_label_and_platform_are_sanitized(self):
+        from tokens_cli import service
+
+        hostile = (
+            "x; rm -rf /", "`touch /tmp/pwn`", "$(id)", "a|b\\|c", "```\n# injected", "\x1b[31mred\x1b[0m",
+            "\x1b]0;title", "\x1bPdcs", "\x1b_apc", "\x1b^pm", "\x1bXsos", "\x9d0;osc", "\x90dcs", "\x9b31m",
+            "\x1b(B", "\u202e\u2066bidi", "a\u200bb", "file:///Users/bob/secret", "file:/Users/bob/secret",
+            "\\\\server\\share\\secret", "C:\\Users\\bob\\secret", "/Users/bob/secret", "~/secret", "~bob/secret",
+            "../../etc/passwd", "line1\nline2\r\nline3", "\x00nul", "http://127.0.0.1:1/x",
+        )
+        canaries = ("rm -rf", "touch", "$(id)", "injected", "\x1b", "\x9b", "\x9d", "\x90", "\u202e", "\u200b",
+                    "bob", "secret", "server", "passwd", "pwn", "\x00", "title", "dcs", "apc")
+        for raw in hostile:
+            for plat_arg, label_arg in ((raw, raw), ("linux", raw), (raw, None), ("darwin", raw)):
+                for lang in ("en", "zh"):
+                    with self.subTest(raw=raw, platform=plat_arg, lang=lang):
+                        md = service.render_service_install_checklist_markdown(plat_arg, label=label_arg, lang=lang)
+                        for canary in canaries:
+                            self.assertNotIn(canary, md)
+                        self.assertEqual(0, md.count("```"))
+                        self.assertNotIn("\\|", md)
+                        for ch in md:
+                            if ch not in "\n":
+                                self.assertNotIn(unicodedata.category(ch), ("Cc", "Cf"), repr(ch))
+                        if lang == "en":
+                            md.encode("cp1252")
+                        # Only fixed backtick-delimited code spans: even number of backticks per line.
+                        for line in md.splitlines():
+                            self.assertEqual(0, line.count("`") % 2, line)
+                            if line.startswith("|"):
+                                self.assertEqual(3, line.count("|"), line)
+
+        recognised = service.render_service_install_checklist_markdown("\x1b[1mdarwin\x1b[0m")
+        self.assertIn("launchd", recognised)
+        unknown = service.render_service_install_checklist_markdown("weird-os_1")
+        self.assertIn("`weird-os_1`", unknown)
+        self.assertEqual(service.render_service_install_checklist_markdown("/Users/bob/x"),
+                         service.render_service_install_checklist_markdown("\\\\h\\s\\x"))
+
+    def test_redos_adversarial_inputs_are_fast(self):
+        import time
+        from tokens_cli import service
+
+        payloads = []
+        for size in (20 * 1024, 50 * 1024):
+            payloads += [
+                "\x1b]" + "a" * size,
+                "\x1bP" + "b" * size,
+                "\x1b[" + "1;" * (size // 2),
+                "/Users/" + "a b " * (size // 4),
+                "file:" + "x /" * (size // 3),
+                "~" + "a" * size,
+                "\\\\" + "a\\" * (size // 2),
+                "C:\\" + "a " * (size // 2),
+                "`" * size,
+                "|" * size,
+            ]
+        for payload in payloads:
+            for kwargs in ({"label": payload}, {"platform": payload}, {"port": payload}):
+                with self.subTest(prefix=repr(payload[:12]), kw=next(iter(kwargs))):
+                    best = None
+                    for _ in range(3):
+                        started = time.perf_counter()
+                        service.render_service_install_checklist_markdown(**kwargs, lang="en")
+                        service.diagnose_service_environment(**kwargs)
+                        elapsed = time.perf_counter() - started
+                        best = elapsed if best is None else min(best, elapsed)
+                    self.assertLess(best, 0.015, f"{best * 1000:.2f}ms")
+
+    def test_no_new_top_level_imports_and_read_only_helpers(self):
+        import ast
+        src = (SRC / "tokens_cli" / "service.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        top = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                top.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top.add(node.module.split(".")[0])
+        self.assertEqual(
+            {"__future__", "datetime", "errno", "json", "math", "os", "pathlib", "posixpath", "re", "shlex",
+             "stat", "sys", "time", "unicodedata"},
+            top,
+        )
+        from unittest import mock
+        from tokens_cli import service
+        with mock.patch.object(service, "run_service_command", side_effect=AssertionError("subprocess")):
+            service.diagnose_service_environment(platform="darwin", home="/nonexistent-tokens-home")
+            service.render_service_install_checklist_markdown("linux")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from tokens_cli import service; "
+                    "service.diagnose_service_environment(platform='darwin', home='/nonexistent-tokens-home'); "
+                    "service.render_service_install_checklist_markdown('linux'); "
+                    "assert 'subprocess' not in service.__dict__, 'subprocess in service.__dict__'; "
+                    "assert 'subprocess' not in sys.modules, 'subprocess in sys.modules'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 class AlertsWebhookTests(unittest.TestCase):

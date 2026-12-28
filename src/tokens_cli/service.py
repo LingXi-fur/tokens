@@ -1683,6 +1683,352 @@ def render_service_health_markdown(drift_report, *, lang="en") -> str:
     return "\n".join(lines) + "\n"
 
 
+_DIAG_SCHEMA = "tokens.service_env_diag.v1"
+_DIAG_MAX_LABEL_CHARS = 128
+_DIAG_SCAN_CHARS = 256
+_DIAG_WINDOWS_LABEL = "TokensServe"
+_DIAG_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+_DIAG_MANAGERS = {
+    "darwin": "launchd",
+    "linux": "systemd-user",
+    "win32": "task-scheduler",
+}
+_DIAG_INTERNAL_PLATFORM = {"darwin": "macos", "linux": "linux", "win32": "windows"}
+_DIAG_DEFAULT_LABELS = {
+    "darwin": DEFAULT_MACOS_LABEL,
+    "linux": DEFAULT_LINUX_UNIT,
+    "win32": _DIAG_WINDOWS_LABEL,
+    "unsupported": DEFAULT_MACOS_LABEL,
+}
+_DIAG_UNIT_LOCATIONS = {
+    "darwin": "~/Library/LaunchAgents/{label}.plist",
+    "linux": "~/.config/systemd/user/{label}.service",
+    "win32": "%LOCALAPPDATA%\\tokens\\{label}.vbs",
+}
+
+
+def _diag_normalize_platform(platform):
+    """Map any input to 'darwin' / 'linux' / 'win32' / 'unsupported' without raising."""
+    if platform is None:
+        raw = sys.platform
+    elif isinstance(platform, str):
+        raw = platform
+    else:
+        return "unsupported"
+    try:
+        cleaned = _strip_controls_and_escapes(raw[:_DIAG_SCAN_CHARS]).strip().lower()
+    except Exception:  # pragma: no cover - defensive
+        return "unsupported"
+    if cleaned in ("darwin", "macos"):
+        return "darwin"
+    if cleaned.startswith("linux"):
+        return "linux"
+    if cleaned in ("win32", "windows"):
+        return "win32"
+    return "unsupported"
+
+
+def _diag_validate_port(port):
+    """Return ``(port_or_None, valid)``; never raises."""
+    if port is None:
+        return DEFAULT_PORT, True
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
+        return int(port), True
+    return None, False
+
+
+def _diag_resolve_label(label, plat):
+    """Return ``(safe_label, valid)``; invalid input falls back to the platform default."""
+    default = _DIAG_DEFAULT_LABELS[plat]
+    if label is None:
+        return default, True
+    if not isinstance(label, str) or len(label) > _DIAG_MAX_LABEL_CHARS + len(".service") + 64:
+        return default, False
+    try:
+        cleaned = validate_label(label, platform="linux" if plat == "linux" else "macos")
+    except ValueError:
+        return default, False
+    if len(cleaned) > _DIAG_MAX_LABEL_CHARS:
+        return default, False
+    return cleaned, True
+
+
+def _diag_inspect_unit(plat, label, home, port, port_ok):
+    """Read-only unit inspection. Returns an inspect_service_drift-style dict or None."""
+    internal = _DIAG_INTERNAL_PLATFORM[plat]
+    if internal not in ("macos", "linux"):
+        return None
+    try:
+        base = Path.home() if home is None else Path(home)
+        target = service_file_path(internal, label, home=base)
+        serve_args = build_serve_args(port=port) if port_ok else ()
+        return inspect_service_drift(
+            target,
+            platform=internal,
+            serve_args=serve_args,
+            label=label if internal == "macos" else None,
+        )
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
+def diagnose_service_environment(*, platform=None, port=None, label=None, home=None) -> dict:
+    """Strictly read-only background-service environment diagnosis.
+
+    Never writes files, never runs ``launchctl``/``systemctl``/``schtasks`` and
+    never touches the network. The host *home* path is only used for read-only
+    lookups and is never included in the result; ``unit_location`` is always a
+    privacy-safe placeholder such as ``~/Library/LaunchAgents/<label>.plist``.
+    """
+    plat = _diag_normalize_platform(platform)
+    supported = plat != "unsupported"
+    issues = []
+    if not supported:
+        issues.append("unsupported_platform")
+
+    port_value, port_ok = _diag_validate_port(port)
+    if not port_ok:
+        issues.append("invalid_port")
+    label_value, label_ok = _diag_resolve_label(label, plat)
+    if not label_ok:
+        issues.append("invalid_label")
+
+    unit_location = None
+    if supported:
+        unit_location = _DIAG_UNIT_LOCATIONS[plat].format(label=label_value)
+
+    report = None
+    if supported and label_ok:
+        report = _diag_inspect_unit(plat, label_value, home, port_value, port_ok)
+    installed = bool(report and report.get("exists"))
+
+    unit_problem = None
+    if report is not None and report.get("exists"):
+        if not report.get("valid"):
+            unit_problem = "invalid"
+            issues.append("invalid_unit_file")
+        else:
+            if not report.get("managed"):
+                unit_problem = "drift"
+                issues.append("unmanaged_unit")
+            if port_ok and report.get("drifted_fields"):
+                unit_problem = "drift"
+                issues.append("config_drift")
+
+    if not supported:
+        status = "unsupported"
+    elif not port_ok or not label_ok or unit_problem == "invalid":
+        status = "invalid_config"
+    elif unit_problem == "drift":
+        status = "drift"
+    elif installed:
+        status = "installed"
+    else:
+        status = "ready"
+
+    return {
+        "schema": _DIAG_SCHEMA,
+        "platform": plat,
+        "manager": _DIAG_MANAGERS.get(plat, "none"),
+        "supported": supported,
+        "port": port_value,
+        "port_valid": port_ok,
+        "label": label_value,
+        "unit_location": unit_location,
+        "installed": installed,
+        "status": status,
+        "issues": issues,
+    }
+
+
+def _checklist_safe_platform_name(platform):
+    if not isinstance(platform, str):
+        return "unknown"
+    try:
+        cleaned = _strip_controls_and_escapes(platform[:_DIAG_SCAN_CHARS]).strip()
+    except Exception:  # pragma: no cover - defensive
+        return "unknown"
+    if _DIAG_SAFE_NAME_RE.fullmatch(cleaned):
+        return cleaned
+    return "unknown"
+
+
+def render_service_install_checklist_markdown(platform=None, *, port=8765, label=None, lang="en") -> str:
+    """Render a bilingual EN/ZH install / verify / log / rollback checklist.
+
+    Read-only and injection-safe: ``label`` is only echoed when it passes the
+    strict ``[A-Za-z0-9._-]`` label validation, ``port`` only when it is a real
+    integer in 1..65535 (otherwise the default 8765 is used with a warning),
+    and ``platform`` is reduced to a known platform or a strict safe token.
+    The English output is pure ASCII (cp1252-safe).
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    plat = _diag_normalize_platform(platform)
+    port_value, port_ok = _diag_validate_port(DEFAULT_PORT if port is None else port)
+    if not port_ok:
+        port_value = DEFAULT_PORT
+    label_value, label_ok = _diag_resolve_label(label, plat)
+    custom_label = label_ok and label is not None and label_value != _DIAG_DEFAULT_LABELS[plat]
+    label_flag = f" --label {label_value}" if custom_label else ""
+    url = f"http://127.0.0.1:{port_value}"
+
+    warnings = []
+    if not port_ok:
+        warnings.append(
+            f"端口无效，已回退默认 {DEFAULT_PORT}。" if is_zh
+            else f"Invalid port ignored; using default {DEFAULT_PORT}."
+        )
+    if not label_ok:
+        warnings.append(
+            f"label 无效（仅允许字母、数字、`.`、`_`、`-`），已回退默认值 `{label_value}`。" if is_zh
+            else f"Invalid label ignored (letters, digits, `.`, `_`, `-` only); using default `{label_value}`."
+        )
+
+    names = {"darwin": "macOS (launchd)", "linux": "Linux (systemd --user)",
+             "win32": "Windows (Task Scheduler)"}
+    unit = _DIAG_UNIT_LOCATIONS.get(plat, "").format(label=label_value)
+    lines = []
+    if plat == "unsupported":
+        shown = _checklist_safe_platform_name(platform if platform is not None else sys.platform)
+        if is_zh:
+            lines.append("### tokens 后台服务安装清单（不支持的平台）")
+        else:
+            lines.append("### tokens service install checklist (unsupported platform)")
+        lines.append("")
+        lines.extend(f"> {w}" for w in warnings)
+        if warnings:
+            lines.append("")
+        if is_zh:
+            lines += [
+                f"平台 `{shown}` 暂无自动后台服务支持（仅支持 macOS launchd、Linux systemd --user，Windows 提供任务计划程序指引）。不会给出未经验证的命令。",
+                "",
+                "#### 1. 安装",
+                f"- 请在前台运行：`tokens serve --port {port_value}`",
+                "",
+                "#### 2. 验证",
+                f"- 浏览器打开 {url}",
+                "",
+                "#### 3. 日志与漂移检查",
+                "- 本平台没有托管服务文件或日志，无需漂移检查。",
+                "",
+                "#### 4. 卸载回滚",
+                "- 在运行的终端按 `Ctrl+C` 即可停止。",
+            ]
+        else:
+            lines += [
+                f"Platform `{shown}` has no automatic background service support (macOS launchd and Linux systemd --user are supported; Windows gets Task Scheduler guidance). No unverified commands are suggested.",
+                "",
+                "#### 1. Install",
+                f"- Run in the foreground: `tokens serve --port {port_value}`",
+                "",
+                "#### 2. Verify",
+                f"- Open {url} in a browser.",
+                "",
+                "#### 3. Log & Drift Check",
+                "- No managed service file or log exists on this platform; no drift check needed.",
+                "",
+                "#### 4. Rollback",
+                "- Press `Ctrl+C` in the running terminal to stop.",
+            ]
+        return "\n".join(lines) + "\n"
+
+    if plat == "darwin":
+        log_cmds = ["tokens service status --tail-logs 20", "tail -n 50 ~/Library/Logs/tokens-serve.log"]
+    elif plat == "linux":
+        log_cmds = ["tokens service status --tail-logs 20", f"journalctl --user -u {label_value} -n 50 --no-pager"]
+    else:
+        log_cmds = ['schtasks /Query /TN "TokensServe" /V /FO LIST']
+    status_cmd = f"tokens service status --port {port_value}{label_flag}"
+    install_cmd = f"tokens service install --port {port_value}{label_flag}"
+    uninstall_cmd = f"tokens service uninstall{label_flag}"
+
+    if is_zh:
+        lines.append(f"### tokens 后台服务安装清单 - {names[plat]}")
+        lines.append("")
+        lines.extend(f"> {w}" for w in warnings)
+        if warnings:
+            lines.append("")
+        lines += [
+            "| 项目 | 值 |",
+            "| --- | --- |",
+            f"| 端口 | `{port_value}` |",
+            f"| 标识 | `{label_value}` |",
+            f"| 服务文件 | `{unit}` |",
+            "",
+            "#### 1. 安装",
+        ]
+        if plat == "win32":
+            lines += [
+                f"- `{install_cmd}`（Windows 仅打印任务计划程序指引，不会自动修改系统）",
+            ]
+        else:
+            lines += [f"- `{install_cmd}`"]
+        lines += [
+            "",
+            "#### 2. 验证",
+            f"- `{status_cmd}`",
+            f"- 浏览器打开 {url}（仅限本机回环地址）",
+            "",
+            "#### 3. 日志与漂移检查",
+        ]
+        lines += [f"- `{c}`" for c in log_cmds]
+        lines += [
+            (
+                f"- 漂移检查：重新运行 `tokens service print --port {port_value}{label_flag}`，对比其 schtasks 命令与现有任务"
+                if plat == "win32"
+                else f"- 漂移检查：对比 `tokens service print --port {port_value}{label_flag}` 与服务文件 `{unit}`"
+            ),
+            "",
+            "#### 4. 卸载回滚",
+            f"- `{uninstall_cmd}`",
+        ]
+        if plat == "win32":
+            lines.append('- `schtasks /Delete /TN "TokensServe" /F`')
+    else:
+        lines.append(f"### tokens service install checklist - {names[plat]}")
+        lines.append("")
+        lines.extend(f"> {w}" for w in warnings)
+        if warnings:
+            lines.append("")
+        lines += [
+            "| Item | Value |",
+            "| --- | --- |",
+            f"| Port | `{port_value}` |",
+            f"| Label | `{label_value}` |",
+            f"| Service file | `{unit}` |",
+            "",
+            "#### 1. Install",
+        ]
+        if plat == "win32":
+            lines += [
+                f"- `{install_cmd}` (on Windows this only prints Task Scheduler guidance and does not modify the system)",
+            ]
+        else:
+            lines += [f"- `{install_cmd}`"]
+        lines += [
+            "",
+            "#### 2. Verify",
+            f"- `{status_cmd}`",
+            f"- Open {url} in a browser (loopback only)",
+            "",
+            "#### 3. Log & Drift Check",
+        ]
+        lines += [f"- `{c}`" for c in log_cmds]
+        lines += [
+            (
+                f"- Drift: re-run `tokens service print --port {port_value}{label_flag}` and compare its schtasks command with the existing task"
+                if plat == "win32"
+                else f"- Drift: compare `tokens service print --port {port_value}{label_flag}` with the service file `{unit}`"
+            ),
+            "",
+            "#### 4. Rollback",
+            f"- `{uninstall_cmd}`",
+        ]
+        if plat == "win32":
+            lines.append('- `schtasks /Delete /TN "TokensServe" /F`')
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------------------
 # High-level actions
 # ---------------------------------------------------------------------------
