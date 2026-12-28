@@ -2890,5 +2890,358 @@ class WatchCompactQuietHudTests(unittest.TestCase):
         self.assertIn("ALERT $2.50>=$2.00", rendered)
 
 
+class WatchBurnRunwayTrendTests(unittest.TestCase):
+    """Tests for budget runway estimation and burn velocity trend helpers."""
+
+    def test_compute_budget_runway_priority_and_unconfigured(self) -> None:
+        import copy
+
+        snap = _make_snapshot(
+            cost_usd=2.50,
+            generated_at="2026-11-12T10:00:00+00:00",
+        )
+        snap_before = copy.deepcopy(snap)
+        cfg = {"monthly_usd": 100.0, "daily_usd": 10.0}
+        cfg_before = copy.deepcopy(cfg)
+
+        # daily_budget takes precedence over alert_usd
+        got = watch_cli.compute_budget_runway(
+            snap, budget_cfg=cfg, alert_usd=Decimal("5.00")
+        )
+        self.assertIsNotNone(got)
+        assert got is not None
+        self.assertEqual(got["basis"], "daily_budget")
+        self.assertEqual(got["limit_usd"], 10.0)
+        self.assertEqual(got["cost_usd"], 2.5)
+        self.assertEqual(got["remaining_usd"], 7.5)
+        self.assertEqual(got["burn_rate_usd_per_hour"], 0.25)
+        self.assertEqual(got["runway_hours"], 30.0)
+        self.assertEqual(got["runway_seconds"], 108000)
+        self.assertEqual(got["status"], "healthy")
+        self.assertEqual(snap, snap_before)
+        self.assertEqual(cfg, cfg_before)
+
+        # Fallback to alert_usd when no daily_usd (monthly_usd alone is ignored)
+        alert_only = watch_cli.compute_budget_runway(
+            snap, budget_cfg={"monthly_usd": 100.0}, alert_usd=Decimal("4.00")
+        )
+        self.assertIsNotNone(alert_only)
+        assert alert_only is not None
+        self.assertEqual(alert_only["basis"], "alert_usd")
+        self.assertEqual(alert_only["limit_usd"], 4.0)
+        self.assertEqual(alert_only["remaining_usd"], 1.5)
+        self.assertEqual(alert_only["runway_hours"], 6.0)
+        self.assertEqual(alert_only["status"], "healthy")
+
+        # Neither daily_usd nor alert_usd -> None (never fabricate)
+        self.assertIsNone(watch_cli.compute_budget_runway(snap))
+        self.assertIsNone(
+            watch_cli.compute_budget_runway(snap, budget_cfg={"monthly_usd": 100.0})
+        )
+        self.assertIsNone(
+            watch_cli.compute_budget_runway(snap, budget_cfg={"daily_usd": None})
+        )
+
+    def test_compute_budget_runway_statuses_and_guards(self) -> None:
+        # Exhausted (equal and over)
+        for cost in (5.0, 6.25):
+            snap = _make_snapshot(cost_usd=cost, generated_at="2026-11-12T10:00:00+00:00")
+            res = watch_cli.compute_budget_runway(snap, budget_cfg={"daily_usd": 5.0})
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["status"], "exhausted")
+            self.assertEqual(res["remaining_usd"], 0.0)
+            self.assertEqual(res["runway_hours"], 0.0)
+            self.assertEqual(res["runway_seconds"], 0)
+
+        # Idle (zero burn rate must not divide by zero or fake 0h)
+        idle_snap = _make_snapshot(cost_usd=0.0, generated_at="2026-11-12T10:00:00+00:00")
+        idle = watch_cli.compute_budget_runway(idle_snap, budget_cfg={"daily_usd": 5.0})
+        self.assertIsNotNone(idle)
+        assert idle is not None
+        self.assertEqual(idle["status"], "idle")
+        self.assertIsNone(idle["runway_hours"])
+        self.assertIsNone(idle["runway_seconds"])
+        self.assertEqual(idle["remaining_usd"], 5.0)
+
+        # Critical (< 1.0h): cost=4.80 at 10h -> 0.48/h, rem=0.20 -> 0.4167h
+        crit_snap = _make_snapshot(cost_usd=4.80, generated_at="2026-11-12T10:00:00+00:00")
+        crit = watch_cli.compute_budget_runway(crit_snap, budget_cfg={"daily_usd": 5.0})
+        assert crit is not None
+        self.assertEqual(crit["status"], "critical")
+        self.assertAlmostEqual(crit["runway_hours"], 0.4167, places=4)
+
+        # Tight (1.0h <= runway < 3.0h): cost=4.50 at 10h -> 0.45/h, rem=0.50 -> 1.1111h
+        tight_snap = _make_snapshot(cost_usd=4.50, generated_at="2026-11-12T10:00:00+00:00")
+        tight = watch_cli.compute_budget_runway(tight_snap, budget_cfg={"daily_usd": 5.0})
+        assert tight is not None
+        self.assertEqual(tight["status"], "tight")
+        self.assertAlmostEqual(tight["runway_hours"], 1.1111, places=4)
+
+        # Healthy (>= 3.0h)
+        healthy_snap = _make_snapshot(cost_usd=2.00, generated_at="2026-11-12T10:00:00+00:00")
+        healthy = watch_cli.compute_budget_runway(healthy_snap, budget_cfg={"daily_usd": 5.0})
+        assert healthy is not None
+        self.assertEqual(healthy["status"], "healthy")
+        self.assertEqual(healthy["runway_hours"], 15.0)
+
+        # Negative zero normalized and strict JSON
+        neg_zero_snap = _make_snapshot(cost_usd=-0.0, generated_at="2026-11-12T10:00:00+00:00")
+        nz = watch_cli.compute_budget_runway(neg_zero_snap, budget_cfg={"daily_usd": 5.0})
+        assert nz is not None
+        self.assertNotIn("-0.0", json.dumps(nz, allow_nan=False))
+
+        # Unavailable / malformed / bool / NaN / Inf / negative inputs
+        for bad_snap in (
+            None,
+            {},
+            {"has_snapshot": False, "cost_usd": 1.0},
+            _make_snapshot(cost_usd=None),
+            _make_snapshot(cost_usd=True),
+            _make_snapshot(cost_usd=False),
+            _make_snapshot(cost_usd=-1.0),
+            _make_snapshot(cost_usd=float("nan")),
+            _make_snapshot(cost_usd=float("inf")),
+            _make_snapshot(cost_usd="2.0"),
+        ):
+            with self.subTest(bad_snap=bad_snap):
+                self.assertIsNone(
+                    watch_cli.compute_budget_runway(bad_snap, budget_cfg={"daily_usd": 5.0})
+                )
+
+        valid_snap = _make_snapshot(cost_usd=1.0, generated_at="2026-11-12T10:00:00+00:00")
+        for bad_limit in (None, False, True, 0, -5.0, float("nan"), float("inf"), "5.0"):
+            with self.subTest(bad_limit=bad_limit):
+                self.assertIsNone(
+                    watch_cli.compute_budget_runway(
+                        valid_snap,
+                        budget_cfg={"daily_usd": bad_limit},
+                        alert_usd=bad_limit,
+                    )
+                )
+
+    def test_format_budget_runway_bilingual_and_cp1252(self) -> None:
+        cases = [
+            ({"status": "exhausted"}, "over", "over", "已超额", "已超额"),
+            ({"status": "idle"}, "idle", "idle", "空闲", "空闲"),
+            ({"status": "critical", "runway_seconds": 30}, "<1m left", "<1m", "<1分余量", "<1分"),
+            ({"status": "critical", "runway_seconds": 2700}, "~45m left", "~45m", "余量~45分", "~45分"),
+            ({"status": "tight", "runway_seconds": 8100}, "~2h 15m left", "~2h15m", "余量~2小时15分", "~2时15分"),
+            ({"status": "healthy", "runway_seconds": 10800}, "~3h left", "~3h", "余量~3小时", "~3时"),
+            ({"status": "healthy", "runway_seconds": 360000}, ">99h left", ">99h", ">99小时", ">99小时"),
+        ]
+        for runway, en_full, en_cmp, zh_full, zh_cmp in cases:
+            with self.subTest(runway=runway):
+                got_en = watch_cli.format_budget_runway(runway, lang="en", compact=False)
+                got_en_c = watch_cli.format_budget_runway(runway, lang="en", compact=True)
+                got_zh = watch_cli.format_budget_runway(runway, lang="zh", compact=False)
+                got_zh_c = watch_cli.format_budget_runway(runway, lang="zh", compact=True)
+                self.assertEqual(got_en, en_full)
+                self.assertEqual(got_en_c, en_cmp)
+                self.assertEqual(got_zh, zh_full)
+                self.assertEqual(got_zh_c, zh_cmp)
+                got_en.encode("ascii")
+                got_en.encode("cp1252")
+                got_en_c.encode("ascii")
+                got_en_c.encode("cp1252")
+
+        for bad in (None, {}, {"status": "healthy"}, {"status": "healthy", "runway_seconds": float("nan")}):
+            self.assertEqual(watch_cli.format_budget_runway(bad), "")
+
+    def test_compute_burn_trend_poll_and_hourly_fallback(self) -> None:
+        import copy
+
+        prev = _make_snapshot(cost_usd=1.00, generated_at="2026-11-12T10:00:00+00:00")
+        cur_up = _make_snapshot(cost_usd=1.20, generated_at="2026-11-12T10:00:00+00:00")
+        cur_copy = copy.deepcopy(cur_up)
+        prev_copy = copy.deepcopy(prev)
+
+        up = watch_cli.compute_burn_trend(cur_up, prev)
+        self.assertEqual(up, {"direction": "up", "delta_pct": 20.0, "source": "poll"})
+        self.assertEqual(cur_up, cur_copy)
+        self.assertEqual(prev, prev_copy)
+
+        cur_down = _make_snapshot(cost_usd=0.75, generated_at="2026-11-12T10:00:00+00:00")
+        self.assertEqual(
+            watch_cli.compute_burn_trend(cur_down, prev),
+            {"direction": "down", "delta_pct": -25.0, "source": "poll"},
+        )
+
+        # Deadzone (< 5.0% -> flat) and exact boundary (5.0% -> up / down)
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(cost_usd=1.04, generated_at="2026-11-12T10:00:00+00:00"), prev
+            ),
+            {"direction": "flat", "delta_pct": 4.0, "source": "poll"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(cost_usd=0.951, generated_at="2026-11-12T10:00:00+00:00"), prev
+            ),
+            {"direction": "flat", "delta_pct": -4.9, "source": "poll"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(cost_usd=1.05, generated_at="2026-11-12T10:00:00+00:00"), prev
+            ),
+            {"direction": "up", "delta_pct": 5.0, "source": "poll"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(cost_usd=0.95, generated_at="2026-11-12T10:00:00+00:00"), prev
+            ),
+            {"direction": "down", "delta_pct": -5.0, "source": "poll"},
+        )
+
+        # Zero baseline -> positive (no ZeroDivisionError, delta_pct=None) and both zero
+        zero_prev = _make_snapshot(cost_usd=0.0, generated_at="2026-11-12T10:00:00+00:00")
+        self.assertEqual(
+            watch_cli.compute_burn_trend(cur_up, zero_prev),
+            {"direction": "up", "delta_pct": None, "source": "poll"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(zero_prev, zero_prev),
+            {"direction": "flat", "delta_pct": 0.0, "source": "poll"},
+        )
+
+        # Tiny negative rounding to -0.0 must normalize to 0.0
+        big_prev = _make_snapshot(cost_usd=1000.0, generated_at="2026-11-12T10:00:00+00:00")
+        tiny_down = _make_snapshot(cost_usd=999.9, generated_at="2026-11-12T10:00:00+00:00")
+        flat_nz = watch_cli.compute_burn_trend(tiny_down, big_prev)
+        self.assertEqual(flat_nz, {"direction": "flat", "delta_pct": 0.0, "source": "poll"})
+        self.assertNotIn("-0.0", json.dumps(flat_nz, allow_nan=False))
+
+        # Hourly fallback (including trailing zero future hours and dict buckets)
+        self.assertEqual(
+            watch_cli.compute_burn_trend(_make_snapshot(hourly_tokens=[100, 150, 0, 0])),
+            {"direction": "up", "delta_pct": 50.0, "source": "hourly"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(hourly_tokens=[{"tokens": 200}, {"tokens": 100}])
+            ),
+            {"direction": "down", "delta_pct": -50.0, "source": "hourly"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(_make_snapshot(hourly_tokens=[0, 100])),
+            {"direction": "up", "delta_pct": None, "source": "hourly"},
+        )
+        self.assertEqual(
+            watch_cli.compute_burn_trend(_make_snapshot(hourly_tokens=[0, 0, 0])),
+            {"direction": "flat", "delta_pct": 0.0, "source": "hourly"},
+        )
+        # Insufficient / malformed inputs -> None
+        self.assertIsNone(watch_cli.compute_burn_trend(None))
+        self.assertIsNone(watch_cli.compute_burn_trend(_make_snapshot(hourly_tokens=[100, 0, 0])))
+        self.assertIsNone(watch_cli.compute_burn_trend(_make_snapshot(hourly_tokens=[True, float("nan")])))
+        self.assertIsNone(watch_cli.compute_burn_trend(_make_snapshot()))
+
+        # Malformed previous falls back cleanly to hourly
+        self.assertEqual(
+            watch_cli.compute_burn_trend(
+                _make_snapshot(hourly_tokens=[100, 120]),
+                _make_snapshot(cost_usd=float("nan")),
+            ),
+            {"direction": "up", "delta_pct": 20.0, "source": "hourly"},
+        )
+
+        # Glyphs (ASCII vs Unicode)
+        self.assertEqual(watch_cli.format_burn_trend_glyph(up, unicode_ok=False), "^")
+        self.assertEqual(watch_cli.format_burn_trend_glyph({"direction": "down"}, unicode_ok=False), "v")
+        self.assertEqual(watch_cli.format_burn_trend_glyph({"direction": "flat"}, unicode_ok=False), "=")
+        self.assertEqual(watch_cli.format_burn_trend_glyph(up, unicode_ok=True), "\u2191")
+        self.assertEqual(watch_cli.format_burn_trend_glyph({"direction": "down"}, unicode_ok=True), "\u2193")
+        self.assertEqual(watch_cli.format_burn_trend_glyph({"direction": "flat"}, unicode_ok=True), "\u2192")
+        self.assertEqual(watch_cli.format_burn_trend_glyph(None), "")
+
+    def test_runway_and_trend_hud_json_and_oneline_integration(self) -> None:
+        # Tight daily budget (cost=4.50 at 10:00 -> 0.45/h, limit=5.00 -> ~1.1111h = ~1h 7m left)
+        snap = _make_snapshot(
+            cost_usd=4.50,
+            tokens=450_000,
+            generated_at="2026-11-12T10:00:00+00:00",
+            hourly_tokens=[0] * 8 + [20_000, 30_000] + [0] * 14,
+            cache_hit_rate=0.75,
+        )
+        cfg = {"daily_usd": 5.0}
+
+        # build_payload / --json contract
+        payload = watch_cli.build_payload(snap, budget_cfg=cfg)
+        self.assertEqual(payload["budget_runway"]["status"], "tight")
+        self.assertEqual(payload["budget_runway"]["basis"], "daily_budget")
+        self.assertEqual(payload["burn_trend"], {"direction": "up", "delta_pct": 50.0, "source": "hourly"})
+        dumped = json.dumps(payload, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+        self.assertIsNone(_NAN_INF_RE.search(dumped))
+
+        # CLI --json unavailable -> null runway & trend
+        with _patch_fetch_line(mock.Mock(return_value=(None, "offline"))), \
+                mock.patch.object(budget_cli, "load_budget", return_value=None):
+            err_code, err_out, _ = _invoke_watch_non_tty(["--once", "--json"])
+        self.assertEqual(err_code, 1)
+        err_data = json.loads(err_out)
+        self.assertIsNone(err_data["budget_runway"])
+        self.assertIsNone(err_data["burn_trend"])
+
+        # CLI --demo --json includes burn_trend and null budget_runway
+        d_code, d_out, d_err = _invoke_watch_non_tty(["--demo", "--once", "--json"])
+        self.assertEqual(d_code, 0, d_err)
+        d_data = json.loads(d_out)
+        self.assertIsNone(d_data["budget_runway"])
+        self.assertIsInstance(d_data["burn_trend"], dict)
+        self.assertEqual(d_data["burn_trend"]["source"], "hourly")
+        self.assertNotIn("-0.0", d_out)
+
+        # Standard render_frame EN (cp1252-safe) and ZH (Unicode arrow + ASCII fallback)
+        frame_en = watch_cli.render_frame(snap, None, width=80, lang="en", budget_cfg=cfg)
+        burn_en = next(l for l in frame_en.splitlines() if l.startswith("Burn"))
+        burn_en.encode("cp1252")
+        self.assertIn("^", burn_en)
+        self.assertIn("~1h 7m left", burn_en)
+        self.assertEqual(_find_control_chars(frame_en), [])
+
+        frame_zh = watch_cli.render_frame(
+            snap, None, width=80, lang="zh", budget_cfg=cfg, unicode_ok=True
+        )
+        burn_zh = next(l for l in frame_zh.splitlines() if l.startswith("燃烧率"))
+        self.assertIn("\u2191", burn_zh)
+        self.assertIn("余量~1小时7分", burn_zh)
+        frame_zh_ascii = watch_cli.render_frame(
+            snap, None, width=80, lang="zh", budget_cfg=cfg, unicode_ok=False
+        )
+        self.assertIn("^", frame_zh_ascii)
+
+        # Compact HUD stays 3-4 lines, bounded width, EN strictly ASCII/cp1252
+        for lang in ("en", "zh"):
+            comp = watch_cli.render_frame(
+                snap, None, width=56, lang=lang, budget_cfg=cfg, compact=True
+            )
+            lines = comp.splitlines()
+            self.assertIn(len(lines), (3, 4), comp)
+            for line in lines:
+                self.assertLessEqual(watch_cli._display_width(line), 56, line)
+            self.assertEqual(_find_control_chars(comp), [])
+            if lang == "en":
+                comp.encode("ascii")
+                comp.encode("cp1252")
+                self.assertIn("~1h7m", lines[1])
+                self.assertIn("^", lines[1])
+            else:
+                self.assertIn("~1时7分", lines[1])
+                self.assertIn("^", lines[1])
+
+        # Oneline stays single line with trend glyph and actionable runway
+        ol_en = watch_cli.render_oneline(snap, None, lang="en", budget_cfg=cfg)
+        ol_zh = watch_cli.render_oneline(snap, None, lang="zh", budget_cfg=cfg)
+        self.assertNotIn("\n", ol_en)
+        self.assertNotIn("\n", ol_zh)
+        ol_en.encode("ascii")
+        ol_en.encode("cp1252")
+        self.assertIn("tok/h ^", ol_en)
+        self.assertIn("~1h7m", ol_en)
+        self.assertIn("tok/时 ^", ol_zh)
+        self.assertIn("~1时7分", ol_zh)
+
+
 if __name__ == "__main__":
     unittest.main()
