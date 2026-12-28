@@ -52,6 +52,8 @@ class AutoSourceTests(unittest.TestCase):
                 "PI_CODING_AGENT_DIR": "",
                 "TOKENS_QWEN_DIR": "",
                 "QWEN_HOME": "",
+                "TOKENS_CCR_DB": str(self.root / "ccr" / "usage.sqlite"),
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
             }),
         ]
         for patcher in self.patches:
@@ -576,6 +578,8 @@ class ReaderCheckupMultiSourceTests(unittest.TestCase):
                 "PI_CODING_AGENT_DIR": "",
                 "TOKENS_QWEN_DIR": "",
                 "QWEN_HOME": "",
+                "TOKENS_CCR_DB": str(self.root / "ccr" / "usage.sqlite"),
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
             }),
         ]
         for patcher in self.patches:
@@ -755,7 +759,7 @@ class ReaderCheckupMultiSourceTests(unittest.TestCase):
         payload = json.loads(stdout)
         self._assert_schema(
             payload,
-            ("gemini", "opencode", "antigravity", "claude", "codex", "pi", "qwen"),
+            ("gemini", "opencode", "antigravity", "claude", "codex", "pi", "qwen", "ccr"),
         )
         for item in payload["sources"].values():
             self.assertEqual("missing", item["status"])
@@ -1075,6 +1079,430 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         for bad_total in (float("nan"), float("inf"), float("-inf"), -1, True, "10"):
             with self.assertRaises(ValueError):
                 demo.describe_demo_sources([{"source": "claude", "model": "claude-sonnet-5.5", "total": bad_total}])
+
+
+_CCR_SCHEMA = """
+CREATE TABLE usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT 'unknown',
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT 'unknown',
+    logical_model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'unknown',
+    credential_id TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    cost_source TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX usage_events_path_idx ON usage_events(path);
+CREATE INDEX usage_events_created_at_idx ON usage_events(created_at);
+"""
+
+
+class CcrUsageReaderTests(unittest.TestCase):
+    def _create_ccr_db(self, db_path: Path, rows, *, wal: bool = False):
+        import sqlite3
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path))
+        try:
+            if wal:
+                con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(_CCR_SCHEMA)
+            con.executemany(
+                """
+                INSERT INTO usage_events (
+                    created_at, request_id, client, method, path, model,
+                    logical_model, provider, credential_id, status_code,
+                    duration_ms, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, total_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_path_resolution_discover_and_wal_signature(self):
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            expected_default = os.path.normpath(
+                os.path.join(str(fake_home), ".claude-code-router", "app-data", "usage.sqlite")
+            )
+            self.assertEqual(expected_default, ccr_usage.resolve_default_db(home=str(fake_home)))
+            self.assertEqual([], ccr_usage.discover(env={}, home=str(fake_home)))
+
+            # Direct DB path in directory and nested app-data/usage.sqlite
+            direct_dir = root / "direct"
+            direct_db = direct_dir / "usage.sqlite"
+            self._create_ccr_db(direct_db, [])
+            self.assertEqual(
+                os.path.normpath(str(direct_db)),
+                ccr_usage.resolve_db_path(env={"TOKENS_CCR_DB": str(direct_dir)}),
+            )
+            self.assertEqual(
+                [os.path.normpath(str(direct_db))],
+                ccr_usage.discover(env={"TOKENS_CCR_DB": str(direct_dir)}),
+            )
+
+            nested_dir = root / "nested"
+            nested_db = nested_dir / "app-data" / "usage.sqlite"
+            self._create_ccr_db(nested_db, [])
+            self.assertEqual(
+                os.path.normpath(str(nested_db)),
+                ccr_usage.resolve_db_path(env={"TOKENS_CCR_DB": str(nested_dir)}),
+            )
+
+            # Reject directory, symlink, dead link, NUL byte, FIFO
+            self.assertEqual([], ccr_usage.discover(env={"TOKENS_CCR_DB": str(root / "empty.sqlite\x00x")}))
+            link = root / "link.sqlite"
+            os.symlink(str(direct_db), str(link))
+            self.assertEqual([], ccr_usage.discover(env={"TOKENS_CCR_DB": str(link)}))
+            dead = root / "dead.sqlite"
+            os.symlink(str(root / "missing.sqlite"), str(dead))
+            self.assertEqual([], ccr_usage.discover(env={"TOKENS_CCR_DB": str(dead)}))
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.sqlite"
+                os.mkfifo(str(fifo))
+                self.assertEqual([], ccr_usage.discover(env={"TOKENS_CCR_DB": str(fifo)}))
+                with self.assertRaises(OSError):
+                    ccr_usage.parse_state(str(fifo))
+
+            # wal_signature
+            self.assertEqual("nowal", ccr_usage.wal_signature(str(direct_db)))
+            wal_file = Path(str(direct_db) + "-wal")
+            wal_file.write_bytes(b"wal-bytes")
+            st = os.lstat(str(wal_file))
+            self.assertEqual(f"{st.st_mtime_ns}|{st.st_size}", ccr_usage.wal_signature(str(direct_db)))
+
+    def test_default_skips_anthropic_filters_dedups_and_protects_privacy(self):
+        from tokens_cli import ccr_usage
+
+        secret_cred = "cred-SUPER-SECRET-TOKEN-991"
+        secret_req_1 = "req-PRIVATE-ID-001"
+        secret_req_2 = "req-PRIVATE-ID-002"
+        rows = [
+            # Anthropic /v1/messages (skipped by default to avoid double-counting Claude Code)
+            ("2026-12-10T08:00:00.123Z", "req-anth-1", "claude", "POST", "/v1/messages",
+             "claude-sonnet-4", "anthropic/claude-sonnet-4", "anthropic", secret_cred,
+             200, 120, 500, 100, 200, 50, 850),
+            # Valid /v1/chat/completions with logical_model + cache read/write
+            ("2026-12-10T09:00:00.500Z", secret_req_1, "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred,
+             200, 80, 100, 40, 20, 10, 170),
+            # Duplicate request_id must be ignored
+            ("2026-12-10T09:00:01.000Z", secret_req_1, "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred,
+             200, 80, 999, 999, 0, 0, 1998),
+            # Valid /v1/responses falling back to model when logical_model is empty
+            ("2026-12-10T10:00:00Z", secret_req_2, "script", "POST", "/v1/responses",
+             "glm-5.3-flash", "", "zhipu", secret_cred,
+             200, 60, 50, 30, 10, 0, 90),
+            # Non-2xx status codes skipped (not partial)
+            ("2026-12-10T11:00:00Z", "req-400", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 400, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T11:01:00Z", "req-401", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 401, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T11:02:00Z", "req-429", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 429, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T11:03:00Z", "req-500", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 500, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T11:04:00Z", "req-502", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 502, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T11:05:00Z", "req-503", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 503, 10, 10, 5, 0, 0, 15),
+            # Zero-token row skipped (not partial)
+            ("2026-12-10T12:00:00Z", "req-zero", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, 0, 0, 0, 0, 0),
+            # Malformed rows counted in partial
+            ("not-a-timestamp", "req-bad-ts", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, 10, 5, 0, 0, 15),
+            ("2026-12-10T13:00:00Z", "req-neg", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, -5, 5, 0, 0, 0),
+            ("2026-12-10T13:01:00Z", "req-str", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, "bad", 5, 0, 0, 5),
+            ("2026-12-10T13:02:00Z", "req-flt", "codex", "POST", "/v1/chat/completions",
+             "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, 1.5, 5, 0, 0, 6),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "private-host-dir" / "usage.sqlite"
+            self._create_ccr_db(db, rows, wal=True)
+            before_files = sorted(p.name for p in db.parent.iterdir())
+
+            records, partial = ccr_usage.parse_state(str(db))
+            self.assertEqual(4, partial)
+            self.assertEqual(2, len(records))
+            self.assertEqual(before_files, sorted(p.name for p in db.parent.iterdir()))
+
+            first, second = records
+            self.assertEqual("ccr", first["source"])
+            self.assertEqual("zhipu/glm-5.4", first["model"])
+            self.assertEqual(100, first["input"])
+            self.assertEqual(40, first["output"])
+            self.assertEqual(20, first["cache_read"])
+            self.assertEqual(10, first["cache_write"])
+            self.assertEqual(170, first["total"])
+            self.assertIsNone(first["session"])
+            self.assertIsNone(first["cwd"])
+            self.assertFalse(first["billing"]["uncertain"])
+            self.assertEqual([100, 40, 20, 10, 0], first["billing"]["parts"])
+
+            self.assertEqual("glm-5.3-flash", second["model"])
+            self.assertEqual(90, second["total"])
+
+            # Explicit include_anthropic=True and env TOKENS_CCR_INCLUDE_ANTHROPIC=1
+            all_records, all_partial = ccr_usage.parse_state(str(db), include_anthropic=True)
+            self.assertEqual(4, all_partial)
+            self.assertEqual(3, len(all_records))
+            env_records, _ = ccr_usage.parse_state(
+                str(db), env={"TOKENS_CCR_INCLUDE_ANTHROPIC": "1"}
+            )
+            self.assertEqual(3, len(env_records))
+
+            # Privacy: zero leakage in records and inspect_ccr_store()
+            info = ccr_usage.inspect_ccr_store(env={"TOKENS_CCR_DB": str(db)})
+            self.assertEqual("~/.claude-code-router/app-data/usage.sqlite", info["display_path"])
+            self.assertTrue(info["configured_override"])
+            self.assertTrue(info["exists"])
+            self.assertEqual("ok", info["status"])
+            self.assertEqual("non_anthropic", info["mode"])
+            for blob in (json.dumps(all_records), json.dumps(info)):
+                for secret in (secret_cred, secret_req_1, secret_req_2, "req-anth-1", "private-host-dir", str(tmp)):
+                    self.assertNotIn(secret, blob)
+
+    def test_explain_query_plan_uses_path_index(self):
+        import sqlite3
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite"
+            self._create_ccr_db(db, [
+                ("2026-12-10T09:00:00Z", "r1", "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", "", 200, 10, 10, 5, 0, 0, 15),
+                ("2026-12-10T09:01:00Z", "r2", "claude", "POST", "/v1/messages",
+                 "claude-sonnet-4", "", "anthropic", "", 200, 10, 10, 5, 0, 0, 15),
+            ])
+            con = sqlite3.connect(str(db))
+            try:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(usage_events)").fetchall()}
+                sql, params = ccr_usage._build_query(cols, include_anthropic=False)
+                plan = " | ".join(
+                    str(row[-1]) for row in con.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+                )
+            finally:
+                con.close()
+            self.assertIn("USING INDEX usage_events_path_idx", plan)
+            self.assertNotIn("SCAN usage_events", plan)
+
+    def test_corrupt_missing_table_missing_cols_and_minimal_schema(self):
+        import sqlite3
+        from tokens_cli import ccr_usage, readers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Corrupt non-SQLite file
+            corrupt = root / "corrupt.sqlite"
+            corrupt.write_bytes(b"not a sqlite database at all")
+            with self.assertRaises(readers.CorruptSourceFile) as ctx:
+                ccr_usage.parse_state(str(corrupt))
+            self.assertEqual("ccr", ctx.exception.source)
+
+            # Missing usage_events table
+            empty_db = root / "empty.sqlite"
+            con = sqlite3.connect(str(empty_db))
+            con.execute("CREATE TABLE other (id INTEGER)")
+            con.commit()
+            con.close()
+            with self.assertRaises(readers.CorruptSourceFile):
+                ccr_usage.parse_state(str(empty_db))
+
+            # Missing core column
+            missing_col = root / "missing_col.sqlite"
+            con = sqlite3.connect(str(missing_col))
+            con.execute("CREATE TABLE usage_events (created_at TEXT, model TEXT, input_tokens INT)")
+            con.commit()
+            con.close()
+            with self.assertRaises(readers.CorruptSourceFile):
+                ccr_usage.parse_state(str(missing_col))
+
+            # Minimal valid table without path/status_code/cache/request_id/logical_model
+            minimal = root / "minimal.sqlite"
+            con = sqlite3.connect(str(minimal))
+            con.execute(
+                "CREATE TABLE usage_events (created_at TEXT, model TEXT, input_tokens INT, output_tokens INT)"
+            )
+            con.execute(
+                "INSERT INTO usage_events VALUES ('2026-12-10T10:00:00Z', 'glm-5.4', 12, 8)"
+            )
+            con.commit()
+            con.close()
+            records, partial = ccr_usage.parse_state(str(minimal))
+            self.assertEqual(0, partial)
+            self.assertEqual(1, len(records))
+            self.assertEqual(20, records[0]["total"])
+            self.assertEqual("glm-5.4", records[0]["model"])
+
+    def test_wal_uncheckpointed_and_readonly_dir_no_side_effects(self):
+        import sqlite3
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_dir = Path(tmp) / "ro"
+            ro_dir.mkdir()
+            db = ro_dir / "usage.sqlite"
+            self._create_ccr_db(db, [
+                ("2026-12-10T09:00:00Z", "r1", "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", "", 200, 10, 20, 10, 0, 0, 30),
+            ], wal=True)
+            # Remove -wal/-shm after checkpoint to simulate clean snapshot in read-only dir
+            for suffix in ("-wal", "-shm"):
+                p = Path(str(db) + suffix)
+                if p.exists():
+                    p.unlink()
+
+            os.chmod(str(ro_dir), 0o555)
+            try:
+                records, partial = ccr_usage.parse_state(str(db))
+                self.assertEqual(0, partial)
+                self.assertEqual(1, len(records))
+                self.assertEqual(30, records[0]["total"])
+                self.assertFalse(Path(str(db) + "-shm").exists())
+                self.assertFalse(Path(str(db) + "-wal").exists())
+            finally:
+                os.chmod(str(ro_dir), 0o755)
+
+            # Live WAL with uncheckpointed write while reader opens read-only
+            wal_db = Path(tmp) / "live.sqlite"
+            self._create_ccr_db(wal_db, [
+                ("2026-12-10T09:00:00Z", "r1", "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", "", 200, 10, 10, 5, 0, 0, 15),
+            ], wal=True)
+            writer = sqlite3.connect(str(wal_db))
+            try:
+                writer.execute(
+                    "INSERT INTO usage_events (created_at, request_id, method, path, model, logical_model, status_code, input_tokens, output_tokens, total_tokens) "
+                    "VALUES ('2026-12-10T09:05:00Z', 'r2', 'POST', '/v1/chat/completions', 'glm-5.4', 'zhipu/glm-5.4', 200, 20, 10, 30)"
+                )
+                writer.commit()
+                records, partial = ccr_usage.parse_state(str(wal_db))
+                self.assertEqual(0, partial)
+                self.assertEqual(2, len(records))
+                self.assertEqual(45, sum(r["total"] for r in records))
+            finally:
+                writer.close()
+
+    def test_timezone_date_switch_utc_vs_shanghai(self):
+        import subprocess
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "usage.sqlite"
+            # 2026-12-10T20:30:00Z is 2026-12-10 in UTC, 2026-12-11 in Asia/Shanghai
+            self._create_ccr_db(db, [
+                ("2026-12-10T20:30:00Z", "tz-1", "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", "", 200, 10, 10, 5, 0, 0, 15),
+            ])
+            script = (
+                "import json; from tokens_cli import ccr_usage; "
+                f"r, p = ccr_usage.parse_state({str(db)!r}); "
+                "print(json.dumps({'date': r[0]['date'], 'ts': r[0]['ts'], 'partial': p}))"
+            )
+            env_base = dict(os.environ)
+            env_base["PYTHONPATH"] = str(ROOT / "src")
+            out_utc = subprocess.check_output(
+                [sys.executable, "-c", script],
+                env={**env_base, "TZ": "UTC"},
+                text=True,
+            )
+            out_sh = subprocess.check_output(
+                [sys.executable, "-c", script],
+                env={**env_base, "TZ": "Asia/Shanghai"},
+                text=True,
+            )
+            self.assertEqual("2026-12-10", json.loads(out_utc)["date"])
+            self.assertEqual("2026-12-11", json.loads(out_sh)["date"])
+
+    def test_pep562_cold_import_guard(self):
+        import subprocess
+
+        code = (
+            "import sys; import tokens_cli.ccr_usage; "
+            "forbidden = ('sqlite3','urllib','shutil','subprocess','tempfile','json','hashlib'); "
+            "loaded = [m for m in forbidden if m in sys.modules]; "
+            "assert not loaded, f'unexpectedly imported: {loaded}'"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+    def test_reader_checkup_ccr_reconciles_without_leaks(self):
+        import importlib.util
+        from datetime import datetime, timezone
+
+        script = ROOT / "scripts" / "reader_checkup.py"
+        spec = importlib.util.spec_from_file_location("reader_checkup_ccr_mod", script)
+        checkup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checkup)
+
+        secret_cred = "cred-NEVER-LEAK-CHECKUP"
+        secret_req = "req-NEVER-LEAK-CHECKUP"
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "secret-ccr-dir" / "usage.sqlite"
+            self._create_ccr_db(db, [
+                ("2026-12-10T09:00:00Z", "r-anth", "claude", "POST", "/v1/messages",
+                 "claude-sonnet-4", "anthropic/claude-sonnet-4", "anthropic", secret_cred,
+                 200, 10, 500, 100, 0, 0, 600),
+                ("2026-12-10T10:00:00Z", secret_req, "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred,
+                 200, 20, 100, 50, 25, 5, 180),
+                ("2026-12-10T10:01:00Z", secret_req, "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred,
+                 200, 20, 999, 999, 0, 0, 1998),
+                ("2026-12-10T10:02:00Z", "r-err", "codex", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred,
+                 429, 20, 50, 50, 0, 0, 100),
+            ], wal=True)
+            fake_now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"TOKENS_CCR_DB": str(db), "TOKENS_CCR_INCLUDE_ANTHROPIC": ""}), \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch.object(checkup, "datetime") as mock_dt:
+                mock_dt.now.return_value = fake_now.astimezone(config.TZ)
+                mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+                code = checkup.main(["--sources", "ccr", "--days", "14", "--json", "--strict"])
+            self.assertEqual(0, code, stdout.getvalue())
+            payload = json.loads(stdout.getvalue())
+            item = payload["sources"]["ccr"]
+            self.assertEqual("ok", item["status"])
+            self.assertEqual(1, item["days_compared"])
+            self.assertEqual([], item["mismatch_days"])
+            self.assertEqual({}, item["unhandled_fields"])
+            self.assertEqual(180, item["reader_total"])
+            self.assertEqual(180, item["raw_total"])
+            for secret in (secret_cred, secret_req, "secret-ccr-dir", str(tmp)):
+                self.assertNotIn(secret, stdout.getvalue())
 
 
 if __name__ == "__main__":
