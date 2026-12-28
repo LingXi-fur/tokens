@@ -903,15 +903,22 @@ def _ccr_raw(path, since30, result):
         if not info:
             return
         cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
+        path_nullable = any(
+            len(row) > 3 and row[1] == "path" and not bool(row[3])
+            for row in info
+        )
         for col in sorted(cols):
             if col not in _CCR_TOKEN_KEYS and "token" in col.lower():
                 result["unhandled"][_safe_name(col)] += 1
         for req in ("created_at", "model", "input_tokens", "output_tokens"):
             if req not in cols:
                 return
+        order_expr = "id" if "id" in cols else "rowid"
         select_sql = ", ".join([
+            order_expr,
             "created_at",
             "request_id" if "request_id" in cols else "''",
+            "path" if "path" in cols else "NULL",
             "input_tokens",
             "output_tokens",
             "cache_read_tokens" if "cache_read_tokens" in cols else "NULL",
@@ -923,11 +930,15 @@ def _ccr_raw(path, since30, result):
         status_cond = "status_code >= 200 AND status_code <= 299" if has_status else ""
         if "path" in cols and not include_anth:
             suffix = f" AND {status_cond}" if status_cond else ""
-            sql = (
-                f"SELECT {select_sql} FROM usage_events WHERE path < ?{suffix} "
-                f"UNION ALL "
-                f"SELECT {select_sql} FROM usage_events WHERE path > ?{suffix}"
-            )
+            branches = [
+                f"SELECT {select_sql} FROM usage_events WHERE path < ?{suffix}",
+                f"SELECT {select_sql} FROM usage_events WHERE path > ?{suffix}",
+            ]
+            if path_nullable:
+                branches.append(
+                    f"SELECT {select_sql} FROM usage_events WHERE path IS NULL{suffix}"
+                )
+            sql = " UNION ALL ".join(branches)
             params = ("/v1/messages", "/v1/messages")
         else:
             where = f" WHERE {status_cond}" if status_cond else ""
@@ -940,8 +951,20 @@ def _ccr_raw(path, since30, result):
         if con is not None:
             con.close()
 
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            0 if type(row[0]) is int else 1,
+            row[0] if type(row[0]) is int else 0,
+            str(row[1]) if row[1] is not None else "",
+        ),
+    )
+
     seen = set()
-    for created_at, req_id, raw_in, raw_out, raw_cr, raw_cw, raw_tot, status in rows:
+    for _ord, created_at, req_id, raw_path, raw_in, raw_out, raw_cr, raw_cw, raw_tot, status in rows:
+        if not include_anth and isinstance(raw_path, str):
+            if raw_path.strip().split("?", 1)[0].rstrip("/") == "/v1/messages":
+                continue
         if has_status and (type(status) is not int or status < 200 or status > 299):
             continue
         rid = req_id.strip() if isinstance(req_id, str) else ""
@@ -964,15 +987,20 @@ def _ccr_raw(path, since30, result):
             if not _uint(raw_tot):
                 continue
             tot_raw = raw_tot
-        if raw_in == 0 and raw_out == 0 and cr == 0 and cw == 0 and tot_raw == 0:
+        row_total = raw_in + raw_out + cr + cw
+        if row_total == 0 or not _uint(row_total):
             continue
-        day = _stamp_day(created_at)
+        ts_val = created_at
+        if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+            if ts_val == ts_val and 0 < ts_val < 1e11:
+                ts_val = ts_val * 1000.0
+        day = _stamp_day(ts_val)
         if not day:
             continue
         if rid:
             seen.add(rid)
         if day >= since30:
-            result["raw_by_day"][day] += raw_in + raw_out + cr + cw
+            result["raw_by_day"][day] += row_total
 
 
 def check_ccr(since30):

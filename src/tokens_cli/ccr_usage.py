@@ -249,16 +249,33 @@ def _is_ro_wal_open_error(exc: Exception) -> bool:
     )
 
 
-def _build_query(columns: set[str] | frozenset[str], include_anthropic: bool = False) -> tuple[str, tuple[str, ...]]:
+def _is_anthropic_messages_path(raw_path) -> bool:
+    """Return True for ``/v1/messages`` (including trailing slashes or query strings)."""
+    if not isinstance(raw_path, str):
+        return False
+    base = raw_path.strip().split("?", 1)[0].rstrip("/")
+    return base == ANTHROPIC_MESSAGES_PATH
+
+
+def _build_query(
+    columns: set[str] | frozenset[str],
+    include_anthropic: bool = False,
+    *,
+    path_nullable: bool = False,
+) -> tuple[str, tuple[str, ...]]:
     """Build the minimal column SELECT query using B-Tree range seeks.
 
     When ``path`` exists and ``include_anthropic`` is False, splits
-    ``path != '/v1/messages'`` into ``path < ? UNION ALL path > ?`` so SQLite
+    ``path != '/v1/messages'`` into ``path < ? UNION ALL path > ?`` (plus
+    ``UNION ALL ... WHERE path IS NULL`` when ``path`` is nullable) so SQLite
     uses ``usage_events_path_idx`` instead of a full table scan.
     """
+    order_expr = "id" if "id" in columns else "rowid"
     select_parts = [
+        order_expr,
         "created_at",
         "request_id" if "request_id" in columns else "''",
+        "path" if "path" in columns else "NULL",
         "logical_model" if "logical_model" in columns else "''",
         "model",
         "cache_read_tokens" if "cache_read_tokens" in columns else "NULL",
@@ -274,11 +291,15 @@ def _build_query(columns: set[str] | frozenset[str], include_anthropic: bool = F
 
     if "path" in columns and not include_anthropic:
         suffix = f" AND {status_cond}" if status_cond else ""
-        sql = (
-            f"SELECT {select_sql} FROM usage_events WHERE path < ?{suffix} "
-            f"UNION ALL "
-            f"SELECT {select_sql} FROM usage_events WHERE path > ?{suffix}"
-        )
+        branches = [
+            f"SELECT {select_sql} FROM usage_events WHERE path < ?{suffix}",
+            f"SELECT {select_sql} FROM usage_events WHERE path > ?{suffix}",
+        ]
+        if path_nullable:
+            branches.append(
+                f"SELECT {select_sql} FROM usage_events WHERE path IS NULL{suffix}"
+            )
+        sql = " UNION ALL ".join(branches)
         return sql, (ANTHROPIC_MESSAGES_PATH, ANTHROPIC_MESSAGES_PATH)
 
     where = f" WHERE {status_cond}" if status_cond else ""
@@ -291,10 +312,18 @@ def _fetch_table_and_rows(con, include_anthropic: bool):
     if not info:
         raise readers.CorruptSourceFile("ccr")
     columns = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
+    path_nullable = any(
+        len(row) > 3 and row[1] == "path" and not bool(row[3])
+        for row in info
+    )
     for req in _REQUIRED_COLUMNS:
         if req not in columns:
             raise readers.CorruptSourceFile("ccr")
-    sql, params = _build_query(columns, include_anthropic=include_anthropic)
+    sql, params = _build_query(
+        columns,
+        include_anthropic=include_anthropic,
+        path_nullable=path_nullable,
+    )
     rows = con.execute(sql, params).fetchall()
     return columns, rows
 
@@ -445,9 +474,22 @@ def parse_state(
     to_local_date = readers._to_local_date
     sanitize = readers._sanitize_token_record
 
+    # Sort by row order deterministically so duplicate request_id resolution is
+    # identical regardless of query plan (UNION ALL vs SCAN).
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            0 if type(row[0]) is int else 1,
+            row[0] if type(row[0]) is int else 0,
+            str(row[1]) if row[1] is not None else "",
+        ),
+    )
+
     for (
+        _row_ord,
         created_at,
         request_id,
+        raw_path,
         logical_model,
         model,
         raw_cache_read,
@@ -457,6 +499,8 @@ def parse_state(
         raw_total,
         status_code,
     ) in rows:
+        if not include_anth and _is_anthropic_messages_path(raw_path):
+            continue
         if has_status_col:
             if type(status_code) is not int or status_code < 200 or status_code > 299:
                 continue
@@ -495,14 +539,24 @@ def parse_state(
                 continue
             total_raw = parsed_total
 
-        if inp == 0 and outp == 0 and cache_read == 0 and cache_write == 0 and total_raw == 0:
+        total = inp + outp + cache_read + cache_write
+        if total == 0:
+            if total_raw > 0:
+                partial += 1
+            continue
+        if safe_tokens(total) is None:
+            partial += 1
             continue
 
         ts_utc = _parse_timestamp_utc(created_at)
         if ts_utc is None:
             partial += 1
             continue
-        local_date = to_local_date(ts_utc)
+        try:
+            local_date = to_local_date(ts_utc)
+        except (OverflowError, OSError, ValueError):
+            partial += 1
+            continue
         if not local_date:
             partial += 1
             continue
@@ -529,7 +583,7 @@ def parse_state(
             "output": outp,
             "cache_read": cache_read,
             "cache_write": cache_write,
-            "total": inp + outp + cache_read + cache_write,
+            "total": total,
             "session": None,
             "cwd": None,
             "billing": billing,

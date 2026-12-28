@@ -1504,6 +1504,135 @@ class CcrUsageReaderTests(unittest.TestCase):
             for secret in (secret_cred, secret_req, "secret-ccr-dir", str(tmp)):
                 self.assertNotIn(secret, stdout.getvalue())
 
+    def test_r164_overflow_epoch_sum_dedup_query_and_null_path(self):
+        import importlib.util
+        import sqlite3
+        from datetime import datetime, timezone
+        from tokens_cli import ccr_usage, config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "r164.sqlite"
+            con = sqlite3.connect(str(db))
+            try:
+                con.execute(
+                    """
+                    CREATE TABLE usage_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        created_at,
+                        request_id TEXT DEFAULT '',
+                        path TEXT,
+                        model TEXT NOT NULL DEFAULT 'unknown',
+                        logical_model TEXT NOT NULL DEFAULT '',
+                        status_code INTEGER NOT NULL DEFAULT 200,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                        total_tokens INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                con.execute("CREATE INDEX usage_events_path_idx ON usage_events(path)")
+                # 1. Extreme boundary timestamps that overflow astimezone in UTC+8 / UTC-5
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("9999-12-31T23:59:59Z", "r-max-ts", "/v1/chat/completions", "glm-5.4", "zhipu/glm-5.4", 10, 10, 20),
+                )
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("0001-01-01T00:00:00Z", "r-min-ts", "/v1/chat/completions", "glm-5.4", "zhipu/glm-5.4", 10, 10, 20),
+                )
+                # 2. Component sum > 2**53 - 1
+                big = 5_000_000_000_000_000
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:00:00Z", "r-bigsum", "/v1/chat/completions", "glm-5.4", "zhipu/glm-5.4", big, big, 0),
+                )
+                # 3. Duplicate request_id: id=4 has path > '/v1/messages' (/v1/responses, total 110),
+                #    id=5 has path < '/v1/messages' (/v1/chat/completions, total 220). Must deterministically keep id=4 (110).
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:01:00Z", "r-dup-order", "/v1/responses", "glm-5.4", "zhipu/glm-5.4", 100, 10, 110),
+                )
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:02:00Z", "r-dup-order", "/v1/chat/completions", "glm-5.4", "zhipu/glm-5.4", 200, 20, 220),
+                )
+                # 4. /v1/messages?beta=true and /v1/messages/ must be excluded by default; NULL path must be kept.
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:03:00Z", "r-anth-q", "/v1/messages?beta=true", "claude-sonnet-4", "claude-sonnet-4", 500, 50, 550),
+                )
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:04:00Z", "r-anth-s", "/v1/messages/", "claude-sonnet-4", "claude-sonnet-4", 400, 40, 440),
+                )
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("2026-12-10T10:05:00Z", "r-null-path", None, "glm-5.4", "zhipu/glm-5.4", 30, 20, 50),
+                )
+                # 5. Epoch seconds timestamp (not ms)
+                epoch_sec = int(datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc).timestamp())
+                con.execute(
+                    "INSERT INTO usage_events (created_at, request_id, path, model, logical_model, input_tokens, output_tokens, total_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (epoch_sec, "r-epoch-sec", "/v1/chat/completions", "glm-5.3-flash", "zhipu/glm-5.3-flash", 100, 50, 150),
+                )
+                con.commit()
+
+                # Verify 3-branch UNION ALL still hits index without full table scan
+                cols = {r[1] for r in con.execute("PRAGMA table_info(usage_events)").fetchall()}
+                sql, params = ccr_usage._build_query(cols, include_anthropic=False)
+                plan = " | ".join(
+                    str(row[-1]) for row in con.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+                )
+                self.assertIn("USING INDEX usage_events_path_idx", plan)
+                self.assertNotIn("SCAN usage_events", plan)
+            finally:
+                con.close()
+
+            recs_default, _partial_d = ccr_usage.parse_state(str(db))
+            recs_all, _partial_a = ccr_usage.parse_state(str(db), include_anthropic=True)
+
+            # Default keeps r-dup-order (110), r-null-path (50), r-epoch-sec (150) -> totals [110, 50, 150]
+            # (plus 9999/0001 only if current TZ doesn't overflow; filter to 2026-12-10 for exact check)
+            dec10_default = [r["total"] for r in recs_default if r["date"] == "2026-12-10"]
+            dec10_all = [r["total"] for r in recs_all if r["date"] == "2026-12-10"]
+            self.assertEqual([110, 50, 150], dec10_default)
+            # Duplicate request_id resolved identically (110, never 220) in both modes!
+            self.assertIn(110, dec10_all)
+            self.assertNotIn(220, dec10_all)
+            # /v1/messages?beta=true (550) and /v1/messages/ (440) appear only in include_anthropic=True
+            self.assertEqual([110, 550, 440, 50, 150], dec10_all)
+
+            # Reconcile via reader_checkup.py --strict (epoch seconds + overflow sum + query path + NULL path)
+            script = Path(__file__).resolve().parents[1] / "scripts" / "reader_checkup.py"
+            spec = importlib.util.spec_from_file_location("reader_checkup_r164_mod", script)
+            checkup = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(checkup)
+            fake_now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"TOKENS_CCR_DB": str(db), "TOKENS_CCR_INCLUDE_ANTHROPIC": ""}), \
+                    mock.patch("sys.stdout", stdout), \
+                    mock.patch.object(checkup, "datetime") as mock_dt:
+                mock_dt.now.return_value = fake_now.astimezone(config.TZ)
+                mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+                code = checkup.main(["--sources", "ccr", "--days", "14", "--json", "--strict"])
+            self.assertEqual(0, code, stdout.getvalue())
+            item = json.loads(stdout.getvalue())["sources"]["ccr"]
+            self.assertEqual([], item["mismatch_days"])
+            expected_total = 330 if any(r["date"] == "9999-12-31" for r in recs_default) else 310
+            self.assertEqual(expected_total, item["reader_total"])
+            self.assertEqual(expected_total, item["raw_total"])
+
 
 if __name__ == "__main__":
     unittest.main()
