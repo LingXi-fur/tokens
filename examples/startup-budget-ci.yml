@@ -11,6 +11,10 @@
 #     as startup imports shrink, leaving headroom for shared CI runner jitter.
 #   - On Windows runners, peak RSS is reported as `n/a` and `--budget-rss-mb`
 #     is skipped automatically while latency and module count remain enforced.
+#   - Optional baseline diff mode: save a prior `--json` artifact (e.g.
+#     `baseline.json`) and pass `--compare-baseline baseline.json` with
+#     `--max-delta-ms 25 --max-delta-modules 5 --max-delta-rss-mb 4` to fail
+#     (exit 1) on regressions relative to that baseline.
 
 name: Startup budget gate
 
@@ -45,4 +49,4 @@ jobs:
         # load ~86-115 modules, while top-level version/help currently load ~242.
         # Tighten these thresholds as top-level CLI imports are further trimmed.
         run: |
-          python3 scripts/bench_startup.py --commands version,help,budget_status_demo,watch_demo_once_oneline,compare_help,setup_status_json --runs 3 --budget-ms 600 --budget-modules 280 --budget-rss-mb 64 --markdown >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/bench_startup.py --commands version,help,budget_status_demo,watch_demo_once_oneline,compare_help,setup_status_json,budget_check_forecast_demo,setup_doctor_json,watch_compact_once --runs 3 --budget-ms 600 --budget-modules 280 --budget-rss-mb 64 --markdown >> "$GITHUB_STEP_SUMMARY"

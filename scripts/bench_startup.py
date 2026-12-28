@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -40,6 +41,9 @@ COMMAND_PRESETS: dict[str, tuple[str, ...]] = {
     "watch_demo_once_oneline": ("watch", "--demo", "--once", "--oneline"),
     "compare_help": ("compare", "--help"),
     "setup_status_json": ("setup", "status", "--json"),
+    "budget_check_forecast_demo": ("budget", "check", "--forecast", "--demo"),
+    "setup_doctor_json": ("setup", "doctor", "--json"),
+    "watch_compact_once": ("watch", "--demo", "--once", "--compact"),
 }
 
 _MIN_RUNS = 1
@@ -48,10 +52,13 @@ _DEFAULT_RUNS = 3
 _MIN_TOP_IMPORTS = 0
 _MAX_TOP_IMPORTS = 50
 _DEFAULT_TOP_IMPORTS = 5
+_MAX_BASELINE_BYTES = 5 * 1024 * 1024
 _SUBPROCESS_TIMEOUT_S = 60.0
 _PROBE_SENTINEL = "__TOKENS_STARTUP_PROBE_END__"
 _ASCII_UINT_RE = re.compile(r"^[0-9]+$")
 _IMPORTTIME_RE = re.compile(r"^import time:\s+(\d+)\s+\|\s+(\d+)\s+\|\s+(.+?)\s*$")
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 _PROBE_SCRIPT = (
     "import sys\n"
@@ -318,6 +325,219 @@ def _run_probe(
     return rc, modules_count, peak_rss_mb, top_imports
 
 
+def _normalize_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _sanitize_text(value: Any) -> str:
+    text = str(value)
+    text = _ANSI_ESC_RE.sub("", text)
+    text = _CONTROL_CHARS_RE.sub("", text)
+    return text.strip()
+
+
+def _sanitize_md_cell(value: Any) -> str:
+    text = _sanitize_text(value)
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _safe_baseline_label(path_str: str) -> str:
+    cleaned = _sanitize_text(path_str)
+    if not cleaned:
+        return "baseline.json"
+    name = cleaned.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if not name or name in (".", ".."):
+        return "baseline.json"
+    ascii_safe = "".join(ch if 0x20 <= ord(ch) <= 0x7E else "_" for ch in name)
+    return ascii_safe or "baseline.json"
+
+
+def _safe_nonneg_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return _normalize_zero(fval)
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def load_baseline_file(path_str: str) -> dict[str, Any]:
+    """Read and validate a prior ``bench_startup.py --json`` baseline file."""
+    if not path_str or not path_str.strip() or "\x00" in path_str:
+        raise ValueError("invalid --compare-baseline path")
+    label = _safe_baseline_label(path_str)
+    try:
+        st = os.stat(path_str)
+    except FileNotFoundError as exc:
+        raise ValueError(f"baseline file not found: {label}") from exc
+    except OSError as exc:
+        raise ValueError(f"cannot access baseline file: {label}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"baseline path is a directory: {label}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"baseline path is not a regular file: {label}")
+    if st.st_size > _MAX_BASELINE_BYTES:
+        raise ValueError(f"baseline file exceeds 5 MiB limit: {label}")
+    try:
+        with open(path_str, "rb") as fh:
+            raw_bytes = fh.read(_MAX_BASELINE_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"cannot read baseline file: {label}") from exc
+    if len(raw_bytes) > _MAX_BASELINE_BYTES:
+        raise ValueError(f"baseline file exceeds 5 MiB limit: {label}")
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"baseline file is not valid UTF-8: {label}") from exc
+    try:
+        payload = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"invalid baseline JSON: {label}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"baseline JSON root must be an object: {label}")
+    if not isinstance(payload.get("commands"), list):
+        raise ValueError(f"baseline JSON missing 'commands' list: {label}")
+    return payload
+
+
+def compare_against_baseline(
+    current_results: list[dict[str, Any]],
+    baseline_payload: dict[str, Any],
+    *,
+    max_delta_ms: float | None = None,
+    max_delta_modules: int | None = None,
+    max_delta_rss_mb: float | None = None,
+) -> dict[str, Any]:
+    """Compare current benchmark results against a baseline JSON payload.
+
+    Does not mutate either input. Malformed baseline values (bool, NaN, Inf,
+    negative numbers, wrong types) are safely ignored. Commands absent from
+    the baseline are marked ``baseline_missing: True`` and never trigger
+    regressions.
+    """
+    baseline_by_name: dict[str, dict[str, Any]] = {}
+    raw_commands = baseline_payload.get("commands") if isinstance(baseline_payload, dict) else None
+    if isinstance(raw_commands, list):
+        for entry in raw_commands:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            baseline_by_name.setdefault(name, entry)
+
+    norm_max_ms = _safe_nonneg_float(max_delta_ms) if max_delta_ms is not None else None
+    norm_max_mods = _safe_nonneg_int(max_delta_modules) if max_delta_modules is not None else None
+    norm_max_rss = _safe_nonneg_float(max_delta_rss_mb) if max_delta_rss_mb is not None else None
+
+    comparisons: list[dict[str, Any]] = []
+    regressions: list[dict[str, Any]] = []
+
+    for item in current_results:
+        name = item["name"]
+        base_entry = baseline_by_name.get(name)
+        if base_entry is None:
+            comparisons.append({
+                "command": name,
+                "baseline_missing": True,
+                "baseline_median_ms": None,
+                "delta_ms": None,
+                "baseline_modules_count": None,
+                "delta_modules": None,
+                "baseline_peak_rss_mb": None,
+                "delta_rss_mb": None,
+                "regressed": False,
+            })
+            continue
+
+        cur_ms = _safe_nonneg_float(item.get("median_ms"))
+        base_ms = _safe_nonneg_float(base_entry.get("median_ms"))
+        delta_ms: float | None = None
+        if cur_ms is not None and base_ms is not None:
+            raw_d_ms = cur_ms - base_ms
+            if math.isfinite(raw_d_ms):
+                delta_ms = _normalize_zero(round(raw_d_ms, 3))
+
+        cur_mods = _safe_nonneg_int(item.get("modules_count"))
+        base_mods = _safe_nonneg_int(base_entry.get("modules_count"))
+        delta_mods: int | None = None
+        if cur_mods is not None and base_mods is not None:
+            delta_mods = cur_mods - base_mods
+
+        cur_rss = _safe_nonneg_float(item.get("peak_rss_mb"))
+        base_rss = _safe_nonneg_float(base_entry.get("peak_rss_mb"))
+        delta_rss: float | None = None
+        if cur_rss is not None and base_rss is not None:
+            raw_d_rss = cur_rss - base_rss
+            if math.isfinite(raw_d_rss):
+                delta_rss = _normalize_zero(round(raw_d_rss, 3))
+
+        cmd_regressed = False
+        if norm_max_ms is not None and delta_ms is not None and delta_ms > norm_max_ms:
+            cmd_regressed = True
+            regressions.append({
+                "command": name,
+                "metric": "median_ms",
+                "baseline": base_ms,
+                "actual": cur_ms,
+                "delta": delta_ms,
+                "max_delta": norm_max_ms,
+            })
+        if norm_max_mods is not None and delta_mods is not None and delta_mods > norm_max_mods:
+            cmd_regressed = True
+            regressions.append({
+                "command": name,
+                "metric": "modules_count",
+                "baseline": base_mods,
+                "actual": cur_mods,
+                "delta": delta_mods,
+                "max_delta": norm_max_mods,
+            })
+        if norm_max_rss is not None and delta_rss is not None and delta_rss > norm_max_rss:
+            cmd_regressed = True
+            regressions.append({
+                "command": name,
+                "metric": "peak_rss_mb",
+                "baseline": base_rss,
+                "actual": cur_rss,
+                "delta": delta_rss,
+                "max_delta": norm_max_rss,
+            })
+
+        comparisons.append({
+            "command": name,
+            "baseline_missing": False,
+            "baseline_median_ms": base_ms,
+            "delta_ms": delta_ms,
+            "baseline_modules_count": base_mods,
+            "delta_modules": delta_mods,
+            "baseline_peak_rss_mb": base_rss,
+            "delta_rss_mb": delta_rss,
+            "regressed": cmd_regressed,
+        })
+
+    return {
+        "max_delta_ms": norm_max_ms,
+        "max_delta_modules": norm_max_mods,
+        "max_delta_rss_mb": norm_max_rss,
+        "passed": not regressions,
+        "commands": comparisons,
+        "regressions": regressions,
+    }
+
+
 def _evaluate_budgets(
     results: list[dict[str, Any]],
     budget_ms: float | None,
@@ -402,6 +622,34 @@ def _build_parser() -> argparse.ArgumentParser:
         action=_OnceAction,
         help="Fail (exit 1) if any command peak_rss_mb exceeds MB",
     )
+    parser.add_argument(
+        "--compare-baseline",
+        type=str,
+        default=None,
+        action=_OnceAction,
+        help="Compare current run against a prior bench_startup.py --json file (read-only)",
+    )
+    parser.add_argument(
+        "--max-delta-ms",
+        type=str,
+        default=None,
+        action=_OnceAction,
+        help="Fail (exit 1) if median_ms exceeds baseline by more than MS (requires --compare-baseline)",
+    )
+    parser.add_argument(
+        "--max-delta-modules",
+        type=str,
+        default=None,
+        action=_OnceAction,
+        help="Fail (exit 1) if modules_count exceeds baseline by more than N (requires --compare-baseline)",
+    )
+    parser.add_argument(
+        "--max-delta-rss-mb",
+        type=str,
+        default=None,
+        action=_OnceAction,
+        help="Fail (exit 1) if peak_rss_mb exceeds baseline by more than MB (requires --compare-baseline)",
+    )
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument(
         "--json",
@@ -417,7 +665,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _format_rss(value: float | None) -> str:
-    return "n/a" if value is None else f"{value:.3f}"
+    return "n/a" if value is None else f"{_normalize_zero(value):.3f}"
+
+
+def _format_delta_ms(delta: float | None, *, baseline_missing: bool = False) -> str:
+    if baseline_missing:
+        return "new"
+    if delta is None:
+        return "n/a"
+    return f"{_normalize_zero(delta):+.3f}ms"
+
+
+def _format_delta_modules(delta: int | None, *, baseline_missing: bool = False) -> str:
+    if baseline_missing:
+        return "new"
+    if delta is None:
+        return "n/a"
+    return f"{delta:+d}"
+
+
+def _format_delta_rss(delta: float | None, *, baseline_missing: bool = False) -> str:
+    if baseline_missing:
+        return "new"
+    if delta is None:
+        return "n/a"
+    return f"{_normalize_zero(delta):+.3f}MB"
 
 
 def _format_budget_status(
@@ -438,24 +710,62 @@ def format_markdown_report(
     violations: list[dict[str, Any]],
     *,
     has_budget: bool,
+    baseline_comparison: dict[str, Any] | None = None,
+    baseline_label: str | None = None,
 ) -> str:
     """Render a compact GitHub Step Summary Markdown table without host paths."""
     violations_by_cmd: dict[str, list[str]] = {}
     for violation in violations:
         violations_by_cmd.setdefault(violation["command"], []).append(
-            str(violation["metric"])
+            _sanitize_md_cell(violation["metric"])
         )
+    if baseline_comparison is None:
+        lines = [
+            "| Command | Median ms | Min-Max ms | Modules | Peak RSS MB | Budget Status |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for item in results:
+            status = _format_budget_status(item["name"], violations_by_cmd, has_budget)
+            lines.append(
+                f"| `{item['name']}` | {item['median_ms']:.3f} | "
+                f"{item['min_ms']:.3f}-{item['max_ms']:.3f} | "
+                f"{item['modules_count']} | {_format_rss(item['peak_rss_mb'])} | {status} |"
+            )
+        return "\n".join(lines)
+
+    comp_by_cmd = {
+        entry["command"]: entry for entry in baseline_comparison.get("commands", [])
+    }
+    for reg in baseline_comparison.get("regressions", []):
+        violations_by_cmd.setdefault(reg["command"], []).append(
+            _sanitize_md_cell(f"delta_{reg['metric']}")
+        )
+    has_any_gate = has_budget or any(
+        baseline_comparison.get(key) is not None
+        for key in ("max_delta_ms", "max_delta_modules", "max_delta_rss_mb")
+    )
     lines = [
-        "| Command | Median ms | Min-Max ms | Modules | Peak RSS MB | Budget Status |",
-        "| --- | ---: | ---: | ---: | ---: | --- |",
+        "| Command | Median ms | Delta ms | Min-Max ms | Modules | Delta Mods | Peak RSS MB | Delta RSS | Budget Status |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for item in results:
-        status = _format_budget_status(item["name"], violations_by_cmd, has_budget)
+        name = item["name"]
+        comp = comp_by_cmd.get(name, {"baseline_missing": True})
+        missing = bool(comp.get("baseline_missing"))
+        d_ms = _format_delta_ms(comp.get("delta_ms"), baseline_missing=missing)
+        d_mods = _format_delta_modules(comp.get("delta_modules"), baseline_missing=missing)
+        d_rss = _format_delta_rss(comp.get("delta_rss_mb"), baseline_missing=missing)
+        status = _format_budget_status(name, violations_by_cmd, has_any_gate)
         lines.append(
-            f"| `{item['name']}` | {item['median_ms']:.3f} | "
+            f"| `{_sanitize_md_cell(name)}` | {item['median_ms']:.3f} | {_sanitize_md_cell(d_ms)} | "
             f"{item['min_ms']:.3f}-{item['max_ms']:.3f} | "
-            f"{item['modules_count']} | {_format_rss(item['peak_rss_mb'])} | {status} |"
+            f"{item['modules_count']} | {_sanitize_md_cell(d_mods)} | "
+            f"{_format_rss(item['peak_rss_mb'])} | {_sanitize_md_cell(d_rss)} | {status} |"
         )
+    if baseline_label is not None:
+        safe_label = _sanitize_md_cell(_safe_baseline_label(baseline_label))
+        lines.append("")
+        lines.append(f"Baseline: `{safe_label}`")
     return "\n".join(lines)
 
 
@@ -472,8 +782,20 @@ def main(argv: list[str] | None = None) -> int:
         budget_ms = _parse_budget_float(args.budget_ms, "--budget-ms")
         budget_modules = _parse_budget_int(args.budget_modules, "--budget-modules")
         budget_rss_mb = _parse_budget_float(args.budget_rss_mb, "--budget-rss-mb")
+        max_delta_ms = _parse_budget_float(args.max_delta_ms, "--max-delta-ms")
+        max_delta_modules = _parse_budget_int(args.max_delta_modules, "--max-delta-modules")
+        max_delta_rss_mb = _parse_budget_float(args.max_delta_rss_mb, "--max-delta-rss-mb")
+        if args.compare_baseline is None and any(
+            val is not None for val in (max_delta_ms, max_delta_modules, max_delta_rss_mb)
+        ):
+            raise ValueError("--max-delta-* flags require --compare-baseline")
+        baseline_payload: dict[str, Any] | None = None
+        baseline_label: str | None = None
+        if args.compare_baseline is not None:
+            baseline_payload = load_baseline_file(args.compare_baseline)
+            baseline_label = _safe_baseline_label(args.compare_baseline)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_sanitize_text(exc)}", file=sys.stderr)
         return 2
 
     sandbox = Path(tempfile.mkdtemp(prefix="tokens-startup-bench-"))
@@ -519,6 +841,17 @@ def main(argv: list[str] | None = None) -> int:
             })
 
         violations = _evaluate_budgets(results, budget_ms, budget_modules, budget_rss_mb)
+        baseline_comparison: dict[str, Any] | None = None
+        if baseline_payload is not None:
+            baseline_comparison = compare_against_baseline(
+                results,
+                baseline_payload,
+                max_delta_ms=max_delta_ms,
+                max_delta_modules=max_delta_modules,
+                max_delta_rss_mb=max_delta_rss_mb,
+            )
+        regressions = baseline_comparison["regressions"] if baseline_comparison else []
+
         rss_values = [item["peak_rss_mb"] for item in results if item["peak_rss_mb"] is not None]
         summary = {
             "commands_count": len(results),
@@ -528,7 +861,7 @@ def main(argv: list[str] | None = None) -> int:
         }
 
         if args.json:
-            payload = {
+            payload: dict[str, Any] = {
                 "schema_version": 1,
                 "platform": sys.platform,
                 "python_version": (
@@ -546,35 +879,74 @@ def main(argv: list[str] | None = None) -> int:
                     "violations": violations,
                 },
             }
+            if baseline_comparison is not None:
+                payload["baseline"] = {
+                    "baseline_file": baseline_label,
+                    **baseline_comparison,
+                }
             print(json.dumps(payload, indent=2, allow_nan=False))
         elif args.markdown:
             has_budget = any(
                 val is not None for val in (budget_ms, budget_modules, budget_rss_mb)
             )
-            print(format_markdown_report(results, violations, has_budget=has_budget))
+            print(
+                format_markdown_report(
+                    results,
+                    violations,
+                    has_budget=has_budget,
+                    baseline_comparison=baseline_comparison,
+                    baseline_label=baseline_label,
+                )
+            )
         else:
+            comp_by_cmd = (
+                {entry["command"]: entry for entry in baseline_comparison["commands"]}
+                if baseline_comparison is not None
+                else {}
+            )
             for item in results:
-                print(
+                line = (
                     f"{item['name']}: median={item['median_ms']:.3f}ms "
                     f"min={item['min_ms']:.3f}ms max={item['max_ms']:.3f}ms "
                     f"modules={item['modules_count']} "
                     f"peak_rss_mb={_format_rss(item['peak_rss_mb'])}"
                 )
+                if baseline_comparison is not None:
+                    comp = comp_by_cmd.get(item["name"], {"baseline_missing": True})
+                    missing = bool(comp.get("baseline_missing"))
+                    line += (
+                        f" delta_ms={_format_delta_ms(comp.get('delta_ms'), baseline_missing=missing)}"
+                        f" delta_modules={_format_delta_modules(comp.get('delta_modules'), baseline_missing=missing)}"
+                        f" delta_rss_mb={_format_delta_rss(comp.get('delta_rss_mb'), baseline_missing=missing)}"
+                    )
+                print(line)
                 for imp in item["top_imports"]:
                     print(
                         f"  import {imp['module']}: "
                         f"cumulative={imp['cumulative_ms']:.3f}ms self={imp['self_ms']:.3f}ms"
                     )
+            if baseline_label is not None:
+                print(f"baseline: {baseline_label}")
 
+        failed = False
         if violations:
+            failed = True
             for violation in violations:
                 print(
                     f"budget exceeded: {violation['command']} {violation['metric']}="
                     f"{violation['actual']} > {violation['budget']}",
                     file=sys.stderr,
                 )
-            return 1
-        return 0
+        if regressions:
+            failed = True
+            for reg in regressions:
+                print(
+                    f"baseline regression: {reg['command']} {reg['metric']} "
+                    f"delta={reg['delta']} > {reg['max_delta']} "
+                    f"(baseline={reg['baseline']}, actual={reg['actual']})",
+                    file=sys.stderr,
+                )
+        return 1 if failed else 0
     except subprocess.TimeoutExpired:
         print("error: benchmark subprocess timed out", file=sys.stderr)
         return 1
