@@ -167,14 +167,16 @@ def _sorted_rows(rows, key):
 
 def _tool_rows(block):
     rows = [{"name": row.get("source") or "unknown",
-             "cost": float(row.get("cost") or 0)}
+             "cost": float(row.get("cost") or 0),
+             "tokens": int(row.get("tokens") or 0)}
             for row in block.get("sources") or []]
     return _sorted_rows(rows, "name")
 
 
 def _model_rows(block):
     rows = [{"name": row.get("model") or "unknown",
-             "cost": float(row.get("cost") or 0)}
+             "cost": float(row.get("cost") or 0),
+             "tokens": int(row.get("tokens") or 0)}
             for row in block.get("models") or []]
     return _sorted_rows(rows, "name")
 
@@ -189,6 +191,7 @@ def _project_rows(block):
         rows.append({
             "label": label,
             "cost": float(row.get("cost") or 0),
+            "tokens": int(row.get("tokens") or 0),
             "repo": bool(row.get("repo")),
             "commits": row.get("commits") or 0,
             "surviving": int(row.get("surviving") or 0),
@@ -717,6 +720,312 @@ def render_json(data, aliases=None):
         allow_nan=False,
         indent=2,
     )
+
+
+# --- GitHub Markdown summary card -------------------------------------------------
+
+_MD_RAW_LIMIT = 2048      # characters of any raw value ever inspected
+_MD_LABEL_LIMIT = 160     # displayed characters of a name/label
+_MD_SCAN_MAX = 2000       # rows ever inspected per table
+_MD_TABLE_ROWS = {"tools": 10, "models": 5, "projects": 5}
+_MD_PATH = "(path)"
+_MD_CACHE = {}
+
+_MD_TEXT = {
+    "en": {
+        "title": "AI Coding Digest",
+        "tokens": "Tokens", "spend": "Est. spend", "vs": "vs prev {days}d",
+        "vs_plain": "vs prev", "new": "new", "unpriced": "unpriced",
+        "partial": "partial", "partial_note": "partial; +{tok} tokens unpriced",
+        "unpriced_note": "unpriced ({tok} tokens)", "priced_only": "priced only",
+        "empty": "No usage recorded in this period.",
+        "tools": "Tools", "models": "Models", "projects": "Projects",
+        "head": {
+            "tools": ("Tool", "Tokens", "Est. Spend", "Share"),
+            "models": ("Model", "Tokens", "Est. Spend", "Share"),
+            "projects": ("Project", "Tokens", "Est. Spend", "Share"),
+        },
+        "footnote": "> Estimated with official reference prices, not actual billing.",
+    },
+    "zh": {
+        "title": "AI 编程用量摘要",
+        "tokens": "总 Tokens", "spend": "估算花费", "vs": "较上期 {days} 天",
+        "vs_plain": "较上期", "new": "新增", "unpriced": "无定价",
+        "partial": "部分定价", "partial_note": "部分定价，另有 {tok} tokens 无定价",
+        "unpriced_note": "无定价（{tok} tokens）", "priced_only": "仅已定价部分",
+        "empty": "本期暂无用量记录。",
+        "tools": "工具", "models": "模型", "projects": "项目",
+        "head": {
+            "tools": ("工具", "Tokens", "估算花费", "占比"),
+            "models": ("模型", "Tokens", "估算花费", "占比"),
+            "projects": ("项目", "Tokens", "估算花费", "占比"),
+        },
+        "footnote": "> 金额按官方参考价估算，不是实际扣费。",
+    },
+}
+
+
+def _md_regexes():
+    """Compile (once, lazily) the bounded patterns used by the Markdown card."""
+    cached = _MD_CACHE.get("re")
+    if cached is not None:
+        return cached
+    word = r"""[^\\/\s|`'"<>,;]"""
+    end = r"""(?=[\s/\\|`'"<>,;]|$)"""
+    ext_word = r"(?!" + word + r"{0,63}\.[A-Za-z][A-Za-z0-9]{0,7}" + end + ")"
+    model = (r"(?:\d{4}/\d{1,2}/\d{1,2}|[\w.-]{1,64}/[\w-]{1,64}"
+             r"(?:\.\d[\w-]*){0,4})(?![\w./-])"
+             r"(?![ ]" + word + r"{0,63}\.[A-Za-z][A-Za-z0-9]{0,7}" + end + ")")
+    seg = (r"(?:" + ext_word + word + r"{1,64}[ ](?!" + model + r")){0,6}"
+           + word + r"{1,64}")
+    sep = r"[\\/]+"
+    sep_opt = r"[\\/]*"
+    more = r"(?:" + sep + seg + r"){0,23}"
+    roots = (r"Users|home|tmp|var|etc|opt|root|mnt|Volumes|private|usr|srv|"
+             r"Library|Applications|proc|dev")
+    flags = re.ASCII
+    path_res = (
+        # file:/ and file:/// URLs
+        re.compile(r"(?<![A-Za-z0-9_])[Ff][Ii][Ll][Ee]:/{1,3}(?:[\\/]*" + seg + more
+                   + r")?[\\/]*", flags),
+        # UNC: \\server\share and //server/share (not scheme://host)
+        re.compile(r"(?<![A-Za-z0-9_:/\\])(?:\\{2,}|/{2})" + seg + more + sep_opt, flags),
+        # Windows drive paths, spaces and dots in names allowed
+        re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:" + sep + r"(?:" + seg + more + r")?"
+                   + sep_opt, flags),
+        # ~/ and ~user/
+        re.compile(r"(?<![A-Za-z0-9_.~/\\-])~(?:[A-Za-z_][\w.-]{0,31})?" + sep
+                   + r"(?:" + seg + more + r")?" + sep_opt, flags),
+        # POSIX absolute paths; "//" after ":" is a URL authority and is kept
+        re.compile(r"(?<![A-Za-z0-9_.~/\\-])(?:(?<!:)/+|(?<=:)/(?!/))(?:" + seg
+                   + r"(?:" + sep + seg + r"){1,23}" + sep_opt + "|(?:" + roots
+                   + r")(?![\w.-])" + sep_opt + ")", flags),
+    )
+    cf = re.compile(
+        "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u08e2\u180e\u200b-\u200f"
+        "\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\ud800-\udfff"
+        "\U000110bd\U000110cd\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+        "\U000e0000-\U000e007f]+")
+    ansi = re.compile(
+        "\x1b\\[[0-?]{0,64}[ -/]{0,16}[@-~]?"          # 7-bit CSI
+        "|\x1b\\][^\x07\x1b\x9c]{0,4096}(?:\x07|\x9c|\x1b\\\\)?"   # 7-bit OSC
+        "|\x1b[PX^_][^\x1b\x9c]{0,4096}(?:\x9c|\x1b\\\\)?"         # DCS/SOS/PM/APC
+        "|\x1b[()*+][ -~]?"                              # charset designation
+        "|\x1b[ -/]{0,8}[0-~]?"                          # other escapes
+        "|\x9b[0-?]{0,64}[ -/]{0,16}[@-~]?"              # 8-bit CSI
+        "|\x9d[^\x07\x1b\x9c]{0,4096}(?:\x07|\x9c|\x1b\\\\)?"      # 8-bit OSC
+        "|[\x90\x98\x9e\x9f][^\x1b\x9c]{0,4096}(?:\x9c|\x1b\\\\)?"  # 8-bit DCS...
+    )
+    compiled = {
+        "paths": path_res,
+        "cf": cf,
+        "ansi": ansi,
+        "ws": re.compile(r"\s+"),
+        "ctl": re.compile("[\x00-\x1f\x7f-\x9f]+"),
+        "brk": re.compile("[\r\n\t\x0b\x0c\x85\u2028\u2029]"),
+    }
+    _MD_CACHE["re"] = compiled
+    return compiled
+
+
+def _md_plain(value, *, redact=True, limit=_MD_LABEL_LIMIT):
+    """Return ``value`` as one safe line of plain text (no Markdown escaping)."""
+    if not isinstance(value, str):
+        return ""
+    text = value[:_MD_RAW_LIMIT]
+    rx = _md_regexes()
+    text = rx["brk"].sub(" ", text)
+    text = rx["cf"].sub("", text)
+    text = rx["ansi"].sub("", text)
+    text = rx["cf"].sub("", rx["ctl"].sub("", text))
+    text = rx["ws"].sub(" ", text).strip()
+    if redact:
+        for pattern in rx["paths"]:
+            text = pattern.sub(_MD_PATH, text)
+        text = rx["ws"].sub(" ", text).strip()
+    if limit and len(text) > limit:
+        text = text[:limit - 3].rstrip() + "..."
+    return text
+
+
+def _md_escape(text):
+    """Escape one table-cell/inline string so it cannot add columns or markup."""
+    return (text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+            .replace("[", "\\[").replace("]", "\\]")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _md_money(value):
+    if value >= 1e12:
+        return "$>1,000,000,000,000"
+    return f"${value:,.2f}"
+
+
+def _md_nonneg(value):
+    number = _finite_float(value, default=None)
+    if number is None or number < 0.0:
+        return None
+    return number + 0.0
+
+
+def _md_rows(raw, limit):
+    """Return the top ``limit`` dict rows as ``(row, cost)``, cost-descending."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    ranked = []
+    for index, row in enumerate(raw[:_MD_SCAN_MAX]):
+        if isinstance(row, dict):
+            cost = _md_nonneg(row.get("cost")) or 0.0
+            ranked.append((-cost, index, row, cost))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [(row, cost) for _neg, _idx, row, cost in ranked[:limit]]
+
+
+def _md_project_name(label, aliases, is_anon, seen):
+    """Project display name; reuses ``_safe_project_label`` semantics."""
+    if not isinstance(label, str):
+        label = None
+    try:
+        if aliases is not None or is_anon:
+            lookup = aliases
+            if isinstance(aliases, dict):
+                lookup = {key: _md_plain(val, redact=True) for key, val in aliases.items()}
+            name = _safe_project_label(label, lookup, True, seen)
+        else:
+            clean = _md_plain(label, redact=False, limit=_MD_RAW_LIMIT) if label else label
+            name = _safe_project_label(clean, None, False, seen)
+    except Exception:
+        name = "(no project)"
+    return _md_plain(name) or "(no project)"
+
+
+def _md_period(payload):
+    since = _md_plain(payload.get("since"), limit=32)
+    until = _md_plain(payload.get("until"), limit=32)
+    if since and until:
+        return since if since == until else f"{since}..{until}"
+    return since or until
+
+
+def _render_markdown(data, lang, aliases):
+    payload = data if isinstance(data, dict) else {}
+    zh = isinstance(lang, str) and lang.lower().startswith("zh")
+    text = _MD_TEXT["zh" if zh else "en"]
+    is_anon = (bool(payload.get("anonymize")) or bool(payload.get("anonymized"))
+               or aliases is not None)
+    cost_usd, total_tokens, unpriced_tokens, status = _pricing_state(payload)
+    cost_usd = None if cost_usd is None else cost_usd + 0.0
+
+    period = _md_period(payload)
+    title = f"### {text['title']}"
+    if period:
+        title += f" ({_md_escape(period)})"
+    lines = [title, ""]
+
+    tool_seen, model_seen, project_seen = {}, {}, {}
+    tables = []
+    for key, source, limit in (("tools", "tools", _MD_TABLE_ROWS["tools"]),
+                               ("models", "models", _MD_TABLE_ROWS["models"]),
+                               ("projects", "projects", _MD_TABLE_ROWS["projects"])):
+        out = []
+        for row, cost in _md_rows(payload.get(source), limit):
+            if key == "projects":
+                name = _md_project_name(row.get("label"), aliases, is_anon, project_seen)
+            else:
+                seen = tool_seen if key == "tools" else model_seen
+                clean = _md_plain(row.get("name"))
+                name = _alias_lookup(clean if clean else None,
+                                     "Tool" if key == "tools" else "Model",
+                                     is_anon, seen)
+                name = _md_plain(name) or "unknown"
+            tokens = _md_nonneg(row.get("tokens"))
+            share = _md_nonneg(row.get("share"))
+            if share is None and cost_usd is not None and cost_usd > 0.0:
+                share = cost / cost_usd
+            if share is not None:
+                share = min(share, 1.0)
+            unpriced_row = (status == "unpriced"
+                            or (status == "partial" and cost == 0.0 and (tokens or 0) > 0))
+            spend_cell = text["unpriced"] if unpriced_row else _md_money(cost)
+            share_cell = ("-" if status == "unpriced" or share is None
+                          else f"{share * 100:.1f}%")
+            tokens_cell = "-" if tokens is None else _fmt_tokens(int(tokens))
+            out.append((_md_escape(name), tokens_cell, spend_cell, share_cell))
+        if out:
+            tables.append((key, out))
+
+    if status == "empty" and not tables:
+        lines.append(text["empty"])
+        return "\n".join(lines)
+
+    # overview ---------------------------------------------------------------
+    if status == "unpriced":
+        spend = text["unpriced_note"].format(tok=_fmt_tokens(unpriced_tokens)) \
+            if unpriced_tokens > 0 else text["unpriced"]
+    elif status == "partial":
+        note = text["partial_note"].format(tok=_fmt_tokens(unpriced_tokens))
+        spend = f"{_md_money(cost_usd)} ({note})" if not zh \
+            else f"{_md_money(cost_usd)}（{note}）"
+    elif cost_usd is None:
+        spend = "-"
+    else:
+        spend = _md_money(cost_usd)
+    parts = [f"**{text['tokens']}** {_fmt_tokens(total_tokens)}",
+             f"**{text['spend']}** {spend}"]
+
+    delta = None
+    pct = _finite_float(payload.get("delta_pct"), default=None)
+    if status not in ("unpriced", "empty") and cost_usd is not None:
+        if bool(payload.get("delta_new")):
+            delta = text["new"]
+        elif pct is not None:
+            if abs(pct) >= 1e6:
+                delta = (">+" if pct > 0 else "<-") + "1000000%"
+            else:
+                rounded = round(pct, 1) + 0.0
+                delta = "0.0%" if rounded == 0.0 else f"{rounded:+.1f}%"
+            if status == "partial":
+                delta += f" ({text['priced_only']})"
+    if delta is not None:
+        days = _non_neg_int(payload.get("days"), 0)
+        label = text["vs"].format(days=days) if 0 < days <= 3660 else text["vs_plain"]
+        parts.append(f"**{label}** {delta}")
+    lines.append(" · ".join(parts))
+
+    for key, rows in tables:
+        head = text["head"][key]
+        lines.append("")
+        lines.append(f"**{text[key]}**")
+        lines.append("")
+        lines.append("| " + " | ".join(head) + " |")
+        lines.append("| --- | ---: | ---: | ---: |")
+        for row in rows:
+            lines.append("| " + " | ".join(row) + " |")
+
+    lines.append("")
+    lines.append(text["footnote"])
+    return "\n".join(lines)
+
+
+def render_markdown(data, *, lang="en", aliases=None):
+    """Render a compact, injection-safe GitHub Markdown summary card.
+
+    Pricing honesty follows ``_pricing_state``: unpriced tokens are never shown
+    as ``$0.00`` and no delta is rendered without a trustworthy spend.  Every
+    free-text value is stripped of terminal/bidi/control sequences, host paths
+    are masked and table-breaking characters are escaped.  English output is
+    ``cp1252``-safe.
+    """
+    try:
+        out = _render_markdown(data, lang, aliases)
+    except Exception:
+        zh = isinstance(lang, str) and lang.lower().startswith("zh")
+        text = _MD_TEXT["zh" if zh else "en"]
+        out = f"### {text['title']}\n\n{text['empty']}"
+    if not (isinstance(lang, str) and lang.lower().startswith("zh")):
+        out = out.encode("cp1252", "replace").decode("cp1252")
+    return out
+
 
 
 def build_digest(records, since, until, lang="en", anonymize=False, now=None,
