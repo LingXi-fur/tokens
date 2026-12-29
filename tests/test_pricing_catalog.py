@@ -993,6 +993,93 @@ class PricingCatalogTests(unittest.TestCase):
         # Built-in bare model is never shadowed by OpenRouter prefixed entry.
         self.assertNotIn("claude-opus-5.5", filtered["prices"])
 
+    def test_filter_large_catalog_dedup_and_vertex_index_parity(self):
+        prices = {}
+        for i in range(2500):
+            prices[f"bedrock/model-{i:04d}"] = {
+                "vendor": "bedrock",
+                "rates": ["4", "20", "", "", ""],
+                "catalog": "litellm",
+                "catalog_label": "LiteLLM",
+                "date": "2026-12-26",
+                "tier": "Catalog rate (LiteLLM)",
+            }
+        for i in range(300):
+            prices[f"deepseek/ds-{i:04d}"] = {
+                "vendor": "deepseek",
+                "rates": ["0.3", "1.2", "", "", ""],
+                "catalog": "openrouter",
+                "catalog_label": "OpenRouter",
+                "date": "2026-12-26",
+                "tier": "Catalog rate (OpenRouter)",
+            }
+        for i in range(200):
+            prices[f"vertex_ai/gemini-v-{i:04d}"] = {
+                "vendor": "vertex_ai-language-models",
+                "rates": ["2", "12", "", "", ""],
+                "catalog": "litellm",
+                "catalog_label": "LiteLLM",
+                "date": "2026-12-26",
+                "tier": "Catalog rate (LiteLLM)",
+            }
+        # Mixed-case collision where lexicographically first key wins deterministically.
+        prices["Vertex_AI/Gemini-Case-Win"] = {
+            "vendor": "vertex_ai-language-models",
+            "rates": ["1.25", "5", "", "", ""],
+            "catalog": "litellm",
+            "catalog_label": "LiteLLM",
+            "date": "2026-12-26",
+            "tier": "Catalog rate (LiteLLM)",
+        }
+        prices["vertex_ai/gemini-case-win"] = {
+            "vendor": "vertex_ai-language-models",
+            "rates": ["9", "90", "", "", ""],
+            "catalog": "litellm",
+            "catalog_label": "LiteLLM",
+            "date": "2026-12-26",
+            "tier": "Catalog rate (LiteLLM)",
+        }
+        large_catalog = {"updated_at": "2026-12-26T00:00:00Z", "prices": prices}
+
+        # 1. Queries without vertex_ai fallback never build the vertex index.
+        non_vertex_models = ([f"ds-{i:04d}" for i in range(25)] + [f"model-{i:04d}" for i in range(25)]) * 4
+        with mock.patch.object(
+            pricing_catalog,
+            "_build_vertex_bare_index",
+            wraps=pricing_catalog._build_vertex_bare_index,
+        ) as idx_spy:
+            res_nv = pricing_catalog.filter_catalog_for_models(
+                large_catalog, non_vertex_models, include_overrides=False,
+            )
+        self.assertEqual(0, idx_spy.call_count)
+        self.assertEqual(25, len(res_nv["prices"]))
+        self.assertNotIn("model-0000", res_nv["prices"])
+
+        # 2. 400 duplicated mixed models build the vertex index at most once and
+        # match single-item lookup_catalog_entry() 100%.
+        unique_models = (
+            [f"ds-{i:04d}" for i in range(25)]
+            + [f"gemini-v-{i:04d}" for i in range(25)]
+            + [f"gemini-miss-{i:04d}" for i in range(25)]
+            + [f"claude-miss-{i:04d}" for i in range(25)]
+            + ["gemini-case-win", "model-0001"]
+        )
+        duplicated_models = unique_models * 4
+        with mock.patch.object(
+            pricing_catalog,
+            "_build_vertex_bare_index",
+            wraps=pricing_catalog._build_vertex_bare_index,
+        ) as idx_spy:
+            res_batch = pricing_catalog.filter_catalog_for_models(
+                large_catalog, duplicated_models, include_overrides=False,
+            )
+        self.assertEqual(1, idx_spy.call_count)
+        self.assertEqual(51, len(res_batch["prices"]))
+        self.assertEqual(["1.25", "5", "", "", ""], res_batch["prices"]["gemini-case-win"]["rates"])
+        for name in unique_models:
+            expected = pricing_catalog.lookup_catalog_entry(large_catalog, name)
+            self.assertEqual(expected, res_batch["prices"].get(name), name)
+
     def test_vertex_ai_case_insensitive_and_parse_order_deterministic(self):
         self.assertEqual(
             "gemini-3-pro-preview",

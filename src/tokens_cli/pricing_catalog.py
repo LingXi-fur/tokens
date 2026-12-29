@@ -1108,27 +1108,26 @@ def _validate_catalog_spec(spec):
     )
 
 
-def lookup_catalog_entry(catalog, model_name):
-    """Look up a validated entry for *model_name* in *catalog*.
+def _build_vertex_bare_index(raw_prices):
+    """Build a single-pass ``bare -> sorted matching vertex_ai/* keys`` index."""
+    index = {}
+    prefix_len = len(VERTEX_AI_PREFIX)
+    for key in raw_prices:
+        if not isinstance(key, str) or len(key) <= prefix_len:
+            continue
+        first = key[0]
+        if first != "v" and first != "V":
+            continue
+        bare = vertex_ai_bare_name(key)
+        if bare is not None:
+            index.setdefault(bare, []).append(key)
+    for keys in index.values():
+        if len(keys) > 1:
+            keys.sort()
+    return index
 
-    Precedence:
-    1. Exact key match in ``catalog["prices"]``.
-    2. Reverse first-party prefix lookup: a first-party prefixed name
-       (``openai/gpt-foo``) falls back to an exact bare entry (``gpt-foo``)
-       whose vendor matches the prefix.
-    3. Forward bare-name expansion (for bare names without ``/``):
-       a) first-party prefixed keys (``FIRST_PARTY_VENDOR_PREFIXES``, sorted
-          deterministically), e.g. OpenRouter ``deepseek/deepseek-foo``;
-       b) lower-priority ``vertex_ai/gemini-*`` or ``vertex_ai/claude-*``
-          fallback (sorted deterministically).
-    Third-party resellers (``bedrock/``, ``azure/``, ``together_ai/``, etc.)
-    never expand in either direction and require their own exact rates.
-    """
-    if not isinstance(catalog, dict) or not isinstance(model_name, str) or not model_name:
-        return None
-    raw_prices = catalog.get("prices")
-    if not isinstance(raw_prices, dict):
-        return None
+
+def _lookup_catalog_in_prices(raw_prices, model_name, vertex_index_box=None):
     if model_name in raw_prices:
         return _validate_catalog_spec(raw_prices[model_name])
     if "/" in model_name:
@@ -1152,13 +1151,50 @@ def lookup_catalog_entry(catalog, model_name):
             return entry
     # Lower-priority fallback for vertex_ai/gemini-* and vertex_ai/claude-*.
     if model_name == model_name.lower() and model_name.startswith(VERTEX_AI_FIRST_PARTY_BARE_PREFIXES):
-        for key in sorted(k for k in raw_prices if isinstance(k, str)):
-            if vertex_ai_bare_name(key) != model_name:
-                continue
+        if vertex_index_box is not None:
+            index = vertex_index_box[0]
+            if index is None:
+                index = _build_vertex_bare_index(raw_prices)
+                vertex_index_box[0] = index
+            keys = index.get(model_name) or ()
+        else:
+            prefix_len = len(VERTEX_AI_PREFIX)
+            matches = [
+                key for key in raw_prices
+                if isinstance(key, str) and len(key) > prefix_len
+                and (key[0] == "v" or key[0] == "V")
+                and vertex_ai_bare_name(key) == model_name
+            ]
+            keys = sorted(matches) if len(matches) > 1 else matches
+        for key in keys:
             entry = _validate_catalog_spec(raw_prices[key])
             if entry is not None:
                 return entry
     return None
+
+
+def lookup_catalog_entry(catalog, model_name):
+    """Look up a validated entry for *model_name* in *catalog*.
+
+    Precedence:
+    1. Exact key match in ``catalog["prices"]``.
+    2. Reverse first-party prefix lookup: a first-party prefixed name
+       (``openai/gpt-foo``) falls back to an exact bare entry (``gpt-foo``)
+       whose vendor matches the prefix.
+    3. Forward bare-name expansion (for bare names without ``/``):
+       a) first-party prefixed keys (``FIRST_PARTY_VENDOR_PREFIXES``, sorted
+          deterministically), e.g. OpenRouter ``deepseek/deepseek-foo``;
+       b) lower-priority ``vertex_ai/gemini-*`` or ``vertex_ai/claude-*``
+          fallback (sorted deterministically).
+    Third-party resellers (``bedrock/``, ``azure/``, ``together_ai/``, etc.)
+    never expand in either direction and require their own exact rates.
+    """
+    if not isinstance(catalog, dict) or not isinstance(model_name, str) or not model_name:
+        return None
+    raw_prices = catalog.get("prices")
+    if not isinstance(raw_prices, dict):
+        return None
+    return _lookup_catalog_in_prices(raw_prices, model_name)
 
 
 def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, include_overrides=True):
@@ -1186,9 +1222,12 @@ def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, inclu
     raw_prices = catalog.get("prices") if has_catalog else {}
     builtin = builtin_reference_names() if builtin_names is None else set(builtin_names)
     matched = {}
+    seen = set()
+    vertex_index_box = [None]
     for name in model_names or ():
-        if not isinstance(name, str) or not name:
+        if not isinstance(name, str) or not name or name in seen:
             continue
+        seen.add(name)
         if name in override_entries:
             matched[name] = override_entries[name]
             continue
@@ -1199,7 +1238,7 @@ def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, inclu
         bare = first_party_bare_name(name)
         if bare and bare in builtin and name not in raw_prices:
             continue
-        entry = lookup_catalog_entry(catalog, name)
+        entry = _lookup_catalog_in_prices(raw_prices, name, vertex_index_box)
         if entry is not None:
             matched[name] = entry
     updated_at = (

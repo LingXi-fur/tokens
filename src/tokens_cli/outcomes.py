@@ -143,6 +143,27 @@ class _RatesTable(dict):
         self.gemini_alias_keys = frozenset(gemini_alias_keys)
         self.catalog_bare_entries = dict(catalog_bare_entries or {})
 
+    def copy(self):
+        return _RatesTable(
+            self,
+            override_keys=self.override_keys,
+            catalog_keys=self.catalog_keys,
+            gemini_alias_keys=self.gemini_alias_keys,
+            catalog_bare_entries=self.catalog_bare_entries,
+        )
+
+    def __copy__(self):
+        return self.copy()
+
+
+def _file_signature(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    ino = getattr(st, "st_ino", 0)
+    return (path, ino if isinstance(ino, int) else 0, st.st_mtime_ns, st.st_size)
+
 
 def _is_litellm_gemini_alias(spec):
     if not isinstance(spec, dict):
@@ -196,27 +217,37 @@ def _reference_rates(*, include_overrides=True):
     builtin = _builtin_reference_rates()
     aliases = getattr(_builtin_reference_rates, "_aliases", {})
     _reference_rates._aliases = aliases
+    mode_caches = getattr(_reference_rates, "_mode_caches", None)
+    if mode_caches is None:
+        mode_caches = {}
+        _reference_rates._mode_caches = mode_caches
+    # Preserve compatibility with callers/tests that clear _catalog_sig or _cache.
+    if (
+        getattr(_reference_rates, "_catalog_sig", None) is None
+        or getattr(_reference_rates, "_cache", None) is None
+    ):
+        mode_caches.clear()
     from . import pricing_catalog, pricing_overrides
-    cache_path = pricing_catalog.catalog_cache_path()
-    try:
-        st = os.stat(cache_path)
-        cat_sig = (cache_path, st.st_mtime_ns, st.st_size)
-    except OSError:
-        cat_sig = None
-    ov_sig = pricing_overrides.override_file_signature() if include_overrides else None
+    mode = bool(include_overrides)
+    cat_sig = _file_signature(pricing_catalog.catalog_cache_path())
+    ov_sig = _file_signature(pricing_overrides.overrides_path()) if mode else None
     if cat_sig is None and ov_sig is None:
-        _reference_rates._cache = builtin
-        _reference_rates._catalog_sig = None
+        mode_caches.pop(mode, None)
         _reference_rates._gemini_alias_keys = frozenset()
+        if not mode_caches:
+            _reference_rates._cache = builtin
+            _reference_rates._catalog_sig = None
         return builtin
-    sig = (cat_sig, ov_sig, bool(include_overrides))
-    if getattr(_reference_rates, "_catalog_sig", None) == sig:
-        cached = getattr(_reference_rates, "_cache", None)
-        if cached is not None:
-            _reference_rates._gemini_alias_keys = getattr(
-                cached, "gemini_alias_keys", frozenset(),
-            )
-            return cached
+    sig = (cat_sig, ov_sig, mode)
+    cached_slot = mode_caches.get(mode)
+    if cached_slot is not None and cached_slot[0] == sig:
+        cached = cached_slot[1]
+        _reference_rates._cache = cached
+        _reference_rates._catalog_sig = sig
+        _reference_rates._gemini_alias_keys = getattr(
+            cached, "gemini_alias_keys", frozenset(),
+        )
+        return cached
     merged_dict = {}
     catalog_keys = set()
     gemini_alias_keys = set()
@@ -288,6 +319,7 @@ def _reference_rates(*, include_overrides=True):
         gemini_alias_keys=gemini_alias_keys,
         catalog_bare_entries=catalog_bare_entries,
     )
+    mode_caches[mode] = (sig, merged)
     _reference_rates._cache = merged
     _reference_rates._catalog_sig = sig
     _reference_rates._gemini_alias_keys = merged.gemini_alias_keys

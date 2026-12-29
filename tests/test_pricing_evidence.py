@@ -1215,3 +1215,180 @@ class CrossEnginePricingParityTests(unittest.TestCase):
         self._reset_rates_cache()
         outcomes._reference_rates()
         self.assertEqual(frozenset(), outcomes._reference_rates._gemini_alias_keys)
+
+    def test_rates_table_copy_preserves_metadata_and_gating(self) -> None:
+        import copy
+        from decimal import Decimal
+        from tokens_cli import doctor, outcomes, pricing_overrides
+
+        catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm", "openrouter"],
+            "prices": {
+                "gemini-4-copy-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                "deepseek/deepseek-v4.1-flash-free": {
+                    "vendor": "deepseek",
+                    "rates": ["0.5", "2", "", "", ""],
+                    "catalog": "openrouter",
+                    "catalog_label": "OpenRouter",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (OpenRouter)",
+                },
+                "gpt-copy-bare": {
+                    "vendor": "openai",
+                    "rates": ["2", "8", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        pricing_overrides.set_override(
+            "custom-copy-ov", input_rate="3", output_rate="9", cache_dir=self.cache_dir,
+        )
+        self._reset_rates_cache()
+        rates = outcomes._reference_rates()
+
+        opencode_alias = self._make_record("opencode", "gemini-4-copy-alias")
+        gemini_alias = self._make_record("gemini", "gemini-4-copy-alias")
+        zen_ok = self._make_record(
+            "opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100, 50, 0, 0, 0],
+        )
+        zen_cw = self._make_record(
+            "opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100, 50, 0, 10, 0],
+        )
+        reverse_bare = self._make_record("codex", "openai/gpt-copy-bare")
+
+        for label, cloned in (
+            ("dict.copy", rates.copy()),
+            ("copy.copy", copy.copy(rates)),
+            ("copy.deepcopy", copy.deepcopy(rates)),
+        ):
+            with self.subTest(clone=label):
+                self.assertIsInstance(cloned, outcomes._RatesTable)
+                self.assertIsNot(cloned, rates)
+                self.assertEqual(rates.override_keys, cloned.override_keys)
+                self.assertEqual(rates.catalog_keys, cloned.catalog_keys)
+                self.assertEqual(rates.gemini_alias_keys, cloned.gemini_alias_keys)
+                self.assertEqual(rates.catalog_bare_entries, cloned.catalog_bare_entries)
+                # Mutating cloned bare index must not affect original.
+                cloned.catalog_bare_entries["sentinel"] = ("openai", [], False)
+                self.assertNotIn("sentinel", rates.catalog_bare_entries)
+
+                # LiteLLM gemini/ gate stays enforced on copied table.
+                self.assertEqual((None, None), outcomes._model_rates(opencode_alias, cloned))
+                self.assertEqual(
+                    (doctor.REASON_UNKNOWN_MODEL, []),
+                    doctor._pricing_reason(opencode_alias, cloned),
+                )
+                self.assertEqual(
+                    Decimal("1.5"), outcomes._model_rates(gemini_alias, cloned)[1][0],
+                )
+                # OpenCode zen_free still beats non-override catalog and reports cache_write gap.
+                self.assertEqual(Decimal("0"), outcomes._model_rates(zen_ok, cloned)[1][0])
+                self.assertEqual((None, None), outcomes._model_rates(zen_cw, cloned))
+                self.assertEqual(
+                    (doctor.REASON_MISSING_RATE, ["cache_write"]),
+                    doctor._pricing_reason(zen_cw, cloned),
+                )
+                # Reverse first-party bare lookup stays intact.
+                self.assertEqual(
+                    Decimal("2"), outcomes._model_rates(reverse_bare, cloned)[1][0],
+                )
+
+    def test_reference_rates_two_slot_cache_and_inode_invalidation(self) -> None:
+        from decimal import Decimal
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+        from tokens_cli import outcomes, pricing_overrides
+
+        catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm"],
+            "prices": {
+                "gemini-4-slot-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        pricing_overrides.set_override(
+            "gemini-4-slot-alias", input_rate="9", output_rate="18", cache_dir=self.cache_dir,
+        )
+        self._reset_rates_cache()
+
+        # 1. Alternating include_overrides=True / False hits the 2-slot cache without
+        # rebuilding after the initial cold load per mode.
+        with mock.patch.object(
+            pricing_catalog, "load_catalog", wraps=pricing_catalog.load_catalog,
+        ) as load_spy, mock.patch.object(
+            pricing_overrides, "to_decimal_rates", wraps=pricing_overrides.to_decimal_rates,
+        ) as ov_spy:
+            r_true_1 = outcomes._reference_rates(include_overrides=True)
+            r_false_1 = outcomes._reference_rates(include_overrides=False)
+            self.assertEqual(2, load_spy.call_count)
+            self.assertEqual(1, ov_spy.call_count)
+            self.assertEqual(Decimal("9"), r_true_1["gemini-4-slot-alias"][0])
+            self.assertEqual(Decimal("1.5"), r_false_1["gemini-4-slot-alias"][0])
+
+            for _ in range(3):
+                rt = outcomes._reference_rates(include_overrides=True)
+                self.assertNotIn("gemini-4-slot-alias", outcomes._reference_rates._gemini_alias_keys)
+                self.assertIs(r_true_1, rt)
+                rf = outcomes._reference_rates(include_overrides=False)
+                self.assertIn("gemini-4-slot-alias", outcomes._reference_rates._gemini_alias_keys)
+                self.assertIs(r_false_1, rf)
+            self.assertEqual(2, load_spy.call_count)
+            self.assertEqual(1, ov_spy.call_count)
+
+            # Legacy single-attribute reset (_catalog_sig = None) clears both slots.
+            outcomes._reference_rates._catalog_sig = None
+            r_true_2 = outcomes._reference_rates(include_overrides=True)
+            self.assertEqual(3, load_spy.call_count)
+            self.assertEqual(2, ov_spy.call_count)
+            self.assertIsNot(r_true_1, r_true_2)
+
+        # 2. st_ino change with identical mtime_ns + size invalidates cache immediately,
+        # and platforms lacking st_ino (or st_ino=0) normalize cleanly to 0.
+        cat_path = pricing_catalog.catalog_cache_path(self.cache_dir)
+        orig_stat = os.stat
+        fake_ino = [1001]
+
+        def _fake_stat(path, *args, **kwargs):
+            st = orig_stat(path, *args, **kwargs)
+            if os.path.abspath(path) == os.path.abspath(cat_path):
+                return SimpleNamespace(st_ino=fake_ino[0], st_mtime_ns=123456789, st_size=st.st_size)
+            return st
+
+        self._reset_rates_cache()
+        with mock.patch.object(outcomes.os, "stat", side_effect=_fake_stat), \
+             mock.patch.object(pricing_catalog, "load_catalog", wraps=pricing_catalog.load_catalog) as load_spy:
+            outcomes._reference_rates(include_overrides=False)
+            outcomes._reference_rates(include_overrides=False)
+            self.assertEqual(1, load_spy.call_count)
+            fake_ino[0] = 2002  # same mtime_ns & size, new inode -> must reload
+            outcomes._reference_rates(include_overrides=False)
+            self.assertEqual(2, load_spy.call_count)
+
+        # Missing st_ino attribute degrades cleanly to 0.
+        with mock.patch.object(
+            outcomes.os, "stat", return_value=SimpleNamespace(st_mtime_ns=1, st_size=2),
+        ):
+            self.assertEqual((cat_path, 0, 1, 2), outcomes._file_signature(cat_path))
