@@ -3999,6 +3999,7 @@ _SUMMARY_ANSI_DCS_RE = re.compile(
 _SUMMARY_ANSI_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 _SUMMARY_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
 _SUMMARY_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
+_SUMMARY_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]{1,7})\x00")
 _SUMMARY_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
 _SUMMARY_SENSITIVE_URL_ROOT_RE = re.compile(
     r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/|$)"
@@ -4797,8 +4798,12 @@ def _sanitize_summary_core(value) -> str:
 
     cleaned = _SUMMARY_HTTP_URL_RE.sub(_protect_url, cleaned)
     cleaned = _redact_summary_local_paths(cleaned)
-    for idx, url in enumerate(saved_urls):
-        cleaned = cleaned.replace(f"\x00U{idx}\x00", url)
+    if saved_urls:
+        def _restore_url(match):
+            idx = int(match.group(1))
+            return saved_urls[idx] if idx < len(saved_urls) else match.group(0)
+
+        cleaned = _SUMMARY_URL_PLACEHOLDER_RE.sub(_restore_url, cleaned)
 
     return " ".join(cleaned.split())
 
