@@ -1892,8 +1892,57 @@ def copy_to_clipboard(text, system=None):
     return False
 
 
+def _print_safe(text):
+    """Print text with encoding fallback so cp1252 streams never crash."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe)
+
+
+def _write_text_atomic(output, text):
+    """Atomically write UTF-8 text, refusing symlink or directory targets."""
+    import tempfile
+
+    expanded = os.path.expanduser(output)
+    if os.path.islink(expanded):
+        raise OSError("refusing to overwrite symlink")
+    abs_output = os.path.abspath(expanded)
+    if os.path.islink(abs_output):
+        raise OSError("refusing to overwrite symlink")
+    if os.path.isdir(abs_output):
+        raise OSError("target is a directory")
+    parent = os.path.dirname(abs_output)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=".digest-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(text)
+        if os.path.islink(abs_output):
+            raise OSError("refusing to overwrite symlink")
+        os.replace(tmp_path, abs_output)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def run(args, sources, lang):
-    """CLI entry point: print Markdown and optionally copy/write it."""
+    """CLI entry point: print Markdown (or comparison) and optionally copy/write it."""
     if args.day and (args.since or args.until):
         print("--day cannot be combined with --since/--until", file=sys.stderr)
         return 2
@@ -1907,10 +1956,12 @@ def run(args, sources, lang):
         from . import cli
         cli._no_records_message(sources, lang=lang)
         return 1
+    is_compare = bool(getattr(args, "compare", False))
+    is_json = bool(getattr(args, "json", False))
     readers_mod = globals().get("readers") or __getattr__("readers")
     try:
         from . import cli
-        with cli._ColdStartHint(lang):
+        with cli._ColdStartHint(lang, enabled=not is_json):
             records = readers_mod.read_all(sources=sources, use_cache=not args.no_cache)
     except readers_mod.CollectionIncompleteError:
         print("Local log collection is incomplete; no digest was produced.",
@@ -1920,18 +1971,42 @@ def run(args, sources, lang):
         from . import cli
         cli._no_records_message(sources, lang=lang)
         return 1
-    markdown = build_digest(
-        records, since, until, lang=lang, anonymize=args.anonymize,
-        previous_since=previous_since, previous_until=previous_until)
-    print(markdown)
+    if is_compare:
+        now = datetime.now(config.TZ)
+        current_data = build_data(
+            records, since, until, now=now,
+            previous_since=previous_since, previous_until=previous_until)
+        _, _, prev_prev_since, prev_prev_until = resolve_period(
+            since=previous_since, until=previous_until)
+        previous_data = build_data(
+            records, previous_since, previous_until, now=now,
+            previous_since=prev_prev_since, previous_until=prev_prev_until)
+        comparison = compare_digests(
+            current_data, previous_data,
+            aliases=None, anonymize=bool(args.anonymize))
+        if is_json:
+            import json
+            rendered = json.dumps(
+                comparison, ensure_ascii=False, indent=2, allow_nan=False)
+            try:
+                print(rendered)
+            except UnicodeEncodeError:
+                print(json.dumps(
+                    comparison, ensure_ascii=True, indent=2, allow_nan=False))
+        else:
+            rendered = render_digest_comparison_markdown(comparison, lang=lang)
+            _print_safe(rendered)
+    else:
+        rendered = build_digest(
+            records, since, until, lang=lang, anonymize=args.anonymize,
+            previous_since=previous_since, previous_until=previous_until)
+        _print_safe(rendered)
     if args.output:
         try:
-            path = os.path.expanduser(args.output)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(markdown + "\n")
+            _write_text_atomic(args.output, rendered + "\n")
         except OSError as exc:
             print(f"Could not write {args.output}: {exc}", file=sys.stderr)
             return 1
-    if args.copy and not copy_to_clipboard(markdown):
+    if args.copy and not copy_to_clipboard(rendered):
         print(TEXT.get(lang, TEXT["en"])["copy_failed"], file=sys.stderr)
     return 0

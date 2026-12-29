@@ -3405,9 +3405,17 @@ class DoctorPathsCliTests(unittest.TestCase):
         cases = (
             (["day", "--paths"], "--paths requires doctor mode"),
             (["doctor", "--paths", "--models"], "--paths and --models cannot be used together"),
-            (["doctor", "--markdown"], "--markdown requires doctor --paths or quota mode"),
+            (["doctor", "--markdown"], "--markdown requires doctor --paths, doctor --ccr, quota, or digest --compare"),
             (["doctor", "--paths", "--json", "--markdown"], "--json and --markdown cannot be used together"),
             (["doctor", "--paths", "--models", "--lang", "zh"], "不能同时使用"),
+            (["day", "--ccr"], "--ccr requires doctor mode"),
+            (["day", "--ccr", "--lang", "zh"], "--ccr 只能用于 doctor 模式"),
+            (["doctor", "--paths", "--ccr"], "--paths and --ccr cannot be used together"),
+            (["doctor", "--paths", "--ccr", "--lang", "zh"], "--paths 和 --ccr 不能同时使用"),
+            (["doctor", "--ccr", "--models"], "--ccr and --models cannot be used together"),
+            (["doctor", "--ccr", "--models", "--lang", "zh"], "--ccr 和 --models 不能同时使用"),
+            (["doctor", "--ccr", "--json", "--markdown"], "--json and --markdown cannot be used together"),
+            (["doctor", "--ccr", "--json", "--markdown", "--lang", "zh"], "--json 和 --markdown 不能同时使用"),
         )
         for argv, needle in cases:
             with self.subTest(argv=argv):
@@ -3432,6 +3440,306 @@ class DoctorPathsCliTests(unittest.TestCase):
         decoded = buf.getvalue().decode("cp1252")
         self.assertIn("ccr", decoded)
         self.assertIn("~/.claude/projects", decoded)
+
+    def _make_ccr_sqlite(self, db_path, rows, *, wal=False):
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        con = sqlite3.connect(db_path)
+        if wal:
+            con.execute("PRAGMA journal_mode=WAL")
+        con.execute(
+            """CREATE TABLE usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT,
+                request_id TEXT,
+                client TEXT,
+                method TEXT,
+                path TEXT,
+                model TEXT,
+                logical_model TEXT,
+                provider TEXT,
+                credential_id TEXT,
+                status_code INTEGER,
+                latency_ms INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                total_tokens INTEGER
+            )"""
+        )
+        con.execute("CREATE INDEX usage_events_path_idx ON usage_events(path)")
+        con.executemany(
+            """INSERT INTO usage_events (
+                created_at, request_id, client, method, path, model, logical_model,
+                provider, credential_id, status_code, latency_ms,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            rows,
+        )
+        con.commit()
+        if not wal:
+            con.close()
+        return con if wal else None
+
+    def test_doctor_ccr_json_markdown_plain_wal_dedup_pricing_and_privacy(self):
+        from datetime import date, datetime, timezone
+        today = datetime.now(timezone.utc).date()
+        iso_today = today.isoformat() + "T10:00:00Z"
+        secret_cred = "cred-SECRET-555"
+        secret_req = "req-SECRET-444"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "alice-secret-home")
+            db_path = os.path.join(tmp, "private-ccr", "custom-secret.sqlite")
+            rows = [
+                # Built-in priced model
+                (iso_today, secret_req, "client-SECRET", "POST", "/v1/chat/completions",
+                 "claude-sonnet-4.6", "anthropic/claude-sonnet-4.6", "anthropic", secret_cred,
+                 200, 10, 1000, 200, 500, 0, 1700),
+                # Unpriced custom model
+                (iso_today, "r-unpriced", "client-SECRET", "POST", "/v1/responses",
+                 "my-private-model-xyz", "", "custom", secret_cred,
+                 200, 10, 300, 100, 0, 0, 400),
+                # Anthropic /v1/messages (skipped by default)
+                (iso_today, "r-anth-1", "client-SECRET", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "anthropic/claude-sonnet-4.6", "anthropic", secret_cred,
+                 200, 10, 900, 300, 0, 0, 1200),
+                (iso_today, "r-anth-2", "client-SECRET", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "anthropic/claude-sonnet-4.6", "anthropic", secret_cred,
+                 200, 10, 500, 100, 0, 0, 600),
+            ]
+            wal_con = self._make_ccr_sqlite(db_path, rows, wal=True)
+            try:
+                env_patch = {
+                    "HOME": fake_home,
+                    "USERPROFILE": fake_home,
+                    "TOKENS_CCR_DB": db_path,
+                    "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
+                }
+                with mock.patch.dict(os.environ, env_patch, clear=False), \
+                        mock.patch("tokens_cli.cli.readers.read_all",
+                                   side_effect=AssertionError("must not read all logs")), \
+                        mock.patch("tokens_cli.cli.source_registry.resolve",
+                                   side_effect=AssertionError("must not resolve sources")):
+                    # 1. --ccr --json
+                    out_j = io.StringIO()
+                    with contextlib.redirect_stdout(out_j):
+                        rc_j = cli.main(["doctor", "--ccr", "--json"])
+                    self.assertEqual(0, rc_j)
+                    text_j = out_j.getvalue()
+                    payload = json.loads(text_j)
+                    json.dumps(payload, allow_nan=False)
+                    self.assertEqual("tokens.ccr_status.v1", payload["schema"])
+                    self.assertEqual("ok", payload["status"])
+                    self.assertEqual("$TOKENS_CCR_DB", payload["display_path"])
+                    self.assertEqual(2, payload["records_count"])
+                    self.assertFalse(payload["include_anthropic"])
+                    for leak in (secret_cred, secret_req, "client-SECRET", "alice-secret-home", "custom-secret.sqlite", tmp):
+                        self.assertNotIn(leak, text_j)
+
+                    # 2. --ccr --markdown (EN & ZH)
+                    out_md_en = io.StringIO()
+                    with contextlib.redirect_stdout(out_md_en):
+                        rc_md_en = cli.main(["doctor", "--ccr", "--markdown", "--lang", "en"])
+                    self.assertEqual(0, rc_md_en)
+                    md_en = out_md_en.getvalue()
+                    self.assertTrue(md_en.startswith("### CCR Usage Summary"))
+                    self.assertNotIn("Detected:", md_en)
+                    md_en.encode("cp1252", errors="strict")
+                    self.assertIn("$TOKENS_CCR_DB", md_en)
+                    for leak in (secret_cred, secret_req, "custom-secret.sqlite", tmp):
+                        self.assertNotIn(leak, md_en)
+
+                    out_md_zh = io.StringIO()
+                    with contextlib.redirect_stdout(out_md_zh):
+                        rc_md_zh = cli.main(["doctor", "--ccr", "--markdown", "--lang", "zh"])
+                    self.assertEqual(0, rc_md_zh)
+                    md_zh = out_md_zh.getvalue()
+                    self.assertTrue(md_zh.startswith("### CCR 用量摘要"))
+                    self.assertNotIn("Detected:", md_zh)
+                    self.assertNotIn("custom-secret.sqlite", md_zh)
+
+                    # 3. --ccr plain (EN & ZH): WAL, skipped /v1/messages count, pricing coverage
+                    out_p_en = io.StringIO()
+                    with contextlib.redirect_stdout(out_p_en):
+                        rc_p_en = cli.main(["doctor", "--ccr", "--lang", "en"])
+                    self.assertEqual(0, rc_p_en)
+                    plain_en = out_p_en.getvalue()
+                    self.assertIn("tokens doctor --ccr", plain_en)
+                    self.assertIn("Status:  ok", plain_en)
+                    self.assertIn("WAL:     present", plain_en)
+                    self.assertIn("skipped 2 all-time", plain_en)
+                    self.assertIn("Pricing: 1/2 models covered by built-in rates", plain_en)
+                    self.assertIn("my-private-model-xyz", plain_en)
+                    self.assertIn("unpriced", plain_en)
+                    plain_en.encode("cp1252", errors="strict")
+                    for leak in (secret_cred, secret_req, "custom-secret.sqlite", tmp):
+                        self.assertNotIn(leak, plain_en)
+
+                    out_p_zh = io.StringIO()
+                    with contextlib.redirect_stdout(out_p_zh):
+                        rc_p_zh = cli.main(["doctor", "--ccr", "--lang", "zh"])
+                    self.assertEqual(0, rc_p_zh)
+                    plain_zh = out_p_zh.getvalue()
+                    self.assertIn("状态：正常", plain_zh)
+                    self.assertIn("WAL：存在", plain_zh)
+                    self.assertIn("全量已跳过 2 条", plain_zh)
+                    self.assertIn("内置定价：1/2 个模型已覆盖", plain_zh)
+                    self.assertNotIn("custom-secret.sqlite", plain_zh)
+
+                    # 4. Strict cp1252 stdout across plain / markdown / json in EN & ZH
+                    for argv in (
+                        ["doctor", "--ccr", "--lang", "en"],
+                        ["doctor", "--ccr", "--markdown", "--lang", "en"],
+                        ["doctor", "--ccr", "--json", "--lang", "en"],
+                        ["doctor", "--ccr", "--lang", "zh"],
+                        ["doctor", "--ccr", "--markdown", "--lang", "zh"],
+                        ["doctor", "--ccr", "--json", "--lang", "zh"],
+                    ):
+                        with self.subTest(argv=argv):
+                            raw_buf = io.BytesIO()
+                            stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+                            with mock.patch("sys.stdout", stream):
+                                rc = cli.main(argv)
+                            stream.flush()
+                            self.assertEqual(0, rc)
+                            decoded = raw_buf.getvalue().decode("cp1252")
+                            self.assertNotIn("Detected:", decoded)
+                            if "--json" in argv:
+                                json.loads(decoded)
+            finally:
+                wal_con.close()
+
+    def test_doctor_ccr_skipped_anthropic_parity_and_no_second_open_on_unreadable(self):
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).date()
+        iso_today = today.isoformat() + "T10:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "parity.sqlite")
+            rows = [
+                # Valid non-anthropic
+                (iso_today, "r-chat", "c", "POST", "/v1/chat/completions",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # 3 distinct valid /v1/messages variants -> count = 3
+                (iso_today, "r-m1", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                (iso_today, "r-m2", "c", "POST", "/v1/messages/",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                (iso_today, "r-m3", "c", "POST", "/v1/messages?beta=1",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Duplicate request_id -> must NOT be double-counted
+                (iso_today, "r-m1", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Duplicate request_id already used by non-anthropic -> must NOT be counted
+                (iso_today, "r-chat", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Float status_code=200.5 -> rejected by parse_state, must NOT be counted
+                (iso_today, "r-float", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200.5, 10, 100, 50, 0, 0, 150),
+                # Malformed total_tokens -> rejected by parse_state, must NOT be counted
+                (iso_today, "r-badtot", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, -1),
+            ]
+            self._make_ccr_sqlite(db_path, rows, wal=False)
+            env_patch = {
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "TOKENS_CCR_DB": db_path,
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                self.assertEqual(3, doctor._count_ccr_skipped_anthropic())
+                out_en, out_zh = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_en):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "en"]))
+                with contextlib.redirect_stdout(out_zh):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "zh"]))
+                self.assertIn("skipped 3 all-time", out_en.getvalue())
+                self.assertIn("全量已跳过 3 条", out_zh.getvalue())
+
+            # Unreadable DB must NOT trigger a second SQLite open via _count_ccr_skipped_anthropic
+            corrupt = os.path.join(tmp, "corrupt.sqlite")
+            with open(corrupt, "wb") as fh:
+                fh.write(b"not a sqlite database")
+            env_bad = dict(env_patch, TOKENS_CCR_DB=corrupt)
+            with mock.patch.dict(os.environ, env_bad, clear=False), \
+                    mock.patch.object(
+                        doctor, "_count_ccr_skipped_anthropic",
+                        side_effect=AssertionError("must not reopen unreadable DB"),
+                    ):
+                out_bad = io.StringIO()
+                with contextlib.redirect_stdout(out_bad):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "en"]))
+                self.assertIn("Status:  unreadable", out_bad.getvalue())
+
+    def test_doctor_ccr_plain_sanitizes_control_bidi_and_paths(self):
+        evil_summary = {
+            "schema": "tokens.ccr_status.v1",
+            "status": "ok\x1b[31m\u202e",
+            "display_path": "$TOKENS_CCR_DB",
+            "include_anthropic": False,
+            "window_days": 30,
+            "records_count": 1,
+            "total_records_all_time": 1,
+            "partial_records": 0,
+            "date_range": {"min_date": "2026-12-01", "max_date": "2026-12-02"},
+            "totals": {"input": 10, "output": 5, "cache_read": 0, "cache_write": 0, "total": 15},
+            "cache_read_pct": 0.0,
+            "by_model": [
+                {
+                    "model": "bad\x1b[31m\x9b32m\u202e/Users/alice/secret.sqlite",
+                    "records": 1,
+                    "input": 10,
+                    "output": 5,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "total": 15,
+                    "share_pct": 100.0,
+                }
+            ],
+        }
+        for lang in ("en", "zh"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                doctor.print_ccr_status(evil_summary, lang=lang, markdown=False)
+            rendered = out.getvalue()
+            self.assertNotIn("\x1b", rendered)
+            self.assertNotIn("\x9b", rendered)
+            self.assertNotIn("\u202e", rendered)
+            self.assertNotIn("alice", rendered)
+            self.assertNotIn("secret.sqlite", rendered)
+            self.assertIn("[path]", rendered)
+            if lang == "en":
+                rendered.encode("cp1252", errors="strict")
+
+    def test_doctor_ccr_does_not_import_ccr_usage_at_cli_top_level(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.path.join(os.path.dirname(os.path.dirname(__file__)), "src"),
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "XDG_CACHE_HOME": os.path.join(tmp, "cache"),
+                "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+                "APPDATA": os.path.join(tmp, "appdata"),
+                "LOCALAPPDATA": os.path.join(tmp, "localappdata"),
+            }
+            for win_key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            code = (
+                "import sys; from tokens_cli import cli; "
+                "assert 'tokens_cli.ccr_usage' not in sys.modules"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(0, res.returncode, res.stderr)
 
 
 if __name__ == "__main__":

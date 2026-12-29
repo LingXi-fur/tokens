@@ -4625,7 +4625,7 @@ class QuotaCliSurfaceTests(unittest.TestCase):
             (["quota", "--batch-budget", "--safety-margin", "100", "--lang", "zh"], "0 到 99.9"),
             (["doctor", "--route", "--lang", "en"], "--route requires quota"),
             (["doctor", "--batch-budget", "--lang", "en"], "--batch-budget requires quota"),
-            (["doctor", "--markdown", "--lang", "en"], "doctor --paths or quota"),
+            (["doctor", "--markdown", "--lang", "en"], "doctor --paths, doctor --ccr, quota, or digest --compare"),
         )
         for argv, needle in cases:
             with self.subTest(argv=argv):
