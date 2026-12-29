@@ -4656,6 +4656,93 @@ class QuotaCliSurfaceTests(unittest.TestCase):
                 self.assertEqual(0, rc, err)
                 self.assertTrue(text.strip())
 
+    def test_quota_auto_used_suppresses_discovery_in_markdown_and_cp1252_zh(self):
+        from tokens_cli import cli, sources as source_registry
+
+        report = self._sample_report(include_official=True)
+        detected = [source_registry.BY_NAME["codex"]]
+        skipped = [{"label": "Gemini CLI", "reason": "not_found", "docs_path": "~/.gemini/tmp"}]
+
+        # 1. --markdown / --route --markdown / --batch-budget --markdown must NOT emit discovery line.
+        for argv, heading in (
+            (["quota", "--markdown", "--lang", "en"], "### Quota Fleet Summary"),
+            (["quota", "--route", "--markdown", "--lang", "en"], "### Quota Routing Advice"),
+            (["quota", "--batch-budget", "--markdown", "--lang", "en"], "### Official Quota Batch Budget"),
+        ):
+            with self.subTest(md_argv=argv):
+                out = io.StringIO()
+                err = io.StringIO()
+                with (
+                    mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["codex"], detected, skipped, True)),
+                    mock.patch("tokens_cli.cli.quota.collect", return_value=report),
+                    mock.patch("sys.stdout", out),
+                    mock.patch("sys.stderr", err),
+                ):
+                    rc = cli.main(argv)
+                self.assertEqual(0, rc, err.getvalue())
+                text = out.getvalue()
+                self.assertTrue(text.startswith(heading), f"unexpected leading line: {text!r}")
+                self.assertNotIn("Auto-detected", text)
+                self.assertNotIn("Detected:", text)
+
+        # 2. Strict cp1252 + --lang zh + auto_used=True must not crash on discovery_text.
+        for argv in (
+            ["quota", "--route", "--lang", "zh"],
+            ["quota", "--batch-budget", "--lang", "zh"],
+            ["quota", "--markdown", "--lang", "zh"],
+            ["quota", "--route", "--markdown", "--lang", "zh"],
+            ["quota", "--batch-budget", "--markdown", "--lang", "zh"],
+        ):
+            with self.subTest(zh_cp1252_argv=argv):
+                raw = io.BytesIO()
+                pipe = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+                err = io.StringIO()
+                with (
+                    mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["codex"], detected, skipped, True)),
+                    mock.patch("tokens_cli.cli.quota.collect", return_value=report),
+                    mock.patch("sys.stdout", pipe),
+                    mock.patch("sys.stderr", err),
+                ):
+                    rc = cli.main(argv)
+                pipe.flush()
+                self.assertEqual(0, rc, err.getvalue())
+                decoded = raw.getvalue().decode("cp1252")
+                self.assertTrue(decoded.strip())
+
+    def test_print_batch_budget_redacts_host_paths_in_group_label(self):
+        posix_path = "/" + "Users" + "/victim/secret.json"
+        win_path = "C:\\" + "Users" + "\\victim\\secret.json"
+        budget = {
+            "verdict": "go",
+            "recommended_parallelism": "full",
+            "safety_margin_pct": 15.0,
+            "safe_ceiling_pct": 85.0,
+            "binding_window": f"codex:{posix_path}:5h",
+            "binding_label": f"Codex ({posix_path}) 5h",
+            "usable_headroom_pct": 50.0,
+            "safe_hourly_budget_pct": 25.0,
+            "expired_windows": 0,
+            "unusable_windows": 0,
+            "windows": [
+                {
+                    "label": f"Codex ({win_path}) 5h",
+                    "used_pct": 35.0,
+                    "usable_headroom_pct": 50.0,
+                    "safe_hourly_budget_pct": 25.0,
+                    "projected_end_pct": 60.0,
+                    "risk_level": "safe",
+                    "verdict": "go",
+                }
+            ],
+        }
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            quota.print_batch_budget(budget, lang="en")
+        rendered = out.getvalue()
+        self.assertNotIn("victim", rendered)
+        self.assertNotIn("secret.json", rendered)
+        rendered.encode("cp1252")
+
 
 
 

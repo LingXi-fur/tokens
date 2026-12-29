@@ -1752,7 +1752,7 @@ def _read_override_diff_json(path):
                 pass
 
     try:
-        text_data = raw.decode("utf-8")
+        text_data = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None, "ov_err_diff_utf8"
 
@@ -1821,7 +1821,9 @@ def _render_override_diff_plain(diff_report, resolved_lang, *, max_rows=20):
         return ", ".join(parts) if parts else "-"
 
     def _clean_plain_token(value):
-        return _clean_text(str(value or ""), 160) or "-"
+        raw = "" if value is None else str(value)
+        cleaned = pricing_overrides._rt_strip_and_redact(raw, resolved_lang, redact_paths=True)
+        return cleaned[:160] or "-"
 
     if added:
         lines.append(_text(resolved_lang, "ov_diff_added"))

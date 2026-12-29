@@ -3437,6 +3437,59 @@ class PricingOverrideDiffCliTests(unittest.TestCase):
             parsed = json.loads(text)
             self.assertEqual(parsed["added"][0]["after"]["note"], "中文备注")
 
+    def test_diff_plain_sanitizes_c1_bidi_and_host_paths(self) -> None:
+        from tokens_cli import pricing_catalog
+
+        posix_secret = "/" + "Users" + "/victim/secret.json"
+        win_secret = "C:\\" + "Users" + "\\victim\\secret.json"
+        hostile_report = {
+            "strategy": "keep_existing",
+            "changed": True,
+            "summary": {
+                "base_models": 0,
+                "merged_models": 1,
+                "added": 1,
+                "updated": 0,
+                "unchanged": 0,
+                "skipped_conflicts": 0,
+                "rejected_base": 0,
+                "rejected_incoming": 1,
+            },
+            "added": [
+                {
+                    "model": f"m\x9b31m\u202e {posix_secret}",
+                    "after": {"input": 1.0, "output": 2.0, "cache_read": None, "cache_write": None, "free": False},
+                }
+            ],
+            "updated": [],
+            "skipped_conflicts": [],
+            "rejected": {
+                "base": [],
+                "incoming": [
+                    {"model": f"bad\x9b31m\u202e-{win_secret}", "reason": f"bad {posix_secret}"}
+                ],
+            },
+        }
+        rendered = pricing_catalog._render_override_diff_plain(hostile_report, "en")
+        for canary in ("\x9b", "31m", "\u202e", "victim", "secret.json"):
+            self.assertNotIn(canary, rendered, msg=f"canary {canary!r} leaked in:\n{rendered}")
+        rendered.encode("cp1252")
+
+    def test_diff_accepts_utf8_bom_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "base.json"
+            bom_file = Path(tmp) / "bom.json"
+            payload = {"bom-model": {"input": 1.0, "output": 3.0}}
+            bom_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8"))
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(bom_file), "--json"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data["summary"]["added"], 1)
+            self.assertEqual(data["added"][0]["model"], "bom-model")
+
 
 if __name__ == "__main__":
     unittest.main()

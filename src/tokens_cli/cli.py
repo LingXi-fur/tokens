@@ -1121,6 +1121,15 @@ def _configure(args, parser):
         _fail(parser, "req_demo")
 
 
+def _print_text_safe(text, *, flush=False):
+    try:
+        print(text, flush=flush)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, flush=flush)
+
+
 def _print_json_safe(payload):
     raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     try:
@@ -1364,8 +1373,9 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range not in ("demo", "digest", "export", "card"):
-        print(discovery_text, flush=True)
+    if (discovery_text and not args.json and not args.markdown
+            and args.range not in ("demo", "digest", "export", "card")):
+        _print_text_safe(discovery_text, flush=True)
 
     if args.range == "card":
         return card.run(args, selected_sources, args.lang)

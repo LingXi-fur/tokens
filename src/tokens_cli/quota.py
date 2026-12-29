@@ -4540,9 +4540,16 @@ def print_batch_budget(budget, lang="en"):
     parallelism = quota_official._safe_budget_enum(
         data.get("recommended_parallelism"), quota_official._BATCH_VALID_PARALLELISM
     )
+    def _clean_budget_plain(value):
+        cleaned = _routing_clean_text(str(value or ""))
+        if not cleaned:
+            return "-"
+        redacted = quota_official._redact_md_paths(cleaned)
+        return " ".join(redacted.split()) or "-"
+
     verdict_text = quota_official._BATCH_VERDICT_LABELS_ZH[verdict] if is_zh else verdict
     parallel_text = quota_official._BATCH_PARALLELISM_LABELS_ZH[parallelism] if is_zh else parallelism
-    binding_text = _routing_clean_text(str(data.get("binding_label") or data.get("binding_window") or "")) or "-"
+    binding_text = _clean_budget_plain(data.get("binding_label") or data.get("binding_window"))
     usable_text = quota_official._fmt_pct(data.get("usable_headroom_pct"), fallback="-")
     rate_text = quota_official._fmt_rate(data.get("safe_hourly_budget_pct"), fallback="-")
     margin_num = _number(data.get("safety_margin_pct"))
@@ -4600,7 +4607,7 @@ def print_batch_budget(budget, lang="en"):
         )
         rows = []
         for item in valid_rows:
-            label = _routing_clean_text(str(item.get("label") or item.get("window") or item.get("window_key") or "")) or "-"
+            label = _clean_budget_plain(item.get("label") or item.get("window") or item.get("window_key"))
             used_cell = quota_official._fmt_pct(item.get("used_pct"), fallback="-")
             usable_cell = quota_official._fmt_pct(item.get("usable_headroom_pct"), fallback="-")
             rate_cell = quota_official._fmt_rate(item.get("safe_hourly_budget_pct"), fallback="-")
