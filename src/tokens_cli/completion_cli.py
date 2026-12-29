@@ -45,6 +45,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("compare", "Simulate exact workload cost across candidate models"),
     ("heatmap", "Generate an adaptive privacy-safe SVG contribution heatmap"),
     ("projects", "Show a fast local project spend and token leaderboard"),
+    ("alerts", "Inspect spend alert status, simulate rules, and preview webhooks"),
 )
 
 # Nested sub-actions for commands with a second positional verb.
@@ -92,6 +93,11 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("bash", "Generate Bash completion script"),
         ("zsh", "Generate Zsh completion script"),
         ("fish", "Generate Fish completion script"),
+    ),
+    "alerts": (
+        ("status", "Show read-only spend alert config and recent history"),
+        ("simulate", "Backtest spend alert rules offline without side effects"),
+        ("preview", "Preview webhook validation and payload offline"),
     ),
 }
 
@@ -182,6 +188,11 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--top": ("Maximum number of top candidate rows (1-50)", True, None),
     "--allow-unconfigured": ("Exit 0 when no budget limits are configured", False, None),
     "--env": ("Environment variable KEY=VALUE for service", True, None),
+    "--hours": ("History window in hours for alerts status (1-8760)", True, None),
+    "--threshold": ("Absolute hourly USD alert threshold for simulation", True, None),
+    "--webhook": ("HTTPS webhook URL for offline preview", True, None),
+    "--target": ("Webhook payload format (generic, slack, discord, or feishu)", True, "target"),
+    "--severity": ("Sample alert severity (warning or critical)", True, "severity"),
     "--version": ("Show program version and exit", False, None),
     "--help": ("Show help message and exit", False, None),
 }
@@ -204,6 +215,8 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "fail_on": ("over", "warn"),
     "sort": ("cost", "tokens", "calls"),
     "strategy": PRICING_DIFF_STRATEGIES,
+    "target": ("generic", "slack", "discord", "feishu"),
+    "severity": ("warning", "critical"),
 }
 
 # Per-command choice overrides where a flag has narrower choices.
@@ -314,6 +327,11 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "projects": (
         "--period", "--since", "--until", "--sort", "--limit", "--source",
         "--format", "--json", "--anonymize", "--demo", "--timezone",
+        "--lang", "--no-cache", "--help",
+    ),
+    "alerts": (
+        "--hours", "--threshold", "--webhook", "--target", "--severity",
+        "--source", "--demo", "--markdown", "--json", "--timezone",
         "--lang", "--no-cache", "--help",
     ),
 }
@@ -430,6 +448,8 @@ def generate_bash() -> str:
     metric_list = " ".join(DEFAULT_CHOICES["metric"])
     style_list = " ".join(DEFAULT_CHOICES["style"])
     client_list = " ".join(DEFAULT_CHOICES["client"])
+    target_list = " ".join(DEFAULT_CHOICES["target"])
+    severity_list = " ".join(DEFAULT_CHOICES["severity"])
     period_default = " ".join(DEFAULT_CHOICES["period"])
     period_diff = " ".join(COMMAND_FLAG_CHOICES["diff"]["period"])
     period_badge = " ".join(COMMAND_FLAG_CHOICES["badge"]["period"])
@@ -553,6 +573,14 @@ _tokens_completions() {{
             ;;
         --client)
             COMPREPLY=( $(compgen -W "{client_list}" -- "$cur") )
+            return
+            ;;
+        --target)
+            COMPREPLY=( $(compgen -W "{target_list}" -- "$cur") )
+            return
+            ;;
+        --severity)
+            COMPREPLY=( $(compgen -W "{severity_list}" -- "$cur") )
             return
             ;;
         --output)

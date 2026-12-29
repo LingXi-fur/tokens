@@ -250,8 +250,14 @@ def _record_cost(record, rates):
 
 
 def _scrub_privacy(text, raw_session=None):
-    """Strip control chars, user home paths, and any echoed raw session ID."""
-    cleaned = _CONTROL_CHARS_RE.sub("", str(text))
+    """Strip ANSI/OSC escapes, control chars, user home paths, and raw session IDs."""
+    cleaned = str(text)
+    cleaned = _MD_ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_DCS_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_CHARSET_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_SINGLE_ESC_RE.sub("", cleaned)
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
     cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     cleaned = _PATH_LEAK_RE.sub("[redacted]", cleaned)
     if isinstance(raw_session, str) and raw_session:
@@ -580,9 +586,9 @@ def _sanitize_recent_entry(item, require_at_ts=True):
     label = _source_label(item.get("label") if item.get("label") is not None else source)
     cost = round(_safe_float(item.get("cost"), default=0.0), 2)
     baseline = round(_safe_float(item.get("baseline"), default=0.0), 2)
-    if cost < 0:
+    if cost <= 0:
         cost = 0.0
-    if baseline < 0:
+    if baseline <= 0:
         baseline = 0.0
     reason_raw = item.get("reason")
     reason = reason_raw if reason_raw in ("p99", "absolute") else "p99"
@@ -1002,13 +1008,8 @@ def simulate_alerts(
     }
 
 
-def summarize_alert_history(state_path=None, *, now=None, window_hours=24):
-    """Summarize persisted ``recent`` alerts read-only with safe degradation.
-
-    Returns counts for all valid ``recent`` records, those inside the trailing
-    ``window_hours`` window, bucketed counts by ``source``/``reason``/``severity``,
-    and the highest recorded spend amount.
-    """
+def _summarize_history_from_state(state, *, now=None, window_hours=24):
+    """Summarize an already-loaded alert state dict (pure, zero disk I/O)."""
     if isinstance(now, datetime):
         ref_now = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
         now_stamp = ref_now.timestamp()
@@ -1025,8 +1026,7 @@ def summarize_alert_history(state_path=None, *, now=None, window_hours=24):
     window_hours_out = _safe_float(window_dec, default=float(_DEFAULT_HISTORY_WINDOW_HOURS))
     cutoff = now_stamp - window_hours_out * 3600.0
 
-    state = load_state(state_path)
-    recent = state.get("recent")
+    recent = state.get("recent") if isinstance(state, dict) else []
     if not isinstance(recent, list):
         recent = []
 
@@ -1063,6 +1063,17 @@ def summarize_alert_history(state_path=None, *, now=None, window_hours=24):
     }
 
 
+def summarize_alert_history(state_path=None, *, now=None, window_hours=24):
+    """Summarize persisted ``recent`` alerts read-only with safe degradation.
+
+    Returns counts for all valid ``recent`` records, those inside the trailing
+    ``window_hours`` window, bucketed counts by ``source``/``reason``/``severity``,
+    and the highest recorded spend amount.
+    """
+    state = load_state(state_path)
+    return _summarize_history_from_state(state, now=now, window_hours=window_hours)
+
+
 def doctor_status():
     """JSON-serializable alert configuration summary for ``tokens doctor``."""
     abs_usd = absolute_threshold()
@@ -1080,7 +1091,7 @@ def doctor_status():
 
 WEBHOOK_SCHEMA_VERSION = 1
 _MAX_WEBHOOK_URL_LEN = 2048
-_WEBHOOK_TARGETS = ("generic", "slack", "discord")
+_WEBHOOK_TARGETS = ("generic", "slack", "discord", "feishu")
 _FORBIDDEN_HOST_SUFFIXES = (
     ".localhost",
     ".local",
@@ -1126,7 +1137,11 @@ _WEBHOOK_POSIX_MULTI_RE = re.compile(
 _WEBHOOK_AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)(?!\[redacted\])\S+")
 _WEBHOOK_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)(?!\[redacted\])([^\s\"',;)\]}]+)")
 _WEBHOOK_URL_SECRET_RE = re.compile(
-    r"(?i)https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s'\"<>|;,)\]}]+"
+    r"(?i)https?://(?:[^\s/@?#\"'<>|;,)\]`]+@)?"
+    r"(?:hooks\.slack\.com\.?(?::\d{1,5})?/services"
+    r"|discord(?:app)?\.com\.?(?::\d{1,5})?/api/webhooks"
+    r"|open\.(?:feishu\.cn|larksuite\.com)\.?(?::\d{1,5})?/open-apis/bot/v2/hook)"
+    r"/[^\s'\"<>|;,)\]`]+"
 )
 _WEBHOOK_KNOWN_SECRET_RE = re.compile(
     r"\b(?:"
@@ -1518,17 +1533,18 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
     """Format a spend alert into a strict, privacy-scrubbed webhook payload.
 
     Supports ``target`` values ``"generic"`` (``schema_version: 1``),
-    ``"slack"`` (Block Kit), and ``"discord"`` (Embed) in ``"en"`` or ``"zh"``.
+    ``"slack"`` (Block Kit), ``"discord"`` (Embed), and ``"feishu"``
+    (interactive card with ``plain_text`` fields) in ``"en"`` or ``"zh"``.
     Performs zero network I/O and guarantees strict JSON serializability
     (``json.dumps(..., allow_nan=False)``).
     """
     if not isinstance(target, str):
-        raise ValueError("unsupported webhook target: expected 'generic', 'slack', or 'discord'")
+        raise ValueError("unsupported webhook target: expected 'generic', 'slack', 'discord', or 'feishu'")
     norm_target = target.strip().lower()
     if norm_target not in _WEBHOOK_TARGETS:
         safe_target = _scrub_webhook_text(norm_target, max_len=32)
         raise ValueError(
-            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', or 'discord'"
+            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', 'discord', or 'feishu'"
         )
 
     is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
@@ -1622,6 +1638,37 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
                     "fields": slack_fields,
                 },
             ],
+        }
+
+    if norm_target == "feishu":
+        return {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True},
+                "header": {
+                    "title": {"tag": "plain_text", "content": title[:150]},
+                    "template": "red" if is_crit else "orange",
+                },
+                "elements": [
+                    {
+                        "tag": "div",
+                        "text": {"tag": "plain_text", "content": summary["message"][:2000]},
+                    },
+                    {
+                        "tag": "div",
+                        "fields": [
+                            {
+                                "is_short": True,
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": f"{label}: {val}"[:512],
+                                },
+                            }
+                            for label, val in pairs[:10]
+                        ],
+                    },
+                ],
+            },
         }
 
     # target == "discord"
