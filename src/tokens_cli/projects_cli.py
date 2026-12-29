@@ -393,10 +393,13 @@ def build_projects(
                 allowed_sources.add(key)
                 normalized_sources.append(key)
 
-    try:
-        rates_table = outcomes._reference_rates(include_overrides=not (demo or anonymize))
-    except TypeError:
-        rates_table = outcomes._reference_rates()
+    if demo:
+        rates_table = outcomes._builtin_reference_rates()
+    else:
+        try:
+            rates_table = outcomes._reference_rates(include_overrides=not anonymize)
+        except TypeError:
+            rates_table = outcomes._reference_rates()
 
     buckets: Dict[str, Dict[str, Any]] = {}
     total_tokens = 0

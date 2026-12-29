@@ -534,9 +534,13 @@ def _source_label(source):
     return SOURCE_LABELS.get(source, source or "unknown")
 
 
-def build_summary(records, since, until):
+def build_summary(records, since, until, *, demo=False):
     """Aggregate strictly anonymized metrics from ``records`` in ``[since, until]``."""
-    rates_table = outcomes._reference_rates()
+    rates_table = (
+        outcomes._builtin_reference_rates()
+        if demo
+        else outcomes._reference_rates()
+    )
 
     total_tokens = 0
     total_calls = 0
@@ -1134,7 +1138,7 @@ def build_card(
 ):
     """Build and render the anonymized SVG card from ``records``."""
     start, end = _resolve_range(since=since, until=until, today=today)
-    summary = build_summary(records, start, end)
+    summary = build_summary(records, start, end, demo=demo)
     return render_svg(summary, theme=theme, lang=lang, demo=demo, skin=skin)
 
 

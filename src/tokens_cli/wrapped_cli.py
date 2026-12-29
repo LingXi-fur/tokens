@@ -1038,7 +1038,11 @@ def build_wrapped(
     tz_obj, tz_label = _resolve_tz(tz)
     start_bound, end_bound, anchor = resolve_period_bounds(period, today=today, tz=tz_obj)
     allowed_sources = set(sources) if sources else None
-    rates_table = outcomes._reference_rates()
+    rates_table = (
+        outcomes._builtin_reference_rates()
+        if demo
+        else outcomes._reference_rates()
+    )
 
     total_tokens = 0
     input_tokens = 0

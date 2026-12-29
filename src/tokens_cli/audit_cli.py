@@ -22,9 +22,25 @@ from .audit_core import (
 )
 
 
-def build_audit(records, *, period="week", sources=None, today=None, tz_name=None, anonymize=False):
-    diff = diff_cli.build_diff(records, period=period, sources=sources, today=today,
-                               tz_name=tz_name, anonymize=anonymize)
+def build_audit(
+    records,
+    *,
+    period="week",
+    sources=None,
+    today=None,
+    tz_name=None,
+    anonymize=False,
+    demo=False,
+):
+    diff = diff_cli.build_diff(
+        records,
+        period=period,
+        sources=sources,
+        today=today,
+        tz_name=tz_name,
+        anonymize=anonymize,
+        demo=demo,
+    )
     # Only pass through aggregate fields. The per-model and per-tool rows
     # may contain identifiers, even when the caller set anonymize.
     findings = findings_for(diff, anonymize=anonymize)
@@ -299,7 +315,11 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
         period_records, cur_window = _filter_period_records(
             records, period=args.period, sources=selected, today=today, tz=tz,
         )
-        rates_table = outcomes._reference_rates()
+        rates_table = (
+            outcomes._builtin_reference_rates()
+            if args.demo
+            else outcomes._reference_rates()
+        )
         roi_report = analyze_cache_efficiency(
             period_records, rates_table=rates_table, anonymize=args.anonymize,
         )
@@ -323,7 +343,7 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
             )
         return 0
     report = build_audit(records, period=args.period, today=today, sources=selected,
-                         tz_name=args.timezone, anonymize=args.anonymize)
+                         tz_name=args.timezone, anonymize=args.anonymize, demo=args.demo)
     report["demo"] = args.demo
     if args.json:
         enc = (getattr(sys.stdout, "encoding", None) or "utf-8").lower().replace("_", "-")

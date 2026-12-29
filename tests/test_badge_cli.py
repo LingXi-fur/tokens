@@ -813,6 +813,94 @@ class BadgeCliTests(unittest.TestCase):
             self.assertEqual(0, rc_svg, err_svg)
             _assert_safe_svg(self, svg_out, expected_rx=10, expect_auto=True)
 
+    def test_demo_source_isolated_from_local_pricing_overrides_and_catalog(self):
+        from tokens_cli import pricing_catalog, pricing_overrides
+
+        anchor = date(2026, 12, 23)
+
+        # 1. Zero calls to local pricing overrides/catalog disk helpers in --demo mode.
+        with mock.patch.object(
+            pricing_overrides, "override_file_signature",
+            side_effect=AssertionError("demo must not probe pricing-overrides-v1.json"),
+        ), mock.patch.object(
+            pricing_overrides, "to_decimal_rates",
+            side_effect=AssertionError("demo must not read pricing-overrides-v1.json"),
+        ), mock.patch.object(
+            pricing_catalog, "catalog_cache_path",
+            side_effect=AssertionError("demo must not probe pricing-catalog-v1.json"),
+        ), mock.patch.object(
+            pricing_catalog, "load_catalog",
+            side_effect=AssertionError("demo must not read pricing-catalog-v1.json"),
+        ):
+            rc_c, out_c, err_c = self._run(
+                ["badge", "--demo", "--source", "ccr", "--metric", "cost", "--timezone", "UTC", "--json"],
+                today=anchor,
+            )
+            rc_t, out_t, err_t = self._run(
+                ["badge", "--demo", "--source", "ccr", "--metric", "tokens", "--timezone", "UTC", "--json"],
+                today=anchor,
+            )
+        self.assertEqual((0, 0), (rc_c, rc_t), err_c + err_t)
+        baseline_cost = json.loads(out_c)
+        baseline_tok = json.loads(out_t)
+        self.assertEqual(0, baseline_cost["unpriced_tokens"])
+        self.assertEqual(0, baseline_tok["unpriced_tokens"])
+
+        # 2. Planted poisoned overrides ($999 full override & partial None cache_read) and
+        #    poisoned catalog cache must have zero effect on --demo --source ccr.
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / "pricing-overrides-v1.json"
+            cat_path = Path(tmp) / "pricing-catalog-v1.json"
+            cat_path.write_text(
+                json.dumps({
+                    "schema": pricing_catalog.CATALOG_SCHEMA,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "sources": ["poison"],
+                    "prices": {
+                        "glm-5.4": {
+                            "vendor": "poison",
+                            "rates": ["999", "999", "999", "999", "999"],
+                            "catalog": "poison",
+                            "catalog_label": "Poison",
+                            "date": "2026-12-23",
+                            "tier": "Poison",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path)}), \
+                 mock.patch.object(pricing_catalog, "catalog_cache_path", return_value=str(cat_path)):
+                try:
+                    # 2a. Full $999 override
+                    pricing_overrides.set_override(
+                        "glm-5.4", input_rate=999, output_rate=999, cache_read=999, cache_write=999,
+                    )
+                    outcomes._reference_rates._catalog_sig = None
+                    rc1, o1, e1 = self._run(
+                        ["badge", "--demo", "--source", "ccr", "--metric", "cost", "--timezone", "UTC", "--json"],
+                        today=anchor,
+                    )
+                    self.assertEqual(0, rc1, e1)
+                    self.assertEqual(baseline_cost, json.loads(o1))
+
+                    # 2b. Partial override with missing cache_read (None)
+                    pricing_overrides.set_override("glm-5.4", input_rate=1.0, output_rate=2.0)
+                    outcomes._reference_rates._catalog_sig = None
+                    rc2, o2, e2 = self._run(
+                        ["badge", "--demo", "--source", "ccr", "--metric", "cost", "--timezone", "UTC", "--json"],
+                        today=anchor,
+                    )
+                    rc3, o3, e3 = self._run(
+                        ["badge", "--demo", "--source", "ccr", "--metric", "tokens", "--timezone", "UTC", "--json"],
+                        today=anchor,
+                    )
+                    self.assertEqual((0, 0), (rc2, rc3), e2 + e3)
+                    self.assertEqual(baseline_cost, json.loads(o2))
+                    self.assertEqual(baseline_tok, json.loads(o3))
+                finally:
+                    outcomes._reference_rates._catalog_sig = None
+
 
 if __name__ == "__main__":
     unittest.main()

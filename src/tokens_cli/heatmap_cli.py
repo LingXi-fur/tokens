@@ -805,7 +805,11 @@ def build_heatmap(
 
         if outcomes_mod is None:
             from . import outcomes as outcomes_mod
-            rates_table = outcomes_mod._reference_rates()
+            rates_table = (
+                outcomes_mod._builtin_reference_rates()
+                if demo
+                else outcomes_mod._reference_rates()
+            )
 
         raw_model = _sanitize_text(record.get("model") or "unknown") or "unknown"
         canonical_model = outcomes_mod.canonical_model_name(raw_model) or raw_model

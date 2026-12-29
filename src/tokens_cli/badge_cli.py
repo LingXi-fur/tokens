@@ -656,6 +656,7 @@ def _aggregate_metrics(
     sources: Optional[Sequence[str]],
     today: date,
     tz_obj: tzinfo,
+    demo: bool = False,
 ) -> Dict[str, Any]:
     allowed_sources = set(sources) if sources else None
     since, until = _period_bounds(period, today)
@@ -699,7 +700,11 @@ def _aggregate_metrics(
 
         if outcomes_mod is None:
             from . import outcomes as outcomes_mod
-            rates_table = outcomes_mod._reference_rates()
+            rates_table = (
+                outcomes_mod._builtin_reference_rates()
+                if demo
+                else outcomes_mod._reference_rates()
+            )
         parts, resolved_rates = outcomes_mod._model_rates(record, rates_table)
         if parts is None or not resolved_rates:
             unpriced_tokens += rec_total
@@ -808,6 +813,7 @@ def build_badge(
             sources=explicit_sources if demo else sources,
             today=anchor,
             tz_obj=tz_obj,
+            demo=demo,
         )
         unpriced_tokens = int(agg["unpriced_tokens"])
         if metric == "tokens":

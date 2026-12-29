@@ -4391,6 +4391,40 @@ class AuditCacheRoiCliTests(unittest.TestCase):
                         self.assertIsNotNone(roi["overall"]["net_savings_usd"])
                         self.assertEqual([src], [row["tool"] for row in roi["by_tool"]])
 
+            # Period=month (60-day dual window) & period=week regression for ccr and extended sources.
+            for period in ("week", "month"):
+                for src in ("ccr", "antigravity", "cline", "pi", "qwen"):
+                    with self.subTest(mode="audit-period", period=period, source=src):
+                        rc_p, out_p, err_p = _run_cli_capture(
+                            ["audit", "--demo", "--source", src, "--period", period, "--timezone", "UTC", "--json"],
+                        )
+                        self.assertEqual(0, rc_p, err_p)
+                        p_data = json.loads(out_p)
+                        self.assertEqual(period, p_data["period"])
+                        self.assertTrue(p_data["demo"])
+                        self.assertFalse(p_data["partial"])
+                        self.assertGreater(p_data["metrics"]["requests"]["current"], 0)
+                        self.assertGreater(p_data["metrics"]["requests"]["previous"], 0)
+                        self.assertGreater(
+                            p_data["metrics"]["cost_usd"]["current"],
+                            p_data["metrics"]["cost_usd"]["previous"],
+                        )
+                        self.assertGreater(p_data["metrics"]["cost_usd"]["previous"], 0)
+                        p_codes = _finding_codes(p_data)
+                        self.assertNotIn("insufficient_data", p_codes)
+                        self.assertNotIn("unpriced", p_codes)
+
+                    with self.subTest(mode="cache-roi-period", period=period, source=src):
+                        rc_rp, out_rp, err_rp = _run_cli_capture(
+                            ["audit", "--cache-roi", "--demo", "--source", src, "--period", period, "--timezone", "UTC", "--json"],
+                        )
+                        self.assertEqual(0, rc_rp, err_rp)
+                        rp_data = json.loads(out_rp)
+                        self.assertGreater(rp_data["total_records"], 0)
+                        self.assertTrue(rp_data["complete"])
+                        self.assertEqual(0, rp_data["unpriced_records"])
+                        self.assertEqual([src], [row["tool"] for row in rp_data["by_tool"]])
+
             # Anonymize hides ccr and its models in both audit and cache-roi modes.
             rc_a, out_a, err_a = _run_cli_capture(
                 ["audit", "--demo", "--source", "ccr", "--anonymize", "--timezone", "UTC", "--json"],
