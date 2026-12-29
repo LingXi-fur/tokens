@@ -1477,7 +1477,6 @@ def resolve_selector_references(records):
     the last base observation. Do not mutate records shared with the cache.
     """
     base_seen = False
-    base_ok = True
     variants, hydrogen = [], []
     for index, row in enumerate(records):
         if row.get("source") != "antigravity":
@@ -1492,15 +1491,14 @@ def resolve_selector_references(records):
         matches = item.pop("_neon_slot", False) is True
         records[index] = item
         if item["model"] == "gemini-4-neon":
-            base_seen = True
-            base_ok &= matches
+            base_seen |= matches
         else:
             variants.append((item, matches))
     if not all(records[i].get("hydrogen_reference") is True for i in hydrogen):
         # Mixed selectors must not yield different raw CLI and dashboard costs.
         for i in hydrogen:
             records[i] = dict(records[i], hydrogen_reference=False)
-    if base_seen and base_ok and all(matches for _, matches in variants):
+    if base_seen and all(matches for _, matches in variants):
         for item, _ in variants:
             item["neon_reference"] = True
 
