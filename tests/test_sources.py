@@ -29,6 +29,7 @@ class AutoSourceTests(unittest.TestCase):
         self.roo = self.root / "roo"
         self.pi = self.root / "pi" / "sessions"
         self.qwen = self.root / "qwen" / "tmp"
+        self.ccr = self.root / "ccr" / "usage.sqlite"
         self.patches = [
             mock.patch.object(config, "CLAUDE_PROJECTS", str(self.claude)),
             mock.patch.object(config, "GEMINI_TMP", str(self.gemini)),
@@ -68,7 +69,7 @@ class AutoSourceTests(unittest.TestCase):
         self.codex.mkdir()
         detected, skipped = sources.detect()
         self.assertEqual(["codex"], [source.name for source in detected])
-        self.assertEqual({"claude", "gemini", "opencode", "antigravity", "cline", "pi", "qwen"},
+        self.assertEqual({"claude", "gemini", "opencode", "antigravity", "cline", "pi", "qwen", "ccr"},
                          {row["name"] for row in skipped})
 
     def test_all_four_present_detects_all(self):
@@ -78,8 +79,10 @@ class AutoSourceTests(unittest.TestCase):
         self.qwen.mkdir(parents=True)
         self.opencode.parent.mkdir()
         self.opencode.write_bytes(b"")
+        self.ccr.parent.mkdir(parents=True)
+        self.ccr.write_bytes(b"")
         detected, skipped = sources.detect()
-        self.assertEqual(["claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen"],
+        self.assertEqual(["claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen", "ccr"],
                          [source.name for source in detected])
         self.assertEqual([], skipped)
 
@@ -276,7 +279,7 @@ class AutoSourceTests(unittest.TestCase):
         (self.codex / "rollout-a.jsonl").write_text("{}\n", encoding="utf-8")
         report = doctor.collect(sources=["codex"])
         rows = {row["source"]: row for row in report["discovery"]}
-        self.assertEqual({"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen"}, set(rows))
+        self.assertEqual({"claude", "gemini", "codex", "opencode", "antigravity", "cline", "pi", "qwen", "ccr"}, set(rows))
         self.assertTrue(rows["codex"]["exists"])
         self.assertEqual(1, rows["codex"]["files"])
         self.assertFalse(rows["claude"]["exists"])
@@ -972,7 +975,7 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
             "claude", "gemini", "codex", "opencode",
             "antigravity", "cline", "pi", "qwen",
         }
-        self.assertEqual(expected_sources, {s.name for s in sources.SOURCES})
+        self.assertEqual(expected_sources | {"ccr"}, {s.name for s in sources.SOURCES})
         self.assertEqual(expected_sources, set(demo.ALL_DEMO_SOURCES))
 
         anchor = datetime(2026, 12, 20, 15, 30, tzinfo=timezone.utc)
@@ -2206,6 +2209,250 @@ class CcrUsageSummaryCardTests(unittest.TestCase):
         src_text = (ROOT / "src" / "tokens_cli" / "ccr_usage.py").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"/(?:Users|home)/[A-Za-z0-9._-]+", src_text))
         self.assertIsNone(re.search(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+", src_text))
+
+
+class CcrWiringIntegrationTests(unittest.TestCase):
+    """End-to-end wiring checks for ``ccr`` as the 9th first-class source."""
+
+    def _create_wal_db(self, db_path: Path):
+        import sqlite3
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path))
+        con.execute("PRAGMA journal_mode=WAL;")
+        con.execute(
+            """
+            CREATE TABLE usage_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT,
+                request_id TEXT,
+                path TEXT,
+                provider TEXT,
+                logical_model TEXT,
+                model TEXT,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                total_tokens INTEGER,
+                status_code INTEGER
+            )
+            """
+        )
+        con.execute("CREATE INDEX usage_events_path_idx ON usage_events(path)")
+        con.executemany(
+            """
+            INSERT INTO usage_events (
+                created_at, request_id, path, provider, logical_model, model,
+                cache_read_tokens, cache_write_tokens, input_tokens, output_tokens,
+                total_tokens, status_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    "2026-12-20T10:00:00Z", "req-glm-1", "/v1/chat/completions",
+                    "zhipu", "zhipu/glm-5.4", "alias-glm",
+                    50, 10, 100, 40, 200, 200,
+                ),
+                (
+                    "2026-12-20T10:05:00Z", "req-anth-1", "/v1/messages",
+                    "anthropic", "anthropic/claude-sonnet-4", "claude-sonnet-4",
+                    20, 0, 80, 20, 120, 200,
+                ),
+                (
+                    "2026-12-20T10:06:00Z", "req-bad-1", "/v1/chat/completions",
+                    "zhipu", "zhipu/glm-5.4", "alias-glm",
+                    0, 0, "bad-int", 10, 10, 200,
+                ),
+            ],
+        )
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        con.close()
+
+    def test_registry_display_path_and_consumer_maps(self):
+        from tokens_cli import card, completion_cli, line, tasks, wrapped_cli
+
+        self.assertEqual(9, len(sources.SOURCES))
+        meta = sources.BY_NAME["ccr"]
+        self.assertEqual("Claude Code Router", meta.label)
+        self.assertEqual("CCR", meta.short_label)
+        self.assertEqual("file", meta.root_kind)
+        self.assertTrue(meta.sqlite_wal)
+        self.assertTrue(meta.size_exempt)
+        self.assertTrue(meta.strict_discovery)
+        self.assertFalse(meta.quota_supported)
+
+        self.assertEqual(
+            "~/.claude-code-router/app-data/usage.sqlite",
+            sources.display_path("ccr", env={}, platform="linux"),
+        )
+        self.assertEqual(
+            r"%USERPROFILE%\.claude-code-router\app-data\usage.sqlite",
+            sources.display_path("ccr", env={}, platform="win32"),
+        )
+        self.assertEqual(
+            "$TOKENS_CCR_DB",
+            sources.display_path("ccr", env={"TOKENS_CCR_DB": "/opt/custom/ccr.sqlite"}, platform="linux"),
+        )
+        self.assertIn("ccr", completion_cli.SOURCES)
+        self.assertEqual("CCR", line.SHORT_SOURCE_LABELS["ccr"])
+        self.assertEqual("Claude Code Router", card.SOURCE_LABELS["ccr"])
+        self.assertEqual("Claude Code Router", wrapped_cli._SOURCE_LABELS["ccr"])
+        self.assertEqual("ccr", tasks.ADAPTER_SOURCES["ccr"])
+        self.assertEqual("ccr", tasks.ADAPTER_SOURCES["claude-code-router"])
+
+    def test_read_all_wal_incremental_and_include_anthropic_cache_invalidation(self):
+        import sqlite3
+        from tokens_cli import readers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "app-data" / "usage.sqlite"
+            cache_dir = root / "cache"
+            cache_file = cache_dir / "records-ccr-test.json"
+            self._create_wal_db(db)
+
+            base_env = {
+                "TOKENS_CCR_DB": str(db),
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
+            }
+            with mock.patch.dict(os.environ, base_env), \
+                    mock.patch.object(config, "CACHE_DIR", str(cache_dir)), \
+                    mock.patch.object(config, "CACHE_FILE", str(cache_file)):
+                enabled, detected, _, auto = sources.resolve(["auto"])
+                self.assertTrue(auto)
+                self.assertIn("ccr", enabled)
+                self.assertIn("ccr", [s.name for s in detected])
+
+                report1 = {}
+                recs1 = readers.read_all(sources=["ccr"], use_cache=True, collection_report=report1)
+                self.assertEqual(1, len(recs1))
+                self.assertEqual("glm-5.4", recs1[0]["model"])
+                self.assertEqual(200, recs1[0]["total"])
+                self.assertEqual(100, recs1[0]["input"])
+                self.assertEqual(40, recs1[0]["output"])
+                self.assertEqual(50, recs1[0]["cache_read"])
+                self.assertEqual(10, recs1[0]["cache_write"])
+                self.assertTrue(readers._cached_billing_valid(recs1[0]["billing"], "ccr"))
+                self.assertEqual(1, report1["skipped"]["ccr"]["partial_records"])
+
+                # Warm hit without re-parsing (partial count preserved).
+                events = []
+                report_warm = {}
+                recs_warm = readers.read_all(
+                    sources=["ccr"], use_cache=True,
+                    observer=lambda event, src: events.append((event, src)),
+                    collection_report=report_warm,
+                )
+                self.assertEqual(recs1, recs_warm)
+                self.assertIn(("processed_cached", "ccr"), events)
+                self.assertEqual(1, report_warm["skipped"]["ccr"]["partial_records"])
+
+                # Toggle TOKENS_CCR_INCLUDE_ANTHROPIC=1 -> must invalidate cache.
+                with mock.patch.dict(os.environ, {"TOKENS_CCR_INCLUDE_ANTHROPIC": "1"}):
+                    recs_inc = readers.read_all(sources=["ccr"], use_cache=True)
+                    self.assertEqual(2, len(recs_inc))
+                    self.assertEqual(
+                        {"glm-5.4", "claude-sonnet-4"},
+                        {r["model"] for r in recs_inc},
+                    )
+
+                # Toggle back to "" -> must return only non-anthropic row again.
+                recs_back = readers.read_all(sources=["ccr"], use_cache=True)
+                self.assertEqual(1, len(recs_back))
+                self.assertEqual("glm-5.4", recs_back[0]["model"])
+
+                # Write a new row directly into WAL without checkpointing.
+                con = sqlite3.connect(str(db))
+                con.execute("PRAGMA wal_autocheckpoint=0;")
+                con.execute(
+                    """
+                    INSERT INTO usage_events (
+                        created_at, request_id, path, provider, logical_model, model,
+                        cache_read_tokens, cache_write_tokens, input_tokens, output_tokens,
+                        total_tokens, status_code
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "2026-12-20T10:15:00Z", "req-glm-2", "/v1/chat/completions",
+                        "zhipu", "zhipu/glm-5.4", "alias-glm",
+                        0, 0, 30, 15, 45, 200,
+                    ),
+                )
+                con.commit()
+                try:
+                    recs_wal = readers.read_all(sources=["ccr"], use_cache=True)
+                    self.assertEqual(2, len(recs_wal))
+                    self.assertEqual(245, sum(r["total"] for r in recs_wal))
+                finally:
+                    con.close()
+
+    def test_live_snapshot_and_live_dashboard_signatures_track_ccr_wal_and_env(self):
+        import sqlite3
+        from tokens_cli import live_dashboard, live_snapshot
+
+        code_names = {os.path.basename(p) for p in live_snapshot._CODE_FILES}
+        self.assertIn("ccr_usage.py", code_names)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "app-data" / "usage.sqlite"
+            self._create_wal_db(db)
+            store = live_snapshot.SnapshotStore(["ccr"], directory=root / "snap")
+            dash = live_dashboard.LiveDashboard(sources=["ccr"], use_cache=True)
+
+            with mock.patch.dict(os.environ, {
+                "TOKENS_CCR_DB": str(db),
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
+            }):
+                snap_supported = live_snapshot._supported()
+                fp1 = store._fingerprint() if snap_supported else None
+                sig1 = dash._file_signature()
+                with mock.patch.dict(os.environ, {"TOKENS_CCR_INCLUDE_ANTHROPIC": "1"}):
+                    fp_inc = store._fingerprint() if snap_supported else None
+                    sig_inc = dash._file_signature()
+                if snap_supported:
+                    self.assertNotEqual(fp1, fp_inc)
+                self.assertNotEqual(sig1, sig_inc)
+
+                con = sqlite3.connect(str(db))
+                con.execute("PRAGMA wal_autocheckpoint=0;")
+                con.execute(
+                    """
+                    INSERT INTO usage_events (
+                        created_at, request_id, path, provider, logical_model, model,
+                        cache_read_tokens, cache_write_tokens, input_tokens, output_tokens,
+                        total_tokens, status_code
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "2026-12-20T11:00:00Z", "req-glm-wal", "/v1/chat/completions",
+                        "zhipu", "zhipu/glm-5.4", "alias-glm",
+                        0, 0, 12, 8, 20, 200,
+                    ),
+                )
+                con.commit()
+                try:
+                    fp_wal = store._fingerprint() if snap_supported else None
+                    sig_wal = dash._file_signature()
+                    if snap_supported:
+                        self.assertNotEqual(fp1, fp_wal)
+                    self.assertNotEqual(sig1, sig_wal)
+                finally:
+                    con.close()
+
+    def test_doctor_masks_ccr_display_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "secret-user-dir" / "usage.sqlite"
+            self._create_wal_db(db)
+            with mock.patch.dict(os.environ, {"TOKENS_CCR_DB": str(db)}):
+                report = doctor.collect(sources=["ccr"])
+                stdout = io.StringIO()
+                with mock.patch("sys.stdout", stdout):
+                    doctor.print_report(report)
+                text = stdout.getvalue()
+                self.assertIn("$TOKENS_CCR_DB", text)
+                self.assertNotIn("secret-user-dir", text)
 
 
 if __name__ == "__main__":

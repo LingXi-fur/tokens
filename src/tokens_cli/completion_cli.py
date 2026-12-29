@@ -98,6 +98,7 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
 SOURCES: tuple[str, ...] = (
     "antigravity",
     "auto",
+    "ccr",
     "claude",
     "cline",
     "codex",

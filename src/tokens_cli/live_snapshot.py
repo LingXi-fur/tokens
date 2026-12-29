@@ -28,7 +28,7 @@ _DIRFD_CAPABLE = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_f
 _CODE_MAX_BYTES = 8 * 1024 * 1024
 _CODE_FILES = tuple(os.path.join(os.path.dirname(__file__), name) for name in (
     "config.py", "sources.py", "readers.py", "_claude_json.py", "codex_usage.py",
-    "antigravity_usage.py", "cline_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
+    "antigravity_usage.py", "cline_usage.py", "ccr_usage.py", "aggregate.py", "quota.py", "dashboard_payload.py",
     "dashboard_wire.py", "live_snapshot.py",
 ))
 _ALLOWED_SOURCES = frozenset(source.name for source in source_registry.SOURCES)
@@ -1057,10 +1057,32 @@ class SnapshotStore:
             os.path.abspath(os.fspath(path))
             for path in source_registry.source_roots(source_registry.BY_NAME["qwen"])
         ]
+        ccr_roots = [
+            os.path.abspath(os.fspath(path))
+            for path in source_registry.source_roots(source_registry.BY_NAME["ccr"])
+            if path
+        ]
+        roots["CCR_DB"] = ccr_roots
+        from . import ccr_usage
+        ccr_store_sig = (
+            [
+                {
+                    # Omit -shm mtime_ns: read-only SQLite WAL opens touch -shm
+                    # and would cause persisted snapshots to self-invalidate.
+                    "db": _path_signature(path),
+                    "wal": _path_signature(path + "-wal"),
+                }
+                for path in ccr_roots
+            ]
+            if "ccr" in self.sources
+            else None
+        )
         settings = {
             "sources": list(self.sources), "since": self.since, "until": self.until,
             "timezone": tz,
             "roots": roots,
+            "ccr_include_anthropic": ccr_usage._should_include_anthropic(),
+            "ccr_store": ccr_store_sig,
             "router": _path_signature(config.CCR_ROUTER_FILE),
             "title_sidecar": _path_signature(config.SESSION_SUMMARY_FILE),
             "schemas": [STORAGE_SCHEMA, dashboard_wire.WIRE_VERSION,

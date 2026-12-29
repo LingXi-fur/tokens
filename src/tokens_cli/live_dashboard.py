@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import socket
+import stat
 import sys
 import threading
 import time
@@ -325,10 +326,16 @@ class LiveDashboard:
                 source_meta = source_registry.BY_NAME.get(source)
                 if source_meta is not None and source_meta.sqlite_wal:
                     try:
-                        wal_st = os.stat(path + "-wal")
-                        wal_sig = (wal_st.st_mtime_ns, wal_st.st_size)
+                        wal_st = os.lstat(path + "-wal") if source == "ccr" else os.stat(path + "-wal")
+                        wal_sig = ((wal_st.st_mtime_ns, wal_st.st_size)
+                                   if source != "ccr" or stat.S_ISREG(wal_st.st_mode) else None)
                     except OSError:
                         wal_sig = None
+                    if source == "ccr":
+                        # Omit -shm mtime_ns: read-only SQLite WAL opens touch
+                        # -shm and would cause an infinite refresh loop.
+                        from . import ccr_usage
+                        wal_sig = (wal_sig, ccr_usage._should_include_anthropic())
                 if strict:
                     try:
                         stat_result = os.lstat(path)

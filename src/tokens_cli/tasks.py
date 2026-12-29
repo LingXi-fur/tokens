@@ -30,7 +30,7 @@ TASKS_SCHEMA = 1
 ATB_TIMEOUT_SECONDS = 120
 CACHE_TTL_SECONDS = 600
 CACHE_SCHEMA = 1
-# atb adapter names -> tokens source names (all 8 built-in sources).
+# atb adapter names -> tokens source names (all 9 built-in sources).
 # Unknown/plugin adapters stay unmatched instead of being guessed.
 ADAPTER_SOURCES = {
     "claude-code": "claude",
@@ -47,6 +47,8 @@ ADAPTER_SOURCES = {
     "pi-coding-agent": "pi",
     "qwen": "qwen",
     "qwen-code": "qwen",
+    "ccr": "ccr",
+    "claude-code-router": "ccr",
 }
 BASIS_KINDS = ("worktree", "command", "time_window")
 COMPLETED_STATUSES = frozenset(("done", "completed", "merged", "closed"))

@@ -52,6 +52,7 @@ SHORT_SOURCE_LABELS = {
     "cline": "Cline",
     "pi": "Pi",
     "qwen": "Qwen",
+    "ccr": "CCR",
 }
 _COST_COMPONENTS = ("input", "output", "cache_read", "cache_write", "thoughts")
 _BASELINE_MIN_DAYS = 3

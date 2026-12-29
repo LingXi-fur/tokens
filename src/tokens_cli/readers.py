@@ -935,6 +935,32 @@ def _qwen_billing(tokens):
     return _billing_result(present, values, parts, reasons)
 
 
+# Claude Code Router (ccr) usage_events SQLite table:
+# input_tokens excludes cache_read_tokens and cache_write_tokens; thoughts is 0.
+_CCR_BILLING_KEYS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_tokens",
+    "cache_write": "cache_write_tokens",
+}
+
+
+def _ccr_billing(tokens):
+    present, values = _field_evidence(tokens, _CCR_BILLING_KEYS)
+    reasons = []
+    blocked = _missing_or_invalid(present, values, ("input", "output"), reasons)
+    for name in ("cache_read", "cache_write"):
+        if present[name] and values[name] is None:
+            reasons.append("invalid_" + name)
+            blocked = True
+    parts = None
+    if not blocked and not reasons:
+        cache_read = values["cache_read"] if present["cache_read"] else 0
+        cache_write = values["cache_write"] if present["cache_write"] else 0
+        parts = [values["input"], values["output"], cache_read, cache_write, 0]
+    return _billing_result(present, values, parts, reasons)
+
+
 # ---------- Optional CCR model resolution ----------
 # Claude logs may contain request aliases (for example a Claude tier name) or
 # an actual backend name. A local CCR router can resolve aliases for its owner.
@@ -1810,6 +1836,21 @@ def _opencode_wal_key(path):
     return f"{st.st_mtime_ns}|{st.st_size}"
 
 
+def _sqlite_sidecar_key(path, suffix, missing):
+    try:
+        st = os.lstat(path + suffix)
+    except OSError:
+        return missing
+    if not stat.S_ISREG(st.st_mode):
+        return missing
+    return f"{st.st_mtime_ns}|{st.st_size}"
+
+
+def _ccr_include_anthropic():
+    from . import ccr_usage
+    return ccr_usage._should_include_anthropic()
+
+
 # ---------- Antigravity ----------
 
 def antigravity_files():
@@ -1880,6 +1921,24 @@ def qwen_parse_state(path):
 
 def qwen_parse(path):
     return qwen_parse_state(path)[0]
+
+
+# ---------- ccr (Claude Code Router) ----------
+
+def ccr_files():
+    from . import ccr_usage
+    return ccr_usage.discover()
+
+
+def ccr_parse_state(path):
+    from . import ccr_usage
+    records, partial = ccr_usage.parse_state(path)
+    return ([_sanitize_token_record(record, "ccr") for record in records],
+            partial)
+
+
+def ccr_parse(path):
+    return ccr_parse_state(path)[0]
 
 
 # ---------- Codex ----------
@@ -2081,7 +2140,7 @@ def _cached_records_valid(records, source, sizes=None):
     if not isinstance(records, list):
         return False
     fields = (_RECORD_FIELDS | {"cwd"}
-              if source in ("claude", "opencode", "antigravity", "cline")
+              if source in ("claude", "opencode", "antigravity", "cline", "ccr")
               else _RECORD_FIELDS)
     if source == "claude":
         fields = fields | {"request_model"}
@@ -2599,7 +2658,13 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                 key = f"{st.st_mtime_ns}|{st.st_size}"
                 source_meta = _source_registry.BY_NAME.get(src)
                 if source_meta is not None and source_meta.sqlite_wal:
-                    key += "|wal:" + _opencode_wal_key(path)
+                    if src == "ccr":
+                        # Do not key on -shm mtime_ns: read-only SQLite opens
+                        # touch the shared-memory index and would self-invalidate.
+                        key += "|wal:" + _sqlite_sidecar_key(path, "-wal", "nowal")
+                        key += "|inc:" + ("1" if _ccr_include_anthropic() else "0")
+                    else:
+                        key += "|wal:" + _opencode_wal_key(path)
                 ckey = src + "::" + path
                 seen_keys.add(ckey)
                 cached = cache.get(ckey)
@@ -2710,6 +2775,8 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
                             recs, partial = pi_parse_state(path)
                         elif src == "qwen" and parse_fn is qwen_parse:
                             recs, partial = qwen_parse_state(path)
+                        elif src == "ccr" and parse_fn is ccr_parse:
+                            recs, partial = ccr_parse_state(path)
                         else:
                             recs = parse_fn(path)
                             if src == "claude":

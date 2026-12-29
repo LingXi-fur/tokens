@@ -1855,7 +1855,7 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
             status = f"{row['readable']}/{row['files']} readable files"
         display_root = (
             source_registry.display_path(row["source"])
-            if row["source"] in ("pi", "qwen")
+            if row["source"] in ("pi", "qwen", "ccr")
             else row["root"]
         )
         print(f"    {row['source']:<7} {status} — {display_root}")
@@ -1871,7 +1871,7 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
             state = "unreadable"
         display_root = (
             source_registry.display_path(row["source"])
-            if row.get("source") in ("pi", "qwen")
+            if row.get("source") in ("pi", "qwen", "ccr")
             else row["root"]
         )
         print(f"    {row['label']:<12} {state:<9} {display_root} ({row['files']} candidates)")

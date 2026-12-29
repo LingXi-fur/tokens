@@ -44,6 +44,7 @@ SOURCE_LABELS = {
     "cline": "Cline",
     "pi": "Pi",
     "qwen": "Qwen Code",
+    "ccr": "Claude Code Router",
 }
 
 THEMES = {
