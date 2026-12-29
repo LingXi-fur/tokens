@@ -2858,5 +2858,488 @@ class ConfigLazyTimezoneTests(unittest.TestCase):
             self._run_py(code, tmp)
 
 
+class ConfigSourcePathsTests(unittest.TestCase):
+    def test_resolve_ccr_db_matches_ccr_usage_semantics(self):
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            expected_default = os.path.normpath(
+                os.path.join(fake_home, ".claude-code-router", "app-data", "usage.sqlite")
+            )
+            self.assertEqual(expected_default, config.resolve_ccr_db(env={}, home=fake_home))
+            self.assertEqual(
+                ccr_usage.resolve_db_path(env={}, home=fake_home),
+                config.resolve_ccr_db(env={}, home=fake_home),
+            )
+            self.assertEqual(
+                expected_default,
+                config.resolve_ccr_db(env={"TOKENS_CCR_DB": "   "}, home=Path(fake_home)),
+            )
+
+            # Direct file override
+            custom_file = os.path.join(tmp, "custom.sqlite")
+            env_file = {"TOKENS_CCR_DB": f"  {custom_file}  "}
+            self.assertEqual(
+                ccr_usage.resolve_db_path(env=env_file, home=fake_home),
+                config.resolve_ccr_db(env=env_file, home=fake_home),
+            )
+
+            # Directory override: empty dir defaults to direct usage.sqlite
+            empty_dir = os.path.join(tmp, "empty-ccr")
+            os.makedirs(empty_dir)
+            self.assertEqual(
+                os.path.normpath(os.path.join(empty_dir, "usage.sqlite")),
+                config.resolve_ccr_db(env={"TOKENS_CCR_DB": empty_dir}, home=fake_home),
+            )
+
+            # Directory override: nested app-data/usage.sqlite
+            nested_dir = os.path.join(tmp, "nested-ccr")
+            nested_db = os.path.join(nested_dir, "app-data", "usage.sqlite")
+            os.makedirs(os.path.dirname(nested_db))
+            Path(nested_db).write_bytes(b"")
+            self.assertEqual(
+                os.path.normpath(nested_db),
+                config.resolve_ccr_db(env={"TOKENS_CCR_DB": nested_dir}, home=fake_home),
+            )
+
+            # Directory override: direct usage.sqlite wins over nested
+            direct_db = os.path.join(nested_dir, "usage.sqlite")
+            Path(direct_db).write_bytes(b"")
+            self.assertEqual(
+                os.path.normpath(direct_db),
+                config.resolve_ccr_db(env={"TOKENS_CCR_DB": nested_dir}, home=fake_home),
+            )
+            self.assertEqual(
+                ccr_usage.resolve_db_path(env={"TOKENS_CCR_DB": nested_dir}, home=fake_home),
+                config.resolve_ccr_db(env={"TOKENS_CCR_DB": nested_dir}, home=fake_home),
+            )
+
+            # NUL-byte and OS-error safety
+            self.assertEqual("", config.resolve_ccr_db(env={"TOKENS_CCR_DB": "bad\x00.sqlite"}, home=fake_home))
+            self.assertEqual("", config.resolve_ccr_db(env={}, home=fake_home + "\x00"))
+            self.assertEqual(expected_default, config.resolve_ccr_db(env={"TOKENS_CCR_DB": 123}, home=fake_home))
+            with mock.patch.object(config.os.path, "isdir", side_effect=OSError("boom")):
+                self.assertEqual("", config.resolve_ccr_db(env={"TOKENS_CCR_DB": custom_file}, home=fake_home))
+
+            # Caller env is not mutated
+            env_snapshot = dict(env_file)
+            config.resolve_ccr_db(env=env_file, home=fake_home)
+            self.assertEqual(env_snapshot, env_file)
+
+    def test_inspect_source_paths_schema_order_privacy_and_env_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "private_home_marker")
+            os.makedirs(fake_home)
+            before_entries = set(os.listdir(fake_home))
+
+            # Empty env: all defaults, zero detected, zero host path leakage
+            env = {}
+            report = config.inspect_source_paths(env=env, home=fake_home, platform="darwin")
+            self.assertEqual({}, env)
+            self.assertEqual(config.CONFIG_SOURCE_PATHS_SCHEMA, report["schema"])
+            self.assertEqual(8, report["total_sources"])
+            self.assertEqual(0, report["detected_sources"])
+            self.assertEqual(0, report["env_override_sources"])
+            names = [row["source"] for row in report["sources"]]
+            self.assertEqual(
+                ["claude", "codex", "gemini", "opencode", "cline", "pi", "qwen", "ccr"],
+                names,
+            )
+            serialized = json.dumps(report, allow_nan=False)
+            self.assertNotIn("private_home_marker", serialized)
+            self.assertNotIn(tmp, serialized)
+
+            by_name = {row["source"]: row for row in report["sources"]}
+            self.assertEqual("dir", by_name["claude"]["kind"])
+            self.assertEqual("file", by_name["opencode"]["kind"])
+            self.assertEqual("file", by_name["ccr"]["kind"])
+            self.assertEqual(15, by_name["cline"]["candidate_count"])
+            self.assertEqual(2, by_name["codex"]["candidate_count"])
+            self.assertEqual(2, by_name["qwen"]["candidate_count"])
+            self.assertEqual(1, by_name["claude"]["candidate_count"])
+            self.assertEqual(1, by_name["ccr"]["candidate_count"])
+            self.assertEqual(set(by_name["opencode"]["env_vars"]), {"XDG_DATA_HOME", "OPENCODE_DB"})
+            self.assertNotIn("OPENCODE_DATA_DIR", serialized)
+            # Zero disk writes inside fake_home
+            self.assertEqual(before_entries, set(os.listdir(fake_home)))
+
+            # Create real dirs/files and override via env
+            claude_dir = os.path.join(tmp, "claude_secret_dir")
+            os.makedirs(os.path.join(claude_dir, "projects"))
+            ccr_file = os.path.join(tmp, "ccr_secret_dir", "custom.sqlite")
+            os.makedirs(os.path.dirname(ccr_file))
+            Path(ccr_file).write_bytes(b"sqlite")
+            cline_dir = os.path.join(tmp, "cline_secret_dir")
+            os.makedirs(cline_dir)
+
+            override_env = {
+                "CLAUDE_CONFIG_DIR": claude_dir,
+                "OPENCODE_DB": ":memory:",  # ignored by resolve_opencode_db
+                "OPENCODE_DATA_DIR": os.path.join(tmp, "ignored_fake_env"),
+                "TOKENS_CLINE_DIR": cline_dir,
+                "TOKENS_CCR_DB": ccr_file,
+                "APPDATA": os.path.join(tmp, "win_appdata_ignored_on_darwin"),
+            }
+            snap = dict(override_env)
+            over_report = config.inspect_source_paths(env=override_env, home=fake_home)
+            self.assertEqual(snap, override_env)
+            over_json = json.dumps(over_report, allow_nan=False)
+            for secret in (tmp, "claude_secret_dir", "ccr_secret_dir", "cline_secret_dir", "custom.sqlite"):
+                self.assertNotIn(secret, over_json)
+
+            over_by_name = {row["source"]: row for row in over_report["sources"]}
+            self.assertEqual("env", over_by_name["claude"]["configured_via"])
+            self.assertEqual("$CLAUDE_CONFIG_DIR/projects", over_by_name["claude"]["display_path"])
+            self.assertTrue(over_by_name["claude"]["exists"])
+            self.assertEqual("default", over_by_name["opencode"]["configured_via"])
+            self.assertEqual("env", over_by_name["cline"]["configured_via"])
+            self.assertEqual("$TOKENS_CLINE_DIR", over_by_name["cline"]["display_path"])
+            self.assertEqual(1, over_by_name["cline"]["candidate_count"])
+            self.assertEqual(1, over_by_name["cline"]["existing_count"])
+            self.assertEqual("env", over_by_name["ccr"]["configured_via"])
+            self.assertEqual("$TOKENS_CCR_DB", over_by_name["ccr"]["display_path"])
+            self.assertTrue(over_by_name["ccr"]["exists"])
+            self.assertEqual(3, over_report["env_override_sources"])
+            self.assertEqual(3, over_report["detected_sources"])
+
+            # Platform-specific cline env handling
+            win_report = config.inspect_source_paths(
+                env={"APPDATA": "C:\\Users\\demo\\AppData\\Roaming", "XDG_CONFIG_HOME": "/ignored"},
+                home="C:\\Users\\demo",
+                platform="win32",
+            )
+            win_cline = {r["source"]: r for r in win_report["sources"]}["cline"]
+            self.assertEqual("env", win_cline["configured_via"])
+            self.assertIn("APPDATA", win_cline["env_vars"])
+            self.assertNotIn("demo", json.dumps(win_report, allow_nan=False))
+
+            linux_report = config.inspect_source_paths(
+                env={"XDG_CONFIG_HOME": "/custom/cfg", "APPDATA": "C:\\ignored"},
+                home="/custom/home",
+                platform="linux",
+            )
+            linux_cline = {r["source"]: r for r in linux_report["sources"]}["cline"]
+            self.assertEqual("env", linux_cline["configured_via"])
+            self.assertIn("XDG_CONFIG_HOME", linux_cline["env_vars"])
+            self.assertNotIn("/custom", json.dumps(linux_report, allow_nan=False))
+
+    def test_inspect_source_paths_symlinks_type_mismatch_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            os.makedirs(fake_home)
+
+            # Dangling symlink for claude projects
+            claude_root = os.path.join(tmp, "claude_root")
+            os.makedirs(claude_root)
+            dangling = os.path.join(claude_root, "projects")
+            os.symlink(os.path.join(tmp, "does-not-exist"), dangling)
+
+            # Valid symlink to real file for ccr (must report is_symlink=True, exists=False)
+            real_db = os.path.join(tmp, "real.sqlite")
+            Path(real_db).write_bytes(b"db")
+            link_db = os.path.join(tmp, "link.sqlite")
+            os.symlink(real_db, link_db)
+
+            # Type mismatch: directory where file expected (opencode)
+            opencode_as_dir = os.path.join(tmp, "opencode_dir")
+            os.makedirs(opencode_as_dir)
+
+            # Type mismatch: file where dir expected (pi)
+            pi_root = os.path.join(tmp, "pi_root")
+            os.makedirs(pi_root)
+            Path(os.path.join(pi_root, "sessions")).write_bytes(b"not-a-dir")
+
+            env = {
+                "CLAUDE_CONFIG_DIR": claude_root,
+                "TOKENS_CCR_DB": link_db,
+                "OPENCODE_DB": opencode_as_dir,
+                "PI_CODING_AGENT_DIR": pi_root,
+                "GEMINI_CLI_HOME": os.path.join(tmp, "bad\x00path"),
+            }
+            report = config.inspect_source_paths(env=env, home=fake_home)
+            by_name = {row["source"]: row for row in report["sources"]}
+
+            self.assertFalse(by_name["claude"]["exists"])
+            self.assertTrue(by_name["claude"]["is_symlink"])
+            self.assertFalse(by_name["ccr"]["exists"])
+            self.assertTrue(by_name["ccr"]["is_symlink"])
+            self.assertFalse(by_name["opencode"]["exists"])
+            self.assertFalse(by_name["opencode"]["is_symlink"])
+            self.assertFalse(by_name["pi"]["exists"])
+            self.assertFalse(by_name["pi"]["is_symlink"])
+            self.assertFalse(by_name["gemini"]["exists"])
+            self.assertFalse(by_name["gemini"]["is_symlink"])
+
+            # PermissionError / OSError safety
+            with mock.patch.object(config.os, "lstat", side_effect=PermissionError("denied")):
+                denied = config.inspect_source_paths(env=env, home=fake_home)
+            self.assertEqual(0, denied["detected_sources"])
+
+    def test_render_source_paths_markdown_bilingual_and_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = config.inspect_source_paths(env={}, home=tmp, platform="darwin")
+            snap = json.dumps(report, sort_keys=True)
+
+            en_md = config.render_source_paths_markdown(report, lang="en")
+            zh_md = config.render_source_paths_markdown(report, lang="zh")
+            self.assertEqual(snap, json.dumps(report, sort_keys=True))
+
+            # EN strictly ASCII / cp1252-safe with no en/em dash or arrows
+            en_md.encode("ascii")
+            en_md.encode("cp1252")
+            for forbidden in ("\u2013", "\u2014", "\u2192"):
+                self.assertNotIn(forbidden, en_md)
+
+            # Safe placeholders preserved
+            for placeholder in (
+                "~/.claude/projects",
+                "~/.codex/sessions",
+                "~/.claude-code-router/app-data/usage.sqlite",
+                "~/Library/Application Support/{editor}/User/globalStorage/{ext}/tasks",
+            ):
+                self.assertIn(placeholder, en_md)
+                self.assertIn(placeholder, zh_md)
+
+            # Constant column count across every table row
+            for md in (en_md, zh_md):
+                table_lines = [line for line in md.splitlines() if line.startswith("|")]
+                self.assertGreaterEqual(len(table_lines), 10)
+                col_counts = {line.count("|") for line in table_lines}
+                self.assertEqual(1, len(col_counts))
+
+            # Red-team poisoned report
+            poisoned = {
+                "schema": "tokens.config_source_paths.v1",
+                "total_sources": 10**400,
+                "detected_sources": float("nan"),
+                "env_override_sources": True,
+                "sources": [
+                    {
+                        "source": "\x1b]52;c;evil\x07\x1b(B\x9b31mclaude\x9d0;unterm",
+                        "kind": "dir|\ninjected",
+                        "configured_via": "env`break`\\pipe",
+                        "env_vars": [
+                            "CLAUDE_CONFIG_DIR",
+                            "https://example.com/a/b openai/gpt-5 2026/12/29",
+                        ],
+                        "display_path": (
+                            "~/.claude/projects "
+                            "/Users/alice/secret "
+                            "~alice/.claude/projects "
+                            "~/private/notes.txt "
+                            "~/.claude/projects/secret-repo "
+                            "file:///Users/bob/Program Files (x86)/app.db "
+                            "C:\\Program Files (x86)\\My.App v2\\Node.js Projects\\data.db "
+                            "\\\\fileserver\\share\\secret.db "
+                            "\u202e\u200b\u2028\u2029"
+                        ),
+                        "exists": "yes",
+                        "is_symlink": 1,
+                        "candidate_count": 10**5000,
+                        "existing_count": float("inf"),
+                    },
+                    "not-a-dict",
+                ],
+            }
+            en_poison = config.render_source_paths_markdown(poisoned, lang="en")
+            zh_poison = config.render_source_paths_markdown(poisoned, lang="zh")
+            en_poison.encode("ascii")
+            en_poison.encode("cp1252")
+
+            for secret in (
+                "alice",
+                "bob",
+                "fileserver",
+                "Program Files",
+                "My.App",
+                "Node.js Projects",
+                "private/notes.txt",
+                "secret-repo",
+                "\x1b",
+                "\x9b",
+                "\x9d",
+                "\u202e",
+                "\u200b",
+                "\u2028",
+                "\u2029",
+            ):
+                self.assertNotIn(secret, en_poison)
+                self.assertNotIn(secret, zh_poison)
+
+            # Preserved benign tokens & safe placeholder
+            for kept in ("~/.claude/projects", "https://example.com/a/b", "openai/gpt-5", "2026/12/29", "[path]"):
+                self.assertIn(kept, en_poison)
+                self.assertIn(kept, zh_poison)
+
+            # Constant GFM column count even with injected |, \, `, and newlines
+            for md in (en_poison, zh_poison):
+                table_lines = [line for line in md.splitlines() if line.startswith("|")]
+                self.assertEqual(3, len(table_lines))  # header + sep + 1 valid row
+                for line in table_lines:
+                    # Count unescaped pipes outside backslash pairs
+                    unescaped = 0
+                    idx = 0
+                    while idx < len(line):
+                        if line[idx] == "\\":
+                            idx += 2
+                            continue
+                        if line[idx] == "|":
+                            unescaped += 1
+                        idx += 1
+                    self.assertEqual(9, unescaped)
+
+            # Malformed root objects degrade cleanly
+            for bad in (None, "str", [], 123, {"sources": ["bad", None]}):
+                out_en = config.render_source_paths_markdown(bad, lang="en")
+                out_zh = config.render_source_paths_markdown(bad, lang="zh")
+                out_en.encode("ascii")
+                self.assertIn("|-", out_en.replace(" ", ""))
+                self.assertIn("|\u2014", out_zh.replace(" ", ""))
+
+            # Raising __str__ object
+            class _Boom:
+                def __str__(self):
+                    raise RuntimeError("boom")
+
+            boom_out = config.render_source_paths_markdown({"schema": _Boom(), "sources": []}, lang="en")
+            boom_out.encode("ascii")
+
+    def test_render_source_paths_markdown_redos_50kb_budget(self):
+        payloads = [
+            "a " * 25000,
+            "C:\\" + "My.App v2\\" * 4500,
+            "/" + "a/" * 25000,
+            "\x1b[" * 25000,
+            "\x1b]" + "x" * 50000,
+            "\\\\srv\\" + "Program Files (x86)\\" * 2400,
+            "file:///" + "dir/" * 12000,
+        ]
+        for payload in payloads:
+            report = {"schema": config.CONFIG_SOURCE_PATHS_SCHEMA, "sources": [{"display_path": payload}]}
+            start = time.monotonic()
+            out = config.render_source_paths_markdown(report, lang="en")
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.5, f"ReDoS budget exceeded: {elapsed:.3f}s")
+            out.encode("ascii")
+
+    def test_config_no_new_top_level_imports_and_package_hygiene(self):
+        import ast
+
+        cfg_path = SRC / "tokens_cli" / "config.py"
+        source = cfg_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        top_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_imports.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                top_imports.add(node.module)
+        self.assertEqual(
+            {"ntpath", "os", "posixpath", "re", "sys", "time", "datetime"},
+            top_imports,
+        )
+
+        # Clean subprocess: heavy modules stay unloaded on cold import
+        code = (
+            "import sys\n"
+            "tracked = ('json', 'urllib', 'subprocess', 'sqlite3', 'shutil', "
+            "'tempfile', 'hashlib', 'unicodedata', 'zoneinfo', '_zoneinfo', 'tzdata')\n"
+            "before = {m: (m in sys.modules) for m in tracked}\n"
+            "import tokens_cli.config\n"
+            "after = {m: (m in sys.modules) for m in tracked}\n"
+            "import json\n"
+            "print(json.dumps({'before': before, 'after': after}))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HOME": tmp,
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(SRC),
+                "USERPROFILE": tmp,
+            }
+            for win_key in ("SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+        data = json.loads(proc.stdout)
+        for mod in data["after"]:
+            self.assertFalse(data["before"][mod], f"{mod} unexpectedly preloaded")
+            self.assertFalse(data["after"][mod], f"{mod} loaded on cold import of config.py")
+
+        # Package hygiene: no literal host home paths in config.py
+        forbidden_re = re.compile(
+            r"(?:/" + "Users" + r"/[A-Za-z0-9._-]+|/" + "home" + r"/[A-Za-z0-9._-]+|"
+            + r"[A-Za-z]:\\" + "Users" + r"\\[A-Za-z0-9._-]+)"
+        )
+        self.assertIsNone(forbidden_re.search(source))
+
+    def test_r168_placeholders_tail_paths_eof_escapes_and_exception_guards(self):
+        # P1-2: $XDG_CONFIG_HOME and $APPDATA allowlisted placeholders preserved verbatim
+        rep_xdg = config.inspect_source_paths(
+            env={"XDG_CONFIG_HOME": "/tmp/xdg-r168"},
+            home="/nonexistent-r168-home",
+            platform="linux",
+        )
+        md_xdg = config.render_source_paths_markdown(rep_xdg, lang="en")
+        self.assertIn("`$XDG_CONFIG_HOME/{editor}/User/globalStorage/{ext}/tasks`", md_xdg)
+        md_xdg.encode("cp1252")
+
+        rep_app = config.inspect_source_paths(
+            env={"APPDATA": r"C:\Users\u\AppData\Roaming"},
+            home="/nonexistent-r168-home",
+            platform="win32",
+        )
+        md_app = config.render_source_paths_markdown(rep_app, lang="en")
+        self.assertIn("`$APPDATA/{editor}/User/globalStorage/{ext}/tasks`", md_app)
+        md_app.encode("cp1252")
+
+        # Hostile traversal via $APPDATA/... or extended placeholder MUST be redacted
+        for evil in (
+            "$APPDATA/../../Users/alice/secret.txt",
+            "$XDG_CONFIG_HOME/{editor}/User/globalStorage/{ext}/tasks/../../secret.txt",
+        ):
+            self.assertEqual("[path]", config._md_sanitize_text(evil, lang="en"))
+
+        # P1-1 + P2-1 + P2-3: multi-word tails, prose/URL/vendor/date preservation, EOF CSI/charset
+        cases = [
+            ("err C:\\Program Files (x86)", "err [path]"),
+            ("err /Users/alice/foo bar baz.txt", "err [path]"),
+            ("err /Users/alice/notes with spaces.md", "err [path]"),
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err [path] and zhipu/glm-5.4"),
+            ("err C:\\Users\\alice\\cfg.json and https://example.com/a/b", "err [path] and https://example.com/a/b"),
+            ("err D:/Program Files (x86)/My App/key.pem openai/gpt-5", "err [path] openai/gpt-5"),
+            ("err /var/tmp/foo/bar/baz.log on 2026/12/29", "err [path] on 2026/12/29"),
+            ("err C:\\Program Files (x86)\\foo.txt https://example.com/x", "err [path] https://example.com/x"),
+            ("err /Users/alice/a.json openai/gpt-5", "err [path] openai/gpt-5"),
+            ("err /Users/alice/app.json myvendor/model-x", "err [path] myvendor/model-x"),
+            ("ok\x1b[31", "ok"),
+            ("ok\x1b[38;5;", "ok"),
+            ("ok\x9b31", "ok"),
+            ("ok\x1b(", "ok"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, config._md_sanitize_text(raw, lang="en"))
+
+        # P2-4: expanduser ValueError & non-str TOKENS_CLINE_DIR
+        with mock.patch("os.path.expanduser", side_effect=ValueError("bad home")):
+            self.assertEqual("", config.resolve_ccr_db(env={"TOKENS_CCR_DB": "~/db.sqlite"}))
+        res_bad_cline = config.inspect_source_paths(
+            env={"TOKENS_CLINE_DIR": 123},
+            home="/nonexistent-r168-home",
+            platform="linux",
+        )
+        self.assertEqual(8, res_bad_cline["total_sources"])
+
+
 if __name__ == "__main__":
     unittest.main()
