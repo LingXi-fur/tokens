@@ -4523,6 +4523,20 @@ class ModelMixSimulatorTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
+    def test_r170_bare_js_directory_redaction(self):
+        for raw in (
+            r"C:\Users\alice\Node.js Projects",
+            r"C:\Users\alice\Node.js projects",
+            "/Users/alice/Node.js Projects",
+            "/Users/alice/Node.js projects",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("[redacted]", compare_cli._redact_mix_local_paths(raw))
+        self.assertEqual(
+            "err [redacted] and zhipu/glm-5.4",
+            compare_cli._redact_mix_local_paths("err /opt/Node.js Projects/app.js and zhipu/glm-5.4"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

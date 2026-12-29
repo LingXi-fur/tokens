@@ -5344,6 +5344,18 @@ def _consume_mix_path_tail(text: str, start: int, initial_paren_depth: int = 0) 
             plain_run = 0
             prev_tok = tok
             continue
+        prev_leaf = prev_tok.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].rstrip(".,:").lower()
+        if (
+            prev_leaf.endswith((".js", ".ts"))
+            and tok.isalpha()
+            and len(tok) >= 2
+            and tok_low not in _MIX_PATH_STRONG_CONNECTORS
+            and tok_low not in _MIX_PATH_WEAK_CONNECTORS
+        ):
+            best_end = idx
+            plain_run = 0
+            prev_tok = tok
+            continue
         if tok.endswith("."):
             break
         plain_run += 1
