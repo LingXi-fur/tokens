@@ -2149,7 +2149,19 @@ def _cached_records_valid(records, source, sizes=None):
     if source == "codex":
         fields = fields | {"native_session"}
     for record in records:
-        if (not isinstance(record, dict) or set(record) != fields
+        expected = fields
+        if source == "antigravity" and isinstance(record, dict):
+            from .antigravity_usage import _HYDROGEN_HIGH, _NEON_NAMES
+            if record.get("model") == _HYDROGEN_HIGH:
+                if type(record.get("hydrogen_reference")) is not bool:
+                    return False
+                expected = fields | {"hydrogen_reference"}
+            elif record.get("model") in _NEON_NAMES:
+                # Selectively reparse older files without the selector check.
+                if type(record.get("_neon_slot")) is not bool:
+                    return False
+                expected = fields | {"_neon_slot"}
+        if (not isinstance(record, dict) or set(record) != expected
                 or record.get("source") != source
                 or not all(isinstance(record.get(k), str) for k in ("ts", "date", "model"))
                 or not isinstance(record.get("billing"), dict)):
@@ -2893,4 +2905,7 @@ def read_all(sources=None, use_cache=True, observer=None, *, parse_memo=None,
         cache["_timezone"] = timezone_key
         cache["_project_roots"] = project_roots_key
         _save_cache(cache)
+    if "antigravity" in sources:
+        from .antigravity_usage import resolve_selector_references
+        resolve_selector_references(out)
     return out

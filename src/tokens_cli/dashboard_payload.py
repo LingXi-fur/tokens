@@ -521,11 +521,20 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
                     "identity": model_registry.get(cost_model, OTHER_MODEL),
                     "hidden": False,
                 }
+                if (source == "antigravity" and cost_model == "gemini-4-hydrogen-tiered-high"
+                        and record.get("hydrogen_reference") is True):
+                    cost_catalog[catalog_key]["hydrogen_reference"] = True
                 if source == "opencode" and record.get("zen_free") is True:
                     cost_catalog[catalog_key]["zen_free"] = True
+                if (source == "antigravity" and cost_model == "gemini-4-neon-s"
+                        and record.get("neon_reference") is True):
+                    cost_catalog[catalog_key]["neon_reference"] = True
             # One source/model bucket may mix providers. Require unanimous evidence.
             if record.get("zen_free") is not True:
                 cost_catalog[catalog_key].pop("zen_free", None)
+            for flag in ("neon_reference", "hydrogen_reference"):
+                if record.get(flag) is not True:
+                    cost_catalog[catalog_key].pop(flag, None)
             cost_parts, cost_uncertain = readers.billing_view(record)
         # 源 reportedTotal 检测读原始 record.get("total")（不经过上面
         # `or 0` 的 legacy 变量，避免 None/False 被吞成合法 0）。
