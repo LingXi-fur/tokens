@@ -28,6 +28,7 @@ LOGIC_TESTS = (
     "tests.test_budget_cli",
     "tests.test_completion_cli",
     "tests.test_compare_cli",
+    "tests.test_alerts_cli",
     "tests.test_audit_cli", "tests.test_watch_cli",
     "tests.test_diff_cli",
     "tests.test_wrapped_cli",
