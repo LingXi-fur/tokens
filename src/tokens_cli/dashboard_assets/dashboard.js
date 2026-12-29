@@ -6360,6 +6360,8 @@ function costStorageNoticeText(){
 }
 const COST_TIER_EN = Object.freeze({
   'Standard 短上下文档 ≤272K':'Standard short-context tier ≤272K',
+  'Standard 短上下文档 ≤272K，缓存写入取 30 分钟档':'Standard short-context tier ≤272K, 30m cache write tier',
+  'Standard 短上下文档 ≤272K，单列推理按输出价计费':'Standard short-context tier ≤272K, separate reasoning billed as output',
   'Standard；官网未单列缓存写':'Standard; cache write not listed separately',
   'Global Endpoint 标准档；思考 token 同输出价；官网未单列缓存写（缓存存储按小时计）':'Global Endpoint Standard; thoughts priced at output rate; cache write not listed separately (storage billed hourly)',
   'Standard ≤200K 上下文档；思考 token 同输出价':'Standard ≤200K context tier; thoughts priced at output rate',
@@ -6381,9 +6383,13 @@ const COST_TIER_EN = Object.freeze({
   'Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计':'Standard Paid text/image/video tier (Legacy preview; audio input $1.00); output price includes thinking tokens; cache storage $1.00 per 1M tokens/hour not counted',
   'Z.ai 国际美元价，非国内智谱同价；缓存写入记 0：缓存存储限时免费；官网价目表只列输出价，思考内容计入 completion_tokens，按输出价计':'Z.ai international USD rate, not domestic Zhipu pricing; cache write recorded as 0 (cache storage is limited-time free); the price sheet lists only output and reasoning is counted in completion_tokens, billed at the output rate',
   '官方国际站美元价；缓存写含在未命中输入价内；思考内容按输出计':'Official international USD rate; cache write included in cache-miss input rate; reasoning billed at the output rate',
-  'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate'
+  'Standard Paid，输出价含思考 Token，仅支持隐式缓存':'Standard Paid; output price includes thinking tokens; implicit caching only',
+  'Antigravity 名称，按 Claude Opus 5.5 官方价估算':'Antigravity name, estimated at the official Claude Opus 5.5 rate',
+  'Antigravity 名称，按 Claude Sonnet 5.5 官方价估算':'Antigravity name, estimated at the official Claude Sonnet 5.5 rate'
 });
 function costReferenceLabel(ref){
+  if(ref&&ref.estimate==='hydrogen-high')return costT('Antigravity 的 Hydrogen High 编号已核对。按 Gemini 4 Hydrogen 估算，此档未单独公布价格。','Verified Antigravity Hydrogen High selector. Estimated at Gemini 4 Hydrogen rates. No separate tier price is published.');
+  if(ref&&ref.estimate==='neon-slot')return costT('与本机 Gemini Neon 的模型编号一致，按 Neon API 价估算。此变体未单独公布价格。','Matches the local Gemini Neon selector. Estimated at Neon API rates. No separate variant price is published.');
   if(ref&&ref.zenFree)return costT('OpenCode Zen · 免费档，所有记录均为零费用','OpenCode Zen · Free tier, all recorded charges are zero');
   if(ref&&ref.catalog==='user_override'){
     const isFree=ref.tier==='User override (free)';
@@ -7500,7 +7506,8 @@ function costBarTitle(e,view){
     lines.push(costPartLabel(name)+': '+costGroup(e.partSums[c])+' tk × '+rate+' /M');
   });
   lines.push(costT('调用','calls')+': '+costGroup(e.calls)+' · '+costEntryStatus(e));
-  lines.push(e.reference?(e.reference.catalog==='user_override'?costT('本地定价覆写估算，非渠道实际扣费','Local pricing override estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):(e.reference.fromCatalog?costT('公开价目表估算，非渠道实际扣费','Public catalog estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference))):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
+  if(e.reference&&e.reference.estimate)lines.push(costReferenceLabel(e.reference));
+  else lines.push(e.reference?(e.reference.catalog==='user_override'?costT('本地定价覆写估算，非渠道实际扣费','Local pricing override estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):(e.reference.fromCatalog?costT('公开价目表估算，非渠道实际扣费','Public catalog estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference):costT('官方参考估算，非渠道实际扣费','Official reference estimate; not actual channel charges')+' · '+costReferenceLabel(e.reference))):costT('按当前配置渠道单价估算，非实际扣费','Estimated with your configured channel unit prices; not actual charges'));
   return lines.join('\n');
 }
 function costPendingItems(view){
@@ -7558,7 +7565,11 @@ function renderCostLedger(){
     chips.push({text:costT('Token 覆盖','token coverage')+' '+costGroup(coveredTokens)+'/'+costGroup(view.totalTokens)+' · '+pctText+'%'});
   }
   if(view.unknownCalls>0n||view.unknownTokens>0n)chips.push({text:costT('口径未确认','unverified')+': '+costGroup(view.unknownCalls)+' '+costT('次','calls')+' / '+costGroup(view.unknownTokens)+' tk'});
-  if(costPrices.reference&&view.currency==='USD')chips.push({text:costT('官方参考命中','Official reference matches')+': '+view.referenceCount});
+  if(costPrices.reference&&view.currency==='USD'){
+    const related=new Set(view.entries.filter(e=>e.reference&&e.reference.estimate).map(e=>e.key)).size;
+    chips.push({text:costT('官方参考命中','Official reference matches')+': '+(view.referenceCount-related)});
+    if(related)chips.push({text:costT('关联型号估算','Related model estimates')+': '+related});
+  }
   if(view.pendingCount>0)chips.push({text:costT('待定价模型','models pending pricing')+': '+view.pendingCount,pendingToggle:true});
   if(view.invalidRows>0)chips.push({text:costT('非法数据行','invalid rows')+': '+view.invalidRows});
   const pendingItems=view.pendingCount>0?costPendingItems(view):[];
@@ -7660,9 +7671,7 @@ function costDraftHasRates(){
 /* 恢复官方参考：仅 draft 为 USD 且 reference 开、模型非 hidden、命中参考、该 source/model 存在用户覆盖（全空/显式零/仅备注均算）时可见 */
 function costDraftReferenceActive(){return !!costDraft&&costDraft.currency==='USD'&&costDraft.reference===true;}
 function costEditorRefFor(m){
-  const cat=CostCore.catalogFor(m,DATA.pricing_catalog);
-  if(cat&&cat.catalog==='user_override')return cat;
-  return costReferenceFor(m)||cat;
+  return CostCore.effectivePrice(m,CostCore.defaultConfig(),DATA.pricing_catalog).reference;
 }
 function costRestoreAvailable(m,key){return costDraftReferenceActive()&&!m.hidden&&costEditorRefFor(m)&&Object.prototype.hasOwnProperty.call(costDraft.prices,key)?true:false;}
 function costRowModelByKey(key){const hit=costEditorModels().find(({m})=>costModelKey(m)===key);return hit?hit.m:null;}
@@ -7676,6 +7685,8 @@ function costUnmatchedHint(m){
   let reason;
   if(m.model==='codex-unknown')reason=costT('日志缺少型号，无法核对单价','Missing model ID in the log');
   else if(['codex-auto-review','gpt-reserve'].includes(m.model))reason=costT('未确认底层型号，请先核对服务记录','Underlying model unconfirmed. Check service records.');
+  else if(m.source==='antigravity'&&m.model==='gemini-4-hydrogen-tiered-high')reason=costT('未核实分档价格。可先填入 Hydrogen 参考价草稿，核对后再保存。','Tier price unverified. Review the suggested Hydrogen draft before saving.');
+  else if(m.source==='antigravity'&&m.model==='gemini-4-neon-s')reason=costT('缺少一致的 Neon 编号证据，未自动采用基础价。','No consistent Neon selector evidence. No base rate applied.');
   else if(/[-:](free|trial)$/i.test(m.model))reason=costT('渠道价待核实，不能仅凭名称算作免费','Verify the provider offer. The name alone cannot confirm a zero rate.');
   else if(/-preview$/i.test(m.model))reason=costT('预览版需核对历史费率和上下文档位','Check historical preview rates and context tiers.');
   else if(m.source==='antigravity')reason=costT('未找到这个版本的精确价格，未沿用基础型号单价','No exact variant rate. Base model prices were not applied.');
@@ -7703,7 +7714,7 @@ function renderCostEditorList(){
     const isOverrideRef=!!(reference&&reference.catalog==='user_override');
     const canRestore=costRestoreAvailable(m,key);
     const restoreBtn='<button type="button" class="ghostbtn cost-ed-restore-btn" data-cost-restore="'+esc(key)+'"'+(canRestore?'':' hidden')+'>'+esc(isOverrideRef?costT('恢复本地覆写','Restore local override'):(isCatalogRef?costT('恢复公开价目表','Restore catalog price'):costT('恢复官方参考','Restore official reference')))+'</button>';
-    const suggestion=(!m.hidden&&!reference&&!hasCustom)?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+    const suggestion=(!m.hidden&&!reference&&!hasCustom&&costDraft.currency==='USD')?CostCore.suggestReference(m.model,DATA.pricing_catalog,m.source):null;
     const suggestBtn=suggestion?'<button type="button" class="ghostbtn cost-ed-suggest-btn" data-cost-suggest="'+esc(key)+'" data-cost-suggest-target="'+esc(suggestion.target)+'">'+esc(costT('套用相似价 ('+suggestion.target+')','Apply similar ('+suggestion.target+')'))+'</button>':'';
     const restoreLabel=isOverrideRef?costT('确认恢复本地覆写','Confirm override restore'):(isCatalogRef?costT('确认恢复公开价目表','Confirm catalog restore'):costT('确认恢复官方参考','Confirm reference restore'));
     const restoreMessage=isOverrideRef?costT('恢复本地覆写价格？保存后将删除该模型的手填单价与备注。','Restore the local override price? Saving will remove the custom rates and note for this model only.'):(isCatalogRef?costT('恢复公开价目表价格？保存后将删除该模型的手填单价与备注。','Restore the catalog price? Saving will remove the custom rates and note for this model only.'):costT('确认恢复官方参考？将删除该模型的手填单价与备注（仅此条，其他模型不变）；保存后生效，取消无损。','Restore the official reference? Saving will remove the custom rates and note for this model only.'));
@@ -8067,7 +8078,7 @@ function costSaveDraft(){
     if(suggestBtn){
       const key=suggestBtn.dataset.costSuggest;
       const m=costRowModelByKey(key);
-      const suggestion=m?CostCore.suggestReference(m.model,DATA.pricing_catalog):null;
+      const suggestion=m&&costDraft.currency==='USD'?CostCore.suggestReference(m.model,DATA.pricing_catalog,m.source):null;
       if(suggestion){
         costDraft.prices[key]={rates:suggestion.rates.slice(),note:(costDraft.prices[key]&&costDraft.prices[key].note)||''};
         renderCostEditorList();

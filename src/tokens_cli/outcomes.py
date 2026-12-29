@@ -233,6 +233,24 @@ def _extra_excludes():
     return tuple(pattern.strip() for pattern in raw.split(";") if pattern.strip())
 
 
+def _record_rates(record, rates_table):
+    """Exact local or catalog rates precede a source-scoped family estimate."""
+    model = record.get("model")
+    if not isinstance(model, str) or record.get("hidden"):
+        return None
+    if model in rates_table:
+        return rates_table[model]
+    # Keep in sync with cost_core.js. Do not inherit another model's user
+    # override, apply the alias on other routes, or rename the recorded model.
+    if (record.get("source") == "antigravity" and model == "gemini-4-hydrogen-tiered-high"
+            and record.get("hydrogen_reference") is True):
+        return _builtin_reference_rates().get("gemini-4-hydrogen")
+    if (record.get("source") == "antigravity" and model == "gemini-4-neon-s"
+            and record.get("neon_reference") is True):
+        return _builtin_reference_rates().get("gemini-4-neon")
+    return None
+
+
 def _model_rates(record, rates_table):
     """(parts, rates) for one record, or (None, None) when unpriceable.
 
@@ -243,8 +261,7 @@ def _model_rates(record, rates_table):
     parts, uncertain = readers.billing_view(record)
     if uncertain:
         return None, None
-    model = record.get("model")
-    rates = rates_table.get(model) if isinstance(model, str) else None
+    rates = _record_rates(record, rates_table)
     if rates is None or len(parts) != len(rates):
         return None, None
     for part, rate in zip(parts, rates):

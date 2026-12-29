@@ -244,6 +244,18 @@
       ],
       "tier": "Standard Paid 文本/图像/视频档（Legacy preview；音频输入 $1.00）；输出价含思考 token；缓存存储 $1.00/百万 token/小时未计"
     },
+    "gemini-4-carbon": {
+      "vendor": "google",
+      "date": "2026-12-25",
+      "rates": [
+        "4",
+        "20",
+        "0.20",
+        "",
+        "20"
+      ],
+      "tier": "Standard Paid，输出价含思考 Token，仅支持隐式缓存"
+    },
     "gemini-4-hydrogen": {
       "vendor": "google",
       "date": "2026-11-19",
@@ -364,6 +376,18 @@
       ],
       "tier": "Standard；官网未单列缓存写"
     },
+    "gpt-5.4": {
+      "vendor": "openai",
+      "date": "2026-12-24",
+      "rates": [
+        "2.50",
+        "15",
+        "0.25",
+        "",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K"
+    },
     "gpt-5.5": {
       "vendor": "openai",
       "date": "2026-12-11",
@@ -426,15 +450,15 @@
     },
     "gpt-6-luna": {
       "vendor": "openai",
-      "date": "2026-11-06",
+      "date": "2026-12-24",
       "rates": [
         "0.10",
         "0.50",
         "0.01",
         "0.125",
-        ""
+        "0.50"
       ],
-      "tier": "Standard 短上下文档 ≤272K"
+      "tier": "Standard 短上下文档 ≤272K，单列推理按输出价计费"
     },
     "gpt-6-sol": {
       "vendor": "openai",
@@ -483,6 +507,18 @@
         ""
       ],
       "tier": "Standard 短上下文档 ≤272K"
+    },
+    "gpt-6.3-astra": {
+      "vendor": "openai",
+      "date": "2026-12-25",
+      "rates": [
+        "8",
+        "40",
+        "0.40",
+        "10",
+        ""
+      ],
+      "tier": "Standard 短上下文档 ≤272K，缓存写入取 30 分钟档"
     },
     "kimi-k3": {
       "vendor": "moonshot",

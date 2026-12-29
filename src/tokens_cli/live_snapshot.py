@@ -832,7 +832,18 @@ def _validate_payload(payload, sources, since, until, tz):
     _require(type(cost["total_incomplete"]) is bool)
     _require(type(cost["models"]) is list and type(cost["rows"]) is list)
     for model in cost["models"]:
-        _require(type(model) is dict and set(model) == {"source", "model", "identity", "hidden"})
+        _require(type(model) is dict)
+        fields = {"source", "model", "identity", "hidden"}
+        for flag, source, name in (
+            ("zen_free", "opencode", "deepseek-v4.1-flash-free"),
+            ("neon_reference", "antigravity", "gemini-4-neon-s"),
+            ("hydrogen_reference", "antigravity", "gemini-4-hydrogen-tiered-high"),
+        ):
+            if flag in model:
+                _require(model[flag] is True and model.get("source") == source
+                         and model.get("model") == name)
+                fields.add(flag)
+        _require(set(model) == fields)
         _require(model["source"] in sources and type(model["model"]) is str
                  and type(model["identity"]) is str and model["hidden"] is False)
     for row in cost["rows"]:

@@ -1137,6 +1137,21 @@ def _parse_kv_entry(raw_kv: bytes) -> tuple[str | None, bytes | None]:
     return key, val
 
 
+# Only keep a boolean for a known Antigravity selector. Never copy generic
+# provider metadata into the records cache or expose the raw enum in a report.
+_NEON_NAMES = ("gemini-4-neon", "gemini-4-neon-s")
+_HYDROGEN_HIGH = "gemini-4-hydrogen-tiered-high"
+
+
+def _remember_usage_key(kv, key, value):
+    if key not in ("request_id", "cascade_id", "last_step_index", "model_enum"):
+        return
+    if key == "model_enum" and (key in kv or value is None):
+        kv[key] = b""  # Duplicate or missing evidence cannot authorize a reference.
+    elif value is not None:
+        kv[key] = value
+
+
 def _finish_gen_row(
     usage_bytes: bytes | None,
     model: str | None,
@@ -1164,6 +1179,10 @@ def _finish_gen_row(
     return {
         "usage": (inp, outp, cache_read),
         "model": model or "antigravity-unknown",
+        **({"_neon_slot": kv.get("model_enum") == b"MODEL_PLACEHOLDER_M535"}
+           if model in _NEON_NAMES else {}),
+        **({"hydrogen_reference": kv.get("model_enum") == b"MODEL_PLACEHOLDER_M530"}
+           if model == _HYDROGEN_HIGH else {}),
         "request_id": request_id,
         "cascade_id": cascade_id,
         "step_index": step_index,
@@ -1195,8 +1214,7 @@ def _parse_gen_row(raw_data: bytes) -> dict | None:
         elif f == 20 and wt == _WIRE_BYTES:
             s, l = val
             k, v = _parse_kv_entry(outer_1[s : s + l])
-            if k is not None and v is not None:
-                kv[k] = v
+            _remember_usage_key(kv, k, v)
 
     return _finish_gen_row(usage_bytes, model, kv)
 
@@ -1241,8 +1259,7 @@ def _parse_gen_row_blob(bl) -> dict | None:
                 model = _decode_utf8(val)
             else:
                 k, v = _parse_kv_entry(val)
-                if k is not None and v is not None:
-                    kv[k] = v
+                _remember_usage_key(kv, k, v)
         else:
             br.skip_wire(wt, inner_end)
 
@@ -1431,6 +1448,8 @@ def parse_state(path: str) -> tuple[list[dict], int]:
                 "ts": ts,
                 "date": date,
                 "model": parsed["model"],
+                **({key: parsed[key] for key in ("_neon_slot", "hydrogen_reference")
+                    if key in parsed}),
                 "input": inp,
                 "output": outp,
                 "cache_read": cache_read,
@@ -1445,6 +1464,39 @@ def parse_state(path: str) -> tuple[list[dict], int]:
     finally:
         con.close()
     return out, partial
+
+
+def resolve_selector_references(records):
+    """Require consistent variant evidence, plus a base observation for Neon.
+
+    A selector is only an estimate of the family, never a distinct official
+    rate for the variant. Recompute on warm reads, including after removing
+    the last base observation. Do not mutate records shared with the cache.
+    """
+    base_seen = False
+    variants, hydrogen = [], []
+    for index, row in enumerate(records):
+        if row.get("source") != "antigravity":
+            continue
+        if row.get("model") == _HYDROGEN_HIGH:
+            hydrogen.append(index)
+            continue
+        if row.get("model") not in _NEON_NAMES:
+            continue
+        item = dict(row)
+        matches = item.pop("_neon_slot", False) is True
+        records[index] = item
+        if item["model"] == "gemini-4-neon":
+            base_seen |= matches
+        else:
+            variants.append((item, matches))
+    if not all(records[i].get("hydrogen_reference") is True for i in hydrogen):
+        # Mixed selectors must not yield different raw CLI and dashboard costs.
+        for i in hydrogen:
+            records[i] = dict(records[i], hydrogen_reference=False)
+    if base_seen and all(matches for _, matches in variants):
+        for item, _ in variants:
+            item["neon_reference"] = True
 
 
 def parse(path: str) -> list[dict]:

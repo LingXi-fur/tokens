@@ -14,7 +14,7 @@ const COST_SAFE_MAX=9007199254740991; // 2^53-1，单行 parts/total/calls 必�
 const COST_VERSION=1,COST_MAX_ENTRIES=4000;
 /* 官方公开参考价（USD／百万 Token；各 vendor 与条目以自身 date 为准）：只读叠加层，非渠道实际扣费。
    key=精确模型名整串匹配；rates 顺序同 COST_PARTS；''=官网未公布不得填 0；
-   tier/limit 仅溯源展示。全部条目一律取官方价，缓存写取 5 分钟档。
+   tier/limit 仅溯源展示。缓存写入按各条目的档位，Anthropic 取 5 分钟档。
    页面不主动请求 vendor URL。 */
 const COST_REFERENCE={
   date:'2026-11-19',currency:'USD',
@@ -28,16 +28,22 @@ const COST_REFERENCE={
     stepfun:{label:'StepFun',date:'2026-12-15',url:'https://platform.stepfun.ai/docs/en/guides/pricing/details'}
   },
   prices:{
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    'gpt-6.3-astra':{vendor:'openai',date:'2026-12-25',rates:['8','40','0.40','10',''],tier:'Standard 短上下文档 ≤272K，缓存写入取 30 分钟档'},
     'gpt-6.1-sol':{vendor:'openai',rates:['2','10','0.10','2.50',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6.2-sol':{vendor:'openai',date:'2026-11-18',rates:['2','10','0.10','2.50',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6.1-terra':{vendor:'openai',date:'2026-11-06',rates:['1','5','0.05','1.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6-sol':{vendor:'openai',rates:['2','10','0.20','2.50',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-6-astra':{vendor:'openai',date:'2026-11-06',rates:['10','50','1.00','12.50',''],tier:'Standard 短上下文档 ≤272K'},
+    // https://developers.openai.com/api/docs/models/gpt-5.4
+    'gpt-5.4':{vendor:'openai',date:'2026-12-24',rates:['2.50','15','0.25','',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.5':{vendor:'openai',date:'2026-12-11',rates:['5','30','0.50','',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.6-sol':{vendor:'openai',date:'2026-12-11',rates:['5','30','0.50','6.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.6-luna':{vendor:'openai',rates:['0.20','1.20','0.02','0.25',''],tier:'Standard 短上下文档 ≤272K'},
     'gpt-5.6-terra':{vendor:'openai',rates:['2','12','0.20','2.50',''],tier:'Standard 短上下文档 ≤272K'},
-    'gpt-6-luna':{vendor:'openai',date:'2026-11-06',rates:['0.10','0.50','0.01','0.125',''],tier:'Standard 短上下文档 ≤272K'},
+    // https://developers.openai.com/api/docs/guides/reasoning — apply the
+    // output rate to separate reasoning only. Codex already includes it in output.
+    'gpt-6-luna':{vendor:'openai',date:'2026-12-24',rates:['0.10','0.50','0.01','0.125','0.50'],tier:'Standard 短上下文档 ≤272K，单列推理按输出价计费'},
     'gpt-5.3-codex':{vendor:'openai',date:'2026-11-15',rates:['1.75','14','0.175','',''],tier:'Standard；官网未单列缓存写'},
     /* Google Gemini：2026-11-19 对照 ai.google.dev/gemini-api/docs/pricing 的 Standard 付费档；
        官网“输出价含思考 token”，故 thoughts=输出价；缓存写官网只列按小时计的存储价，无法折成每百万 token，留空。
@@ -56,6 +62,8 @@ const COST_REFERENCE={
        gemini-2.5-pro 已于 2026-12-01 起自动路由并按 gemini-3.8-flash 计价（官网 deprecations 页）；
        表内单价只有一档且不分日期，本机该模型的记录全部早于 2026-12-01，故保留路由前的原价（主会话合并时决定）；
        gemini-4-hydrogen-tiered-high / gemini-4-argon-trial / gemini-3.8-flash-n / gemini-3-pro-preview 仍未列出。 */
+    // https://aistudio.google.com/docs/models/gemini-4-carbon
+    'gemini-4-carbon':{vendor:'google',date:'2026-12-25',rates:['4','20','0.20','','20'],tier:'Standard Paid，输出价含思考 Token，仅支持隐式缓存'},
     'gemini-4-neon':{vendor:'google',date:'2026-11-19',rates:['3','15','0.15','','15'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-4-hydrogen':{vendor:'google',date:'2026-11-19',rates:['1.50','7.50','0.075','','7.50'],tier:'Standard Paid；1M 统一上下文不分档；输出价含思考 token；仅隐式缓存（不支持显式缓存）'},
     'gemini-2.5-pro':{vendor:'google',date:'2026-11-19',rates:['1.25','10','0.125','','10'],tier:'Standard Paid ≤200K 上下文档（>200K 为输入 $2.50／输出 $15／缓存读 $0.25）；输出价含思考 token；缓存存储 $4.50/百万 token/小时未计；官网标注已弃用，2026-12-01 起改按 gemini-3.8-flash 计价'},
@@ -105,9 +113,16 @@ const COST_REFERENCE={
 const COST_ALIASES={
   'claude-opus-5-5-low':'claude-opus-5.5',
   'claude-opus-5-5-medium':'claude-opus-5.5',
-  'claude-opus-5-5-high':'claude-opus-5.5'
+  'claude-opus-5-5-high':'claude-opus-5.5',
+  'claude-sonnet-5-5-low':'claude-sonnet-5.5',
+  'claude-sonnet-5-5-medium':'claude-sonnet-5.5',
+  'claude-sonnet-5-5-high':'claude-sonnet-5.5'
 };
 const COST_ALIAS_NOTE='Antigravity 名称，按 Claude Opus 5.5 官方价估算';
+const COST_ALIAS_NOTES={
+  'claude-opus-5.5':COST_ALIAS_NOTE,
+  'claude-sonnet-5.5':'Antigravity 名称，按 Claude Sonnet 5.5 官方价估算'
+};
 function costCanonicalModel(model){return COST_ALIASES[model]||model;}
 function costCurrencySymbol(currency){return currency==='USD'?'$':'¥';}
 /* 价格：非负十进制字符串，最多 6 位小数，上限 1e9；BigInt 缩放 10^6；''=待定价，0=免费 */
@@ -205,13 +220,24 @@ function costReferenceFor(model){
   if(model.source==='opencode' && model.model==='deepseek-v4.1-flash-free' && model.zen_free===true){
     return {vendor:'opencode',date:'2026-12-23',zenFree:true,rates:['0','0','0','','0']};
   }
+  // Source-scoped estimates. Never put routing identifiers in COST_ALIASES
+  // (that table also normalizes names without a source in the CLI).
+  // https://ccusage.com/guide/antigravity/ — require the exact selector too.
+  if(model.source==='antigravity' && model.model==='gemini-4-hydrogen-tiered-high' && model.hydrogen_reference===true){
+    return {...COST_REFERENCE.prices['gemini-4-hydrogen'],alias:'gemini-4-hydrogen',estimate:'hydrogen-high'};
+  }
+  // Antigravity must have reported the same selector for standard Neon and
+  // every Neon-S row in this scan. The isolated variant has no public price.
+  if(model.source==='antigravity' && model.model==='gemini-4-neon-s' && model.neon_reference===true){
+    return {...COST_REFERENCE.prices['gemini-4-neon'],alias:'gemini-4-neon',estimate:'neon-slot'};
+  }
   const canonical=costCanonicalModel(model.model);
   if(!Object.prototype.hasOwnProperty.call(COST_REFERENCE.prices,canonical))return null;
   const reference=COST_REFERENCE.prices[canonical];
   if(canonical===model.model)return reference;
-  return Object.assign({},reference,{alias:canonical,tier:COST_ALIAS_NOTE});
+  return Object.assign({},reference,{alias:canonical,tier:COST_ALIAS_NOTES[canonical]||COST_ALIAS_NOTE});
 }
-/* 严格优先级：① 手填覆盖（config.prices） > ② 本地 CLI 覆写（catalog.prices 中 catalog==='user_override'） > ③ 内置官方核对价（COST_REFERENCE） > ④ 外部公开价目表（catalog.prices），②–④ 仅 USD 且参考开关开启时生效 */
+/* 严格优先级：① 手填覆盖（config.prices） > ② 本地 CLI 覆写（catalog.prices 中 catalog==='user_override'） > ③ 内置官方核对价（COST_REFERENCE） > ④ 外部公开价目表（catalog.prices） > ⑤ 来源与证据门控的家族估算（official.estimate），②–⑤ 仅 USD 且参考开关开启时生效 */
 function costEffectivePrice(model,config,catalog){
   if(model.hidden)return {entry:null,reference:null};
   const key=costModelKey(model);
@@ -220,7 +246,7 @@ function costEffectivePrice(model,config,catalog){
     const catRef=costCatalogFor(model,catalog);
     if(catRef&&catRef.catalog==='user_override')return {entry:{rates:catRef.rates,note:''},reference:catRef};
     const official=costReferenceFor(model);
-    if(official)return {entry:{rates:official.rates,note:''},reference:official};
+    if(official && !(official.estimate && catRef))return {entry:{rates:official.rates,note:''},reference:official};
     if(catRef)return {entry:{rates:catRef.rates,note:''},reference:catRef};
   }
   return {entry:null,reference:null};
@@ -250,13 +276,19 @@ function costExactLookup(name,catalog){
   return null;
 }
 /* 离线相似模型建议：仅去掉常见厂商前缀与日期/快照后缀后做精确匹配，绝不自动静默计价，仅供设置弹窗一键填充草稿。 */
-function costSuggestReference(modelName,catalog){
+function costSuggestReference(modelName,catalog,source){
   if(typeof modelName!=='string')return null;
   const raw=modelName.trim();
   if(!raw||costExactLookup(raw,catalog))return null;
   const candidates=[];
   const seen=new Set([raw]);
   const push=val=>{if(val&&val.length>=3&&!seen.has(val)){seen.add(val);candidates.push(val);}};
+  // Specific, reviewable family hints only. Do not strip arbitrary tiers
+  // or short suffixes and never pass these suggestions to costCompute.
+  if(source==='antigravity'){
+    if(raw==='gemini-4-hydrogen-tiered-high')push('gemini-4-hydrogen');
+    if(raw==='gemini-4-neon-s')push('gemini-4-neon');
+  }
   const strippedPrefix=raw.replace(COST_SUGGEST_PREFIX_RE,'');
   if(strippedPrefix!==raw)push(strippedPrefix);
   const roots=[raw];

@@ -168,6 +168,11 @@ CASES = [
           ["2026-11-19", 0, [1000000, 1000000, 0, 0, 0], 2000000, 1, False],
       ], [model("claude-opus-5-5-medium", "opusm", "antigravity")]),
       ["2026-11-19"], ["opusm"], USD),
+    ("antigravity-claude-sonnet-alias",
+      cost_block([
+          ["2026-12-25", 0, [1000000, 1000000, 0, 0, 0], 2000000, 1, False],
+      ], [model("claude-sonnet-5-5-high", "sonneth", "antigravity")]),
+      ["2026-12-25"], ["sonneth"], USD),
     ("antigravity-claude-unknown-tier",
       cost_block([
           ["2026-11-19", 0, [1000000, 1000000, 0, 0, 0], 2000000, 1, False],
@@ -233,6 +238,13 @@ GLM_5_4_2026_12_02 = {
 # 2026-12-15 对照 StepFun 国际站美元价核对的 step-5 条目（USD／百万 token；顺序同 COST_PARTS）。
 STEP_5_2026_12_15 = {
     "step-5": ["1", "2.70", "0.10", "", "2.70"],
+}
+# 2026-12-24 / 2026-12-25 对照官网核对的新增与推理单价更新条目。
+OFFICIAL_2026_12_24_25 = {
+    "gpt-6.3-astra": ("openai", "2026-12-25", ["8", "40", "0.40", "10", ""]),
+    "gpt-5.4": ("openai", "2026-12-24", ["2.50", "15", "0.25", "", ""]),
+    "gemini-4-carbon": ("google", "2026-12-25", ["4", "20", "0.20", "", "20"]),
+    "gpt-6-luna": ("openai", "2026-12-24", ["0.10", "0.50", "0.01", "0.125", "0.50"]),
 }
 # 官网未列出的精确名：保持待定价，不得出现在参考表里。
 UNLISTED_GEMINI = [
@@ -613,6 +625,34 @@ class CostCoreContractTests(unittest.TestCase):
         self.assertEqual(1, unknown["pendingCount"])
         self.assertIsNone(unknown["entries"][0]["reference"])
 
+    def test_antigravity_claude_sonnet_alias_is_exact_and_priced(self):
+        view = self.result["views"]["antigravity-claude-sonnet-alias"]
+        self.assertEqual(1, view["pricedCount"])
+        self.assertEqual(0, view["pendingCount"])
+        entry = view["entries"][0]
+        self.assertEqual("claude-sonnet-5-5-high", entry["model"]["model"])
+        self.assertEqual("claude-sonnet-5.5", entry["reference"]["alias"])
+        self.assertEqual("anthropic", entry["reference"]["vendor"])
+        self.assertEqual("Antigravity 名称，按 Claude Sonnet 5.5 官方价估算",
+                         entry["reference"]["tier"])
+        # $2/M input + $10/M output = $12.
+        self.assertEqual("BigInt:12000000000000", entry["costScaled"])
+
+    def test_official_pricing_2026_12_24_25_and_docs_sync(self):
+        table = json.loads(self.result["helpers"]["referenceTable"])
+        for name, (vendor, date, rates) in OFFICIAL_2026_12_24_25.items():
+            entry = table["prices"][name]
+            self.assertEqual(vendor, entry["vendor"], name)
+            self.assertEqual(date, entry["date"], name)
+            self.assertEqual(rates, entry["rates"], name)
+        docs_pricing = json.loads((ROOT / "docs" / "pricing.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(table["prices"]), set(docs_pricing["prices"]))
+        for name, entry in table["prices"].items():
+            self.assertEqual(entry["rates"], docs_pricing["prices"][name]["rates"], name)
+            self.assertEqual(entry["vendor"], docs_pricing["prices"][name]["vendor"], name)
+            expected_date = entry.get("date") or table["vendors"][entry["vendor"]]["date"]
+            self.assertEqual(expected_date, docs_pricing["prices"][name]["date"], name)
+
     def test_official_pricing_2026_11_18_deepseek_and_gpt62sol(self):
         view = self.result["views"]["official-pricing-2026-11-18-deepseek-and-gpt62sol"]
         self.assertEqual(3, view["pricedCount"])
@@ -683,7 +723,7 @@ class CostCoreContractTests(unittest.TestCase):
         # 所有 GLM / Gemini 条目都必须已在上表中逐一核对过，避免漏核
         audited = {k for k in table["prices"] if k.startswith(("glm", "zhipu/", "gemini"))}
         self.assertEqual(
-            set(GLM_GEMINI_2026_11_19) | set(GLM_5_4_2026_12_02),
+            set(GLM_GEMINI_2026_11_19) | set(GLM_5_4_2026_12_02) | {"gemini-4-carbon"},
             audited,
         )
 
