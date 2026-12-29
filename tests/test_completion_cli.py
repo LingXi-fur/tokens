@@ -44,6 +44,7 @@ EXPECTED_SUBCOMMANDS = {
     "budget": ("status", "set", "clear", "check"),
     "service": ("install", "uninstall", "status", "print"),
     "completion": ("bash", "zsh", "fish"),
+    "alerts": ("status", "simulate", "preview"),
 }
 
 REQUIRED_FLAGS = (
@@ -70,6 +71,8 @@ HEAVY_MODULES = (
     "tokens_cli.budget_cli",
     "tokens_cli.setup_cli",
     "tokens_cli.service",
+    "tokens_cli.alerts",
+    "tokens_cli.alerts_cli",
 )
 
 
@@ -96,7 +99,7 @@ class CompletionDriftTests(unittest.TestCase):
         self.assertEqual(set(completion_cmds), set(cli.RANGES))
 
     def test_nested_subcommands_match_real_parsers(self) -> None:
-        from tokens_cli import budget_cli, pricing_catalog, service, setup_cli
+        from tokens_cli import alerts_cli, budget_cli, pricing_catalog, service, setup_cli
 
         self.assertEqual(
             set(completion_cli.SUBCOMMANDS),
@@ -135,6 +138,10 @@ class CompletionDriftTests(unittest.TestCase):
             {name for name, _ in completion_cli.SUBCOMMANDS["completion"]},
             set(completion_cli.SHELLS),
         )
+        self.assertEqual(
+            {name for name, _ in completion_cli.SUBCOMMANDS["alerts"]},
+            set(_subparser_choices(alerts_cli.build_parser(), "action")),
+        )
 
 
 class CompletionGenerationTests(unittest.TestCase):
@@ -162,7 +169,11 @@ class CompletionGenerationTests(unittest.TestCase):
                     self.assertIn(psource, out, f"{shell} missing pricing source {psource}")
                 for ov_action in ("set", "list", "remove", "clear", "diff"):
                     self.assertIn(ov_action, out, f"{shell} missing pricing override action {ov_action}")
-                for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--strategy", "--markdown", "--ccr", "--compare"):
+                for flag in (
+                    "--route", "--exclude", "--batch-budget", "--safety-margin",
+                    "--strategy", "--markdown", "--ccr", "--compare",
+                    "--hours", "--threshold", "--webhook", "--target", "--severity",
+                ):
                     if shell == "fish":
                         self.assertIn(f"-l {flag.lstrip('-')}", out, f"{shell} missing flag {flag}")
                     else:

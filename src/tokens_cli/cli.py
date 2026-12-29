@@ -12,7 +12,7 @@ from . import __version__, lang as lang_module
 
 RANGES = ["day", "week", "month", "all", "dashboard", "demo", "serve", "doctor", "quota",
             "outcomes", "line", "service", "setup", "pricing", "budget", "mcp", "digest", "top", "export", "card",
-            "diff", "badge", "wrapped", "completion", "compare", "heatmap", "audit", "watch", "projects"]
+            "diff", "badge", "wrapped", "completion", "compare", "heatmap", "audit", "watch", "projects", "alerts"]
 
 _LAZY_MODULES = {
     "aggregate": ".aggregate",
@@ -58,6 +58,11 @@ _VALUE_FLAGS = frozenset({
     "--label",
     "--exclude",
     "--safety-margin",
+    "--hours",
+    "--threshold",
+    "--webhook",
+    "--target",
+    "--severity",
 })
 
 # Bad CLI input must be one localized line on stderr with exit code 2, never
@@ -432,6 +437,11 @@ def _is_heatmap_argv(raw_argv):
 def _is_projects_argv(raw_argv):
     """Return True when argv invokes the `tokens projects` subcommand."""
     return _first_positional(raw_argv) == "projects"
+
+
+def _is_alerts_argv(raw_argv):
+    """Return True when argv invokes the `tokens alerts` subcommand."""
+    return _first_positional(raw_argv) == "alerts"
 
 
 def compute_window(mode, now, days, weeks, months):
@@ -1338,6 +1348,8 @@ def main(argv=None):
     if _is_projects_argv(raw_argv):
         projects_module = globals().get("projects_cli") or __getattr__("projects_cli")
         return projects_module.run_cli(raw_argv)
+    if _is_alerts_argv(raw_argv):
+        return importlib.import_module(".alerts_cli", __package__).run_cli(raw_argv)
     _ensure_cli_imports()
     help_request = _help_request(raw_argv)
     if help_request is not None:
@@ -1393,6 +1405,8 @@ def main(argv=None):
         return heatmap_cli.run_cli(raw_argv)
     if args.range == "projects":
         return projects_cli.run_cli(raw_argv)
+    if args.range == "alerts":
+        return importlib.import_module(".alerts_cli", __package__).run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
     if args.range == "doctor" and args.paths:

@@ -1080,7 +1080,7 @@ def doctor_status():
 
 WEBHOOK_SCHEMA_VERSION = 1
 _MAX_WEBHOOK_URL_LEN = 2048
-_WEBHOOK_TARGETS = ("generic", "slack", "discord")
+_WEBHOOK_TARGETS = ("generic", "slack", "discord", "feishu")
 _FORBIDDEN_HOST_SUFFIXES = (
     ".localhost",
     ".local",
@@ -1126,7 +1126,7 @@ _WEBHOOK_POSIX_MULTI_RE = re.compile(
 _WEBHOOK_AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)(?!\[redacted\])\S+")
 _WEBHOOK_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)(?!\[redacted\])([^\s\"',;)\]}]+)")
 _WEBHOOK_URL_SECRET_RE = re.compile(
-    r"(?i)https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s'\"<>|;,)\]}]+"
+    r"(?i)https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks|open\.feishu\.cn/open-apis/bot/v2/hook)/[^\s'\"<>|;,)\]}]+"
 )
 _WEBHOOK_KNOWN_SECRET_RE = re.compile(
     r"\b(?:"
@@ -1518,17 +1518,18 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
     """Format a spend alert into a strict, privacy-scrubbed webhook payload.
 
     Supports ``target`` values ``"generic"`` (``schema_version: 1``),
-    ``"slack"`` (Block Kit), and ``"discord"`` (Embed) in ``"en"`` or ``"zh"``.
+    ``"slack"`` (Block Kit), ``"discord"`` (Embed), and ``"feishu"``
+    (interactive card with ``plain_text`` fields) in ``"en"`` or ``"zh"``.
     Performs zero network I/O and guarantees strict JSON serializability
     (``json.dumps(..., allow_nan=False)``).
     """
     if not isinstance(target, str):
-        raise ValueError("unsupported webhook target: expected 'generic', 'slack', or 'discord'")
+        raise ValueError("unsupported webhook target: expected 'generic', 'slack', 'discord', or 'feishu'")
     norm_target = target.strip().lower()
     if norm_target not in _WEBHOOK_TARGETS:
         safe_target = _scrub_webhook_text(norm_target, max_len=32)
         raise ValueError(
-            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', or 'discord'"
+            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', 'discord', or 'feishu'"
         )
 
     is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
@@ -1622,6 +1623,37 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
                     "fields": slack_fields,
                 },
             ],
+        }
+
+    if norm_target == "feishu":
+        return {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True},
+                "header": {
+                    "title": {"tag": "plain_text", "content": title[:150]},
+                    "template": "red" if is_crit else "orange",
+                },
+                "elements": [
+                    {
+                        "tag": "div",
+                        "text": {"tag": "plain_text", "content": summary["message"][:2000]},
+                    },
+                    {
+                        "tag": "div",
+                        "fields": [
+                            {
+                                "is_short": True,
+                                "text": {
+                                    "tag": "plain_text",
+                                    "content": f"{label}: {val}"[:512],
+                                },
+                            }
+                            for label, val in pairs[:10]
+                        ],
+                    },
+                ],
+            },
         }
 
     # target == "discord"
