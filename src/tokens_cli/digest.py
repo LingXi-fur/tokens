@@ -770,36 +770,27 @@ def _md_regexes():
     cached = _MD_CACHE.get("re")
     if cached is not None:
         return cached
-    word = r"""[^\\/\s|`'"<>,;]"""
-    end = r"""(?=[\s/\\|`'"<>,;]|$)"""
-    ext_word = r"(?!" + word + r"{0,63}\.[A-Za-z][A-Za-z0-9]{0,7}" + end + ")"
-    model = (r"(?:\d{4}/\d{1,2}/\d{1,2}|[\w.-]{1,64}/[\w-]{1,64}"
-             r"(?:\.\d[\w-]*){0,4})(?![\w./-])"
-             r"(?![ ]" + word + r"{0,63}\.[A-Za-z][A-Za-z0-9]{0,7}" + end + ")")
-    seg = (r"(?:" + ext_word + word + r"{1,64}[ ](?!" + model + r")){0,6}"
-           + word + r"{1,64}")
-    sep = r"[\\/]+"
-    sep_opt = r"[\\/]*"
-    more = r"(?:" + sep + seg + r"){0,23}"
-    roots = (r"Users|home|tmp|var|etc|opt|root|mnt|Volumes|private|usr|srv|"
-             r"Library|Applications|proc|dev")
     flags = re.ASCII
-    path_res = (
-        # file:/ and file:/// URLs
-        re.compile(r"(?<![A-Za-z0-9_])[Ff][Ii][Ll][Ee]:/{1,3}(?:[\\/]*" + seg + more
-                   + r")?[\\/]*", flags),
-        # UNC: \\server\share and //server/share (not scheme://host)
-        re.compile(r"(?<![A-Za-z0-9_:/\\])(?:\\{2,}|/{2})" + seg + more + sep_opt, flags),
-        # Windows drive paths, spaces and dots in names allowed
-        re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:" + sep + r"(?:" + seg + more + r")?"
-                   + sep_opt, flags),
-        # ~/ and ~user/
-        re.compile(r"(?<![A-Za-z0-9_.~/\\-])~(?:[A-Za-z_][\w.-]{0,31})?" + sep
-                   + r"(?:" + seg + more + r")?" + sep_opt, flags),
-        # POSIX absolute paths; "//" after ":" is a URL authority and is kept
-        re.compile(r"(?<![A-Za-z0-9_.~/\\-])(?:(?<!:)/+|(?<=:)/(?!/))(?:" + seg
-                   + r"(?:" + sep + seg + r"){1,23}" + sep_opt + "|(?:" + roots
-                   + r")(?![\w.-])" + sep_opt + ")", flags),
+    path_start = re.compile(
+        r"(?<![A-Za-z0-9_])[Ff][Ii][Ll][Ee]:/{1,3}"
+        r"|(?<![A-Za-z0-9_:/\\])(?:\\{2,}|/{2})"
+        r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+"
+        r"|(?<![A-Za-z0-9_.~/\\-])~(?:[A-Za-z_][\w.-]{0,31})?[\\/]+"
+        r"|(?<![A-Za-z0-9_.~/\\-])(?:(?<!:)/+|(?<=:)/(?!/))",
+        flags,
+    )
+    new_path_or_url = re.compile(
+        r"(?:[Ff][Ii][Ll][Ee]:/{1,3}|(?:https?|ftp|ssh)://|[A-Za-z]:[\\/]"
+        r"|~(?:[A-Za-z_][\w.-]{0,31})?[\\/]|\\{2,}|/{2}|/)",
+        flags,
+    )
+    ext_word = re.compile(
+        r"[^\\/\s|`'\"<>,;]{1,64}\.[A-Za-z][A-Za-z0-9]{0,7}",
+        flags,
+    )
+    model_or_date = re.compile(
+        r"(?:\d{4}/\d{1,2}/\d{1,2}|[\w.-]{1,64}/[\w-]{1,64}(?:\.\d[\w-]*){0,4})",
+        flags,
     )
     cf = re.compile(
         "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u08e2\u180e\u200b-\u200f"
@@ -817,7 +808,10 @@ def _md_regexes():
         "|[\x90\x98\x9e\x9f][^\x1b\x9c]{0,4096}(?:\x9c|\x1b\\\\)?"  # 8-bit DCS...
     )
     compiled = {
-        "paths": path_res,
+        "path_start": path_start,
+        "new_path": new_path_or_url,
+        "ext_word": ext_word,
+        "model_date": model_or_date,
         "cf": cf,
         "ansi": ansi,
         "ws": re.compile(r"\s+"),
@@ -826,6 +820,171 @@ def _md_regexes():
     }
     _MD_CACHE["re"] = compiled
     return compiled
+
+
+_MD_POSIX_ROOTS = frozenset({
+    "Users", "home", "tmp", "var", "etc", "opt", "root", "mnt", "Volumes",
+    "private", "usr", "srv", "Library", "Applications", "proc", "dev",
+})
+_MD_PATH_STOP = frozenset(" \t\r\n|`'\"<>,;")
+
+
+def _md_scan_word(text, pos, n):
+    end = pos
+    while end < n and text[end] not in _MD_PATH_STOP:
+        end += 1
+    return end
+
+
+def _md_is_standalone_model(text, start, end, n, rx):
+    tok = text[start:end]
+    if not rx["model_date"].fullmatch(tok):
+        return False
+    if end >= n or text[end] != " ":
+        return True
+    nxt = end
+    while nxt < n and text[nxt] == " ":
+        nxt += 1
+    if nxt >= n or text[nxt] in _MD_PATH_STOP:
+        return True
+    if rx["new_path"].match(text, nxt):
+        return True
+    nxt_end = _md_scan_word(text, nxt, n)
+    t2 = text[nxt:nxt_end]
+    if rx["model_date"].fullmatch(t2):
+        return True
+    if rx["ext_word"].fullmatch(t2):
+        return False
+    if "/" in t2 or "\\" in t2:
+        return False
+    return True
+
+
+def _md_has_sep_ahead(text, pos, n, rx):
+    """Bounded O(1) lookahead: does a separator continue the current segment?"""
+    cur = pos
+    for _ in range(4):
+        while cur < n and text[cur] == " ":
+            cur += 1
+        if cur >= n or text[cur] in _MD_PATH_STOP:
+            return False
+        if rx["new_path"].match(text, cur):
+            return False
+        w_end = _md_scan_word(text, cur, n)
+        tok = text[cur:w_end]
+        if _md_is_standalone_model(text, cur, w_end, n, rx):
+            return False
+        if "\\" in tok or "/" in tok:
+            return True
+        cur = w_end
+    return False
+
+
+def _md_redact_paths(text, rx):
+    """Mask host/UNC/file/tilde/POSIX paths in strict linear time."""
+    n = len(text)
+    if n == 0:
+        return text
+    path_start = rx["path_start"]
+    new_path = rx["new_path"]
+    ext_word = rx["ext_word"]
+    out = []
+    pos = 0
+    while pos < n:
+        match = path_start.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        start = match.start()
+        sep_end = match.end()
+        prefix = text[start:sep_end]
+        is_file = prefix[:5].lower() == "file:"
+        is_unc = prefix.startswith(("\\\\", "//"))
+        is_win = len(prefix) >= 2 and prefix[1] == ":" and prefix[0].isascii() and prefix[0].isalpha()
+        is_tilde = prefix.startswith("~")
+        is_posix = not (is_file or is_unc or is_win or is_tilde)
+
+        cur = sep_end
+        segments = 0
+        first_seg = ""
+        last_good = sep_end
+
+        while cur < n and segments < 24:
+            if text[cur] in _MD_PATH_STOP:
+                break
+            seg_start = cur
+            words = 0
+            seg_has_sep = False
+            seg_end = cur
+            while cur < n and words < 7:
+                # Advance to next separator or stop char within current word.
+                w_start = cur
+                hit_sep = False
+                while cur < n and text[cur] not in _MD_PATH_STOP:
+                    ch = text[cur]
+                    if ch == "/" or ch == "\\":
+                        hit_sep = True
+                        break
+                    cur += 1
+                if cur == w_start:
+                    if hit_sep:
+                        seg_has_sep = True
+                    break
+                word = text[w_start:cur]
+                words += 1
+                seg_end = cur
+                if hit_sep:
+                    seg_has_sep = True
+                    break
+                if cur >= n or text[cur] != " ":
+                    break
+                # Decide whether to continue across a space inside the segment.
+                if ext_word.fullmatch(word):
+                    if not _md_has_sep_ahead(text, cur, n, rx):
+                        break
+                nxt = cur
+                while nxt < n and text[nxt] == " ":
+                    nxt += 1
+                if nxt >= n or text[nxt] in _MD_PATH_STOP:
+                    break
+                if new_path.match(text, nxt):
+                    break
+                nxt_end = _md_scan_word(text, nxt, n)
+                if _md_is_standalone_model(text, nxt, nxt_end, n, rx):
+                    break
+                cur = nxt
+
+            if seg_end == seg_start and not seg_has_sep:
+                break
+            if seg_end > seg_start:
+                segments += 1
+                if segments == 1:
+                    first_seg = text[seg_start:seg_end]
+                last_good = seg_end
+            if seg_has_sep:
+                while cur < n and (text[cur] == "/" or text[cur] == "\\"):
+                    cur += 1
+                last_good = cur
+            else:
+                break
+
+        accept = False
+        if is_file or is_win or is_tilde:
+            accept = True
+        elif is_unc:
+            accept = segments >= 1
+        elif is_posix:
+            accept = segments >= 2 or (segments == 1 and first_seg in _MD_POSIX_ROOTS)
+
+        if accept:
+            out.append(text[pos:start])
+            out.append(_MD_PATH)
+            pos = last_good
+        else:
+            out.append(text[pos:sep_end])
+            pos = sep_end
+
+    return "".join(out)
 
 
 def _md_plain(value, *, redact=True, limit=_MD_LABEL_LIMIT):
@@ -840,8 +999,7 @@ def _md_plain(value, *, redact=True, limit=_MD_LABEL_LIMIT):
     text = rx["cf"].sub("", rx["ctl"].sub("", text))
     text = rx["ws"].sub(" ", text).strip()
     if redact:
-        for pattern in rx["paths"]:
-            text = pattern.sub(_MD_PATH, text)
+        text = _md_redact_paths(text, rx)
         text = rx["ws"].sub(" ", text).strip()
     if limit and len(text) > limit:
         text = text[:limit - 3].rstrip() + "..."
@@ -1023,6 +1181,676 @@ def render_markdown(data, *, lang="en", aliases=None):
         text = _MD_TEXT["zh" if zh else "en"]
         out = f"### {text['title']}\n\n{text['empty']}"
     if not (isinstance(lang, str) and lang.lower().startswith("zh")):
+        out = out.encode("cp1252", "replace").decode("cp1252")
+    return out
+
+
+# --- Period comparison ------------------------------------------------------------
+
+DIGEST_COMPARE_SCHEMA = "tokens.digest_compare.v1"
+
+_CMP_STATUS_ZH = {
+    "new": "新增",
+    "dropped": "退出",
+    "up": "上升",
+    "down": "下降",
+    "flat": "持平",
+}
+
+_CMP_TEXT = {
+    "en": {
+        "title": "AI Usage Period Comparison",
+        "empty": "No usage data to compare.",
+        "tokens": "Tokens",
+        "spend": "Est. spend",
+        "unpriced": "unpriced",
+        "partial_note": (
+            "> Partial pricing: unpriced tokens are excluded from spend deltas; "
+            "reference prices are not actual billing."
+        ),
+        "footnote": "> Estimated with official reference prices, not actual billing.",
+        "sections": (
+            ("by_tool", "By Tool", "Tool"),
+            ("by_model", "By Model", "Model"),
+            ("by_project", "By Project", "Project"),
+        ),
+        "cols": ("Prev", "Curr", "Delta", "Spend Delta", "Status"),
+        "more": "+{count} more",
+        "arrow": "->",
+        "dash": "-",
+        "sep": ": ",
+        "comma": ", ",
+        "lparen": " (",
+        "rparen": ")",
+    },
+    "zh": {
+        "title": "AI 用量周期对比",
+        "empty": "暂无可对比的用量数据。",
+        "tokens": "Tokens",
+        "spend": "参考花费",
+        "unpriced": "未定价",
+        "partial_note": (
+            "> 部分定价提示：未定价 tokens 未计入花费差值；参考价并非实际扣费。"
+        ),
+        "footnote": "> 金额按官方参考价估算，不是实际扣费。",
+        "sections": (
+            ("by_tool", "按工具", "工具"),
+            ("by_model", "按模型", "模型"),
+            ("by_project", "按项目", "项目"),
+        ),
+        "cols": ("上期", "本期", "变化", "花费变化", "状态"),
+        "more": "另有 {count} 项",
+        "arrow": "→",
+        "dash": "—",
+        "sep": "：",
+        "comma": "，",
+        "lparen": "（",
+        "rparen": "）",
+    },
+}
+
+
+def _cmp_clean_zero(value):
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return None
+    return 0.0 if fval == 0.0 else fval
+
+
+def _cmp_dec(value):
+    """Return a finite, float-representable non-negative Decimal or None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        try:
+            fval = float(value)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(fval) or value < 0:
+            return None
+        return Decimal(0) if value == 0 else value
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        try:
+            fval = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return Decimal(value) if math.isfinite(fval) else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0.0:
+            return None
+        return Decimal(0) if value == 0.0 else Decimal(str(value))
+    return None
+
+
+def _cmp_round_dec(value, places=6):
+    if value is None:
+        return None
+    from decimal import ROUND_HALF_UP
+
+    try:
+        if not value.is_finite():
+            return None
+        fval = float(value)
+        if not math.isfinite(fval):
+            return None
+        if abs(fval) < 1e15:
+            q = value.quantize(Decimal(10) ** (-places), rounding=ROUND_HALF_UP)
+            fval = float(q)
+        if not math.isfinite(fval):
+            return None
+        return 0.0 if fval == 0.0 else fval
+    except (ArithmeticError, OverflowError, ValueError):
+        return None
+
+
+def _cmp_dec_delta(cur_dec, prev_dec, places=6):
+    if cur_dec is None or prev_dec is None:
+        return None
+    try:
+        return _cmp_round_dec(cur_dec - prev_dec, places=places)
+    except (ArithmeticError, OverflowError, ValueError):
+        return None
+
+
+def _cmp_dec_pct(cur_dec, prev_dec, places=4):
+    if cur_dec is None or prev_dec is None or prev_dec <= 0:
+        return None
+    try:
+        pct = ((cur_dec - prev_dec) / prev_dec) * Decimal(100)
+        return _cmp_round_dec(pct, places=places)
+    except (ArithmeticError, OverflowError, ValueError):
+        return None
+
+
+def _cmp_nonneg_int(value, default=0):
+    dec = _cmp_dec(value)
+    if dec is None:
+        return default
+    try:
+        fval = float(dec)
+        if not math.isfinite(fval) or fval < 0.0:
+            return default
+        return int(fval)
+    except (OverflowError, ValueError):
+        return default
+
+
+def _cmp_pos_int(value):
+    val = _cmp_nonneg_int(value, default=0)
+    return val if val > 0 else None
+
+
+def _cmp_normalize_aliases(aliases):
+    if aliases is None:
+        return None
+    if isinstance(aliases, dict):
+        cleaned = {}
+        for key, val in aliases.items():
+            if isinstance(key, str):
+                cleaned[key] = _md_plain(val, redact=True)
+        return cleaned
+    return aliases
+
+
+def _cmp_period_label(raw_since, raw_until):
+    since = _md_plain(raw_since, limit=32) if isinstance(raw_since, str) else ""
+    until = _md_plain(raw_until, limit=32) if isinstance(raw_until, str) else ""
+    if since and until:
+        return since if since == until else f"{since}..{until}"
+    return since or until or None
+
+
+def _cmp_extract_period(raw):
+    """Normalize a ``build_data`` or ``render_json_payload`` dict safely."""
+    if not isinstance(raw, dict):
+        return {
+            "tokens": 0,
+            "cost_dec": None,
+            "cost_usd": None,
+            "unpriced_tokens": 0,
+            "complete": True,
+            "period_days": None,
+            "pricing_status": "empty",
+            "has_unpriced": False,
+            "period_label": None,
+            "tools": [],
+            "models": [],
+            "projects": [],
+        }
+
+    is_json_schema = (
+        isinstance(raw.get("totals"), dict)
+        or isinstance(raw.get("period"), dict)
+        or "schema_version" in raw
+    )
+    if is_json_schema:
+        totals = raw.get("totals") if isinstance(raw.get("totals"), dict) else {}
+        period = raw.get("period") if isinstance(raw.get("period"), dict) else {}
+        since = period.get("since") if "since" in period else raw.get("since")
+        until = period.get("until") if "until" in period else raw.get("until")
+        period_days = _cmp_pos_int(period.get("days") if "days" in period else raw.get("days"))
+        tokens = _cmp_nonneg_int(totals.get("tokens") if "tokens" in totals else raw.get("total_tokens"))
+        unpriced = _cmp_nonneg_int(
+            totals.get("unpriced_tokens") if "unpriced_tokens" in totals else raw.get("unpriced_tokens")
+        )
+        raw_cost_val = (
+            totals.get("cost_usd") if "cost_usd" in totals
+            else totals.get("cost") if "cost" in totals
+            else raw.get("total_cost") if "total_cost" in raw
+            else raw.get("cost_usd")
+        )
+        cost_dec = _cmp_dec(raw_cost_val)
+        raw_status = totals.get("pricing_status") if isinstance(totals.get("pricing_status"), str) else None
+        has_unpriced_flag = bool(totals.get("has_unpriced")) if isinstance(totals.get("has_unpriced"), bool) else False
+        explicit_complete = (
+            raw.get("complete") if isinstance(raw.get("complete"), bool)
+            else totals.get("complete") if isinstance(totals.get("complete"), bool)
+            else None
+        )
+    else:
+        since = raw.get("since")
+        until = raw.get("until")
+        period_days = _cmp_pos_int(raw.get("days"))
+        tokens = _cmp_nonneg_int(raw.get("total_tokens"))
+        unpriced = _cmp_nonneg_int(raw.get("unpriced_tokens"))
+        cost_dec = _cmp_dec(raw.get("total_cost") if "total_cost" in raw else raw.get("cost_usd"))
+        raw_status = None
+        has_unpriced_flag = False
+        explicit_complete = raw.get("complete") if isinstance(raw.get("complete"), bool) else None
+
+    if tokens == 0 and unpriced == 0 and (cost_dec is None or cost_dec == 0):
+        pricing_status = "empty"
+        final_cost_dec = Decimal(0) if cost_dec == 0 else None
+        has_unpriced = has_unpriced_flag
+    elif raw_status == "unpriced" or (
+        unpriced > 0 and (cost_dec is None or (cost_dec == 0 and unpriced >= tokens))
+    ):
+        pricing_status = "unpriced"
+        final_cost_dec = None
+        has_unpriced = True
+    elif raw_status == "partial" or unpriced > 0 or has_unpriced_flag:
+        pricing_status = "partial"
+        final_cost_dec = cost_dec
+        has_unpriced = True
+    elif cost_dec is None:
+        pricing_status = "unpriced"
+        final_cost_dec = None
+        has_unpriced = True
+    else:
+        pricing_status = "priced"
+        final_cost_dec = cost_dec
+        has_unpriced = False
+
+    if explicit_complete is not None:
+        complete = explicit_complete and not (pricing_status == "unpriced")
+    else:
+        complete = not has_unpriced
+
+    return {
+        "tokens": tokens,
+        "cost_dec": final_cost_dec,
+        "cost_usd": _cmp_round_dec(final_cost_dec, places=6),
+        "unpriced_tokens": unpriced,
+        "complete": complete,
+        "period_days": period_days,
+        "pricing_status": pricing_status,
+        "has_unpriced": has_unpriced,
+        "period_label": _cmp_period_label(since, until),
+        "tools": raw.get("tools") if isinstance(raw.get("tools"), (list, tuple)) else [],
+        "models": raw.get("models") if isinstance(raw.get("models"), (list, tuple)) else [],
+        "projects": raw.get("projects") if isinstance(raw.get("projects"), (list, tuple)) else [],
+    }
+
+
+def _cmp_row_map(rows, *, kind, pricing_status, aliases, is_anon, seen_map):
+    """Aggregate dimension rows into ``{safe_name: {tokens, cost_dec, has_cost}}``."""
+    agg = {}
+    for row in rows[:_MD_SCAN_MAX]:
+        if not isinstance(row, dict):
+            continue
+        if kind == "projects":
+            raw_label = row.get("label") if "label" in row else row.get("name")
+            name = _md_project_name(raw_label, aliases, is_anon, seen_map)
+        else:
+            prefix = "Tool" if kind == "tools" else "Model"
+            clean = _md_plain(row.get("name"), redact=True)
+            name = _alias_lookup(clean if clean else None, prefix, is_anon, seen_map, fallback="unknown")
+            name = _md_plain(name, redact=True) or "unknown"
+
+        tokens = _cmp_nonneg_int(row.get("tokens"), default=0)
+        raw_cost = row.get("cost_usd") if "cost_usd" in row else row.get("cost")
+        cost_dec = _cmp_dec(raw_cost)
+        if pricing_status == "unpriced":
+            cost_dec = None
+        elif pricing_status == "partial" and cost_dec == 0 and tokens > 0:
+            cost_dec = None
+
+        entry = agg.get(name)
+        if entry is None:
+            agg[name] = {
+                "tokens": tokens,
+                "cost_dec": cost_dec,
+                "has_unpriced_row": cost_dec is None and tokens > 0,
+            }
+        else:
+            entry["tokens"] += tokens
+            if cost_dec is not None:
+                if entry["cost_dec"] is None:
+                    entry["cost_dec"] = cost_dec
+                else:
+                    entry["cost_dec"] += cost_dec
+            elif tokens > 0:
+                entry["has_unpriced_row"] = True
+    return agg
+
+
+def _cmp_merge_dimension(cur_map, prev_map):
+    names = sorted(set(cur_map) | set(prev_map))
+    out = []
+    for name in names:
+        cur_e = cur_map.get(name)
+        prev_e = prev_map.get(name)
+        cur_tok = cur_e["tokens"] if cur_e is not None else 0
+        prev_tok = prev_e["tokens"] if prev_e is not None else 0
+
+        cur_cost_dec = cur_e["cost_dec"] if cur_e is not None else None
+        prev_cost_dec = prev_e["cost_dec"] if prev_e is not None else None
+        # Treat an absent row as $0.00 when the other period has a valid cost.
+        if cur_e is None and prev_cost_dec is not None:
+            cur_cost_dec = Decimal(0)
+        if prev_e is None and cur_cost_dec is not None:
+            prev_cost_dec = Decimal(0)
+
+        delta_tok = cur_tok - prev_tok
+        delta_tok_pct = _cmp_dec_pct(Decimal(cur_tok), Decimal(prev_tok), places=4)
+        cur_cost_out = _cmp_round_dec(cur_cost_dec, places=6)
+        prev_cost_out = _cmp_round_dec(prev_cost_dec, places=6)
+        delta_cost_out = _cmp_dec_delta(cur_cost_dec, prev_cost_dec, places=6)
+
+        cur_present = cur_tok > 0 or (cur_cost_out is not None and cur_cost_out > 0.0)
+        prev_present = prev_tok > 0 or (prev_cost_out is not None and prev_cost_out > 0.0)
+        if cur_present and not prev_present:
+            row_status = "new"
+        elif prev_present and not cur_present:
+            row_status = "dropped"
+        elif not cur_present and not prev_present:
+            row_status = "flat"
+        elif delta_cost_out is not None and delta_cost_out > 0.0:
+            row_status = "up"
+        elif delta_cost_out is not None and delta_cost_out < 0.0:
+            row_status = "down"
+        elif delta_tok > 0:
+            row_status = "up"
+        elif delta_tok < 0:
+            row_status = "down"
+        else:
+            row_status = "flat"
+
+        out.append({
+            "name": name,
+            "current_tokens": cur_tok,
+            "previous_tokens": prev_tok,
+            "delta_tokens": delta_tok,
+            "delta_tokens_pct": delta_tok_pct,
+            "current_cost_usd": cur_cost_out,
+            "previous_cost_usd": prev_cost_out,
+            "delta_cost_usd": delta_cost_out,
+            "status": row_status,
+        })
+
+    out.sort(key=lambda r: (
+        -abs(r["delta_cost_usd"] if r["delta_cost_usd"] is not None else 0.0),
+        -abs(r["delta_tokens"]),
+        r["name"],
+    ))
+    return out
+
+
+def compare_digests(current_data, previous_data, *, aliases=None, anonymize=False):
+    """Compare two digest payloads (``build_data`` or ``render_json_payload``).
+
+    Pure and read-only: never mutates ``current_data``, ``previous_data`` or a
+    dict ``aliases`` map.  Returns a strictly JSON-safe dict following
+    ``DIGEST_COMPARE_SCHEMA`` (``allow_nan=False``, no ``-0.0``).
+    """
+    cur_raw_flag = isinstance(current_data, dict) and (
+        bool(current_data.get("anonymize")) or bool(current_data.get("anonymized"))
+    )
+    prev_raw_flag = isinstance(previous_data, dict) and (
+        bool(previous_data.get("anonymize")) or bool(previous_data.get("anonymized"))
+    )
+    is_anon = bool(anonymize) or (aliases is not None) or cur_raw_flag or prev_raw_flag
+    safe_aliases = _cmp_normalize_aliases(aliases)
+
+    cur = _cmp_extract_period(current_data)
+    prev = _cmp_extract_period(previous_data)
+
+    has_data = (
+        cur["tokens"] > 0
+        or prev["tokens"] > 0
+        or (cur["cost_usd"] is not None and cur["cost_usd"] > 0.0)
+        or (prev["cost_usd"] is not None and prev["cost_usd"] > 0.0)
+    )
+    pricing_partial = bool(cur["has_unpriced"] or prev["has_unpriced"])
+    both_cost_valid = (
+        cur["cost_dec"] is not None
+        and prev["cost_dec"] is not None
+        and cur["pricing_status"] != "unpriced"
+        and prev["pricing_status"] != "unpriced"
+    )
+    delta_tokens = cur["tokens"] - prev["tokens"]
+    delta_tokens_pct = _cmp_dec_pct(Decimal(cur["tokens"]), Decimal(prev["tokens"]), places=4)
+    delta_cost = _cmp_dec_delta(cur["cost_dec"], prev["cost_dec"], places=6) if both_cost_valid else None
+    delta_cost_pct = _cmp_dec_pct(cur["cost_dec"], prev["cost_dec"], places=4) if both_cost_valid else None
+
+    tool_seen, model_seen, project_seen = {}, {}, {}
+    by_tool = _cmp_merge_dimension(
+        _cmp_row_map(cur["tools"], kind="tools", pricing_status=cur["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=tool_seen),
+        _cmp_row_map(prev["tools"], kind="tools", pricing_status=prev["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=tool_seen),
+    )
+    by_model = _cmp_merge_dimension(
+        _cmp_row_map(cur["models"], kind="models", pricing_status=cur["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=model_seen),
+        _cmp_row_map(prev["models"], kind="models", pricing_status=prev["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=model_seen),
+    )
+    by_project = _cmp_merge_dimension(
+        _cmp_row_map(cur["projects"], kind="projects", pricing_status=cur["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=project_seen),
+        _cmp_row_map(prev["projects"], kind="projects", pricing_status=prev["pricing_status"],
+                     aliases=safe_aliases, is_anon=is_anon, seen_map=project_seen),
+    )
+
+    result = {
+        "schema": DIGEST_COMPARE_SCHEMA,
+        "status": "ok" if has_data else "no_data",
+        "pricing_partial": pricing_partial,
+        "anonymized": is_anon,
+        "current": {
+            "tokens": cur["tokens"],
+            "cost_usd": cur["cost_usd"],
+            "unpriced_tokens": cur["unpriced_tokens"],
+            "complete": cur["complete"],
+            "period_days": cur["period_days"],
+        },
+        "previous": {
+            "tokens": prev["tokens"],
+            "cost_usd": prev["cost_usd"],
+            "unpriced_tokens": prev["unpriced_tokens"],
+            "complete": prev["complete"],
+            "period_days": prev["period_days"],
+        },
+        "delta": {
+            "tokens": delta_tokens,
+            "tokens_pct": delta_tokens_pct,
+            "cost_usd": delta_cost,
+            "cost_pct": delta_cost_pct,
+        },
+        "by_tool": by_tool,
+        "by_model": by_model,
+        "by_project": by_project,
+    }
+    if cur["period_label"] or prev["period_label"]:
+        result["periods"] = {
+            "current": cur["period_label"],
+            "previous": prev["period_label"],
+        }
+    return result
+
+
+def _cmp_clamp_rows(max_rows):
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int):
+        return 8
+    return max(1, min(100, max_rows))
+
+
+def _cmp_fmt_signed_tokens(value):
+    number = _finite_float(value, default=None)
+    if number is None:
+        return "-"
+    if abs(number) >= 1e12:
+        return "+>1T" if number > 0.0 else "->1T"
+    iv = int(number)
+    if iv == 0:
+        return "0"
+    sign = "+" if iv > 0 else "-"
+    return f"{sign}{_fmt_tokens(abs(iv))}"
+
+
+def _cmp_fmt_opt_tokens(value):
+    number = _finite_float(value, default=None)
+    if number is None or number < 0.0:
+        return None
+    if number >= 1e12:
+        return ">1T"
+    return _fmt_tokens(int(number))
+
+
+def _cmp_fmt_signed_money(value):
+    number = _cmp_clean_zero(value)
+    if number is None:
+        return None
+    if number == 0.0:
+        return "$0.00"
+    sign = "+" if number > 0.0 else "-"
+    return f"{sign}{_md_money(abs(number))}"
+
+
+def _cmp_fmt_opt_money(value):
+    number = _cmp_clean_zero(value)
+    if number is None or number < 0.0:
+        return None
+    return _md_money(number)
+
+
+def _cmp_fmt_pct(value, dash):
+    number = _cmp_clean_zero(value)
+    if number is None:
+        return dash
+    if abs(number) >= 1e6:
+        return (">+" if number > 0.0 else "<-") + "1000000%"
+    rounded = round(number, 1)
+    rounded = 0.0 if rounded == 0.0 else rounded
+    return "0.0%" if rounded == 0.0 else f"{rounded:+.1f}%"
+
+
+def _render_digest_comparison_markdown(comparison, lang, max_rows):
+    zh = isinstance(lang, str) and lang.lower().startswith("zh")
+    text = _CMP_TEXT["zh" if zh else "en"]
+    limit = _cmp_clamp_rows(max_rows)
+    payload = comparison if isinstance(comparison, dict) else {}
+
+    title = f"### {text['title']}"
+    periods = payload.get("periods") if isinstance(payload.get("periods"), dict) else {}
+    p_prev = _md_plain(periods.get("previous"), limit=64) if isinstance(periods.get("previous"), str) else ""
+    p_cur = _md_plain(periods.get("current"), limit=64) if isinstance(periods.get("current"), str) else ""
+    if p_prev and p_cur:
+        title += f" ({_md_escape(p_prev)} {text['arrow']} {_md_escape(p_cur)})"
+    elif p_cur:
+        title += f" ({_md_escape(p_cur)})"
+
+    status = payload.get("status") if isinstance(payload.get("status"), str) else ""
+    cur = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+    prev = payload.get("previous") if isinstance(payload.get("previous"), dict) else {}
+    delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+
+    cur_tok = _cmp_fmt_opt_tokens(cur.get("tokens"))
+    prev_tok = _cmp_fmt_opt_tokens(prev.get("tokens"))
+    cur_cost = _cmp_fmt_opt_money(cur.get("cost_usd"))
+    prev_cost = _cmp_fmt_opt_money(prev.get("cost_usd"))
+    delta_tok_val = _finite_float(delta.get("tokens"), default=None)
+    delta_cost_val = _cmp_clean_zero(delta.get("cost_usd"))
+
+    has_section_rows = False
+    tables = []
+    for key, heading, name_col in text["sections"]:
+        raw_rows = payload.get(key)
+        if not isinstance(raw_rows, (list, tuple)):
+            continue
+        valid_rows = [row for row in raw_rows[:_MD_SCAN_MAX] if isinstance(row, dict)]
+        if not valid_rows:
+            continue
+        has_section_rows = True
+        extra = max(0, len(valid_rows) - limit)
+        if len(raw_rows) > _MD_SCAN_MAX:
+            extra += sum(1 for row in raw_rows[_MD_SCAN_MAX:] if isinstance(row, dict))
+        rendered_rows = []
+        for row in valid_rows[:limit]:
+            name = _md_escape(_md_plain(row.get("name"), redact=True) or "unknown")
+            r_prev = _cmp_fmt_opt_tokens(row.get("previous_tokens")) or text["dash"]
+            r_cur = _cmp_fmt_opt_tokens(row.get("current_tokens")) or text["dash"]
+            r_dtok = _cmp_fmt_signed_tokens(row.get("delta_tokens")) if row.get("delta_tokens") is not None else text["dash"]
+            r_dcost = _cmp_fmt_signed_money(row.get("delta_cost_usd")) or text["dash"]
+            raw_st = row.get("status") if isinstance(row.get("status"), str) else "flat"
+            if raw_st not in _CMP_STATUS_ZH:
+                raw_st = "flat"
+            r_status = _CMP_STATUS_ZH[raw_st] if zh else raw_st
+            rendered_rows.append((name, r_prev, r_cur, r_dtok, r_dcost, r_status))
+        tables.append((heading, name_col, rendered_rows, extra))
+
+    cur_tok_n = _finite_float(cur.get("tokens"), default=0.0) or 0.0
+    prev_tok_n = _finite_float(prev.get("tokens"), default=0.0) or 0.0
+    cur_cost_n = _cmp_clean_zero(cur.get("cost_usd")) or 0.0
+    prev_cost_n = _cmp_clean_zero(prev.get("cost_usd")) or 0.0
+    is_empty = (
+        status == "no_data"
+        or (not status and cur_tok_n == 0.0 and prev_tok_n == 0.0 and cur_cost_n == 0.0 and prev_cost_n == 0.0)
+    )
+    if is_empty and not has_section_rows:
+        return f"{title}\n\n{text['empty']}"
+
+    lines = [title, ""]
+
+    dash = text["dash"]
+    tok_prev_s = prev_tok if prev_tok is not None else dash
+    tok_cur_s = cur_tok if cur_tok is not None else dash
+    tok_delta_s = _cmp_fmt_signed_tokens(delta_tok_val) if delta_tok_val is not None else dash
+    tok_pct_s = _cmp_fmt_pct(delta.get("tokens_pct"), dash)
+    lines.append(
+        f"- **{text['tokens']}**{text['sep']}{tok_prev_s} {text['arrow']} {tok_cur_s}"
+        f"{text['lparen']}{tok_delta_s}{text['comma']}{tok_pct_s}{text['rparen']}"
+    )
+
+    cur_unpriced = _cmp_nonneg_int(cur.get("unpriced_tokens"), default=0)
+    prev_unpriced = _cmp_nonneg_int(prev.get("unpriced_tokens"), default=0)
+    cur_complete = cur.get("complete") if isinstance(cur.get("complete"), bool) else True
+    prev_complete = prev.get("complete") if isinstance(prev.get("complete"), bool) else True
+    pricing_partial = (
+        bool(payload.get("pricing_partial"))
+        or cur_unpriced > 0
+        or prev_unpriced > 0
+        or not cur_complete
+        or not prev_complete
+    )
+
+    cost_prev_s = prev_cost if prev_cost is not None else (text["unpriced"] if prev_unpriced > 0 else dash)
+    cost_cur_s = cur_cost if cur_cost is not None else (text["unpriced"] if cur_unpriced > 0 else dash)
+    cost_delta_s = _cmp_fmt_signed_money(delta_cost_val) or dash
+    cost_pct_s = _cmp_fmt_pct(delta.get("cost_pct"), dash)
+    lines.append(
+        f"- **{text['spend']}**{text['sep']}{cost_prev_s} {text['arrow']} {cost_cur_s}"
+        f"{text['lparen']}{cost_delta_s}{text['comma']}{cost_pct_s}{text['rparen']}"
+    )
+
+    for heading, name_col, rows, extra in tables:
+        lines.append("")
+        lines.append(f"**{heading}**")
+        lines.append("")
+        lines.append("| " + " | ".join((name_col, *text["cols"])) + " |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | --- |")
+        for row in rows:
+            lines.append("| " + " | ".join(row) + " |")
+        if extra > 0:
+            lines.append(text["more"].format(count=extra))
+
+    lines.append("")
+    lines.append(text["partial_note"] if pricing_partial else text["footnote"])
+    return "\n".join(lines)
+
+
+def render_digest_comparison_markdown(comparison, *, lang="en", max_rows=8):
+    """Render a compact, injection-safe bilingual period comparison card.
+
+    English output uses pure ASCII templates (``->``, ``-``) and is
+    ``cp1252``-safe.  Chinese output supports ``lang="zh"`` / ``"zh-CN"``.
+    """
+    zh = isinstance(lang, str) and lang.lower().startswith("zh")
+    try:
+        out = _render_digest_comparison_markdown(comparison, lang, max_rows)
+    except Exception:
+        text = _CMP_TEXT["zh" if zh else "en"]
+        out = f"### {text['title']}\n\n{text['empty']}"
+    if not zh:
         out = out.encode("cp1252", "replace").decode("cp1252")
     return out
 
