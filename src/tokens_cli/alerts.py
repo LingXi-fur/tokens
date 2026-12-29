@@ -1650,7 +1650,7 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
 WEBHOOK_PREVIEW_SCHEMA = "tokens.alert_webhook_preview.v1"
 _MD_MAX_COUNT = 10**12
 _MD_MAX_ROWS_LIMIT = 1000
-_MD_PATH_STOP_CHARS = frozenset("'\"<>|;,)]}`")
+_MD_PATH_STOP_CHARS = frozenset("'\"<>|;,]}`")
 _MD_PATH_CONNECTORS = frozenset({
     "and", "or", "with", "from", "for", "to", "in", "on", "at",
     "is", "was", "by", "of", "see", "via", "then", "also",
@@ -1732,12 +1732,36 @@ _MD_SEV_LABEL_ZH = {
 }
 
 
-def _consume_md_path_tail(text, start):
-    """Consume space-separated multi-word path continuations in O(N) time."""
+def _consume_md_path_tail(text, start, initial_paren_depth=0):
+    """Consume space-separated multi-word path continuations in O(N) time.
+
+    Tracks balanced parentheses inside path segments so real directory names
+    like ``Program Files (x86)`` and ``My (Work)`` are consumed completely
+    while an unmatched closing ``)`` (e.g. ``(/Users/alice/a.txt)``) still
+    terminates the path cleanly.
+    """
     n = len(text)
     best_end = start
     idx = start
     plain_run = 0
+    paren_depth = max(0, initial_paren_depth)
+
+    # Continue immediately if the head match stopped at a balanced ')' inside a segment.
+    if paren_depth > 0 and idx < n and text[idx] == ")":
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MD_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        if idx > tok_start:
+            best_end = idx
+
     while idx < n:
         ws_start = idx
         while idx < n and text[idx].isspace():
@@ -1746,8 +1770,18 @@ def _consume_md_path_tail(text, start):
             break
         if text[idx] in _MD_PATH_STOP_CHARS:
             break
+        if text[idx] == ")" and paren_depth == 0:
+            break
         tok_start = idx
         while idx < n and not text[idx].isspace() and text[idx] not in _MD_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
             idx += 1
         tok = text[tok_start:idx]
         if not tok:
@@ -1794,7 +1828,9 @@ def _redact_md_local_paths(text):
                 left -= 1
             start = left
         if group in ("file", "unc", "uncfwd", "win", "winroot", "posixroot", "tilde"):
-            end = _consume_md_path_tail(text, end)
+            head_seg = text[start:end]
+            init_depth = max(0, head_seg.count("(") - head_seg.count(")"))
+            end = _consume_md_path_tail(text, end, initial_paren_depth=init_depth)
         out.append(text[cursor:start])
         out.append("[redacted]")
         cursor = end

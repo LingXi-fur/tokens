@@ -2320,6 +2320,27 @@ class AlertsWebhookTests(unittest.TestCase):
 
         self.assertEqual(snapshot, event_dict)
 
+    def test_r165_parenthesized_path_segments_redacted_cleanly(self):
+        from tokens_cli import alerts
+
+        events = [
+            {
+                "severity": "high",
+                "source": "codex",
+                "cost_usd": 12.0,
+                "message": (
+                    r"hit C:\Program Files (x86)\My.App v2\sub dir\my file.json "
+                    "and /Users/alice smith/My (Work)/app/secret.json "
+                    "and (see /Users/bob/private.log)"
+                ),
+            }
+        ]
+        md = alerts.render_alerts_markdown(events, lang="en")
+        md.encode("cp1252")
+        for leaked in ("Program", "x86", "My.App", "my file.json", "alice", "Work", "secret.json", "bob", "private.log"):
+            self.assertNotIn(leaked, md, md)
+        self.assertIn("(see [redacted])", md, md)
+
 
 if __name__ == "__main__":
     unittest.main()

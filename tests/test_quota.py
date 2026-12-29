@@ -3802,6 +3802,34 @@ class QuotaRoutingAdvisorTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
 
+    def test_r165_dotted_posix_dir_and_unterminated_csi_eof(self):
+        advice = quota.recommend_next_tool(
+            {
+                "tools": [
+                    {
+                        "tool": "/Users/alice smith/My.App v1/sub dir/secret.json openai/gpt-5",
+                        "source_type": "official",
+                        "peak_used_pct": 20.0,
+                    },
+                    {
+                        "tool": "codex \x1b[31;42",
+                        "source_type": "estimate",
+                        "peak_used_pct": 40.0,
+                    },
+                    {
+                        "tool": "/Users/John Doe/my file.txt openai/gpt-5",
+                        "source_type": "estimate",
+                        "peak_used_pct": 50.0,
+                    },
+                ]
+            }
+        )
+        md = quota.render_routing_advice_markdown(advice, lang="en")
+        md.encode("cp1252")
+        for leaked in ("alice", "My.App", "v1", "sub dir", "secret.json", "John Doe", "my file.txt", "31;42", "\x1b"):
+            self.assertNotIn(leaked, md, md)
+        self.assertIn("openai/gpt-5", md, md)
+
 
 
 

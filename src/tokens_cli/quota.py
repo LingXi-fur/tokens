@@ -1658,13 +1658,13 @@ def summarize_quota_fleet(entries, *, now=None):
 
 _FLEET_ANSI_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
+    r"\[[0-?]*[ -/]*[@-~]?"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
     r"|[()*+][ -~]"
     r"|[@-Z\\-_]"
     r")"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]?"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
 )
@@ -2342,17 +2342,23 @@ ROUTING_AVOID_AT_PCT = 95.0
 ROUTING_OFFICIAL_BONUS_PCT = 10.0
 
 _ROUTING_WIN_DIR = rf"{_FLEET_PATH_SEG}+(?:[ ]{_FLEET_PATH_SEG}+){{0,4}}"
+_ROUTING_FILE_EXT = (
+    r"\.(?:txt|log|json|jsonl|py|js|ts|tsx|jsx|md|yml|yaml|toml|csv|xml|html|css|"
+    r"pdf|xlsx|docx|pem|key|env|sh|cfg|ini|conf|db|sqlite|zip|tar|gz|bin|exe|dmg|pkg)"
+)
+_ROUTING_POSIX_DIR_WORD = rf"(?!{_FLEET_PATH_SEG}*{_ROUTING_FILE_EXT}(?: |$)){_FLEET_PATH_SEG}+"
+_ROUTING_POSIX_DIR = rf"(?:{_ROUTING_POSIX_DIR_WORD}(?:[ ]{_ROUTING_POSIX_DIR_WORD}){{0,4}}|{_FLEET_PATH_SEG}+)"
 _ROUTING_PATH_TAIL = rf"{_FLEET_PATH_SEG}+(?:(?:[ ]{_FLEET_PATH_SEG}+){{0,3}}[ ]{_FLEET_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
 _ROUTING_PATH_RE = re.compile(
     r"(?i)(?:"
-    rf"\bfile:(?://|/)[^\s\\/|]*(?:(?:\\|/)(?:{_FLEET_PATH_DIR}(?:\\|/))*(?:{_ROUTING_PATH_TAIL})?)?"
+    rf"\bfile:(?://|/)[^\s\\/|]*(?:(?:\\|/)(?:{_ROUTING_POSIX_DIR}(?:\\|/))*(?:{_ROUTING_PATH_TAIL})?)?"
     rf"|\\\\{_FLEET_PATH_SEG}+\\(?:{_ROUTING_WIN_DIR}\\)*(?:{_ROUTING_PATH_TAIL})?"
-    rf"|(?<![A-Za-z0-9:])//{_FLEET_PATH_SEG}+/(?:{_FLEET_PATH_DIR}/)*(?:{_ROUTING_PATH_TAIL})?"
+    rf"|(?<![A-Za-z0-9:])//{_FLEET_PATH_SEG}+/(?:{_ROUTING_POSIX_DIR}/)*(?:{_ROUTING_PATH_TAIL})?"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL}"
-    rf"|(?<![A-Za-z0-9])[A-Za-z]:/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:/(?:{_ROUTING_POSIX_DIR}/)*{_ROUTING_PATH_TAIL}"
     rf"|(?<![\w/])~[A-Za-z0-9._-]*\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL}"
-    rf"|(?<![\w/])~[A-Za-z0-9._-]*/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL}"
-    rf"|(?<![A-Za-z0-9:])/{{1,2}}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL})?"
+    rf"|(?<![\w/])~[A-Za-z0-9._-]*/(?:{_ROUTING_POSIX_DIR}/)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9:])/{{1,2}}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/(?:{_ROUTING_POSIX_DIR}/)*{_ROUTING_PATH_TAIL})?"
     rf"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL})?"
     rf"|(?<![\w/:])/(?:[A-Za-z._-][^/\s|]*/)+{_ROUTING_PATH_TAIL}"
     r")"
