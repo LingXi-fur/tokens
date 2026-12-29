@@ -929,7 +929,7 @@ def format_budget_runway(runway, *, lang: str = "en", compact: bool = False) -> 
     """
     if not isinstance(runway, dict):
         return ""
-    is_zh = lang == "zh"
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
     status = runway.get("status")
     if status == "exhausted":
         return "\u5df2\u8d85\u989d" if is_zh else "over"
@@ -3786,6 +3786,1117 @@ def run_cli(raw_argv=None) -> int:
         export_snapshot=export_snapshot,
         max_ticks=max_ticks,
     )
+
+
+WATCH_WINDOW_SUMMARY_SCHEMA = "tokens.watch_window_summary.v1"
+_SUMMARY_MAX_SERIES = 24
+_SUMMARY_MAX_TOKENS = 10**15
+_SUMMARY_MAX_TOKENS_PER_HR = 1e15
+_SUMMARY_MAX_USD_PER_HR = 1e12
+_SUMMARY_SPARKLINE_ASCII = "._-=+*#"
+_SUMMARY_MISSING_EN = "-"
+_SUMMARY_MISSING_ZH = "\u2014"
+
+_SUMMARY_ANSI_CHARSET_RE = re.compile(r"\x1b[()*+][ -~]?")
+_SUMMARY_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
+_SUMMARY_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_SUMMARY_ANSI_DCS_RE = re.compile(
+    r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
+)
+_SUMMARY_ANSI_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_SUMMARY_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
+_SUMMARY_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
+_SUMMARY_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
+_SUMMARY_SENSITIVE_URL_ROOT_RE = re.compile(
+    r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/|$)"
+)
+_SUMMARY_PATH_STOP_CHARS = frozenset("'\"<>|;,]}`")
+_SUMMARY_PATH_STOP_WORDS = frozenset({
+    "and", "or", "with", "from", "for", "to", "in", "on", "at",
+    "is", "was", "are", "were", "be", "been", "by", "of", "see", "via",
+    "then", "also", "when", "where", "while", "after", "before", "because",
+    "into", "onto", "about", "against", "under", "over", "between", "during",
+    "without", "since", "until", "through", "not", "no", "yes", "ok",
+    "done", "failed", "missing", "found", "error", "warn", "warning", "info",
+    "using", "used", "check", "read", "write", "open", "close", "hit", "got",
+    "has", "have", "had", "this", "that", "these", "those", "it", "its",
+    "here", "there", "now", "else", "but", "if", "as", "so", "than",
+})
+_SUMMARY_PATH_PREFIX_STOP = re.compile(
+    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
+)
+_SUMMARY_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
+_SUMMARY_VERSION_TAG_RE = re.compile(r"^[vV][0-9]+(?:\.[0-9]+)*\Z")
+_SUMMARY_DOTTED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+\Z")
+_SUMMARY_PRESERVED_SLASH_RE = re.compile(
+    r"(?i)^(?:"
+    r"\d{4}/\d{2}/\d{2}"
+    r"|and/or"
+    r"|(?:openai|anthropic|google|zhipu|deepseek|meta|mistral|cohere|qwen|moonshot|xai|bedrock|azure|vertex)/[A-Za-z0-9._-]+"
+    r")\Z"
+)
+_SUMMARY_PATH_START_RE = re.compile(
+    r"(?i)"
+    r"(?P<file>\bfile:[^\s'\"<>|;,)\]`]*)"
+    r"|(?P<unc>\\\\[^\\/\s'\"<>|;,)\]`]+\\[^\\/\s'\"<>|;,)\]`]+(?:\\[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<uncfwd>//[^\\/\s'\"<>|;,)\]`]+/[^\\/\s'\"<>|;,)\]`]+(?:/[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<win>(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<winroot>\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:\\[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<posixroot>/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<tilde>(?<![A-Za-z0-9_~-])~[^\s/\\:'\"<>|;,)\]`~]{0,64}[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<posixmulti>(?<![A-Za-z0-9_.\-:])/(?:[^\s/'\"<>|;,)\]`]+/)+[^\s'\"<>|;,)\]`]*)"
+)
+_SUMMARY_LEFT_PREFIX_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-"
+)
+
+_SUMMARY_TREND_EN = {"up": "up", "down": "down", "flat": "flat"}
+_SUMMARY_TREND_ZH = {"up": "\u4e0a\u5347", "down": "\u4e0b\u964d", "flat": "\u6301\u5e73"}
+
+
+def _summary_safe_int_tokens(value):
+    """Parse a finite non-negative non-bool token count up to ``_SUMMARY_MAX_TOKENS``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if 0 <= value <= _SUMMARY_MAX_TOKENS:
+            return value
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value < 0 or value > _SUMMARY_MAX_TOKENS:
+            return None
+        try:
+            return int(value.to_integral_value())
+        except (OverflowError, ValueError, InvalidOperation):
+            return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0.0 or value > float(_SUMMARY_MAX_TOKENS):
+            return None
+        try:
+            return int(round(value))
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _summary_safe_decimal_cost(value):
+    """Parse a finite non-negative non-bool USD cost as ``Decimal``, else ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value < 0:
+            return None
+        val_f = _decimal_to_float(value)
+        if val_f is None or val_f < 0.0:
+            return None
+        return Decimal("0") if value == 0 else value
+    if isinstance(value, int):
+        if value < 0 or value > 10**18:
+            return None
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0.0:
+            return None
+        if value == 0.0:
+            return Decimal("0")
+        try:
+            dec = Decimal(str(value))
+        except InvalidOperation:
+            return None
+        return dec if dec.is_finite() and dec >= 0 else None
+    return None
+
+
+def _summary_is_positive_unpriced(value) -> bool:
+    """Return True if ``value`` represents a strictly positive unpriced count/share."""
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, Decimal):
+        return value.is_finite() and value > 0
+    if isinstance(value, float):
+        return math.isfinite(value) and value > 0.0
+    return False
+
+
+def _summary_parse_epoch(value):
+    """Convert an epoch number or ISO-8601 string to a finite float epoch seconds."""
+    parsed = _parse_timestamp(value)
+    if parsed is None:
+        return None
+    if parsed[0] == "epoch":
+        return _no_neg_zero(parsed[1])
+    dt_obj = parsed[1]
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+    try:
+        epoch = dt_obj.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+    if not math.isfinite(epoch):
+        return None
+    return _no_neg_zero(epoch)
+
+
+def _summary_extract_sources_fallback(sources):
+    """Aggregate (tokens, cost_dec, has_unpriced) from a snapshot ``sources`` field."""
+    items = []
+    if isinstance(sources, dict):
+        items = list(sources.values())
+    elif isinstance(sources, (list, tuple)):
+        items = list(sources)
+    else:
+        return None, None, False
+
+    total_tokens = 0
+    has_tokens = False
+    total_cost = Decimal("0")
+    has_cost = False
+    has_unpriced = False
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        tok = _summary_safe_int_tokens(entry.get("tokens"))
+        if tok is not None:
+            has_tokens = True
+            total_tokens = min(_SUMMARY_MAX_TOKENS, total_tokens + tok)
+        cost = _summary_safe_decimal_cost(entry.get("cost_usd"))
+        if cost is not None:
+            has_cost = True
+            total_cost += cost
+        if _summary_is_positive_unpriced(entry.get("unpriced_tokens")) or (
+            _summary_is_positive_unpriced(entry.get("unpriced_share"))
+        ):
+            has_unpriced = True
+    return (
+        total_tokens if has_tokens else None,
+        total_cost if has_cost else None,
+        has_unpriced,
+    )
+
+
+def _summary_extract_hourly_tokens_sum(raw_series):
+    """Sum valid non-negative hourly bucket values as a fallback token count."""
+    if not isinstance(raw_series, (list, tuple)) or not raw_series:
+        return None
+    total = 0
+    valid = 0
+    for item in raw_series:
+        raw_val = None
+        if isinstance(item, dict):
+            for key in ("tokens", "value", "total", "count"):
+                if key in item:
+                    raw_val = item.get(key)
+                    break
+        else:
+            raw_val = item
+        tok = _summary_safe_int_tokens(raw_val)
+        if tok is not None:
+            valid += 1
+            total = min(_SUMMARY_MAX_TOKENS, total + tok)
+    return total if valid > 0 else None
+
+
+def _summary_extract_sample(raw_item, orig_idx: int):
+    """Extract normalized metrics from a single snapshot dict, or return ``None``."""
+    if not isinstance(raw_item, dict):
+        return None
+    if raw_item.get("has_snapshot") is False:
+        return None
+
+    today_obj = raw_item.get("today")
+    totals_obj = raw_item.get("totals")
+    containers = [raw_item]
+    if isinstance(today_obj, dict):
+        containers.append(today_obj)
+    if isinstance(totals_obj, dict):
+        containers.append(totals_obj)
+
+    tokens = None
+    for box in containers:
+        if "tokens" in box:
+            cand = _summary_safe_int_tokens(box.get("tokens"))
+            if cand is not None:
+                tokens = cand
+                break
+
+    cost_dec = None
+    for box in containers:
+        if "cost_usd" in box:
+            cand = _summary_safe_decimal_cost(box.get("cost_usd"))
+            if cand is not None:
+                cost_dec = cand
+                break
+
+    has_unpriced = False
+    for box in containers:
+        if _summary_is_positive_unpriced(box.get("unpriced_tokens")):
+            has_unpriced = True
+        if _summary_is_positive_unpriced(box.get("unpriced_share")):
+            has_unpriced = True
+
+    if tokens is None or cost_dec is None:
+        for box in containers:
+            src_tok, src_cost, src_unpr = _summary_extract_sources_fallback(box.get("sources"))
+            if src_unpr:
+                has_unpriced = True
+            if tokens is None and src_tok is not None:
+                tokens = src_tok
+            if cost_dec is None and src_cost is not None:
+                cost_dec = src_cost
+            if tokens is not None and cost_dec is not None:
+                break
+
+    if tokens is None:
+        for box in containers:
+            for key in ("hourly_tokens", "hourly", "activity_hourly"):
+                hsum = _summary_extract_hourly_tokens_sum(box.get(key))
+                if hsum is not None:
+                    tokens = hsum
+                    break
+            if tokens is not None:
+                break
+
+    if tokens is None and cost_dec is None:
+        return None
+
+    if cost_dec is None:
+        has_unpriced = True
+
+    epoch = None
+    for box in containers:
+        for key in ("captured_at", "generated_at", "ts", "timestamp"):
+            if key in box:
+                cand_epoch = _summary_parse_epoch(box.get(key))
+                if cand_epoch is not None:
+                    epoch = cand_epoch
+                    break
+        if epoch is not None:
+            break
+
+    return {
+        "raw": raw_item,
+        "orig_idx": orig_idx,
+        "epoch": epoch,
+        "tokens": tokens,
+        "cost_dec": cost_dec,
+        "has_unpriced": has_unpriced,
+    }
+
+
+def _summary_decimal_to_rounded_float(value, ndigits: int = 6):
+    """Convert a finite non-negative Decimal to a rounded float without ``-0.0``."""
+    val = _decimal_to_float(value)
+    if val is None or val < 0.0:
+        return None
+    return _no_neg_zero(round(val, ndigits))
+
+
+def _summary_rate_per_hr(delta, dt_seconds: float, *, cap: float):
+    """Compute a capped finite non-negative hourly rate from ``delta`` and ``dt_seconds``."""
+    if not math.isfinite(dt_seconds) or dt_seconds <= 0.0:
+        return None
+    try:
+        delta_f = _decimal_to_float(delta) if isinstance(delta, Decimal) else float(delta)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if delta_f is None or not math.isfinite(delta_f) or delta_f < 0.0:
+        return None
+    if delta_f == 0.0:
+        return 0.0
+    try:
+        rate = (delta_f * 3600.0) / dt_seconds
+    except (OverflowError, ZeroDivisionError):
+        return cap
+    if not math.isfinite(rate) or rate < 0.0:
+        return cap
+    return _no_neg_zero(min(cap, rate))
+
+
+def _summary_valid_budget_usd(value):
+    """Return finite positive float budget limit (rejecting bool/NaN/Inf/<=0), else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, Decimal):
+        val = _decimal_to_float(value)
+        return val if val is not None and val > 0.0 else None
+    return _positive_number(value)
+
+
+def _summary_normalized_snapshot(sample: dict) -> dict:
+    """Build a non-mutating normalized snapshot copy for runway/trend helpers."""
+    raw = sample["raw"]
+    out = {"has_snapshot": True}
+    if sample["tokens"] is not None:
+        out["tokens"] = sample["tokens"]
+    if sample["cost_dec"] is not None:
+        cost_f = _decimal_to_float(sample["cost_dec"])
+        if cost_f is not None:
+            out["cost_usd"] = _no_neg_zero(cost_f)
+    tz_val = raw.get("timezone")
+    tz_name = tz_val.strip() if isinstance(tz_val, str) and tz_val.strip() else "UTC"
+    out["timezone"] = tz_name
+
+    gen_at = raw.get("generated_at")
+    dt_obj = None
+    if sample["epoch"] is not None:
+        try:
+            dt_obj = datetime.fromtimestamp(sample["epoch"], tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            dt_obj = None
+    if isinstance(gen_at, str) and gen_at.strip():
+        out["generated_at"] = gen_at.strip()
+    elif dt_obj is not None:
+        out["generated_at"] = dt_obj.isoformat()
+
+    day_val = raw.get("day")
+    if isinstance(day_val, str) and day_val.strip():
+        out["day"] = day_val.strip()
+    elif dt_obj is not None:
+        local_dt = _to_local_dt(dt_obj, tz_name)
+        out["day"] = local_dt.strftime("%Y-%m-%d")
+
+    for key in ("hourly_tokens", "hourly", "activity_hourly"):
+        if key in raw:
+            out[key] = raw[key]
+    return out
+
+
+def _empty_watch_window_summary() -> dict:
+    """Return the honest empty-window summary dict."""
+    return {
+        "schema": WATCH_WINDOW_SUMMARY_SCHEMA,
+        "status": "no_data",
+        "samples_count": 0,
+        "duration_seconds": 0.0,
+        "start_tokens": None,
+        "end_tokens": None,
+        "delta_tokens": 0,
+        "start_cost_usd": None,
+        "end_cost_usd": None,
+        "delta_cost_usd": None,
+        "peak_burn_tokens_per_hr": None,
+        "avg_burn_tokens_per_hr": None,
+        "peak_burn_usd_per_hr": None,
+        "spike_count": 0,
+        "series_tokens": [],
+        "has_unpriced": False,
+        "final_runway": None,
+        "final_trend": None,
+    }
+
+
+def summarize_watch_window(snapshots, *, budget_usd=None) -> dict:
+    """Summarize a sequence of watch snapshots without mutating inputs or writing files.
+
+    Accepts real ``tokens serve`` ``/api/line`` snapshots as well as simplified
+    test dicts carrying top-level or nested ``today`` / ``totals`` metrics.
+    Malformed entries are skipped safely. Always returns a strict JSON-safe dict
+    with no ``NaN``, ``Inf``, or ``-0.0`` values.
+    """
+    if snapshots is None or isinstance(snapshots, (str, bytes, bytearray, dict)):
+        return _empty_watch_window_summary()
+
+    try:
+        raw_iter = iter(snapshots)
+    except TypeError:
+        return _empty_watch_window_summary()
+
+    samples = []
+    for idx, item in enumerate(raw_iter):
+        sample = _summary_extract_sample(item, idx)
+        if sample is not None:
+            samples.append(sample)
+
+    if not samples:
+        return _empty_watch_window_summary()
+
+    has_any_ts = any(s["epoch"] is not None for s in samples)
+    if has_any_ts:
+        samples.sort(
+            key=lambda s: (0 if s["epoch"] is not None else 1, s["epoch"] or 0.0, s["orig_idx"])
+        )
+
+    samples_count = len(samples)
+    has_unpriced = any(s["has_unpriced"] for s in samples)
+
+    ts_values = [s["epoch"] for s in samples if s["epoch"] is not None]
+    duration_seconds = 0.0
+    if len(ts_values) >= 2:
+        raw_dur = ts_values[-1] - ts_values[0]
+        if math.isfinite(raw_dur) and raw_dur > 0.0:
+            duration_seconds = _no_neg_zero(round(raw_dur, 6))
+
+    tok_samples = [s for s in samples if s["tokens"] is not None]
+    if tok_samples:
+        start_tokens = int(tok_samples[0]["tokens"])
+        end_tokens = int(tok_samples[-1]["tokens"])
+        delta_tokens = 0
+        for prev_s, cur_s in zip(tok_samples, tok_samples[1:]):
+            if cur_s["tokens"] > prev_s["tokens"]:
+                delta_tokens += cur_s["tokens"] - prev_s["tokens"]
+        raw_series = [int(s["tokens"]) for s in tok_samples]
+        if len(raw_series) > _SUMMARY_MAX_SERIES:
+            series_tokens = [int(v) for v in _downsample_max(raw_series, _SUMMARY_MAX_SERIES)]
+        else:
+            series_tokens = raw_series
+    else:
+        start_tokens = None
+        end_tokens = None
+        delta_tokens = 0
+        series_tokens = []
+
+    cost_samples = [s for s in samples if s["cost_dec"] is not None]
+    if cost_samples:
+        start_cost_usd = _summary_decimal_to_rounded_float(cost_samples[0]["cost_dec"], 6)
+        end_cost_usd = _summary_decimal_to_rounded_float(cost_samples[-1]["cost_dec"], 6)
+        delta_cost_dec = Decimal("0")
+        for prev_s, cur_s in zip(cost_samples, cost_samples[1:]):
+            if cur_s["cost_dec"] > prev_s["cost_dec"]:
+                delta_cost_dec += cur_s["cost_dec"] - prev_s["cost_dec"]
+        delta_cost_usd = _summary_decimal_to_rounded_float(delta_cost_dec, 6)
+    else:
+        start_cost_usd = None
+        end_cost_usd = None
+        delta_cost_usd = None
+
+    avg_burn_tokens_per_hr = None
+    if len(tok_samples) >= 2:
+        tok_ts = [s["epoch"] for s in tok_samples if s["epoch"] is not None]
+        if len(tok_ts) >= 2:
+            span = tok_ts[-1] - tok_ts[0]
+            raw_avg = _summary_rate_per_hr(delta_tokens, span, cap=_SUMMARY_MAX_TOKENS_PER_HR)
+            if raw_avg is not None:
+                avg_burn_tokens_per_hr = _no_neg_zero(round(raw_avg, 2))
+
+    step_tok_rates = []
+    for prev_s, cur_s in zip(tok_samples, tok_samples[1:]):
+        if prev_s["epoch"] is None or cur_s["epoch"] is None:
+            continue
+        dt_sec = cur_s["epoch"] - prev_s["epoch"]
+        if not math.isfinite(dt_sec) or dt_sec <= 0.0:
+            continue
+        step_delta = max(0, cur_s["tokens"] - prev_s["tokens"])
+        rate = _summary_rate_per_hr(step_delta, dt_sec, cap=_SUMMARY_MAX_TOKENS_PER_HR)
+        if rate is not None:
+            step_tok_rates.append(rate)
+
+    peak_burn_tokens_per_hr = None
+    spike_count = 0
+    if step_tok_rates:
+        peak_burn_tokens_per_hr = _no_neg_zero(round(max(step_tok_rates), 2))
+        pos_rates = [r for r in step_tok_rates if r > 0.0]
+        if len(pos_rates) >= ANOMALY_MIN_HISTORY_BUCKETS:
+            try:
+                med_rate = float(_median(pos_rates))
+            except (OverflowError, TypeError, ValueError):
+                med_rate = 0.0
+            if math.isfinite(med_rate) and med_rate > 0.0:
+                threshold = med_rate * ANOMALY_SPIKE_MULTIPLIER
+                spike_count = sum(1 for r in pos_rates if r > threshold)
+
+    step_usd_rates = []
+    for prev_s, cur_s in zip(cost_samples, cost_samples[1:]):
+        if prev_s["epoch"] is None or cur_s["epoch"] is None:
+            continue
+        dt_sec = cur_s["epoch"] - prev_s["epoch"]
+        if not math.isfinite(dt_sec) or dt_sec <= 0.0:
+            continue
+        step_cost = cur_s["cost_dec"] - prev_s["cost_dec"]
+        if step_cost < 0:
+            step_cost = Decimal("0")
+        rate = _summary_rate_per_hr(step_cost, dt_sec, cap=_SUMMARY_MAX_USD_PER_HR)
+        if rate is not None:
+            step_usd_rates.append(rate)
+
+    peak_burn_usd_per_hr = (
+        _no_neg_zero(round(max(step_usd_rates), 6)) if step_usd_rates else None
+    )
+
+    final_sample = samples[-1]
+    prev_sample = samples[-2] if samples_count >= 2 else None
+
+    final_runway = None
+    valid_budget = _summary_valid_budget_usd(budget_usd)
+    if valid_budget is not None:
+        final_runway = compute_budget_runway(
+            final_sample["raw"],
+            budget_cfg={"daily_usd": valid_budget},
+        )
+        if final_runway is None:
+            final_runway = compute_budget_runway(
+                _summary_normalized_snapshot(final_sample),
+                budget_cfg={"daily_usd": valid_budget},
+            )
+
+    final_trend = compute_burn_trend(
+        final_sample["raw"],
+        prev_sample["raw"] if prev_sample is not None else None,
+    )
+    if final_trend is None:
+        norm_cur = _summary_normalized_snapshot(final_sample)
+        norm_prev = (
+            _summary_normalized_snapshot(prev_sample)
+            if prev_sample is not None
+            else None
+        )
+        final_trend = compute_burn_trend(norm_cur, norm_prev)
+
+    return {
+        "schema": WATCH_WINDOW_SUMMARY_SCHEMA,
+        "status": "ok",
+        "samples_count": samples_count,
+        "duration_seconds": duration_seconds,
+        "start_tokens": start_tokens,
+        "end_tokens": end_tokens,
+        "delta_tokens": int(delta_tokens),
+        "start_cost_usd": start_cost_usd,
+        "end_cost_usd": end_cost_usd,
+        "delta_cost_usd": delta_cost_usd,
+        "peak_burn_tokens_per_hr": peak_burn_tokens_per_hr,
+        "avg_burn_tokens_per_hr": avg_burn_tokens_per_hr,
+        "peak_burn_usd_per_hr": peak_burn_usd_per_hr,
+        "spike_count": int(spike_count),
+        "series_tokens": series_tokens,
+        "has_unpriced": bool(has_unpriced),
+        "final_runway": final_runway,
+        "final_trend": final_trend,
+    }
+
+
+_SUMMARY_TERMINAL_EXT_RE = re.compile(
+    r"\.(?:txt|log|json|jsonl|py|md|yml|yaml|toml|csv|xml|html|css|"
+    r"pdf|xlsx|docx|pem|key|env|sh|cfg|ini|conf|db|sqlite|zip|tar|gz|bin|exe)\Z"
+)
+
+
+def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int = 0) -> int:
+    """Consume space-separated multi-word path continuations in strictly O(N) time."""
+    n = len(text)
+    best_end = start
+    idx = start
+    plain_run = 0
+    paren_depth = max(0, initial_paren_depth)
+    allow_title_cont = True
+    head_scan = start - 1
+    while head_scan >= 0 and not text[head_scan].isspace() and text[head_scan] not in "/\\":
+        head_scan -= 1
+    head_leaf = text[head_scan + 1:start].rstrip(".,:")
+    prev_was_js_like = head_leaf.lower().endswith((".js", ".ts"))
+    prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(head_leaf))
+
+    # Finish balanced ')' segment if initial match stopped right before it.
+    if paren_depth > 0 and idx < n and text[idx] == ")":
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _SUMMARY_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        if idx > tok_start:
+            best_end = idx
+
+    while idx < n:
+        ws_start = idx
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx == ws_start or idx >= n:
+            break
+        if text[idx] in _SUMMARY_PATH_STOP_CHARS:
+            break
+        if text[idx] == ")" and paren_depth == 0:
+            break
+        if text.startswith("\x00U", idx):
+            break
+        tok_start = idx
+        tok_paren_open = 0
+        tok_paren_close = 0
+        while idx < n and not text[idx].isspace() and text[idx] not in _SUMMARY_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+                tok_paren_open += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                    tok_paren_close += 1
+                else:
+                    break
+            idx += 1
+        tok = text[tok_start:idx]
+        if not tok:
+            break
+        if _SUMMARY_PATH_PREFIX_STOP.match(tok):
+            break
+        if _SUMMARY_PRESERVED_SLASH_RE.match(tok):
+            break
+        tok_stripped = tok.rstrip(".,:")
+        if prev_had_ext:
+            break
+        if prev_was_js_like and tok_stripped.isalpha() and len(tok_stripped) >= 2 and tok_stripped.lower() not in _SUMMARY_PATH_STOP_WORDS:
+            best_end = tok_start + len(tok_stripped)
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = False
+            prev_had_ext = False
+            continue
+        if tok_stripped.lower() in _SUMMARY_PATH_STOP_WORDS:
+            # Bounded O(1) lookahead (<= 3 tokens) for connectors inside filenames like "notes with spaces.md".
+            has_path_ahead = False
+            look = idx
+            for _ in range(3):
+                while look < n and text[look].isspace():
+                    look += 1
+                if look >= n or text[look] in _SUMMARY_PATH_STOP_CHARS or text.startswith("\x00U", look):
+                    break
+                if text[look] == ")" and paren_depth == 0:
+                    break
+                lt_start = look
+                while look < n and not text[look].isspace() and text[look] not in _SUMMARY_PATH_STOP_CHARS:
+                    if text[look] == ")" and paren_depth == 0:
+                        break
+                    look += 1
+                ltok = text[lt_start:look]
+                ltok_s = ltok.rstrip(".,:")
+                if not ltok or _SUMMARY_PATH_PREFIX_STOP.match(ltok) or _SUMMARY_PRESERVED_SLASH_RE.match(ltok) or ltok.endswith("."):
+                    break
+                if "\\" in ltok or ("/" in ltok and not _SUMMARY_PRESERVED_SLASH_RE.match(ltok_s)):
+                    has_path_ahead = True
+                    break
+                if _SUMMARY_PATH_EXT_RE.search(ltok_s):
+                    has_path_ahead = True
+                    break
+            if has_path_ahead and plain_run <= 4:
+                plain_run += 1
+                prev_was_js_like = False
+                continue
+            break
+        if "\\" in tok or ("/" in tok and not _SUMMARY_PRESERVED_SLASH_RE.match(tok_stripped)):
+            best_end = idx
+            plain_run = 0
+            allow_title_cont = True
+            leaf = tok_stripped.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            prev_was_js_like = leaf.lower().endswith((".js", ".ts"))
+            prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(leaf))
+            continue
+        if _SUMMARY_PATH_EXT_RE.search(tok_stripped):
+            best_end = tok_start + len(tok_stripped)
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = tok_stripped.lower().endswith((".js", ".ts"))
+            prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(tok_stripped))
+            continue
+        if (
+            tok.startswith("(")
+            and tok.endswith(")")
+            and tok_paren_open > 0
+            and tok_paren_open == tok_paren_close
+        ):
+            best_end = idx
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = False
+            continue
+        if _SUMMARY_VERSION_TAG_RE.match(tok_stripped):
+            best_end = tok_start + len(tok_stripped)
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = False
+            continue
+        if _SUMMARY_DOTTED_NAME_RE.match(tok_stripped):
+            best_end = tok_start + len(tok_stripped)
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = tok_stripped.lower().endswith((".js", ".ts"))
+            continue
+        if tok.endswith("."):
+            break
+        if allow_title_cont and tok[0].isupper():
+            best_end = idx
+            plain_run = 0
+            prev_was_js_like = False
+            continue
+        allow_title_cont = False
+        prev_was_js_like = False
+        plain_run += 1
+        if plain_run > 6:
+            break
+    return best_end
+
+
+def _redact_summary_local_paths(text: str) -> str:
+    """Redact local filesystem paths in strictly linear time while preserving URLs/models."""
+    if not text:
+        return ""
+    out = []
+    cursor = 0
+    n = len(text)
+    while cursor < n:
+        match = _SUMMARY_PATH_START_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        start = match.start()
+        end = match.end()
+        group = match.lastgroup
+        if group == "posixroot":
+            left = start
+            while left > cursor and text[left - 1] in _SUMMARY_LEFT_PREFIX_CHARS:
+                left -= 1
+            start = left
+        if group in ("file", "unc", "uncfwd", "win", "winroot", "posixroot", "tilde"):
+            head_seg = text[start:end]
+            init_depth = max(0, head_seg.count("(") - head_seg.count(")"))
+            end = _consume_summary_path_tail(text, end, initial_paren_depth=init_depth)
+        out.append(text[cursor:start])
+        out.append("[redacted]")
+        cursor = end
+    return "".join(out)
+
+
+def _sanitize_summary_markdown_text(value) -> str:
+    """Strip ANSI/C1/bidi/Cf, redact local paths in O(N), and escape Markdown table chars."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        if abs(value) >= 10**18:
+            return ""
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        return "0.0" if value == 0.0 else str(value)
+    try:
+        cleaned = str(value)
+    except (ValueError, OverflowError):
+        return ""
+
+    # Strip 7/8-bit OSC, DCS/SOS/PM/APC, charset selection (incl. EOF), CSI (incl. EOF), single ESC.
+    cleaned = _SUMMARY_ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _SUMMARY_ANSI_DCS_RE.sub("", cleaned)
+    cleaned = _SUMMARY_ANSI_CHARSET_RE.sub("", cleaned)
+    cleaned = _SUMMARY_ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _SUMMARY_ANSI_SINGLE_ESC_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x1b", "")
+    cleaned = _SUMMARY_LINE_BREAKS_RE.sub(" ", cleaned)
+    cleaned = "".join(
+        ch for ch in cleaned
+        if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+
+    # Protect benign HTTP(S) URLs before local path redaction.
+    saved_urls = []
+
+    def _protect_url(match):
+        url = match.group(0)
+        if _SUMMARY_SENSITIVE_URL_ROOT_RE.search(url):
+            return url
+        safe_url = _SUMMARY_URL_USERINFO_RE.sub(r"\1[redacted]@", url)
+        idx = len(saved_urls)
+        saved_urls.append(safe_url)
+        return f"\x00U{idx}\x00"
+
+    cleaned = _SUMMARY_HTTP_URL_RE.sub(_protect_url, cleaned)
+    cleaned = _redact_summary_local_paths(cleaned)
+    for idx, url in enumerate(saved_urls):
+        cleaned = cleaned.replace(f"\x00U{idx}\x00", url)
+
+    # Normalize whitespace and escape Markdown table / inline-code characters.
+    cleaned = " ".join(cleaned.split())
+    cleaned = cleaned.replace("\\", "\\\\")
+    cleaned = cleaned.replace("|", "\\|")
+    cleaned = cleaned.replace("`", "\\`")
+    return cleaned
+
+
+def _format_summary_duration(seconds, *, is_zh: bool) -> str:
+    """Format duration seconds concisely without non-ASCII characters in EN."""
+    val = _non_negative_number(seconds)
+    if val is None or val <= 0.0:
+        return "0\u79d2" if is_zh else "0s"
+    total_sec = int(round(val))
+    hours, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    if is_zh:
+        if hours > 0 and mins > 0:
+            return f"{hours}\u5c0f\u65f6{mins}\u5206"
+        if hours > 0:
+            return f"{hours}\u5c0f\u65f6"
+        if mins > 0 and secs > 0:
+            return f"{mins}\u5206{secs}\u79d2"
+        if mins > 0:
+            return f"{mins}\u5206"
+        return f"{secs}\u79d2"
+    if hours > 0 and mins > 0:
+        return f"{hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h"
+    if mins > 0 and secs > 0:
+        return f"{mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m"
+    return f"{secs}s"
+
+
+def _format_summary_tokens(value, *, prefix: str = "", missing: str) -> str:
+    """Format a safe integer token count with optional sign prefix."""
+    tok = _summary_safe_int_tokens(value)
+    if tok is None:
+        return missing
+    if tok == 0:
+        return "0"
+    return f"{prefix}{tok:,}"
+
+
+def _format_summary_usd(value, *, prefix: str = "", missing: str) -> str:
+    """Format a safe USD amount without NaN/Inf/-0.0."""
+    dec = _summary_safe_decimal_cost(value)
+    if dec is None:
+        return missing
+    val = _decimal_to_float(dec)
+    if val is None:
+        return missing
+    if val == 0.0:
+        return "$0.00"
+    if 0.0 < val < 0.01:
+        return f"{prefix}${val:.4f}"
+    return f"{prefix}${val:,.2f}"
+
+
+def _format_summary_token_rate(value, *, is_zh: bool, missing: str) -> str:
+    """Format hourly token burn rate safely."""
+    val = _non_negative_number(value)
+    if val is None:
+        return missing
+    val = _no_neg_zero(val)
+    unit = "tok/\u65f6" if is_zh else "tok/h"
+    if val >= 100.0:
+        return f"{int(round(val)):,} {unit}"
+    return f"{val:,.1f} {unit}"
+
+
+def _format_summary_usd_rate(value, *, is_zh: bool, missing: str) -> str:
+    """Format hourly USD burn rate safely."""
+    val = _non_negative_number(value)
+    if val is None:
+        return missing
+    val = _no_neg_zero(val)
+    unit = "/\u65f6" if is_zh else "/h"
+    if 0.0 < val < 0.01:
+        return f"${val:.4f}{unit}"
+    return f"${val:,.2f}{unit}"
+
+
+def _format_summary_trend(trend, *, is_zh: bool, missing: str) -> str:
+    """Format ``final_trend`` dict cleanly (pure ASCII in EN)."""
+    if not isinstance(trend, dict):
+        return missing
+    raw_dir = trend.get("direction")
+    direction = _sanitize_summary_markdown_text(raw_dir).lower() if raw_dir is not None else ""
+    label_map = _SUMMARY_TREND_ZH if is_zh else _SUMMARY_TREND_EN
+    label = label_map.get(direction)
+    if label is None:
+        return missing
+    delta_pct = _finite_number(trend.get("delta_pct"))
+    if delta_pct is None:
+        return label
+    clean_pct = _no_neg_zero(round(delta_pct, 1))
+    sign = "+" if clean_pct > 0.0 else ""
+    if is_zh:
+        return f"{label}\uff08{sign}{clean_pct:.1f}%\uff09"
+    return f"{label} ({sign}{clean_pct:.1f}%)"
+
+
+def _render_summary_sparkline(series, *, is_zh: bool) -> str:
+    """Render up to 24 points using ASCII ``._-=+*#`` (EN) or Unicode blocks (ZH)."""
+    if not isinstance(series, (list, tuple)) or not series:
+        return ""
+    cleaned = []
+    for item in series:
+        tok = _summary_safe_int_tokens(item)
+        if tok is not None:
+            cleaned.append(tok)
+    if not cleaned:
+        return ""
+    if len(cleaned) > _SUMMARY_MAX_SERIES:
+        cleaned = [int(v) for v in _downsample_max(cleaned, _SUMMARY_MAX_SERIES)]
+    chars = SPARKLINE_UNICODE if is_zh else _SUMMARY_SPARKLINE_ASCII
+    vmax = max(cleaned)
+    if vmax <= 0:
+        return chars[0] * len(cleaned)
+    levels = len(chars) - 1
+    out = []
+    for val in cleaned:
+        if val <= 0:
+            out.append(chars[0])
+            continue
+        try:
+            ratio = val / vmax
+        except (OverflowError, ZeroDivisionError):
+            ratio = 1.0
+        if not math.isfinite(ratio) or ratio < 0.0:
+            out.append(chars[0])
+            continue
+        ratio = min(1.0, ratio)
+        idx = int(ratio * levels + 0.5)
+        if idx == 0:
+            idx = 1
+        out.append(chars[min(levels, idx)])
+    return "".join(out)
+
+
+def _ensure_en_ascii(text: str) -> str:
+    """Ensure English summary output stays strictly cp1252 / pure ASCII."""
+    return text.encode("ascii", errors="replace").decode("ascii")
+
+
+def render_watch_summary_markdown(summary, *, lang: str = "en") -> str:
+    """Render a restrained bilingual GitHub Markdown watch-session summary card.
+
+    Does not mutate ``summary``. English output is strictly pure ASCII
+    (cp1252-safe) with sparkline palette ``._-=+*#`` and ``"-"`` for missing
+    values; Chinese output supports Unicode block sparklines and ``"—"``.
+    All displayed string values undergo linear-time ANSI/C1/bidi/Cf stripping,
+    local path redaction, and Markdown table/code escaping.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    missing = _SUMMARY_MISSING_ZH if is_zh else _SUMMARY_MISSING_EN
+    title = "\u76d1\u63a7\u4f1a\u8bdd\u6458\u8981" if is_zh else "Watch Session Summary"
+
+    if not isinstance(summary, dict):
+        body = (
+            "\u5f53\u524d\u7a97\u53e3\u5185\u6682\u65e0\u6709\u6548\u76d1\u63a7\u5feb\u7167\u3002"
+            if is_zh
+            else "No valid watch snapshots in this window."
+        )
+        return f"## {title}\n\n{body}\n"
+
+    samples_count = _summary_safe_int_tokens(summary.get("samples_count")) or 0
+    if summary.get("status") != "ok" or samples_count <= 0:
+        body = (
+            "\u5f53\u524d\u7a97\u53e3\u5185\u6682\u65e0\u6709\u6548\u76d1\u63a7\u5feb\u7167\u3002"
+            if is_zh
+            else "No valid watch snapshots in this window."
+        )
+        return f"## {title}\n\n{body}\n"
+
+    dur_text = _format_summary_duration(summary.get("duration_seconds"), is_zh=is_zh)
+    if is_zh:
+        window_val = f"{dur_text}\uff08{samples_count:,} \u6b21\u91c7\u6837\uff09"
+    else:
+        sample_word = "sample" if samples_count == 1 else "samples"
+        window_val = f"{dur_text} ({samples_count:,} {sample_word})"
+
+    delta_tok_val = _format_summary_tokens(
+        summary.get("delta_tokens"), prefix="+", missing=missing
+    )
+    avg_rate_val = _format_summary_token_rate(
+        summary.get("avg_burn_tokens_per_hr"), is_zh=is_zh, missing=missing
+    )
+    peak_rate_val = _format_summary_token_rate(
+        summary.get("peak_burn_tokens_per_hr"), is_zh=is_zh, missing=missing
+    )
+    if is_zh:
+        rate_val = f"\u5747\u503c {avg_rate_val}\uff0c\u5cf0\u503c {peak_rate_val}"
+    else:
+        rate_val = f"avg {avg_rate_val}, peak {peak_rate_val}"
+
+    has_unpriced = bool(summary.get("has_unpriced"))
+    delta_cost_val = _format_summary_usd(
+        summary.get("delta_cost_usd"), prefix="+", missing=missing
+    )
+    if has_unpriced:
+        delta_cost_val = (
+            f"{delta_cost_val}\uff08\u542b\u672a\u5b9a\u4ef7\uff09"
+            if is_zh
+            else f"{delta_cost_val} (includes unpriced)"
+        )
+    peak_cost_rate_val = _format_summary_usd_rate(
+        summary.get("peak_burn_usd_per_hr"), is_zh=is_zh, missing=missing
+    )
+
+    spike_count = _summary_safe_int_tokens(summary.get("spike_count"))
+    spike_val = f"{spike_count:,}" if spike_count is not None else "0"
+
+    runway_raw = summary.get("final_runway")
+    runway_val = (
+        format_budget_runway(runway_raw, lang="zh" if is_zh else "en", compact=False)
+        if isinstance(runway_raw, dict)
+        else ""
+    )
+    if not runway_val:
+        runway_val = missing
+
+    trend_val = _format_summary_trend(
+        summary.get("final_trend"), is_zh=is_zh, missing=missing
+    )
+
+    if is_zh:
+        rows = [
+            ("\u65f6\u957f / \u91c7\u6837", window_val),
+            ("Token \u589e\u91cf", delta_tok_val),
+            ("\u6d88\u8017\u901f\u7387", rate_val),
+            ("\u4f30\u7b97\u82b1\u8d39\u589e\u91cf", delta_cost_val),
+            ("\u5cf0\u503c\u82b1\u8d39\u901f\u7387", peak_cost_rate_val),
+            ("\u901f\u7387\u5c16\u5cf0", spike_val),
+            ("\u9884\u7b97\u4f59\u91cf", runway_val),
+            ("\u71c3\u70e7\u8d8b\u52bf", trend_val),
+        ]
+        lines = [
+            f"## {title}",
+            "",
+            "| \u6307\u6807 | \u6570\u503c |",
+            "| :--- | :--- |",
+        ]
+    else:
+        rows = [
+            ("Window", window_val),
+            ("Token delta", delta_tok_val),
+            ("Burn rate", rate_val),
+            ("Est. cost delta", delta_cost_val),
+            ("Peak cost rate", peak_cost_rate_val),
+            ("Spikes", spike_val),
+            ("Runway", runway_val),
+            ("Trend", trend_val),
+        ]
+        lines = [
+            f"## {title}",
+            "",
+            "| Metric | Value |",
+            "| :--- | :--- |",
+        ]
+
+    for label, raw_val in rows:
+        safe_label = _sanitize_summary_markdown_text(label)
+        safe_val = _sanitize_summary_markdown_text(raw_val)
+        if not is_zh:
+            safe_label = _ensure_en_ascii(safe_label)
+            safe_val = _ensure_en_ascii(safe_val)
+        lines.append(f"| {safe_label} | {safe_val} |")
+
+    spark = _render_summary_sparkline(summary.get("series_tokens"), is_zh=is_zh)
+    if spark:
+        spark_label = "\u8d70\u52bf\u7f29\u7565\u56fe\uff1a" if is_zh else "Sparkline: "
+        lines.append("")
+        lines.append(f"{spark_label}`{spark}`")
+
+    if has_unpriced:
+        note = (
+            "\u63d0\u793a\uff1a\u4f30\u7b97\u82b1\u8d39\u672a\u5305\u542b\u672a\u5b9a\u4ef7\u7528\u91cf\u3002"
+            if is_zh
+            else "Note: Estimated cost excludes unpriced tokens."
+        )
+        lines.append("")
+        lines.append(note)
+
+    out = "\n".join(lines) + "\n"
+    return out if is_zh else _ensure_en_ascii(out)
 
 
 if __name__ == "__main__":

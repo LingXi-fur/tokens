@@ -3254,5 +3254,458 @@ class WatchBurnRunwayTrendTests(unittest.TestCase):
         json.dumps(res, allow_nan=False)
 
 
+class WatchSessionSummaryTests(unittest.TestCase):
+    """Offline tests for summarize_watch_window and render_watch_summary_markdown."""
+
+    def test_empty_and_malformed_windows_return_honest_no_data(self) -> None:
+        self.assertEqual(
+            watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA,
+            "tokens.watch_window_summary.v1",
+        )
+        cases: List[Any] = [
+            None,
+            [],
+            (),
+            "not-a-list",
+            {"tokens": 100},
+            42,
+            [None, {}, "bad", 123, {"has_snapshot": False, "tokens": 500}],
+            [
+                {"tokens": True, "cost_usd": False},
+                {"tokens": -10, "cost_usd": -1.0},
+                {"tokens": float("nan"), "cost_usd": float("inf")},
+                {"tokens": 10**400, "cost_usd": 10**5000},
+            ],
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                summary = watch_cli.summarize_watch_window(raw)
+                self.assertEqual(summary["schema"], watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+                self.assertEqual(summary["status"], "no_data")
+                self.assertEqual(summary["samples_count"], 0)
+                self.assertEqual(summary["duration_seconds"], 0.0)
+                self.assertEqual(summary["delta_tokens"], 0)
+                self.assertIsNone(summary["delta_cost_usd"])
+                self.assertIsNone(summary["peak_burn_tokens_per_hr"])
+                self.assertIsNone(summary["avg_burn_tokens_per_hr"])
+                self.assertIsNone(summary["peak_burn_usd_per_hr"])
+                self.assertEqual(summary["spike_count"], 0)
+                self.assertEqual(summary["series_tokens"], [])
+                self.assertFalse(summary["has_unpriced"])
+                self.assertIsNone(summary["final_runway"])
+                self.assertIsNone(summary["final_trend"])
+                dumped = json.dumps(summary, allow_nan=False)
+                self.assertNotIn("-0.0", dumped)
+
+    def test_real_and_simplified_snapshots_sorted_with_exact_decimal_cost(self) -> None:
+        import copy
+
+        # Out-of-order real /api/line snapshots with floating-point sensitive cost values.
+        snaps = [
+            _make_snapshot(
+                day="2026-12-29",
+                timezone="UTC",
+                generated_at="2026-12-29T02:00:00+00:00",
+                tokens=40_000,
+                cost_usd=0.3,
+                unpriced_share=0.0,
+            ),
+            _make_snapshot(
+                day="2026-12-29",
+                timezone="UTC",
+                generated_at="2026-12-29T00:00:00+00:00",
+                tokens=10_000,
+                cost_usd=0.1,
+                unpriced_share=0.0,
+            ),
+            _make_snapshot(
+                day="2026-12-29",
+                timezone="UTC",
+                generated_at="2026-12-29T01:00:00+00:00",
+                tokens=20_000,
+                cost_usd=0.2,
+                unpriced_share=0.0,
+            ),
+            {"has_snapshot": False, "error": "transient"},
+            None,
+        ]
+        snaps_copy = copy.deepcopy(snaps)
+        summary = watch_cli.summarize_watch_window(snaps, budget_usd=1.0)
+        self.assertEqual(snaps, snaps_copy)
+
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["samples_count"], 3)
+        self.assertEqual(summary["duration_seconds"], 7200.0)
+        self.assertEqual(summary["start_tokens"], 10_000)
+        self.assertEqual(summary["end_tokens"], 40_000)
+        self.assertEqual(summary["delta_tokens"], 30_000)
+        self.assertEqual(summary["start_cost_usd"], 0.1)
+        self.assertEqual(summary["end_cost_usd"], 0.3)
+        self.assertEqual(summary["delta_cost_usd"], 0.2)
+        self.assertEqual(summary["avg_burn_tokens_per_hr"], 15_000.0)
+        self.assertEqual(summary["peak_burn_tokens_per_hr"], 20_000.0)
+        self.assertEqual(summary["peak_burn_usd_per_hr"], 0.1)
+        self.assertEqual(summary["spike_count"], 0)
+        self.assertEqual(summary["series_tokens"], [10_000, 20_000, 40_000])
+        self.assertFalse(summary["has_unpriced"])
+        self.assertIsInstance(summary["final_runway"], dict)
+        self.assertEqual(summary["final_runway"]["basis"], "daily_budget")
+        self.assertIsInstance(summary["final_trend"], dict)
+        self.assertEqual(summary["final_trend"]["source"], "poll")
+        dumped = json.dumps(summary, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+
+        # Simplified nested today / totals + sources fallback snapshots.
+        nested = [
+            {
+                "captured_at": 1_700_000_000,
+                "today": {"tokens": 500, "cost_usd": 0.05},
+            },
+            {
+                "ts": 1_700_003_600,
+                "totals": {"tokens": 1_500, "cost_usd": 0.15, "unpriced_tokens": 20},
+            },
+            {
+                "timestamp": "2023-11-15T00:13:20Z",
+                "sources": {
+                    "claude": {"tokens": 1_200, "cost_usd": 0.12},
+                    "codex": {"tokens": 1_300, "cost_usd": 0.13},
+                },
+            },
+        ]
+        nested_sum = watch_cli.summarize_watch_window(nested, budget_usd=2.0)
+        self.assertEqual(nested_sum["status"], "ok")
+        self.assertEqual(nested_sum["samples_count"], 3)
+        self.assertEqual(nested_sum["delta_tokens"], 2_000)
+        self.assertEqual(nested_sum["delta_cost_usd"], 0.2)
+        self.assertTrue(nested_sum["has_unpriced"])
+        self.assertIsInstance(nested_sum["final_runway"], dict)
+        json.dumps(nested_sum, allow_nan=False)
+
+    def test_midnight_reset_non_monotonic_and_unpriced_missing_cost(self) -> None:
+        # Counter resets across midnight: 10k -> 15k (+5k) -> 2k (reset) -> 6k (+4k) = +9k.
+        snaps = [
+            {"ts": 1000, "tokens": 10_000, "cost_usd": 1.0},
+            {"ts": 2000, "tokens": 15_000, "cost_usd": 1.5},
+            {"ts": 3000, "tokens": 2_000, "cost_usd": 0.2},
+            {"ts": 4000, "tokens": 6_000, "cost_usd": 0.6},
+        ]
+        s = watch_cli.summarize_watch_window(snaps)
+        self.assertEqual(s["delta_tokens"], 9_000)
+        self.assertEqual(s["delta_cost_usd"], 0.9)
+        self.assertFalse(s["has_unpriced"])
+
+        # Missing pricing sets has_unpriced=True and delta_cost_usd=None.
+        unpriced = [
+            {"ts": 100, "tokens": 1_000},
+            {"ts": 400, "tokens": 2_000},
+        ]
+        su = watch_cli.summarize_watch_window(unpriced)
+        self.assertTrue(su["has_unpriced"])
+        self.assertIsNone(su["delta_cost_usd"])
+        self.assertIsNone(su["peak_burn_usd_per_hr"])
+
+        # Huge unpriced_tokens int does not overflow.
+        huge_unpriced = [{"ts": 100, "tokens": 1_000, "cost_usd": 0.1, "unpriced_tokens": 10**400}]
+        sh = watch_cli.summarize_watch_window(huge_unpriced)
+        self.assertTrue(sh["has_unpriced"])
+        self.assertEqual(sh["duration_seconds"], 0.0)
+        self.assertIsNone(sh["avg_burn_tokens_per_hr"])
+        self.assertIsNone(sh["peak_burn_tokens_per_hr"])
+
+    def test_spike_detection_tiny_dt_capping_series_limit_and_bad_budget(self) -> None:
+        # Exactly 2.5x median of 3 positive steps -> NOT a spike (strictly > 2.5x).
+        exact = [
+            {"ts": 0, "tokens": 0},
+            {"ts": 3600, "tokens": 100},
+            {"ts": 7200, "tokens": 200},
+            {"ts": 10800, "tokens": 450},
+        ]
+        self.assertEqual(watch_cli.summarize_watch_window(exact)["spike_count"], 0)
+
+        # Strictly > 2.5x median -> spike counted (two spikes over median 100).
+        spiky = [
+            {"ts": 0, "tokens": 0},
+            {"ts": 3600, "tokens": 100},
+            {"ts": 7200, "tokens": 200},
+            {"ts": 10800, "tokens": 300},
+            {"ts": 14400, "tokens": 600},
+            {"ts": 18000, "tokens": 1100},
+        ]
+        sp = watch_cli.summarize_watch_window(spiky)
+        self.assertEqual(sp["spike_count"], 2)
+        self.assertEqual(sp["peak_burn_tokens_per_hr"], 500.0)
+
+        # Fewer than 3 positive steps -> 0 spikes.
+        few = [
+            {"ts": 0, "tokens": 0},
+            {"ts": 3600, "tokens": 100},
+            {"ts": 7200, "tokens": 1000},
+        ]
+        self.assertEqual(watch_cli.summarize_watch_window(few)["spike_count"], 0)
+
+        # Tiny positive dt_sec caps rate instead of emitting Inf/NaN.
+        tiny_dt = [
+            {"ts": 1.0, "tokens": 0, "cost_usd": 0.0},
+            {"ts": 1.0 + 1e-12, "tokens": 1_000_000, "cost_usd": 100.0},
+        ]
+        st = watch_cli.summarize_watch_window(tiny_dt)
+        self.assertLessEqual(st["peak_burn_tokens_per_hr"], 1e15)
+        self.assertLessEqual(st["peak_burn_usd_per_hr"], 1e12)
+        json.dumps(st, allow_nan=False)
+
+        # Series capped at 24 points.
+        long_snaps = [{"ts": i * 60, "tokens": i * 1000} for i in range(60)]
+        sl = watch_cli.summarize_watch_window(long_snaps)
+        self.assertEqual(len(sl["series_tokens"]), 24)
+        self.assertEqual(max(sl["series_tokens"]), 59_000)
+
+        # Invalid budget_usd values yield final_runway=None.
+        valid_snap = _make_snapshot(cost_usd=1.0, generated_at="2026-12-29T10:00:00+00:00")
+        for bad_budget in (None, True, False, 0, -5.0, float("nan"), float("inf"), "10", 10**400):
+            with self.subTest(bad_budget=bad_budget):
+                res = watch_cli.summarize_watch_window([valid_snap], budget_usd=bad_budget)
+                self.assertIsNone(res["final_runway"])
+
+    def test_render_watch_summary_markdown_bilingual_and_immutability(self) -> None:
+        import copy
+
+        empty = watch_cli.summarize_watch_window([])
+        empty_en = watch_cli.render_watch_summary_markdown(empty, lang="en")
+        empty_zh = watch_cli.render_watch_summary_markdown(empty, lang="zh")
+        empty_en.encode("ascii")
+        empty_en.encode("cp1252")
+        self.assertNotIn("| Metric |", empty_en)
+        self.assertNotIn("| 指标 |", empty_zh)
+        self.assertIn("No valid", empty_en)
+        self.assertIn("暂无有效", empty_zh)
+
+        snaps = [
+            _make_snapshot(
+                day="2026-12-29",
+                generated_at="2026-12-29T01:00:00+00:00",
+                tokens=10_000,
+                cost_usd=0.5,
+                unpriced_share=0.0,
+            ),
+            _make_snapshot(
+                day="2026-12-29",
+                generated_at="2026-12-29T02:30:00+00:00",
+                tokens=40_000,
+                cost_usd=1.5,
+                unpriced_share=0.1,
+            ),
+        ]
+        summary = watch_cli.summarize_watch_window(snaps, budget_usd=5.0)
+        summary_copy = copy.deepcopy(summary)
+
+        md_en = watch_cli.render_watch_summary_markdown(summary, lang="en")
+        md_zh = watch_cli.render_watch_summary_markdown(summary, lang="zh")
+        self.assertEqual(summary, summary_copy)
+
+        md_en.encode("ascii")
+        md_en.encode("cp1252")
+        for forbidden in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(forbidden, md_en)
+        self.assertIn("Sparkline: `", md_en)
+        spark_en = md_en.split("Sparkline: `", 1)[1].split("`", 1)[0]
+        self.assertTrue(spark_en)
+        self.assertTrue(set(spark_en).issubset(set("._-=+*#")))
+        self.assertIn("excludes unpriced", md_en)
+
+        self.assertIn("走势缩略图：`", md_zh)
+        spark_zh = md_zh.split("走势缩略图：`", 1)[1].split("`", 1)[0]
+        self.assertTrue(spark_zh)
+        self.assertTrue(set(spark_zh).issubset(set(watch_cli.SPARKLINE_UNICODE)))
+        self.assertIn("未定价", md_zh)
+
+        # Missing fields use "-" in EN and "—" in ZH.
+        sparse = {
+            "status": "ok",
+            "samples_count": 1,
+            "duration_seconds": 0.0,
+            "delta_tokens": None,
+            "delta_cost_usd": None,
+            "avg_burn_tokens_per_hr": None,
+            "peak_burn_tokens_per_hr": None,
+            "peak_burn_usd_per_hr": None,
+            "spike_count": 0,
+            "series_tokens": [],
+            "has_unpriced": False,
+            "final_runway": None,
+            "final_trend": None,
+        }
+        s_en = watch_cli.render_watch_summary_markdown(sparse, lang="en")
+        s_zh = watch_cli.render_watch_summary_markdown(sparse, lang="zh")
+        s_en.encode("ascii")
+        self.assertIn("| Token delta | - |", s_en)
+        self.assertIn("| Token 增量 | \u2014 |", s_zh)
+
+    def test_red_team_sanitizer_paths_ansi_bidi_malformed_and_redos(self) -> None:
+        import time
+
+        # Terminated & unterminated 7/8-bit ANSI, charset EOF, bidi/Cf, line breaks, markdown escapes.
+        dirty = (
+            "ok \x1b[31mRED\x1b[0m \x1b]0;t\x07 \x1bP1$r\x1b\\ "
+            "\x1b(B \x9d0;o\x9c \x90d\x9c \x98s\x9c \x9ep\x9c \x9fa\x9c "
+            "\u202eX\u202c\u200b\ufeff a\nb\rc\u2028d\u2029e "
+            "pipe|col `tick` \\sl \x1b[31"
+        )
+        cleaned = watch_cli._sanitize_summary_markdown_text(dirty)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x9b", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+        self.assertNotIn("\u200b", cleaned)
+        self.assertNotIn("\ufeff", cleaned)
+        self.assertNotIn("\n", cleaned)
+        self.assertNotIn("\u2028", cleaned)
+        self.assertNotIn("\u2029", cleaned)
+        self.assertIn("\\|", cleaned)
+        self.assertIn("\\`", cleaned)
+        self.assertIn("\\\\", cleaned)
+
+        for eof_seq in ("\x1b[", "\x9b31", "\x1b(", "\x9d0;eof", "\x9feoi"):
+            self.assertEqual(watch_cli._sanitize_summary_markdown_text("x" + eof_seq), "x")
+
+        # Path redaction covering WIN/POSIX/file:///UNC/~user/ and no-trailing-slash multi-word paths.
+        path_cases = [
+            (r"hit C:\Program Files (x86) done", ("Program", "x86"), ("done",)),
+            (r"at C:\Program Files (x86)\My.App v2\sub dir\my file.json openai/gpt-5", ("Program", "My.App", "my file.json"), ("openai/gpt-5",)),
+            ("/Users/alice smith/My.App v2/Node.js Projects", ("alice", "My.App", "Node.js", "Projects"), ()),
+            ("/Users/alice/foo bar baz.txt", ("alice", "foo bar baz.txt"), ()),
+            ("/home/bob/Node.js Projects zhipu/glm-5.4", ("bob", "Node.js", "Projects"), ("zhipu/glm-5.4",)),
+            ("file:///Users/alice/secret dir/foo bar baz.txt", ("alice", "secret dir", "foo bar baz.txt"), ()),
+            (r"\\server\share\Program Files (x86)\data.db", ("server", "share", "Program", "data.db"), ()),
+            ("~alice/Node.js Projects/app", ("alice", "Node.js", "Projects"), ()),
+            ("(see /Users/bob/private.log)", ("bob", "private.log"), ("(see [redacted])",)),
+            ("keep https://example.com/a/b openai/gpt-5 zhipu/glm-5.4 2026/12/29 and/or", (), ("https://example.com/a/b", "openai/gpt-5", "zhipu/glm-5.4", "2026/12/29", "and/or")),
+        ]
+        for raw, leaked_tokens, kept_tokens in path_cases:
+            with self.subTest(raw=raw):
+                out = watch_cli._sanitize_summary_markdown_text(raw)
+                for bad in leaked_tokens:
+                    self.assertNotIn(bad, out, out)
+                for good in kept_tokens:
+                    self.assertIn(good, out, out)
+
+        # Malformed summary rendering degrades safely without crashing or emitting NaN/Inf/-0.0.
+        malformed_summary = {
+            "status": "ok",
+            "samples_count": 2,
+            "duration_seconds": 10**5000,
+            "delta_tokens": 10**400,
+            "delta_cost_usd": float("nan"),
+            "avg_burn_tokens_per_hr": float("inf"),
+            "peak_burn_tokens_per_hr": -0.0,
+            "peak_burn_usd_per_hr": True,
+            "spike_count": "bad",
+            "series_tokens": [10**5000, float("nan"), float("inf"), True, -5, 10, 50],
+            "has_unpriced": True,
+            "final_runway": {"status": "healthy", "runway_seconds": 10**5000},
+            "final_trend": {"direction": "up\x1b[31m|col|/Users/alice/a.txt", "delta_pct": float("nan")},
+        }
+        md_en = watch_cli.render_watch_summary_markdown(malformed_summary, lang="en")
+        md_en.encode("ascii")
+        self.assertIsNone(_NAN_INF_RE.search(md_en))
+        self.assertNotIn("\x1b", md_en)
+        self.assertNotIn("alice", md_en)
+        self.assertNotIn("-0.0", md_en)
+        for line in md_en.splitlines():
+            if line.startswith("|"):
+                unescaped_pipes = len(re.findall(r"(?<!\\)\|", line))
+                self.assertEqual(unescaped_pipes, 3, line)
+
+        # 50KB ReDoS budget (< 0.5s each).
+        redos_inputs = [
+            "\x1b[" + "3;" * 25000,
+            "\x1b]" + "a" * 50000,
+            "\x1bP" + "a" * 50000,
+            "/" + "a/" * 25000,
+            "/Users/" + "a " * 25000,
+            "C:\\" + "a " * 25000,
+            "file:///" + "a/" * 25000,
+            "(" * 25000 + "/Users/alice/a.txt",
+        ]
+        for payload in redos_inputs:
+            t0 = time.monotonic()
+            watch_cli._sanitize_summary_markdown_text(payload)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5, f"ReDoS budget exceeded: {elapsed:.4f}s")
+
+    def test_watch_cli_cold_import_and_release_path_hygiene(self) -> None:
+        import pathlib
+        import subprocess
+
+        # Clean subprocess cold import must not pull heavy stdlib modules.
+        code = (
+            "import sys; "
+            "import tokens_cli.watch_cli; "
+            "bad = [m for m in ('subprocess', 'shutil', 'tempfile', 'calendar', 'sqlite3', 'hashlib') if m in sys.modules]; "
+            "assert not bad, f'Heavy top-level imports leaked: {bad}'"
+        )
+        env = dict(os.environ)
+        src_dir = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+        # Release hygiene: watch_cli.py must not contain sample user-home path literals.
+        watch_path = pathlib.Path(watch_cli.__file__).resolve()
+        source_text = watch_path.read_text(encoding="utf-8")
+        sample_home_re = re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)")
+        hits = sample_home_re.findall(source_text)
+        self.assertEqual(hits, [], f"Forbidden sample user-home path literals in watch_cli.py: {hits}")
+
+    def test_r169_nested_has_snapshot_connector_paths_url_boundary_and_zh_cn(self) -> None:
+        # P2-1: has_snapshot=True with nested today/totals still populates runway & trend
+        snaps = [
+            {
+                "has_snapshot": True,
+                "generated_at": "2026-12-29T10:00:00Z",
+                "timezone": "UTC",
+                "day": "2026-12-29",
+                "today": {"tokens": 1000, "cost_usd": 0.1},
+            },
+            {
+                "has_snapshot": True,
+                "generated_at": "2026-12-29T10:30:00Z",
+                "timezone": "UTC",
+                "day": "2026-12-29",
+                "today": {"tokens": 3000, "cost_usd": 0.3},
+            },
+        ]
+        summary = watch_cli.summarize_watch_window(snaps, budget_usd=10.0)
+        self.assertIsNotNone(summary["final_runway"])
+        self.assertIsNotNone(summary["final_trend"])
+        self.assertIn("监控会话摘要", watch_cli.render_watch_summary_markdown(summary, lang="zh-CN"))
+
+        # P1-1 + P2-2 + P2-3: connector filenames, lowercase Node.js projects, URL boundary
+        for raw in (
+            "/Users/alice/notes with spaces.md",
+            r"C:\Users\alice\notes with spaces.md",
+            "/Users/alice/docs/my notes with spaces.md",
+            r"\\server\share\notes with spaces.md",
+            "~/notes with spaces.md",
+            "file:///Users/alice/notes with spaces.md",
+            r"C:\Users\alice\Node.js projects",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("[redacted]", watch_cli._sanitize_summary_markdown_text(raw))
+        self.assertEqual(
+            "[redacted] https://example.com/ok report.txt",
+            watch_cli._sanitize_summary_markdown_text("/Users/alice/docs https://example.com/ok report.txt"),
+        )
+        self.assertIn(
+            "notes.md",
+            watch_cli._sanitize_summary_markdown_text("see /Users/alice/a.txt and notes.md"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
