@@ -1737,7 +1737,7 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0):
 
     Tracks balanced parentheses inside path segments so real directory names
     like ``Program Files (x86)`` and ``My (Work)`` are consumed completely
-    while an unmatched closing ``)`` (e.g. ``(/Users/alice/a.txt)``) still
+    while an unmatched closing ``)`` (e.g. ``(see path/to/a.txt)``) still
     terminates the path cleanly.
     """
     n = len(text)
@@ -1822,7 +1822,7 @@ def _redact_md_local_paths(text):
         end = match.end()
         group = match.lastgroup
         if group == "posixroot":
-            # Expand left over short non-delimiter prefixes (e.g. ``prefix/Users/`` or ``dir:/TMP/``).
+            # Expand left over short non-delimiter prefixes (e.g. ``prefix/root/`` or ``dir:/TMP/``).
             left = start
             while left > cursor and text[left - 1] in _MD_LEFT_PREFIX_CHARS:
                 left -= 1
