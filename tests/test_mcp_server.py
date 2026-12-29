@@ -2182,6 +2182,24 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertIn("Budget Status", responses[15]["result"]["messages"][0]["content"]["text"])
         self.assertIn("项目花费分布", responses[16]["result"]["messages"][0]["content"]["text"])
 
+    def test_tool_source_filter_descriptions_include_ccr(self) -> None:
+        tools = mcp_server._tool_definitions()
+        expected = {
+            "tokens_usage_summary",
+            "tokens_daily_usage",
+            "tokens_budget_status",
+            "tokens_period_diff",
+            "tokens_compare_models",
+            "tokens_project_breakdown",
+        }
+        matched = set()
+        for tool in tools:
+            if tool["name"] in expected:
+                desc = tool["inputSchema"]["properties"]["source"]["description"]
+                self.assertIn("qwen, ccr", desc, f"{tool['name']} missing ccr in source description")
+                matched.add(tool["name"])
+        self.assertEqual(expected, matched)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1886,5 +1886,21 @@ def print_report(report, coverage=None, attribution=None, lang="en"):
         print_attribution_coverage(attribution, lang=lang)
 
 
+def collect_source_paths():
+    """Read-only, privacy-safe inspection of the 8 local source paths."""
+    return config.inspect_source_paths()
+
+
+def print_source_paths(report, lang="en"):
+    """Render privacy-safe source path diagnostics as Markdown/terminal text."""
+    text = config.render_source_paths_markdown(report, lang=lang)
+    try:
+        print(text, end="")
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, end="")
+
+
 def _status(ok):
     return "writable" if ok else "not writable"

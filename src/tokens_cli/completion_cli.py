@@ -126,6 +126,8 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--open": ("Open generated HTML in the default browser", False, None),
     "--output": ("Output directory or file path", True, "file"),
     "--models": ("Show Claude model attribution in doctor", False, None),
+    "--paths": ("Show privacy-safe source path diagnostics in doctor", False, None),
+    "--cache-roi": ("Show prompt-cache ROI scorecard in audit", False, None),
     "--json": ("Print machine-readable JSON", False, None),
     "--limit": ("Maximum number of items to show", True, None),
     "--kind": ("Export dataset kind", True, "kind"),
@@ -236,8 +238,8 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--interval", "--port", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "doctor": (
-        "--since", "--until", "--source", "--models", "--json", "--output",
-        "--timezone", "--lang", "--no-cache", "--help",
+        "--since", "--until", "--source", "--models", "--paths", "--markdown",
+        "--json", "--output", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "quota": ("--source", "--json", "--timezone", "--lang", "--no-cache", "--help"),
     "outcomes": ("--since", "--until", "--source", "--json", "--timezone", "--lang", "--no-cache", "--help"),
@@ -275,7 +277,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--anonymize", "--output", "--lang", "--timezone", "--no-cache", "--help",
     ),
     "completion": ("--lang", "--help"),
-    "audit": ("--period", "--lang", "--json", "--source", "--timezone", "--anonymize", "--demo", "--help"),
+    "audit": (
+        "--period", "--lang", "--cache-roi", "--markdown", "--json",
+        "--source", "--timezone", "--anonymize", "--demo", "--no-cache", "--help",
+    ),
     "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--help"),
     "compare": (
         "--period", "--models", "--source", "--format", "--sort", "--top", "--demo",

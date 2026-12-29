@@ -85,6 +85,10 @@ _CLI_TEXT = {
         "expected_port": "an integer between {low} and 65535",
         "since_after_until": "--since must not be after --until ({since} > {until})",
         "req_models": "--models requires doctor mode",
+        "req_paths": "--paths requires doctor mode",
+        "req_markdown": "--markdown requires doctor --paths mode",
+        "conflict_paths_models": "--paths and --models cannot be used together",
+        "conflict_json_markdown": "--json and --markdown cannot be used together",
         "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
         "req_format": "--format requires line or export mode",
         "req_limit": "--limit requires top mode",
@@ -123,6 +127,10 @@ _CLI_TEXT = {
         "expected_port": "{low} 到 65535 之间的整数",
         "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
         "req_models": "--models 只能用于 doctor 模式",
+        "req_paths": "--paths 只能用于 doctor 模式",
+        "req_markdown": "--markdown 只能用于 doctor --paths 模式",
+        "conflict_paths_models": "--paths 和 --models 不能同时使用",
+        "conflict_json_markdown": "--json 和 --markdown 不能同时使用",
         "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
         "req_format": "--format 只能用于 line 或 export 模式",
         "req_limit": "--limit 只能用于 top 模式",
@@ -461,6 +469,8 @@ _HELP_TEXT = {
         "lang": "terminal and static HTML language (en or zh; default: system locale)",
         "no_cache": "ignore the file cache and re-read logs",
         "models": "with doctor, show how Claude request names map to models",
+        "paths": "with doctor, show privacy-safe source path diagnostics (read-only)",
+        "markdown": "with doctor --paths, print a GitHub-flavored Markdown diagnostic card",
         "json": "with doctor, quota, outcomes, line, or top, print machine-readable JSON",
         "limit": "with top, maximum number of sessions to show (default: 10)",
         "kind": "with export, dataset to export: daily, cost, or sessions (default: daily)",
@@ -497,7 +507,7 @@ _HELP_TEXT = {
         "ex_dashboard": "Examples:\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
         "ex_demo": "Examples:\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "Examples:\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
-        "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json",
+        "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
         "ex_quota": "Examples:\n  tokens quota\n  tokens quota --source codex --json",
         "ex_outcomes": "Examples:\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
@@ -528,6 +538,8 @@ _HELP_TEXT = {
         "lang": "终端与静态 HTML 报告语言（en 或 zh；默认：系统 locale）",
         "no_cache": "忽略文件缓存，重新读取日志",
         "models": "与 doctor 联用：展示 Claude 请求名到模型的归属",
+        "paths": "与 doctor 联用：只读展示隐私安全的数据源路径诊断",
+        "markdown": "与 doctor --paths 联用：输出 GitHub 风格 Markdown 诊断卡片",
         "json": "与 doctor、quota、outcomes、line 或 top 联用：输出机器可读 JSON",
         "limit": "与 top 联用：最多显示的会话数（默认 10）",
         "kind": "与 export 联用：导出数据集 daily、cost 或 sessions（默认 daily）",
@@ -564,7 +576,7 @@ _HELP_TEXT = {
         "ex_dashboard": "示例：\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
         "ex_demo": "示例：\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "示例：\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
-        "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json",
+        "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
         "ex_quota": "示例：\n  tokens quota\n  tokens quota --source codex --json",
         "ex_outcomes": "示例：\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
@@ -592,6 +604,8 @@ _OPTION_HELP = (
     ("--open", "open"),
     ("--output", "output"),
     ("--models", "models"),
+    ("--paths", "paths"),
+    ("--markdown", "markdown"),
     ("--json", "json"),
     ("--limit", "limit"),
     ("--kind", "kind"),
@@ -623,8 +637,8 @@ _COMMAND_OPTIONS = {
              "--output", "--timezone", "--lang", "--no-cache"},
     "serve": {"--since", "--until", "--source", "--anonymize", "--open",
               "--interval", "--port", "--timezone", "--lang", "--no-cache"},
-    "doctor": {"--since", "--until", "--source", "--models", "--json", "--output",
-               "--timezone", "--lang", "--no-cache"},
+    "doctor": {"--since", "--until", "--source", "--models", "--paths", "--markdown",
+               "--json", "--output", "--timezone", "--lang", "--no-cache"},
     "quota": {"--source", "--json", "--timezone", "--lang", "--no-cache"},
     "outcomes": {"--since", "--until", "--source", "--json",
                  "--timezone", "--lang", "--no-cache"},
@@ -680,6 +694,10 @@ def _add_options(parser, lang, allowed, command=None):
         parser.add_argument("--output", metavar="PATH", help=text("output"))
     if want("--models"):
         parser.add_argument("--models", action="store_true", help=text("models"))
+    if want("--paths"):
+        parser.add_argument("--paths", action="store_true", help=text("paths"))
+    if want("--markdown"):
+        parser.add_argument("--markdown", action="store_true", help=text("markdown"))
     if want("--json"):
         parser.add_argument("--json", action="store_true", help=text("json"))
     if want("--limit"):
@@ -1002,6 +1020,14 @@ def _configure(args, parser):
         _fail(parser, "req_anonymize")
     if args.models and args.range != "doctor":
         _fail(parser, "req_models")
+    if args.paths and args.range != "doctor":
+        _fail(parser, "req_paths")
+    if args.paths and args.models:
+        _fail(parser, "conflict_paths_models")
+    if args.markdown and not (args.range == "doctor" and args.paths):
+        _fail(parser, "req_markdown")
+    if args.json and args.markdown:
+        _fail(parser, "conflict_json_markdown")
     if args.format is not None and args.range not in ("line", "export"):
         _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
@@ -1259,6 +1285,13 @@ def main(argv=None):
         return projects_cli.run_cli(raw_argv)
     if args.range == "card" and args.demo:
         return card.run(args, [], args.lang)
+    if args.range == "doctor" and args.paths:
+        report = doctor.collect_source_paths()
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        else:
+            doctor.print_source_paths(report, lang=args.lang)
+        return 0
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)

@@ -4191,5 +4191,161 @@ class DigestPeriodCompareTests(unittest.TestCase):
             self.assertEqual([], json.loads(proc.stdout))
 
 
+class AuditCacheRoiCliTests(unittest.TestCase):
+    """First-class CLI tests for `tokens audit --cache-roi`."""
+
+    def test_demo_json_markdown_and_terminal_outputs(self) -> None:
+        with mock.patch(
+            "tokens_cli.readers.read_all",
+            side_effect=AssertionError("readers.read_all must not be called in --demo mode"),
+        ):
+            rc_j, out_j, err_j = _run_cli_capture(
+                ["audit", "--cache-roi", "--demo", "--period", "week", "--json"],
+            )
+            self.assertEqual(0, rc_j)
+            self.assertEqual("", err_j)
+            payload = json.loads(out_j)
+            self.assertEqual("tokens.cache_efficiency.v1", payload["schema"])
+            # Strict allow_nan=False roundtrip.
+            json.dumps(payload, allow_nan=False)
+            self.assertGreater(payload["total_records"], 0)
+            self.assertGreater(len(payload["by_tool"]), 1)
+            self.assertGreater(len(payload["by_model"]), 1)
+
+            rc_md_en, out_md_en, err_md_en = _run_cli_capture(
+                ["audit", "--cache-roi", "--demo", "--markdown", "--lang", "en"],
+            )
+            self.assertEqual(0, rc_md_en)
+            self.assertEqual("", err_md_en)
+            self.assertIn("### Prompt Cache ROI Scorecard", out_md_en)
+            out_md_en.encode("ascii", errors="strict")
+            out_md_en.encode("cp1252", errors="strict")
+
+            rc_md_zh, out_md_zh, err_md_zh = _run_cli_capture(
+                ["audit", "--cache-roi", "--demo", "--markdown", "--lang", "zh"],
+            )
+            self.assertEqual(0, rc_md_zh)
+            self.assertEqual("", err_md_zh)
+            self.assertIn("### 提示词缓存 ROI 评分卡", out_md_zh)
+
+            rc_t_en, out_t_en, err_t_en = _run_cli_capture(
+                ["audit", "--cache-roi", "--demo", "--lang", "en"],
+            )
+            self.assertEqual(0, rc_t_en)
+            self.assertEqual("", err_t_en)
+            self.assertIn("Prompt Cache ROI Scorecard", out_t_en)
+            self.assertIn("Demo - synthetic data", out_t_en)
+            out_t_en.encode("ascii", errors="strict")
+            out_t_en.encode("cp1252", errors="strict")
+
+            rc_t_zh, out_t_zh, err_t_zh = _run_cli_capture(
+                ["audit", "--cache-roi", "--demo", "--lang", "zh"],
+            )
+            self.assertEqual(0, rc_t_zh)
+            self.assertEqual("", err_t_zh)
+            self.assertIn("提示词缓存 ROI 评分卡", out_t_zh)
+            self.assertIn("演示", out_t_zh)
+
+    def test_source_filter_timezone_boundary_anonymize_and_unpriced(self) -> None:
+        boundary_rec = _make_record(
+            ts="2026-12-22T22:30:00Z",
+            day="2026-12-22",
+            source="claude",
+            model="claude-sonnet-5",
+            inp=100_000,
+            out=10_000,
+            cache_read=200_000,
+            cache_write=20_000,
+        )
+        unpriced_rec = _make_record(
+            ts="2026-12-23T10:00:00Z",
+            day="2026-12-23",
+            source="gemini",
+            model="secret-unpriced-omega-7",
+            inp=50_000,
+            out=5_000,
+            cache_read=10_000,
+            cwd="/Users/private-dev/hidden-repo",
+        )
+        batch = [boundary_rec, unpriced_rec]
+
+        rc_utc, out_utc, _ = _run_cli_capture(
+            ["audit", "--cache-roi", "--period", "day", "--timezone", "UTC", "--source", "claude", "--json"],
+            records_loader=lambda: list(batch),
+        )
+        self.assertEqual(0, rc_utc)
+        self.assertEqual(0, json.loads(out_utc)["total_records"])
+
+        rc_sh, out_sh, _ = _run_cli_capture(
+            ["audit", "--cache-roi", "--period", "day", "--timezone", "Asia/Shanghai", "--source", "claude", "--json"],
+            records_loader=lambda: list(batch),
+        )
+        self.assertEqual(0, rc_sh)
+        self.assertEqual(1, json.loads(out_sh)["total_records"])
+
+        # Unpriced model honesty + no host path leak.
+        rc_u, out_u, _ = _run_cli_capture(
+            ["audit", "--cache-roi", "--period", "week", "--source", "gemini", "--json"],
+            records_loader=lambda: list(batch),
+        )
+        self.assertEqual(0, rc_u)
+        u_payload = json.loads(out_u)
+        self.assertFalse(u_payload["complete"])
+        self.assertEqual(1, u_payload["unpriced_records"])
+        self.assertIsNone(u_payload["overall"]["net_savings_usd"])
+        self.assertNotIn("hidden-repo", out_u)
+        self.assertNotIn("private-dev", out_u)
+
+        # Anonymize hides model/tool names.
+        rc_a, out_a, _ = _run_cli_capture(
+            ["audit", "--cache-roi", "--period", "week", "--anonymize", "--json"],
+            records_loader=lambda: list(batch),
+        )
+        self.assertEqual(0, rc_a)
+        self.assertNotIn("secret-unpriced-omega-7", out_a)
+        self.assertNotIn("claude-sonnet-5", out_a)
+        self.assertNotIn("gemini", out_a)
+        self.assertNotIn("claude", out_a)
+
+        # --no-cache accepted on --cache-roi.
+        with mock.patch("tokens_cli.readers.read_all", return_value=[]) as mock_read:
+            rc_nc, out_nc, _ = _run_cli_capture(
+                ["audit", "--cache-roi", "--no-cache", "--json"],
+                records_loader=None,
+            )
+            self.assertEqual(0, rc_nc)
+            self.assertEqual("tokens.cache_efficiency.v1", json.loads(out_nc)["schema"])
+            mock_read.assert_called_once()
+            self.assertIs(False, mock_read.call_args.kwargs.get("use_cache"))
+
+    def test_conflict_flags_and_cp1252_stream_safety(self) -> None:
+        cases = (
+            (["audit", "--cache-roi", "--json", "--markdown"], "--json and --markdown"),
+            (["audit", "--cache-roi", "--json", "--markdown", "--lang", "zh"], "不能同时使用"),
+            (["audit", "--markdown"], "--markdown requires --cache-roi"),
+            (["audit", "--markdown", "--lang", "zh"], "--cache-roi"),
+        )
+        for argv, needle in cases:
+            with self.subTest(argv=argv):
+                rc, out, err = _run_cli_capture(argv, records_loader=lambda: [])
+                self.assertEqual(2, rc)
+                self.assertEqual("", out)
+                self.assertEqual(1, len(err.splitlines()), f"expected single line: {err!r}")
+                self.assertIn(needle, err)
+
+        raw_out = io.BytesIO()
+        raw_err = io.BytesIO()
+        out_cp = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        err_cp = io.TextIOWrapper(raw_err, encoding="cp1252", errors="strict")
+        with contextlib.redirect_stdout(out_cp), contextlib.redirect_stderr(err_cp):
+            rc_t = audit_cli.run_cli(["audit", "--cache-roi", "--demo", "--lang", "zh"], today=ANCHOR_TODAY)
+            rc_m = audit_cli.run_cli(["audit", "--cache-roi", "--demo", "--markdown", "--lang", "zh"], today=ANCHOR_TODAY)
+        out_cp.flush()
+        err_cp.flush()
+        self.assertEqual(0, rc_t)
+        self.assertEqual(0, rc_m)
+        self.assertTrue(raw_out.getvalue().decode("cp1252").strip())
+
+
 if __name__ == "__main__":
     unittest.main()
