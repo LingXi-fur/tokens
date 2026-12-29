@@ -2689,6 +2689,8 @@ class DashboardGlassA11yPrintTests(unittest.TestCase):
         # Print/PDF export: ink-saving white surface, hidden chrome, preserved charts
         self.assertIn("@media print{", block)
         self.assertIn("color-scheme:light", block)
+        for token in ("--bg-surface-alt:#F2F2F7", "--bg-elevated:#FFF", "--track:#E5E5EA", ".bento-share-modal"):
+            self.assertIn(token, block)
         self.assertIn(".topbar-controls", block)
         self.assertIn(".bento-glass-dock", block)
         self.assertIn(".tk-cmdk-modal", block)
