@@ -1441,7 +1441,7 @@ def compare_efficiency_periods(
 
 _MD_ANSI_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
+    r"\[[0-?]*[ -/]*[@-~]?"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
     r"|[()*+][ -~]"
@@ -1917,13 +1917,21 @@ _SAVINGS_KNOWN_FAMILIES = (
     ("mixtral-", "mistral"),
 )
 _MD_C1_ESC_RE = re.compile(
-    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"\x9b[0-?]*[ -/]*[@-~]?"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
 )
+_MD_CF_RE = re.compile(
+    r"[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]+"
+)
+_MD_CTRL_SEP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _MD_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
-_MD_PATH_DIR_WORD = rf"(?!{_MD_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_MD_PATH_SEG}+"
-_MD_PATH_DIR = rf"(?:{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_DIR_WORD}){{0,4}}|{_MD_PATH_SEG}+)"
+_MD_PATH_SEG_NOPAREN = r"[^\s\\/`\"'<>|,;\])(\n]"
+_MD_PATH_PAREN_GRP = r"\([^\s\\/`\"'<>|,;\])(\n]{0,32}\)"
+_MD_PATH_NO_EXT = r"(?<!\.[a-zA-Z]{2})(?<!\.[a-zA-Z]{3})(?<!\.[a-zA-Z]{4})(?<!\.[a-zA-Z]{5})"
+_MD_PATH_DIR_WORD = rf"(?:{_MD_PATH_SEG_NOPAREN}|{_MD_PATH_PAREN_GRP})+"
+_MD_PATH_DIR = rf"{_MD_PATH_DIR_WORD}(?:{_MD_PATH_NO_EXT}[ ]{_MD_PATH_DIR_WORD}){{0,4}}"
 _MD_PATH_TAIL = rf"{_MD_PATH_SEG}+(?:[ ]{_MD_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
 _MD_PATH_FILE_RE = re.compile(
     rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL})?)?"
@@ -1939,7 +1947,7 @@ _MD_PATH_TILDE_RE = re.compile(
     rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_ROOT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9._:-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    r"(?i)(?<![A-Za-z0-9._:/-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
     rf"(?:{_MD_PATH_DIR}/)*{_MD_PATH_TAIL}"
 )
 _MD_PATH_WIN_ROOT_BS_RE = re.compile(
@@ -1947,15 +1955,15 @@ _MD_PATH_WIN_ROOT_BS_RE = re.compile(
     rf"(?:{_MD_PATH_DIR}\\)*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_MULTI_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:-])/(?:{_MD_PATH_SEG}+/)+{_MD_PATH_TAIL}"
+    rf"(?<![A-Za-z0-9._:/-])/(?:{_MD_PATH_DIR}/)+{_MD_PATH_TAIL}"
 )
 
 
 def _strip_ansi_bidi_ctrl(text: str) -> str:
     cleaned = _MD_ANSI_RE.sub("", text)
     cleaned = _MD_C1_ESC_RE.sub("", cleaned)
-    cleaned = _MD_BIDI_RE.sub("", cleaned)
-    cleaned = _CTRL_RE.sub(" ", cleaned)
+    cleaned = _MD_CF_RE.sub("", cleaned)
+    cleaned = _MD_CTRL_SEP_RE.sub(" ", cleaned)
     return _WS_RE.sub(" ", cleaned).strip()
 
 
@@ -2538,3 +2546,540 @@ def render_savings_radar_markdown(report: Dict[str, Any], lang: str = "en") -> s
     lines.append("")
     lines.append("> 基于参考价格估算，非实际账单。" if is_zh else "> Estimated from reference pricing, not actual billing.")
     return "\n".join(lines)
+
+
+_CACHE_SCHEMA = "tokens.cache_efficiency.v1"
+_CACHE_BUCKETS = ("input", "output", "cache_read", "cache_write", "reasoning")
+_CACHE_GRADE_EN = {
+    "excellent": "EXCELLENT",
+    "good": "GOOD",
+    "fair": "FAIR",
+    "low": "LOW",
+    "negative_roi": "NEGATIVE ROI",
+    "no_data": "NO DATA",
+}
+_CACHE_GRADE_ZH = {
+    "excellent": "优秀",
+    "good": "良好",
+    "fair": "一般",
+    "low": "偏低",
+    "negative_roi": "写入反亏",
+    "no_data": "暂无数据",
+}
+_CACHE_SEVENTY = Decimal(70)
+_CACHE_FORTY = Decimal(40)
+_CACHE_FIFTEEN = Decimal(15)
+
+
+def _safe_finite_float(val: Any) -> Optional[float]:
+    """Convert int/float/Decimal to a finite signed float, rejecting bool/NaN/Inf/overflow."""
+    if isinstance(val, bool):
+        return None
+    if not isinstance(val, (int, float, Decimal)):
+        return None
+    if isinstance(val, Decimal) and not val.is_finite():
+        return None
+    try:
+        fval = float(val)
+    except (InvalidOperation, OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return _norm_zero(fval)
+
+
+def _dec_to_opt_float(val: Optional[Decimal], ndigits: int = 6) -> Optional[float]:
+    if val is None or not val.is_finite():
+        return None
+    rounded = _safe_round_float(val, ndigits)
+    if rounded is None:
+        return None
+    return _norm_zero(rounded)
+
+
+def _alpha_label(index: int) -> str:
+    """Map 0 -> 'A', 25 -> 'Z', 26 -> 'AA' for deterministic anonymization."""
+    n = index + 1
+    chars: List[str] = []
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _new_cache_stats() -> Dict[str, Any]:
+    return {
+        "cacheable_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "priced_records": 0,
+        "unpriced_records": 0,
+        "unpriced_tokens": 0,
+        "gross_read_savings_dec": _ZERO,
+        "write_premium_dec": _ZERO,
+        "net_savings_dec": _ZERO,
+        "uncached_baseline_dec": _ZERO,
+    }
+
+
+def _parse_cache_record_tokens(record: Dict[str, Any]) -> Optional[List[int]]:
+    """Strictly parse 5 non-negative non-bool integer token buckets from a record."""
+    total_val: Optional[int] = None
+    if "total" in record and record["total"] is not None:
+        raw_total = record["total"]
+        if type(raw_total) is not int or raw_total < 0:
+            return None
+        total_val = raw_total
+
+    saw_top_bucket = False
+    top_parts: List[int] = []
+    for key in _CACHE_BUCKETS:
+        if key not in record or record[key] is None:
+            top_parts.append(0)
+            continue
+        raw_b = record[key]
+        if type(raw_b) is not int or raw_b < 0:
+            return None
+        saw_top_bucket = True
+        top_parts.append(raw_b)
+
+    if "billing" in record and record["billing"] is not None:
+        billing = record["billing"]
+        if not isinstance(billing, dict):
+            return None
+        version = billing.get("v")
+        if type(version) is not int or version != 1:
+            return None
+        uncertain = billing.get("uncertain", True)
+        if not isinstance(uncertain, bool) or uncertain:
+            return None
+        raw_parts = billing.get("parts")
+        if not isinstance(raw_parts, (list, tuple)) or len(raw_parts) != 5:
+            return None
+        parts: List[int] = []
+        for p in raw_parts:
+            if type(p) is not int or p < 0:
+                return None
+            parts.append(p)
+        if total_val is not None and sum(parts) != total_val:
+            return None
+        return parts
+
+    if not saw_top_bucket:
+        return None
+    if total_val is not None and sum(top_parts) != total_val:
+        return None
+    return top_parts
+
+
+def _cache_group_label(raw: Any, *, fallback: str = "unknown") -> str:
+    if not isinstance(raw, str):
+        return fallback
+    cleaned = _redact_embedded_paths(_strip_ansi_bidi_ctrl(raw))
+    return cleaned if cleaned else fallback
+
+
+def _cache_grade(
+    cacheable_tokens: int,
+    cache_write_tokens: int,
+    cache_hit_pct_dec: Optional[Decimal],
+    net_savings_dec: Optional[Decimal],
+) -> str:
+    if cacheable_tokens <= 0 and cache_write_tokens <= 0:
+        return "no_data"
+    if net_savings_dec is not None and net_savings_dec < _ZERO:
+        return "negative_roi"
+    if cache_hit_pct_dec is not None and cache_hit_pct_dec >= _CACHE_SEVENTY:
+        return "excellent"
+    if cache_hit_pct_dec is not None and cache_hit_pct_dec >= _CACHE_FORTY:
+        return "good"
+    if cache_hit_pct_dec is not None and cache_hit_pct_dec >= _CACHE_FIFTEEN:
+        return "fair"
+    return "low"
+
+
+def _finalize_cache_bucket(
+    stats: Dict[str, Any],
+    *,
+    name_key: Optional[str] = None,
+    name_value: Optional[str] = None,
+) -> Dict[str, Any]:
+    cacheable = int(stats["cacheable_tokens"])
+    cache_read = int(stats["cache_read_tokens"])
+    cache_write = int(stats["cache_write_tokens"])
+
+    hit_pct_dec: Optional[Decimal] = None
+    if cacheable > 0:
+        hit_pct_dec = (Decimal(cache_read) / Decimal(cacheable)) * _HUNDRED
+
+    amort_dec: Optional[Decimal] = None
+    if cache_write > 0:
+        amort_dec = Decimal(cache_read) / Decimal(cache_write)
+
+    has_priced = int(stats["priced_records"]) > 0
+    gross_dec: Optional[Decimal] = stats["gross_read_savings_dec"] if has_priced else None
+    premium_dec: Optional[Decimal] = stats["write_premium_dec"] if has_priced else None
+    net_dec: Optional[Decimal] = stats["net_savings_dec"] if has_priced else None
+    baseline_dec: Decimal = stats["uncached_baseline_dec"]
+    roi_pct_dec: Optional[Decimal] = None
+    if has_priced and net_dec is not None and baseline_dec > _ZERO:
+        roi_pct_dec = (net_dec / baseline_dec) * _HUNDRED
+
+    grade = _cache_grade(cacheable, cache_write, hit_pct_dec, net_dec)
+
+    payload: Dict[str, Any] = {}
+    if name_key is not None:
+        payload[name_key] = name_value
+    payload.update(
+        {
+            "cacheable_tokens": cacheable,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "cache_hit_pct": _dec_to_opt_float(hit_pct_dec, 4),
+            "write_amortization_ratio": _dec_to_opt_float(amort_dec, 4),
+            "gross_read_savings_usd": _dec_to_opt_float(gross_dec, 6),
+            "write_premium_usd": _dec_to_opt_float(premium_dec, 6),
+            "net_savings_usd": _dec_to_opt_float(net_dec, 6),
+            "net_roi_pct": _dec_to_opt_float(roi_pct_dec, 4),
+            "grade": grade,
+        }
+    )
+    return payload
+
+
+def _accumulate_cache_stats(
+    stats: Dict[str, Any],
+    inp: int,
+    cache_read: int,
+    cache_write: int,
+    total_tokens: int,
+    priced: bool,
+    gross_dec: Decimal,
+    premium_dec: Decimal,
+    net_dec: Decimal,
+    baseline_dec: Decimal,
+) -> None:
+    stats["cacheable_tokens"] += inp + cache_read
+    stats["cache_read_tokens"] += cache_read
+    stats["cache_write_tokens"] += cache_write
+    if priced:
+        stats["priced_records"] += 1
+        stats["gross_read_savings_dec"] += gross_dec
+        stats["write_premium_dec"] += premium_dec
+        stats["net_savings_dec"] += net_dec
+        stats["uncached_baseline_dec"] += baseline_dec
+    else:
+        stats["unpriced_records"] += 1
+        stats["unpriced_tokens"] += total_tokens
+
+
+def analyze_cache_efficiency(
+    records: Sequence[Dict[str, Any]],
+    rates_table: Optional[Dict[str, Any]] = None,
+    *,
+    anonymize: bool = False,
+) -> Dict[str, Any]:
+    """Compute an offline exact-Decimal prompt-cache ROI and write-amortization scorecard."""
+    anon = bool(anonymize)
+    rates_dict: Optional[Dict[str, Any]] = rates_table if isinstance(rates_table, dict) else None
+
+    overall_stats = _new_cache_stats()
+    tool_buckets: Dict[str, Dict[str, Any]] = {}
+    model_buckets: Dict[str, Dict[str, Any]] = {}
+    total_records = 0
+
+    if _is_record_sequence(records):
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            parts = _parse_cache_record_tokens(record)
+            if parts is None:
+                continue
+            inp, out, cache_read, cache_write, reasoning = parts
+            total_tokens = inp + out + cache_read + cache_write + reasoning
+            total_records += 1
+
+            raw_source = record.get("source")
+            tool_key = raw_source.strip() if isinstance(raw_source, str) and raw_source.strip() else "unknown"
+            raw_model = record.get("model")
+            model_key = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else "unknown"
+
+            priced = False
+            gross_dec = _ZERO
+            premium_dec = _ZERO
+            net_dec = _ZERO
+            baseline_dec = _ZERO
+
+            if rates_dict is not None and isinstance(raw_model, str) and raw_model.strip():
+                checked = _validate_rate_entry(rates_dict.get(raw_model))
+                if checked is None and model_key != raw_model:
+                    checked = _validate_rate_entry(rates_dict.get(model_key))
+                if checked is not None:
+                    in_rate, _out_rate, cr_rate, cw_rate, _reas_rate = checked
+                    missing_required = (
+                        (cache_read > 0 and (in_rate is None or cr_rate is None))
+                        or (cache_write > 0 and (in_rate is None or cw_rate is None))
+                        or (inp > 0 and in_rate is None)
+                    )
+                    if not missing_required:
+                        in_r = _ZERO if in_rate is None else in_rate
+                        if cache_read > 0 and cr_rate is not None:
+                            gross_dec = (in_r - cr_rate) * Decimal(cache_read) / _MILLION
+                        if cache_write > 0 and cw_rate is not None:
+                            premium_dec = (cw_rate - in_r) * Decimal(cache_write) / _MILLION
+                        net_dec = gross_dec - premium_dec
+                        baseline_dec = Decimal(inp + cache_read + cache_write) * in_r / _MILLION
+                        if (
+                            gross_dec.is_finite()
+                            and premium_dec.is_finite()
+                            and net_dec.is_finite()
+                            and baseline_dec.is_finite()
+                        ):
+                            priced = True
+
+            _accumulate_cache_stats(
+                overall_stats, inp, cache_read, cache_write, total_tokens,
+                priced, gross_dec, premium_dec, net_dec, baseline_dec,
+            )
+            t_stats = tool_buckets.setdefault(tool_key, _new_cache_stats())
+            _accumulate_cache_stats(
+                t_stats, inp, cache_read, cache_write, total_tokens,
+                priced, gross_dec, premium_dec, net_dec, baseline_dec,
+            )
+            m_stats = model_buckets.setdefault(model_key, _new_cache_stats())
+            _accumulate_cache_stats(
+                m_stats, inp, cache_read, cache_write, total_tokens,
+                priced, gross_dec, premium_dec, net_dec, baseline_dec,
+            )
+
+    def _build_rows(
+        buckets: Dict[str, Dict[str, Any]],
+        *,
+        name_key: str,
+        anon_prefix: str,
+    ) -> List[Dict[str, Any]]:
+        if anon:
+            ordered = sorted(
+                buckets.items(),
+                key=lambda kv: (-kv[1]["cache_read_tokens"], kv[0]),
+            )
+            return [
+                _finalize_cache_bucket(
+                    stats,
+                    name_key=name_key,
+                    name_value=f"{anon_prefix} {_alpha_label(idx)}",
+                )
+                for idx, (_raw, stats) in enumerate(ordered)
+            ]
+        display_entries = [
+            (_cache_group_label(raw), raw, stats) for raw, stats in buckets.items()
+        ]
+        display_entries.sort(key=lambda item: (-item[2]["cache_read_tokens"], item[0], item[1]))
+        return [
+            _finalize_cache_bucket(stats, name_key=name_key, name_value=label)
+            for label, _raw, stats in display_entries
+        ]
+
+    priced_records = int(overall_stats["priced_records"])
+    unpriced_records = int(overall_stats["unpriced_records"])
+    unpriced_tokens = int(overall_stats["unpriced_tokens"])
+    complete = rates_dict is not None and priced_records > 0 and unpriced_records == 0
+
+    return {
+        "schema": _CACHE_SCHEMA,
+        "anonymized": anon,
+        "complete": complete,
+        "total_records": total_records,
+        "priced_records": priced_records,
+        "unpriced_records": unpriced_records,
+        "unpriced_tokens": unpriced_tokens,
+        "overall": _finalize_cache_bucket(overall_stats),
+        "by_tool": _build_rows(tool_buckets, name_key="tool", anon_prefix="Tool"),
+        "by_model": _build_rows(model_buckets, name_key="model", anon_prefix="Model"),
+    }
+
+
+def _md_cache_cell(value: Any, *, fallback: str = "-") -> str:
+    if value is None:
+        return fallback
+    cleaned = _redact_embedded_paths(_strip_ansi_bidi_ctrl(str(value)))
+    cleaned = cleaned.replace("`", "")
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return fallback
+    return cleaned.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _md_cache_usd(value: Any, *, fallback: str) -> str:
+    fval = _safe_finite_float(value)
+    if fval is None:
+        return fallback
+    if fval == 0.0:
+        return "$0.00"
+    sign = "-" if fval < 0.0 else ""
+    mag = abs(fval)
+    if mag < 0.0001:
+        return f"{sign}${mag:,.6f}"
+    if mag < 0.01:
+        return f"{sign}${mag:,.4f}"
+    return f"{sign}${mag:,.2f}"
+
+
+def _md_cache_pct(value: Any, *, fallback: str) -> str:
+    fval = _safe_finite_float(value)
+    if fval is None:
+        return fallback
+    return f"{fval:.1f}%"
+
+
+def _md_cache_ratio(value: Any, *, fallback: str) -> str:
+    fval = _safe_finite_float(value)
+    if fval is None or fval < 0.0:
+        return fallback
+    return f"{fval:.2f}x"
+
+
+def _md_cache_grade(value: Any, *, is_zh: bool, fallback: str) -> str:
+    if value is None:
+        return fallback
+    code = _strip_ansi_bidi_ctrl(str(value)).lower()
+    mapping = _CACHE_GRADE_ZH if is_zh else _CACHE_GRADE_EN
+    if code in mapping:
+        return mapping[code]
+    return _md_cache_cell(value, fallback=fallback)
+
+
+def _normalize_max_rows(max_rows: Any) -> int:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0:
+        return 10
+    return min(max_rows, 100)
+
+
+def _clean_cache_en(text: str) -> str:
+    return text.encode("cp1252", errors="replace").decode("cp1252")
+
+
+def render_cache_efficiency_markdown(
+    report: Dict[str, Any],
+    *,
+    lang: str = "en",
+    max_rows: int = 10,
+) -> str:
+    """Render an ``analyze_cache_efficiency`` report as a bilingual Markdown scorecard."""
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    dash = "—" if is_zh else "-"
+    limit = _normalize_max_rows(max_rows)
+    title_base = "### 提示词缓存 ROI 评分卡" if is_zh else "### Prompt Cache ROI Scorecard"
+    no_data_label = _CACHE_GRADE_ZH["no_data"] if is_zh else _CACHE_GRADE_EN["no_data"]
+
+    if not isinstance(report, dict):
+        body = "暂无可用于评分的缓存使用数据。" if is_zh else "No cache usage data available to score."
+        return f"{title_base} [{no_data_label}]\n\n{body}"
+
+    overall = _sub(report, "overall")
+    raw_tools = report.get("by_tool")
+    raw_models = report.get("by_model")
+    tool_rows = [r for r in raw_tools if isinstance(r, dict)] if isinstance(raw_tools, list) else []
+    model_rows = [r for r in raw_models if isinstance(r, dict)] if isinstance(raw_models, list) else []
+
+    total_records = _count(report.get("total_records"))
+    cacheable = _count(overall.get("cacheable_tokens"))
+    cache_write = _count(overall.get("cache_write_tokens"))
+    grade_label = _md_cache_grade(overall.get("grade"), is_zh=is_zh, fallback=no_data_label)
+
+    is_empty = (not overall and not tool_rows and not model_rows) or (
+        total_records == 0
+        and cacheable == 0
+        and cache_write == 0
+        and not tool_rows
+        and not model_rows
+    )
+    if is_empty:
+        body = "暂无可用于评分的缓存使用数据。" if is_zh else "No cache usage data available to score."
+        return f"{title_base} [{no_data_label}]\n\n{body}"
+
+    lines = [f"{title_base} [{grade_label}]", ""]
+
+    hit_txt = _md_cache_pct(overall.get("cache_hit_pct"), fallback=dash)
+    ratio_txt = _md_cache_ratio(overall.get("write_amortization_ratio"), fallback=dash)
+    net_fval = _safe_finite_float(overall.get("net_savings_usd"))
+    if net_fval is None:
+        net_txt = "未定价" if is_zh else "unpriced"
+    else:
+        net_txt = _md_cache_usd(net_fval, fallback=dash)
+    roi_fval = _safe_finite_float(overall.get("net_roi_pct"))
+
+    if is_zh:
+        summary_parts = [
+            f"**命中率：** {hit_txt}",
+            f"**写回读比：** {ratio_txt}",
+            f"**净省金额：** {net_txt}",
+        ]
+        if roi_fval is not None:
+            summary_parts.append(f"**净 ROI：** {roi_fval:.1f}%")
+        lines.append(" · ".join(summary_parts))
+    else:
+        summary_parts = [
+            f"**Hit rate:** {hit_txt}",
+            f"**Write ratio:** {ratio_txt}",
+            f"**Net saved:** {net_txt}",
+        ]
+        if roi_fval is not None:
+            summary_parts.append(f"**Net ROI:** {roi_fval:.1f}%")
+        lines.append(" | ".join(summary_parts))
+
+    unpriced_records = _count(report.get("unpriced_records"))
+    unpriced_tokens = _count(report.get("unpriced_tokens"))
+    complete = bool(report.get("complete"))
+    if not complete or unpriced_records > 0 or unpriced_tokens > 0 or net_fval is None:
+        if unpriced_records > 0 or unpriced_tokens > 0:
+            desc_parts = []
+            if unpriced_records > 0:
+                desc_parts.append(f"{unpriced_records:,} 条记录" if is_zh else f"{unpriced_records:,} record(s)")
+            if unpriced_tokens > 0:
+                desc_parts.append(f"{unpriced_tokens:,} 个 token" if is_zh else f"{unpriced_tokens:,} token(s)")
+            joined = "、".join(desc_parts) if is_zh else ", ".join(desc_parts)
+            if is_zh:
+                lines.append(f"> 定价提示：存在未完整定价的缓存用量（{joined}），金额指标仅反映已定价子集或暂不可用。")
+            else:
+                lines.append(f"> Incomplete pricing: {joined} missing required cache rates; USD metrics exclude unpriced usage.")
+        else:
+            if is_zh:
+                lines.append("> 定价提示：未提供完整费率表，金额指标暂不可用。")
+            else:
+                lines.append("> Incomplete pricing: rate table missing or incomplete; USD metrics unavailable.")
+
+    def _append_table(heading: str, rows: List[Dict[str, Any]], key_order: Tuple[str, ...]) -> None:
+        if not rows:
+            return
+        lines.append("")
+        lines.append(heading)
+        lines.append("")
+        if is_zh:
+            lines.append("| 名称 | 命中率 | 写回读比 | 净省金额 | 评级 |")
+        else:
+            lines.append("| Name | Hit Rate | Write Ratio | Net Saved | Grade |")
+        lines.append("| :--- | ---: | ---: | ---: | :---: |")
+        for row in rows[:limit]:
+            raw_name = None
+            for k in key_order:
+                if row.get(k) is not None and row.get(k) != "":
+                    raw_name = row.get(k)
+                    break
+            name_cell = _md_cache_cell(raw_name, fallback=dash)
+            hit_cell = _md_cache_cell(_md_cache_pct(row.get("cache_hit_pct"), fallback=dash), fallback=dash)
+            ratio_cell = _md_cache_cell(_md_cache_ratio(row.get("write_amortization_ratio"), fallback=dash), fallback=dash)
+            row_net = _safe_finite_float(row.get("net_savings_usd"))
+            net_cell = (
+                ("未定价" if is_zh else "unpriced")
+                if row_net is None
+                else _md_cache_cell(_md_cache_usd(row_net, fallback=dash), fallback=dash)
+            )
+            grade_cell = _md_cache_cell(_md_cache_grade(row.get("grade"), is_zh=is_zh, fallback=dash), fallback=dash)
+            lines.append(f"| {name_cell} | {hit_cell} | {ratio_cell} | {net_cell} | {grade_cell} |")
+
+    _append_table("#### 按工具" if is_zh else "#### By Tool", tool_rows, ("tool", "name"))
+    _append_table("#### 按模型" if is_zh else "#### By Model", model_rows, ("model", "name"))
+
+    output = "\n".join(lines)
+    return output if is_zh else _clean_cache_en(output)
