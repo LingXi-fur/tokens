@@ -359,6 +359,16 @@ class CompletionGenerationTests(unittest.TestCase):
                 f'__fish_seen_subcommand_from pricing; and __fish_seen_subcommand_from coverage" -l {flag}',
                 fish,
             )
+        # P3-1: fish excludes non-coverage pricing flags (`--limit`, `--strategy`) under `pricing coverage`.
+        for excluded_flag in ("limit", "strategy"):
+            self.assertIn(
+                f'__fish_seen_subcommand_from pricing; and not __fish_seen_subcommand_from coverage" -l {excluded_flag}',
+                fish,
+            )
+            self.assertNotIn(
+                f'__fish_seen_subcommand_from pricing" -l {excluded_flag}',
+                fish,
+            )
 
     def test_zsh_syntax(self) -> None:
         zsh_bin = shutil.which("zsh")

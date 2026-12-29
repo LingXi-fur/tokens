@@ -1440,7 +1440,7 @@ def _make_coverage_days_type(lang):
 
     def _parse_days(raw):
         text = str(raw).strip()
-        if not text or not re.fullmatch(r"[0-9]+", text, re.ASCII):
+        if not text or len(text) > 12 or not re.fullmatch(r"[0-9]+", text, re.ASCII):
             raise argparse.ArgumentTypeError(
                 _text(lang, "cov_err_days", value=_scrub_cli_token(raw))
             )

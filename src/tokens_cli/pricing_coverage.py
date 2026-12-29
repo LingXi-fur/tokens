@@ -127,10 +127,14 @@ _COVERAGE_TEXT: dict[str, dict[str, str]] = {
         "rec_update_catalog": "Fetch public pricing catalogs: {command}",
         "rec_search_catalog": "Search catalog for {model}: {command}",
         "rec_set_override": "Set custom override for {model}: {command}",
+        "rec_set_override_missing": "Fill missing {parts} rate for {model} (preserving known rates): {command}",
+        "rec_set_dashboard_price": "Missing {parts} rate for {model} (no CLI flag for thoughts): open Dashboard \"Set prices\" via {command}",
         "rec_inspect_uncertain": "Inspect unverifiable billing for {model}: {command}",
         "md_rec_update_catalog": "Fetch public pricing catalogs: {command}",
         "md_rec_search_catalog": "Search catalog for {model}: {command}",
         "md_rec_set_override": "Set custom override for {model}: {command}",
+        "md_rec_set_override_missing": "Fill missing {parts} rate for {model} (preserving known rates): {command}",
+        "md_rec_set_dashboard_price": "Missing {parts} rate for {model} (no CLI flag for thoughts): open Dashboard \"Set prices\" via {command}",
         "md_rec_inspect_uncertain": "Inspect unverifiable billing for {model}: {command}",
         "sep": "; ",
     },
@@ -192,10 +196,14 @@ _COVERAGE_TEXT: dict[str, dict[str, str]] = {
         "rec_update_catalog": "拉取公开价目表缓存：{command}",
         "rec_search_catalog": "搜索 {model} 参考价：{command}",
         "rec_set_override": "为 {model} 设置自定义单价：{command}",
+        "rec_set_override_missing": "为 {model} 补齐缺失的 {parts} 单价（保留已有分项费率）：{command}",
+        "rec_set_dashboard_price": "{model} 缺少 {parts} 分项单价（CLI 暂不支持 thoughts 参数）：可运行 {command} 在 Dashboard「设置单价」中配置",
         "rec_inspect_uncertain": "排查 {model} 的口径未确认记录：{command}",
         "md_rec_update_catalog": "拉取公开价目表缓存：{command}",
         "md_rec_search_catalog": "搜索 {model} 参考价：{command}",
         "md_rec_set_override": "为 {model} 设置自定义单价：{command}",
+        "md_rec_set_override_missing": "为 {model} 补齐缺失的 {parts} 单价（保留已有分项费率）：{command}",
+        "md_rec_set_dashboard_price": "{model} 缺少 {parts} 分项单价（CLI 暂不支持 thoughts 参数）：可运行 {command} 在 Dashboard「设置单价」中配置",
         "md_rec_inspect_uncertain": "排查 {model} 的口径未确认记录：{command}",
         "sep": "；",
     },
@@ -325,8 +333,8 @@ def _classify_record(
     catalog_exact: dict[str, tuple[list[Decimal | None], dict[str, Any]]],
     override_rates: dict[str, list[Decimal | None]],
     override_entries: dict[str, dict[str, Any]],
-) -> tuple[str, str, bool, str, str | None, list[str]]:
-    """Classify one record into ``(model_key, tier, is_free, detail, reason, missing_parts)``.
+) -> tuple[str, str, bool, str, str | None, list[str], list[Decimal | None] | None]:
+    """Classify one record into ``(model_key, tier, is_free, detail, reason, missing_parts, rates)``.
 
     Strict precedence matches ``cost_core.js`` and ``outcomes.py``:
       1. ``override`` (``pricing-overrides-v1.json``)
@@ -338,10 +346,10 @@ def _classify_record(
     """
     raw_model = record.get("model")
     if not isinstance(raw_model, str) or not raw_model.strip():
-        return "unknown", "unpriced", False, "", REASON_NO_MODEL, []
+        return "unknown", "unpriced", False, "", REASON_NO_MODEL, [], None
 
     if record.get("uncertain") is True or record.get("hidden") is True:
-        return raw_model, "unpriced", False, "", REASON_UNCERTAIN, []
+        return raw_model, "unpriced", False, "", REASON_UNCERTAIN, [], None
 
     source = record.get("source") or ""
     tier: str | None = None
@@ -404,13 +412,13 @@ def _classify_record(
             detail = "estimate:gemini-4-neon"
 
     if rates is None or tier is None:
-        return raw_model, "unpriced", False, "", REASON_UNKNOWN_MODEL, []
+        return raw_model, "unpriced", False, "", REASON_UNKNOWN_MODEL, [], None
 
     parts, billing_uncertain = readers.billing_view(record)
     if billing_uncertain:
-        return raw_model, "unpriced", False, "", REASON_UNCERTAIN, []
+        return raw_model, "unpriced", False, "", REASON_UNCERTAIN, [], rates
     if len(parts) != len(rates):
-        return raw_model, "unpriced", False, "", REASON_UNKNOWN_MODEL, []
+        return raw_model, "unpriced", False, "", REASON_UNKNOWN_MODEL, [], None
 
     missing_parts = [
         comp
@@ -418,9 +426,9 @@ def _classify_record(
         if rate is None and part
     ]
     if missing_parts:
-        return raw_model, "unpriced", False, "", REASON_MISSING_RATE, missing_parts
+        return raw_model, "unpriced", False, "", REASON_MISSING_RATE, missing_parts, rates
 
-    return raw_model, tier, is_free, detail, None, []
+    return raw_model, tier, is_free, detail, None, [], rates
 
 
 def _sanitize_shell_model(raw_model: str) -> str:
@@ -437,21 +445,80 @@ def _format_cli_model_arg(safe_model: str) -> str:
     return quoted
 
 
+def _format_override_set_command(
+    safe_model: str,
+    *,
+    input_val: str = "<IN>",
+    output_val: str = "<OUT>",
+    extra_flags: list[str] | None = None,
+) -> str:
+    """Build a valid ``tokens pricing override set`` command.
+
+    When *safe_model* starts with ``-``, options must precede ``-- <model>`` so
+    ``argparse`` still parses ``--input`` / ``--output`` instead of treating
+    them as positional arguments.
+    """
+    quoted = shlex.quote(safe_model)
+    flag_parts = [f"--input {input_val}", f"--output {output_val}"]
+    if extra_flags:
+        flag_parts.extend(extra_flags)
+    flags_str = " ".join(flag_parts)
+    if safe_model.startswith("-"):
+        return f"tokens pricing override set {flags_str} -- {quoted}"
+    return f"tokens pricing override set {quoted} {flags_str}"
+
+
+def _fmt_known_rate(rates: list[Decimal | None] | None, index: int, placeholder: str) -> str:
+    if rates is None or index >= len(rates) or rates[index] is None:
+        return placeholder
+    formatted = pricing_overrides.format_rate_str(rates[index])
+    return formatted if formatted else placeholder
+
+
+def _coverage_ratio(
+    priced_tokens: int,
+    total_tokens: int,
+    priced_calls: int,
+    total_calls: int,
+) -> float:
+    if total_tokens > 0:
+        return priced_tokens / total_tokens
+    if total_calls > 0:
+        return priced_calls / total_calls
+    return 1.0
+
+
 def _build_recommendations(
     unpriced_rows: list[dict[str, Any]],
     *,
     catalog_cached: bool,
     demo_mode: bool,
+    builtin_rates: dict[str, list[Decimal | None]],
+    override_rates: dict[str, list[Decimal | None]],
+    missing_rates_by_model: dict[str, list[Decimal | None]],
 ) -> list[dict[str, Any]]:
     if not unpriced_rows:
         return []
 
     recs: list[dict[str, Any]] = []
-    has_rate_gap = any(
-        REASON_UNKNOWN_MODEL in row["reasons"] or REASON_MISSING_RATE in row["reasons"]
+    # Only suggest `tokens pricing update` when a cached public catalog can
+    # actually help (never when all unpriced rows are built-in/override/zen_free
+    # models merely missing a component rate, since those take precedence over
+    # public catalogs).
+    needs_catalog_update = any(
+        REASON_UNKNOWN_MODEL in row["reasons"]
+        or (
+            REASON_MISSING_RATE in row["reasons"]
+            and row["model"] not in builtin_rates
+            and row["model"] not in override_rates
+            and not (
+                row["source"] == "opencode"
+                and row["model"] == "deepseek-v4.1-flash-free"
+            )
+        )
         for row in unpriced_rows
     )
-    if has_rate_gap and not catalog_cached and not demo_mode:
+    if needs_catalog_update and not catalog_cached and not demo_mode:
         recs.append({
             "kind": "update_catalog",
             "model": None,
@@ -473,6 +540,7 @@ def _build_recommendations(
         if slot is None:
             slot = by_model[safe_model] = {
                 "model": safe_model,
+                "raw_model": raw_model,
                 "tokens": 0,
                 "reasons": set(),
                 "missing_parts": set(),
@@ -484,6 +552,7 @@ def _build_recommendations(
     ranked = sorted(by_model.values(), key=lambda item: (-item["tokens"], item["model"]))
     for item in ranked[:MAX_RECOMMENDATION_MODELS]:
         safe_model = item["model"]
+        raw_model = item["raw_model"]
         arg = _format_cli_model_arg(safe_model)
         reasons = item["reasons"]
         missing_ordered = [
@@ -502,22 +571,45 @@ def _build_recommendations(
                 "model": safe_model,
                 "reason": REASON_UNKNOWN_MODEL,
                 "missing_parts": [],
-                "command": f"tokens pricing override set {arg} --input <IN> --output <OUT>",
+                "command": _format_override_set_command(safe_model),
             })
         elif REASON_MISSING_RATE in reasons:
-            extra_flags: list[str] = []
-            if "cache_read" in missing_ordered:
-                extra_flags.append("--cache-read <CR>")
-            if "cache_write" in missing_ordered:
-                extra_flags.append("--cache-write <CW>")
-            suffix = (" " + " ".join(extra_flags)) if extra_flags else ""
-            recs.append({
-                "kind": "set_override",
-                "model": safe_model,
-                "reason": REASON_MISSING_RATE,
-                "missing_parts": missing_ordered,
-                "command": f"tokens pricing override set {arg} --input <IN> --output <OUT>{suffix}",
-            })
+            # `tokens pricing override set` does not expose a `--thoughts` flag;
+            # point users to Dashboard "Set prices" instead of recommending a
+            # command that cannot price thoughts and would wipe cache rates.
+            if "thoughts" in missing_ordered:
+                recs.append({
+                    "kind": "set_dashboard_price",
+                    "model": safe_model,
+                    "reason": REASON_MISSING_RATE,
+                    "missing_parts": missing_ordered,
+                    "command": "tokens dashboard",
+                })
+            else:
+                known = missing_rates_by_model.get(raw_model)
+                inp_val = "<IN>" if "input" in missing_ordered else _fmt_known_rate(known, 0, "<IN>")
+                out_val = "<OUT>" if "output" in missing_ordered else _fmt_known_rate(known, 1, "<OUT>")
+                extra_flags: list[str] = []
+                if "cache_read" in missing_ordered:
+                    extra_flags.append("--cache-read <CR>")
+                elif known is not None and known[2] is not None:
+                    extra_flags.append(f"--cache-read {_fmt_known_rate(known, 2, '<CR>')}")
+                if "cache_write" in missing_ordered:
+                    extra_flags.append("--cache-write <CW>")
+                elif known is not None and known[3] is not None:
+                    extra_flags.append(f"--cache-write {_fmt_known_rate(known, 3, '<CW>')}")
+                recs.append({
+                    "kind": "set_override",
+                    "model": safe_model,
+                    "reason": REASON_MISSING_RATE,
+                    "missing_parts": missing_ordered,
+                    "command": _format_override_set_command(
+                        safe_model,
+                        input_val=inp_val,
+                        output_val=out_val,
+                        extra_flags=extra_flags,
+                    ),
+                })
         elif REASON_UNCERTAIN in reasons:
             recs.append({
                 "kind": "inspect_uncertain",
@@ -614,6 +706,7 @@ def collect_coverage(
     source_buckets: dict[str, dict[str, Any]] = {}
     model_tier_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
     distinct_models: set[tuple[str, str]] = set()
+    missing_rates_by_model: dict[str, list[Decimal | None]] = {}
 
     for record in records or ():
         if not isinstance(record, dict):
@@ -632,7 +725,7 @@ def collect_coverage(
         if isinstance(total, bool) or not isinstance(total, int) or total < 0:
             continue
 
-        model_key, tier, is_free, detail, reason, missing_parts = _classify_record(
+        model_key, tier, is_free, detail, reason, missing_parts, candidate_rates = _classify_record(
             record,
             builtin_rates=builtin_rates,
             builtin_aliases=builtin_aliases,
@@ -641,6 +734,8 @@ def collect_coverage(
             override_rates=override_rates,
             override_entries=override_entries,
         )
+        if reason == REASON_MISSING_RATE and candidate_rates is not None and model_key not in missing_rates_by_model:
+            missing_rates_by_model[model_key] = candidate_rates
         priced = tier != "unpriced"
         distinct_models.add((source, model_key))
 
@@ -714,7 +809,7 @@ def collect_coverage(
     unpriced_calls = tier_buckets["unpriced"]["calls"]
     priced_tokens = total_tokens - unpriced_tokens
     priced_calls = total_calls - unpriced_calls
-    priced_ratio = (priced_tokens / total_tokens) if total_tokens > 0 else 1.0
+    priced_ratio = _coverage_ratio(priced_tokens, total_tokens, priced_calls, total_calls)
 
     # Finalize model rows
     all_models: list[dict[str, Any]] = []
@@ -774,8 +869,12 @@ def collect_coverage(
 
     source_rows: list[dict[str, Any]] = []
     for s_bucket in source_buckets.values():
-        s_tokens = s_bucket["tokens"]
-        s_bucket["priced_ratio"] = (s_bucket["priced_tokens"] / s_tokens) if s_tokens > 0 else 1.0
+        s_bucket["priced_ratio"] = _coverage_ratio(
+            s_bucket["priced_tokens"],
+            s_bucket["tokens"],
+            s_bucket["priced_calls"],
+            s_bucket["calls"],
+        )
         source_rows.append(s_bucket)
     source_rows.sort(key=lambda row: (-row["tokens"], -row["calls"], row["source"]))
 
@@ -783,6 +882,9 @@ def collect_coverage(
         unpriced_models,
         catalog_cached=catalog_cached,
         demo_mode=demo,
+        builtin_rates=builtin_rates,
+        override_rates=override_rates,
+        missing_rates_by_model=missing_rates_by_model,
     )
 
     return {
@@ -871,16 +973,71 @@ def _format_row_detail(row: dict[str, Any], lang: str) -> str:
     return _t(lang, "sep").join(parts_rendered)
 
 
+def _md_code_cell_bounded(
+    value: Any,
+    lang: str,
+    *,
+    max_len: int = pricing_overrides.MAX_MODEL_LEN,
+    fallback: str = "-",
+) -> str:
+    """Sanitize, bound to *max_len*, and format as a GFM inline-code table cell."""
+    if value is None:
+        return fallback
+    cleaned = pricing_overrides._rt_strip_and_redact(value, lang, redact_paths=True)
+    if not cleaned:
+        return fallback
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    cleaned = cleaned.replace("`", "'").replace("\\", "\\\\").replace("|", "\\|")
+    return f"`{cleaned}`"
+
+
+def _md_safe_text_cell(
+    value: Any,
+    lang: str,
+    *,
+    max_len: int = pricing_overrides.MAX_MODEL_LEN,
+    fallback: str = "-",
+) -> str:
+    """Sanitize, bound, and escape GFM table text (pipes, links, and raw HTML)."""
+    if value is None:
+        return fallback
+    cleaned = pricing_overrides._rt_strip_and_redact(value, lang, redact_paths=True)
+    if not cleaned:
+        return fallback
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    cleaned = cleaned.replace("`", "'")
+    cleaned = cleaned.replace("\\", "\\\\").replace("|", "\\|")
+    cleaned = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    cleaned = cleaned.replace("[", "\\[").replace("]", "\\]")
+    return cleaned
+
+
 def _rec_plain_line(rec: dict[str, Any], lang: str) -> str:
     kind = rec.get("kind") or ""
-    cmd = _clean_plain(rec.get("command") or "", lang, max_len=240, fallback="")
+    # Never hard-truncate shell-quoted commands: model IDs are already capped
+    # at MAX_MODEL_LEN prior to shlex.quote, so preserving the full command
+    # keeps every quote pair balanced and shlex.split-parseable.
+    cmd = pricing_overrides._rt_strip_and_redact(
+        rec.get("command") or "", lang, redact_paths=True
+    )
     model = _clean_plain(rec.get("model") or "", lang, max_len=160, fallback="-")
+    parts = ", ".join(str(p) for p in (rec.get("missing_parts") or ())) or "-"
     if kind == "update_catalog":
         return "  - " + _t(lang, "rec_update_catalog", command=cmd)
     if kind == "search_catalog":
         return "  - " + _t(lang, "rec_search_catalog", model=model, command=cmd)
     if kind == "set_override":
+        if rec.get("reason") == REASON_MISSING_RATE and rec.get("missing_parts"):
+            return "  - " + _t(
+                lang, "rec_set_override_missing", parts=parts, model=model, command=cmd
+            )
         return "  - " + _t(lang, "rec_set_override", model=model, command=cmd)
+    if kind == "set_dashboard_price":
+        return "  - " + _t(
+            lang, "rec_set_dashboard_price", parts=parts, model=model, command=cmd
+        )
     if kind == "inspect_uncertain":
         return "  - " + _t(lang, "rec_inspect_uncertain", model=model, command=cmd)
     return f"  - {cmd}"
@@ -892,13 +1049,22 @@ def _rec_md_line(rec: dict[str, Any], lang: str) -> str:
         rec.get("command") or "", lang, redact_paths=True
     ).replace("`", "'")
     cmd_md = f"`{cmd_clean}`" if cmd_clean else "`-`"
-    model_md = pricing_overrides._rt_md_code_cell(rec.get("model"), lang, fallback="-")
+    model_md = _md_code_cell_bounded(rec.get("model"), lang, fallback="-")
+    parts = ", ".join(str(p) for p in (rec.get("missing_parts") or ())) or "-"
     if kind == "update_catalog":
         return "- " + _t(lang, "md_rec_update_catalog", command=cmd_md)
     if kind == "search_catalog":
         return "- " + _t(lang, "md_rec_search_catalog", model=model_md, command=cmd_md)
     if kind == "set_override":
+        if rec.get("reason") == REASON_MISSING_RATE and rec.get("missing_parts"):
+            return "- " + _t(
+                lang, "md_rec_set_override_missing", parts=parts, model=model_md, command=cmd_md
+            )
         return "- " + _t(lang, "md_rec_set_override", model=model_md, command=cmd_md)
+    if kind == "set_dashboard_price":
+        return "- " + _t(
+            lang, "md_rec_set_dashboard_price", parts=parts, model=model_md, command=cmd_md
+        )
     if kind == "inspect_uncertain":
         return "- " + _t(lang, "md_rec_inspect_uncertain", model=model_md, command=cmd_md)
     return f"- {cmd_md}"
@@ -1180,7 +1346,7 @@ def render_markdown(report: dict[str, Any], lang: str = "en") -> str:
         )
         lines.append("| --- | ---: | ---: | ---: | ---: |")
         for src in report["sources"]:
-            src_cell = pricing_overrides._rt_md_code_cell(src["source"], lang, fallback="-")
+            src_cell = _md_code_cell_bounded(src["source"], lang, max_len=64, fallback="-")
             lines.append(
                 f"| {src_cell} | {_fmt_pct(src['priced_ratio'])} | "
                 f"{src['tokens']:,} | {src['unpriced_tokens']:,} | {src['calls']:,} |"
@@ -1203,11 +1369,11 @@ def render_markdown(report: dict[str, Any], lang: str = "en") -> str:
         )
         lines.append("| --- | --- | --- | ---: | ---: | --- |")
         for row in models:
-            src_cell = pricing_overrides._rt_md_code_cell(row["source"], lang, fallback="-")
-            model_cell = pricing_overrides._rt_md_code_cell(row["model"], lang, fallback="-")
+            src_cell = _md_code_cell_bounded(row["source"], lang, max_len=64, fallback="-")
+            model_cell = _md_code_cell_bounded(row["model"], lang, fallback="-")
             tier_key = f"tier_{row['tier']}"
             tier_cell = f"`{_t(lang, tier_key)}`"
-            detail_cell = pricing_overrides._rt_md_cell(
+            detail_cell = _md_safe_text_cell(
                 _format_row_detail(row, lang), lang, fallback="-"
             )
             lines.append(

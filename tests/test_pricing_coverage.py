@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import subprocess
 import sys
@@ -908,6 +909,223 @@ class PricingCoverageCliTests(unittest.TestCase):
             )
             self.assertEqual(res_pre_zh.returncode, 0, res_pre_zh.stderr)
             self.assertIn("定价覆盖审计（演示数据）", res_pre_zh.stdout)
+
+    def test_r186_p1_leading_dash_model_recommendations_parse_in_argparse(self) -> None:
+        # P1-1: leading-dash model names must place options BEFORE `-- <model>`
+        # so recommended commands parse cleanly via `pricing_catalog.build_parser()`.
+        pricing_overrides.set_override(
+            "-dash-missing-cr",
+            input_rate=1.25,
+            output_rate=5.0,
+            cache_dir=self.cache_dir,
+        )
+        records = [
+            _make_record(source="claude", model="-evil", inp=500, out=500),
+            _make_record(source="claude", model="--free", inp=400, out=400),
+            _make_record(source="claude", model="--input=0", inp=300, out=300),
+            _make_record(source="claude", model="-dash-missing-cr", inp=200, out=200, cache_read=100),
+        ]
+        report = pricing_coverage.collect_coverage(
+            records=records, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        parser = pricing_catalog.build_parser("en")
+        seen_override_models: set[str] = set()
+        seen_search_models: set[str] = set()
+        for rec in report["recommendations"]:
+            cmd = rec["command"]
+            if rec["kind"] == "set_override":
+                filled = (
+                    cmd.replace("<IN>", "1")
+                    .replace("<OUT>", "2")
+                    .replace("<CR>", "0.1")
+                    .replace("<CW>", "0.2")
+                )
+                tokens = shlex.split(filled)
+                self.assertEqual(tokens[:2], ["tokens", "pricing"])
+                parsed = parser.parse_args(tokens[2:])
+                self.assertEqual(parsed.action, "override")
+                self.assertEqual(parsed.override_action, "set")
+                self.assertEqual(parsed.model, rec["model"])
+                seen_override_models.add(parsed.model)
+                if rec["model"] == "-dash-missing-cr":
+                    self.assertEqual(parsed.input_rate, "1.25")
+                    self.assertEqual(parsed.output_rate, "5")
+                    self.assertEqual(parsed.cache_read, "0.1")
+            elif rec["kind"] == "search_catalog":
+                tokens = shlex.split(cmd)
+                self.assertEqual(tokens[:2], ["tokens", "pricing"])
+                parsed = parser.parse_args(tokens[2:])
+                self.assertEqual(parsed.action, "search")
+                self.assertEqual(parsed.query, rec["model"])
+                seen_search_models.add(parsed.query)
+        self.assertEqual(seen_override_models, {"-evil", "--free", "--input=0", "-dash-missing-cr"})
+        self.assertEqual(seen_search_models, {"-evil", "--free", "--input=0"})
+
+    def test_r186_p2_1_long_quoted_command_not_truncated_in_plain_or_markdown(self) -> None:
+        # P2-1: 150-char model with 50 single quotes expands >400 chars after shlex.quote;
+        # render_plain and render_markdown must keep balanced quotes so shlex.split succeeds.
+        quoted_model = "a'b" * 50
+        spaced_model = ("model name " * 14).strip() + " tail"
+        records = [
+            _make_record(source="claude", model=quoted_model, inp=500, out=500),
+            _make_record(source="claude", model=spaced_model, inp=400, out=400),
+        ]
+        report = pricing_coverage.collect_coverage(
+            records=records, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        parser = pricing_catalog.build_parser("en")
+
+        for lang in ("en", "zh"):
+            plain = pricing_coverage.render_plain(report, lang=lang)
+            md = pricing_coverage.render_markdown(report, lang=lang)
+            for rec in report["recommendations"]:
+                if rec["kind"] not in ("search_catalog", "set_override"):
+                    continue
+                cmd = rec["command"]
+                self.assertIn(cmd, plain, f"command truncated in plain ({lang})")
+                self.assertIn(f"`{cmd}`", md, f"command truncated in markdown ({lang})")
+                filled = (
+                    cmd.replace("<IN>", "1")
+                    .replace("<OUT>", "2")
+                    .replace("<CR>", "0.1")
+                    .replace("<CW>", "0.2")
+                )
+                parts = shlex.split(filled)
+                parsed = parser.parse_args(parts[2:])
+                if rec["kind"] == "set_override":
+                    self.assertEqual(parsed.model, rec["model"])
+                else:
+                    self.assertEqual(parsed.query, rec["model"])
+
+    def test_r186_p2_2_builtin_missing_rate_recommendations_no_update_or_broken_thoughts(self) -> None:
+        # P2-2a: Built-in model missing `thoughts` only -> no `tokens pricing update`,
+        # no broken `override set`, emit `set_dashboard_price` pointing to Dashboard.
+        thoughts_only = [
+            _make_record(source="claude", model="claude-opus-5.5", inp=100, out=100, thoughts=50),
+        ]
+        r_th = pricing_coverage.collect_coverage(
+            records=thoughts_only, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        kinds_th = [rec["kind"] for rec in r_th["recommendations"]]
+        self.assertNotIn("update_catalog", kinds_th)
+        self.assertNotIn("set_override", kinds_th)
+        self.assertEqual(kinds_th, ["set_dashboard_price"])
+        self.assertEqual(r_th["recommendations"][0]["missing_parts"], ["thoughts"])
+        self.assertEqual(r_th["recommendations"][0]["command"], "tokens dashboard")
+        plain_en = pricing_coverage.render_plain(r_th, lang="en")
+        plain_zh = pricing_coverage.render_plain(r_th, lang="zh")
+        md_en = pricing_coverage.render_markdown(r_th, lang="en")
+        md_zh = pricing_coverage.render_markdown(r_th, lang="zh")
+        self.assertIn("tokens dashboard", plain_en)
+        self.assertIn("thoughts", plain_en)
+        self.assertIn("tokens dashboard", plain_zh)
+        self.assertIn("设置单价", plain_zh)
+        self.assertTrue(md_en.isascii())
+        self.assertIn("`tokens dashboard`", md_en)
+        self.assertIn("`tokens dashboard`", md_zh)
+
+        # P2-2b: Built-in model missing `cache_write` only -> no `tokens pricing update`,
+        # and `override set` preserves already-published input/output/cache_read rates.
+        cw_only = [
+            _make_record(source="codex", model="gpt-5.3-codex", inp=200, out=100, cache_write=50),
+        ]
+        r_cw = pricing_coverage.collect_coverage(
+            records=cw_only, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        kinds_cw = [rec["kind"] for rec in r_cw["recommendations"]]
+        self.assertNotIn("update_catalog", kinds_cw)
+        self.assertEqual(kinds_cw, ["set_override"])
+        cmd_cw = r_cw["recommendations"][0]["command"]
+        self.assertIn("--input 1.75", cmd_cw)
+        self.assertIn("--output 14", cmd_cw)
+        self.assertIn("--cache-read 0.175", cmd_cw)
+        self.assertIn("--cache-write <CW>", cmd_cw)
+
+    def test_r186_p2_3_zero_token_calls_priced_ratio_fallback(self) -> None:
+        # P2-3: total_tokens == 0 with calls > 0 falls back to priced_calls / total_calls.
+        zero_unpriced = [_make_record(source="claude", model="zero-unknown", inp=0, out=0)]
+        r_unp = pricing_coverage.collect_coverage(
+            records=zero_unpriced, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        self.assertEqual(r_unp["totals"]["priced_ratio"], 0.0)
+        self.assertEqual(r_unp["sources"][0]["priced_ratio"], 0.0)
+        plain_unp = pricing_coverage.render_plain(r_unp, lang="en")
+        self.assertIn("0.0% priced", plain_unp)
+        self.assertNotIn("100.0%", plain_unp)
+
+        zero_mixed = [
+            _make_record(source="claude", model="claude-opus-5.5", inp=0, out=0),
+            _make_record(source="claude", model="zero-unknown", inp=0, out=0),
+        ]
+        r_mix = pricing_coverage.collect_coverage(
+            records=zero_mixed, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        self.assertEqual(r_mix["totals"]["priced_ratio"], 0.5)
+        self.assertEqual(r_mix["sources"][0]["priced_ratio"], 0.5)
+
+        zero_priced = [_make_record(source="claude", model="claude-opus-5.5", inp=0, out=0)]
+        r_ok = pricing_coverage.collect_coverage(
+            records=zero_priced, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        self.assertEqual(r_ok["totals"]["priced_ratio"], 1.0)
+        self.assertEqual(r_ok["sources"][0]["priced_ratio"], 1.0)
+
+    def test_r186_p2_4_huge_days_digit_string_bounded_before_int(self) -> None:
+        # P2-4: >4300 digit --days must fail cleanly via _scrub_cli_token without
+        # hitting Python 3.11+ int() digit limit or dumping 5KB to stderr.
+        huge_days = "9" * 5000
+        for lang, marker in (("en", "1 and 3650"), ("zh", "1 到 3650")):
+            with self.subTest(lang=lang):
+                rc, out, err = self._run_cli([
+                    "pricing", "coverage", "--demo", "--days", huge_days, "--lang", lang,
+                ])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertIn(marker, err)
+                self.assertLess(len(err), 300, f"stderr unexpectedly large: {len(err)} bytes")
+
+    def test_r186_p2_5_and_p3_2_markdown_truncates_model_and_escapes_detail_html_links(self) -> None:
+        # P2-5: 500-char model truncated to MAX_MODEL_LEN (160) in Markdown table.
+        # P3-2: Untrusted catalog_label containing Markdown link & HTML tag is escaped.
+        long_model = "x" * 500
+        pricing_catalog.save_catalog(
+            {
+                "schema": pricing_catalog.CATALOG_SCHEMA,
+                "updated_at": "2026-12-28T00:00:00Z",
+                "sources": ["litellm"],
+                "prices": {
+                    "evil-label-model": {
+                        "vendor": "acme",
+                        "rates": ["1", "2", "", "", ""],
+                        "catalog": "litellm",
+                        "catalog_label": "[click](https://evil.example)<img src=x>",
+                        "date": "2026-12-28",
+                        "tier": "Catalog rate",
+                    },
+                },
+            },
+            cache_dir=self.cache_dir,
+        )
+        records = [
+            _make_record(source="claude", model=long_model, inp=300, out=200),
+            _make_record(source="claude", model="evil-label-model", inp=300, out=200),
+        ]
+        report = pricing_coverage.collect_coverage(
+            records=records, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        md_en = pricing_coverage.render_markdown(report, lang="en")
+        md_en.encode("cp1252", errors="strict")
+        self.assertTrue(md_en.isascii())
+
+        # Model cell bounded to 160 chars (not 500).
+        self.assertNotIn("x" * 161, md_en)
+        self.assertIn(f"`{'x' * 160}`", md_en)
+
+        # Detail cell escapes link brackets and HTML angle brackets.
+        self.assertNotIn("<img", md_en)
+        self.assertNotIn("[click](https://evil.example)", md_en)
+        self.assertIn("\\[click\\](https://evil.example)&lt;img src=x&gt;", md_en)
 
 
 if __name__ == "__main__":

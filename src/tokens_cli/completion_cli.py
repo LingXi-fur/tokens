@@ -851,7 +851,7 @@ def generate_fish() -> str:
         for flag in COMMAND_FLAGS.get(cmd, ()):
             desc, takes_value, key = FLAG_DEFS[flag]
             long_name = flag.lstrip("-")
-            if cmd == "pricing" and flag == "--source":
+            if cmd == "pricing" and (flag == "--source" or flag not in PRICING_COVERAGE_FLAGS):
                 cond = "__fish_seen_subcommand_from pricing; and not __fish_seen_subcommand_from coverage"
             else:
                 cond = f"__fish_seen_subcommand_from {cmd}"
