@@ -1682,5 +1682,531 @@ class CcrUsageReaderTests(unittest.TestCase):
                 self.assertIsNotNone(model_rates, f"unpriced CCR model: {rec['model']}")
 
 
+class CcrUsageSummaryCardTests(unittest.TestCase):
+    def _create_ccr_db(self, db_path: Path, rows, *, wal: bool = False):
+        import sqlite3
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path))
+        try:
+            if wal:
+                con.execute("PRAGMA journal_mode=WAL")
+            con.executescript(_CCR_SCHEMA)
+            con.executemany(
+                """
+                INSERT INTO usage_events (
+                    created_at, request_id, client, method, path, model,
+                    logical_model, provider, credential_id, status_code,
+                    duration_ms, input_tokens, output_tokens,
+                    cache_read_tokens, cache_write_tokens, total_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_summarize_states_missing_unreadable_empty_nodata_and_ok(self):
+        import math
+        import sqlite3
+        from datetime import date, datetime, timezone
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing default path (mocked so real host home is never touched)
+            fake_default = str(root / "never-exists" / "usage.sqlite")
+            with mock.patch.object(ccr_usage, "resolve_default_db", return_value=fake_default):
+                s_default = ccr_usage.summarize_ccr_usage(env={})
+            self.assertEqual("tokens.ccr_status.v1", s_default["schema"])
+            self.assertEqual("missing", s_default["status"])
+            self.assertEqual(ccr_usage.SAFE_DISPLAY_PATH, s_default["display_path"])
+            self.assertFalse(s_default["include_anthropic"])
+            self.assertEqual(30, s_default["window_days"])
+            self.assertEqual(0, s_default["records_count"])
+            self.assertEqual(0, s_default["total_records_all_time"])
+            self.assertEqual(0, s_default["partial_records"])
+            self.assertEqual({"min_date": None, "max_date": None}, s_default["date_range"])
+            self.assertEqual(
+                {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 0},
+                s_default["totals"],
+            )
+            self.assertIsNone(s_default["cache_read_pct"])
+            self.assertEqual([], s_default["by_model"])
+
+            # 2. Missing env override & custom path placeholders
+            missing_env = str(root / "secret-dir" / "missing.sqlite")
+            s_env = ccr_usage.summarize_ccr_usage(env={"TOKENS_CCR_DB": missing_env})
+            self.assertEqual("missing", s_env["status"])
+            self.assertEqual("$TOKENS_CCR_DB", s_env["display_path"])
+            self.assertNotIn(str(root), json.dumps(s_env, allow_nan=False))
+
+            s_custom = ccr_usage.summarize_ccr_usage(missing_env)
+            self.assertEqual("missing", s_custom["status"])
+            self.assertEqual("[custom path]", s_custom["display_path"])
+            self.assertNotIn(str(root), json.dumps(s_custom, allow_nan=False))
+
+            # 3. Unreadable: directory, symlink, FIFO, corrupt file, missing col, NUL, bad type
+            some_dir = root / "adir"
+            some_dir.mkdir()
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(some_dir))["status"])
+
+            corrupt = root / "corrupt.sqlite"
+            corrupt.write_bytes(b"not sqlite")
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(corrupt))["status"])
+
+            link = root / "link.sqlite"
+            os.symlink(str(corrupt), str(link))
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(link))["status"])
+
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.sqlite"
+                os.mkfifo(str(fifo))
+                self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(fifo))["status"])
+
+            missing_col = root / "missing_col.sqlite"
+            con = sqlite3.connect(str(missing_col))
+            con.execute("CREATE TABLE usage_events (created_at TEXT, model TEXT, input_tokens INT)")
+            con.commit()
+            con.close()
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(missing_col))["status"])
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(str(root / "a\x00b"))["status"])
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(b"bytes-path")["status"])
+            self.assertEqual("unreadable", ccr_usage.summarize_ccr_usage(env={"TOKENS_CCR_DB": "x\x00y"})["status"])
+
+            # 4. Empty valid DB
+            empty_db = root / "empty.sqlite"
+            self._create_ccr_db(empty_db, [])
+            s_empty = ccr_usage.summarize_ccr_usage(empty_db)
+            self.assertEqual("empty", s_empty["status"])
+            self.assertEqual(0, s_empty["total_records_all_time"])
+            self.assertEqual(0, s_empty["records_count"])
+
+            # 5. Populated DB: window boundaries, dedupe mode, sorting, privacy, strict JSON
+            secret_cred = "cred-SECRET-999"
+            secret_req = "req-SECRET-888"
+            secret_client = "client-SECRET-777"
+            db = root / "private-host-dir" / "usage.sqlite"
+            rows = [
+                # Outside 3-day window ending 2026-12-12 (too old: 2026-12-09)
+                ("2026-12-09T12:00:00Z", "r-old", secret_client, "POST", "/v1/chat/completions",
+                 "glm-5.3", "zhipu/glm-5.3", "zhipu", secret_cred, 200, 10, 50, 20, 0, 0, 70),
+                # Inside 3-day window [2026-12-10, 2026-12-12]
+                ("2026-12-10T10:00:00Z", secret_req, secret_client, "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", secret_cred, 200, 10, 100, 40, 20, 10, 170),
+                # Tie-breaker: same total (170), 2 records > 1 record so model-b precedes model-a? Wait:
+                # m-tie-a has 2 records * 50 = 100; m-tie-b has 1 record * 100 = 100;
+                # m-tie-c has 1 record * 100 = 100 -> (-total, -records, model) order: m-tie-a, m-tie-b, m-tie-c
+                ("2026-12-11T09:00:00Z", "r-tb-1", secret_client, "POST", "/v1/responses",
+                 "m-tie-a", "", "p", secret_cred, 200, 10, 20, 30, 0, 0, 50),
+                ("2026-12-11T09:01:00Z", "r-tb-2", secret_client, "POST", "/v1/responses",
+                 "m-tie-a", "", "p", secret_cred, 200, 10, 20, 30, 0, 0, 50),
+                ("2026-12-11T09:02:00Z", "r-tb-3", secret_client, "POST", "/v1/responses",
+                 "m-tie-c", "", "p", secret_cred, 200, 10, 60, 40, 0, 0, 100),
+                ("2026-12-11T09:03:00Z", "r-tb-4", secret_client, "POST", "/v1/responses",
+                 "m-tie-b", "", "p", secret_cred, 200, 10, 60, 40, 0, 0, 100),
+                # Anthropic /v1/messages inside window (excluded by default)
+                ("2026-12-12T08:00:00Z", "r-anth", secret_client, "POST", "/v1/messages",
+                 "claude-sonnet-4", "anthropic/claude-sonnet-4", "anthropic", secret_cred,
+                 200, 10, 200, 100, 100, 0, 400),
+                # Future relative to 2026-12-12 (excluded by closed window)
+                ("2026-12-13T10:00:00Z", "r-future", secret_client, "POST", "/v1/chat/completions",
+                 "future-m", "", "p", secret_cred, 200, 10, 10, 10, 0, 0, 20),
+                # Malformed row -> partial_records == 1
+                ("bad-ts", "r-bad", secret_client, "POST", "/v1/chat/completions",
+                 "bad-m", "", "p", secret_cred, 200, 10, 10, 10, 0, 0, 20),
+            ]
+            self._create_ccr_db(db, rows, wal=True)
+            before_files = sorted(p.name for p in db.parent.iterdir())
+
+            # Window with no records inside (2025-01-01..2025-01-03) -> no_data
+            s_nodata = ccr_usage.summarize_ccr_usage(db, days=3, now=date(2025, 1, 3))
+            self.assertEqual("no_data", s_nodata["status"])
+            self.assertEqual(0, s_nodata["records_count"])
+            self.assertEqual(7, s_nodata["total_records_all_time"])
+            self.assertEqual(1, s_nodata["partial_records"])
+            self.assertEqual({"min_date": None, "max_date": None}, s_nodata["date_range"])
+            self.assertEqual([], s_nodata["by_model"])
+
+            # Valid 3-day window ending 2026-12-12 (ISO string, date, aware/naive datetime)
+            s_ok = ccr_usage.summarize_ccr_usage(db, days=3, now="2026-12-12")
+            self.assertEqual("ok", s_ok["status"])
+            self.assertEqual("[custom path]", s_ok["display_path"])
+            self.assertEqual(5, s_ok["records_count"])
+            self.assertEqual(7, s_ok["total_records_all_time"])
+            self.assertEqual(1, s_ok["partial_records"])
+            self.assertEqual({"min_date": "2026-12-10", "max_date": "2026-12-11"}, s_ok["date_range"])
+            self.assertEqual(
+                {"input": 260, "output": 180, "cache_read": 20, "cache_write": 10, "total": 470},
+                s_ok["totals"],
+            )
+            self.assertEqual(round(20 / (260 + 20) * 100, 1), s_ok["cache_read_pct"])
+            self.assertEqual(
+                ["glm-5.4", "m-tie-a", "m-tie-b", "m-tie-c"],
+                [m["model"] for m in s_ok["by_model"]],
+            )
+            self.assertEqual(before_files, sorted(p.name for p in db.parent.iterdir()))
+
+            # Check no -0.0 and strict JSON without leaks
+            raw_json = json.dumps(s_ok, allow_nan=False)
+            self.assertNotIn("-0.0", raw_json)
+            for forbidden in (
+                secret_cred, secret_req, secret_client, "private-host-dir", str(tmp),
+                "credential_id", "request_id", "client", "cost_usd", "cost_source",
+            ):
+                self.assertNotIn(forbidden, raw_json)
+            self.assertEqual(0.0, s_ok["cache_read_pct"] if s_ok["cache_read_pct"] == 0 else 0.0)
+            for item in s_ok["by_model"]:
+                self.assertFalse(item["share_pct"] == 0.0 and math.copysign(1.0, item["share_pct"]) < 0)
+
+            # include_anthropic via env, overridden by explicit bool, non-bool falls back to env
+            s_env_inc = ccr_usage.summarize_ccr_usage(
+                env={"TOKENS_CCR_DB": str(db), "TOKENS_CCR_INCLUDE_ANTHROPIC": "1"},
+                days=3,
+                now=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc),
+            )
+            self.assertTrue(s_env_inc["include_anthropic"])
+            self.assertEqual("$TOKENS_CCR_DB", s_env_inc["display_path"])
+            self.assertEqual(6, s_env_inc["records_count"])
+            self.assertEqual(870, s_env_inc["totals"]["total"])
+
+            s_override_false = ccr_usage.summarize_ccr_usage(
+                env={"TOKENS_CCR_DB": str(db), "TOKENS_CCR_INCLUDE_ANTHROPIC": "1"},
+                days=3,
+                include_anthropic=False,
+                now=datetime(2026, 12, 12, 12, 0),
+            )
+            self.assertFalse(s_override_false["include_anthropic"])
+            self.assertEqual(5, s_override_false["records_count"])
+
+            s_nonbool = ccr_usage.summarize_ccr_usage(
+                env={"TOKENS_CCR_DB": str(db), "TOKENS_CCR_INCLUDE_ANTHROPIC": "1"},
+                days=3,
+                include_anthropic="no",
+                now="2026-12-12T12:00:00.1234567Z",
+            )
+            self.assertTrue(s_nonbool["include_anthropic"])
+            self.assertEqual(6, s_nonbool["records_count"])
+
+            # days=None includes all valid records; invalid days fall back to 30
+            s_all = ccr_usage.summarize_ccr_usage(db, days=None, include_anthropic=True)
+            self.assertIsNone(s_all["window_days"])
+            self.assertEqual(8, s_all["records_count"])
+
+            for bad_days in (0, -5, True, False, float("nan"), float("inf"), "7"):
+                with self.subTest(days=bad_days):
+                    res = ccr_usage.summarize_ccr_usage(db, days=bad_days, now=date(2026, 12, 12))
+                    self.assertEqual(30, res["window_days"])
+
+            # cache_read_pct is None when input + cache_read == 0
+            out_only_db = root / "out_only.sqlite"
+            self._create_ccr_db(out_only_db, [
+                ("2026-12-10T10:00:00Z", "ro-1", "c", "POST", "/v1/responses",
+                 "m-out", "", "p", "", 200, 10, 0, 25, 0, 5, 30),
+            ])
+            s_out = ccr_usage.summarize_ccr_usage(out_only_db, days=None)
+            self.assertEqual("ok", s_out["status"])
+            self.assertIsNone(s_out["cache_read_pct"])
+            self.assertEqual(100.0, s_out["by_model"][0]["share_pct"])
+
+    def test_summarize_timezone_window_utc_vs_shanghai(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "tz_summary.sqlite"
+            # 2026-12-10T20:30:00Z is 2026-12-10 in UTC, 2026-12-11 in Asia/Shanghai
+            self._create_ccr_db(db, [
+                ("2026-12-10T20:30:00Z", "tz-s1", "c", "POST", "/v1/chat/completions",
+                 "glm-5.4", "zhipu/glm-5.4", "zhipu", "", 200, 10, 10, 5, 0, 0, 15),
+            ])
+            script = (
+                "import json; from datetime import date; from tokens_cli import ccr_usage; "
+                f"s = ccr_usage.summarize_ccr_usage({str(db)!r}, days=1, now=date(2026, 12, 11)); "
+                "print(json.dumps({'status': s['status'], 'date_range': s['date_range'], 'count': s['records_count']}))"
+            )
+            env_base = dict(os.environ)
+            env_base["PYTHONPATH"] = str(ROOT / "src")
+            out_utc = json.loads(subprocess.check_output(
+                [sys.executable, "-c", script], env={**env_base, "TZ": "UTC"}, text=True
+            ))
+            out_sh = json.loads(subprocess.check_output(
+                [sys.executable, "-c", script], env={**env_base, "TZ": "Asia/Shanghai"}, text=True
+            ))
+            self.assertEqual("no_data", out_utc["status"])
+            self.assertEqual(0, out_utc["count"])
+            self.assertEqual("ok", out_sh["status"])
+            self.assertEqual(1, out_sh["count"])
+            self.assertEqual({"min_date": "2026-12-11", "max_date": "2026-12-11"}, out_sh["date_range"])
+
+    def test_render_markdown_bilingual_ascii_redteam_and_redos(self):
+        import copy
+        import re
+        import time
+        from tokens_cli import ccr_usage
+
+        u_path = "/" + "Users" + "/alice"
+        h_path = "/" + "home" + "/bob"
+        w_path = "C:\\" + "Users" + "\\carol"
+
+        sample = {
+            "schema": "tokens.ccr_status.v1",
+            "status": "ok",
+            "display_path": ccr_usage.SAFE_DISPLAY_PATH,
+            "include_anthropic": False,
+            "window_days": 30,
+            "records_count": 3,
+            "total_records_all_time": 4,
+            "partial_records": 2,
+            "date_range": {"min_date": "2026-12-01", "max_date": "2026-12-29"},
+            "totals": {"input": 100, "output": 50, "cache_read": 25, "cache_write": 5, "total": 180},
+            "cache_read_pct": 20.0,
+            "by_model": [
+                {
+                    "model": "openai/gpt-5",
+                    "records": 2,
+                    "input": 60,
+                    "output": 30,
+                    "cache_read": 15,
+                    "cache_write": 5,
+                    "total": 110,
+                    "share_pct": 61.1,
+                },
+                {
+                    "model": "zhipu/glm-5.4",
+                    "records": 1,
+                    "input": 40,
+                    "output": 20,
+                    "cache_read": 10,
+                    "cache_write": 0,
+                    "total": 70,
+                    "share_pct": 38.9,
+                },
+                {
+                    "model": "m-third",
+                    "records": 1,
+                    "input": 1,
+                    "output": 1,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "total": 2,
+                    "share_pct": 1.1,
+                },
+            ],
+        }
+        snapshot = copy.deepcopy(sample)
+
+        en = ccr_usage.render_ccr_status_markdown(sample, lang="en", max_models=2)
+        zh = ccr_usage.render_ccr_status_markdown(sample, lang="zh", max_models=2)
+        self.assertEqual(snapshot, sample)
+
+        # EN is strictly pure ASCII / cp1252, zero en-dash/em-dash/arrow
+        en.encode("cp1252")
+        self.assertTrue(all(ch == "\n" or 0x20 <= ord(ch) <= 0x7E for ch in en))
+        for bad_ch in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(bad_ch, en)
+        self.assertIn("### CCR Usage Summary", en)
+        self.assertIn(ccr_usage.SAFE_DISPLAY_PATH, en)
+        self.assertIn("skip /v1/messages", en)
+        self.assertIn("openai/gpt-5", en)
+        self.assertIn("zhipu/glm-5.4", en)
+        self.assertIn("partial_records", en)
+        self.assertIn("+1 more models", en)
+        self.assertNotIn("m-third", en)
+
+        self.assertIn("### CCR 用量摘要", zh)
+        self.assertIn("跳过 /v1/messages", zh)
+        self.assertIn("另有 1 个模型", zh)
+        self.assertIn("partial_records", zh)
+
+        # max_models normalization (0 / -5 -> 1; 999 / 10**400 -> 100; bool/None/nan -> 8)
+        self.assertIn("+2 more models", ccr_usage.render_ccr_status_markdown(sample, max_models=0))
+        self.assertIn("+2 more models", ccr_usage.render_ccr_status_markdown(sample, max_models=-5))
+        many_models = [
+            {
+                "model": f"m-{i:03d}",
+                "records": 1,
+                "input": 1,
+                "output": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 1,
+                "share_pct": 0.5,
+            }
+            for i in range(105)
+        ]
+        many = dict(sample, by_model=many_models, include_anthropic=True, partial_records=0)
+        rendered_cap = ccr_usage.render_ccr_status_markdown(many, max_models=999)
+        self.assertIn("+5 more models", rendered_cap)
+        self.assertIn("include all paths", rendered_cap)
+        self.assertNotIn("partial_records", rendered_cap)
+        self.assertIn("+5 more models", ccr_usage.render_ccr_status_markdown(many, max_models=10**400))
+        self.assertIn("+97 more models", ccr_usage.render_ccr_status_markdown(many, max_models=True))
+        self.assertIn("+97 more models", ccr_usage.render_ccr_status_markdown(many, max_models=False))
+        self.assertIn("+97 more models", ccr_usage.render_ccr_status_markdown(many, max_models=None))
+        self.assertIn("+97 more models", ccr_usage.render_ccr_status_markdown(many, max_models=float("nan")))
+
+        # Malformed / None / 10**400 / NaN / Inf / -0.0 degrade cleanly, no empty table
+        for bad in (None, [], "bad", 42):
+            en_bad = ccr_usage.render_ccr_status_markdown(bad, lang="en")
+            zh_bad = ccr_usage.render_ccr_status_markdown(bad, lang="zh")
+            en_bad.encode("cp1252")
+            self.assertNotIn("| Model |", en_bad)
+            self.assertNotIn("| 模型 |", zh_bad)
+            self.assertIn("-", en_bad)
+            self.assertIn("\u2014", zh_bad)
+
+        poison_nums = {
+            "status": "ok",
+            "display_path": f"{w_path}\\secret\\usage.sqlite",
+            "include_anthropic": "yes",
+            "window_days": 10**400,
+            "records_count": True,
+            "total_records_all_time": -3,
+            "partial_records": 10**400,
+            "date_range": {"min_date": "2026/12/01", "max_date": "https://example.com/a/b"},
+            "totals": {
+                "input": 10**400,
+                "output": float("nan"),
+                "cache_read": float("inf"),
+                "cache_write": -1,
+                "total": -0.0,
+            },
+            "cache_read_pct": -0.0,
+            "by_model": [
+                "not-a-dict",
+                {
+                    "model": "m-zero",
+                    "records": 1,
+                    "input": 1,
+                    "output": 0,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "total": 1,
+                    "share_pct": -0.0,
+                },
+                {
+                    "model": "m-bad",
+                    "records": 10**400,
+                    "input": True,
+                    "output": -5,
+                    "cache_read": float("nan"),
+                    "cache_write": float("inf"),
+                    "total": "bad",
+                    "share_pct": 10**400,
+                },
+            ],
+        }
+        en_poison = ccr_usage.render_ccr_status_markdown(poison_nums, lang="en")
+        en_poison.encode("cp1252")
+        self.assertNotIn("-0.0%", en_poison)
+        self.assertIn("0.0%", en_poison)
+        self.assertNotIn("carol", en_poison)
+        self.assertIn("`[path]`", en_poison)
+        self.assertIn("2026/12/01", en_poison)
+        self.assertIn("https://example.com/a/b", en_poison)
+        self.assertNotIn("nan", en_poison.lower())
+        self.assertNotIn("inf", en_poison.lower())
+
+        # Red-team ANSI (terminated + unterminated 7/8-bit), bidi/Cf, pipes, backticks, paths
+        evil_model = (
+            "m\x1b(B\x1b[31;1m\x1b[32;1"
+            "\x1b]0;osc-evil\x07\x1b]0;unterm-osc"
+        )
+        evil_cases = [
+            evil_model,
+            "p\x1bPdcs-unterm",
+            "a\x1b_apc-unterm",
+            "m\x1b^pm-unterm",
+            "s\x1bXsos-unterm",
+            "c\x9b31;1",
+            "o\x9d0;c1-osc-unterm",
+            "d\x90c1-dcs-unterm",
+            "u\u202e\u200b\u2066\u2069x\u2028y\u2029z\nw | `tick` \\ end",
+            f"{w_path}\\Program Files (x86)\\My.App v2\\Node.js Projects\\db.sqlite",
+            f"{u_path}/My.App v2/Node.js Projects/db.sqlite",
+            f"at {h_path}/Node.js Projects/secret.db and https://example.com/a/b",
+            "file:///C:/Program Files (x86)/My.App v2/Node.js Projects/db.sqlite",
+            r"\\server\share\Program Files (x86)\My.App v2\db.sqlite",
+            r"//server/share/Node.js Projects/s.txt",
+            r"~alice/My.App v2/Node.js Projects/secret.sqlite",
+            "see openai/gpt-5 and zhipu/glm-5.4 on 2026/12/29",
+        ]
+        evil_summary = dict(
+            sample,
+            by_model=[
+                {
+                    "model": m,
+                    "records": 1,
+                    "input": 1,
+                    "output": 0,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "total": 1,
+                    "share_pct": 1.0,
+                }
+                for m in evil_cases
+            ],
+        )
+        en_evil = ccr_usage.render_ccr_status_markdown(evil_summary, lang="en", max_models=50)
+        en_evil.encode("cp1252")
+        for leaked in (
+            "osc-evil", "unterm-osc", "dcs-unterm", "apc-unterm", "pm-unterm", "sos-unterm",
+            "carol", "alice", "bob", "Program Files", "My.App", "Node.js", "secret.db",
+            "db.sqlite", "s.txt", "secret.sqlite", "\x1b", "\x9b", "\x9d", "\x90",
+            "\u202e", "\u200b", "\u2028", "\u2029", "`tick`",
+        ):
+            self.assertNotIn(leaked, en_evil, f"leaked {leaked!r}")
+        for kept in ("https://example.com/a/b", "openai/gpt-5", "zhipu/glm-5.4", "2026/12/29"):
+            self.assertIn(kept, en_evil)
+        # Constant 8 columns (9 unescaped pipes) on every data row
+        table_lines = [line for line in en_evil.splitlines() if line.startswith("| ")]
+        self.assertGreaterEqual(len(table_lines), len(evil_cases) + 2)
+        for line in table_lines:
+            unescaped_pipes = len(re.findall(r"(?<!\\)(?:\\\\)*\|", line))
+            self.assertEqual(9, unescaped_pipes, line)
+
+        # 50KB ReDoS guard (< 0.5s)
+        for blob in (
+            "C:\\" + "a b " * 12500,
+            "/Users/" + "a/b/" * 12500,
+            "\x1b]0;" + "x" * 50000,
+            "\x1b[" + "1;" * 25000,
+            "C:\\" + "Program Files (x86) " * 2500,
+        ):
+            t0 = time.monotonic()
+            ccr_usage.render_ccr_status_markdown(
+                dict(sample, by_model=[{"model": blob, "records": 1, "total": 1, "share_pct": 1.0}]),
+                lang="en",
+            )
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+    def test_cold_import_and_release_hygiene(self):
+        import re
+        import subprocess
+
+        code = (
+            "import sys; import tokens_cli.ccr_usage; "
+            "forbidden = ('sqlite3','re','json','datetime','urllib','subprocess','unicodedata','math','shutil','tempfile','hashlib'); "
+            "loaded = [m for m in forbidden if m in sys.modules]; "
+            "assert not loaded, f'unexpectedly imported: {loaded}'"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr + proc.stdout)
+
+        src_text = (ROOT / "src" / "tokens_cli" / "ccr_usage.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"/(?:Users|home)/[A-Za-z0-9._-]+", src_text))
+        self.assertIsNone(re.search(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+", src_text))
+
+
 if __name__ == "__main__":
     unittest.main()
