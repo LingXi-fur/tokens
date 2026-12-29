@@ -47,6 +47,8 @@ MAX_UNPRICED_MODELS = 50
 DEFAULT_PROJECT_LIMIT = 10
 MIN_PROJECT_LIMIT = 1
 MAX_PROJECT_LIMIT = 50
+MAX_EXCLUDE_TOOLS = 32
+MAX_EXCLUDE_TOOL_LEN = 64
 DEFAULT_DAYS = 7
 MIN_DAYS = 1
 MAX_DAYS = 90
@@ -234,7 +236,8 @@ def _tool_definitions():
                     },
                     "exclude_tools": {
                         "type": "array",
-                        "items": {"type": "string"},
+                        "maxItems": MAX_EXCLUDE_TOOLS,
+                        "items": {"type": "string", "maxLength": MAX_EXCLUDE_TOOL_LEN},
                         "description": "Optional tool names to exclude when computing routing_advice.",
                     },
                     "include_batch_budget": {
@@ -845,11 +848,20 @@ def _validate_exclude_tools(value):
         return None
     if not isinstance(value, list):
         raise ToolArgumentError("exclude_tools must be a list of non-empty strings")
+    if len(value) > MAX_EXCLUDE_TOOLS:
+        raise ToolArgumentError(
+            f"exclude_tools must contain at most {MAX_EXCLUDE_TOOLS} entries"
+        )
     cleaned = []
     for item in value:
         if not isinstance(item, str) or not item.strip():
             raise ToolArgumentError("exclude_tools must be a list of non-empty strings")
-        cleaned.append(item.strip())
+        name = item.strip()
+        if len(name) > MAX_EXCLUDE_TOOL_LEN:
+            raise ToolArgumentError(
+                f"each exclude_tools entry must be at most {MAX_EXCLUDE_TOOL_LEN} characters"
+            )
+        cleaned.append(name)
     return cleaned
 
 
@@ -1127,12 +1139,12 @@ def _period_inputs(arguments, now, *, private=False, extra_allowed=()):
 def _tool_cost_audit(arguments, *, now=None):
     from . import audit_cli, config
 
-    records, options = _period_inputs(
-        arguments, now, private=True, extra_allowed=("include_cache_roi",),
-    )
     include_cache_roi = arguments.get("include_cache_roi", False)
     if not isinstance(include_cache_roi, bool):
         raise ToolArgumentError("include_cache_roi must be a boolean")
+    records, options = _period_inputs(
+        arguments, now, private=True, extra_allowed=("include_cache_roi",),
+    )
     report = audit_cli.build_audit(records, **options)
     if include_cache_roi:
         from . import audit_core, outcomes

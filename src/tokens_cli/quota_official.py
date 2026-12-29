@@ -52,7 +52,7 @@ _MD_BIDI_RE = re.compile(
 )
 _MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _MD_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
-_MD_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]+)\x00")
+_MD_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]{1,7})\x00")
 _MD_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
 _MD_SENSITIVE_ROOT_IN_URL_RE = re.compile(
     r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/|$)"
@@ -723,6 +723,7 @@ def _redact_md_paths(text):
     """Redact local filesystem paths in strictly linear time while keeping URLs."""
     if not text:
         return ""
+    text = text.replace("\x00", "")
     saved_urls = []
 
     def _protect_url(match):

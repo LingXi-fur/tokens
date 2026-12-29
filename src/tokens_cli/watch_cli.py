@@ -3999,7 +3999,7 @@ _SUMMARY_ANSI_DCS_RE = re.compile(
 _SUMMARY_ANSI_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 _SUMMARY_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
 _SUMMARY_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
-_SUMMARY_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]+)\x00")
+_SUMMARY_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]{1,7})\x00")
 _SUMMARY_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
 _SUMMARY_SENSITIVE_URL_ROOT_RE = re.compile(
     r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/|$)"

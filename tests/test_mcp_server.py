@@ -2333,6 +2333,8 @@ class McpWave58AnalyticsTests(unittest.TestCase):
             {"exclude_tools": "claude"},
             {"exclude_tools": [123]},
             {"exclude_tools": ["   "]},
+            {"exclude_tools": [f"tool-{i}" for i in range(mcp_server.MAX_EXCLUDE_TOOLS + 1)]},
+            {"exclude_tools": ["x" * (mcp_server.MAX_EXCLUDE_TOOL_LEN + 1)]},
             {"safety_margin_pct": -0.1},
             {"safety_margin_pct": 100.0},
             {"safety_margin_pct": 99.95},
@@ -2406,8 +2408,12 @@ class McpWave58AnalyticsTests(unittest.TestCase):
         self.assertEqual(roi_anon["cache_efficiency"]["unpriced_records"], 1)
         self.assertEqual(roi_named["cache_efficiency"]["unpriced_records"], 1)
 
-        with self.assertRaises(mcp_server.ToolArgumentError):
-            mcp_server._tool_cost_audit({"include_cache_roi": "true"}, now=now)
+        with mock.patch("tokens_cli.readers.read_all") as read_mock:
+            for bad in ("true", 1, None):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(mcp_server.ToolArgumentError):
+                        mcp_server._tool_cost_audit({"include_cache_roi": bad}, now=now)
+            read_mock.assert_not_called()
         with self.assertRaises(mcp_server.ToolArgumentError):
             mcp_server._tool_period_diff({"include_cache_roi": True}, now=now)
 
