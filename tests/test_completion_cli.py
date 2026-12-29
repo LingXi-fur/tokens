@@ -298,6 +298,12 @@ class CompletionGenerationTests(unittest.TestCase):
             watch_flags = _complete(["tokens", "watch", "--"], 2)
             self.assertIn("--summary", watch_flags)
             self.assertIn("--markdown", watch_flags)
+            self.assertIn("--source", watch_flags)
+
+            watch_sources = _complete(["tokens", "watch", "--source", ""], 3)
+            self.assertEqual(set(watch_sources), set(completion_cli.SOURCES))
+            self.assertIn("ccr", watch_sources)
+            self.assertIn("auto", watch_sources)
 
             ov_actions = _complete(["tokens", "pricing", "override", ""], 3)
             self.assertEqual(set(ov_actions), {"set", "list", "remove", "clear", "diff"})

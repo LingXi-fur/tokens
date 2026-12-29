@@ -567,6 +567,31 @@ class AlertsUrlScrubPerformanceTests(unittest.TestCase):
         self.assertNotIn("private/file.txt", cleaned)
         self.assertNotIn("\x00", cleaned)
 
+    def test_attach_demo_ccr_alert_sessions_handles_naive_and_z_timestamps(self) -> None:
+        from datetime import date
+        from tokens_cli import alerts_cli
+
+        today = date(2026, 12, 30)
+        sample = [
+            {
+                "source": "ccr",
+                "date": "2026-12-30",
+                "ts": "2026-12-30T11:15:00",
+                "session": None,
+            },
+            {
+                "source": "ccr",
+                "date": "2026-12-30",
+                "ts": "2026-12-30T11:20:00Z",
+                "session": None,
+            },
+        ]
+        result = alerts_cli._attach_demo_ccr_alert_sessions(sample, today, timezone.utc)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["ts"], "2026-12-30T11:15:00")
+        self.assertEqual(result[1]["ts"], "2026-12-30T11:20:00Z")
+        self.assertTrue(all(r["session"] == "demo-ccr-2026-12-30" for r in result))
+
 
 if __name__ == "__main__":
     unittest.main()

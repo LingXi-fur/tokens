@@ -965,7 +965,7 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             demo.build_demo(today=date(2026, 9, 24), sources=["cline"])
 
-    def test_extended_records_cover_all_8_sources_and_pricing(self):
+    def test_extended_records_cover_all_9_sources_and_pricing(self):
         import re
         import socket
         from datetime import date, datetime, timezone
@@ -973,10 +973,11 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
 
         expected_sources = {
             "claude", "gemini", "codex", "opencode",
-            "antigravity", "cline", "pi", "qwen",
+            "antigravity", "cline", "pi", "qwen", "ccr",
         }
-        self.assertEqual(expected_sources | {"ccr"}, {s.name for s in sources.SOURCES})
+        self.assertEqual(expected_sources, {s.name for s in sources.SOURCES})
         self.assertEqual(expected_sources, set(demo.ALL_DEMO_SOURCES))
+        self.assertEqual(set(sources.NAMES), set(demo.ALL_DEMO_SOURCES))
 
         anchor = datetime(2026, 12, 20, 15, 30, tzinfo=timezone.utc)
         first = demo.generate_extended_records(now=anchor, days=14)
@@ -984,7 +985,7 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(expected_sources, {row["source"] for row in first})
 
-        # Even a single-day window must emit all 8 sources.
+        # Even a single-day window must emit all 9 sources.
         one_day = demo.generate_extended_records(now=date(2026, 12, 20), days=1)
         self.assertEqual(expected_sources, {row["source"] for row in one_day})
 
@@ -1004,6 +1005,17 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
             demo.generate_extended_records(now=date(2026, 12, 20), days=demo.DEMO_DAYS),
             ext_bundle["records"],
         )
+
+        # Dedicated generate_records(sources=("ccr",)) contract & no fabricated quota.
+        ccr_first = demo.generate_records(now=anchor, days=14, sources=("ccr",))
+        ccr_second = demo.generate_records(now=anchor, days=14, sources=("ccr",))
+        self.assertEqual(ccr_first, ccr_second)
+        self.assertTrue(ccr_first)
+        self.assertEqual({"ccr"}, {row["source"] for row in ccr_first})
+        self.assertIsNone(demo.build_demo_quota(anchor, sources=("ccr",)))
+        for bad_sources in ((), ("unknown-source",)):
+            with self.assertRaises(ValueError):
+                demo.generate_records(now=anchor, days=1, sources=bad_sources)
 
         # Parse built-in COST_REFERENCE rates from cost_core.js to verify 100% pricing.
         cost_core = (ROOT / "src" / "tokens_cli" / "dashboard_assets" / "cost_core.js").read_text(
@@ -1029,8 +1041,12 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
                 self.assertNotIn(leak, serialized)
 
         for row in first:
-            self.assertTrue(row["cwd"].startswith("/synthetic/"), row["cwd"])
-            self.assertTrue(row["session"].startswith("demo-session-"), row["session"])
+            if row["source"] == "ccr":
+                self.assertIsNone(row["cwd"])
+                self.assertIsNone(row["session"])
+            else:
+                self.assertTrue(row["cwd"].startswith("/synthetic/"), row["cwd"])
+                self.assertTrue(row["session"].startswith("demo-session-"), row["session"])
             for field in ("input", "output", "cache_read", "cache_write", "total"):
                 val = row[field]
                 self.assertIs(type(val), int, f"{row['source']}.{field}")
@@ -1048,6 +1064,27 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
                 if part_val > 0:
                     self.assertNotEqual("", rate, f"missing rate for {row['model']}")
 
+        # Verify ccr_first models and billing are strictly priced and privacy-safe.
+        ccr_serialized = json.dumps(ccr_first, allow_nan=False)
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            socket.gethostname(),
+        ):
+            if leak and len(leak) > 3:
+                self.assertNotIn(leak, ccr_serialized)
+        for row in ccr_first:
+            self.assertIsNone(row["session"])
+            self.assertIsNone(row["cwd"])
+            self.assertFalse(row["billing"]["uncertain"])
+            self.assertEqual(row["total"], sum(row["billing"]["parts"]))
+            self.assertIn(row["model"], prices_map)
+            rates = prices_map[row["model"]]
+            for part_val, rate in zip(row["billing"]["parts"], rates):
+                if part_val > 0:
+                    self.assertNotEqual("", rate, f"missing rate for {row['model']}")
+
     def test_describe_demo_sources_contract(self):
         from datetime import date
         from tokens_cli import demo
@@ -1059,7 +1096,7 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         summary = demo.describe_demo_sources(records)
         strict = json.dumps(summary, allow_nan=False)
         self.assertEqual(json.loads(strict), summary)
-        self.assertEqual(8, summary["source_count"])
+        self.assertEqual(9, summary["source_count"])
         self.assertEqual(sorted(demo.ALL_DEMO_SOURCES), list(summary["sources"].keys()))
 
         manual = {}
@@ -1082,6 +1119,76 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         for bad_total in (float("nan"), float("inf"), float("-inf"), -1, True, "10"):
             with self.assertRaises(ValueError):
                 demo.describe_demo_sources([{"source": "claude", "model": "claude-sonnet-5.5", "total": bad_total}])
+
+    def test_cli_demo_source_ccr_across_subcommands(self):
+        import io
+        import re
+        from contextlib import redirect_stderr, redirect_stdout
+        from tokens_cli import alerts_cli, cli, compare_cli, dashboard_wire, watch_cli
+
+        # 1. tokens demo --source ccr --output <tmp>
+        with tempfile.TemporaryDirectory() as tmp:
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = cli.main(["demo", "--source", "ccr", "--output", tmp, "--timezone", "UTC"])
+            self.assertEqual(0, rc)
+            html = (Path(tmp) / "dashboard-demo.html").read_text(encoding="utf-8")
+        match = re.search(r"^const WIRE = (.*);$", html, re.MULTILINE)
+        self.assertIsNotNone(match)
+        payload = dashboard_wire.decode_payload(json.loads(match.group(1)))
+        self.assertEqual(["ccr"], payload["source"])
+        ccr_models = {entry["model"] for entry in payload["cost"]["models"] if entry["source"] == "ccr"}
+        self.assertEqual({"glm-5.4", "deepseek-v4-flash"}, ccr_models)
+
+        # 2. tokens compare --demo --source ccr --json
+        cmp_out, cmp_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(cmp_out), redirect_stderr(cmp_err):
+            rc = compare_cli.run_cli(["compare", "--demo", "--source", "ccr", "--timezone", "UTC", "--json"])
+        self.assertEqual(0, rc, cmp_err.getvalue())
+        cmp_data = json.loads(cmp_out.getvalue())
+        self.assertEqual(["ccr"], cmp_data["sources_filter"])
+        self.assertGreater(cmp_data["workload"]["requests"], 0)
+        self.assertEqual(0, cmp_data["workload"]["actual_unpriced_tokens"])
+        self.assertTrue(set(cmp_data["workload"]["actual_models"]).issubset({"glm-5.4", "deepseek-v4-flash"}))
+
+        # 3. tokens watch --demo --once --summary --json --source ccr (+ --json top_source & invalid error)
+        w_sum_out, w_sum_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(w_sum_out), redirect_stderr(w_sum_err):
+            rc = watch_cli.run_cli(["watch", "--demo", "--once", "--summary", "--json", "--source", "ccr"])
+        self.assertEqual(0, rc, w_sum_err.getvalue())
+        w_sum = json.loads(w_sum_out.getvalue())
+        self.assertEqual("tokens.watch_window_summary.v1", w_sum["schema"])
+        self.assertEqual("ok", w_sum["status"])
+        self.assertGreater(w_sum["start_tokens"], 0)
+        self.assertGreater(w_sum["start_cost_usd"], 0.0)
+        self.assertFalse(w_sum["has_unpriced"])
+
+        w_json_out, w_json_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(w_json_out), redirect_stderr(w_json_err):
+            rc = watch_cli.run_cli(["watch", "--demo", "--once", "--json", "--source", "ccr"])
+        self.assertEqual(0, rc, w_json_err.getvalue())
+        w_json = json.loads(w_json_out.getvalue())
+        self.assertEqual("ccr", w_json["top_source"])
+        self.assertEqual("Claude Code Router", w_json["top_source_label"])
+
+        w_bad_out, w_bad_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(w_bad_out), redirect_stderr(w_bad_err):
+            rc = watch_cli.run_cli(["watch", "--demo", "--once", "--json", "--source", "no-such-src"])
+        self.assertEqual(2, rc)
+        self.assertEqual(1, len(w_bad_err.getvalue().splitlines()))
+
+        # 4. tokens alerts simulate --demo --source ccr --json
+        al_out, al_err = io.StringIO(), io.StringIO()
+        rc = alerts_cli.run_cli(
+            ["alerts", "simulate", "--demo", "--source", "ccr", "--threshold", "0.01", "--timezone", "UTC", "--json"],
+            stream=al_out,
+            err_stream=al_err,
+        )
+        self.assertEqual(0, rc, al_err.getvalue())
+        al_data = json.loads(al_out.getvalue())
+        self.assertTrue(al_data["demo"])
+        self.assertEqual(["ccr"], al_data["sources"])
+        self.assertIn("ccr", {item["source"] for item in al_data["would_fire"]})
 
 
 _CCR_SCHEMA = """

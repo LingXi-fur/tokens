@@ -135,6 +135,8 @@ _STRINGS = {
         "err_compact_conflict": "error: --compact cannot be combined with --json or --oneline",
         "err_markdown_requires_summary": "error: --markdown requires --summary",
         "err_markdown_json_conflict": "error: --markdown cannot be combined with --json",
+        "err_invalid_source": "error: invalid value for --source: {value}",
+        "err_source_requires_demo": "error: --source requires --demo in watch mode",
         "oneline_prefix": "tokens:",
         "oneline_unavailable": "tokens: data unavailable",
         "oneline_tokens": "{count} tok",
@@ -187,6 +189,8 @@ _STRINGS = {
         "err_compact_conflict": "错误：--compact 不能与 --json 或 --oneline 同时使用",
         "err_markdown_requires_summary": "错误：--markdown 必须与 --summary 同时使用",
         "err_markdown_json_conflict": "错误：--markdown 不能与 --json 同时使用",
+        "err_invalid_source": "错误：--source 的值无效：{value}",
+        "err_source_requires_demo": "错误：watch 模式下 --source 目前需与 --demo 联用",
         "oneline_prefix": "用量:",
         "oneline_unavailable": "用量: 数据不可用",
         "oneline_tokens": "{count} tok",
@@ -2956,18 +2960,48 @@ def _build_demo_hourly_tokens(tokens: int, current_hour: int) -> list:
     return hourly
 
 
-def _build_demo_snapshot(step: int, interval: float) -> dict:
+def _build_demo_snapshot(step: int, interval: float, sources=None) -> dict:
     """Build an offline synthetic snapshot for ``--demo`` mode."""
     base_dt = datetime(2026, 1, 15, 10, 0, 0, tzinfo=timezone.utc)
     elapsed = step * interval
     cur_dt = base_dt + timedelta(seconds=elapsed)
-    tokens = 128400 + int(step * 950)
-    cost_usd = round(1.62 + step * 0.012, 4)
-    month_spent = round(42.50 + step * 0.012, 2)
+    selected = [name for name in (sources or ()) if name and name != "auto"]
     monthly_limit = 100.0
-    input_tokens = int(tokens * 0.10)
-    cache_write_tokens = int(tokens * 0.04)
-    cache_read_tokens = int(tokens * 0.76)
+    if selected:
+        from . import alerts, demo as demo_mod, sources as source_reg
+
+        records = demo_mod.generate_records(
+            now=cur_dt.date(),
+            days=1,
+            sources=selected,
+        )
+        rates = alerts._rate_table()
+        raw_total = sum(int(r.get("total", 0)) for r in records)
+        tokens = raw_total + int(step * 950)
+        input_tokens = sum(int(r.get("input", 0)) for r in records)
+        cache_read_tokens = sum(int(r.get("cache_read", 0)) for r in records)
+        cache_write_tokens = sum(int(r.get("cache_write", 0)) for r in records)
+        cost_dec = sum((alerts._record_cost(r, rates) for r in records), Decimal("0"))
+        cost_usd = round(float(cost_dec) + step * 0.012, 4)
+        month_spent = round(cost_usd * 14.0, 2)
+        by_src = {}
+        for rec in records:
+            src_name = rec.get("source") or "unknown"
+            by_src[src_name] = by_src.get(src_name, 0) + int(rec.get("total", 0))
+        top_src = max(by_src, key=by_src.get) if by_src else selected[0]
+        src_entry = source_reg.BY_NAME.get(top_src)
+        top_label = src_entry.label if src_entry is not None else top_src
+        top_share = round(by_src[top_src] / max(1, raw_total), 2) if by_src else 1.0
+    else:
+        tokens = 128400 + int(step * 950)
+        cost_usd = round(1.62 + step * 0.012, 4)
+        month_spent = round(42.50 + step * 0.012, 2)
+        input_tokens = int(tokens * 0.10)
+        cache_write_tokens = int(tokens * 0.04)
+        cache_read_tokens = int(tokens * 0.76)
+        top_src = "claude_code"
+        top_label = "Claude Code"
+        top_share = 0.68
     hourly_tokens = _build_demo_hourly_tokens(tokens, cur_dt.hour)
     return {
         "has_snapshot": True,
@@ -2981,9 +3015,9 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
         "hourly_tokens": hourly_tokens,
-        "top_source": "claude_code",
-        "top_source_label": "Claude Code",
-        "top_share": 0.68,
+        "top_source": top_src,
+        "top_source_label": top_label,
+        "top_share": top_share,
         "unpriced_share": 0.0,
         "delta_pct": 12.5,
         "baseline_days": 7,
@@ -3001,13 +3035,13 @@ def _build_demo_snapshot(step: int, interval: float) -> dict:
     }
 
 
-def _poll_snapshot(port: int, *, demo: bool, step: int, interval: float):
+def _poll_snapshot(port: int, *, demo: bool, step: int, interval: float, sources=None):
     """Fetch a live snapshot from loopback or generate a synthetic demo one.
 
     Returns ``(snapshot_dict, ok_bool)``.
     """
     if demo:
-        return _build_demo_snapshot(step, interval), True
+        return _build_demo_snapshot(step, interval, sources=sources), True
     try:
         fn = globals().get("fetch_line") or __getattr__("fetch_line")
         data, err = fn(port=port)
@@ -3204,6 +3238,7 @@ def _run_live_tty(
     export_snapshot=None,
     max_ticks=None,
     summary: bool = False,
+    sources=None,
 ) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
@@ -3247,6 +3282,7 @@ def _run_live_tty(
                 demo=demo,
                 step=step,
                 interval=interval,
+                sources=sources,
             )
             step += 1
 
@@ -3372,6 +3408,7 @@ def _run_poll_plain(
     summary: bool = False,
     markdown: bool = False,
     json_output: bool = False,
+    sources=None,
 ) -> int:
     """Poll without alternate screen, printing one plain frame per tick.
 
@@ -3388,7 +3425,13 @@ def _run_poll_plain(
     summary_only = bool(summary and (json_output or markdown))
     try:
         while max_ticks is None or tick < max_ticks:
-            current, ok = _poll_snapshot(port, demo=demo, step=tick, interval=interval)
+            current, ok = _poll_snapshot(
+                port,
+                demo=demo,
+                step=tick,
+                interval=interval,
+                sources=sources,
+            )
             tick += 1
 
             budget_cfg = None
@@ -3558,6 +3601,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--demo",
         action="store_true",
         help="Run completely offline using synthetic demo snapshots.",
+    )
+    parser.add_argument(
+        "--source",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="Select source for --demo snapshots (repeatable; supports all 9 sources incl. ccr).",
     )
     parser.add_argument(
         "--no-budget",
@@ -3736,6 +3786,22 @@ def run_cli(raw_argv=None) -> int:
         return 2
 
     err_lang = args.lang if args.lang in _STRINGS else lang_hint
+    selected_sources = None
+    if args.source:
+        from . import sources as source_reg
+
+        if not args.demo:
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_source_requires_demo"] + "\n")
+            return 2
+        valid_sources = set(source_reg.NAMES) | {"auto"}
+        for raw_src in args.source:
+            if raw_src not in valid_sources:
+                _safe_write(
+                    sys.stderr,
+                    _STRINGS[err_lang]["err_invalid_source"].format(value=repr(raw_src)) + "\n",
+                )
+                return 2
+        selected_sources = list(args.source)
     max_ticks = None
     if max_tick_values or max_ticks_missing:
         try:
@@ -3796,6 +3862,7 @@ def run_cli(raw_argv=None) -> int:
             demo=args.demo,
             step=0,
             interval=args.interval,
+            sources=selected_sources,
         )
         budget_cfg = None
         if not args.demo and not args.no_budget:
@@ -3961,6 +4028,7 @@ def run_cli(raw_argv=None) -> int:
             summary=args.summary,
             markdown=args.markdown,
             json_output=args.json,
+            sources=selected_sources,
         )
 
     return _run_live_tty(
@@ -3978,6 +4046,7 @@ def run_cli(raw_argv=None) -> int:
         export_snapshot=export_snapshot,
         max_ticks=max_ticks,
         summary=args.summary,
+        sources=selected_sources,
     )
 
 
