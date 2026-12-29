@@ -929,7 +929,7 @@ def format_budget_runway(runway, *, lang: str = "en", compact: bool = False) -> 
     """
     if not isinstance(runway, dict):
         return ""
-    is_zh = lang == "zh"
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
     status = runway.get("status")
     if status == "exhausted":
         return "\u5df2\u8d85\u989d" if is_zh else "over"
@@ -4324,7 +4324,7 @@ def summarize_watch_window(snapshots, *, budget_usd=None) -> dict:
             final_sample["raw"],
             budget_cfg={"daily_usd": valid_budget},
         )
-        if final_runway is None and not _has_snapshot(final_sample["raw"]):
+        if final_runway is None:
             final_runway = compute_budget_runway(
                 _summary_normalized_snapshot(final_sample),
                 budget_cfg={"daily_usd": valid_budget},
@@ -4334,7 +4334,7 @@ def summarize_watch_window(snapshots, *, budget_usd=None) -> dict:
         final_sample["raw"],
         prev_sample["raw"] if prev_sample is not None else None,
     )
-    if final_trend is None and not _has_snapshot(final_sample["raw"]):
+    if final_trend is None:
         norm_cur = _summary_normalized_snapshot(final_sample)
         norm_prev = (
             _summary_normalized_snapshot(prev_sample)
@@ -4365,6 +4365,12 @@ def summarize_watch_window(snapshots, *, budget_usd=None) -> dict:
     }
 
 
+_SUMMARY_TERMINAL_EXT_RE = re.compile(
+    r"\.(?:txt|log|json|jsonl|py|md|yml|yaml|toml|csv|xml|html|css|"
+    r"pdf|xlsx|docx|pem|key|env|sh|cfg|ini|conf|db|sqlite|zip|tar|gz|bin|exe)\Z"
+)
+
+
 def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int = 0) -> int:
     """Consume space-separated multi-word path continuations in strictly O(N) time."""
     n = len(text)
@@ -4373,6 +4379,12 @@ def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int =
     plain_run = 0
     paren_depth = max(0, initial_paren_depth)
     allow_title_cont = True
+    head_scan = start - 1
+    while head_scan >= 0 and not text[head_scan].isspace() and text[head_scan] not in "/\\":
+        head_scan -= 1
+    head_leaf = text[head_scan + 1:start].rstrip(".,:")
+    prev_was_js_like = head_leaf.lower().endswith((".js", ".ts"))
+    prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(head_leaf))
 
     # Finish balanced ')' segment if initial match stopped right before it.
     if paren_depth > 0 and idx < n and text[idx] == ")":
@@ -4400,6 +4412,8 @@ def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int =
             break
         if text[idx] == ")" and paren_depth == 0:
             break
+        if text.startswith("\x00U", idx):
+            break
         tok_start = idx
         tok_paren_open = 0
         tok_paren_close = 0
@@ -4423,17 +4437,60 @@ def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int =
         if _SUMMARY_PRESERVED_SLASH_RE.match(tok):
             break
         tok_stripped = tok.rstrip(".,:")
+        if prev_had_ext:
+            break
+        if prev_was_js_like and tok_stripped.isalpha() and len(tok_stripped) >= 2 and tok_stripped.lower() not in _SUMMARY_PATH_STOP_WORDS:
+            best_end = tok_start + len(tok_stripped)
+            plain_run = 0
+            allow_title_cont = True
+            prev_was_js_like = False
+            prev_had_ext = False
+            continue
         if tok_stripped.lower() in _SUMMARY_PATH_STOP_WORDS:
+            # Bounded O(1) lookahead (<= 3 tokens) for connectors inside filenames like "notes with spaces.md".
+            has_path_ahead = False
+            look = idx
+            for _ in range(3):
+                while look < n and text[look].isspace():
+                    look += 1
+                if look >= n or text[look] in _SUMMARY_PATH_STOP_CHARS or text.startswith("\x00U", look):
+                    break
+                if text[look] == ")" and paren_depth == 0:
+                    break
+                lt_start = look
+                while look < n and not text[look].isspace() and text[look] not in _SUMMARY_PATH_STOP_CHARS:
+                    if text[look] == ")" and paren_depth == 0:
+                        break
+                    look += 1
+                ltok = text[lt_start:look]
+                ltok_s = ltok.rstrip(".,:")
+                if not ltok or _SUMMARY_PATH_PREFIX_STOP.match(ltok) or _SUMMARY_PRESERVED_SLASH_RE.match(ltok) or ltok.endswith("."):
+                    break
+                if "\\" in ltok or ("/" in ltok and not _SUMMARY_PRESERVED_SLASH_RE.match(ltok_s)):
+                    has_path_ahead = True
+                    break
+                if _SUMMARY_PATH_EXT_RE.search(ltok_s):
+                    has_path_ahead = True
+                    break
+            if has_path_ahead and plain_run <= 4:
+                plain_run += 1
+                prev_was_js_like = False
+                continue
             break
         if "\\" in tok or ("/" in tok and not _SUMMARY_PRESERVED_SLASH_RE.match(tok_stripped)):
             best_end = idx
             plain_run = 0
             allow_title_cont = True
+            leaf = tok_stripped.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            prev_was_js_like = leaf.lower().endswith((".js", ".ts"))
+            prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(leaf))
             continue
         if _SUMMARY_PATH_EXT_RE.search(tok_stripped):
             best_end = tok_start + len(tok_stripped)
             plain_run = 0
             allow_title_cont = True
+            prev_was_js_like = tok_stripped.lower().endswith((".js", ".ts"))
+            prev_had_ext = bool(_SUMMARY_TERMINAL_EXT_RE.search(tok_stripped))
             continue
         if (
             tok.startswith("(")
@@ -4444,24 +4501,29 @@ def _consume_summary_path_tail(text: str, start: int, initial_paren_depth: int =
             best_end = idx
             plain_run = 0
             allow_title_cont = True
+            prev_was_js_like = False
             continue
         if _SUMMARY_VERSION_TAG_RE.match(tok_stripped):
             best_end = tok_start + len(tok_stripped)
             plain_run = 0
             allow_title_cont = True
+            prev_was_js_like = False
             continue
         if _SUMMARY_DOTTED_NAME_RE.match(tok_stripped):
             best_end = tok_start + len(tok_stripped)
             plain_run = 0
             allow_title_cont = True
+            prev_was_js_like = tok_stripped.lower().endswith((".js", ".ts"))
             continue
         if tok.endswith("."):
             break
         if allow_title_cont and tok[0].isupper():
             best_end = idx
             plain_run = 0
+            prev_was_js_like = False
             continue
         allow_title_cont = False
+        prev_was_js_like = False
         plain_run += 1
         if plain_run > 6:
             break
@@ -4703,7 +4765,7 @@ def render_watch_summary_markdown(summary, *, lang: str = "en") -> str:
     All displayed string values undergo linear-time ANSI/C1/bidi/Cf stripping,
     local path redaction, and Markdown table/code escaping.
     """
-    is_zh = lang == "zh"
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
     missing = _SUMMARY_MISSING_ZH if is_zh else _SUMMARY_MISSING_EN
     title = "\u76d1\u63a7\u4f1a\u8bdd\u6458\u8981" if is_zh else "Watch Session Summary"
 

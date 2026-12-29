@@ -4378,6 +4378,29 @@ class OfficialBatchBudgetTests(unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
 
+    def test_r169_connector_filename_and_lowercase_js_dir_redaction(self):
+        from tokens_cli import quota_official
+
+        for raw in (
+            "/Users/alice/notes with spaces.md",
+            r"C:\Users\alice\notes with spaces.md",
+            "/Users/alice/docs/my notes with spaces.md",
+            r"\\server\share\notes with spaces.md",
+            "~/notes with spaces.md",
+            "file:///Users/alice/notes with spaces.md",
+            r"C:\Users\alice\Node.js projects",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("-", quota_official._md_cell(raw, fallback="-"))
+        self.assertEqual(
+            "https://example.com/ok report.txt",
+            quota_official._md_cell("/Users/alice/docs https://example.com/ok report.txt", fallback="-"),
+        )
+        self.assertIn(
+            "notes.md",
+            quota_official._md_cell("see /Users/alice/a.txt and notes.md", fallback="-"),
+        )
+
 
 
 

@@ -3662,6 +3662,50 @@ class WatchSessionSummaryTests(unittest.TestCase):
         hits = sample_home_re.findall(source_text)
         self.assertEqual(hits, [], f"Forbidden sample user-home path literals in watch_cli.py: {hits}")
 
+    def test_r169_nested_has_snapshot_connector_paths_url_boundary_and_zh_cn(self) -> None:
+        # P2-1: has_snapshot=True with nested today/totals still populates runway & trend
+        snaps = [
+            {
+                "has_snapshot": True,
+                "generated_at": "2026-12-29T10:00:00Z",
+                "timezone": "UTC",
+                "day": "2026-12-29",
+                "today": {"tokens": 1000, "cost_usd": 0.1},
+            },
+            {
+                "has_snapshot": True,
+                "generated_at": "2026-12-29T10:30:00Z",
+                "timezone": "UTC",
+                "day": "2026-12-29",
+                "today": {"tokens": 3000, "cost_usd": 0.3},
+            },
+        ]
+        summary = watch_cli.summarize_watch_window(snaps, budget_usd=10.0)
+        self.assertIsNotNone(summary["final_runway"])
+        self.assertIsNotNone(summary["final_trend"])
+        self.assertIn("监控会话摘要", watch_cli.render_watch_summary_markdown(summary, lang="zh-CN"))
+
+        # P1-1 + P2-2 + P2-3: connector filenames, lowercase Node.js projects, URL boundary
+        for raw in (
+            "/Users/alice/notes with spaces.md",
+            r"C:\Users\alice\notes with spaces.md",
+            "/Users/alice/docs/my notes with spaces.md",
+            r"\\server\share\notes with spaces.md",
+            "~/notes with spaces.md",
+            "file:///Users/alice/notes with spaces.md",
+            r"C:\Users\alice\Node.js projects",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("[redacted]", watch_cli._sanitize_summary_markdown_text(raw))
+        self.assertEqual(
+            "[redacted] https://example.com/ok report.txt",
+            watch_cli._sanitize_summary_markdown_text("/Users/alice/docs https://example.com/ok report.txt"),
+        )
+        self.assertIn(
+            "notes.md",
+            watch_cli._sanitize_summary_markdown_text("see /Users/alice/a.txt and notes.md"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

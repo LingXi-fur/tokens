@@ -610,7 +610,7 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
         has_ext, is_terminal, is_js_like, is_dotted = _md_tok_ext_flags(tok)
         if prev_was_terminal_ext:
             if prev_was_js_like and (
-                (tok[0].isupper() and tok.isalpha())
+                (tok.isalpha() and len(tok) >= 2 and tok.lower() not in _MD_PATH_CONNECTORS)
                 or (len(tok) > 1 and "\\" in tok and not (idx < n and text[idx] == "|"))
             ):
                 best_end = idx
@@ -621,6 +621,39 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
                 continue
             break
         if tok.lower() in _MD_PATH_CONNECTORS:
+            # Bounded O(1) lookahead (<= 3 tokens): allow connectors inside
+            # multi-word filenames/paths like "notes with spaces.md" while
+            # stopping before URLs, prefixes, or plain English prose.
+            has_path_ahead = False
+            look = idx
+            for _ in range(3):
+                while look < n and text[look].isspace():
+                    look += 1
+                if look >= n or text[look] in _MD_PATH_STOP_CHARS or text.startswith("\x00U", look):
+                    break
+                if text[look] == ")" and paren_depth == 0:
+                    break
+                lt_start = look
+                while look < n and not text[look].isspace() and text[look] not in _MD_PATH_STOP_CHARS:
+                    if text[look] == ")" and paren_depth == 0:
+                        break
+                    look += 1
+                ltok = text[lt_start:look]
+                if not ltok or _MD_PATH_PREFIX_STOP.match(ltok) or ltok.endswith("."):
+                    break
+                if "/" in ltok or "\\" in ltok:
+                    has_path_ahead = True
+                    break
+                l_ext, _l_term, _l_js, _l_dot = _md_tok_ext_flags(ltok)
+                if l_ext:
+                    has_path_ahead = True
+                    break
+            if has_path_ahead and plain_run <= 4:
+                plain_run += 1
+                prev_was_terminal_ext = False
+                prev_was_js_like = False
+                prev_was_dotted = False
+                continue
             break
         # Never swallow a standalone escape right before a Markdown pipe delimiter.
         if tok == "\\" and idx < n and text[idx] == "|":
@@ -650,7 +683,7 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
         if (
             prev_was_dotted
             and not tok.endswith(".")
-            and (_MD_VERSION_TOK_RE.match(tok) or (tok[0].isupper() and tok.isalpha()))
+            and (_MD_VERSION_TOK_RE.match(tok) or (tok.isalpha() and len(tok) >= 2 and tok.lower() not in _MD_PATH_CONNECTORS))
         ):
             best_end = idx
             plain_run = 0
