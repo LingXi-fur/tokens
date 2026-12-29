@@ -317,3 +317,27 @@ class PricingEvidenceTests(unittest.TestCase):
                 self.assertEqual(len(n_rows), 2)
                 self.assertTrue(all("neon_reference" not in r for r in n_rows))
                 self.assertIsNone(outcomes._record_rates(n_rows[0], rates))
+
+                # Mixed base Neon observations (True + False) must reject neon_reference.
+                (ag_dir / "n-bad.db").unlink()
+                write_db(str(ag_dir / "n-base-bad.db"), [
+                    (0, gen_blob("gemini-4-neon", "nb-bad", enums=("MODEL_PLACEHOLDER_M999",))),
+                ])
+                recs_base_mix = readers.read_all(sources=("antigravity",), use_cache=True)
+                n_rows = [r for r in recs_base_mix if r["model"] == "gemini-4-neon-s"]
+                self.assertEqual(len(n_rows), 1)
+                self.assertNotIn("neon_reference", n_rows[0])
+
+                # Calling resolve_selector_references twice directly is idempotent (no stale flag).
+                re_resolved = list(recs_cold)
+                antigravity_usage.resolve_selector_references(re_resolved)
+                re_neon = [r for r in re_resolved if r["model"] == "gemini-4-neon-s"]
+                self.assertEqual(len(re_neon), 1)
+                self.assertNotIn("neon_reference", re_neon[0])
+
+            # Duplicate f=2 inside a single kv entry must be rejected (no last-wins).
+            dup_f2_kv = _pb_str(1, "model_enum") + _pb_str(2, "MODEL_PLACEHOLDER_M999") + _pb_str(2, "MODEL_PLACEHOLDER_M530")
+            self.assertEqual(antigravity_usage._parse_kv_entry(dup_f2_kv), ("model_enum", None))
+            usage = _pb_varint(2, 10) + _pb_varint(3, 10) + _pb_varint(5, 0)
+            dup_f2_blob = _pb_bytes(1, _pb_bytes(4, usage) + _pb_str(19, "gemini-4-hydrogen-tiered-high") + _pb_bytes(20, dup_f2_kv))
+            self.assertIs(antigravity_usage._parse_gen_row(dup_f2_blob)["hydrogen_reference"], False)

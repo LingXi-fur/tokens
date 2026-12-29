@@ -1129,11 +1129,14 @@ def _parse_usage(raw_usage: bytes) -> tuple[int, int, int] | None:
 def _parse_kv_entry(raw_kv: bytes) -> tuple[str | None, bytes | None]:
     key = None
     val = None
+    val_seen = False
     for f, wt, v in _iter_fields(raw_kv):
         if f == 1 and wt == _WIRE_BYTES:
             key = _decode_utf8(v)
         elif f == 2 and wt == _WIRE_BYTES:
-            val = v
+            # Reject duplicate value fields instead of letting last-wins spoof evidence.
+            val = None if val_seen else v
+            val_seen = True
     return key, val
 
 
@@ -1474,6 +1477,7 @@ def resolve_selector_references(records):
     the last base observation. Do not mutate records shared with the cache.
     """
     base_seen = False
+    base_ok = True
     variants, hydrogen = [], []
     for index, row in enumerate(records):
         if row.get("source") != "antigravity":
@@ -1484,17 +1488,19 @@ def resolve_selector_references(records):
         if row.get("model") not in _NEON_NAMES:
             continue
         item = dict(row)
+        item.pop("neon_reference", None)
         matches = item.pop("_neon_slot", False) is True
         records[index] = item
         if item["model"] == "gemini-4-neon":
-            base_seen |= matches
+            base_seen = True
+            base_ok &= matches
         else:
             variants.append((item, matches))
     if not all(records[i].get("hydrogen_reference") is True for i in hydrogen):
         # Mixed selectors must not yield different raw CLI and dashboard costs.
         for i in hydrogen:
             records[i] = dict(records[i], hydrogen_reference=False)
-    if base_seen and all(matches for _, matches in variants):
+    if base_seen and base_ok and all(matches for _, matches in variants):
         for item, _ in variants:
             item["neon_reference"] = True
 
