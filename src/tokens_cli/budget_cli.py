@@ -905,12 +905,12 @@ def format_set_dry_run(plan, lang="en"):
             new_txt = removed_label if new_val is None else f"{new_val}%"
         elif field.startswith("tool_monthly_usd."):
             label = f"tool {field.split('.', 1)[1]}"
-            old_txt = unset_label if old_val is None else _format_usd(old_val)
-            new_txt = removed_label if new_val is None else _format_usd(new_val)
+            old_txt = unset_label if old_val is None else _format_usd(old_val, fallback="-" if lang == "en" else "—")
+            new_txt = removed_label if new_val is None else _format_usd(new_val, fallback="-" if lang == "en" else "—")
         else:
             label = field
-            old_txt = unset_label if old_val is None else _format_usd(old_val)
-            new_txt = removed_label if new_val is None else _format_usd(new_val)
+            old_txt = unset_label if old_val is None else _format_usd(old_val, fallback="-" if lang == "en" else "—")
+            new_txt = removed_label if new_val is None else _format_usd(new_val, fallback="-" if lang == "en" else "—")
         lines.append(_text(lang, "set_dry_run_change", label=label, old=old_txt, new=new_txt))
     return "\n".join(lines)
 
@@ -945,9 +945,9 @@ def progress_bar(percent, width=PROGRESS_WIDTH):
     return "[" + ("#" * filled) + ("-" * (safe_width - filled)) + "]"
 
 
-def _format_usd(amount, *, trim_whole=False):
+def _format_usd(amount, *, trim_whole=False, fallback="—"):
     if amount is None or not math.isfinite(amount):
-        return "—"
+        return fallback
     if trim_whole and amount == int(amount):
         return f"${int(amount):,}"
     if 0.0 < amount < 0.01:

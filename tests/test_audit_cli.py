@@ -3614,6 +3614,8 @@ class AuditCacheEfficiencyTests(unittest.TestCase):
             ("50k_csi", "\x1b[" + "38;5;" * 10000),
             ("50k_osc", "\x1b]0;" + "x" * 50000),
             ("50k_url", "https://example.com/" + "a/" * 25000),
+            ("50k_dotted_js_spaces", "/Users/" + "a.js " * 8000 + "b"),
+            ("50k_dotted_win_spaces", "C:\\Users\\" + "Node.js " * 5000 + "secret.json"),
         ):
             r_redos = {
                 "total_records": 1,
@@ -3626,6 +3628,105 @@ class AuditCacheEfficiencyTests(unittest.TestCase):
             audit_core.render_cache_efficiency_markdown(r_redos, lang="en")
             dt = time.perf_counter() - t0
             self.assertLess(dt, 0.5, f"ReDoS budget exceeded for {label}: {dt:.3f}s")
+
+    def test_r166_dotted_multiword_dir_path_redaction(self):
+        cases = [
+            (
+                "open C:\\Program Files (x86)\\My.App v2\\sub dir\\my file.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice smith/My (Work)/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open C:\\Users\\alice\\Node.js Projects\\secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice/Node.js Projects/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice/Node.js Projects/id_rsa done",
+                "open [path] done",
+            ),
+            (
+                "open file:///Users/alice/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open file:///Users/alice/Node.js Projects/sub dir/my file.json done",
+                "open [path] done",
+            ),
+            (
+                "open \\\\server\\share\\My.App v1\\secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open ~alice/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "file:///tmp/a.log openai/gpt-5",
+                "[path] openai/gpt-5",
+            ),
+            (
+                "/Users/alice/proj openai/gpt-5",
+                "[path] openai/gpt-5",
+            ),
+            (
+                "/Users/alice/a.log and/or foo",
+                "[path] and/or foo",
+            ),
+            (
+                "/Users/alice/a.log https://example.com/a/b 2026/12/29",
+                "[path] https://example.com/a/b 2026/12/29",
+            ),
+            (
+                "(/Users/alice/My.App v1/secret.json)",
+                "([path])",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, audit_core._redact_embedded_paths(raw))
+
+        # End-to-end markdown table verification
+        rep = {
+            "total_records": 2,
+            "complete": False,
+            "overall": {
+                "cacheable_tokens": 100,
+                "cache_read_tokens": 50,
+                "cache_write_tokens": 0,
+                "cache_hit_pct": 50.0,
+                "grade": "good",
+            },
+            "by_tool": [
+                {
+                    "tool": "C:\\Program Files (x86)\\My.App v2\\sub dir\\my file.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+                {
+                    "tool": "/Users/alice smith/My (Work)/My.App v1/secret.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+                {
+                    "tool": "C:\\Users\\alice\\Node.js Projects\\secret.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+            ],
+            "by_model": [],
+        }
+        md = audit_core.render_cache_efficiency_markdown(rep, lang="en")
+        md.encode("cp1252")
+        for leaked in ("v2", "v1", "sub dir", "my file.json", "secret.json", "Projects", "My.App", "Node.js"):
+            self.assertNotIn(leaked, md)
+        self.assertIn("| [path] | 50.0% | - | unpriced | GOOD |", md)
 
 
 if __name__ == "__main__":

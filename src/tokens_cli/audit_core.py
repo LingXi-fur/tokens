@@ -1929,33 +1929,60 @@ _MD_CTRL_SEP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 _MD_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
 _MD_PATH_SEG_NOPAREN = r"[^\s\\/`\"'<>|,;\])(\n]"
 _MD_PATH_PAREN_GRP = r"\([^\s\\/`\"'<>|,;\])(\n]{0,32}\)"
-_MD_PATH_NO_EXT = r"(?<!\.[a-zA-Z]{2})(?<!\.[a-zA-Z]{3})(?<!\.[a-zA-Z]{4})(?<!\.[a-zA-Z]{5})"
+_MD_PATH_NOT_START = (
+    r"(?!(?i:file:|https?://|ftp://)"
+    r"|[A-Za-z]:[\\/]|\\\\|//|~[A-Za-z0-9._-]{0,32}[\\/]|/"
+    r"|\d{4}/\d{2}/\d{2}\b"
+    r"|(?i:openai|anthropic|google|meta-llama|deepseek|mistral|qwen|zhipu|xai|cohere|openrouter|vendor)/)"
+)
+_MD_PATH_KNOWN_EXT = (
+    r"(?<!\.py)(?<!\.js)(?<!\.ts)(?<!\.md)(?<!\.sh)(?<!\.db)(?<!\.gz)"
+    r"(?<!\.log)(?<!\.txt)(?<!\.yml)(?<!\.csv)(?<!\.xml)(?<!\.css)(?<!\.pdf)"
+    r"(?<!\.pem)(?<!\.key)(?<!\.env)(?<!\.cfg)(?<!\.ini)(?<!\.zip)(?<!\.tar)"
+    r"(?<!\.bin)(?<!\.exe)(?<!\.tsx)(?<!\.jsx)"
+    r"(?<!\.json)(?<!\.yaml)(?<!\.toml)(?<!\.html)(?<!\.xlsx)(?<!\.docx)(?<!\.conf)"
+    r"(?<!\.jsonl)"
+)
 _MD_PATH_DIR_WORD = rf"(?:{_MD_PATH_SEG_NOPAREN}|{_MD_PATH_PAREN_GRP})+"
-_MD_PATH_DIR = rf"{_MD_PATH_DIR_WORD}(?:{_MD_PATH_NO_EXT}[ ]{_MD_PATH_DIR_WORD}){{0,4}}"
-_MD_PATH_TAIL = rf"{_MD_PATH_SEG}+(?:[ ]{_MD_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
+_MD_PATH_WIN_DIR = rf"{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}){{0,4}}"
+_MD_PATH_POSIX_EXT_CONT = (
+    rf"(?=[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}){{0,2}}[\\/]"
+    rf"(?:{_MD_PATH_DIR_WORD}(?:[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}){{0,2}}[\\/]"
+    rf"|{_MD_PATH_SEG}{{1,64}}(?:\.[A-Za-z0-9]{{1,8}}\b|_[A-Za-z0-9])))"
+)
+_MD_PATH_POSIX_DIR = (
+    rf"{_MD_PATH_DIR_WORD}"
+    rf"(?:(?:{_MD_PATH_KNOWN_EXT}|{_MD_PATH_POSIX_EXT_CONT})[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}){{0,4}}"
+)
+_MD_PATH_DIR_STEP = rf"(?:{_MD_PATH_WIN_DIR}\\|{_MD_PATH_POSIX_DIR}/)"
+_MD_PATH_TAIL = (
+    rf"{_MD_PATH_DIR_WORD}"
+    rf"(?:{_MD_PATH_KNOWN_EXT}(?:[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}){{0,2}}"
+    rf"[ ]{_MD_PATH_NOT_START}{_MD_PATH_DIR_WORD}\.[A-Za-z0-9]{{1,8}})?"
+)
 _MD_PATH_FILE_RE = re.compile(
-    rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL})?)?"
+    rf"\b(?i:file:)(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/){_MD_PATH_DIR_STEP}*({_MD_PATH_TAIL})?)?"
 )
 _MD_PATH_UNC_RE = re.compile(
     rf"(?<![A-Za-z0-9:])(?:\\\\|//){_MD_PATH_SEG}+(?:\\|/)"
-    rf"(?:{_MD_PATH_DIR}(?:\\|/))*({_MD_PATH_TAIL}(?:\\|/)?)?"
+    rf"{_MD_PATH_DIR_STEP}*({_MD_PATH_TAIL}(?:\\|/)?)?"
 )
 _MD_PATH_WIN_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
+    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]{_MD_PATH_DIR_STEP}*{_MD_PATH_TAIL}"
 )
 _MD_PATH_TILDE_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_MD_PATH_DIR}[\\/])*{_MD_PATH_TAIL}"
+    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/]{_MD_PATH_DIR_STEP}*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_ROOT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9._:/-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
-    rf"(?:{_MD_PATH_DIR}/)*{_MD_PATH_TAIL}"
+    r"(?<![A-Za-z0-9._:/-])/(?i:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    rf"(?:{_MD_PATH_POSIX_DIR}/)*{_MD_PATH_TAIL}"
 )
 _MD_PATH_WIN_ROOT_BS_RE = re.compile(
-    r"(?i)\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
-    rf"(?:{_MD_PATH_DIR}\\)*{_MD_PATH_TAIL}"
+    r"\\(?i:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
+    rf"(?:{_MD_PATH_WIN_DIR}\\)*{_MD_PATH_TAIL}"
 )
 _MD_PATH_POSIX_MULTI_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:/-])/(?:{_MD_PATH_DIR}/)+{_MD_PATH_TAIL}"
+    rf"(?<![A-Za-z0-9._:/-])/(?:{_MD_PATH_POSIX_DIR}/)+{_MD_PATH_TAIL}"
 )
 
 

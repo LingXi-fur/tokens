@@ -4484,6 +4484,18 @@ class BudgetSetDryRunTests(_TempCacheMixin, unittest.TestCase):
         )
         self.assertEqual(0, proc.returncode, proc.stderr)
 
+        # Non-finite values in manually constructed plans stay cp1252-safe in EN
+        nan_out = budget_cli.format_set_dry_run(
+            {
+                "changed": True,
+                "changes": [{"field": "monthly_usd", "before": float("nan"), "after": 100.0}],
+                "summary": {},
+            },
+            lang="en",
+        )
+        nan_out.encode("cp1252")
+        self.assertIn("- -> $100.00", nan_out)
+
 
 if __name__ == "__main__":
     unittest.main()
