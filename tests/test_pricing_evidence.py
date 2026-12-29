@@ -1,4 +1,6 @@
 """Scoped prices from an explicit provider offer or a validated catalog alias."""
+from __future__ import annotations
+
 from tests import _hermetic  # noqa: F401
 import unittest
 from datetime import datetime, timezone
@@ -351,3 +353,865 @@ class PricingEvidenceTests(unittest.TestCase):
             usage = _pb_varint(2, 10) + _pb_varint(3, 10) + _pb_varint(5, 0)
             dup_f2_blob = _pb_bytes(1, _pb_bytes(4, usage) + _pb_str(19, "gemini-4-hydrogen-tiered-high") + _pb_bytes(20, dup_f2_kv))
             self.assertIs(antigravity_usage._parse_gen_row(dup_f2_blob)["hydrogen_reference"], False)
+
+
+class CrossEnginePricingParityTests(unittest.TestCase):
+    """Cross-engine pricing parity: outcomes + doctor + pricing_catalog + cost_core.js."""
+
+    def setUp(self) -> None:
+        from tokens_cli import config, outcomes, pricing_overrides
+        import os
+
+        self._tmp = TemporaryDirectory(prefix="tokens-parity-")
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = self._tmp.name
+        self._orig_cache_dir = config.CACHE_DIR
+        self._orig_ov_env = os.environ.get(pricing_overrides.ENV_OVERRIDES_FILE)
+        config.CACHE_DIR = self.cache_dir
+        os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+        self._reset_rates_cache()
+
+        def _restore() -> None:
+            config.CACHE_DIR = self._orig_cache_dir
+            if self._orig_ov_env is None:
+                os.environ.pop(pricing_overrides.ENV_OVERRIDES_FILE, None)
+            else:
+                os.environ[pricing_overrides.ENV_OVERRIDES_FILE] = self._orig_ov_env
+            self._reset_rates_cache()
+
+        self.addCleanup(_restore)
+
+    @staticmethod
+    def _reset_rates_cache() -> None:
+        from tokens_cli import outcomes
+
+        outcomes._reference_rates._catalog_sig = None
+        outcomes._reference_rates._cache = None
+        outcomes._reference_rates._gemini_alias_keys = frozenset()
+
+    @staticmethod
+    def _make_record(
+        source: str,
+        model: str,
+        *,
+        parts: list[int] | None = None,
+        zen_free: bool | None = None,
+        hydrogen_reference: bool | None = None,
+        neon_reference: bool | None = None,
+        hidden: bool = False,
+        uncertain: bool = False,
+        day: str = "2026-12-26",
+    ) -> dict:
+        p = list(parts if parts is not None else [100_000, 50_000, 0, 0, 0])
+        total = sum(p)
+        rec = {
+            "source": source,
+            "model": model,
+            "date": day,
+            "ts": f"{day}T12:00:00Z",
+            "input": p[0],
+            "output": p[1],
+            "cache_read": p[2],
+            "cache_write": p[3],
+            "total": total,
+            "session": f"sess-{source}-{model}",
+            "billing": {"v": 1, "uncertain": uncertain, "parts": p},
+        }
+        if zen_free is not None:
+            rec["zen_free"] = zen_free
+        if hydrogen_reference is not None:
+            rec["hydrogen_reference"] = hydrogen_reference
+        if neon_reference is not None:
+            rec["neon_reference"] = neon_reference
+        if hidden:
+            rec["hidden"] = True
+        return rec
+
+    @staticmethod
+    def _scaled_cost(parts: list[int], rates: list) -> int:
+        from decimal import Decimal
+
+        scale = Decimal("1000000")
+        total = 0
+        for part, rate in zip(parts, rates):
+            if part and rate is not None:
+                total += int(part) * int((rate * scale).to_integral_exact())
+        return total
+
+    def _assert_engines_match(
+        self,
+        cases: list[dict],
+        *,
+        catalog: dict | None = None,
+        overrides: dict[str, dict] | None = None,
+        include_overrides: bool = True,
+    ) -> None:
+        from decimal import Decimal
+        import json
+        from tokens_cli import doctor, outcomes, pricing_overrides
+
+        pricing_catalog.clear_catalog(cache_dir=self.cache_dir)
+        pricing_overrides.clear_overrides(cache_dir=self.cache_dir)
+        if catalog is not None:
+            pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        if overrides:
+            for model_name, kwargs in overrides.items():
+                pricing_overrides.set_override(model_name, cache_dir=self.cache_dir, **kwargs)
+        self._reset_rates_cache()
+
+        rates_table = outcomes._reference_rates(include_overrides=include_overrides)
+        loaded_catalog = pricing_catalog.load_catalog(cache_dir=self.cache_dir)
+        now = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)
+
+        py_results: dict[str, dict] = {}
+        js_inputs: list[dict] = []
+
+        for case in cases:
+            cid = case["id"]
+            rec = case["record"]
+            parts, resolved = outcomes._model_rates(rec, rates_table)
+            priced = parts is not None and resolved is not None
+            self.assertEqual(case["priced"], priced, f"{cid}: outcomes._model_rates mismatch")
+
+            if "expected_rate0" in case:
+                if case["expected_rate0"] is None:
+                    self.assertIsNone(resolved, cid)
+                else:
+                    self.assertIsNotNone(resolved, cid)
+                    self.assertEqual(Decimal(case["expected_rate0"]), resolved[0], cid)
+
+            # Verify doctor.collect_pricing_coverage & doctor._pricing_reason.
+            if include_overrides:
+                cov = doctor.collect_pricing_coverage(
+                    sources=[rec["source"]],
+                    days=30,
+                    use_cache=False,
+                    now=now,
+                    records=[rec],
+                )
+                if priced:
+                    self.assertEqual(0, cov["unpriced_model_count"], f"{cid}: doctor should be priced")
+                    self.assertEqual(rec["total"], cov["totals"]["priced_tokens"], cid)
+                else:
+                    self.assertEqual(1, cov["unpriced_model_count"], f"{cid}: doctor should be unpriced")
+                    self.assertEqual(rec["total"], cov["totals"]["unpriced_tokens"], cid)
+                    row = cov["unpriced_models"][0]
+                    if "reason" in case:
+                        self.assertEqual(case["reason"], row["reason"], cid)
+                    if "missing_rates" in case:
+                        self.assertEqual(case["missing_rates"], row["missing_rates"], cid)
+
+            cost_scaled = self._scaled_cost(parts, resolved) if priced else 0
+            py_results[cid] = {
+                "priced": priced,
+                "cost_scaled": str(cost_scaled),
+                "rates": (
+                    [None if r is None else str(r) for r in resolved]
+                    if resolved is not None
+                    else None
+                ),
+            }
+
+            model_meta = {
+                "source": rec["source"],
+                "model": rec["model"],
+                "identity": rec["model"],
+                "hidden": bool(rec.get("hidden")),
+            }
+            for flag in ("zen_free", "hydrogen_reference", "neon_reference"):
+                if flag in rec:
+                    model_meta[flag] = rec[flag]
+            js_inputs.append({
+                "id": cid,
+                "model": model_meta,
+                "parts": rec["billing"]["parts"],
+                "total": rec["total"],
+                "day": rec["date"],
+                "uncertain": bool(rec["billing"].get("uncertain")),
+            })
+
+        # Verify filtered catalog + real Node cost_core.js when Node is available.
+        filtered_catalog = pricing_catalog.filter_catalog_for_models(
+            loaded_catalog,
+            [case["record"]["model"] for case in cases],
+            include_overrides=include_overrides,
+        )
+        if not HAVE_NODE:
+            return
+
+        js_payload = json.dumps({"cases": js_inputs, "catalog": filtered_catalog})
+        js_out = _run_cost_core(f"""
+            const input = {js_payload};
+            const cfg = CostCore.defaultConfig();
+            const out = {{}};
+            for (const c of input.cases) {{
+              const eff = CostCore.effectivePrice(c.model, cfg, input.catalog);
+              const cost = {{
+                schema: 1,
+                total_incomplete: false,
+                components: CostCore.parts.slice(),
+                models: [c.model],
+                rows: [[c.day, 0, c.parts, c.total, 1, c.uncertain]],
+              }};
+              const res = CostCore.compute(cost, {{
+                days: new Set([c.day]),
+                models: new Set([c.model.identity]),
+                config: cfg,
+                catalog: input.catalog,
+              }});
+              const entry = res.entries.length ? res.entries[0] : null;
+              out[c.id] = {{
+                priced: entry ? entry.fullPriced : false,
+                cost_scaled: entry ? entry.costScaled.toString() : '0',
+                rates: eff.entry ? eff.entry.rates.slice() : null,
+              }};
+            }}
+            return out;
+        """)
+
+        for case in cases:
+            cid = case["id"]
+            py = py_results[cid]
+            js = js_out[cid]
+            self.assertEqual(
+                py["priced"], js["priced"],
+                f"{cid}: Python vs cost_core.js priced drift (py={py}, js={js})",
+            )
+            self.assertEqual(
+                py["cost_scaled"], js["cost_scaled"],
+                f"{cid}: Python vs cost_core.js costScaled drift (py={py}, js={js})",
+            )
+            if py["priced"]:
+                self.assertIsNotNone(js["rates"], cid)
+                for slot, (py_r, js_r) in enumerate(zip(py["rates"], js["rates"])):
+                    if py_r is None:
+                        self.assertEqual("", js_r, f"{cid} slot {slot}")
+                    else:
+                        self.assertNotEqual("", js_r, f"{cid} slot {slot}")
+                        self.assertEqual(Decimal(py_r), Decimal(js_r), f"{cid} slot {slot}")
+
+    def test_cross_engine_parity_zen_free_gemini_alias_and_bidirectional_bare_lookup(self) -> None:
+        from tokens_cli import doctor
+
+        # Scenario A: No overrides, rich catalog exercising all 3 drift fixes.
+        catalog_a = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm", "openrouter"],
+            "prices": {
+                # Bare-only first-party entry (drift 3a: reverse lookup for openai/gpt-bare-only).
+                "gpt-bare-only": {
+                    "vendor": "openai",
+                    "rates": ["2", "8", "0.2", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                # Bare built-in entry in catalog (must NOT price anthropic/claude-opus-5.5).
+                "claude-opus-5.5": {
+                    "vendor": "anthropic",
+                    "rates": ["999", "999", "999", "999", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                # Prefixed-only OpenRouter entry (drift 3b: forward lookup for deepseek-or-only).
+                "deepseek/deepseek-or-only": {
+                    "vendor": "deepseek",
+                    "rates": ["0.3", "1.2", "0.006", "", "1.2"],
+                    "catalog": "openrouter",
+                    "catalog_label": "OpenRouter",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (OpenRouter)",
+                },
+                # Non-override catalog entry for deepseek-v4.1-flash-free: zen_free=True must win,
+                # while zen_free=False falls back to catalog.
+                "deepseek/deepseek-v4.1-flash-free": {
+                    "vendor": "deepseek",
+                    "rates": ["0.5", "2", "", "", ""],
+                    "catalog": "openrouter",
+                    "catalog_label": "OpenRouter",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (OpenRouter)",
+                },
+                # Vertex AI lower-priority bare fallbacks.
+                "vertex_ai/gemini-v-only": {
+                    "vendor": "vertex_ai-language-models",
+                    "rates": ["2", "12", "0.2", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "vertex_ai/claude-v-only": {
+                    "vendor": "vertex_ai-anthropic_models",
+                    "rates": ["3", "15", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                # Third-party resellers (must NEVER expand to bare names).
+                "bedrock/claude-reseller": {
+                    "vendor": "bedrock",
+                    "rates": ["4", "20", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "together_ai/deepseek-reseller": {
+                    "vendor": "together_ai",
+                    "rates": ["7", "35", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "vertex_ai/llama-reseller": {
+                    "vendor": "vertex_ai",
+                    "rates": ["5", "20", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                # LiteLLM gemini/ aliases (drift 2: strict source + model gating).
+                "gemini/gemini-4-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                "gemini-4-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "0.15", "", "7.5"],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                # Prefixed-only LiteLLM gemini alias (tests forward bare expansion keeps gate).
+                "gemini/gemini-4-prefixed-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.2", "6", "", "", "6"],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                # Cross-prefix alias key (must fail ^(?:gemini/)?gemini-... even on gemini source).
+                "google/gemini-4-cross-alias": {
+                    "vendor": "google",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                # Exact alias key coexisting with non-alias bare key: rejected exact alias
+                # must NOT fall back to reverse bare lookup on non-Google source.
+                "gemini/gemini-4-conflict": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+                "gemini-4-conflict": {
+                    "vendor": "gemini",
+                    "rates": ["2.5", "10", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                # Catalog beats Antigravity hydrogen_reference estimate.
+                "gemini-4-hydrogen-tiered-high": {
+                    "vendor": "google",
+                    "rates": ["4", "16", "0.4", "", "16"],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+            },
+        }
+
+        cases_a = [
+            # Drift 1: zen_free beats non-override catalog, enforces cache_write missing_component.
+            {
+                "id": "zen_free_beats_catalog",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 20_000, 0, 10_000]),
+                "priced": True,
+                "expected_rate0": "0",
+            },
+            {
+                "id": "zen_free_cache_write_unpriced",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 0, 25_000, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_write"],
+            },
+            {
+                "id": "zen_false_uses_openrouter_catalog",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=False, parts=[100_000, 50_000, 0, 0, 0]),
+                "priced": True,
+                "expected_rate0": "0.5",
+            },
+            # Drift 2: LiteLLM gemini/ alias gating.
+            {
+                "id": "gemini_alias_gemini_bare",
+                "record": self._make_record("gemini", "gemini-4-alias"),
+                "priced": True,
+                "expected_rate0": "1.5",
+            },
+            {
+                "id": "gemini_alias_antigravity_prefixed",
+                "record": self._make_record("antigravity", "gemini/gemini-4-alias"),
+                "priced": True,
+                "expected_rate0": "1.5",
+            },
+            {
+                "id": "gemini_alias_opencode_blocked",
+                "record": self._make_record("opencode", "gemini-4-alias"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_claude_blocked",
+                "record": self._make_record("claude", "gemini/gemini-4-alias"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_codex_blocked",
+                "record": self._make_record("codex", "gemini-4-alias"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_google_cross_prefix_blocked",
+                "record": self._make_record("gemini", "google/gemini-4-cross-alias"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_prefixed_only_gemini_ok",
+                "record": self._make_record("gemini", "gemini-4-prefixed-alias"),
+                "priced": True,
+                "expected_rate0": "1.2",
+            },
+            {
+                "id": "gemini_alias_prefixed_only_opencode_blocked",
+                "record": self._make_record("opencode", "gemini-4-prefixed-alias"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_exact_conflict_no_bare_fallthrough",
+                "record": self._make_record("opencode", "gemini/gemini-4-conflict"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "gemini_alias_missing_cache_write_component",
+                "record": self._make_record("gemini", "gemini-4-alias", parts=[100_000, 50_000, 0, 10_000, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_write"],
+            },
+            # Drift 3a: First-party reverse bare lookup.
+            {
+                "id": "reverse_first_party_openai_bare",
+                "record": self._make_record("codex", "openai/gpt-bare-only"),
+                "priced": True,
+                "expected_rate0": "2",
+            },
+            {
+                "id": "reverse_first_party_missing_cache_write",
+                "record": self._make_record("codex", "openai/gpt-bare-only", parts=[100_000, 50_000, 0, 10_000, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_write"],
+            },
+            {
+                "id": "reverse_vendor_mismatch_blocked",
+                "record": self._make_record("claude", "anthropic/gpt-bare-only"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "reverse_reseller_blocked",
+                "record": self._make_record("claude", "bedrock/gpt-bare-only"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "reverse_prefixed_builtin_not_from_bare_catalog",
+                "record": self._make_record("claude", "anthropic/claude-opus-5.5"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "builtin_beats_catalog_exact",
+                "record": self._make_record("claude", "claude-opus-5.5"),
+                "priced": True,
+                "expected_rate0": "4",
+            },
+            # Drift 3b: Forward bare-name expansion from prefixed-only catalog.
+            {
+                "id": "forward_openrouter_deepseek_bare",
+                "record": self._make_record("opencode", "deepseek-or-only"),
+                "priced": True,
+                "expected_rate0": "0.3",
+            },
+            {
+                "id": "forward_vertex_ai_gemini_bare",
+                "record": self._make_record("gemini", "gemini-v-only"),
+                "priced": True,
+                "expected_rate0": "2",
+            },
+            {
+                "id": "forward_vertex_ai_claude_bare",
+                "record": self._make_record("claude", "claude-v-only"),
+                "priced": True,
+                "expected_rate0": "3",
+            },
+            {
+                "id": "reseller_bedrock_never_expands_bare",
+                "record": self._make_record("claude", "claude-reseller"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "reseller_together_never_expands_bare",
+                "record": self._make_record("opencode", "deepseek-reseller"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "reseller_vertex_llama_never_expands_bare",
+                "record": self._make_record("opencode", "llama-reseller"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "reseller_bedrock_exact_still_prices",
+                "record": self._make_record("claude", "bedrock/claude-reseller"),
+                "priced": True,
+                "expected_rate0": "4",
+            },
+            # Family estimates: catalog > hydrogen_reference; neon_reference without catalog.
+            {
+                "id": "catalog_beats_hydrogen_estimate",
+                "record": self._make_record("antigravity", "gemini-4-hydrogen-tiered-high", hydrogen_reference=True),
+                "priced": True,
+                "expected_rate0": "4",
+            },
+            {
+                "id": "neon_estimate_active",
+                "record": self._make_record("antigravity", "gemini-4-neon-s", neon_reference=True),
+                "priced": True,
+                "expected_rate0": "3",
+            },
+            {
+                "id": "neon_estimate_cache_write_missing_component",
+                "record": self._make_record("antigravity", "gemini-4-neon-s", neon_reference=True, parts=[100_000, 50_000, 0, 5_000, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_write"],
+            },
+            {
+                "id": "neon_estimate_wrong_source_blocked",
+                "record": self._make_record("gemini", "gemini-4-neon-s", neon_reference=True),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+        ]
+        self._assert_engines_match(cases_a, catalog=catalog_a)
+
+        # Scenario B: No catalog cache, no overrides — strict zen_free + estimates only.
+        cases_b = [
+            {
+                "id": "zen_free_no_cache_priced",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 20_000, 0, 10_000]),
+                "priced": True,
+                "expected_rate0": "0",
+            },
+            {
+                "id": "zen_free_no_cache_cache_write_missing",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 0, 10_000, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_write"],
+            },
+            {
+                "id": "zen_free_false_unpriced",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=False),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "zen_free_missing_flag_unpriced",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free"),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "zen_free_wrong_source_unpriced",
+                "record": self._make_record("codex", "deepseek-v4.1-flash-free", zen_free=True),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "zen_free_wrong_model_unpriced",
+                "record": self._make_record("opencode", "other-free", zen_free=True),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "zen_free_hidden_unpriced",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, hidden=True),
+                "priced": False,
+                "reason": doctor.REASON_UNKNOWN_MODEL,
+                "missing_rates": [],
+            },
+            {
+                "id": "hydrogen_estimate_no_cache_priced",
+                "record": self._make_record("antigravity", "gemini-4-hydrogen-tiered-high", hydrogen_reference=True),
+                "priced": True,
+                "expected_rate0": "1.50",
+            },
+        ]
+        self._assert_engines_match(cases_b, catalog=None)
+
+        # Scenario C: User overrides take strict highest precedence (override > zen_free,
+        # partial None override never falls back to zen_free or built-in, override bypasses
+        # LiteLLM gemini/ source gate, override on canonical never leaks to alias).
+        overrides_c = {
+            "deepseek-v4.1-flash-free": {"input_rate": "1", "output_rate": "2"},
+            "claude-opus-5.5": {"input_rate": "3", "output_rate": "9"},
+            "claude-sonnet-5-5-high": {"input_rate": "1", "output_rate": "4"},
+            "claude-sonnet-5.5": {"input_rate": "7", "output_rate": "21"},
+            "gemini-4-alias": {"input_rate": "0.5", "output_rate": "2.5"},
+            "gemini-4-neon-s": {"input_rate": "2", "output_rate": "6"},
+        }
+        cases_c = [
+            {
+                "id": "override_beats_zen_free_when_used_parts_covered",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 0, 0, 0]),
+                "priced": True,
+                "expected_rate0": "1",
+            },
+            {
+                "id": "override_partial_none_never_falls_back_to_zen_free",
+                "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 50_000, 0, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_read"],
+            },
+            {
+                "id": "override_partial_none_never_falls_back_to_builtin",
+                "record": self._make_record("claude", "claude-opus-5.5", parts=[100_000, 50_000, 100_000, 0, 0]),
+                "priced": False,
+                "reason": doctor.REASON_MISSING_RATE,
+                "missing_rates": ["cache_read"],
+            },
+            {
+                "id": "override_builtin_covered_parts",
+                "record": self._make_record("claude", "claude-opus-5.5", parts=[100_000, 50_000, 0, 0, 0]),
+                "priced": True,
+                "expected_rate0": "3",
+            },
+            {
+                "id": "override_on_alias_exact_name",
+                "record": self._make_record("antigravity", "claude-sonnet-5-5-high"),
+                "priced": True,
+                "expected_rate0": "1",
+            },
+            {
+                "id": "override_on_canonical_does_not_leak_to_alias",
+                "record": self._make_record("antigravity", "claude-sonnet-5-5-medium"),
+                "priced": True,
+                "expected_rate0": "2",
+            },
+            {
+                "id": "override_bypasses_litellm_gemini_alias_source_gate",
+                "record": self._make_record("opencode", "gemini-4-alias"),
+                "priced": True,
+                "expected_rate0": "0.5",
+            },
+            {
+                "id": "override_beats_neon_estimate",
+                "record": self._make_record("antigravity", "gemini-4-neon-s", neon_reference=True),
+                "priced": True,
+                "expected_rate0": "2",
+            },
+        ]
+        self._assert_engines_match(cases_c, catalog=catalog_a, overrides=overrides_c)
+
+        # Scenario D: include_overrides=False (e.g. --demo / --anonymize) ignores overrides.
+        self._assert_engines_match(
+            [
+                {
+                    "id": "no_overrides_restores_zen_free",
+                    "record": self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[100_000, 50_000, 50_000, 0, 0]),
+                    "priced": True,
+                    "expected_rate0": "0",
+                },
+                {
+                    "id": "no_overrides_restores_gemini_alias_gate",
+                    "record": self._make_record("opencode", "gemini-4-alias"),
+                    "priced": False,
+                },
+            ],
+            catalog=catalog_a,
+            overrides=overrides_c,
+            include_overrides=False,
+        )
+
+    def test_downstream_outcomes_budget_and_audit_honor_zen_free_and_gating(self) -> None:
+        from datetime import date
+        from decimal import Decimal
+        from tokens_cli import audit_cli, budget_cli, outcomes
+
+        catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm", "openrouter"],
+            "prices": {
+                "gpt-bare-only": {
+                    "vendor": "openai",
+                    "rates": ["2", "8", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (LiteLLM)",
+                },
+                "deepseek/deepseek-or-only": {
+                    "vendor": "deepseek",
+                    "rates": ["1", "4", "", "", ""],
+                    "catalog": "openrouter",
+                    "catalog_label": "OpenRouter",
+                    "date": "2026-12-26",
+                    "tier": "Catalog rate (OpenRouter)",
+                },
+                "gemini-4-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        self._reset_rates_cache()
+
+        records = [
+            # Priced $0 via zen_free.
+            self._make_record("opencode", "deepseek-v4.1-flash-free", zen_free=True, parts=[1_000_000, 0, 0, 0, 0]),
+            # Priced $2 via reverse first-party bare lookup.
+            self._make_record("codex", "openai/gpt-bare-only", parts=[1_000_000, 0, 0, 0, 0]),
+            # Priced $1 via forward OpenRouter bare lookup.
+            self._make_record("opencode", "deepseek-or-only", parts=[1_000_000, 0, 0, 0, 0]),
+            # Blocked by LiteLLM gemini/ alias gate on opencode -> unpriced!
+            self._make_record("opencode", "gemini-4-alias", parts=[500_000, 0, 0, 0, 0]),
+        ]
+
+        windows = outcomes.session_windows(records)
+        self.assertEqual(Decimal("0"), windows["sess-opencode-deepseek-v4.1-flash-free"]["cost"])
+        self.assertTrue(windows["sess-opencode-deepseek-v4.1-flash-free"]["cost_estimated"])
+        self.assertEqual(Decimal("2"), windows["sess-codex-openai/gpt-bare-only"]["cost"])
+        self.assertEqual(Decimal("1"), windows["sess-opencode-deepseek-or-only"]["cost"])
+        self.assertFalse(windows["sess-opencode-gemini-4-alias"]["cost_estimated"])
+        self.assertEqual(Decimal("0"), windows["sess-opencode-gemini-4-alias"]["cost"])
+
+        budget = budget_cli.compute_status(records, today=date(2026, 12, 26), tz_name="UTC")
+        self.assertAlmostEqual(3.0, budget["month_spent_usd"], places=6)
+        self.assertEqual(3_000_000, budget["priced_tokens"])
+        self.assertEqual(500_000, budget["unpriced_tokens"])
+
+        audit_rep = audit_cli.build_audit(
+            records, period="week", today=date(2026, 12, 26), tz_name="UTC",
+        )
+        self.assertAlmostEqual(3.0, audit_rep["metrics"]["cost_usd"]["current"], places=6)
+        self.assertEqual(500_000, audit_rep["metrics"]["unpriced_tokens"]["current"])
+
+    def test_reference_rates_metadata_isolation_and_gemini_alias_keys(self) -> None:
+        from decimal import Decimal
+        from tokens_cli import outcomes, pricing_overrides
+
+        catalog = {
+            "schema": 1,
+            "updated_at": "2026-12-26T00:00:00Z",
+            "sources": ["litellm"],
+            "prices": {
+                "gemini/gemini-4-meta-alias": {
+                    "vendor": "gemini",
+                    "rates": ["1.5", "7.5", "", "", ""],
+                    "catalog": "litellm",
+                    "catalog_label": "LiteLLM",
+                    "date": "2026-12-26",
+                    "tier": "LiteLLM alias → gemini/gemini-base",
+                },
+            },
+        }
+        pricing_catalog.save_catalog(catalog, cache_dir=self.cache_dir)
+        self._reset_rates_cache()
+
+        rates = outcomes._reference_rates()
+        self.assertIsInstance(rates, dict)
+        self.assertIn("gemini/gemini-4-meta-alias", outcomes._reference_rates._gemini_alias_keys)
+        self.assertIn("gemini-4-meta-alias", outcomes._reference_rates._gemini_alias_keys)
+
+        # A caller-supplied plain dict must never inherit cached _gemini_alias_keys metadata.
+        plain_rates = {"gemini-4-meta-alias": [Decimal("9"), Decimal("9"), None, None, None]}
+        opencode_rec = self._make_record("opencode", "gemini-4-meta-alias")
+        self.assertIsNone(outcomes._record_rates(opencode_rec, rates))
+        self.assertEqual(
+            [Decimal("9"), Decimal("9"), None, None, None],
+            outcomes._record_rates(opencode_rec, plain_rates),
+        )
+
+        # Adding a user override lifts the LiteLLM gemini/ gate for that key.
+        pricing_overrides.set_override(
+            "gemini-4-meta-alias", input_rate="2", output_rate="6", cache_dir=self.cache_dir,
+        )
+        rates_ov = outcomes._reference_rates()
+        self.assertNotIn("gemini-4-meta-alias", outcomes._reference_rates._gemini_alias_keys)
+        self.assertEqual(
+            [Decimal("2"), Decimal("6"), None, None, None],
+            outcomes._record_rates(opencode_rec, rates_ov),
+        )
+
+        # Clearing cache and overrides resets _gemini_alias_keys cleanly.
+        pricing_catalog.clear_catalog(cache_dir=self.cache_dir)
+        pricing_overrides.clear_overrides(cache_dir=self.cache_dir)
+        self._reset_rates_cache()
+        outcomes._reference_rates()
+        self.assertEqual(frozenset(), outcomes._reference_rates._gemini_alias_keys)

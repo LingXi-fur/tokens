@@ -112,6 +112,76 @@ def _builtin_reference_rates():
     return rates
 
 
+_ZEN_FREE_RATES = (Decimal(0), Decimal(0), Decimal(0), None, Decimal(0))
+_GEMINI_ALIAS_TIER_PREFIX = "LiteLLM alias → gemini/"
+_GEMINI_ALIAS_SOURCES = frozenset({"gemini", "antigravity"})
+_GEMINI_ALIAS_MODEL_RE = re.compile(r"^(?:gemini/)?gemini-[A-Za-z0-9._-]+\Z")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class _RatesTable(dict):
+    """dict[str, list[Decimal | None]] carrying source provenance for parity.
+
+    Subclasses ``dict`` so existing callers keep a normal mapping contract while
+    ``_record_rates`` can enforce ``cost_core.js`` precedence, LiteLLM
+    ``gemini/`` alias source gating, and reverse first-party prefix lookup
+    without leaking global mutable state across snapshots or plain-dict callers.
+    """
+
+    def __init__(
+        self,
+        *args,
+        override_keys=frozenset(),
+        catalog_keys=frozenset(),
+        gemini_alias_keys=frozenset(),
+        catalog_bare_entries=None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.override_keys = frozenset(override_keys)
+        self.catalog_keys = frozenset(catalog_keys)
+        self.gemini_alias_keys = frozenset(gemini_alias_keys)
+        self.catalog_bare_entries = dict(catalog_bare_entries or {})
+
+
+def _is_litellm_gemini_alias(spec):
+    if not isinstance(spec, dict):
+        return False
+    tier = spec.get("tier")
+    if not isinstance(tier, str):
+        return False
+    cleaned = _CONTROL_CHAR_RE.sub("", tier).strip()
+    return cleaned.startswith(_GEMINI_ALIAS_TIER_PREFIX)
+
+
+def _allows_gemini_alias(source, model):
+    return (
+        source in _GEMINI_ALIAS_SOURCES
+        and isinstance(model, str)
+        and _GEMINI_ALIAS_MODEL_RE.match(model) is not None
+    )
+
+
+def _parse_catalog_rates(spec, pricing_catalog_mod):
+    if not isinstance(spec, dict):
+        return None
+    raw_rates = spec.get("rates")
+    if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+        return None
+    parsed = []
+    has_any = False
+    for value in raw_rates:
+        clean = pricing_catalog_mod.validate_rate(value)
+        if clean is None:
+            return None
+        if clean == "":
+            parsed.append(None)
+        else:
+            parsed.append(Decimal(clean))
+            has_any = True
+    return parsed if has_any else None
+
+
 def _reference_rates(*, include_overrides=True):
     """Return official rates from cost_core.js, with optional catalog fallback
     and highest-priority local user overrides.
@@ -137,64 +207,90 @@ def _reference_rates(*, include_overrides=True):
     if cat_sig is None and ov_sig is None:
         _reference_rates._cache = builtin
         _reference_rates._catalog_sig = None
+        _reference_rates._gemini_alias_keys = frozenset()
         return builtin
     sig = (cat_sig, ov_sig, bool(include_overrides))
     if getattr(_reference_rates, "_catalog_sig", None) == sig:
         cached = getattr(_reference_rates, "_cache", None)
         if cached is not None:
+            _reference_rates._gemini_alias_keys = getattr(
+                cached, "gemini_alias_keys", frozenset(),
+            )
             return cached
-    merged = {}
+    merged_dict = {}
+    catalog_keys = set()
+    gemini_alias_keys = set()
+    catalog_bare_entries = {}
     if cat_sig is not None:
         catalog = pricing_catalog.load_catalog()
         if isinstance(catalog, dict) and isinstance(catalog.get("prices"), dict):
             prices = catalog["prices"]
-            for model, spec in prices.items():
-                if not isinstance(model, str) or model in builtin or not isinstance(spec, dict):
+            ordered_items = sorted(
+                ((k, v) for k, v in prices.items() if isinstance(k, str)),
+                key=lambda kv: kv[0],
+            )
+            for model, spec in ordered_items:
+                if not model or model in builtin:
                     continue
-                raw_rates = spec.get("rates")
-                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                parsed = _parse_catalog_rates(spec, pricing_catalog)
+                if parsed is None:
                     continue
-                merged[model] = [
-                    None if value == "" else Decimal(value)
-                    for value in raw_rates
-                ]
+                is_alias = _is_litellm_gemini_alias(spec)
+                merged_dict[model] = parsed
+                catalog_keys.add(model)
+                if is_alias:
+                    gemini_alias_keys.add(model)
+                if "/" not in model:
+                    vendor = pricing_catalog._clean_text(spec.get("vendor") or "", 64).lower()
+                    if vendor:
+                        catalog_bare_entries[model] = (vendor, parsed, is_alias)
             # Second pass: also expose bare keys for first-party vendor prefixes
             # from already-cached catalogs without overriding exact/built-in rates.
-            for model, spec in prices.items():
-                if not isinstance(model, str) or not isinstance(spec, dict):
-                    continue
+            for model, spec in ordered_items:
                 bare = pricing_catalog.first_party_bare_name(model)
-                if not bare or bare in builtin or bare in merged:
+                if not bare or bare in builtin or bare in merged_dict:
                     continue
-                raw_rates = spec.get("rates")
-                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                parsed = _parse_catalog_rates(spec, pricing_catalog)
+                if parsed is None:
                     continue
-                merged[bare] = [
-                    None if value == "" else Decimal(value)
-                    for value in raw_rates
-                ]
+                merged_dict[bare] = parsed
+                catalog_keys.add(bare)
+                if _is_litellm_gemini_alias(spec):
+                    gemini_alias_keys.add(bare)
             # Third pass: lower-priority fallback for vertex_ai/gemini-* and
             # vertex_ai/claude-* from already-cached catalogs.
-            for model, spec in prices.items():
-                if not isinstance(model, str) or not isinstance(spec, dict):
-                    continue
+            for model, spec in ordered_items:
                 bare = pricing_catalog.vertex_ai_bare_name(model)
-                if not bare or bare in builtin or bare in merged:
+                if not bare or bare in builtin or bare in merged_dict:
                     continue
-                raw_rates = spec.get("rates")
-                if not isinstance(raw_rates, list) or len(raw_rates) != 5:
+                parsed = _parse_catalog_rates(spec, pricing_catalog)
+                if parsed is None:
                     continue
-                merged[bare] = [
-                    None if value == "" else Decimal(value)
-                    for value in raw_rates
-                ]
-    merged.update(builtin)
+                merged_dict[bare] = parsed
+                catalog_keys.add(bare)
+                if _is_litellm_gemini_alias(spec):
+                    gemini_alias_keys.add(bare)
+    merged_dict.update(builtin)
+    catalog_keys.difference_update(builtin)
+    gemini_alias_keys.difference_update(builtin)
+    override_keys = set()
     if ov_sig is not None:
         override_rates = pricing_overrides.to_decimal_rates()
         if override_rates:
-            merged.update(override_rates)
+            merged_dict.update(override_rates)
+            override_keys.update(override_rates)
+            catalog_keys.difference_update(override_rates)
+            gemini_alias_keys.difference_update(override_rates)
+    merged = _RatesTable(
+        merged_dict,
+        override_keys=override_keys,
+        catalog_keys=catalog_keys,
+        gemini_alias_keys=gemini_alias_keys,
+        catalog_bare_entries=catalog_bare_entries,
+    )
     _reference_rates._cache = merged
     _reference_rates._catalog_sig = sig
+    _reference_rates._gemini_alias_keys = merged.gemini_alias_keys
     return merged
 
 
@@ -234,19 +330,73 @@ def _extra_excludes():
 
 
 def _record_rates(record, rates_table):
-    """Exact local or catalog rates precede a source-scoped family estimate."""
+    """Resolve 5-slot Decimal rates matching cost_core.js priority and gating.
+
+    Strict precedence (aligned with dashboard CostCore.effectivePrice):
+    1. Local user override (exact model match; never falls back to zen_free
+       or estimates when a component rate is None).
+    2. Built-in official reference rates (including COST_ALIASES) and the
+       source/evidence-scoped OpenCode Zen free tier (``zen_free=True``).
+    3. Cached public catalog rates (exact match, forward first-party /
+       vertex_ai bare expansion, or reverse first-party prefix -> bare
+       lookup with vendor match), subject to LiteLLM ``gemini/`` alias
+       source/model gating.
+    4. Source/evidence-scoped Antigravity family estimates
+       (``hydrogen_reference`` / ``neon_reference``).
+    """
     model = record.get("model")
-    if not isinstance(model, str) or record.get("hidden"):
+    if not isinstance(model, str) or not model or record.get("hidden"):
         return None
-    if model in rates_table:
+    source = record.get("source")
+    is_table = isinstance(rates_table, _RatesTable)
+    catalog_keys = rates_table.catalog_keys if is_table else ()
+    gemini_alias_keys = rates_table.gemini_alias_keys if is_table else ()
+
+    # 1. User overrides, built-in official entries, or caller-supplied plain
+    # dict rates take precedence over zen_free, catalog, and family estimates.
+    if model in rates_table and model not in catalog_keys:
         return rates_table[model]
+
+    # 2. Source- and evidence-scoped OpenCode Zen free offer beats non-override
+    # public catalog entries. Keep in sync with cost_core.js: never apply on
+    # model name alone or for records from another source.
+    if (
+        source == "opencode"
+        and model == "deepseek-v4.1-flash-free"
+        and record.get("zen_free") is True
+    ):
+        return list(_ZEN_FREE_RATES)
+
+    # 3. Cached public catalog match (exact/forward-bare first; reverse
+    # first-party prefix -> bare lookup only when no exact entry exists).
+    if model in rates_table:
+        if model not in gemini_alias_keys or _allows_gemini_alias(source, model):
+            return rates_table[model]
+    elif is_table and "/" in model and rates_table.catalog_bare_entries:
+        from . import pricing_catalog
+        bare = pricing_catalog.first_party_bare_name(model)
+        if bare:
+            bare_entry = rates_table.catalog_bare_entries.get(bare)
+            if bare_entry is not None:
+                vendor, bare_rates, is_alias = bare_entry
+                if vendor == model.partition("/")[0]:
+                    if not is_alias or _allows_gemini_alias(source, model):
+                        return bare_rates
+
+    # 4. Source- and evidence-scoped Antigravity family estimates.
     # Keep in sync with cost_core.js. Do not inherit another model's user
     # override, apply the alias on other routes, or rename the recorded model.
-    if (record.get("source") == "antigravity" and model == "gemini-4-hydrogen-tiered-high"
-            and record.get("hydrogen_reference") is True):
+    if (
+        source == "antigravity"
+        and model == "gemini-4-hydrogen-tiered-high"
+        and record.get("hydrogen_reference") is True
+    ):
         return _builtin_reference_rates().get("gemini-4-hydrogen")
-    if (record.get("source") == "antigravity" and model == "gemini-4-neon-s"
-            and record.get("neon_reference") is True):
+    if (
+        source == "antigravity"
+        and model == "gemini-4-neon-s"
+        and record.get("neon_reference") is True
+    ):
         return _builtin_reference_rates().get("gemini-4-neon")
     return None
 

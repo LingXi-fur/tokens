@@ -10,6 +10,8 @@ Hard guarantees:
   dropped.
 - Local cache is written atomically with ``0600`` permissions on POSIX.
 """
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -61,6 +63,7 @@ FIRST_PARTY_VENDOR_PREFIXES = (
     "zhipu/",
     "stepfun/",
 )
+_SORTED_FIRST_PARTY_PREFIXES = tuple(sorted(FIRST_PARTY_VENDOR_PREFIXES))
 VERTEX_AI_PREFIX = "vertex_ai/"
 VERTEX_AI_FIRST_PARTY_BARE_PREFIXES = ("gemini-", "claude-")
 DEFAULT_SEARCH_LIMIT = 20
@@ -1108,23 +1111,54 @@ def _validate_catalog_spec(spec):
 def lookup_catalog_entry(catalog, model_name):
     """Look up a validated entry for *model_name* in *catalog*.
 
-    Exact entries take precedence. A first-party prefix may fall back to
-    a bare entry from the same vendor. Resellers require their own rates.
+    Precedence:
+    1. Exact key match in ``catalog["prices"]``.
+    2. Reverse first-party prefix lookup: a first-party prefixed name
+       (``openai/gpt-foo``) falls back to an exact bare entry (``gpt-foo``)
+       whose vendor matches the prefix.
+    3. Forward bare-name expansion (for bare names without ``/``):
+       a) first-party prefixed keys (``FIRST_PARTY_VENDOR_PREFIXES``, sorted
+          deterministically), e.g. OpenRouter ``deepseek/deepseek-foo``;
+       b) lower-priority ``vertex_ai/gemini-*`` or ``vertex_ai/claude-*``
+          fallback (sorted deterministically).
+    Third-party resellers (``bedrock/``, ``azure/``, ``together_ai/``, etc.)
+    never expand in either direction and require their own exact rates.
     """
     if not isinstance(catalog, dict) or not isinstance(model_name, str) or not model_name:
         return None
     raw_prices = catalog.get("prices")
     if not isinstance(raw_prices, dict):
         return None
-    spec = raw_prices.get(model_name)
-    if spec is None:
+    if model_name in raw_prices:
+        return _validate_catalog_spec(raw_prices[model_name])
+    if "/" in model_name:
         bare = first_party_bare_name(model_name)
         if not bare:
             return None
         spec = raw_prices.get(bare)
-        if not isinstance(spec, dict) or spec.get("vendor") != model_name.partition("/")[0]:
+        if not isinstance(spec, dict):
             return None
-    return _validate_catalog_spec(spec)
+        vendor = _clean_text(spec.get("vendor") or "", 64).lower()
+        if vendor != model_name.partition("/")[0]:
+            return None
+        return _validate_catalog_spec(spec)
+    # Forward bare-name expansion: directly priced first-party vendor prefixes first.
+    for prefix in _SORTED_FIRST_PARTY_PREFIXES:
+        candidate = raw_prices.get(prefix + model_name)
+        if candidate is None:
+            continue
+        entry = _validate_catalog_spec(candidate)
+        if entry is not None:
+            return entry
+    # Lower-priority fallback for vertex_ai/gemini-* and vertex_ai/claude-*.
+    if model_name == model_name.lower() and model_name.startswith(VERTEX_AI_FIRST_PARTY_BARE_PREFIXES):
+        for key in sorted(k for k in raw_prices if isinstance(k, str)):
+            if vertex_ai_bare_name(key) != model_name:
+                continue
+            entry = _validate_catalog_spec(raw_prices[key])
+            if entry is not None:
+                return entry
+    return None
 
 
 def filter_catalog_for_models(catalog, model_names, builtin_names=None, *, include_overrides=True):
