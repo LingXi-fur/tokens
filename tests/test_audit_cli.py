@@ -3729,5 +3729,467 @@ class AuditCacheEfficiencyTests(unittest.TestCase):
         self.assertIn("| [path] | 50.0% | - | unpriced | GOOD |", md)
 
 
+class DigestPeriodCompareTests(unittest.TestCase):
+    """Tests for digest.compare_digests and render_digest_comparison_markdown."""
+
+    @staticmethod
+    def _build_period(
+        *,
+        since="2026-12-15",
+        until="2026-12-21",
+        days=7,
+        total_tokens=1_000,
+        total_cost=10.0,
+        unpriced_tokens=0,
+        tools=None,
+        models=None,
+        projects=None,
+        anonymized=False,
+    ):
+        return {
+            "since": since,
+            "until": until,
+            "days": days,
+            "total_tokens": total_tokens,
+            "total_cost": total_cost,
+            "unpriced_tokens": unpriced_tokens,
+            "tools": tools if tools is not None else [],
+            "models": models if models is not None else [],
+            "projects": projects if projects is not None else [],
+            "anonymized": anonymized,
+        }
+
+    @staticmethod
+    def _md_cols(line):
+        escaped = False
+        cols = 0
+        for ch in line:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+            elif ch == "|":
+                cols += 1
+        return cols
+
+    def _assert_constant_columns(self, md, expected_cols=7):
+        for line in md.splitlines():
+            if line.startswith("|"):
+                self.assertEqual(expected_cols, self._md_cols(line), line)
+
+    def _assert_no_negative_zero(self, text):
+        self.assertIsNone(re.search(r"-0\.0+(?![0-9])", text), text)
+
+    def test_compare_digests_exact_decimal_and_both_schemas(self):
+        from tokens_cli import digest
+
+        cur_raw = self._build_period(
+            since="2026-12-15", until="2026-12-21", days=7,
+            total_tokens=1_500, total_cost=0.3,
+            tools=[
+                {"name": "claude", "tokens": 1_000, "cost": 0.2},
+                {"name": "codex", "tokens": 500, "cost": 0.1},
+            ],
+            models=[
+                {"name": "openai/gpt-5", "tokens": 1_000, "cost": 0.2},
+                {"name": "zhipu/glm-5.4", "tokens": 500, "cost": 0.1},
+            ],
+            projects=[
+                {"label": "/opt/work/alpha", "tokens": 1_500, "cost": 0.3},
+            ],
+        )
+        prev_raw = self._build_period(
+            since="2026-12-08", until="2026-12-14", days=7,
+            total_tokens=1_000, total_cost=0.1,
+            tools=[
+                {"name": "claude", "tokens": 800, "cost": 0.08},
+                {"name": "gemini", "tokens": 200, "cost": 0.02},
+            ],
+            models=[
+                {"name": "openai/gpt-5", "tokens": 1_000, "cost": 0.1},
+            ],
+            projects=[
+                {"label": "/opt/work/alpha", "tokens": 1_000, "cost": 0.1},
+            ],
+        )
+        cur_snap = copy.deepcopy(cur_raw)
+        prev_snap = copy.deepcopy(prev_raw)
+
+        cmp_res = digest.compare_digests(cur_raw, prev_raw)
+        self.assertEqual(cur_snap, cur_raw)
+        self.assertEqual(prev_snap, prev_raw)
+        self.assertEqual("tokens.digest_compare.v1", digest.DIGEST_COMPARE_SCHEMA)
+        self.assertEqual(digest.DIGEST_COMPARE_SCHEMA, cmp_res["schema"])
+        self.assertEqual("ok", cmp_res["status"])
+        self.assertFalse(cmp_res["pricing_partial"])
+        self.assertEqual(
+            {"tokens", "cost_usd", "unpriced_tokens", "complete", "period_days"},
+            set(cmp_res["current"].keys()),
+        )
+        self.assertEqual(set(cmp_res["current"].keys()), set(cmp_res["previous"].keys()))
+        self.assertEqual(
+            {"tokens", "tokens_pct", "cost_usd", "cost_pct"},
+            set(cmp_res["delta"].keys()),
+        )
+        # Exact Decimal: 0.3 - 0.1 == 0.2 (not 0.19999999999999998)
+        self.assertEqual(0.2, cmp_res["delta"]["cost_usd"])
+        self.assertEqual(200.0, cmp_res["delta"]["cost_pct"])
+        self.assertEqual(500, cmp_res["delta"]["tokens"])
+        self.assertEqual(50.0, cmp_res["delta"]["tokens_pct"])
+
+        tool_by_name = {row["name"]: row for row in cmp_res["by_tool"]}
+        self.assertEqual("up", tool_by_name["claude"]["status"])
+        self.assertEqual("new", tool_by_name["codex"]["status"])
+        self.assertEqual("dropped", tool_by_name["gemini"]["status"])
+        self.assertEqual("alpha", cmp_res["by_project"][0]["name"])
+        # Sorted by (-abs(delta_cost_usd or 0), -abs(delta_tokens), name)
+        self.assertEqual(
+            ["claude", "codex", "gemini"],
+            [row["name"] for row in cmp_res["by_tool"]],
+        )
+
+        # Strict JSON with zero -0.0
+        serialized = json.dumps(cmp_res, allow_nan=False)
+        self._assert_no_negative_zero(serialized)
+
+        # Mixed schema: render_json_payload + build_data
+        cur_json = digest.render_json_payload(cur_raw)
+        mixed = digest.compare_digests(cur_json, prev_raw)
+        self.assertEqual("ok", mixed["status"])
+        self.assertEqual(0.2, mixed["delta"]["cost_usd"])
+        self.assertEqual(200.0, mixed["delta"]["cost_pct"])
+        self.assertEqual({"openai/gpt-5", "zhipu/glm-5.4"}, {r["name"] for r in mixed["by_model"]})
+
+    def test_compare_digests_flat_zero_unpriced_and_partial(self):
+        from tokens_cli import digest
+
+        # Both empty -> no_data
+        empty_cmp = digest.compare_digests({}, None)
+        self.assertEqual("no_data", empty_cmp["status"])
+        self.assertIsNone(empty_cmp["delta"]["tokens_pct"])
+        self.assertIsNone(empty_cmp["delta"]["cost_usd"])
+        self.assertIsNone(empty_cmp["delta"]["cost_pct"])
+        self._assert_no_negative_zero(json.dumps(empty_cmp, allow_nan=False))
+
+        # Previous zero tokens/cost -> pct is None
+        cur_new = self._build_period(total_tokens=200, total_cost=4.0)
+        prev_zero = self._build_period(total_tokens=0, total_cost=-0.0)
+        new_cmp = digest.compare_digests(cur_new, prev_zero)
+        self.assertEqual("ok", new_cmp["status"])
+        self.assertIsNone(new_cmp["delta"]["tokens_pct"])
+        self.assertIsNone(new_cmp["delta"]["cost_pct"])
+        self.assertEqual(4.0, new_cmp["delta"]["cost_usd"])
+        self._assert_no_negative_zero(json.dumps(new_cmp, allow_nan=False))
+
+        # Flat row & down row
+        cur_fd = self._build_period(
+            total_tokens=300, total_cost=3.0,
+            tools=[
+                {"name": "same", "tokens": 100, "cost": 1.0},
+                {"name": "less", "tokens": 200, "cost": 2.0},
+            ],
+        )
+        prev_fd = self._build_period(
+            total_tokens=400, total_cost=5.0,
+            tools=[
+                {"name": "same", "tokens": 100, "cost": 1.0},
+                {"name": "less", "tokens": 300, "cost": 4.0},
+            ],
+        )
+        fd_cmp = digest.compare_digests(cur_fd, prev_fd)
+        st = {r["name"]: r["status"] for r in fd_cmp["by_tool"]}
+        self.assertEqual({"same": "flat", "less": "down"}, st)
+        self.assertEqual(-2.0, fd_cmp["delta"]["cost_usd"])
+        self.assertEqual(-40.0, fd_cmp["delta"]["cost_pct"])
+
+        # Unpriced-only period -> cost_usd None, pricing_partial True
+        unpriced = self._build_period(
+            total_tokens=500, total_cost=0.0, unpriced_tokens=500,
+            models=[{"name": "unknown/model", "tokens": 500, "cost": 0.0}],
+        )
+        u_cmp = digest.compare_digests(unpriced, prev_fd)
+        self.assertTrue(u_cmp["pricing_partial"])
+        self.assertIsNone(u_cmp["current"]["cost_usd"])
+        self.assertFalse(u_cmp["current"]["complete"])
+        self.assertIsNone(u_cmp["delta"]["cost_usd"])
+        self.assertIsNone(u_cmp["delta"]["cost_pct"])
+        self.assertIsNone(u_cmp["by_model"][0]["current_cost_usd"])
+
+        # Partial pricing period -> honest pricing_partial True
+        partial = self._build_period(total_tokens=1_000, total_cost=5.0, unpriced_tokens=200)
+        p_cmp = digest.compare_digests(partial, prev_fd)
+        self.assertTrue(p_cmp["pricing_partial"])
+        self.assertFalse(p_cmp["current"]["complete"])
+        self.assertEqual(0.0, p_cmp["delta"]["cost_usd"])
+        self.assertEqual(0.0, p_cmp["delta"]["cost_pct"])
+
+    def test_compare_digests_privacy_aliases_and_no_mutation(self):
+        from tokens_cli import digest
+
+        cur = self._build_period(
+            tools=[{"name": "claude", "tokens": 100, "cost": 2.0}],
+            models=[{"name": "openai/gpt-5", "tokens": 100, "cost": 2.0}],
+            projects=[
+                {"label": "/opt/secret-alpha/repo-one", "tokens": 60, "cost": 1.2},
+                {"label": "/opt/secret-beta/repo-two", "tokens": 40, "cost": 0.8},
+            ],
+        )
+        prev = self._build_period(
+            tools=[{"name": "claude", "tokens": 80, "cost": 1.0}],
+            models=[{"name": "openai/gpt-5", "tokens": 80, "cost": 1.0}],
+            projects=[
+                {"label": "/opt/secret-alpha/repo-one", "tokens": 80, "cost": 1.0},
+            ],
+        )
+        aliases = {"/opt/secret-alpha/repo-one": "Core API"}
+        aliases_snap = copy.deepcopy(aliases)
+
+        res = digest.compare_digests(cur, prev, aliases=aliases)
+        self.assertEqual(aliases_snap, aliases)
+        self.assertTrue(res["anonymized"])
+        proj_names = {r["name"] for r in res["by_project"]}
+        self.assertIn("Core API", proj_names)
+        self.assertIn("Project-1", proj_names)
+        dump = json.dumps(res, allow_nan=False)
+        for leaked in ("secret-alpha", "secret-beta", "repo-one", "repo-two"):
+            self.assertNotIn(leaked, dump)
+
+        # Full anonymize shares consistent IDs across both periods
+        anon = digest.compare_digests(cur, prev, anonymize=True)
+        self.assertEqual(2, len(anon["by_project"]))
+        self.assertEqual(1, len(anon["by_tool"]))
+        self.assertEqual("Tool-1", anon["by_tool"][0]["name"])
+        self.assertEqual("Model-1", anon["by_model"][0]["name"])
+        anon_dump = json.dumps(anon, allow_nan=False)
+        for leaked in ("claude", "openai/gpt-5", "repo-one", "repo-two", "secret"):
+            self.assertNotIn(leaked, anon_dump)
+
+    def test_render_comparison_markdown_bilingual_and_max_rows(self):
+        from tokens_cli import digest
+
+        tools = [
+            {"name": f"tool-{i}", "tokens": (i + 1) * 100, "cost": float(i + 1)}
+            for i in range(12)
+        ]
+        cur = self._build_period(
+            since="2026-12-15", until="2026-12-21",
+            total_tokens=7_800, total_cost=78.0, unpriced_tokens=100,
+            tools=tools,
+        )
+        prev = self._build_period(
+            since="2026-12-08", until="2026-12-14",
+            total_tokens=3_900, total_cost=39.0,
+            tools=tools[:6],
+        )
+        cmp_res = digest.compare_digests(cur, prev)
+
+        en = digest.render_digest_comparison_markdown(cmp_res, lang="en", max_rows=3)
+        en.encode("ascii")
+        en.encode("cp1252")
+        for forbidden in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(forbidden, en)
+        self.assertIn("->", en)
+        self.assertIn("+9 more", en)
+        self.assertIn("Partial pricing", en)
+        self.assertNotIn("**By Model**", en)
+        self.assertNotIn("**By Project**", en)
+        self._assert_constant_columns(en)
+
+        zh = digest.render_digest_comparison_markdown(cmp_res, lang="zh-CN", max_rows=3)
+        zh.encode("utf-8")
+        self.assertIn("\u2192", zh)
+        self.assertIn("另有 9 项", zh)
+        self.assertIn("部分定价提示", zh)
+        self.assertNotIn("**按模型**", zh)
+        self._assert_constant_columns(zh)
+
+        # Clamping max_rows: 0 / -5 -> 1, 500 -> 100, bool -> 8
+        self.assertIn("+11 more", digest.render_digest_comparison_markdown(cmp_res, max_rows=0))
+        self.assertIn("+11 more", digest.render_digest_comparison_markdown(cmp_res, max_rows=-5))
+        self.assertIn("+4 more", digest.render_digest_comparison_markdown(cmp_res, max_rows=True))
+        many = dict(cmp_res, by_tool=[
+            {"name": f"t{i}", "current_tokens": 1, "previous_tokens": 0, "delta_tokens": 1,
+             "delta_tokens_pct": None, "current_cost_usd": 1.0, "previous_cost_usd": 0.0,
+             "delta_cost_usd": 1.0, "status": "new"}
+            for i in range(120)
+        ])
+        self.assertIn("+20 more", digest.render_digest_comparison_markdown(many, max_rows=500))
+
+        # Empty state
+        empty_en = digest.render_digest_comparison_markdown(digest.compare_digests({}, {}), lang="en")
+        empty_zh = digest.render_digest_comparison_markdown(digest.compare_digests({}, {}), lang="zh")
+        empty_en.encode("ascii")
+        self.assertIn("No usage data to compare.", empty_en)
+        self.assertIn("暂无可对比的用量数据。", empty_zh)
+
+    def test_render_comparison_markdown_red_team_sanitization_and_redos(self):
+        import time
+        from tokens_cli import digest
+
+        hostile_rows = [
+            "x\x1b[31mred\x1b[0m\x1b]0;OSC_UNTERM",
+            "x\x1bPDCS_UNTERM",
+            "x\x1b_APC_UNTERM",
+            "x\x1b^PM_UNTERM",
+            "x\x1bXSOS_UNTERM",
+            "x\x9b31m\x9d0;T8\x9c\x90D8\x9c\x98S8\x9c\x9eP8\x9c\x9fA8\x9cy",
+            "x\x1b(By\x1b(\u202e\u200b\u2066\ufeff\u00ad\U000e0041z",
+            "evil\\|col\n|row|\u2028\u2029`code`",
+            "C:\\Program Files (x86)\\My.App v2\\sub dir\\my file.json",
+            "C:\\Users\\alice\\Node.js Projects\\secret.json",
+            "C:\\Users\\alice\\Node.js projects\\secret.json",
+            "/Users/alice smith/My (Work)/My.App v1/secret.json",
+            "/Users/alice/notes with spaces.md",
+            "/tmp/foo bar baz.txt",
+            "file:///tmp/secret.log",
+            "\\\\server\\share\\conf.ini",
+            "~bob/my docs/secret.key",
+        ]
+        kept_rows = [
+            "https://example.com/a/b",
+            "openai/gpt-5",
+            "zhipu/glm-5.4",
+            "2026/12/29",
+            "and/or",
+        ]
+        cmp_data = {
+            "schema": digest.DIGEST_COMPARE_SCHEMA,
+            "status": "ok",
+            "pricing_partial": False,
+            "current": {"tokens": 100, "cost_usd": 1.0, "unpriced_tokens": 0, "complete": True},
+            "previous": {"tokens": 50, "cost_usd": 0.5, "unpriced_tokens": 0, "complete": True},
+            "delta": {"tokens": 50, "tokens_pct": 100.0, "cost_usd": 0.5, "cost_pct": 100.0},
+            "by_tool": [
+                {
+                    "name": name,
+                    "current_tokens": 10,
+                    "previous_tokens": 5,
+                    "delta_tokens": 5,
+                    "delta_tokens_pct": 100.0,
+                    "current_cost_usd": 0.1,
+                    "previous_cost_usd": 0.05,
+                    "delta_cost_usd": 0.05,
+                    "status": "up",
+                }
+                for name in hostile_rows + kept_rows
+            ],
+            "by_model": [],
+            "by_project": [],
+        }
+        snapshot = copy.deepcopy(cmp_data)
+        md = digest.render_digest_comparison_markdown(cmp_data, lang="en", max_rows=50)
+        self.assertEqual(snapshot, cmp_data)
+        md.encode("ascii")
+        md.encode("cp1252")
+        self._assert_constant_columns(md)
+
+        for canary in (
+            "OSC_UNTERM", "DCS_UNTERM", "APC_UNTERM", "PM_UNTERM", "SOS_UNTERM",
+            "T8", "D8", "S8", "P8", "A8", "(B", "\u202e", "\u200b", "\U000e0041",
+            "Program Files", "x86", "My.App", "v2", "Node.js", "Projects", "projects",
+            "alice", "smith", "Work", "notes with spaces", "foo bar baz", "secret.json",
+            "secret.log", "conf.ini", "secret.key", "server",
+        ):
+            self.assertNotIn(canary, md, canary)
+        self.assertIn("evil\\\\\\|col \\|row\\| \\`code\\`", md)
+        for kept in kept_rows:
+            self.assertIn(f"| {kept} |", md, kept)
+
+        # Malformed / huge / NaN / Inf / -0.0 degradation
+        class Boom:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        for bad in (None, "str", 123, [], {}, 10 ** 5000):
+            self.assertIsInstance(digest.compare_digests(bad, bad), dict)
+            self.assertIsInstance(digest.render_digest_comparison_markdown(bad), str)
+        weird = {
+            "status": "ok",
+            "current": {"tokens": 10 ** 5000, "cost_usd": float("nan"), "unpriced_tokens": -5},
+            "previous": {"tokens": True, "cost_usd": float("inf")},
+            "delta": {"tokens": float("-inf"), "tokens_pct": -0.0, "cost_usd": -0.0, "cost_pct": 10 ** 5000},
+            "by_tool": [{"name": Boom(), "delta_cost_usd": float("nan"), "status": "\x1b[31mup"}],
+        }
+        w_md = digest.render_digest_comparison_markdown(weird, lang="en")
+        w_md.encode("cp1252")
+        self.assertNotIn("nan", w_md.lower())
+        self.assertNotIn("inf", w_md.lower())
+        self._assert_no_negative_zero(w_md)
+        self._assert_constant_columns(w_md)
+
+        # 50KB ReDoS budget < 0.5s
+        for pat in ("/a b ", "C:\\a b\\", "\x1b]", "\x9d", "\\|", "/Users/a b/My.App v1/"):
+            big = (pat * (50_000 // len(pat) + 1))[:50_000]
+            payload = {
+                "status": "ok",
+                "current": {"tokens": 10, "cost_usd": 1.0},
+                "previous": {"tokens": 5, "cost_usd": 0.5},
+                "delta": {"tokens": 5, "tokens_pct": 100.0, "cost_usd": 0.5, "cost_pct": 100.0},
+                "by_tool": [{"name": big, "current_tokens": 10, "previous_tokens": 5, "delta_tokens": 5,
+                             "delta_cost_usd": 0.5, "status": "up"}],
+            }
+            start = time.perf_counter()
+            out = digest.render_digest_comparison_markdown(payload, lang="en")
+            elapsed = time.perf_counter() - start
+            self.assertLess(elapsed, 0.5, f"{pat!r}: {elapsed:.3f}s")
+            self._assert_constant_columns(out)
+
+    def test_compare_digests_cold_imports_and_no_host_path_literals(self):
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parents[1]
+        src_dir = repo_root / "src"
+        digest_src = (src_dir / "tokens_cli" / "digest.py").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(
+                r"(/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|[Cc]:\\Users\\[A-Za-z0-9_.-]+)",
+                digest_src,
+            ),
+            "digest.py must not contain hardcoded host user paths",
+        )
+
+        heavy = [
+            "urllib", "http", "plistlib", "sqlite3", "csv", "statistics", "tempfile",
+            "shutil", "subprocess", "platform", "email", "ssl", "socket", "unicodedata",
+            "json", "logging", "hashlib", "difflib", "calendar", "textwrap",
+        ]
+        probe = (
+            "import importlib, json, sys\n"
+            "importlib.import_module('tokens_cli.config')\n"
+            "before = set(sys.modules)\n"
+            "digest = importlib.import_module('tokens_cli.digest')\n"
+            "cmp = digest.compare_digests(\n"
+            "    {'total_tokens': 10, 'total_cost': 0.3, 'tools': [{'name': 'claude', 'tokens': 10, 'cost': 0.3}]},\n"
+            "    {'total_tokens': 5, 'total_cost': 0.1, 'tools': [{'name': 'claude', 'tokens': 5, 'cost': 0.1}]},\n"
+            ")\n"
+            "digest.render_digest_comparison_markdown(cmp, lang='en')\n"
+            "digest.render_digest_comparison_markdown(cmp, lang='zh-CN')\n"
+            "forbidden = sys.argv[1:]\n"
+            "print(json.dumps(sorted(m for m in forbidden if m in sys.modules and m not in before)))\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="tokens-digest-cmp-") as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            env = {
+                "HOME": home, "USERPROFILE": home, "PYTHONPATH": str(src_dir),
+                "TZ": "UTC", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            for hint in ("SystemRoot", "SYSTEMROOT", "PATHEXT"):
+                if hint in os.environ:
+                    env[hint] = os.environ[hint]
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, *heavy],
+                cwd=tmp, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr[-800:])
+            self.assertEqual([], json.loads(proc.stdout))
+
+
 if __name__ == "__main__":
     unittest.main()
