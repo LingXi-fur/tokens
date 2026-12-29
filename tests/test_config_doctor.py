@@ -3341,5 +3341,98 @@ class ConfigSourcePathsTests(unittest.TestCase):
         self.assertEqual(8, res_bad_cline["total_sources"])
 
 
+class DoctorPathsCliTests(unittest.TestCase):
+    """First-class CLI tests for `tokens doctor --paths`."""
+
+    def test_doctor_paths_json_markdown_and_default_are_read_only_and_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "alice-secret-home")
+            os.makedirs(os.path.join(fake_home, ".claude", "projects"), exist_ok=True)
+            ccr_db = os.path.join(tmp, "custom-ccr-secret.sqlite")
+            env_patch = {
+                "HOME": fake_home,
+                "USERPROFILE": fake_home,
+                "TOKENS_CCR_DB": ccr_db,
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                    mock.patch("tokens_cli.cli.readers.read_all",
+                               side_effect=AssertionError("must not read logs")), \
+                    mock.patch("tokens_cli.cli.source_registry.resolve",
+                               side_effect=AssertionError("must not resolve sources")):
+                out_j = io.StringIO()
+                with contextlib.redirect_stdout(out_j):
+                    rc_j = cli.main(["doctor", "--paths", "--json"])
+                self.assertEqual(0, rc_j)
+                text_j = out_j.getvalue()
+                payload = json.loads(text_j)
+                json.dumps(payload, allow_nan=False)
+                self.assertEqual("tokens.config_source_paths.v1", payload["schema"])
+                self.assertEqual(8, payload["total_sources"])
+                self.assertIn("ccr", [row["source"] for row in payload["sources"]])
+                self.assertNotIn("alice-secret-home", text_j)
+                self.assertNotIn("custom-ccr-secret.sqlite", text_j)
+
+                out_md_en = io.StringIO()
+                with contextlib.redirect_stdout(out_md_en):
+                    rc_md_en = cli.main(["doctor", "--paths", "--markdown", "--lang", "en"])
+                self.assertEqual(0, rc_md_en)
+                text_md_en = out_md_en.getvalue()
+                self.assertIn("## Source Path Diagnostics", text_md_en)
+                self.assertIn("~/.claude/projects", text_md_en)
+                self.assertIn("$TOKENS_CCR_DB", text_md_en)
+                text_md_en.encode("ascii", errors="strict")
+                text_md_en.encode("cp1252", errors="strict")
+                self.assertNotIn("alice-secret-home", text_md_en)
+                self.assertNotIn("custom-ccr-secret.sqlite", text_md_en)
+
+                out_md_zh = io.StringIO()
+                with contextlib.redirect_stdout(out_md_zh):
+                    rc_md_zh = cli.main(["doctor", "--paths", "--markdown", "--lang", "zh"])
+                self.assertEqual(0, rc_md_zh)
+                text_md_zh = out_md_zh.getvalue()
+                self.assertIn("## 数据源路径诊断", text_md_zh)
+                self.assertIn("~/.claude/projects", text_md_zh)
+                self.assertIn("$TOKENS_CCR_DB", text_md_zh)
+                self.assertNotIn("alice-secret-home", text_md_zh)
+
+                out_def = io.StringIO()
+                with contextlib.redirect_stdout(out_def):
+                    rc_def = cli.main(["doctor", "--paths", "--lang", "en"])
+                self.assertEqual(0, rc_def)
+                self.assertEqual(text_md_en, out_def.getvalue())
+
+    def test_doctor_paths_flag_conflicts_exit_2_single_line(self):
+        cases = (
+            (["day", "--paths"], "--paths requires doctor mode"),
+            (["doctor", "--paths", "--models"], "--paths and --models cannot be used together"),
+            (["doctor", "--markdown"], "--markdown requires doctor --paths or quota mode"),
+            (["doctor", "--paths", "--json", "--markdown"], "--json and --markdown cannot be used together"),
+            (["doctor", "--paths", "--models", "--lang", "zh"], "不能同时使用"),
+        )
+        for argv, needle in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as caught:
+                        cli.main(argv)
+                self.assertEqual(2, caught.exception.code)
+                self.assertEqual("", out.getvalue())
+                lines = err.getvalue().splitlines()
+                self.assertEqual(1, len(lines), f"expected single line: {err.getvalue()!r}")
+                self.assertIn(needle, lines[0])
+
+    def test_doctor_paths_zh_strict_cp1252_stdout_fallback(self):
+        buf = io.BytesIO()
+        strict_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        with mock.patch("sys.stdout", strict_stream):
+            rc = cli.main(["doctor", "--paths", "--markdown", "--lang", "zh"])
+        strict_stream.flush()
+        self.assertEqual(0, rc)
+        decoded = buf.getvalue().decode("cp1252")
+        self.assertIn("ccr", decoded)
+        self.assertIn("~/.claude/projects", decoded)
+
+
 if __name__ == "__main__":
     unittest.main()
