@@ -2466,7 +2466,14 @@ if(!editableTarget({tagName:'INPUT'})||!editableTarget({tagName:'select'})||!edi
             self.assertNotIn(forbidden, view_params)
         storage_keys = {
             key for key in re.findall(r"tk-[a-z0-9-]+", report_dashboard._TEMPLATE)
-            if key not in ("tk-motion-change", "tk-border-beam", "tk-kpi-roll")
+            if key not in (
+                "tk-motion-change", "tk-border-beam", "tk-kpi-roll",
+                "tk-nf", "tk-nf-static", "tk-nf-slot", "tk-nf-digit", "tk-nf-track",
+                "tk-flip-moving", "tk-has-thumb", "tk-seg-thumb",
+                "tk-copy-morph", "tk-copy-icons", "tk-ico-copy", "tk-ico-check",
+                "tk-bar-sheen", "tk-bento-enter",
+                "tk-enter", "tk-enter-1", "tk-enter-2", "tk-enter-3", "tk-enter-4",
+            )
             and not key.startswith(("tk-glass-", "tk-cmdk-"))
             and (key == "tk-budget-v1" or not key.startswith("tk-budget-"))
         }
@@ -2732,3 +2739,78 @@ class DashboardGlassA11yPrintTests(unittest.TestCase):
             "@media print{",
         ):
             self.assertIn(token, html)
+
+
+class DashboardWave59MotionTests(unittest.TestCase):
+    """Contracts for Wave 59 zero-dependency Apple Liquid Glass motion craft."""
+
+    def test_apple_bezier_tokens_and_optical_rim_parity(self):
+        css_raw = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        css = re.sub(r"/\*.*?\*/", "", css_raw, flags=re.S)
+        for token in (
+            "--ease-apple-out:cubic-bezier(0.22,1,0.36,1)",
+            "--ease-apple-in-out:cubic-bezier(0.42,0,0.2,1)",
+            "--ease-apple-overshoot:cubic-bezier(0.34,1.32,0.64,1)",
+        ):
+            self.assertIn(token, css)
+        # Optical rim defined for light and both dark scopes identically
+        self.assertGreaterEqual(css.count("--tk-glass-rim-optical:"), 3)
+        dark_vals = re.findall(
+            r"--tk-glass-rim-optical:([^;]+rgba\(218,236,255[^;]+);", css
+        )
+        self.assertEqual(2, len(dark_vals))
+        self.assertEqual(dark_vals[0], dark_vals[1])
+
+    def test_motion_block_fallbacks_and_budget(self):
+        css = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        marker = "/* ===== Wave 59: Apple Liquid Glass Motion Craft ===== */"
+        tail_marker = "/* ===== Accessibility & Print (Apple HIG) ===== */"
+        self.assertIn(marker, css)
+        self.assertIn(tail_marker, css)
+        block = css.split(marker, 1)[1].split(tail_marker, 1)[0]
+        self.assertLess(len(block.encode("utf-8")), 5120)
+        for required in (
+            "@media (prefers-reduced-motion:reduce){",
+            ':root[data-motion="off"]',
+            "@media (prefers-reduced-transparency:reduce),(forced-colors:active){",
+            "@media (prefers-contrast:more){",
+            "@media print{",
+            ".tk-nf-digit",
+            ".tk-nf-track",
+            ".tk-flip-moving",
+            ".tk-seg-thumb",
+            ".tk-copy-morph",
+            ".tk-bar-sheen",
+            ".tk-enter",
+        ):
+            self.assertIn(required, block)
+        # No new backdrop-filter and no infinite animations in Wave 59 block
+        self.assertNotIn("backdrop-filter", block)
+        self.assertNotIn("infinite", block)
+        self.assertEqual([], re.findall(r"https?://|/Users/|/home/|C:\\\\", block))
+
+    def test_js_primitives_template_markup_and_rendered_html(self):
+        js = (ASSETS / "bento_main.js").read_text(encoding="utf-8")
+        tpl = (ASSETS / "template.html").read_text(encoding="utf-8")
+        for sym in (
+            "function renderCompactNumberFlow(",
+            "function animateListFlip(",
+            "function syncSegmentedThumb(",
+            "function triggerCacheBarSheen(",
+            "function triggerCopyMorph(",
+            "function runBentoEntrance(",
+            "bento-share-copy-label",
+            "dock-ranges",
+            "bento-share-aspect-seg",
+            "bento-share-skin-seg",
+        ):
+            self.assertIn(sym, js)
+        self.assertIn('id="bento-share-copy"', tpl)
+        self.assertIn('tk-copy-morph', tpl)
+        self.assertIn('aria-hidden="true"', tpl)
+        self.assertIn('id="bento-share-copy-label">复制图片</span>', tpl)
+        self.assertEqual([], re.findall(r"/Users/|/home/|C:\\\\", js))
+        html = report_dashboard.render_dashboard({"v": 1, "s": [], "d": {}})
+        self.assertIn("--ease-apple-out", html)
+        self.assertIn("renderCompactNumberFlow", html)
+        self.assertIn("tk-copy-morph", html)
