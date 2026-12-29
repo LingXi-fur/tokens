@@ -63,6 +63,7 @@ LOGIC_TESTS = (
     "tests.test_i18n_parity.PythonI18nParityTests",
     "tests.test_dashboard_mountain.TerrainCorePureTests",
     "tests.test_pricing_catalog",
+    "tests.test_pricing_coverage",
     "tests.test_pricing_overrides",
     "tests.test_pricing_ui.PricingCorePureTests",
     "tests.test_setup",

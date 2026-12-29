@@ -40,7 +40,7 @@ EXPECTED_SUBCOMMANDS = {
         "sketchybar",
         "waybar",
     ),
-    "pricing": ("update", "status", "search", "clear", "override"),
+    "pricing": ("update", "status", "search", "clear", "override", "coverage"),
     "budget": ("status", "set", "clear", "check"),
     "service": ("install", "uninstall", "status", "print"),
     "completion": ("bash", "zsh", "fish"),
@@ -173,6 +173,7 @@ class CompletionGenerationTests(unittest.TestCase):
                     "--route", "--exclude", "--batch-budget", "--safety-margin",
                     "--strategy", "--markdown", "--ccr", "--compare",
                     "--hours", "--threshold", "--webhook", "--target", "--severity",
+                    "--unpriced", "--strict",
                 ):
                     if shell == "fish":
                         self.assertIn(f"-l {flag.lstrip('-')}", out, f"{shell} missing flag {flag}")
@@ -255,6 +256,21 @@ class CompletionGenerationTests(unittest.TestCase):
             pricing_src = _complete(["tokens", "pricing", "update", "--source", ""], 4)
             self.assertEqual(set(pricing_src), {"official", "litellm", "openrouter", "all"})
 
+            cov_flags = _complete(["tokens", "pricing", "coverage", "--"], 3)
+            self.assertEqual(
+                set(cov_flags),
+                {
+                    "--days", "--demo", "--unpriced", "--strict", "--no-cache",
+                    "--source", "--markdown", "--json", "--lang", "--help",
+                },
+            )
+
+            cov_src = _complete(["tokens", "pricing", "coverage", "--source", ""], 4)
+            self.assertEqual(set(cov_src), set(completion_cli.PRICING_COVERAGE_SOURCES))
+            self.assertIn("ccr", cov_src)
+            self.assertNotIn("official", cov_src)
+            self.assertNotIn("auto", cov_src)
+
             budget_subs = _complete(["tokens", "budget", ""], 2)
             self.assertEqual(set(budget_subs), set(EXPECTED_SUBCOMMANDS["budget"]))
 
@@ -314,6 +330,35 @@ class CompletionGenerationTests(unittest.TestCase):
 
             ov_strategies = _complete(["tokens", "pricing", "override", "diff", "--strategy", ""], 5)
             self.assertEqual(set(ov_strategies), {"keep-existing", "prefer-incoming"})
+
+    def test_zsh_and_fish_distinguish_pricing_coverage_source_choices(self) -> None:
+        zsh = completion_cli.generate("zsh")
+        self.assertIn('elif [[ "${words[2]}" == "coverage" ]]; then', zsh)
+        self.assertIn(
+            f":value:({' '.join(completion_cli.PRICING_COVERAGE_SOURCES)})",
+            zsh,
+        )
+        self.assertIn(
+            f":value:({' '.join(completion_cli.PRICING_SOURCES)})",
+            zsh,
+        )
+
+        fish = completion_cli.generate("fish")
+        self.assertIn(
+            '__fish_seen_subcommand_from pricing; and not __fish_seen_subcommand_from coverage" '
+            '-l source -x -a "official litellm openrouter all"',
+            fish,
+        )
+        self.assertIn(
+            '__fish_seen_subcommand_from pricing; and __fish_seen_subcommand_from coverage" '
+            f'-l source -x -a "{" ".join(completion_cli.PRICING_COVERAGE_SOURCES)}"',
+            fish,
+        )
+        for flag in ("days", "demo", "unpriced", "strict", "no-cache"):
+            self.assertIn(
+                f'__fish_seen_subcommand_from pricing; and __fish_seen_subcommand_from coverage" -l {flag}',
+                fish,
+            )
 
     def test_zsh_syntax(self) -> None:
         zsh_bin = shutil.which("zsh")
