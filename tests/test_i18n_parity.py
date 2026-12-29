@@ -203,6 +203,54 @@ class PythonI18nParityTests(unittest.TestCase):
                     leaks.append((path, text))
         self.assertEqual([], leaks, f"CJK characters found in Python 'en' text tables: {leaks}")
 
+    def test_cost_core_tiers_and_aliases_have_english_parity(self):
+        assets_dir = Path(tokens_cli.__file__).resolve().parent / "dashboard_assets"
+        cost_core = (assets_dir / "cost_core.js").read_text(encoding="utf-8")
+        dashboard_js = (assets_dir / "dashboard.js").read_text(encoding="utf-8")
+
+        tier_match = re.search(
+            r"const\s+COST_TIER_EN\s*=\s*Object\.freeze\(\{(.*?)\}\);",
+            dashboard_js,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(tier_match, "COST_TIER_EN map not found in dashboard.js")
+        en_map = dict(
+            re.findall(
+                r"'((?:\\.|[^'\\])*)'\s*:\s*'((?:\\.|[^'\\])*)'",
+                tier_match.group(1),
+            )
+        )
+        self.assertTrue(en_map, "COST_TIER_EN must not be empty")
+
+        bad_en = [
+            (k, v) for k, v in en_map.items()
+            if not v.strip() or CJK_RE.search(v)
+        ]
+        self.assertEqual([], bad_en, f"COST_TIER_EN has blank or CJK English values: {bad_en}")
+
+        ref_tiers = set(re.findall(r"\btier\s*:\s*'((?:\\.|[^'\\])*)'", cost_core))
+        alias_note_match = re.search(r"const\s+COST_ALIAS_NOTE\s*=\s*'((?:\\.|[^'\\])*)'", cost_core)
+        self.assertIsNotNone(alias_note_match, "COST_ALIAS_NOTE not found in cost_core.js")
+        ref_tiers.add(alias_note_match.group(1))
+        alias_notes_block = re.search(
+            r"const\s+COST_ALIAS_NOTES\s*=\s*\{(.*?)\};",
+            cost_core,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(alias_notes_block, "COST_ALIAS_NOTES not found in cost_core.js")
+        ref_tiers.update(
+            re.findall(r":\s*'((?:\\.|[^'\\])*)'", alias_notes_block.group(1))
+        )
+        self.assertGreaterEqual(len(ref_tiers), 15)
+
+        missing = sorted(t for t in ref_tiers if t not in en_map)
+        self.assertEqual(
+            [],
+            missing,
+            "Built-in cost_core.js tier/alias notes missing from dashboard.js COST_TIER_EN:\n"
+            + "\n".join(missing),
+        )
+
 
 def _build_synthetic_dashboard_payload():
     """Build a deterministic synthetic payload that activates every major dashboard panel."""

@@ -492,8 +492,21 @@ class BenchColdScanTests(unittest.TestCase):
                 code, _, stderr = self._run_main(argv)
                 self.assertEqual(2, code)
                 self.assertTrue(stderr.strip())
+        # Python <=3.13 rejects '-0e2' in argparse (SystemExit(2)); Python 3.14+
+        # treats negative scientific notation as a value token and passes it to
+        # _parse_budget(), which rejects -0.0 and returns exit code 2.
+        for argv in (["--budget-cold-ms", "-0e2"],):
+            with self.subTest(argv=argv):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+                    try:
+                        code = self.bench.main(argv)
+                    except SystemExit as ctx:
+                        code = ctx.code
+                self.assertEqual(2, code)
+                self.assertEqual("", stdout.getvalue())
+                self.assertTrue(stderr.getvalue().strip())
         argparse_rejects = [
-            ["--budget-cold-ms", "-0e2"],
             ["--sources", "claude", "--all-sources"],
             ["--sources", "claude", "--sources", "codex"],
             ["--all-sources", "--all-sources"],
