@@ -3332,4 +3332,504 @@ class QuotaFleetMarkdownTests(unittest.TestCase):
         self.assertIn("https://example.com/a/b", md)
 
 
+class QuotaRoutingAdvisorTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(quota.config, "TZ", TZ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _assert_no_neg_zero(testcase, obj, path="$"):
+        if isinstance(obj, float):
+            import math
+            testcase.assertFalse(
+                obj == 0.0 and math.copysign(1.0, obj) < 0.0,
+                msg=f"negative zero found at {path}",
+            )
+        elif isinstance(obj, dict):
+            for key, val in obj.items():
+                QuotaRoutingAdvisorTests._assert_no_neg_zero(testcase, val, f"{path}.{key}")
+        elif isinstance(obj, (list, tuple)):
+            for idx, val in enumerate(obj):
+                QuotaRoutingAdvisorTests._assert_no_neg_zero(testcase, val, f"{path}[{idx}]")
+
+    def test_recommend_next_tool_four_statuses_and_reset_zero(self):
+        # 1. ready
+        ready_in = {
+            "tools": [
+                {"tool": "claude", "source_type": "estimate", "peak_used_pct": 30.0, "reset_seconds": 3600},
+                {"tool": "codex", "source_type": "official", "peak_used_pct": 82.0, "reset_seconds": 1800},
+                {"tool": "opencode", "source_type": "limit_event", "peak_used_pct": 10.0, "reset_seconds": 600},
+                {"tool": "gemini", "source_type": "unsupported"},
+            ]
+        }
+        import copy
+        snap_in = copy.deepcopy(ready_in)
+        advice = quota.recommend_next_tool(ready_in)
+        self.assertEqual(snap_in, ready_in)
+        self.assertEqual("tokens.quota_routing_advice.v1", advice["schema"])
+        self.assertEqual("ready", advice["status"])
+        self.assertEqual("claude", advice["best_tool"])
+        self.assertEqual(70.0, advice["best_headroom_pct"])
+        self.assertIsNone(advice["next_reset_tool"])
+        self.assertIsNone(advice["next_reset_seconds"])
+        self.assertEqual(["claude"], [r["tool"] for r in advice["recommended"]])
+        self.assertEqual(["codex"], [r["tool"] for r in advice["caution"]])
+        self.assertEqual(["opencode"], [r["tool"] for r in advice["avoid"]])
+        self.assertEqual(["gemini"], [r["tool"] for r in advice["unknown"]])
+        json.dumps(advice, allow_nan=False)
+        self._assert_no_neg_zero(self, advice)
+
+        # 2. caution
+        caution_adv = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "codex", "source_type": "official", "peak_used_pct": 88.5},
+                {"tool": "claude", "source_type": "estimate", "peak_used_pct": 95.0},
+            ]
+        })
+        self.assertEqual("caution", caution_adv["status"])
+        self.assertEqual("codex", caution_adv["best_tool"])
+        self.assertEqual(11.5, caution_adv["best_headroom_pct"])
+        self.assertEqual(["codex"], [r["tool"] for r in caution_adv["caution"]])
+        self.assertEqual(["claude"], [r["tool"] for r in caution_adv["avoid"]])
+
+        # 3. throttled (reset_seconds=0 MUST be preserved and win sort order!)
+        throttled_adv = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "no_reset", "source_type": "official", "status": "blocked"},
+                {"tool": "later", "source_type": "official", "status": "exhausted", "reset_seconds": 120},
+                {"tool": "due_now", "source_type": "official", "status": "throttled", "reset_seconds": 0},
+                {"tool": "limited_hi", "source_type": "official", "status": "limited", "peak_used_pct": 99.0},
+            ]
+        })
+        self.assertEqual("throttled", throttled_adv["status"])
+        self.assertIsNone(throttled_adv["best_tool"])
+        self.assertIsNone(throttled_adv["best_headroom_pct"])
+        self.assertEqual("due_now", throttled_adv["next_reset_tool"])
+        self.assertEqual(0.0, throttled_adv["next_reset_seconds"])
+        self.assertEqual(
+            ["due_now", "later", "limited_hi", "no_reset"],
+            [r["tool"] for r in throttled_adv["avoid"]],
+        )
+        json.dumps(throttled_adv, allow_nan=False)
+
+        # 4. no_signal
+        no_sig = quota.recommend_next_tool({"tools": [{"tool": "gemini", "source_type": "unsupported"}]})
+        self.assertEqual("no_signal", no_sig["status"])
+        self.assertIsNone(no_sig["best_tool"])
+        self.assertIsNone(no_sig["best_headroom_pct"])
+        self.assertIsNone(no_sig["next_reset_tool"])
+        self.assertIsNone(no_sig["next_reset_seconds"])
+        self.assertEqual(["gemini"], [r["tool"] for r in no_sig["unknown"]])
+
+    def test_recommend_next_tool_tier_boundaries_and_prefer_official_transitivity(self):
+        # Closed/open interval boundaries: <75 recommended, [75,95) caution, >=95 avoid.
+        bounds = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "b_zero", "source_type": "official", "peak_used_pct": 0.0},
+                {"tool": "b_7499", "source_type": "official", "peak_used_pct": 74.99},
+                {"tool": "b_7500", "source_type": "official", "peak_used_pct": 75.0},
+                {"tool": "b_9499", "source_type": "official", "peak_used_pct": 94.99},
+                {"tool": "b_9500", "source_type": "official", "peak_used_pct": 95.0},
+                {"tool": "b_1200", "source_type": "official", "peak_used_pct": 120.0},
+            ]
+        })
+        self.assertEqual(["b_zero", "b_7499"], [r["tool"] for r in bounds["recommended"]])
+        self.assertEqual(["b_7500", "b_9499"], [r["tool"] for r in bounds["caution"]])
+        self.assertEqual({"b_9500", "b_1200"}, {r["tool"] for r in bounds["avoid"]})
+
+        # prefer_official=True: diff 8pp and 10pp favor official; diff 10.1pp favors estimate.
+        tools_10 = [
+            {"tool": "est_tool", "source_type": "estimate", "peak_used_pct": 40.0},
+            {"tool": "off_tool", "source_type": "official", "peak_used_pct": 50.0},
+        ]
+        adv_pref = quota.recommend_next_tool({"tools": tools_10}, prefer_official=True)
+        adv_raw = quota.recommend_next_tool({"tools": tools_10}, prefer_official=False)
+        self.assertEqual("off_tool", adv_pref["best_tool"])
+        self.assertEqual("est_tool", adv_raw["best_tool"])
+
+        adv_over = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "est_tool", "source_type": "estimate", "peak_used_pct": 40.0},
+                {"tool": "off_tool", "source_type": "official", "peak_used_pct": 50.1},
+            ]
+        }, prefer_official=True)
+        self.assertEqual("est_tool", adv_over["best_tool"])
+
+        # Transitivity check across all 6 permutations of 3 tools.
+        import itertools
+        trio = [
+            {"tool": "est_low", "source_type": "estimate", "peak_used_pct": 30.0},
+            {"tool": "off_mid", "source_type": "official", "peak_used_pct": 38.0},
+            {"tool": "est_hi", "source_type": "estimate", "peak_used_pct": 42.0},
+        ]
+        orders = set()
+        for perm in itertools.permutations(trio):
+            res = quota.recommend_next_tool({"tools": list(perm)}, prefer_official=True)
+            orders.add(tuple(r["tool"] for r in res["recommended"]))
+        self.assertEqual({("off_mid", "est_low", "est_hi")}, orders)
+
+    def test_recommend_next_tool_exclude_and_malformed_inputs(self):
+        data = {
+            "tools": [
+                {"tool": "claude", "label": "Claude Code", "source_type": "official", "peak_used_pct": 10.0},
+                {"tool": "codex", "source_type": "estimate", "peak_used_pct": 35.0},
+                {"tool": "gemini", "source_type": "unsupported"},
+            ]
+        }
+        adv = quota.recommend_next_tool(data, exclude={"CLAUDE", "Gemini"})
+        self.assertEqual("codex", adv["best_tool"])
+        self.assertEqual(["CLAUDE", "Gemini"], adv["excluded"])
+        self.assertEqual([], adv["unknown"])
+
+        # Invalid exclude types never crash and exclude nothing.
+        for bad_ex in (None, "claude", b"claude", 123, [None, 42, ""]):
+            res = quota.recommend_next_tool(data, exclude=bad_ex)
+            self.assertEqual("claude", res["best_tool"], msg=f"bad_ex={bad_ex!r}")
+
+        # Malformed top-level inputs degrade safely.
+        for bad in (None, [], "str", 42, True, {}):
+            res = quota.recommend_next_tool(bad)
+            self.assertEqual("no_signal", res["status"])
+            self.assertIsNone(res["best_tool"])
+            json.dumps(res, allow_nan=False)
+
+        # bool / NaN / Inf / -Inf / 10**400 / negative / -0.0
+        nasty = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "bad_nan", "source_type": "official", "peak_used_pct": float("nan"), "reset_seconds": float("inf")},
+                {"tool": "bad_inf", "source_type": "official", "peak_used_pct": float("-inf"), "reset_seconds": -5},
+                {"tool": "bad_bool", "source_type": "official", "peak_used_pct": True, "reset_seconds": False},
+                {"tool": "bad_huge", "source_type": "official", "peak_used_pct": 10 ** 400, "reset_seconds": 10 ** 400},
+                {"tool": "neg_zero", "source_type": "estimate", "peak_used_pct": -0.0, "reset_seconds": -0.0},
+                "not-a-dict",
+            ]
+        })
+        self.assertEqual("ready", nasty["status"])
+        self.assertEqual("neg_zero", nasty["best_tool"])
+        self.assertEqual(0.0, nasty["recommended"][0]["peak_used_pct"])
+        self.assertEqual(0.0, nasty["recommended"][0]["reset_seconds"])
+        self.assertEqual(100.0, nasty["best_headroom_pct"])
+        self._assert_no_neg_zero(self, nasty)
+        dumped = json.dumps(nasty, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+        for forbidden in ("NaN", "Infinity", "-Infinity"):
+            self.assertNotIn(forbidden, dumped)
+
+    def test_recommend_next_tool_integration_with_fleet_and_summarize_sources(self):
+        # 1. Real summarize_quota_fleet() (all exhausted -> throttled with next_reset)
+        exhausted_entries = [
+            {
+                "source": "codex",
+                "window": "5h",
+                "signal": "official",
+                "status": "current",
+                "used_percent": 100.0,
+                "resets_at": (NOW + timedelta(seconds=1800)).isoformat(),
+            },
+        ]
+        fleet_exhausted = quota.summarize_quota_fleet(exhausted_entries, now=NOW)
+        adv_ex = quota.recommend_next_tool(fleet_exhausted)
+        self.assertEqual("throttled", adv_ex["status"])
+        self.assertIsNone(adv_ex["best_tool"])
+        self.assertEqual("codex", adv_ex["next_reset_tool"])
+        self.assertEqual(1800.0, adv_ex["next_reset_seconds"])
+        # Bare fleet summary carries no signal field: must NEVER fabricate "official".
+        self.assertEqual("unsupported", adv_ex["avoid"][0]["source_type"])
+
+        # 2. Real summarize_quota_fleet() (healthy + tight -> ready, bare honesty)
+        mixed_entries = [
+            {
+                "source": "codex",
+                "window": "5h",
+                "signal": "official",
+                "status": "current",
+                "used_percent": 85.0,
+                "resets_at": (NOW + timedelta(seconds=3600)).isoformat(),
+            },
+            {
+                "source": "claude",
+                "window": "5h",
+                "signal": "estimate",
+                "status": "current",
+                "used_percent": 25.0,
+                "resets_at": (NOW + timedelta(seconds=7200)).isoformat(),
+            },
+        ]
+        fleet_mixed = quota.summarize_quota_fleet(mixed_entries, now=NOW)
+        adv_mix = quota.recommend_next_tool(fleet_mixed)
+        self.assertEqual("ready", adv_mix["status"])
+        self.assertEqual("claude", adv_mix["best_tool"])
+        self.assertEqual(75.0, adv_mix["best_headroom_pct"])
+        self.assertEqual("unsupported", adv_mix["recommended"][0]["source_type"])
+
+        # 3. Real summarize_sources() report (preserves official vs estimate vs unsupported vs expired event)
+        scan = {
+            "claude_events": [
+                {
+                    "at": (NOW - timedelta(hours=10)).timestamp(),
+                    "type": "five_hour",
+                    "resets_at": (NOW - timedelta(hours=9)).timestamp(),
+                }
+            ],
+            "claude_official": None,
+            "codex_snapshots": [
+                snapshot(NOW - timedelta(minutes=10), 40, resets=NOW + timedelta(hours=2)),
+                snapshot(NOW, 45, resets=NOW + timedelta(hours=2)),
+            ],
+            "opencode_events": [
+                {
+                    "at": (NOW - timedelta(hours=2)).timestamp(),
+                    "type": "rate_limit",
+                    "provider": "openai",
+                    "resets_at": (NOW - timedelta(hours=1)).timestamp(),
+                }
+            ],
+            "antigravity": None,
+            "claude_files": 1,
+            "codex_files": 1,
+            "parsed_files": 2,
+        }
+        records = [
+            {"source": "claude", "ts": (NOW - timedelta(hours=12)).isoformat(),
+             "model": "claude-opus-5.5", "request_model": "claude-opus-5-5", "total": 1000},
+            {"source": "claude", "ts": (NOW - timedelta(minutes=40)).isoformat(),
+             "model": "claude-opus-5.5", "request_model": "claude-opus-5-5", "total": 400},
+        ]
+        report = quota.summarize_sources(
+            ["claude", "codex", "antigravity", "gemini", "opencode", "cline"],
+            scan,
+            records,
+            NOW,
+        )
+        adv_rep = quota.recommend_next_tool(report, prefer_official=True)
+        self.assertEqual("ready", adv_rep["status"])
+        self.assertEqual("codex", adv_rep["best_tool"])
+        adv_rep_raw = quota.recommend_next_tool(report, prefer_official=False)
+        self.assertEqual("claude", adv_rep_raw["best_tool"])
+        by_tool = {r["tool"]: r for r in adv_rep["recommended"] + adv_rep["caution"] + adv_rep["avoid"] + adv_rep["unknown"]}
+        self.assertEqual("official", by_tool["codex"]["source_type"])
+        self.assertEqual("estimate", by_tool["claude"]["source_type"])
+        # Expired opencode limit event must be unknown, NOT avoid!
+        self.assertIn("opencode", [r["tool"] for r in adv_rep["unknown"]])
+        self.assertNotIn("opencode", [r["tool"] for r in adv_rep["avoid"]])
+        for missing in ("antigravity", "cline", "gemini"):
+            self.assertIn(missing, [r["tool"] for r in adv_rep["unknown"]])
+
+    def test_render_routing_advice_markdown_bilingual_and_cp1252_ascii(self):
+        advice = quota.recommend_next_tool({
+            "tools": [
+                {"tool": "codex", "source_type": "official", "peak_used_pct": 20.0, "reset_seconds": 3660},
+                {"tool": "claude", "source_type": "estimate", "peak_used_pct": 80.0, "reset_seconds": 1800},
+                {"tool": "opencode", "source_type": "limit_event", "reset_seconds": 0},
+                {"tool": "gemini", "source_type": "unsupported"},
+            ]
+        })
+        en = quota.render_routing_advice_markdown(advice, lang="en")
+        zh = quota.render_routing_advice_markdown(advice, lang="zh")
+        en.encode("cp1252")
+        for forbidden in ("\u2013", "\u2192", "\u2014"):
+            self.assertNotIn(forbidden, en, msg=f"non-ASCII dash/arrow {forbidden!r} in EN:\n{en}")
+
+        self.assertIn("### Quota Routing Advice", en)
+        self.assertIn("**Status:** ready | **Recommended:** codex (80% headroom)", en)
+        self.assertIn("| Tier | Tool | Source Type | Peak Used | Next Reset |", en)
+        self.assertIn("| recommended | codex | official | 20% | 1h 1m |", en)
+        self.assertIn("| caution | claude | estimate | 80% | 30m |", en)
+        self.assertIn("| avoid | opencode | limit event | - | now |", en)
+        self.assertIn("> No usable quota signal: gemini", en)
+
+        self.assertIn("### 额度派活建议", zh)
+        self.assertIn("**状态：** 可用 | **推荐工具：** codex（剩余 80%）", zh)
+        self.assertIn("| 建议等级 | 工具 | 数据来源 | 峰值占用 | 下次重置 |", zh)
+        self.assertIn("| 推荐 | codex | 官方 | 20% | 1小时 1分 |", zh)
+        self.assertIn("| 谨慎 | claude | 估算 | 80% | 30分 |", zh)
+        self.assertIn("| 避免 | opencode | 限流事件 | - | 已到期 |", zh)
+        self.assertIn("> 无可用额度信号：gemini", zh)
+
+        # Throttled card shows soonest reset countdown (including reset_seconds=0).
+        thr = quota.recommend_next_tool({
+            "tools": [{"tool": "codex", "source_type": "official", "status": "throttled", "reset_seconds": 0}]
+        })
+        thr_en = quota.render_routing_advice_markdown(thr, lang="en")
+        thr_zh = quota.render_routing_advice_markdown(thr, lang="zh")
+        thr_en.encode("cp1252")
+        self.assertIn("**Status:** throttled | **Recommended:** - | **Next reset:** codex now", thr_en)
+        self.assertIn("**状态：** 全线限流 | **推荐工具：** - | **最快重置：** codex 已到期", thr_zh)
+
+        # Direct passthrough of malformed and raw fleet inputs.
+        for bad in (None, [], "bad", 123):
+            out_en = quota.render_routing_advice_markdown(bad, lang="en")
+            out_zh = quota.render_routing_advice_markdown(bad, lang="zh")
+            out_en.encode("cp1252")
+            self.assertIn("No comparable quota signals available.", out_en)
+            self.assertIn("暂无可用于排序的额度信号。", out_zh)
+
+        for md in (en, zh, thr_en, thr_zh):
+            row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+            self.assertGreaterEqual(len(row_lines), 2)
+            for line in row_lines:
+                self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+    def test_render_routing_advice_markdown_red_team_sanitization_and_preservation(self):
+        hostile_advice = {
+            "schema": "tokens.quota_routing_advice.v1",
+            "status": "ready",
+            "best_tool": "ToolA\x1b[31m`code`\x9d0;ST_LEAK\x9c/Users/alice/secret",
+            "best_headroom_pct": 50.0,
+            "recommended": [
+                {
+                    "tool": (
+                        "ToolA\x1b[31m\x1b]8;;file:///Users/alice/secret\x07\x1b]0;osc\x1b\\"
+                        "\x9b1m\x9d0;C1_OSC\x9c\x90C1_DCS\x9c\x98C1_SOS\x9c\x9eC1_PM\x9c\x9fC1_APC\x9c"
+                        "\x1b(B\u00ad\u061c\u200b\u202e\u2066\ufeff\ufff9\u2028\u2029\r\n"
+                        "/Users/alice/My Big Secret Repo/secret.py "
+                        "C:\\Program Files\\My.App Data\\secret.log "
+                        "C:\\Users\\Alice.Smith\\My Docs\\key.pem "
+                        "C:\\Users\\alice\\My Secret File.txt "
+                        "\\\\fileserver\\shared folder\\payroll.xlsx "
+                        "//server/share/s.txt "
+                        "~/secret/cache ~bob/my docs/token.json "
+                        "file:/tmp/one.json file:///Users/alice/three.json "
+                        "`tick` \\| injected"
+                    ),
+                    "source_type": "official",
+                    "peak_used_pct": 50.0,
+                    "reset_seconds": 1800,
+                },
+                {
+                    "tool": "https://example.com/a/b http://example.com/c/d openai/gpt-5 2026-12-29",
+                    "source_type": "bogus|injected",
+                    "peak_used_pct": 60.0,
+                    "reset_seconds": float("nan"),
+                },
+            ],
+            "caution": [],
+            "avoid": [],
+            "unknown": [
+                {"tool": "\x1b[31m\u202e/Users/alice/only_path"},
+                {"tool": "Safe\\|`Tool`"},
+            ],
+        }
+        md = quota.render_routing_advice_markdown(hostile_advice, lang="en")
+        for canary in (
+            "\x1b", "\x9b", "\x9d", "\x90", "\x98", "\x9e", "\x9f", "\x9c", "\x07",
+            "\u00ad", "\u061c", "\u200b", "\u202e", "\u2066", "\ufeff", "\ufff9",
+            "\u2028", "\u2029", "`",
+            "ST_LEAK", "C1_OSC", "C1_DCS", "C1_SOS", "C1_PM", "C1_APC", "(B",
+            "alice", "bob", "Big", "Secret", "Repo", "secret.py",
+            "Program", "Files", "My.App", "Data", "secret.log",
+            "Alice.Smith", "Docs", "key.pem", "File.txt",
+            "fileserver", "shared", "folder", "payroll",
+            "server", "share", "s.txt", "token.json",
+            "one.json", "three.json", "only_path",
+            "bogus",
+        ):
+            self.assertNotIn(canary, md, msg=f"canary {canary!r} leaked in:\n{md}")
+
+        self.assertIn("https://example.com/a/b", md)
+        self.assertIn("http://example.com/c/d", md)
+        self.assertIn("openai/gpt-5", md)
+        self.assertIn("2026-12-29", md)
+        self.assertIn("ToolA tick \\\\\\| injected", md)
+        self.assertIn("Safe\\\\\\|Tool", md)
+        self.assertIn("| unsupported | 60% | - |", md)
+
+        row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+        self.assertEqual(3, len(row_lines))
+        for line in row_lines:
+            self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+    def test_render_routing_advice_markdown_redos_20kb_and_50kb(self):
+        import time
+
+        for size_tag, size in (("20kb", 20000), ("50kb", 50000)):
+            payloads = [
+                "\x1b[" + "1;" * (size // 2),
+                "\x1b]" + "a" * size,
+                "\x1bP" + "x" * size,
+                "\x9d" + "a" * size,
+                "/Users/" + "a/b " * (size // 4),
+                "C:\\" + "dir\\" * (size // 4),
+                "C:\\" + "a.b " * (size // 4),
+                "C:\\" + "a.b c\\" * (size // 6),
+                "file:" + "a" * size,
+                "//" + "a/" * (size // 2),
+                "\\\\" + "a\\" * (size // 2),
+                "\u202e" * size,
+                "a\\|`b" * (size // 4),
+            ]
+            for idx, payload in enumerate(payloads):
+                advice = {
+                    "schema": "tokens.quota_routing_advice.v1",
+                    "status": "ready",
+                    "best_tool": payload,
+                    "best_headroom_pct": 90.0,
+                    "recommended": [
+                        {"tool": payload, "source_type": "estimate", "peak_used_pct": 10.0, "reset_seconds": 60},
+                    ],
+                    "caution": [],
+                    "avoid": [],
+                    "unknown": [],
+                }
+                t0 = time.monotonic()
+                md = quota.render_routing_advice_markdown(advice, lang="en")
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.5, msg=f"{size_tag} payload {idx} took {elapsed:.3f}s")
+                row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+                self.assertEqual(2, len(row_lines), msg=f"{size_tag} payload {idx} rows:\n{md}")
+                for line in row_lines:
+                    self.assertEqual(6, _count_unescaped_pipes(line), msg=f"bad cols for {size_tag} payload {idx}")
+
+    def test_quota_module_cold_import_stays_lightweight(self):
+        import subprocess
+        env = dict(os.environ, PYTHONPATH=str(SRC))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, tokens_cli.quota; "
+                    "heavy = {'statistics', 'shutil', 'subprocess', 'urllib', 'tempfile'}; "
+                    "loaded = sorted(heavy & set(sys.modules)); "
+                    "assert not loaded, f'heavy top-level imports leaked: {loaded}'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
+
+    def test_r165_dotted_posix_dir_and_unterminated_csi_eof(self):
+        advice = quota.recommend_next_tool(
+            {
+                "tools": [
+                    {
+                        "tool": "/Users/alice smith/My.App v1/sub dir/secret.json openai/gpt-5",
+                        "source_type": "official",
+                        "peak_used_pct": 20.0,
+                    },
+                    {
+                        "tool": "codex \x1b[31;42",
+                        "source_type": "estimate",
+                        "peak_used_pct": 40.0,
+                    },
+                    {
+                        "tool": "/Users/John Doe/my file.txt openai/gpt-5",
+                        "source_type": "estimate",
+                        "peak_used_pct": 50.0,
+                    },
+                ]
+            }
+        )
+        md = quota.render_routing_advice_markdown(advice, lang="en")
+        md.encode("cp1252")
+        for leaked in ("alice", "My.App", "v1", "sub dir", "secret.json", "John Doe", "my file.txt", "31;42", "\x1b"):
+            self.assertNotIn(leaked, md, md)
+        self.assertIn("openai/gpt-5", md, md)
+
+
+
 
