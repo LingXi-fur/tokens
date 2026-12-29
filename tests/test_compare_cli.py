@@ -4538,5 +4538,334 @@ class ModelMixSimulatorTests(unittest.TestCase):
         )
 
 
+class CompareMixCliTests(unittest.TestCase):
+    """CLI surfacing tests for ``tokens compare --mix SPEC`` (Wave 54)."""
+
+    def setUp(self):
+        self.today = date(2026, 12, 23)
+        self.orig_tz = config.TZ
+
+    def tearDown(self):
+        config.set_timezone(getattr(self.orig_tz, "key", "UTC"))
+
+    def _run_strict_cp1252(self, argv, **kwargs):
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        out = io.TextIOWrapper(out_buf, encoding="cp1252", errors="strict")
+        err = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = compare_cli.run_cli(argv, **kwargs)
+        out.flush()
+        err.flush()
+        return (
+            rc,
+            out_buf.getvalue().decode("cp1252"),
+            err_buf.getvalue().decode("cp1252"),
+        )
+
+    def test_mix_demo_table_md_json_en_and_zh(self):
+        spec = "glm-5.4=70,glm-5.3-flash=30"
+        rc, out_json, err = _run_cli(
+            ["compare", "--demo", "--mix", spec, "--json"],
+            today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        payload = json.loads(out_json)
+        self.assertEqual(payload["schema"], compare_cli.MODEL_MIX_SCHEMA)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["total_records"], 5)
+        self.assertTrue(payload["mix_complete"])
+        self.assertIsNotNone(payload["mix_cost_usd"])
+        self.assertEqual(
+            [row["model"] for row in payload["allocations"]],
+            ["glm-5.4", "glm-5.3-flash"],
+        )
+        self.assertAlmostEqual(payload["allocations"][0]["weight_pct"], 70.0)
+        self.assertAlmostEqual(payload["allocations"][1]["weight_pct"], 30.0)
+
+        # --format json equivalence and repeatable --mix equivalence
+        rc2, out_json2, err2 = _run_cli(
+            [
+                "compare", "--demo",
+                "--mix", "glm-5.4=0.7",
+                "--mix=glm-5.3-flash=0.3",
+                "--format", "json",
+            ],
+            today=self.today,
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(json.loads(out_json2), payload)
+
+        # Models lacking reasoning rates on demo workload report incomplete honestly
+        rc_inc, out_inc, err_inc = _run_cli(
+            ["compare", "--demo", "--mix", "claude-sonnet-5.5=70,claude-haiku-5.5=30", "--json"],
+            today=self.today,
+        )
+        self.assertEqual(rc_inc, 0, err_inc)
+        inc_payload = json.loads(out_inc)
+        self.assertFalse(inc_payload["mix_complete"])
+        self.assertIsNone(inc_payload["mix_cost_usd"])
+        self.assertIsNone(inc_payload["savings_usd"])
+
+        # Markdown EN/ZH
+        rc_md_en, md_en, err_md_en = _run_cli(
+            ["compare", "--demo", "--mix", spec, "--format", "md", "--lang", "en"],
+            today=self.today,
+        )
+        self.assertEqual(rc_md_en, 0, err_md_en)
+        self.assertTrue(md_en.startswith("### Model mix simulation\n"))
+        self.assertIn("glm-5.4", md_en)
+        self.assertIn("70.0%", md_en)
+        md_en.encode("ascii")
+
+        rc_md_zh, md_zh, err_md_zh = _run_cli(
+            ["compare", "--demo", "--mix", spec, "--format", "md", "--lang", "zh"],
+            today=self.today,
+        )
+        self.assertEqual(rc_md_zh, 0, err_md_zh)
+        self.assertTrue(md_zh.startswith("### 多模型混合模拟\n"))
+        self.assertIn("glm-5.3-flash", md_zh)
+
+        # Plain table EN/ZH
+        rc_tb_en, tb_en, err_tb_en = _run_cli(
+            ["compare", "--demo", "--mix", spec, "--lang", "en"],
+            today=self.today,
+        )
+        self.assertEqual(rc_tb_en, 0, err_tb_en)
+        self.assertIn("Model mix simulation", tb_en)
+        self.assertIn("Savings:", tb_en)
+        self.assertIn("glm-5.4", tb_en)
+        tb_en.encode("ascii")
+
+        rc_tb_zh, tb_zh, err_tb_zh = _run_cli(
+            ["compare", "--demo", "--mix", spec, "--lang", "zh"],
+            today=self.today,
+        )
+        self.assertEqual(rc_tb_zh, 0, err_tb_zh)
+        self.assertIn("多模型混合模拟", tb_zh)
+        self.assertIn("预计节省：", tb_zh)
+
+    def test_mix_ccr_source_window_and_unpriced_honesty(self):
+        records = [
+            _make_record(
+                ts="2026-12-23T08:00:00Z",
+                source="ccr",
+                model="claude-sonnet-5.5",
+                inp=100_000,
+                out=20_000,
+            ),
+            _make_record(
+                ts="2026-12-10T08:00:00Z",
+                source="ccr",
+                model="claude-sonnet-5.5",
+                inp=500_000,
+                out=100_000,
+            ),
+            _make_record(
+                ts="2026-12-23T09:00:00Z",
+                source="claude",
+                model="claude-opus-5.5",
+                inp=200_000,
+                out=40_000,
+            ),
+        ]
+        loader = mock.Mock(return_value=records)
+        rc, out, err = _run_cli(
+            [
+                "compare", "--mix", "vendor/model:v1.2_a-b=60,claude-haiku-5.5=40",
+                "--source", "ccr", "--period", "day", "--timezone", "UTC",
+                "--no-cache", "--json",
+            ],
+            records_loader=loader,
+            today=self.today,
+        )
+        self.assertEqual(rc, 0, err)
+        loader.assert_called_once_with(sources=["ccr"], use_cache=False)
+        data = json.loads(out)
+        self.assertEqual(data["total_records"], 1)
+        self.assertFalse(data["mix_complete"])
+        self.assertIsNone(data["mix_cost_usd"])
+        self.assertIsNone(data["savings_usd"])
+        by_model = {r["model"]: r for r in data["allocations"]}
+        self.assertFalse(by_model["vendor/model:v1.2_a-b"]["priced"])
+        self.assertIsNone(by_model["vendor/model:v1.2_a-b"]["cost_usd"])
+        self.assertTrue(by_model["claude-haiku-5.5"]["priced"])
+
+        # Explicit --since / --until includes the older ccr record
+        rc2, out2, err2 = _run_cli(
+            [
+                "compare", "--mix", "claude-haiku-5.5=100",
+                "--source", "ccr", "--since", "2026-12-01", "--until", "2026-12-23",
+                "--timezone", "Asia/Shanghai", "--json",
+            ],
+            records_loader=lambda **_kw: records,
+            today=self.today,
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(json.loads(out2)["total_records"], 2)
+
+    def test_mix_invalid_specs_exit_2_bilingual(self):
+        bad_specs = [
+            "",
+            "   ",
+            "claude-sonnet-5.5",
+            "=50",
+            "claude-sonnet-5.5=",
+            "a=1=2",
+            "a=1,,b=2",
+            "a=1,",
+            ",a=1",
+            "a=0",
+            "a=-10",
+            "a=+10",
+            "a=NaN",
+            "a=Inf",
+            "a=infinity",
+            "a=1e3",
+            "a=1_0",
+            "a=1,a=2",
+            "a=１０",
+            "a\x1b[31m=1",
+            "x" * 129 + "=1",
+            ",".join(f"m{i}=1" for i in range(33)),
+            "a=1," * 1025,
+        ]
+        for lang, prefix in (("en", "error: "), ("zh", "参数错误：")):
+            for spec in bad_specs:
+                with self.subTest(lang=lang, spec=spec[:40]):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--mix", spec, "--lang", lang],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertTrue(err.startswith(prefix), err)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertNotIn("Traceback", err)
+
+        # Duplicate across repeated flags
+        rc_dup, out_dup, err_dup = _run_cli(
+            ["compare", "--demo", "--mix", "a=1", "--mix", "a=2", "--lang", "zh"],
+            today=self.today,
+        )
+        self.assertEqual(rc_dup, 2)
+        self.assertEqual(out_dup, "")
+        self.assertIn("参数错误：", err_dup)
+        self.assertEqual(len(err_dup.splitlines()), 1)
+
+    def test_mix_mutual_exclusions_exit_2_bilingual(self):
+        conflicts = [
+            ["--route", "claude-haiku-5.5"],
+            ["--optimize"],
+            ["--plan-roi"],
+            ["--cache-sweep"],
+            ["--under-usd", "5"],
+            ["--by", "tool"],
+            ["--same-vendor"],
+            ["--ratio", "0.5"],
+            ["--plan", "Pro=20"],
+            ["--seats", "2"],
+            ["--cache-hit", "50"],
+            ["--models", "claude-haiku-5.5"],
+            ["--format", "csv"],
+        ]
+        for lang, prefix in (("en", "error: "), ("zh", "参数错误：")):
+            for extra in conflicts:
+                with self.subTest(lang=lang, extra=extra):
+                    rc, out, err = _run_cli(
+                        ["compare", "--demo", "--mix", "claude-haiku-5.5=100", "--lang", lang, *extra],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertTrue(err.startswith(prefix), err)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                    self.assertNotIn("Traceback", err)
+
+    def test_mix_terminal_sanitizes_ansi_bidi_and_host_paths(self):
+        report = {
+            "schema": compare_cli.MODEL_MIX_SCHEMA,
+            "status": "ok",
+            "total_records": 1,
+            "total_tokens": {"input": 100, "output": 50, "cache_read": 0, "cache_write": 0, "reasoning": 0, "total": 150},
+            "actual_cost_usd": 1.0,
+            "actual_complete": True,
+            "actual_priced_records": 1,
+            "actual_unpriced_records": 0,
+            "mix_cost_usd": 0.5,
+            "mix_complete": True,
+            "savings_usd": 0.5,
+            "savings_pct": 50.0,
+            "allocations": [
+                {
+                    "model": "\x1b[31m\x9b32m\u202e/Users/alice/secret/project",
+                    "weight_pct": 100.0,
+                    "allocated_tokens": {"total": 150},
+                    "cost_usd": 0.5,
+                    "effective_usd_per_1m": 3333.33,
+                    "priced": True,
+                }
+            ],
+        }
+        rendered_en = compare_cli.format_model_mix_terminal(report, lang="en")
+        rendered_en.encode("ascii")
+        self.assertIn("[redacted]", rendered_en)
+        self.assertNotIn("alice", rendered_en)
+        self.assertNotIn("\x1b", rendered_en)
+        self.assertNotIn("\x9b", rendered_en)
+        self.assertNotIn("\u202e", rendered_en)
+
+        rendered_zh = compare_cli.format_model_mix_terminal(report, lang="zh")
+        self.assertIn("[redacted]", rendered_zh)
+        self.assertNotIn("alice", rendered_zh)
+        self.assertNotIn("\x1b", rendered_zh)
+        self.assertNotIn("\u202e", rendered_zh)
+
+    def test_mix_strict_cp1252_en_and_zh(self):
+        spec = "claude-sonnet-5.5=60,claude-haiku-5.5=40"
+        for lang in ("en", "zh"):
+            for fmt_args in ([], ["--format", "md"], ["--json"]):
+                with self.subTest(lang=lang, fmt_args=fmt_args):
+                    rc, out, err = self._run_strict_cp1252(
+                        ["compare", "--demo", "--mix", spec, "--lang", lang, *fmt_args],
+                        today=self.today,
+                    )
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertTrue(out.strip())
+                    if fmt_args == ["--json"]:
+                        parsed = json.loads(out)
+                        self.assertEqual(parsed["schema"], compare_cli.MODEL_MIX_SCHEMA)
+                    if lang == "en":
+                        out.encode("ascii")
+
+    def test_mix_cli_help_and_subprocess_windows_env(self):
+        rc_help, help_out, help_err = _run_cli(["compare", "--help", "--lang", "en"])
+        self.assertEqual(rc_help, 0, help_err)
+        self.assertIn("--mix", help_out)
+
+        env = {"PYTHONPATH": str(SRC), "TOKENS_LANG": "en"}
+        for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "PATH"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "tokens_cli.cli",
+                "compare", "--demo", "--mix", "claude-sonnet-5.5=70,claude-haiku-5.5=30", "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["schema"], compare_cli.MODEL_MIX_SCHEMA)
+        self.assertEqual(parsed["status"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

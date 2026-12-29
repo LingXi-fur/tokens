@@ -3707,5 +3707,188 @@ class WatchSessionSummaryTests(unittest.TestCase):
         )
 
 
+class WatchSummaryCliTests(unittest.TestCase):
+    """CLI surfacing tests for ``tokens watch --summary [--markdown|--json]`` (Wave 54)."""
+
+    def _invoke_strict_cp1252(self, argv: List[str]) -> Tuple[int, str, str]:
+        stdin_buf = _NonTtyStringIO("")
+        out_raw = io.BytesIO()
+        err_raw = io.BytesIO()
+        stdout_buf = io.TextIOWrapper(out_raw, encoding="cp1252", errors="strict")
+        stderr_buf = io.TextIOWrapper(err_raw, encoding="cp1252", errors="strict")
+        with mock.patch.object(sys, "stdin", stdin_buf), \
+                contextlib.redirect_stdout(stdout_buf), \
+                contextlib.redirect_stderr(stderr_buf):
+            rc = watch_cli.run_cli(["watch", *argv])
+        stdout_buf.flush()
+        stderr_buf.flush()
+        return (
+            rc,
+            out_raw.getvalue().decode("cp1252"),
+            err_raw.getvalue().decode("cp1252"),
+        )
+
+    def test_once_json_contract_preserved_without_summary(self) -> None:
+        rc, out, err = _invoke_watch_non_tty(["--demo", "--once", "--json"])
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertNotEqual(data.get("schema"), watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+        self.assertTrue(data["has_snapshot"])
+        self.assertIn("tokens", data)
+        self.assertIn("cost_usd", data)
+
+    def test_summary_once_plain_md_json_en_and_zh(self) -> None:
+        # --once --summary --json emits pure summary JSON
+        rc_j, out_j, err_j = _invoke_watch_non_tty(["--demo", "--once", "--summary", "--json"])
+        self.assertEqual(rc_j, 0, err_j)
+        self.assertEqual(len(out_j.strip().splitlines()), 1)
+        data_j = json.loads(out_j)
+        self.assertEqual(data_j["schema"], watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+        self.assertEqual(data_j["status"], "ok")
+        self.assertEqual(data_j["samples_count"], 1)
+
+        # --once --summary --markdown emits pure Markdown (no frame lines)
+        rc_m, out_m, err_m = _invoke_watch_non_tty(["--demo", "--once", "--summary", "--markdown", "--lang", "en"])
+        self.assertEqual(rc_m, 0, err_m)
+        self.assertTrue(out_m.startswith("## Watch Session Summary\n"))
+        self.assertNotIn("[DEMO - SYNTHETIC DATA]", out_m)
+        self.assertNotIn("\x1b", out_m)
+        out_m.encode("ascii")
+
+        rc_mz, out_mz, err_mz = _invoke_watch_non_tty(["--demo", "--once", "--summary", "--markdown", "--lang", "zh"])
+        self.assertEqual(rc_mz, 0, err_mz)
+        self.assertTrue(out_mz.startswith("## 监控会话摘要\n"))
+        self.assertNotIn("[演示 - 合成数据]", out_mz)
+
+        # --once --summary plain appends summary block below frame
+        rc_p, out_p, err_p = _invoke_watch_non_tty(["--demo", "--once", "--summary", "--lang", "en"])
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertIn("[DEMO - SYNTHETIC DATA]", out_p)
+        self.assertIn("Watch Session Summary", out_p)
+        self.assertIn("1 sample", out_p)
+        summary_part = out_p[out_p.index("Watch Session Summary"):]
+        summary_part.encode("ascii")
+
+        rc_pz, out_pz, err_pz = _invoke_watch_non_tty(["--demo", "--once", "--summary", "--lang", "zh"])
+        self.assertEqual(rc_pz, 0, err_pz)
+        self.assertIn("[演示 - 合成数据]", out_pz)
+        self.assertIn("监控会话摘要", out_pz)
+        self.assertIn("1 次采样", out_pz)
+
+    def test_summary_max_ticks_multi_sample(self) -> None:
+        with mock.patch.object(watch_cli.time, "sleep"):
+            rc_j, out_j, err_j = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "2", "--interval", "1", "--summary", "--json"]
+            )
+            self.assertEqual(rc_j, 0, err_j)
+            data = json.loads(out_j)
+            self.assertEqual(data["schema"], watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+            self.assertEqual(data["samples_count"], 2)
+            self.assertGreater(data["delta_tokens"], 0)
+
+            rc_m, out_m, err_m = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "2", "--interval", "1", "--summary", "--markdown", "--lang", "en"]
+            )
+            self.assertEqual(rc_m, 0, err_m)
+            self.assertTrue(out_m.startswith("## Watch Session Summary\n"))
+            self.assertIn("2 samples", out_m)
+            self.assertNotIn("[DEMO", out_m)
+
+            rc_p, out_p, err_p = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "2", "--interval", "1", "--summary", "--lang", "en"]
+            )
+            self.assertEqual(rc_p, 0, err_p)
+            self.assertIn("Watch Session Summary", out_p)
+            self.assertIn("2 samples", out_p)
+
+    def test_summary_keyboard_interrupt_emits_summary(self) -> None:
+        with mock.patch.object(watch_cli.time, "sleep", side_effect=KeyboardInterrupt):
+            rc_j, out_j, err_j = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "5", "--interval", "1", "--summary", "--json"]
+            )
+            self.assertEqual(rc_j, 0, err_j)
+            parsed = json.loads(out_j)
+            self.assertEqual(parsed["schema"], watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+            self.assertEqual(parsed["samples_count"], 1)
+
+            rc_m, out_m, err_m = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "5", "--interval", "1", "--summary", "--markdown", "--lang", "en"]
+            )
+            self.assertEqual(rc_m, 0, err_m)
+            self.assertTrue(out_m.startswith("## Watch Session Summary\n"))
+
+            rc_p, out_p, err_p = _invoke_watch_non_tty(
+                ["--demo", "--max-ticks", "5", "--interval", "1", "--summary", "--lang", "zh"]
+            )
+            self.assertEqual(rc_p, 0, err_p)
+            self.assertIn("监控会话摘要", out_p)
+
+    def test_summary_flag_validation_errors_exit_2(self) -> None:
+        cases = [
+            (["--markdown", "--lang", "en"], "error: --markdown requires --summary"),
+            (["--markdown", "--lang", "zh"], "错误：--markdown 必须与 --summary 同时使用"),
+            (["--summary", "--markdown", "--json", "--lang", "en"], "error: --markdown cannot be combined with --json"),
+            (["--summary", "--markdown", "--json", "--lang", "zh"], "错误：--markdown 不能与 --json 同时使用"),
+        ]
+        for argv, needle in cases:
+            with self.subTest(argv=argv):
+                rc, out, err = _invoke_watch_non_tty(argv)
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertIn(needle, err)
+                self.assertEqual(len(err.splitlines()), 1)
+
+    def test_summary_plain_sanitizes_control_and_host_paths(self) -> None:
+        raw = "\x1b[31m\x9b1m\u202e/Users/alice/private/repo notes.md"
+        cleaned = watch_cli._sanitize_summary_plain_text(raw)
+        self.assertEqual(cleaned, "[redacted]")
+        self.assertNotIn("alice", cleaned)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x9b", cleaned)
+        self.assertNotIn("\u202e", cleaned)
+
+        # Plain output does not backslash-escape pipes or backticks
+        self.assertEqual(watch_cli._sanitize_summary_plain_text("a|b`c"), "a|b`c")
+
+    def test_summary_live_tty_prints_after_alt_screen_exit(self) -> None:
+        class _FakeTty(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        out = _FakeTty()
+        stdin = _FakeTty()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "stdin", stdin), \
+                mock.patch.object(watch_cli.os, "name", "nt"), \
+                mock.patch.object(watch_cli, "_wait_or_quit_windows", return_value=True):
+            rc = watch_cli.run_cli(["watch", "--demo", "--summary", "--lang", "en"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        exit_idx = text.find(watch_cli._ALT_SCREEN_EXIT)
+        summary_idx = text.find("Watch Session Summary")
+        self.assertNotEqual(exit_idx, -1)
+        self.assertGreater(summary_idx, exit_idx)
+
+    def test_summary_strict_cp1252_en_and_zh(self) -> None:
+        for lang in ("en", "zh"):
+            for extra in ([], ["--markdown"], ["--json"]):
+                with self.subTest(lang=lang, extra=extra):
+                    rc, out, err = self._invoke_strict_cp1252(
+                        ["--demo", "--once", "--summary", "--lang", lang, *extra]
+                    )
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(err, "")
+                    self.assertTrue(out.strip())
+                    if extra == ["--json"]:
+                        parsed = json.loads(out)
+                        self.assertEqual(parsed["schema"], watch_cli.WATCH_WINDOW_SUMMARY_SCHEMA)
+                    if lang == "en":
+                        if extra == ["--markdown"] or extra == ["--json"]:
+                            out.encode("ascii")
+                        else:
+                            out.encode("cp1252")
+                            out[out.index("Watch Session Summary"):].encode("ascii")
+
+
 if __name__ == "__main__":
     unittest.main()

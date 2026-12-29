@@ -133,6 +133,8 @@ _STRINGS = {
         "err_max_ticks_once": "error: --max-ticks cannot be combined with --once",
         "err_oneline_conflict": "error: --oneline cannot be combined with --json or --compact",
         "err_compact_conflict": "error: --compact cannot be combined with --json or --oneline",
+        "err_markdown_requires_summary": "error: --markdown requires --summary",
+        "err_markdown_json_conflict": "error: --markdown cannot be combined with --json",
         "oneline_prefix": "tokens:",
         "oneline_unavailable": "tokens: data unavailable",
         "oneline_tokens": "{count} tok",
@@ -183,6 +185,8 @@ _STRINGS = {
         "err_max_ticks_once": "错误：--max-ticks 不能与 --once 同时使用",
         "err_oneline_conflict": "错误：--oneline 不能与 --json 或 --compact 同时使用",
         "err_compact_conflict": "错误：--compact 不能与 --json 或 --oneline 同时使用",
+        "err_markdown_requires_summary": "错误：--markdown 必须与 --summary 同时使用",
+        "err_markdown_json_conflict": "错误：--markdown 不能与 --json 同时使用",
         "oneline_prefix": "用量:",
         "oneline_unavailable": "用量: 数据不可用",
         "oneline_tokens": "{count} tok",
@@ -3056,6 +3060,73 @@ def _safe_write(stream, text: str) -> None:
         stream.write(safe)
 
 
+def _safe_write_json(stream, payload) -> None:
+    """Write strict single-line JSON, falling back to ASCII escapes on narrow pipes."""
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n"
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        ascii_text = json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n"
+        stream.write(ascii_text)
+
+
+def _resolve_summary_budget_usd(
+    snapshots,
+    *,
+    budget_cfg=None,
+    no_budget: bool = False,
+    alert_usd=None,
+):
+    """Resolve a validated positive daily budget USD limit for window summaries."""
+    if not no_budget:
+        if isinstance(budget_cfg, dict):
+            val = _summary_valid_budget_usd(budget_cfg.get("daily_usd"))
+            if val is not None:
+                return val
+        for snap in reversed(snapshots):
+            if isinstance(snap, dict):
+                snap_budget = snap.get("budget")
+                if isinstance(snap_budget, dict):
+                    val = _summary_valid_budget_usd(snap_budget.get("daily_usd"))
+                    if val is not None:
+                        return val
+    if alert_usd is not None:
+        return _summary_valid_budget_usd(alert_usd)
+    return None
+
+
+def _emit_watch_summary(
+    stream,
+    snapshots,
+    *,
+    lang: str,
+    budget_cfg=None,
+    no_budget: bool = False,
+    alert_usd=None,
+    json_output: bool = False,
+    markdown: bool = False,
+    leading_blank: bool = False,
+) -> None:
+    """Build and write the session summary in JSON, Markdown, or plain text."""
+    budget_usd = _resolve_summary_budget_usd(
+        snapshots,
+        budget_cfg=budget_cfg,
+        no_budget=no_budget,
+        alert_usd=alert_usd,
+    )
+    summary_obj = summarize_watch_window(snapshots, budget_usd=budget_usd)
+    if json_output:
+        _safe_write_json(stream, summary_obj)
+    elif markdown:
+        md = render_watch_summary_markdown(summary_obj, lang=lang)
+        _safe_write(stream, md if md.endswith("\n") else md + "\n")
+    else:
+        plain = format_watch_summary_terminal(summary_obj, lang=lang)
+        prefix = "\n" if leading_blank else ""
+        _safe_write(stream, prefix + plain + "\n")
+    stream.flush()
+
+
 def _enable_windows_ansi() -> None:
     """Best-effort enable ANSI escape processing on Windows consoles."""
     if os.name != "nt":
@@ -3132,6 +3203,7 @@ def _run_live_tty(
     no_sparkline: bool = False,
     export_snapshot=None,
     max_ticks=None,
+    summary: bool = False,
 ) -> int:
     """Run the interactive alternate-screen watch loop on a TTY."""
     _enable_windows_ansi()
@@ -3148,6 +3220,9 @@ def _run_live_tty(
     handlers = {}
     previous = None
     step = 0
+    collected = []
+    last_budget_cfg = None
+    emit_summary_on_exit = False
 
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -3178,6 +3253,9 @@ def _run_live_tty(
             budget_cfg = None
             if not demo and not no_budget:
                 budget_cfg = _load_readonly_budget_config()
+            if summary:
+                collected.append(current)
+                last_budget_cfg = budget_cfg
 
             alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
             bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
@@ -3233,14 +3311,17 @@ def _run_live_tty(
                 stdout.flush()
 
             if max_ticks is not None and step >= max_ticks:
+                emit_summary_on_exit = summary
                 return 0
             if os.name == "nt":
                 should_quit = _wait_or_quit_windows(interval)
             else:
                 should_quit = _wait_or_quit_posix(interval, stdin_fd)
             if should_quit:
+                emit_summary_on_exit = summary
                 return 0
     except KeyboardInterrupt:
+        emit_summary_on_exit = summary
         return 0
     finally:
         try:
@@ -3257,6 +3338,18 @@ def _run_live_tty(
                 pass
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+        if emit_summary_on_exit:
+            try:
+                _emit_watch_summary(
+                    stdout,
+                    collected,
+                    lang=lang,
+                    budget_cfg=last_budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                )
+            except BrokenPipeError:
+                pass
 
 
 def _run_poll_plain(
@@ -3276,6 +3369,9 @@ def _run_poll_plain(
     export_snapshot=None,
     oneline: bool = False,
     max_ticks=None,
+    summary: bool = False,
+    markdown: bool = False,
+    json_output: bool = False,
 ) -> int:
     """Poll without alternate screen, printing one plain frame per tick.
 
@@ -3286,6 +3382,10 @@ def _run_poll_plain(
     bell_tracker = _BellTracker(bell)
     previous = None
     tick = 0
+    collected = []
+    last_budget_cfg = None
+    emitted_any = False
+    summary_only = bool(summary and (json_output or markdown))
     try:
         while max_ticks is None or tick < max_ticks:
             current, ok = _poll_snapshot(port, demo=demo, step=tick, interval=interval)
@@ -3294,6 +3394,9 @@ def _run_poll_plain(
             budget_cfg = None
             if not demo and not no_budget:
                 budget_cfg = _load_readonly_budget_config()
+            if summary:
+                collected.append(current)
+                last_budget_cfg = budget_cfg
 
             if export_snapshot is not None:
                 payload = build_payload(
@@ -3316,13 +3419,15 @@ def _run_poll_plain(
 
             alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
             bell_prefix = "\a" if bell_tracker.update(alert_state["triggered"], ok=ok) else ""
-            should_emit = (not quiet) or _has_quiet_alert(
-                current,
-                budget_cfg=budget_cfg,
-                no_budget=no_budget,
-                alert_usd=alert_usd,
-                alert_tokens=alert_tokens,
-                alert_state=alert_state,
+            should_emit = (not summary_only) and (
+                (not quiet) or _has_quiet_alert(
+                    current,
+                    budget_cfg=budget_cfg,
+                    no_budget=no_budget,
+                    alert_usd=alert_usd,
+                    alert_tokens=alert_tokens,
+                    alert_state=alert_state,
+                )
             )
             if should_emit:
                 if oneline:
@@ -3355,13 +3460,31 @@ def _run_poll_plain(
                     )
                 _safe_write(sys.stdout, bell_prefix + frame + "\n")
                 sys.stdout.flush()
+                emitted_any = True
             previous = current if ok else None
 
             if max_ticks is not None and tick >= max_ticks:
                 break
             time.sleep(interval)
-    except (KeyboardInterrupt, BrokenPipeError):
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:
         return 0
+    if summary:
+        try:
+            _emit_watch_summary(
+                sys.stdout,
+                collected,
+                lang=lang,
+                budget_cfg=last_budget_cfg,
+                no_budget=no_budget,
+                alert_usd=alert_usd,
+                json_output=json_output,
+                markdown=markdown,
+                leading_blank=(emitted_any and not summary_only),
+            )
+        except BrokenPipeError:
+            return 0
     return 0
 
 
@@ -3495,6 +3618,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Atomically write a privacy-safe JSON or Markdown (.md/.markdown) snapshot.",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a watch-window summary when the session ends (--once, --max-ticks, or Ctrl+C).",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="With --summary, output a clean GitHub Markdown summary card (cannot combine with --json).",
+    )
+    parser.add_argument(
         "--lang",
         choices=("en", "zh"),
         default="en",
@@ -3621,6 +3754,12 @@ def run_cli(raw_argv=None) -> int:
     if args.compact and args.json:
         _safe_write(sys.stderr, _STRINGS[err_lang]["err_compact_conflict"] + "\n")
         return 2
+    if args.markdown and not args.summary:
+        _safe_write(sys.stderr, _STRINGS[err_lang]["err_markdown_requires_summary"] + "\n")
+        return 2
+    if args.markdown and args.json:
+        _safe_write(sys.stderr, _STRINGS[err_lang]["err_markdown_json_conflict"] + "\n")
+        return 2
 
     alert_usd = None
     if args.alert_usd is not None:
@@ -3650,7 +3789,8 @@ def run_cli(raw_argv=None) -> int:
             return 2
 
     interactive = _is_tty(sys.stdout) and _is_tty(sys.stdin)
-    if args.json or args.once or (not interactive and max_ticks is None):
+    single_shot_json = args.json and not (args.summary and max_ticks is not None)
+    if single_shot_json or args.once or (not interactive and max_ticks is None):
         current, ok = _poll_snapshot(
             args.port,
             demo=args.demo,
@@ -3686,6 +3826,17 @@ def run_cli(raw_argv=None) -> int:
                 return 1
 
         if args.json:
+            if args.summary:
+                _emit_watch_summary(
+                    sys.stdout,
+                    [current],
+                    lang=args.lang,
+                    budget_cfg=budget_cfg,
+                    no_budget=args.no_budget,
+                    alert_usd=alert_usd,
+                    json_output=True,
+                )
+                return 0 if ok else 1
             if not args.quiet or _has_quiet_alert(
                 current,
                 budget_cfg=budget_cfg,
@@ -3695,11 +3846,20 @@ def run_cli(raw_argv=None) -> int:
                 resolved_budget=payload.get("budget") if payload else None,
                 anomaly=payload.get("anomaly") if payload else None,
             ):
-                _safe_write(
-                    sys.stdout,
-                    json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n",
-                )
+                _safe_write_json(sys.stdout, payload)
                 sys.stdout.flush()
+            return 0 if ok else 1
+
+        if args.summary and args.markdown:
+            _emit_watch_summary(
+                sys.stdout,
+                [current],
+                lang=args.lang,
+                budget_cfg=budget_cfg,
+                no_budget=args.no_budget,
+                alert_usd=alert_usd,
+                markdown=True,
+            )
             return 0 if ok else 1
 
         alert_state = _evaluate_alert(current, alert_usd, alert_tokens)
@@ -3713,6 +3873,15 @@ def run_cli(raw_argv=None) -> int:
             resolved_budget=payload.get("budget") if payload else None,
             anomaly=payload.get("anomaly") if payload else None,
         ):
+            if args.summary:
+                _emit_watch_summary(
+                    sys.stdout,
+                    [current],
+                    lang=args.lang,
+                    budget_cfg=budget_cfg,
+                    no_budget=args.no_budget,
+                    alert_usd=alert_usd,
+                )
             return 0 if ok else 1
 
         bell_prefix = "\a" if (args.bell and ok and alert_state["triggered"]) else ""
@@ -3728,6 +3897,16 @@ def run_cli(raw_argv=None) -> int:
             )
             _safe_write(sys.stdout, bell_prefix + line + "\n")
             sys.stdout.flush()
+            if args.summary:
+                _emit_watch_summary(
+                    sys.stdout,
+                    [current],
+                    lang=args.lang,
+                    budget_cfg=budget_cfg,
+                    no_budget=args.no_budget,
+                    alert_usd=alert_usd,
+                    leading_blank=True,
+                )
             return 0 if ok else 1
 
         raw_width = _terminal_width() if interactive else DEFAULT_WIDTH
@@ -3750,9 +3929,19 @@ def run_cli(raw_argv=None) -> int:
         )
         _safe_write(sys.stdout, bell_prefix + frame + "\n")
         sys.stdout.flush()
+        if args.summary:
+            _emit_watch_summary(
+                sys.stdout,
+                [current],
+                lang=args.lang,
+                budget_cfg=budget_cfg,
+                no_budget=args.no_budget,
+                alert_usd=alert_usd,
+                leading_blank=True,
+            )
         return 0 if ok else 1
 
-    if args.oneline or args.quiet or not interactive:
+    if args.oneline or args.quiet or (args.summary and (args.json or args.markdown)) or not interactive:
         return _run_poll_plain(
             port=args.port,
             interval=args.interval,
@@ -3769,6 +3958,9 @@ def run_cli(raw_argv=None) -> int:
             export_snapshot=export_snapshot,
             oneline=args.oneline,
             max_ticks=max_ticks,
+            summary=args.summary,
+            markdown=args.markdown,
+            json_output=args.json,
         )
 
     return _run_live_tty(
@@ -3785,6 +3977,7 @@ def run_cli(raw_argv=None) -> int:
         no_sparkline=args.no_sparkline,
         export_snapshot=export_snapshot,
         max_ticks=max_ticks,
+        summary=args.summary,
     )
 
 
@@ -4560,8 +4753,8 @@ def _redact_summary_local_paths(text: str) -> str:
     return "".join(out)
 
 
-def _sanitize_summary_markdown_text(value) -> str:
-    """Strip ANSI/C1/bidi/Cf, redact local paths in O(N), and escape Markdown table chars."""
+def _sanitize_summary_core(value) -> str:
+    """Strip ANSI/C1/bidi/Cf, redact local paths in O(N), and normalize whitespace."""
     if value is None or isinstance(value, bool):
         return ""
     if isinstance(value, int):
@@ -4607,12 +4800,147 @@ def _sanitize_summary_markdown_text(value) -> str:
     for idx, url in enumerate(saved_urls):
         cleaned = cleaned.replace(f"\x00U{idx}\x00", url)
 
-    # Normalize whitespace and escape Markdown table / inline-code characters.
-    cleaned = " ".join(cleaned.split())
+    return " ".join(cleaned.split())
+
+
+def _sanitize_summary_markdown_text(value) -> str:
+    """Strip ANSI/C1/bidi/Cf, redact local paths in O(N), and escape Markdown table chars."""
+    cleaned = _sanitize_summary_core(value)
+    if not cleaned:
+        return ""
     cleaned = cleaned.replace("\\", "\\\\")
     cleaned = cleaned.replace("|", "\\|")
     cleaned = cleaned.replace("`", "\\`")
     return cleaned
+
+
+def _sanitize_summary_plain_text(value) -> str:
+    """Strip ANSI/C1/bidi/Cf and redact local paths in O(N) for plain terminal output."""
+    return _sanitize_summary_core(value)
+
+
+def format_watch_summary_terminal(summary, *, lang: str = "en") -> str:
+    """Render a compact bilingual plain-terminal watch-window summary.
+
+    English output is strictly pure ASCII (cp1252-safe) with ``-`` for missing
+    values; Chinese output uses ``—``. All displayed values use the same
+    linear-time ANSI/C1/bidi/Cf stripping and local path redaction as Markdown.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    missing = _SUMMARY_MISSING_ZH if is_zh else _SUMMARY_MISSING_EN
+    title = "\u76d1\u63a7\u4f1a\u8bdd\u6458\u8981" if is_zh else "Watch Session Summary"
+
+    if not isinstance(summary, dict):
+        body = (
+            "\u5f53\u524d\u7a97\u53e3\u5185\u6682\u65e0\u6709\u6548\u76d1\u63a7\u5feb\u7167\u3002"
+            if is_zh
+            else "No valid watch snapshots in this window."
+        )
+        return f"{title}\n{body}"
+
+    samples_count = _summary_safe_int_tokens(summary.get("samples_count")) or 0
+    if summary.get("status") != "ok" or samples_count <= 0:
+        body = (
+            "\u5f53\u524d\u7a97\u53e3\u5185\u6682\u65e0\u6709\u6548\u76d1\u63a7\u5feb\u7167\u3002"
+            if is_zh
+            else "No valid watch snapshots in this window."
+        )
+        return f"{title}\n{body}"
+
+    dur_text = _format_summary_duration(summary.get("duration_seconds"), is_zh=is_zh)
+    if is_zh:
+        window_val = f"{dur_text}\uff08{samples_count:,} \u6b21\u91c7\u6837\uff09"
+    else:
+        sample_word = "sample" if samples_count == 1 else "samples"
+        window_val = f"{dur_text} ({samples_count:,} {sample_word})"
+
+    delta_tok_val = _format_summary_tokens(
+        summary.get("delta_tokens"), prefix="+", missing=missing
+    )
+    avg_rate_val = _format_summary_token_rate(
+        summary.get("avg_burn_tokens_per_hr"), is_zh=is_zh, missing=missing
+    )
+    peak_rate_val = _format_summary_token_rate(
+        summary.get("peak_burn_tokens_per_hr"), is_zh=is_zh, missing=missing
+    )
+    if is_zh:
+        rate_val = f"\u5747\u503c {avg_rate_val}\uff0c\u5cf0\u503c {peak_rate_val}"
+    else:
+        rate_val = f"avg {avg_rate_val}, peak {peak_rate_val}"
+
+    has_unpriced = bool(summary.get("has_unpriced"))
+    delta_cost_val = _format_summary_usd(
+        summary.get("delta_cost_usd"), prefix="+", missing=missing
+    )
+    if has_unpriced:
+        delta_cost_val = (
+            f"{delta_cost_val}\uff08\u542b\u672a\u5b9a\u4ef7\uff09"
+            if is_zh
+            else f"{delta_cost_val} (includes unpriced)"
+        )
+    peak_cost_rate_val = _format_summary_usd_rate(
+        summary.get("peak_burn_usd_per_hr"), is_zh=is_zh, missing=missing
+    )
+
+    spike_count = _summary_safe_int_tokens(summary.get("spike_count"))
+    spike_val = f"{spike_count:,}" if spike_count is not None else "0"
+
+    runway_raw = summary.get("final_runway")
+    runway_val = (
+        format_budget_runway(runway_raw, lang="zh" if is_zh else "en", compact=False)
+        if isinstance(runway_raw, dict)
+        else ""
+    )
+    if not runway_val:
+        runway_val = missing
+
+    trend_val = _format_summary_trend(
+        summary.get("final_trend"), is_zh=is_zh, missing=missing
+    )
+
+    if is_zh:
+        rows = [
+            ("\u65f6\u957f/\u91c7\u6837", window_val),
+            ("Token \u589e\u91cf", delta_tok_val),
+            ("\u6d88\u8017\u901f\u7387", rate_val),
+            ("\u901f\u7387\u5c16\u5cf0", spike_val),
+            ("\u8d39\u7528\u589e\u91cf", delta_cost_val),
+            ("\u5cf0\u503c\u8d39\u7387", peak_cost_rate_val),
+            ("\u9884\u7b97\u4f59\u91cf", runway_val),
+            ("\u71c3\u70e7\u8d8b\u52bf", trend_val),
+        ]
+    else:
+        rows = [
+            ("Window", window_val),
+            ("Token delta", delta_tok_val),
+            ("Burn rate", rate_val),
+            ("Spikes", spike_val),
+            ("Est. cost", delta_cost_val),
+            ("Peak $/h", peak_cost_rate_val),
+            ("Runway", runway_val),
+            ("Trend", trend_val),
+        ]
+
+    lines = [title]
+    for label, raw_val in rows:
+        safe_label = _sanitize_summary_plain_text(label)
+        safe_val = _sanitize_summary_plain_text(raw_val)
+        if not is_zh:
+            safe_label = _ensure_en_ascii(safe_label)
+            safe_val = _ensure_en_ascii(safe_val)
+        sep = "\uff1a" if is_zh else ": "
+        lines.append(f"  {safe_label}{sep}{safe_val}")
+
+    if has_unpriced:
+        note = (
+            "\u63d0\u793a\uff1a\u4f30\u7b97\u82b1\u8d39\u672a\u5305\u542b\u672a\u5b9a\u4ef7\u7528\u91cf\u3002"
+            if is_zh
+            else "Note: Estimated cost excludes unpriced tokens."
+        )
+        lines.append(note)
+
+    out = "\n".join(lines)
+    return out if is_zh else _ensure_en_ascii(out)
 
 
 def _format_summary_duration(seconds, *, is_zh: bool) -> str:

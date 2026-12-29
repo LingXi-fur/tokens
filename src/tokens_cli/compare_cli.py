@@ -114,6 +114,11 @@ _UNDER_USD_MAX_LEN = 64
 _CACHE_HIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _CACHE_HIT_MAX_LEN = 32
 _HUNDRED = Decimal(100)
+_MIX_WEIGHT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
+_MAX_MIX_ITEMS = 32
+_MAX_MIX_SPEC_LEN = 4096
+_MAX_MIX_MODEL_LEN = 128
+_MAX_MIX_WEIGHT_LEN = 64
 DEFAULT_CACHE_SWEEP_POINTS: Tuple[int, ...] = (0, 25, 50, 75, 90)
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:"
@@ -129,7 +134,7 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 
 _VALUE_FLAGS = frozenset({
-    "--by", "--period", "--since", "--until", "--models", "--source",
+    "--by", "--period", "--since", "--until", "--models", "--mix", "--source",
     "--format", "--sort", "--top", "--route", "--ratio", "--plan",
     "--seats", "--under-usd", "--cache-hit", "--lang", "--timezone",
 })
@@ -328,6 +333,10 @@ _TEXT = {
         "help_since": "inclusive start date (YYYY-MM-DD or relative date)",
         "help_until": "inclusive end date (YYYY-MM-DD or relative date)",
         "help_models": "comma-separated candidate model names (repeatable); default uses a curated benchmark basket",
+        "help_mix": (
+            "simulate a weighted multi-model mix: MODEL=WEIGHT,... (repeatable; max 32 models; "
+            "positive finite weights; cannot combine with --route, --optimize, --plan-roi, --cache-sweep, --under-usd, or --by tool)"
+        ),
         "help_source": "limit workload to a tool source (repeatable)",
         "help_format": "output format: table (default, alias: term), json, markdown (alias: md), or csv",
         "help_json": "shortcut for --format json (conflicts with any other --format)",
@@ -364,6 +373,8 @@ _TEXT = {
         "help_examples": (
             "Examples:\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --mix claude-sonnet-5.5=70,claude-haiku-5.5=30\n"
+            "  tokens compare --demo --mix claude-sonnet-5.5=0.7 --mix deepseek-v4.1-flash=0.3 --format md\n"
             "  tokens compare --demo --cache-hit 80\n"
             "  tokens compare --demo --cache-sweep\n"
             "  tokens compare --demo --optimize\n"
@@ -429,6 +440,28 @@ _TEXT = {
         "err_plan_roi_by_tool_conflict": "--plan-roi cannot be combined with --by tool",
         "err_plan_roi_models_conflict": "--plan-roi cannot be combined with --models",
         "err_invalid_models": "invalid value for --models: {value}; provide one or more comma-separated model names",
+        "err_invalid_mix": "invalid value for --mix: {value}; {reason}",
+        "err_mix_reason_empty": "provide one or more MODEL=WEIGHT entries",
+        "err_mix_reason_len": "spec or model name exceeds allowed length",
+        "err_mix_reason_item": "each entry must be non-empty MODEL=WEIGHT with a single '='",
+        "err_mix_reason_model": "model name must be non-empty and free of control characters",
+        "err_mix_reason_weight": "weight must be a positive finite ASCII decimal number",
+        "err_mix_reason_duplicate": "duplicate model name in --mix",
+        "err_mix_reason_max_items": "at most 32 models are allowed in --mix",
+        "err_mix_reason_overflow": "weight sum is out of finite range",
+        "err_mix_route_conflict": "--mix cannot be combined with --route",
+        "err_mix_optimize_conflict": "--mix cannot be combined with --optimize",
+        "err_mix_plan_roi_conflict": "--mix cannot be combined with --plan-roi",
+        "err_mix_cache_sweep_conflict": "--mix cannot be combined with --cache-sweep",
+        "err_mix_under_usd_conflict": "--mix cannot be combined with --under-usd",
+        "err_mix_by_tool_conflict": "--mix cannot be combined with --by tool",
+        "err_mix_same_vendor_conflict": "--mix cannot be combined with --same-vendor",
+        "err_mix_ratio_conflict": "--mix cannot be combined with --ratio",
+        "err_mix_plan_conflict": "--mix cannot be combined with --plan",
+        "err_mix_seats_conflict": "--mix cannot be combined with --seats",
+        "err_mix_cache_hit_conflict": "--mix cannot be combined with --cache-hit",
+        "err_mix_models_conflict": "--mix cannot be combined with --models",
+        "err_mix_format_csv_conflict": "--mix does not support --format csv; choose from table, md, json",
         "err_invalid_source": "invalid value for --source: {value}; choose from {choices}",
         "err_invalid_lang": "invalid value for --lang: {value}; choose from en, zh",
         "err_invalid_tz": "invalid value for --timezone: {value}; expected an IANA zone name such as Europe/Berlin",
@@ -622,6 +655,10 @@ _TEXT = {
         "help_since": "起始日期（含，YYYY-MM-DD 或相对日期）",
         "help_until": "结束日期（含，YYYY-MM-DD 或相对日期）",
         "help_models": "逗号分隔的候选模型名（可重复）；默认使用精选对比组合",
+        "help_mix": (
+            "模拟加权多模型混合路由：MODEL=WEIGHT,...（可重复；最多 32 个模型；"
+            "权重须为正有限数字；不可与 --route、--optimize、--plan-roi、--cache-sweep、--under-usd 或 --by tool 同时使用）"
+        ),
         "help_source": "仅统计指定工具来源（可重复）",
         "help_format": "输出格式：table（默认，别名 term）、json、markdown（别名 md）或 csv",
         "help_json": "--format json 的快捷参数（不可与非 json 的 --format 同时使用）",
@@ -657,6 +694,8 @@ _TEXT = {
         "help_examples": (
             "示例：\n"
             "  tokens compare --demo\n"
+            "  tokens compare --demo --mix claude-sonnet-5.5=70,claude-haiku-5.5=30\n"
+            "  tokens compare --demo --mix claude-sonnet-5.5=0.7 --mix deepseek-v4.1-flash=0.3 --format md\n"
             "  tokens compare --demo --cache-hit 80\n"
             "  tokens compare --demo --cache-sweep\n"
             "  tokens compare --demo --optimize\n"
@@ -722,6 +761,28 @@ _TEXT = {
         "err_plan_roi_by_tool_conflict": "--plan-roi 不能与 --by tool 同时使用",
         "err_plan_roi_models_conflict": "--plan-roi 不能与 --models 同时使用",
         "err_invalid_models": "--models 的值 {value} 无效；请提供一个或多个逗号分隔的模型名",
+        "err_invalid_mix": "--mix 的值 {value} 无效：{reason}",
+        "err_mix_reason_empty": "请提供一个或多个 MODEL=WEIGHT 配置项",
+        "err_mix_reason_len": "参数字符串或模型名超出允许长度",
+        "err_mix_reason_item": "每一项必须是非空的 MODEL=WEIGHT 且仅包含一个 '='",
+        "err_mix_reason_model": "模型名不能为空且不能包含控制字符",
+        "err_mix_reason_weight": "权重必须是正有限 ASCII 十进制数字",
+        "err_mix_reason_duplicate": "--mix 中存在重复模型名",
+        "err_mix_reason_max_items": "--mix 最多支持 32 个模型",
+        "err_mix_reason_overflow": "权重总和超出有限数值范围",
+        "err_mix_route_conflict": "--mix 不能与 --route 同时使用",
+        "err_mix_optimize_conflict": "--mix 不能与 --optimize 同时使用",
+        "err_mix_plan_roi_conflict": "--mix 不能与 --plan-roi 同时使用",
+        "err_mix_cache_sweep_conflict": "--mix 不能与 --cache-sweep 同时使用",
+        "err_mix_under_usd_conflict": "--mix 不能与 --under-usd 同时使用",
+        "err_mix_by_tool_conflict": "--mix 不能与 --by tool 同时使用",
+        "err_mix_same_vendor_conflict": "--mix 不能与 --same-vendor 同时使用",
+        "err_mix_ratio_conflict": "--mix 不能与 --ratio 同时使用",
+        "err_mix_plan_conflict": "--mix 不能与 --plan 同时使用",
+        "err_mix_seats_conflict": "--mix 不能与 --seats 同时使用",
+        "err_mix_cache_hit_conflict": "--mix 不能与 --cache-hit 同时使用",
+        "err_mix_models_conflict": "--mix 不能与 --models 同时使用",
+        "err_mix_format_csv_conflict": "--mix 不支持 --format csv；可选值：table、md、json",
         "err_invalid_source": "--source 的值 {value} 无效；可选值：{choices}",
         "err_invalid_lang": "--lang 的值 {value} 无效；可选值：en、zh",
         "err_invalid_tz": "--timezone 的值 {value} 无效；应为 IANA 时区名称，例如 Europe/Berlin",
@@ -768,8 +829,29 @@ def _error_lang(hint: Optional[str]) -> str:
         return "en"
 
 
+def _safe_write_line(stream: Any, text: str) -> None:
+    """Write ``text`` followed by a newline, replacing unencodable chars on narrow pipes."""
+    line = text if text.endswith("\n") else text + "\n"
+    try:
+        stream.write(line)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = line.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stream.write(safe)
+
+
+def _safe_write_json(stream: Any, payload: Any) -> None:
+    """Write strict JSON (``allow_nan=False``), falling back to ASCII escapes on narrow pipes."""
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        ascii_text = json.dumps(payload, ensure_ascii=True, indent=2, allow_nan=False) + "\n"
+        stream.write(ascii_text)
+
+
 def _fail(lang: str, key: str, **kwargs: Any) -> int:
-    print(f"{_t(lang, 'prefix')}{_t(lang, key, **kwargs)}", file=sys.stderr)
+    _safe_write_line(sys.stderr, f"{_t(lang, 'prefix')}{_t(lang, key, **kwargs)}")
     return 2
 
 
@@ -863,6 +945,74 @@ def _parse_models_value(raw: str) -> List[str]:
         if name:
             items.append(name)
     return items
+
+
+def _safe_mix_err_value(raw: str) -> str:
+    cleaned = _strip_mix_ansi_and_ctrl(str(raw))
+    if len(cleaned) > 64:
+        cleaned = cleaned[:61] + "..."
+    return repr(cleaned)
+
+
+def _parse_mix_spec_value(
+    raw: str,
+    seen_models: set,
+    existing_count: int,
+) -> Tuple[Optional[List[Tuple[str, Decimal]]], Optional[str]]:
+    """Strictly parse a ``MODEL=WEIGHT,...`` spec in O(N) time with no ReDoS."""
+    if not isinstance(raw, str):
+        return None, "err_mix_reason_empty"
+    if len(raw) > _MAX_MIX_SPEC_LEN:
+        return None, "err_mix_reason_len"
+    stripped = raw.strip()
+    if not stripped:
+        return None, "err_mix_reason_empty"
+    parts = stripped.split(",")
+    if existing_count + len(parts) > _MAX_MIX_ITEMS:
+        return None, "err_mix_reason_max_items"
+
+    parsed: List[Tuple[str, Decimal]] = []
+    for entry in parts:
+        item = entry.strip()
+        if not item:
+            return None, "err_mix_reason_item"
+        model_raw, sep, weight_raw = item.partition("=")
+        if sep != "=" or "=" in weight_raw:
+            return None, "err_mix_reason_item"
+        model_name = model_raw.strip()
+        if not model_name:
+            return None, "err_mix_reason_model"
+        if len(model_name) > _MAX_MIX_MODEL_LEN:
+            return None, "err_mix_reason_len"
+        if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in model_name):
+            return None, "err_mix_reason_model"
+        if model_name in seen_models:
+            return None, "err_mix_reason_duplicate"
+
+        weight_str = weight_raw.strip()
+        if (
+            not weight_str
+            or len(weight_str) > _MAX_MIX_WEIGHT_LEN
+            or not weight_str.isascii()
+            or not _MIX_WEIGHT_RE.fullmatch(weight_str)
+        ):
+            return None, "err_mix_reason_weight"
+        try:
+            weight_dec = Decimal(weight_str)
+        except InvalidOperation:
+            return None, "err_mix_reason_weight"
+        if not weight_dec.is_finite() or weight_dec <= 0:
+            return None, "err_mix_reason_weight"
+        try:
+            weight_f = float(weight_dec)
+        except OverflowError:
+            return None, "err_mix_reason_weight"
+        if not math.isfinite(weight_f) or weight_f <= 0.0:
+            return None, "err_mix_reason_weight"
+
+        seen_models.add(model_name)
+        parsed.append((model_name, weight_dec))
+    return parsed, None
 
 
 def _parse_top_value(raw: str) -> Optional[int]:
@@ -5617,6 +5767,149 @@ def render_model_mix_markdown(report: Any, *, lang: str = "en") -> str:
     return "\n".join(lines)
 
 
+def _sanitize_mix_plain_text(value: Any, *, lang: str) -> str:
+    if value is None:
+        return ""
+    text = _strip_mix_ansi_and_ctrl(str(value))
+    text = _redact_mix_local_paths(text)
+    if lang == "en":
+        text = text.replace("\u2013", "-").replace("\u2014", "-").replace("\u2192", "->")
+        text = text.encode("ascii", "replace").decode("ascii")
+    return text.strip()
+
+
+def format_model_mix_terminal(report: Any, *, lang: str = "en") -> str:
+    """Render a compact bilingual plain-terminal summary/table for ``simulate_model_mix``."""
+    lang_key = "zh" if isinstance(lang, str) and lang.strip().lower().startswith("zh") else "en"
+    na = "\u2014" if lang_key == "zh" else "-"
+    title = "\u591a\u6a21\u578b\u6df7\u5408\u6a21\u62df" if lang_key == "zh" else "Model mix simulation"
+
+    if not isinstance(report, dict) or report.get("status") == "no_data":
+        empty_msg = (
+            "\u6682\u65e0\u53ef\u7528\u4e8e\u6a21\u62df\u7684\u7528\u91cf\u8bb0\u5f55\u3002"
+            if lang_key == "zh"
+            else "No usage records found to simulate."
+        )
+        return f"{title}\n\n{empty_msg}"
+
+    raw_allocs = report.get("allocations")
+    valid_rows: List[Dict[str, Any]] = []
+    if isinstance(raw_allocs, (list, tuple)):
+        for row in raw_allocs:
+            if isinstance(row, dict):
+                valid_rows.append(row)
+
+    total_records = _safe_mix_int(report.get("total_records"))
+    if (total_records is None or total_records == 0) and not valid_rows:
+        empty_msg = (
+            "\u6682\u65e0\u53ef\u7528\u4e8e\u6a21\u62df\u7684\u7528\u91cf\u8bb0\u5f55\u3002"
+            if lang_key == "zh"
+            else "No usage records found to simulate."
+        )
+        return f"{title}\n\n{empty_msg}"
+
+    total_tok = _extract_mix_total_tokens(report.get("total_tokens"))
+    rec_s = f"{total_records:,}" if total_records is not None else na
+    tok_s = f"{total_tok:,}" if total_tok is not None else na
+    actual_complete = report.get("actual_complete") is True
+    mix_complete = report.get("mix_complete") is True
+    unpriced_recs = _safe_mix_int(report.get("actual_unpriced_records"))
+
+    actual_s = _fmt_mix_usd(report.get("actual_cost_usd"), na)
+    if actual_s != na and not actual_complete:
+        actual_s += " (\u4e0d\u5b8c\u6574)" if lang_key == "zh" else " (incomplete)"
+    mix_s = _fmt_mix_usd(report.get("mix_cost_usd"), na)
+    savings_s = _fmt_mix_usd(report.get("savings_usd"), na)
+    pct_s = _fmt_mix_pct(report.get("savings_pct"), na)
+    savings_disp = f"{savings_s} ({pct_s})" if savings_s != na and pct_s != na else savings_s
+
+    lines: List[str] = [title]
+    if lang_key == "zh":
+        lines.append(f"\u6c47\u603b\uff1a    {rec_s} \u6761\u8bb0\u5f55 | {tok_s} tokens")
+        lines.append(f"\u5b9e\u9645\u53c2\u8003\uff1a{actual_s} | \u6df7\u5408\u6a21\u62df\uff1a{mix_s} | \u9884\u8ba1\u8282\u7701\uff1a{savings_disp}")
+    else:
+        lines.append(f"Workload: {rec_s} records | {tok_s} tokens")
+        lines.append(f"Actual:   {actual_s} | Mix sim: {mix_s} | Savings: {savings_disp}")
+
+    if not actual_complete or not mix_complete:
+        notes: List[str] = []
+        if not actual_complete:
+            if unpriced_recs is not None and unpriced_recs > 0:
+                notes.append(
+                    f"\u5b9e\u9645\u8bb0\u5f55\u4e2d\u6709 {unpriced_recs:,} \u6761\u672a\u5b9a\u4ef7"
+                    if lang_key == "zh"
+                    else f"{unpriced_recs:,} unpriced actual record(s)"
+                )
+            else:
+                notes.append(
+                    "\u5b9e\u9645\u8bb0\u5f55\u5b9a\u4ef7\u4e0d\u5b8c\u6574"
+                    if lang_key == "zh"
+                    else "actual pricing incomplete"
+                )
+        if not mix_complete:
+            notes.append(
+                "\u90e8\u5206\u76ee\u6807\u6a21\u578b\u7f3a\u5931\u53c2\u8003\u8d39\u7387"
+                if lang_key == "zh"
+                else "missing target model rate(s)"
+            )
+        if lang_key == "zh":
+            notes_s = "\uff1b".join(notes)
+            lines.append(
+                f"\u63d0\u793a\uff1a\u5b9a\u4ef7\u4e0d\u5b8c\u6574\uff08{notes_s}\uff1b\u7f3a\u5931\u8d39\u7387\u4e0d\u4f1a\u88ab\u89c6\u4e3a $0\uff09\u3002"
+            )
+        else:
+            lines.append(
+                f"Note: Incomplete pricing ({'; '.join(notes)}; missing rates are never treated as $0)."
+            )
+
+    if valid_rows:
+        if lang_key == "zh":
+            headers = ("\u6a21\u578b", "\u6743\u91cd", "Tokens", "\u9884\u4f30\u82b1\u8d39", "\u5747\u4ef7 $/1M", "\u5b9a\u4ef7")
+        else:
+            headers = ("Model", "Weight", "Tokens", "Est. cost", "Eff. $/1M", "Priced")
+
+        table_rows: List[Tuple[str, str, str, str, str, str]] = []
+        for row in valid_rows:
+            model_s = _sanitize_mix_plain_text(row.get("model"), lang=lang_key) or na
+            weight_s = _fmt_mix_weight(row.get("weight_pct"), na)
+            alloc_tok = _extract_mix_total_tokens(row.get("allocated_tokens"))
+            alloc_tok_s = f"{alloc_tok:,}" if alloc_tok is not None else na
+            priced = row.get("priced") is True
+            cost_s = _fmt_mix_usd(row.get("cost_usd"), na) if priced else na
+            eff_s = _fmt_mix_unit_usd(row.get("effective_usd_per_1m"), na) if priced else na
+            if lang_key == "zh":
+                priced_s = "\u5df2\u5b9a\u4ef7" if priced else "\u672a\u5b9a\u4ef7"
+            else:
+                priced_s = "yes" if priced else "no"
+            table_rows.append((model_s, weight_s, alloc_tok_s, cost_s, eff_s, priced_s))
+
+        widths = [
+            max(_display_width(headers[col]), max(_display_width(r[col]) for r in table_rows))
+            for col in range(len(headers))
+        ]
+
+        def _fmt_row(cells: Tuple[str, ...]) -> str:
+            return "  ".join([
+                _pad(cells[0], widths[0]),
+                _rpad(cells[1], widths[1]),
+                _rpad(cells[2], widths[2]),
+                _rpad(cells[3], widths[3]),
+                _rpad(cells[4], widths[4]),
+                _pad(cells[5], widths[5]),
+            ]).rstrip()
+
+        lines.append("")
+        lines.append(_fmt_row(headers))
+        lines.append("  ".join("-" * w for w in widths))
+        for r in table_rows:
+            lines.append(_fmt_row(r))
+
+    out = "\n".join(lines)
+    if lang_key == "en":
+        out = out.encode("ascii", "replace").decode("ascii")
+    return out
+
+
 def format_csv(report: Dict[str, Any]) -> str:
     """Render RFC 4180 CSV with formula-injection protection on text cells."""
     import csv
@@ -5855,6 +6148,7 @@ def _build_help_parser(lang: str) -> argparse.ArgumentParser:
     parser.add_argument("--since", metavar="DATE", help=_t(lang, "help_since"))
     parser.add_argument("--until", metavar="DATE", help=_t(lang, "help_until"))
     parser.add_argument("--models", metavar="M1,M2,...", action="append", help=_t(lang, "help_models"))
+    parser.add_argument("--mix", metavar="MODEL=WEIGHT,...", action="append", help=_t(lang, "help_mix"))
     parser.add_argument("--source", action="append", help=_t(lang, "help_source"))
     parser.add_argument("--format", choices=VALID_FORMATS, default="table", help=_t(lang, "help_format"))
     parser.add_argument("--json", action="store_true", help=_t(lang, "help_json"))
@@ -5905,6 +6199,7 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "since": None,
         "until": None,
         "models": None,
+        "mix": None,
         "sources": [],
         "format": "table",
         "sort": "cost",
@@ -5925,8 +6220,11 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         "no_cache": False,
     }
     collected_models: List[str] = []
+    collected_mix: List[Tuple[str, Decimal]] = []
+    seen_mix_models: set = set()
     collected_plans: List[Dict[str, Any]] = []
     saw_models = False
+    saw_mix = False
     saw_period = False
     saw_plans = False
     saw_seats = False
@@ -6050,6 +6348,19 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
             if not parsed:
                 return None, _fail(lang, "err_invalid_models", value=repr(value))
             collected_models.extend(parsed)
+        elif flag == "--mix":
+            saw_mix = True
+            parsed_mix, err_reason_key = _parse_mix_spec_value(
+                value, seen_mix_models, len(collected_mix),
+            )
+            if parsed_mix is None:
+                return None, _fail(
+                    lang,
+                    "err_invalid_mix",
+                    value=_safe_mix_err_value(value),
+                    reason=_t(lang, err_reason_key or "err_mix_reason_item"),
+                )
+            collected_mix.extend(parsed_mix)
         elif flag == "--source":
             if value != "auto" and value not in valid_sources:
                 sep = "、" if lang == "zh" else ", "
@@ -6070,6 +6381,51 @@ def _parse_argv(raw_argv: Sequence[str], valid_sources: Sequence[str]) -> Tuple[
         opts["format"] = "json"
     else:
         opts["format"] = _FORMAT_ALIASES[format_raw] if format_raw is not None else "table"
+
+    if saw_mix:
+        if opts["route"] is not None:
+            return None, _fail(lang, "err_mix_route_conflict")
+        if opts["optimize"]:
+            return None, _fail(lang, "err_mix_optimize_conflict")
+        if opts["plan_roi"]:
+            return None, _fail(lang, "err_mix_plan_roi_conflict")
+        if opts["cache_sweep"]:
+            return None, _fail(lang, "err_mix_cache_sweep_conflict")
+        if saw_under:
+            return None, _fail(lang, "err_mix_under_usd_conflict")
+        if opts["by"] == "tool":
+            return None, _fail(lang, "err_mix_by_tool_conflict")
+        if opts["same_vendor"]:
+            return None, _fail(lang, "err_mix_same_vendor_conflict")
+        if saw_ratio:
+            return None, _fail(lang, "err_mix_ratio_conflict")
+        if saw_plans:
+            return None, _fail(lang, "err_mix_plan_conflict")
+        if saw_seats:
+            return None, _fail(lang, "err_mix_seats_conflict")
+        if saw_cache_hit:
+            return None, _fail(lang, "err_mix_cache_hit_conflict")
+        if saw_models:
+            return None, _fail(lang, "err_mix_models_conflict")
+        if opts["format"] == "csv":
+            return None, _fail(lang, "err_mix_format_csv_conflict")
+        try:
+            mix_sum = sum((w for _, w in collected_mix), Decimal(0))
+        except InvalidOperation:
+            return None, _fail(
+                lang,
+                "err_invalid_mix",
+                value="...",
+                reason=_t(lang, "err_mix_reason_overflow"),
+            )
+        if not mix_sum.is_finite() or mix_sum <= 0:
+            return None, _fail(
+                lang,
+                "err_invalid_mix",
+                value="...",
+                reason=_t(lang, "err_mix_reason_overflow"),
+            )
+        opts["mix"] = collected_mix
 
     if opts["cache_sweep"]:
         if saw_cache_hit:
@@ -6223,6 +6579,35 @@ def run_cli(
                 print(_t(opts["lang"], "err_incomplete"), file=sys.stderr)
                 return 1
         source_filter = selected_sources if opts["sources"] else None
+
+    if opts["mix"] is not None:
+        if since_bound is not None or until_bound is not None:
+            since = since_bound
+            until = until_bound
+        else:
+            since, until, _days, _anchor = resolve_window(opts["period"], today=anchor, tz=tz_obj)
+        allowed_sources = set(source_filter) if source_filter else None
+        matched, _min_day, _max_day = _filter_window_records(
+            records, allowed_sources=allowed_sources, since=since, until=until, tz_obj=tz_obj,
+        )
+        matched_records = [rec for rec, _src, _day in matched]
+        try:
+            mix_report = simulate_model_mix(matched_records, opts["mix"])
+        except ValueError as exc:
+            return _fail(
+                opts["lang"],
+                "err_invalid_mix",
+                value="...",
+                reason=_safe_mix_err_value(str(exc)),
+            )
+        fmt = opts["format"]
+        if fmt == "json":
+            _safe_write_json(sys.stdout, mix_report)
+        elif fmt == "markdown":
+            _safe_write_line(sys.stdout, render_model_mix_markdown(mix_report, lang=opts["lang"]))
+        else:
+            _safe_write_line(sys.stdout, format_model_mix_terminal(mix_report, lang=opts["lang"]))
+        return 0
 
     try:
         report = build_compare(

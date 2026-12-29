@@ -276,6 +276,13 @@ class CompletionGenerationTests(unittest.TestCase):
             for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--markdown"):
                 self.assertIn(flag, quota_flags)
 
+            compare_flags = _complete(["tokens", "compare", "--"], 2)
+            self.assertIn("--mix", compare_flags)
+
+            watch_flags = _complete(["tokens", "watch", "--"], 2)
+            self.assertIn("--summary", watch_flags)
+            self.assertIn("--markdown", watch_flags)
+
             ov_actions = _complete(["tokens", "pricing", "override", ""], 3)
             self.assertEqual(set(ov_actions), {"set", "list", "remove", "clear", "diff"})
 

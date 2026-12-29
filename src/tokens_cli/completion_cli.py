@@ -134,6 +134,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--open": ("Open generated HTML in the default browser", False, None),
     "--output": ("Output directory or file path", True, "file"),
     "--models": ("Show Claude model attribution in doctor", False, None),
+    "--mix": ("Simulate weighted model mix (MODEL=WEIGHT,...)", True, None),
     "--paths": ("Show privacy-safe source path diagnostics in doctor", False, None),
     "--cache-roi": ("Show prompt-cache ROI scorecard in audit", False, None),
     "--route": ("Recommend next AI tool from quota headroom", False, None),
@@ -162,6 +163,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--style": ("Badge visual style", True, "style"),
     "--label": ("Badge left-side label or service label", True, None),
     "--markdown": ("Print GitHub-flavored Markdown tables", False, None),
+    "--summary": ("Print watch session summary on exit", False, None),
     "--client": ("MCP client config format", True, "client"),
     "--print-config": ("Print MCP client config snippet", False, None),
     "--dry-run": ("Preview changes without writing files", False, None),
@@ -298,9 +300,9 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--period", "--lang", "--cache-roi", "--markdown", "--json",
         "--source", "--timezone", "--anonymize", "--demo", "--no-cache", "--help",
     ),
-    "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--help"),
+    "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--summary", "--markdown", "--help"),
     "compare": (
-        "--period", "--models", "--source", "--format", "--sort", "--top", "--demo",
+        "--period", "--models", "--mix", "--source", "--format", "--sort", "--top", "--demo",
         "--lang", "--timezone", "--no-cache", "--help",
     ),
     "heatmap": (
