@@ -245,6 +245,15 @@ class CompletionGenerationTests(unittest.TestCase):
             wrapped_fmt = _complete(["tokens", "wrapped", "--format", ""], 3)
             self.assertEqual(set(wrapped_fmt), {"term", "md", "svg", "json"})
 
+            audit_flags = _complete(["tokens", "audit", "--"], 2)
+            self.assertIn("--cache-roi", audit_flags)
+            self.assertIn("--markdown", audit_flags)
+            self.assertIn("--no-cache", audit_flags)
+
+            doctor_flags = _complete(["tokens", "doctor", "--"], 2)
+            self.assertIn("--paths", doctor_flags)
+            self.assertIn("--markdown", doctor_flags)
+
     def test_zsh_syntax(self) -> None:
         zsh_bin = shutil.which("zsh")
         if not zsh_bin:

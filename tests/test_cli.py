@@ -4592,6 +4592,8 @@ class PerCommandHelpTests(unittest.TestCase):
             "--open": [],
             "--output": ["/tmp/tokens-help-check"],
             "--models": [],
+            "--paths": [],
+            "--markdown": [],
             "--json": [],
             "--limit": ["5"],
             "--kind": ["daily"],
@@ -4615,6 +4617,8 @@ class PerCommandHelpTests(unittest.TestCase):
                         argv = [command, flag, "csv"]
                     if flag == "--anonymize" and command in ("day", "week", "month", "all"):
                         argv.append("--dashboard")
+                    if flag == "--markdown" and command == "doctor":
+                        argv.append("--paths")
                     with self.subTest(command=command, flag=flag):
                         parser = cli.build_parser("en")
                         args = parser.parse_args(argv)
