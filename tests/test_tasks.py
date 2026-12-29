@@ -508,7 +508,7 @@ class TasksTests(unittest.TestCase):
         from tokens_cli import sources as source_registry
         expected_sources = {s.name for s in source_registry.SOURCES}
         self.assertEqual(expected_sources, set(tasks.ADAPTER_SOURCES.values()))
-        self.assertEqual(8, len(expected_sources))
+        self.assertEqual(9, len(expected_sources))
         expected_map = {
             "claude-code": "claude",
             "codex": "codex",
@@ -524,6 +524,8 @@ class TasksTests(unittest.TestCase):
             "pi-coding-agent": "pi",
             "qwen": "qwen",
             "qwen-code": "qwen",
+            "ccr": "ccr",
+            "claude-code-router": "ccr",
         }
         self.assertEqual(expected_map, tasks.ADAPTER_SOURCES)
         self.assertIsNone(tasks.ADAPTER_SOURCES.get("custom-plugin-agent"))
@@ -549,6 +551,10 @@ class TasksTests(unittest.TestCase):
                 segment("qwen-code", "qw-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
             task("T-qwen-short", "a-qwen-s", [
                 segment("qwen", "qw-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-ccr", "a-ccr", [
+                segment("claude-code-router", "ccr-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
+            task("T-ccr-short", "a-ccr-s", [
+                segment("ccr", "ccr-2", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
             task("T-unknown", "a-unk", [
                 segment("mystery-plugin", "my-1", "2026-11-19T10:00:00Z", "2026-11-19T10:10:00Z")]),
         ]))
@@ -562,12 +568,15 @@ class TasksTests(unittest.TestCase):
             record("pi-2", "2026-11-19T10:05:00Z", source="pi"),
             record("qw-1", "2026-11-19T10:05:00Z", source="qwen"),
             record("qw-2", "2026-11-19T10:05:00Z", source="qwen"),
+            record("ccr-1", "2026-11-19T10:05:00Z", source="ccr"),
+            record("ccr-2", "2026-11-19T10:05:00Z", source="ccr"),
             record("my-1", "2026-11-19T10:05:00Z", source="mystery-plugin"),
         ]
         block, _ = self.build(records, include_analytics=True)
         by_id = {row["id"]: row for row in block["tasks"]}
         for tid in ("T-cline", "T-roo", "T-kilo", "T-roo-short", "T-kilo-short",
-                    "T-pi", "T-pi-short", "T-qwen", "T-qwen-short"):
+                    "T-pi", "T-pi-short", "T-qwen", "T-qwen-short",
+                    "T-ccr", "T-ccr-short"):
             self.assertEqual(1, by_id[tid]["matched_segments"], tid)
         self.assertEqual(0, by_id["T-unknown"]["matched_segments"])
         lb = {row["agent"]: row for row in block["agent_leaderboard"]}
@@ -576,6 +585,7 @@ class TasksTests(unittest.TestCase):
         self.assertEqual("cline", lb["a-kilo"]["source"])
         self.assertEqual("pi", lb["a-pi"]["source"])
         self.assertEqual("qwen", lb["a-qwen"]["source"])
+        self.assertEqual("ccr", lb["a-ccr"]["source"])
         self.assertIsNone(lb["a-unk"]["source"])
 
     def test_summarize_agent_efficiency_metrics_sorting_and_edges(self):

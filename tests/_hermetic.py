@@ -45,6 +45,10 @@ def install():
     os.environ.setdefault("TOKENS_QWEN_DIR", qwen_empty_dir)
     os.environ.setdefault("QWEN_HOME", qwen_empty_dir)
     config.QWEN_TMP_DIR = os.path.join(qwen_empty_dir, "tmp")
+    # Never read a developer's real ~/.claude-code-router/app-data/usage.sqlite during tests.
+    ccr_empty_db = os.path.join(cache_dir, "ccr-empty", "usage.sqlite")
+    os.environ.setdefault("TOKENS_CCR_DB", ccr_empty_db)
+    os.environ.pop("TOKENS_CCR_INCLUDE_ANTHROPIC", None)
     atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
 
 

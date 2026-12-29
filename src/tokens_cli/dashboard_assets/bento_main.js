@@ -13,6 +13,7 @@
     gemini: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M8 2.2L9.7 6.3L13.8 8L9.7 9.7L8 13.8L6.3 9.7L2.2 8L6.3 6.3L8 2.2Z"/></svg>',
     opencode: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/></svg>',
     codex: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+    ccr: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="3.5" cy="8" r="1.4"/><circle cx="12.5" cy="4.2" r="1.4"/><circle cx="12.5" cy="11.8" r="1.4"/><path d="M4.9 7.6L11.1 4.6M4.9 8.4L11.1 11.4"/></svg>',
     other: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="3.5" width="9" height="9" rx="2.5"/></svg>',
   };
 
@@ -215,7 +216,7 @@
       const lbl = costSourceLabel(src);
       if (lbl) return lbl;
     }
-    const fallback = { claude: 'Claude Code', antigravity: 'Antigravity', gemini: 'Gemini CLI', opencode: 'OpenCode', codex: 'Codex' };
+    const fallback = { claude: 'Claude Code', antigravity: 'Antigravity', gemini: 'Gemini CLI', opencode: 'OpenCode', codex: 'Codex', ccr: 'Claude Code Router' };
     return fallback[src] || src || '—';
   }
 

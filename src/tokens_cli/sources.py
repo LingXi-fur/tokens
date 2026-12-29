@@ -112,6 +112,15 @@ SOURCES = (
         quota_supported=False, size_exempt=False, strict_discovery=False,
         short_label="Qwen", color="#AF52DE",
     ),
+    Source(
+        name="ccr", label="Claude Code Router",
+        root=lambda: _ccr_root(), root_kind="file",
+        files_name="ccr_files", parse_name="ccr_parse",
+        billing_keys_name="_CCR_BILLING_KEYS", billing_name="_ccr_billing",
+        docs_path="~/.claude-code-router/app-data/usage.sqlite",
+        quota_supported=False, size_exempt=True, strict_discovery=True,
+        sqlite_wal=True, short_label="CCR", color="#0EA5E9",
+    ),
 )
 
 
@@ -153,6 +162,11 @@ def _qwen_root():
 def _qwen_roots():
     from . import qwen_usage
     return qwen_usage._get_roots()
+
+
+def _ccr_root():
+    from . import ccr_usage
+    return ccr_usage._get_root()
 
 
 def _redact_home_prefix(raw_path, env_map, plat, is_win, norm, home_token):
@@ -292,6 +306,11 @@ def display_path(source, env=None, platform=None):
             )
             return norm(pathmod.join(raw_home, "tmp"))
         return pathmod.join(home_token, ".qwen", "tmp")
+    if name == "ccr":
+        override = env_map.get("TOKENS_CCR_DB")
+        if isinstance(override, str) and override.strip():
+            return "$TOKENS_CCR_DB"
+        return pathmod.join(home_token, ".claude-code-router", "app-data", "usage.sqlite")
     return source.docs_path if isinstance(source, Source) else name
 
 
