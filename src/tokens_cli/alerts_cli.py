@@ -14,7 +14,7 @@ Zero external dependencies, Python 3.9+, strictly offline and read-only.
 """
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 from decimal import Decimal
 import json
 import re
@@ -470,42 +470,44 @@ def _scrub_plain(value: Any, *, is_zh: bool, alerts_mod: Any, max_len: int = 256
     return text
 
 
-def _build_synthetic_ccr_records(today: Any, tz: Any) -> list[dict[str, Any]]:
-    """Build deterministic synthetic CCR records for ``simulate --demo --source ccr``."""
-    from . import readers
+def _attach_demo_ccr_alert_sessions(
+    records: list[dict[str, Any]],
+    today: Any,
+    tz: Any,
+) -> list[dict[str, Any]]:
+    """Attach synthetic session keys to sessionless demo CCR records for alert simulation.
 
-    records: list[dict[str, Any]] = []
-    for day_offset in (5, 3, 1, 0):
-        day = today - timedelta(days=day_offset)
-        hour = 11 if day_offset == 0 else 10
-        ts = datetime.combine(day, time(hour, 25), tzinfo=tz)
-        if day_offset == 0:
-            inp, out, cache_r, cache_w = 12000, 3200, 18000, 1500
-            model = "claude-sonnet-5.5"
-        else:
-            inp, out, cache_r, cache_w = 6000, 1200, 8000, 500
-            model = "claude-sonnet-5.5"
-        total = inp + out + cache_r + cache_w
-        billing = readers._ccr_billing({
-            "input_tokens": inp,
-            "output_tokens": out,
-            "cache_read_tokens": cache_r,
-            "cache_write_tokens": cache_w,
-        })
-        records.append({
-            "source": "ccr",
-            "ts": ts.isoformat(),
-            "date": day.isoformat(),
-            "model": model,
-            "input": inp,
-            "output": out,
-            "cache_read": cache_r,
-            "cache_write": cache_w,
-            "total": total,
-            "session": f"demo-ccr-{day_offset:02d}",
-            "billing": billing,
-        })
-    return records
+    ``demo.py`` intentionally emits ``session=None`` for ``ccr`` to mirror the
+    real ``ccr_usage.py`` contract, while ``alerts.simulate_alerts`` groups by
+    session within the 60-minute window ending at ``12:00``.
+    """
+    out: list[dict[str, Any]] = []
+    today_str = today.isoformat()
+    today_window_ts = datetime.combine(today, time(11, 25), tzinfo=tz)
+    window_start = datetime.combine(today, time(11, 0), tzinfo=tz)
+    window_end = datetime.combine(today, time(12, 0), tzinfo=tz)
+    has_today_ccr_in_window = False
+    last_today_ccr_idx: int | None = None
+
+    for rec in records:
+        if rec.get("source") == "ccr" and not rec.get("session"):
+            rec = dict(rec)
+            rec["session"] = f"demo-ccr-{rec.get('date') or today_str}"
+            if rec.get("date") == today_str:
+                last_today_ccr_idx = len(out)
+                try:
+                    parsed = datetime.fromisoformat(str(rec.get("ts") or ""))
+                except ValueError:
+                    parsed = None
+                if parsed is not None and window_start < parsed <= window_end:
+                    has_today_ccr_in_window = True
+        out.append(rec)
+
+    if last_today_ccr_idx is not None and not has_today_ccr_in_window:
+        promoted = dict(out[last_today_ccr_idx])
+        promoted["ts"] = today_window_ts.isoformat()
+        out[last_today_ccr_idx] = promoted
+    return out
 
 
 def _render_status_plain(payload: dict[str, Any], *, lang: str, alerts_mod: Any) -> str:
@@ -824,31 +826,15 @@ def _run_simulate(
             today = datetime.now(active_tz).date()
             now = datetime.combine(today, time(12, 0), tzinfo=active_tz)
             requested = [s for s in sources if s != "auto"]
-            include_ccr = "ccr" in requested
-            demo_only = [s for s in requested if s in demo.ALL_DEMO_SOURCES]
-            if not requested:
-                demo_selected = list(demo.ALL_DEMO_SOURCES)
-                active_sources = list(demo_selected)
-                records = demo.build_demo(
-                    today=today,
-                    sources=demo_selected,
-                    include_extended_sources=True,
-                )["records"]
-            else:
-                records = []
-                active_sources = []
-                if demo_only:
-                    records.extend(
-                        demo.build_demo(
-                            today=today,
-                            sources=demo_only,
-                            include_extended_sources=True,
-                        )["records"]
-                    )
-                    active_sources.extend(demo_only)
-                if include_ccr:
-                    records.extend(_build_synthetic_ccr_records(today, active_tz))
-                    active_sources.append("ccr")
+            demo_selected = requested or list(demo.ALL_DEMO_SOURCES)
+            active_sources = list(dict.fromkeys(demo_selected))
+            records = demo.build_demo(
+                today=today,
+                sources=active_sources,
+                include_extended_sources=True,
+            )["records"]
+            if "ccr" in active_sources:
+                records = _attach_demo_ccr_alert_sessions(records, today, active_tz)
         else:
             from . import readers
 
