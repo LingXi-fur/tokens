@@ -1008,6 +1008,56 @@ class DocsTests(unittest.TestCase):
         self.assertIn('"claude-code-router"', pyproject)
         self.assertIn('"token-tracker"', pyproject)
 
+    def test_wave51_to_56_cli_surface_is_documented_bilingually(self):
+        expected_tokens = (
+            "alerts",
+            "doctor --ccr",
+            "doctor --paths",
+            "quota --route",
+            "compare --mix",
+            "digest --compare",
+            "audit --cache-roi",
+            "watch --summary",
+            "pricing override diff",
+        )
+        for path in (
+            ROOT / "README.md",
+            ROOT / "README.zh-CN.md",
+            DOCS / "cli.html",
+            DOCS / "zh" / "cli.html",
+        ):
+            text = path.read_text(encoding="utf-8")
+            for token in expected_tokens:
+                with self.subTest(doc=str(path.relative_to(ROOT)), token=token):
+                    if token == "quota --route" and path.parent in (DOCS, DOCS / "zh"):
+                        self.assertIn("--route [--exclude TOOLS]", text)
+                    elif token == "compare --mix" and path.parent in (DOCS, DOCS / "zh"):
+                        self.assertIn("--mix MODEL=WEIGHT", text)
+                    elif token == "digest --compare" and path.parent in (DOCS, DOCS / "zh"):
+                        self.assertIn("--compare", text)
+                    elif token == "watch --summary" and path.parent in (DOCS, DOCS / "zh"):
+                        self.assertIn("--summary", text)
+                    else:
+                        self.assertIn(token, text)
+
+        for path in (ROOT / "README.md", ROOT / "README.zh-CN.md"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("tokens mcp v3 ", text)
+            self.assertNotIn("tokens mcp v3（", text)
+
+        en_privacy = (DOCS / "data-and-privacy.html").read_text(encoding="utf-8")
+        zh_privacy = (DOCS / "zh" / "data-and-privacy.html").read_text(encoding="utf-8")
+        self.assertNotIn("Both SQLite sources", en_privacy)
+        self.assertIn("All three SQLite sources", en_privacy)
+        self.assertIn("tokens alerts", en_privacy)
+        self.assertNotIn("两个 SQLite 来源", zh_privacy)
+        self.assertIn("三个 SQLite 来源", zh_privacy)
+        self.assertIn("tokens alerts", zh_privacy)
+
+        zh_cli = (DOCS / "zh" / "cli.html").read_text(encoding="utf-8")
+        self.assertNotIn("共十九种模式", zh_cli)
+        self.assertIn("共三十种模式", zh_cli)
+
 
 if __name__ == "__main__":
     unittest.main()
