@@ -127,6 +127,11 @@ _BUDGET_TEXT = {
         "set_daily": "  Daily limit:   {value}",
         "set_tool": "  Tool limit ({label}): {value}/mo",
         "set_warn": "  Warn at:       {value}%",
+        "set_dry_run_header": "[DRY-RUN] Budget update preview (No changes written):",
+        "set_dry_run_no_changes": "  No changes.",
+        "set_dry_run_unset": "unset",
+        "set_dry_run_removed": "removed",
+        "set_dry_run_change": "  {label}: {old} -> {new}",
         "tools_heading": "  Tools:",
         "tool_line": "    {label:<12} {bar}  {spent} / {limit} ({pct}%){badge}",
         "cleared": "Removed budget config: {path}",
@@ -304,6 +309,11 @@ _BUDGET_TEXT = {
         "set_daily": "  每日上限：{value}",
         "set_tool": "  工具上限（{label}）：{value}/月",
         "set_warn": "  提醒阈值：{value}%",
+        "set_dry_run_header": "[演练] 预算更新预览（未写入磁盘）：",
+        "set_dry_run_no_changes": "  无变更。",
+        "set_dry_run_unset": "未设置",
+        "set_dry_run_removed": "已移除",
+        "set_dry_run_change": "  {label}: {old} -> {new}",
         "tools_heading": "  工具上限：",
         "tool_line": "    {label:<12} {bar}  {spent} / {limit}（{pct}%）{badge}",
         "cleared": "已删除预算配置：{path}",
@@ -471,6 +481,7 @@ _BUDGET_HELP = {
         "tool_limit": "per-tool monthly limit as SOURCE=USD; repeat for multiple tools",
         "clear_tool": "remove a saved per-tool monthly limit by source name; repeatable",
         "warn_pct": "warning threshold percentage (integer 1..100, default: 80)",
+        "dry_run": "preview planned budget changes without writing to disk",
         "warn_override": "ephemeral warning threshold percentage (integer 1..100)",
         "monthly_override": "ephemeral monthly limit in USD for this check only (not saved)",
         "daily_override": "ephemeral daily limit in USD for this check only (not saved)",
@@ -545,6 +556,7 @@ _BUDGET_HELP = {
         "tool_limit": "按工具月度上限（格式 SOURCE=USD，可重复指定）",
         "clear_tool": "移除已保存的单个工具月度上限（可重复指定）",
         "warn_pct": "提醒阈值百分比（1..100 整数，默认 80）",
+        "dry_run": "仅预览拟议的预算变更，不写入磁盘",
         "warn_override": "仅本次检查生效的临时提醒阈值百分比（1..100 整数）",
         "monthly_override": "仅本次检查生效的临时月度上限（美元，不写入磁盘）",
         "daily_override": "仅本次检查生效的临时每日上限（美元，不写入磁盘）",
@@ -758,19 +770,41 @@ def clear_budget(cache_dir=None):
         return False
 
 
-def update_budget(*, monthly_usd=None, daily_usd=None, warn_percent=None,
-                  tool_monthly_usd=None, clear_tools=None,
-                  cache_dir=None, now=None):
-    """Update saved budget config, preserving unspecified fields."""
-    existing = load_budget(cache_dir=cache_dir) or {}
-    next_monthly = existing.get("monthly_usd") if monthly_usd is None else monthly_usd
-    next_daily = existing.get("daily_usd") if daily_usd is None else daily_usd
+def _budget_snapshot(cfg):
+    base = cfg if isinstance(cfg, dict) else {}
+    raw_tools = base.get("tool_monthly_usd") or {}
+    tools = {name: raw_tools[name] for name in sorted(raw_tools)}
+    return {
+        "monthly_usd": base.get("monthly_usd"),
+        "daily_usd": base.get("daily_usd"),
+        "warn_percent": base.get("warn_percent", DEFAULT_WARN_PERCENT),
+        "tool_monthly_usd": tools,
+    }
+
+
+def _normalize_current_cfg(current_cfg):
+    if not isinstance(current_cfg, dict) or not current_cfg:
+        return None
+    if "updated_at" in current_cfg:
+        return _sanitize_budget_config(current_cfg)
+    candidate = dict(current_cfg)
+    candidate.setdefault("schema", BUDGET_SCHEMA)
+    candidate["updated_at"] = "1970-01-01T00:00:00Z"
+    return _sanitize_budget_config(candidate)
+
+
+def _merge_budget_config(existing, *, monthly_usd=None, daily_usd=None,
+                         warn_percent=None, tool_monthly_usd=None,
+                         clear_tools=None):
+    base = existing if isinstance(existing, dict) else {}
+    next_monthly = base.get("monthly_usd") if monthly_usd is None else monthly_usd
+    next_daily = base.get("daily_usd") if daily_usd is None else daily_usd
     next_warn = (
-        existing.get("warn_percent", DEFAULT_WARN_PERCENT)
+        base.get("warn_percent", DEFAULT_WARN_PERCENT)
         if warn_percent is None
         else warn_percent
     )
-    next_tools = dict(existing.get("tool_monthly_usd") or {})
+    next_tools = dict(base.get("tool_monthly_usd") or {})
     if clear_tools:
         for src in clear_tools:
             next_tools.pop(src, None)
@@ -786,15 +820,115 @@ def update_budget(*, monthly_usd=None, daily_usd=None, warn_percent=None,
     next_tools = {name: next_tools[name] for name in sorted(next_tools)}
     if next_monthly is None and next_daily is None and not next_tools:
         raise ValueError("need_limit")
-    cfg = {
+    candidate = {
         "schema": BUDGET_SCHEMA,
         "monthly_usd": next_monthly,
         "daily_usd": next_daily,
         "warn_percent": next_warn,
-        "updated_at": _utc_now(now),
+        "updated_at": "1970-01-01T00:00:00Z",
     }
     if next_tools:
-        cfg["tool_monthly_usd"] = next_tools
+        candidate["tool_monthly_usd"] = next_tools
+    clean = _sanitize_budget_config(candidate)
+    if clean is None:
+        raise ValueError("invalid_budget_config")
+    return clean
+
+
+def plan_budget_update(*, monthly_usd=None, daily_usd=None, warn_percent=None,
+                       tool_monthly_usd=None, clear_tools=None,
+                       cache_dir=None, current_cfg=None):
+    """Return a read-only preview and field-level diff for a budget update.
+
+    Never calls ``save_budget()``, never creates directories or files, and
+    never mutates ``current_cfg``.
+    """
+    if current_cfg is None:
+        existing = load_budget(cache_dir=cache_dir)
+    else:
+        existing = _normalize_current_cfg(current_cfg)
+    before = _budget_snapshot(existing)
+    merged = _merge_budget_config(
+        existing,
+        monthly_usd=monthly_usd,
+        daily_usd=daily_usd,
+        warn_percent=warn_percent,
+        tool_monthly_usd=tool_monthly_usd,
+        clear_tools=clear_tools,
+    )
+    after = _budget_snapshot(merged)
+    changes = []
+    for field in ("monthly_usd", "daily_usd", "warn_percent"):
+        if before[field] != after[field]:
+            changes.append({
+                "field": field,
+                "before": before[field],
+                "after": after[field],
+            })
+    for src in sorted(set(before["tool_monthly_usd"]) | set(after["tool_monthly_usd"])):
+        old_val = before["tool_monthly_usd"].get(src)
+        new_val = after["tool_monthly_usd"].get(src)
+        if old_val != new_val:
+            changes.append({
+                "field": f"tool_monthly_usd.{src}",
+                "before": old_val,
+                "after": new_val,
+            })
+    return {
+        "before": before,
+        "after": after,
+        "changed": bool(changes),
+        "changes": changes,
+    }
+
+
+def format_set_dry_run(plan, lang="en"):
+    """Format a ``plan_budget_update()`` result for terminal display.
+
+    Uses pure ASCII separators (``->``) in English output so it is safe on
+    Windows ``cp1252`` streams, and never prints host filesystem paths.
+    """
+    lines = [_text(lang, "set_dry_run_header")]
+    changes = plan.get("changes") or []
+    if not changes:
+        lines.append(_text(lang, "set_dry_run_no_changes"))
+        return "\n".join(lines)
+    unset_label = _text(lang, "set_dry_run_unset")
+    removed_label = _text(lang, "set_dry_run_removed")
+    for item in changes:
+        field = item["field"]
+        old_val = item["before"]
+        new_val = item["after"]
+        if field == "warn_percent":
+            label = "warn_percent"
+            old_txt = unset_label if old_val is None else f"{old_val}%"
+            new_txt = removed_label if new_val is None else f"{new_val}%"
+        elif field.startswith("tool_monthly_usd."):
+            label = f"tool {field.split('.', 1)[1]}"
+            old_txt = unset_label if old_val is None else _format_usd(old_val, fallback="-" if lang == "en" else "—")
+            new_txt = removed_label if new_val is None else _format_usd(new_val, fallback="-" if lang == "en" else "—")
+        else:
+            label = field
+            old_txt = unset_label if old_val is None else _format_usd(old_val, fallback="-" if lang == "en" else "—")
+            new_txt = removed_label if new_val is None else _format_usd(new_val, fallback="-" if lang == "en" else "—")
+        lines.append(_text(lang, "set_dry_run_change", label=label, old=old_txt, new=new_txt))
+    return "\n".join(lines)
+
+
+def update_budget(*, monthly_usd=None, daily_usd=None, warn_percent=None,
+                  tool_monthly_usd=None, clear_tools=None,
+                  cache_dir=None, now=None):
+    """Update saved budget config, preserving unspecified fields."""
+    existing = load_budget(cache_dir=cache_dir) or {}
+    cfg = _merge_budget_config(
+        existing,
+        monthly_usd=monthly_usd,
+        daily_usd=daily_usd,
+        warn_percent=warn_percent,
+        tool_monthly_usd=tool_monthly_usd,
+        clear_tools=clear_tools,
+    )
+    cfg["updated_at"] = _utc_now(now)
     path = save_budget(cfg, cache_dir=cache_dir)
     return cfg, path
 
@@ -811,9 +945,9 @@ def progress_bar(percent, width=PROGRESS_WIDTH):
     return "[" + ("#" * filled) + ("-" * (safe_width - filled)) + "]"
 
 
-def _format_usd(amount, *, trim_whole=False):
+def _format_usd(amount, *, trim_whole=False, fallback="—"):
     if amount is None or not math.isfinite(amount):
-        return "—"
+        return fallback
     if trim_whole and amount == int(amount):
         return f"${int(amount):,}"
     if 0.0 < amount < 0.01:
@@ -4068,6 +4202,7 @@ def build_parser(lang="en"):
                        metavar="SOURCE", help=text("clear_tool"))
     p_set.add_argument("--warn-pct", type=_parse_warn_pct_arg, default=None,
                        metavar="PCT", help=text("warn_pct"))
+    p_set.add_argument("--dry-run", action="store_true", help=text("dry_run"))
     p_set.add_argument("--json", action="store_true", help=text("json"))
     p_set.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                        help=text("lang"))
@@ -4214,6 +4349,37 @@ def run_cli(argv, *, stream=None, err_stream=None):
         overlap = sorted(set(tool_limits) & set(clear_tools))
         if overlap:
             parser.error(_text(resolved_lang, "err_tool_conflict", tools=", ".join(overlap)))
+        if args.dry_run:
+            try:
+                plan = plan_budget_update(
+                    monthly_usd=args.monthly,
+                    daily_usd=args.daily,
+                    warn_percent=args.warn_pct,
+                    tool_monthly_usd=tool_limits or None,
+                    clear_tools=clear_tools or None,
+                )
+            except ValueError:
+                parser.error(_text(resolved_lang, "err_need_limit"))
+            if args.json:
+                after = plan["after"]
+                payload = {
+                    "schema": BUDGET_SCHEMA,
+                    "action": "set",
+                    "dry_run": True,
+                    "saved": False,
+                    "changed": plan["changed"],
+                    "before": plan["before"],
+                    "after": after,
+                    "changes": plan["changes"],
+                    "monthly_usd": after["monthly_usd"],
+                    "daily_usd": after["daily_usd"],
+                    "warn_percent": after["warn_percent"],
+                    "tool_monthly_usd": dict(after["tool_monthly_usd"]),
+                }
+                out.write(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+                return 0
+            out.write(format_set_dry_run(plan, lang=resolved_lang) + "\n")
+            return 0
         try:
             cfg, path = update_budget(
                 monthly_usd=args.monthly,

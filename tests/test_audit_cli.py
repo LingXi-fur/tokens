@@ -3190,5 +3190,544 @@ class DigestMarkdownCardTests(unittest.TestCase):
             self.assertEqual([], json.loads(proc.stdout))
 
 
+class AuditCacheEfficiencyTests(unittest.TestCase):
+    """Tests for analyze_cache_efficiency and render_cache_efficiency_markdown."""
+
+    def test_exact_decimal_roi_amortization_and_grade_thresholds(self):
+        rates = {
+            "m-pos": [3.0, 15.0, 0.3, 3.75, 15.0],
+            "m-neg": [3.0, 15.0, 0.3, 3.75, 15.0],
+            "m-free-write": [4.0, 20.0, 0.4, 0.0, 20.0],
+            "m-zero-write": [2.0, 10.0, 0.2, 2.5, 10.0],
+        }
+        # Positive ROI: input=200k, cr=800k, cw=400k (hit=80%, amort=2.0x)
+        # gross = (3.0 - 0.3) * 800k / 1e6 = 2.16
+        # premium = (3.75 - 3.0) * 400k / 1e6 = 0.30
+        # net = 1.86; baseline = 1.4M * 3.0 / 1e6 = 4.20; roi = 1.86 / 4.20 * 100 = 44.2857
+        pos_rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="m-pos", inp=200_000, out=50_000, cache_read=800_000, cache_write=400_000,
+        )
+        rep_pos = audit_core.analyze_cache_efficiency([pos_rec], rates_table=rates)
+        self.assertEqual("tokens.cache_efficiency.v1", rep_pos["schema"])
+        self.assertFalse(rep_pos["anonymized"])
+        self.assertTrue(rep_pos["complete"])
+        self.assertEqual(1, rep_pos["total_records"])
+        self.assertEqual(1, rep_pos["priced_records"])
+        self.assertEqual(0, rep_pos["unpriced_records"])
+        self.assertEqual(0, rep_pos["unpriced_tokens"])
+        ov = rep_pos["overall"]
+        self.assertEqual(1_000_000, ov["cacheable_tokens"])
+        self.assertEqual(800_000, ov["cache_read_tokens"])
+        self.assertEqual(400_000, ov["cache_write_tokens"])
+        self.assertEqual(80.0, ov["cache_hit_pct"])
+        self.assertEqual(2.0, ov["write_amortization_ratio"])
+        self.assertEqual(2.16, ov["gross_read_savings_usd"])
+        self.assertEqual(0.3, ov["write_premium_usd"])
+        self.assertEqual(1.86, ov["net_savings_usd"])
+        self.assertEqual(44.2857, ov["net_roi_pct"])
+        self.assertEqual("excellent", ov["grade"])
+        json.dumps(rep_pos, allow_nan=False)
+        _assert_no_neg_zero(self, rep_pos)
+
+        # Negative ROI: expensive cache writes with zero reads
+        # gross = 0, premium = 0.75 * 1M / 1e6 = 0.75, net = -0.75
+        # baseline = 1.1M * 3.0 / 1e6 = 3.30, roi = -22.7273
+        neg_rec = _make_record(
+            ts="2026-12-23T10:01:00Z", day="2026-12-23", source="codex",
+            model="m-neg", inp=100_000, cache_read=0, cache_write=1_000_000,
+        )
+        rep_neg = audit_core.analyze_cache_efficiency([neg_rec], rates_table=rates)
+        ov_neg = rep_neg["overall"]
+        self.assertEqual(0.0, ov_neg["gross_read_savings_usd"])
+        self.assertEqual(0.75, ov_neg["write_premium_usd"])
+        self.assertEqual(-0.75, ov_neg["net_savings_usd"])
+        self.assertEqual(-22.7273, ov_neg["net_roi_pct"])
+        self.assertEqual(0.0, ov_neg["write_amortization_ratio"])
+        self.assertEqual("negative_roi", ov_neg["grade"])
+        json.dumps(rep_neg, allow_nan=False)
+        _assert_no_neg_zero(self, rep_neg)
+
+        # Free cache write (cache_write_rate=0 < input_rate=4.0) yields negative write premium
+        free_w = {
+            "source": "gemini", "model": "m-free-write",
+            "input": 500_000, "output": 0, "cache_read": 500_000, "cache_write": 250_000, "reasoning": 0,
+        }
+        rep_fw = audit_core.analyze_cache_efficiency([free_w], rates_table=rates)
+        self.assertEqual(1.8, rep_fw["overall"]["gross_read_savings_usd"])
+        self.assertEqual(-1.0, rep_fw["overall"]["write_premium_usd"])
+        self.assertEqual(2.8, rep_fw["overall"]["net_savings_usd"])
+        self.assertEqual("good", rep_fw["overall"]["grade"])
+
+        # Zero cache write -> write_amortization_ratio is None
+        zw_rec = _make_record(
+            ts="2026-12-23T10:02:00Z", day="2026-12-23", source="claude",
+            model="m-zero-write", inp=300, cache_read=700, cache_write=0,
+        )
+        rep_zw = audit_core.analyze_cache_efficiency([zw_rec], rates_table=rates)
+        self.assertIsNone(rep_zw["overall"]["write_amortization_ratio"])
+        self.assertEqual(70.0, rep_zw["overall"]["cache_hit_pct"])
+        self.assertEqual("excellent", rep_zw["overall"]["grade"])
+
+        # All-zero cache -> no_data
+        empty_cache = _make_record(
+            ts="2026-12-23T10:03:00Z", day="2026-12-23", source="claude",
+            model="m-zero-write", inp=0, out=50, cache_read=0, cache_write=0,
+        )
+        rep_nd = audit_core.analyze_cache_efficiency([empty_cache], rates_table=rates)
+        self.assertEqual("no_data", rep_nd["overall"]["grade"])
+        self.assertIsNone(rep_nd["overall"]["cache_hit_pct"])
+        self.assertIsNone(rep_nd["overall"]["write_amortization_ratio"])
+        self.assertIsNone(rep_nd["overall"]["net_roi_pct"])
+
+        # cacheable == 0 with cache_write > 0: unpriced -> low, priced negative -> negative_roi
+        cw_only = {"source": "t", "model": "m-neg", "input": 0, "cache_read": 0, "cache_write": 1000}
+        self.assertEqual("low", audit_core.analyze_cache_efficiency([cw_only], rates_table=None)["overall"]["grade"])
+        self.assertEqual("negative_roi", audit_core.analyze_cache_efficiency([cw_only], rates_table=rates)["overall"]["grade"])
+
+        # Grade boundary thresholds: 15 / 40 / 70
+        for cr, inp, expected_grade in (
+            (1499, 8501, "low"),
+            (1500, 8500, "fair"),
+            (3999, 6001, "fair"),
+            (4000, 6000, "good"),
+            (6999, 3001, "good"),
+            (7000, 3000, "excellent"),
+        ):
+            rec = {"source": "cli", "model": "m-zero-write", "input": inp, "cache_read": cr}
+            rep = audit_core.analyze_cache_efficiency([rec], rates_table=rates)
+            self.assertEqual(expected_grade, rep["overall"]["grade"], f"cr={cr}, inp={inp}")
+
+        # Deterministic sorting: cache_read_tokens desc, name asc
+        tie_recs = [
+            {"source": "zeta", "model": "m-b", "input": 100, "cache_read": 500},
+            {"source": "alpha", "model": "m-a", "input": 100, "cache_read": 500},
+            {"source": "mid", "model": "m-top", "input": 100, "cache_read": 900},
+        ]
+        rep_sort = audit_core.analyze_cache_efficiency(tie_recs, rates_table=None)
+        self.assertEqual(["mid", "alpha", "zeta"], [r["tool"] for r in rep_sort["by_tool"]])
+        self.assertEqual(["m-top", "m-a", "m-b"], [r["model"] for r in rep_sort["by_model"]])
+
+    def test_honest_pricing_and_malformed_record_filtering(self):
+        # rates_table=None never fakes $0.00
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="acme-pro", inp=1000, cache_read=500, cache_write=200,
+        )
+        rep_none = audit_core.analyze_cache_efficiency([rec], rates_table=None)
+        self.assertFalse(rep_none["complete"])
+        self.assertEqual(0, rep_none["priced_records"])
+        self.assertEqual(1, rep_none["unpriced_records"])
+        self.assertEqual(1700, rep_none["unpriced_tokens"])
+        for k in ("gross_read_savings_usd", "write_premium_usd", "net_savings_usd", "net_roi_pct"):
+            self.assertIsNone(rep_none["overall"][k])
+            self.assertIsNone(rep_none["by_tool"][0][k])
+            self.assertIsNone(rep_none["by_model"][0][k])
+
+        # Missing required rate for each non-zero bucket is strictly unpriced
+        incomplete_rates = {
+            "no-cr": [3.0, 15.0, None, 3.75, 15.0],
+            "no-cw": [3.0, 15.0, 0.3, None, 15.0],
+            "no-in": [None, 15.0, 0.3, 3.75, 15.0],
+            "ok": [3.0, 15.0, 0.3, 3.75, 15.0],
+        }
+        mixed = [
+            {"source": "s1", "model": "no-cr", "input": 100, "cache_read": 200},
+            {"source": "s1", "model": "no-cw", "input": 100, "cache_write": 300},
+            {"source": "s1", "model": "no-in", "input": 100, "cache_read": 200},
+            {"source": "s1", "model": "unknown-model", "input": 50, "cache_read": 50},
+            {"source": "s1", "model": "ok", "input": 100, "cache_read": 900},
+        ]
+        rep_mix = audit_core.analyze_cache_efficiency(mixed, rates_table=incomplete_rates)
+        self.assertFalse(rep_mix["complete"])
+        self.assertEqual(5, rep_mix["total_records"])
+        self.assertEqual(1, rep_mix["priced_records"])
+        self.assertEqual(4, rep_mix["unpriced_records"])
+        self.assertEqual(300 + 400 + 300 + 100, rep_mix["unpriced_tokens"])
+        # Only the "ok" record contributes USD: (3.0 - 0.3) * 900 / 1e6 = 0.00243
+        self.assertEqual(0.00243, rep_mix["overall"]["net_savings_usd"])
+
+        # Malformed records and containers are skipped safely
+        bad_records = [
+            None, "bad", 42, {},
+            {"source": "x", "model": "ok", "input": True, "cache_read": 100},
+            {"source": "x", "model": "ok", "input": -5, "cache_read": 100},
+            {"source": "x", "model": "ok", "input": 1.5, "cache_read": 100},
+            {"source": "x", "model": "ok", "input": float("nan"), "cache_read": 100},
+            {"source": "x", "model": "ok", "input": 100, "cache_read": 100, "total": 999},
+            {"source": "x", "model": "ok", "input": 100, "billing": {"v": 1, "parts": [100, 0, 0, 0, 0], "uncertain": True}},
+        ]
+        rep_bad = audit_core.analyze_cache_efficiency(bad_records, rates_table=incomplete_rates)
+        self.assertEqual(0, rep_bad["total_records"])
+        self.assertEqual("no_data", rep_bad["overall"]["grade"])
+        self.assertFalse(rep_bad["complete"])
+        json.dumps(rep_bad, allow_nan=False)
+
+        # Non-dict rates_table and empty input
+        self.assertFalse(audit_core.analyze_cache_efficiency([rec], rates_table="invalid")["complete"])  # type: ignore[arg-type]
+        self.assertEqual(0, audit_core.analyze_cache_efficiency("not-a-list")["total_records"])  # type: ignore[arg-type]
+
+        # Huge 10**400 token count stays JSON-safe with allow_nan=False
+        huge_rec = {"source": "h", "model": "ok", "input": 10**400, "cache_read": 10**400}
+        rep_huge = audit_core.analyze_cache_efficiency([huge_rec], rates_table=incomplete_rates)
+        json.dumps(rep_huge, allow_nan=False)
+        _assert_no_neg_zero(self, rep_huge)
+        self.assertEqual(50.0, rep_huge["overall"]["cache_hit_pct"])
+        self.assertIsNone(rep_huge["overall"]["net_savings_usd"])
+
+    def test_anonymize_immutability_and_no_leakage(self):
+        rates = {
+            "secret-vendor/secret-model-alpha": [3.0, 15.0, 0.3, 3.75, 15.0],
+            "secret-vendor/secret-model-beta": [2.0, 10.0, 0.2, 2.5, 10.0],
+        }
+        records = [
+            _make_record(
+                ts="2026-12-23T10:00:00Z", day="2026-12-23",
+                source="SECRET_TOOL_ONE", model="secret-vendor/secret-model-alpha",
+                inp=200, cache_read=800, cache_write=100,
+                cwd="/Users/alice/SUPER_SECRET_PROJECT", session="CANARY_SESSION_999",
+            ),
+            _make_record(
+                ts="2026-12-23T10:01:00Z", day="2026-12-23",
+                source="SECRET_TOOL_TWO", model="secret-vendor/secret-model-beta",
+                inp=500, cache_read=100,
+                cwd="/Users/bob/OTHER_SECRET_PROJECT", session="CANARY_SESSION_888",
+            ),
+        ]
+        # Add extra distinct tools to verify Tool AA naming past Z
+        for idx in range(26):
+            records.append(
+                {
+                    "source": f"canary-extra-tool-{idx}",
+                    "model": f"canary-extra-model-{idx}",
+                    "input": 10,
+                    "cache_read": 0,
+                }
+            )
+        rec_snap = copy.deepcopy(records)
+        rates_snap = copy.deepcopy(rates)
+
+        rep = audit_core.analyze_cache_efficiency(records, rates_table=rates, anonymize=True)
+        self.assertEqual(rec_snap, records)
+        self.assertEqual(rates_snap, rates)
+        self.assertTrue(rep["anonymized"])
+
+        tool_names = [r["tool"] for r in rep["by_tool"]]
+        model_names = [r["model"] for r in rep["by_model"]]
+        self.assertEqual("Tool A", tool_names[0])
+        self.assertEqual("Tool B", tool_names[1])
+        self.assertIn("Tool AA", tool_names)
+        self.assertEqual("Model A", model_names[0])
+        self.assertEqual("Model B", model_names[1])
+        self.assertIn("Model AA", model_names)
+
+        dumped = json.dumps(rep, allow_nan=False)
+        md_en = audit_core.render_cache_efficiency_markdown(rep, lang="en", max_rows=30)
+        md_zh = audit_core.render_cache_efficiency_markdown(rep, lang="zh", max_rows=30)
+        for canary in (
+            "SECRET_TOOL_ONE", "SECRET_TOOL_TWO",
+            "secret-vendor", "secret-model-alpha", "secret-model-beta",
+            "SUPER_SECRET_PROJECT", "OTHER_SECRET_PROJECT",
+            "CANARY_SESSION_999", "CANARY_SESSION_888",
+            "canary-extra-tool", "canary-extra-model",
+            "SENSITIVE_PROMPT_TEXT",
+        ):
+            self.assertNotIn(canary, dumped)
+            self.assertNotIn(canary, md_en)
+            self.assertNotIn(canary, md_zh)
+
+    def test_render_cache_efficiency_markdown_bilingual_redteam_and_redos(self):
+        import time
+
+        rates = {"openai/gpt-5": [3.0, 15.0, 0.3, 3.75, 15.0]}
+        rec = _make_record(
+            ts="2026-12-23T10:00:00Z", day="2026-12-23", source="claude",
+            model="openai/gpt-5", inp=200_000, cache_read=800_000, cache_write=200_000,
+        )
+        rep = audit_core.analyze_cache_efficiency([rec], rates_table=rates)
+        en = audit_core.render_cache_efficiency_markdown(rep, lang="en")
+        zh = audit_core.render_cache_efficiency_markdown(rep, lang="zh")
+
+        self.assertIn("### Prompt Cache ROI Scorecard [EXCELLENT]", en)
+        self.assertIn("#### By Tool", en)
+        self.assertIn("#### By Model", en)
+        self.assertIn("| Name | Hit Rate | Write Ratio | Net Saved | Grade |", en)
+        self.assertIn("openai/gpt-5", en)
+        en.encode("cp1252")
+        for bad_unicode in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(bad_unicode, en)
+
+        self.assertIn("### 提示词缓存 ROI 评分卡 [优秀]", zh)
+        self.assertIn("#### 按工具", zh)
+        self.assertIn("#### 按模型", zh)
+        self.assertIn("| 名称 | 命中率 | 写回读比 | 净省金额 | 评级 |", zh)
+
+        # Incomplete pricing notice & empty state (no empty tables)
+        rep_unpriced = audit_core.analyze_cache_efficiency([rec], rates_table=None)
+        en_up = audit_core.render_cache_efficiency_markdown(rep_unpriced, lang="en")
+        self.assertIn("Incomplete pricing", en_up)
+        self.assertIn("unpriced", en_up)
+        en_up.encode("cp1252")
+
+        empty_en = audit_core.render_cache_efficiency_markdown({}, lang="en")
+        empty_zh = audit_core.render_cache_efficiency_markdown(None, lang="zh")  # type: ignore[arg-type]
+        self.assertNotIn("| :--- |", empty_en)
+        self.assertNotIn("| :--- |", empty_zh)
+        empty_en.encode("cp1252")
+
+        # Red-team injection, ANSI/C1/unterminated, bidi/Cf/line-sep, paths, URL preservation, backticks & pipes
+        evil = (
+            "ok \x1b[31mCSI\x1b[0m \x1b[38;5;208 \x1b]0;OSC7\x07 \x1b]0;OSC_UNTERM "
+            "\x1b(Bafter \x1bPDCS7\x1b\\ \x1b_APC7\x1b\\ \x1b^PM7\x1b\\ \x1bXSOS7\x1b\\ "
+            "\x9b31mC1\x9b0m \x9b38;5 \x9d0;C1OSC\x9c \x90C1DCS\x9c \x9fC1APC\x9c \x9eC1PM\x9c \x98C1SOS\x9c "
+            "\u202e\u2066\u200b\ufeff "
+            "a\u2028b\u2029c "
+            "file:/Users/alice/secret.log file:///Users/carol/My Repo (2)/token.txt "
+            "\\\\fileserver\\share (ro)\\payroll.xlsx "
+            "C:\\Program Files (x86)\\My App\\secret.log "
+            "C:\\Users\\Alice. Smith\\My Docs\\key.pem "
+            "/Users/John Doe/My Project (v2)/secret.txt "
+            "/Us\u200bers/bob/hidden.txt "
+            "~dave/my docs/id_rsa "
+            "https://example.com/a/b http://example.com/x/y openai/gpt-5 2026/12/29 "
+            "`code` evil\\|col\n|injected|"
+        )
+        hostile_rep = {
+            "schema": "tokens.cache_efficiency.v1",
+            "complete": True,
+            "total_records": 1,
+            "priced_records": 1,
+            "unpriced_records": 0,
+            "unpriced_tokens": 0,
+            "overall": {
+                "cacheable_tokens": 1000,
+                "cache_read_tokens": 800,
+                "cache_write_tokens": 200,
+                "cache_hit_pct": 80.0,
+                "write_amortization_ratio": 4.0,
+                "net_savings_usd": 1.25,
+                "net_roi_pct": 40.0,
+                "grade": "excellent",
+            },
+            "by_tool": [
+                {
+                    "tool": evil,
+                    "cache_hit_pct": 80.0,
+                    "write_amortization_ratio": 4.0,
+                    "net_savings_usd": 1.25,
+                    "grade": "excellent",
+                }
+            ],
+            "by_model": [
+                {
+                    "model": "openai/gpt-5",
+                    "cache_hit_pct": float("nan"),
+                    "write_amortization_ratio": float("inf"),
+                    "net_savings_usd": -0.0,
+                    "grade": "bad\n|grade|",
+                }
+            ],
+        }
+        hostile_snap = copy.deepcopy(hostile_rep)
+        safe = audit_core.render_cache_efficiency_markdown(hostile_rep, lang="en")
+        self.assertEqual(hostile_snap, hostile_rep)
+        safe.encode("cp1252")
+
+        table_rows = [
+            ln for ln in safe.splitlines()
+            if ln.startswith("|") and not ln.startswith("| Name |") and not ln.startswith("| :--- |")
+        ]
+        self.assertEqual(2, len(table_rows))
+        for row in table_rows:
+            self.assertEqual(6, len(re.findall(r"(?<!\\)\|", row)), f"Bad column count in {row!r}")
+            self.assertNotIn("`", row)
+
+        tool_row = table_rows[0]
+        for forbidden in (
+            "\x1b", "\x9b", "\x9d", "\x90", "\x9f", "\x9e", "\x98", "\x9c", "\x07",
+            "\u202e", "\u2066", "\u200b", "\ufeff", "\u2028", "\u2029",
+            "OSC7", "OSC_UNTERM", "38;5;208", "(B", "DCS7", "APC7", "PM7", "SOS7",
+            "C1OSC", "C1DCS", "C1APC", "C1PM", "C1SOS",
+            "alice", "carol", "token.txt", "fileserver", "payroll.xlsx",
+            "Program Files", "secret.log", "Alice", "key.pem",
+            "John Doe", "secret.txt", "bob", "hidden.txt", "dave", "id_rsa",
+        ):
+            self.assertNotIn(forbidden, tool_row, f"Leaked {forbidden!r} in {tool_row!r}")
+        for preserved in (
+            "https://example.com/a/b",
+            "http://example.com/x/y",
+            "openai/gpt-5",
+            "2026/12/29",
+            "a b c",
+            "evil\\\\\\|col",
+        ):
+            self.assertIn(preserved, tool_row, f"Lost {preserved!r} in {tool_row!r}")
+
+        # max_rows normalization (malformed never crashes)
+        for bad_max in (True, False, None, "bad", -3, 0, 500):
+            rendered = audit_core.render_cache_efficiency_markdown(rep, lang="en", max_rows=bad_max)  # type: ignore[arg-type]
+            self.assertIsInstance(rendered, str)
+            rendered.encode("cp1252")
+        many_tools = {
+            "total_records": 5,
+            "complete": True,
+            "overall": rep["overall"],
+            "by_tool": [{"tool": f"t-{i}", "cache_hit_pct": 50.0, "grade": "good"} for i in range(5)],
+            "by_model": [],
+        }
+        capped = audit_core.render_cache_efficiency_markdown(many_tools, lang="en", max_rows=2)
+        self.assertIn("| t-0 |", capped)
+        self.assertIn("| t-1 |", capped)
+        self.assertNotIn("| t-2 |", capped)
+
+        # Malformed / NaN / Inf / 10**400 report degradation
+        for bad_rep in (
+            "bad",
+            42,
+            {
+                "total_records": 10**400,
+                "complete": False,
+                "overall": {
+                    "cacheable_tokens": 10**400,
+                    "cache_hit_pct": float("nan"),
+                    "write_amortization_ratio": float("-inf"),
+                    "net_savings_usd": 10**400,
+                    "net_roi_pct": float("inf"),
+                    "grade": None,
+                },
+                "by_tool": [None, "bad", {"tool": None, "net_savings_usd": -0.0}],
+                "by_model": "invalid",
+            },
+        ):
+            out = audit_core.render_cache_efficiency_markdown(bad_rep, lang="en")  # type: ignore[arg-type]
+            out.encode("cp1252")
+            low = out.lower()
+            self.assertNotIn("nan", low)
+            self.assertNotIn("inf", low)
+
+        # 20KB & 50KB ReDoS guard (< 0.5s)
+        for label, payload in (
+            ("20k_spaces", "/Users/" + "a " * 10000),
+            ("20k_open_parens", "C:\\" + "(" * 20000),
+            ("50k_long_word_dot", "C:\\" + "a" * 50000 + ".txt"),
+            ("50k_dots", "C:\\" + "a.b.c " * 8000),
+            ("50k_csi", "\x1b[" + "38;5;" * 10000),
+            ("50k_osc", "\x1b]0;" + "x" * 50000),
+            ("50k_url", "https://example.com/" + "a/" * 25000),
+            ("50k_dotted_js_spaces", "/Users/" + "a.js " * 8000 + "b"),
+            ("50k_dotted_win_spaces", "C:\\Users\\" + "Node.js " * 5000 + "secret.json"),
+        ):
+            r_redos = {
+                "total_records": 1,
+                "complete": True,
+                "overall": rep["overall"],
+                "by_tool": [{"tool": payload, "cache_hit_pct": 80.0, "grade": "excellent"}],
+                "by_model": [],
+            }
+            t0 = time.perf_counter()
+            audit_core.render_cache_efficiency_markdown(r_redos, lang="en")
+            dt = time.perf_counter() - t0
+            self.assertLess(dt, 0.5, f"ReDoS budget exceeded for {label}: {dt:.3f}s")
+
+    def test_r166_dotted_multiword_dir_path_redaction(self):
+        cases = [
+            (
+                "open C:\\Program Files (x86)\\My.App v2\\sub dir\\my file.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice smith/My (Work)/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open C:\\Users\\alice\\Node.js Projects\\secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice/Node.js Projects/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open /Users/alice/Node.js Projects/id_rsa done",
+                "open [path] done",
+            ),
+            (
+                "open file:///Users/alice/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open file:///Users/alice/Node.js Projects/sub dir/my file.json done",
+                "open [path] done",
+            ),
+            (
+                "open \\\\server\\share\\My.App v1\\secret.json done",
+                "open [path] done",
+            ),
+            (
+                "open ~alice/My.App v1/secret.json done",
+                "open [path] done",
+            ),
+            (
+                "file:///tmp/a.log openai/gpt-5",
+                "[path] openai/gpt-5",
+            ),
+            (
+                "/Users/alice/proj openai/gpt-5",
+                "[path] openai/gpt-5",
+            ),
+            (
+                "/Users/alice/a.log and/or foo",
+                "[path] and/or foo",
+            ),
+            (
+                "/Users/alice/a.log https://example.com/a/b 2026/12/29",
+                "[path] https://example.com/a/b 2026/12/29",
+            ),
+            (
+                "(/Users/alice/My.App v1/secret.json)",
+                "([path])",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, audit_core._redact_embedded_paths(raw))
+
+        # End-to-end markdown table verification
+        rep = {
+            "total_records": 2,
+            "complete": False,
+            "overall": {
+                "cacheable_tokens": 100,
+                "cache_read_tokens": 50,
+                "cache_write_tokens": 0,
+                "cache_hit_pct": 50.0,
+                "grade": "good",
+            },
+            "by_tool": [
+                {
+                    "tool": "C:\\Program Files (x86)\\My.App v2\\sub dir\\my file.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+                {
+                    "tool": "/Users/alice smith/My (Work)/My.App v1/secret.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+                {
+                    "tool": "C:\\Users\\alice\\Node.js Projects\\secret.json",
+                    "cache_hit_pct": 50.0,
+                    "grade": "good",
+                },
+            ],
+            "by_model": [],
+        }
+        md = audit_core.render_cache_efficiency_markdown(rep, lang="en")
+        md.encode("cp1252")
+        for leaked in ("v2", "v1", "sub dir", "my file.json", "secret.json", "Projects", "My.App", "Node.js"):
+            self.assertNotIn(leaked, md)
+        self.assertIn("| [path] | 50.0% | - | unpriced | GOOD |", md)
+
+
 if __name__ == "__main__":
     unittest.main()
