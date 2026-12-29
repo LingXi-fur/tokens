@@ -4594,6 +4594,10 @@ class PerCommandHelpTests(unittest.TestCase):
             "--models": [],
             "--paths": [],
             "--markdown": [],
+            "--route": [],
+            "--exclude": ["codex,opencode"],
+            "--batch-budget": [],
+            "--safety-margin": ["20"],
             "--json": [],
             "--limit": ["5"],
             "--kind": ["daily"],
@@ -4619,6 +4623,10 @@ class PerCommandHelpTests(unittest.TestCase):
                         argv.append("--dashboard")
                     if flag == "--markdown" and command == "doctor":
                         argv.append("--paths")
+                    if flag == "--exclude" and command == "quota":
+                        argv.append("--route")
+                    if flag == "--safety-margin" and command == "quota":
+                        argv.append("--batch-budget")
                     with self.subTest(command=command, flag=flag):
                         parser = cli.build_parser("en")
                         args = parser.parse_args(argv)

@@ -4411,5 +4411,252 @@ class OfficialBatchBudgetTests(unittest.TestCase):
                 self.assertEqual(expected, quota_official._md_cell(raw, fallback="-"))
 
 
+class QuotaCliSurfaceTests(unittest.TestCase):
+    """CLI tests for `tokens quota --route / --batch-budget / --markdown`."""
+
+    @staticmethod
+    def _sample_report(include_official=True):
+        entries = []
+        if include_official:
+            entries.extend([
+                {
+                    "source": "codex",
+                    "group": "plus",
+                    "window": "5h",
+                    "window_minutes": 300,
+                    "used_percent": 30.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                    "observed_at": NOW.isoformat(),
+                    "signal": "official",
+                    "status": "current",
+                    "pace": None,
+                },
+                {
+                    "source": "claude",
+                    "group": None,
+                    "window": "5h",
+                    "window_minutes": 300,
+                    "used_percent": 20.0,
+                    "resets_at": (NOW + timedelta(hours=3)).isoformat(),
+                    "observed_at": NOW.isoformat(),
+                    "signal": "official",
+                    "status": "current",
+                    "pace": None,
+                },
+            ])
+        else:
+            entries.append({
+                "source": "claude",
+                "group": None,
+                "window": "5h",
+                "window_minutes": 300,
+                "used_percent": 25.0,
+                "resets_at": (NOW + timedelta(hours=3)).isoformat(),
+                "observed_at": NOW.isoformat(),
+                "signal": "estimate",
+                "status": "current",
+                "pace": None,
+            })
+        entries.append({
+            "source": "opencode",
+            "group": None,
+            "window": None,
+            "window_minutes": None,
+            "used_percent": None,
+            "resets_at": None,
+            "observed_at": NOW.isoformat(),
+            "signal": "none",
+            "status": "unavailable",
+            "pace": None,
+        })
+        return {
+            "generated_at": NOW.isoformat(),
+            "timezone": "UTC",
+            "sources": ["claude", "codex", "opencode"],
+            "unsupported": [],
+            "entries": entries,
+            "fleet_summary": quota.summarize_quota_fleet(entries, now=NOW),
+        }
+
+    def _run(self, argv, report):
+        from tokens_cli import cli
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude", "codex", "opencode"], [], [], False)),
+            mock.patch("tokens_cli.cli.quota.collect", return_value=report),
+            mock.patch("sys.stdout", out),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = cli.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _run_cp1252(self, argv, report):
+        from tokens_cli import cli
+        raw = io.BytesIO()
+        pipe = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        err = io.StringIO()
+        with (
+            mock.patch("tokens_cli.cli.source_registry.resolve", return_value=(["claude", "codex", "opencode"], [], [], False)),
+            mock.patch("tokens_cli.cli.quota.collect", return_value=report),
+            mock.patch("sys.stdout", pipe),
+            mock.patch("sys.stderr", err),
+        ):
+            rc = cli.main(argv)
+        pipe.flush()
+        return rc, raw.getvalue().decode("cp1252"), err.getvalue()
+
+    def test_extract_official_windows_excludes_non_official(self):
+        report = self._sample_report(include_official=False)
+        self.assertEqual([], quota.extract_official_windows_for_budget(report))
+        full = self._sample_report(include_official=True)
+        full["entries"].append({
+            "source": "gemini",
+            "window": "daily",
+            "window_minutes": 1440,
+            "used_percent": 10.0,
+            "signal": "estimate",
+            "status": "current",
+        })
+        extracted = quota.extract_official_windows_for_budget(full)
+        self.assertEqual(2, len(extracted))
+        self.assertEqual({"codex", "claude"}, {item["source"] for item in extracted})
+        self.assertTrue(all(item["signal"] == "official" for item in extracted))
+
+    def test_quota_route_json_markdown_plain_and_exclude(self):
+        report = self._sample_report(include_official=True)
+        rc, out, err = self._run(["quota", "--route", "--json"], report)
+        self.assertEqual(0, rc, err)
+        data = json.loads(out)
+        self.assertEqual("tokens.quota_routing_advice.v1", data["schema"])
+        self.assertEqual("ready", data["status"])
+        self.assertEqual("claude", data["best_tool"])
+
+        rc, out, err = self._run(["quota", "--route", "--exclude", "claude,opencode", "--json"], report)
+        self.assertEqual(0, rc, err)
+        excluded_data = json.loads(out)
+        self.assertEqual("codex", excluded_data["best_tool"])
+        self.assertEqual(["claude", "opencode"], excluded_data["excluded"])
+
+        rc, out_md_en, err = self._run(["quota", "--route", "--markdown", "--lang", "en"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### Quota Routing Advice", out_md_en)
+        out_md_en.encode("cp1252")
+
+        rc, out_md_zh, err = self._run(["quota", "--route", "--markdown", "--lang", "zh"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### 额度派活建议", out_md_zh)
+
+        rc, out_txt_en, err = self._run(["quota", "--route", "--lang", "en"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("Quota Routing Advice", out_txt_en)
+        self.assertIn("Recommended: claude", out_txt_en)
+        out_txt_en.encode("cp1252")
+
+        rc, out_txt_zh, err = self._run(["quota", "--route", "--lang", "zh"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("额度派活建议", out_txt_zh)
+
+    def test_quota_batch_budget_official_only_and_safety_margin(self):
+        report_official = self._sample_report(include_official=True)
+        rc, out, err = self._run(["quota", "--batch-budget", "--safety-margin", "20", "--json"], report_official)
+        self.assertEqual(0, rc, err)
+        budget = json.loads(out)
+        self.assertEqual("tokens.official_batch_budget.v1", budget["schema"])
+        self.assertEqual(20.0, budget["safety_margin_pct"])
+        self.assertEqual(80.0, budget["safe_ceiling_pct"])
+        self.assertEqual(2, budget["active_windows"])
+        self.assertEqual("go", budget["verdict"])
+
+        # Estimate-only report must never invent official windows!
+        report_est = self._sample_report(include_official=False)
+        rc, out_est, err = self._run(["quota", "--batch-budget", "--json"], report_est)
+        self.assertEqual(0, rc, err)
+        est_budget = json.loads(out_est)
+        self.assertEqual("unknown", est_budget["verdict"])
+        self.assertEqual("unknown", est_budget["recommended_parallelism"])
+        self.assertEqual(0, est_budget["active_windows"])
+        self.assertEqual([], est_budget["windows"])
+
+        rc, out_md_en, err = self._run(["quota", "--batch-budget", "--markdown", "--lang", "en"], report_official)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### Official Quota Batch Budget", out_md_en)
+        out_md_en.encode("cp1252")
+
+        rc, out_md_zh, err = self._run(["quota", "--batch-budget", "--markdown", "--lang", "zh"], report_official)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### 官方配额批处理预算", out_md_zh)
+
+        rc, out_txt_en, err = self._run(["quota", "--batch-budget", "--lang", "en"], report_official)
+        self.assertEqual(0, rc, err)
+        self.assertIn("Official Quota Batch Budget", out_txt_en)
+        out_txt_en.encode("cp1252")
+
+        rc, out_txt_zh, err = self._run(["quota", "--batch-budget", "--lang", "zh"], report_official)
+        self.assertEqual(0, rc, err)
+        self.assertIn("官方配额批处理预算", out_txt_zh)
+
+    def test_quota_fleet_markdown(self):
+        report = self._sample_report(include_official=True)
+        rc, out_en, err = self._run(["quota", "--markdown", "--lang", "en"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### Quota Fleet Summary", out_en)
+
+        rc, out_zh, err = self._run(["quota", "--markdown", "--lang", "zh"], report)
+        self.assertEqual(0, rc, err)
+        self.assertIn("### 配额舰队总览", out_zh)
+
+    def test_quota_flag_conflicts_and_validation_en_zh(self):
+        from tokens_cli import cli
+
+        cases = (
+            (["quota", "--route", "--batch-budget", "--lang", "en"], "--route and --batch-budget"),
+            (["quota", "--route", "--batch-budget", "--lang", "zh"], "--route 和 --batch-budget"),
+            (["quota", "--json", "--markdown", "--lang", "en"], "--json and --markdown"),
+            (["quota", "--route", "--json", "--markdown", "--lang", "zh"], "--json 和 --markdown"),
+            (["quota", "--exclude", "codex", "--lang", "en"], "--exclude requires quota --route"),
+            (["quota", "--exclude", "codex", "--lang", "zh"], "--exclude 只能用于 quota --route"),
+            (["quota", "--safety-margin", "20", "--lang", "en"], "--safety-margin requires quota --batch-budget"),
+            (["quota", "--safety-margin", "20", "--lang", "zh"], "--safety-margin 只能用于 quota --batch-budget"),
+            (["quota", "--batch-budget", "--safety-margin", "nan", "--lang", "en"], "between 0 and 99.9"),
+            (["quota", "--batch-budget", "--safety-margin", "inf", "--lang", "en"], "between 0 and 99.9"),
+            (["quota", "--batch-budget", "--safety-margin", "-1", "--lang", "en"], "between 0 and 99.9"),
+            (["quota", "--batch-budget", "--safety-margin", "100", "--lang", "en"], "between 0 and 99.9"),
+            (["quota", "--batch-budget", "--safety-margin", "100", "--lang", "zh"], "0 到 99.9"),
+            (["doctor", "--route", "--lang", "en"], "--route requires quota"),
+            (["doctor", "--batch-budget", "--lang", "en"], "--batch-budget requires quota"),
+            (["doctor", "--markdown", "--lang", "en"], "doctor --paths or quota"),
+        )
+        for argv, needle in cases:
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch("sys.stderr", err), self.assertRaises(SystemExit) as caught:
+                    cli.main(argv)
+                self.assertEqual(2, caught.exception.code)
+                self.assertIn(needle, err.getvalue())
+
+    def test_quota_cli_cp1252_pipe_safety_en_and_zh(self):
+        report = self._sample_report(include_official=True)
+        for argv in (
+            ["quota", "--route", "--lang", "en"],
+            ["quota", "--route", "--lang", "zh"],
+            ["quota", "--route", "--markdown", "--lang", "en"],
+            ["quota", "--route", "--markdown", "--lang", "zh"],
+            ["quota", "--batch-budget", "--lang", "en"],
+            ["quota", "--batch-budget", "--lang", "zh"],
+            ["quota", "--batch-budget", "--markdown", "--lang", "en"],
+            ["quota", "--batch-budget", "--markdown", "--lang", "zh"],
+            ["quota", "--markdown", "--lang", "en"],
+            ["quota", "--markdown", "--lang", "zh"],
+            ["quota", "--route", "--json", "--lang", "en"],
+            ["quota", "--batch-budget", "--json", "--lang", "en"],
+        ):
+            with self.subTest(argv=argv):
+                rc, text, err = self._run_cp1252(argv, report)
+                self.assertEqual(0, rc, err)
+                self.assertTrue(text.strip())
+
+
+
 
 

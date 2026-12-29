@@ -114,6 +114,15 @@ class CompletionDriftTests(unittest.TestCase):
             {name for name, _ in completion_cli.SUBCOMMANDS["pricing"]},
             set(_subparser_choices(pricing_catalog.build_parser(), "action")),
         )
+        pricing_parser = pricing_catalog.build_parser()
+        pricing_action_sp = next(
+            item for item in pricing_parser._actions if item.dest == "action"
+        )
+        override_parser = pricing_action_sp.choices["override"]
+        self.assertEqual(
+            {name for name, _ in completion_cli.PRICING_OVERRIDE_ACTIONS},
+            set(_subparser_choices(override_parser, "override_action")),
+        )
         self.assertEqual(
             {name for name, _ in completion_cli.SUBCOMMANDS["budget"]},
             set(_subparser_choices(budget_cli.build_parser(), "action")),
@@ -151,6 +160,15 @@ class CompletionGenerationTests(unittest.TestCase):
                     self.assertIn(source, out, f"{shell} missing source {source}")
                 for psource in ("official", "litellm", "openrouter", "all"):
                     self.assertIn(psource, out, f"{shell} missing pricing source {psource}")
+                for ov_action in ("set", "list", "remove", "clear", "diff"):
+                    self.assertIn(ov_action, out, f"{shell} missing pricing override action {ov_action}")
+                for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--strategy", "--markdown"):
+                    if shell == "fish":
+                        self.assertIn(f"-l {flag.lstrip('-')}", out, f"{shell} missing flag {flag}")
+                    else:
+                        self.assertIn(flag, out, f"{shell} missing flag {flag}")
+                for strat in ("keep-existing", "prefer-incoming"):
+                    self.assertIn(strat, out, f"{shell} missing strategy {strat}")
 
     def test_shell_headers_and_registration(self) -> None:
         bash = completion_cli.generate("bash")
@@ -253,6 +271,20 @@ class CompletionGenerationTests(unittest.TestCase):
             doctor_flags = _complete(["tokens", "doctor", "--"], 2)
             self.assertIn("--paths", doctor_flags)
             self.assertIn("--markdown", doctor_flags)
+
+            quota_flags = _complete(["tokens", "quota", "--"], 2)
+            for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--markdown"):
+                self.assertIn(flag, quota_flags)
+
+            ov_actions = _complete(["tokens", "pricing", "override", ""], 3)
+            self.assertEqual(set(ov_actions), {"set", "list", "remove", "clear", "diff"})
+
+            ov_diff_flags = _complete(["tokens", "pricing", "override", "diff", "--"], 4)
+            self.assertIn("--strategy", ov_diff_flags)
+            self.assertIn("--markdown", ov_diff_flags)
+
+            ov_strategies = _complete(["tokens", "pricing", "override", "diff", "--strategy", ""], 5)
+            self.assertEqual(set(ov_strategies), {"keep-existing", "prefer-incoming"})
 
     def test_zsh_syntax(self) -> None:
         zsh_bin = shutil.which("zsh")

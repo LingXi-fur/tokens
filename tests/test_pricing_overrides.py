@@ -3204,5 +3204,239 @@ class PricingOverridesDiffAndMergeTests(unittest.TestCase):
                 self.assertEqual(expected, pricing_overrides._rt_strip_and_redact(raw, "en"))
 
 
+class PricingOverrideDiffCliTests(unittest.TestCase):
+    """Read-only CLI tests for `tokens pricing override diff <file>`."""
+
+    def _run_cli(self, argv, *, env_overrides_file=None, cp1252=False):
+        from tokens_cli import pricing_catalog
+
+        if cp1252:
+            raw_out = io.BytesIO()
+            out = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+        else:
+            out = io.StringIO()
+        err = io.StringIO()
+        env_patch = {}
+        if env_overrides_file is not None:
+            env_patch[pricing_overrides.ENV_OVERRIDES_FILE] = str(env_overrides_file)
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            rc = pricing_catalog.run_cli(argv, stream=out, err_stream=err)
+        if cp1252:
+            out.flush()
+            text = raw_out.getvalue().decode("cp1252")
+        else:
+            text = out.getvalue()
+        return rc, text, err.getvalue()
+
+    def test_diff_is_purely_read_only_and_supports_strategies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "base-overrides.json"
+            incoming_file = Path(tmp) / "incoming.json"
+
+            incoming_payload = {
+                "schema_version": 1,
+                "overrides": {
+                    "model-a": {"input": 2.0, "output": 8.0, "note": "updated rate"},
+                    "model-b": {"input": 1.0, "output": 4.0},
+                    "model-free": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "free": True},
+                },
+            }
+            incoming_file.write_text(json.dumps(incoming_payload), encoding="utf-8")
+
+            # 1. Base file does not exist -> must NEVER create it!
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(incoming_file), "--json"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(base_file.exists(), "diff must not create overrides file")
+            data = json.loads(out)
+            self.assertEqual(data["schema"], pricing_overrides.OVERRIDE_DIFF_SCHEMA)
+            self.assertEqual(data["strategy"], "keep_existing")
+            self.assertEqual(data["summary"]["added"], 3)
+
+            # 2. Seed base file with conflicting model-a and unchanged model-b.
+            base_payload = {
+                "schema": 1,
+                "updated_at": "2026-12-01T00:00:00Z",
+                "overrides": {
+                    "model-a": {"input": 1.5, "output": 6.0, "cache_read": None, "cache_write": None, "free": False, "updated_at": "2026-12-01T00:00:00Z"},
+                    "model-b": {"input": 1.0, "output": 4.0, "cache_read": None, "cache_write": None, "free": False, "updated_at": "2026-12-01T00:00:00Z"},
+                },
+            }
+            base_bytes = json.dumps(base_payload).encode("utf-8")
+            base_file.write_bytes(base_bytes)
+
+            # keep-existing (default)
+            rc, out_keep, err = self._run_cli(
+                ["pricing", "override", "diff", str(incoming_file), "--strategy", "keep-existing", "--json"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 0, err)
+            keep_data = json.loads(out_keep)
+            self.assertEqual(keep_data["strategy"], "keep_existing")
+            self.assertEqual(keep_data["summary"]["added"], 1)
+            self.assertEqual(keep_data["summary"]["updated"], 0)
+            self.assertEqual(keep_data["summary"]["skipped_conflicts"], 1)
+            self.assertEqual(keep_data["summary"]["unchanged"], 1)
+            self.assertEqual(base_file.read_bytes(), base_bytes)
+
+            # prefer-incoming
+            rc, out_inc, err = self._run_cli(
+                ["pricing", "override", "diff", str(incoming_file), "--strategy", "prefer-incoming", "--json"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 0, err)
+            inc_data = json.loads(out_inc)
+            self.assertEqual(inc_data["strategy"], "prefer_incoming")
+            self.assertEqual(inc_data["summary"]["added"], 1)
+            self.assertEqual(inc_data["summary"]["updated"], 1)
+            self.assertEqual(inc_data["summary"]["skipped_conflicts"], 0)
+            self.assertEqual(inc_data["summary"]["unchanged"], 1)
+            self.assertEqual(base_file.read_bytes(), base_bytes)
+
+            # Markdown EN/ZH + plain EN/ZH + strict cp1252
+            for argv, needle in (
+                (["pricing", "override", "diff", str(incoming_file), "--strategy", "prefer-incoming", "--markdown", "--lang", "en"], "### Pricing Overrides Diff [CHANGED]"),
+                (["pricing", "override", "diff", str(incoming_file), "--strategy", "prefer-incoming", "--markdown", "--lang", "zh"], "### 定价覆盖合并预览 [有变更]"),
+                (["pricing", "override", "diff", str(incoming_file), "--lang", "en"], "Pricing Overrides Diff [CHANGED]"),
+                (["pricing", "override", "diff", str(incoming_file), "--lang", "zh"], "定价覆盖合并预览 [有变更]"),
+            ):
+                with self.subTest(argv=argv):
+                    rc, text, err = self._run_cli(argv, env_overrides_file=base_file, cp1252=True)
+                    self.assertEqual(rc, 0, err)
+                    if "--lang" in argv and argv[argv.index("--lang") + 1] == "en":
+                        self.assertIn(needle, text)
+                    self.assertNotIn(str(incoming_file), text)
+                    self.assertNotIn(str(base_file), text)
+                    self.assertEqual(base_file.read_bytes(), base_bytes)
+
+    def test_diff_json_markdown_conflict_and_file_security_errors(self) -> None:
+        from tokens_cli import pricing_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "base.json"
+            valid_file = Path(tmp) / "valid.json"
+            valid_file.write_text('{"m": {"input": 1, "output": 2}}', encoding="utf-8")
+
+            # Mutual exclusion: --json + --markdown
+            for lang, needle in (("en", "--json and --markdown"), ("zh", "--json 和 --markdown")):
+                stderr = io.StringIO()
+                with mock.patch("sys.stderr", stderr), self.assertRaises(SystemExit) as caught:
+                    pricing_catalog.run_cli(
+                        ["pricing", "override", "diff", str(valid_file), "--json", "--markdown", "--lang", lang],
+                        stream=io.StringIO(),
+                        err_stream=stderr,
+                    )
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(needle, stderr.getvalue())
+
+            # Missing file
+            missing = Path(tmp) / "does-not-exist.json"
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(missing), "--lang", "en"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, "")
+            self.assertIn("not found", err)
+            self.assertNotIn("Traceback", err)
+            self.assertNotIn(str(missing), err)
+
+            # Directory instead of regular file
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", tmp, "--lang", "zh"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("普通文件", err)
+            self.assertNotIn("Traceback", err)
+
+            # Symlink rejected
+            link_path = Path(tmp) / "link.json"
+            try:
+                os.symlink(valid_file, link_path)
+            except (OSError, NotImplementedError):
+                link_path = None
+            if link_path is not None:
+                rc, out, err = self._run_cli(
+                    ["pricing", "override", "diff", str(link_path), "--lang", "en"],
+                    env_overrides_file=base_file,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("symbolic link", err)
+                self.assertNotIn("Traceback", err)
+
+            # FIFO rejected without blocking
+            if hasattr(os, "mkfifo"):
+                fifo_path = Path(tmp) / "pipe.json"
+                os.mkfifo(fifo_path)
+                rc, out, err = self._run_cli(
+                    ["pricing", "override", "diff", str(fifo_path), "--lang", "en"],
+                    env_overrides_file=base_file,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("regular file", err)
+
+            # Oversized (> 1 MiB) rejected
+            big_file = Path(tmp) / "big.json"
+            big_file.write_bytes(b" " * (pricing_catalog.MAX_OVERRIDE_DIFF_BYTES + 1))
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(big_file), "--lang", "en"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("1 MiB", err)
+
+            # Invalid UTF-8
+            bad_utf8 = Path(tmp) / "bad_utf8.json"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(bad_utf8), "--lang", "en"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("UTF-8", err)
+
+            # Invalid JSON & non-finite NaN constant
+            for name, content in (("bad.json", "{nope"), ("nan.json", '{"m": {"input": NaN, "output": 1}}')):
+                p = Path(tmp) / name
+                p.write_text(content, encoding="utf-8")
+                rc, out, err = self._run_cli(
+                    ["pricing", "override", "diff", str(p), "--lang", "en"],
+                    env_overrides_file=base_file,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("valid JSON", err)
+                self.assertNotIn("Traceback", err)
+
+            # Top-level non-dict JSON
+            arr_file = Path(tmp) / "array.json"
+            arr_file.write_text("[1, 2, 3]", encoding="utf-8")
+            rc, out, err = self._run_cli(
+                ["pricing", "override", "diff", str(arr_file), "--lang", "en"],
+                env_overrides_file=base_file,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("object", err)
+
+    def test_diff_json_cp1252_with_cjk_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_file = Path(tmp) / "base.json"
+            incoming_file = Path(tmp) / "cjk.json"
+            incoming_file.write_text(
+                json.dumps({"m-cjk": {"input": 1.0, "output": 2.0, "note": "中文备注"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rc, text, err = self._run_cli(
+                ["pricing", "override", "diff", str(incoming_file), "--json", "--lang", "zh"],
+                env_overrides_file=base_file,
+                cp1252=True,
+            )
+            self.assertEqual(rc, 0, err)
+            parsed = json.loads(text)
+            self.assertEqual(parsed["added"][0]["after"]["note"], "中文备注")
+
+
 if __name__ == "__main__":
     unittest.main()
