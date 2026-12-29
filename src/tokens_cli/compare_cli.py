@@ -6565,6 +6565,15 @@ def run_cli(
     if opts["demo"]:
         records = _demo_records(anchor, tz_obj)
         source_filter = opts["sources"] if opts["sources"] and "auto" not in opts["sources"] else None
+        if source_filter:
+            from . import demo as demo_mod
+            ext_sources = [name for name in source_filter if name in demo_mod.EXTENDED_DEMO_SOURCES]
+            if ext_sources:
+                records = records + demo_mod.generate_records(
+                    now=anchor,
+                    days=7,
+                    sources=ext_sources,
+                )
     else:
         selected_sources, _detected, _skipped, _auto = source_registry.resolve(
             opts["sources"] or config.DEFAULT_SOURCES

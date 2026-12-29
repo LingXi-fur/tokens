@@ -3911,6 +3911,31 @@ class WatchSummaryCliTests(unittest.TestCase):
         self.assertNotIn("path.json", cleaned)
         self.assertNotIn("\x00", cleaned)
 
+    def test_source_without_demo_fails_loudly_en_and_zh(self) -> None:
+        for lang, expected in (
+            ("en", "--source requires --demo"),
+            ("zh", "--source"),
+        ):
+            with self.subTest(lang=lang):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(
+                        watch_cli,
+                        "fetch_line",
+                        side_effect=AssertionError("must not fetch live line when --source lacks --demo"),
+                    ),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = watch_cli.run_cli(["watch", "--source", "ccr", "--once", "--json", "--lang", lang])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out.getvalue(), "")
+                err_lines = err.getvalue().splitlines()
+                self.assertEqual(len(err_lines), 1)
+                self.assertIn(expected, err_lines[0])
+                if lang == "en":
+                    err.getvalue().encode("cp1252")
+
 
 if __name__ == "__main__":
     unittest.main()

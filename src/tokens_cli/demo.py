@@ -27,7 +27,7 @@ def _get_readers():
 DEMO_DAYS = 91
 DEMO_SEED = 0x70C3A
 DEMO_SOURCES = ("claude", "gemini", "codex", "opencode", "antigravity")
-EXTENDED_DEMO_SOURCES = ("cline", "pi", "qwen")
+EXTENDED_DEMO_SOURCES = ("cline", "pi", "qwen", "ccr")
 ALL_DEMO_SOURCES = DEMO_SOURCES + EXTENDED_DEMO_SOURCES
 
 _MODELS = {
@@ -43,6 +43,7 @@ _EXTENDED_MODELS = {
     "cline": ("claude-sonnet-4.6", "gpt-5.6-terra"),
     "pi": ("claude-sonnet-5", "gpt-6-sol"),
     "qwen": ("glm-5.4", "deepseek-v4-pro"),
+    "ccr": ("glm-5.4", "deepseek-v4-flash"),
 }
 _ALL_MODELS = {**_MODELS, **_EXTENDED_MODELS}
 _PROJECTS = (
@@ -253,7 +254,7 @@ def _build_records(today, selected, days=DEMO_DAYS, extended_mode=False):
             if (
                 source in ("claude", "cline", "pi")
                 or (source == "opencode" and model == "kimi-k3")
-                or (source == "qwen" and model == "glm-5.4")
+                or (source in ("qwen", "ccr") and model == "glm-5.4")
             ):
                 cache_write = raw_cache_write
             else:
@@ -336,6 +337,15 @@ def _build_records(today, selected, days=DEMO_DAYS, extended_mode=False):
                     "tool": 0,
                     "total": total,
                 })
+            elif source == "ccr":
+                input_tokens = fresh_input
+                total = input_tokens + output + cache_read + cache_write
+                billing = readers_mod._ccr_billing({
+                    "input_tokens": input_tokens,
+                    "output_tokens": output,
+                    "cache_read_tokens": cache_read,
+                    "cache_write_tokens": cache_write,
+                })
             else:
                 input_tokens = fresh_input
                 total = input_tokens + output + cache_read
@@ -355,8 +365,8 @@ def _build_records(today, selected, days=DEMO_DAYS, extended_mode=False):
                 "cache_read": cache_read,
                 "cache_write": cache_write,
                 "total": total,
-                "session": session,
-                "cwd": f"/synthetic/{project}",
+                "session": None if source == "ccr" else session,
+                "cwd": None if source == "ccr" else f"/synthetic/{project}",
                 "billing": billing,
             }
             records.append(record)
@@ -364,8 +374,22 @@ def _build_records(today, selected, days=DEMO_DAYS, extended_mode=False):
     return records, session_titles
 
 
+def generate_records(now=None, days=DEMO_DAYS, sources=None):
+    """Return deterministic synthetic records for ``sources`` (default: all 9)."""
+    today = _resolve_demo_day(now)
+    selected = tuple(sources) if sources is not None else ALL_DEMO_SOURCES
+    if not selected:
+        raise ValueError("sources must not be empty")
+    unknown = sorted(set(selected) - set(ALL_DEMO_SOURCES))
+    if unknown:
+        raise ValueError("unsupported demo source: " + ", ".join(unknown))
+    extended_mode = any(name in EXTENDED_DEMO_SOURCES for name in selected)
+    records, _ = _build_records(today, selected, days=days, extended_mode=extended_mode)
+    return records
+
+
 def generate_extended_records(now=None, days=DEMO_DAYS):
-    """Return deterministic synthetic records covering all 8 supported sources."""
+    """Return deterministic synthetic records covering all 9 supported sources."""
     today = _resolve_demo_day(now)
     records, _ = _build_records(today, ALL_DEMO_SOURCES, days=days, extended_mode=True)
     return records

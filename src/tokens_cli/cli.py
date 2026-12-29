@@ -1737,7 +1737,12 @@ def main(argv=None):
         today = datetime.now(config.TZ).date()
         demo_sources = ([name for name in (args.source or []) if name != "auto"]
                         or list(demo.DEMO_SOURCES))
-        bundle = demo.build_demo(today=today, sources=demo_sources)
+        include_extended = any(name in demo.EXTENDED_DEMO_SOURCES for name in demo_sources)
+        bundle = demo.build_demo(
+            today=today,
+            sources=demo_sources,
+            include_extended_sources=include_extended,
+        )
         path = report_dashboard.write_dashboard(
             bundle["records"],
             since=args.since or bundle["since"],
