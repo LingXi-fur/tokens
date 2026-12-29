@@ -2655,5 +2655,554 @@ class PricingOverridesRedTeamMarkdownTests(unittest.TestCase):
                     self.assertLess(dt_tier, 0.5, f"tier md took {dt_tier:.4f}s for unit {idx} size {size}")
 
 
+class PricingOverridesDiffAndMergeTests(unittest.TestCase):
+    @staticmethod
+    def _assert_no_neg_zero(obj: object) -> None:
+        if isinstance(obj, float):
+            assert math.isfinite(obj), f"non-finite float: {obj!r}"
+            if obj == 0.0:
+                assert math.copysign(1.0, obj) > 0.0, f"negative zero leaked: {obj!r}"
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                PricingOverridesDiffAndMergeTests._assert_no_neg_zero(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                PricingOverridesDiffAndMergeTests._assert_no_neg_zero(v)
+
+    @staticmethod
+    def _assert_all_tables_constant_cols(md: str) -> None:
+        current_cols: int | None = None
+        for ln in md.splitlines():
+            if ln.startswith("| "):
+                unescaped = ln.replace("\\\\", "").replace("\\|", "")
+                cols = unescaped.count("|") - 1
+                if current_cols is None:
+                    current_cols = cols
+                    assert cols >= 1, f"bad table line: {ln!r}"
+                else:
+                    assert cols == current_cols, (
+                        f"expected {current_cols} cols, got {cols} in: {ln!r}\n---\n{md}"
+                    )
+            else:
+                current_cols = None
+
+    def _assert_contract(self, res: dict) -> str:
+        self.assertEqual(res["schema"], pricing_overrides.OVERRIDE_DIFF_SCHEMA)
+        self.assertEqual(res["schema"], "tokens.pricing_overrides_diff.v1")
+        self.assertIn(res["strategy"], ("keep_existing", "prefer_incoming"))
+        self.assertIsInstance(res["changed"], bool)
+        self.assertEqual(
+            set(res.keys()),
+            {
+                "schema",
+                "strategy",
+                "changed",
+                "summary",
+                "added",
+                "updated",
+                "skipped_conflicts",
+                "unchanged",
+                "rejected",
+                "merged",
+            },
+        )
+        s = res["summary"]
+        self.assertEqual(
+            s["incoming_models"],
+            s["added"] + s["updated"] + s["unchanged"] + s["skipped_conflicts"],
+        )
+        self.assertEqual(s["merged_models"], s["base_models"] + s["added"])
+        self.assertEqual(s["added"], len(res["added"]))
+        self.assertEqual(s["updated"], len(res["updated"]))
+        self.assertEqual(s["unchanged"], len(res["unchanged"]))
+        self.assertEqual(s["skipped_conflicts"], len(res["skipped_conflicts"]))
+        self.assertEqual(s["rejected_base"], len(res["rejected"]["base"]))
+        self.assertEqual(s["rejected_incoming"], len(res["rejected"]["incoming"]))
+        self.assertEqual(res["changed"], bool(res["added"] or res["updated"]))
+        self._assert_no_neg_zero(res)
+        encoded = json.dumps(res, allow_nan=False)
+        self.assertEqual(json.loads(encoded), res)
+        lint = pricing_overrides.lint_overrides_payload(res["merged"])
+        self.assertTrue(lint["ok"], f"merged payload failed lint: {lint}")
+        self.assertEqual(lint["error_count"], 0)
+        return encoded
+
+    def test_keep_existing_and_prefer_incoming_exact_decimal_and_purity(self) -> None:
+        base = {
+            "schema_version": 1,
+            "models": {
+                "keep-only": {"input": 1.0, "output": 2.0},
+                "same-model": {"input": 0.3, "output": 0.1, "cache_read": 0.05},
+                "OpenAI/GPT-5": {"input": 0.1, "output": 10.0, "cache_read": None, "note": "old"},
+                "meta-only": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "free": False},
+            },
+        }
+        incoming = {
+            "overrides": {
+                "same-model": {"input": "0.30", "output": "0.100", "cache_read": "0.05"},
+                "openai/gpt-5": {"input": 0.3, "output": 10.0, "cache_read": 0.25, "note": "new"},
+                "meta-only": {"free": True, "note": "local"},
+                "zhipu/glm-5.4": {"input": 0.5, "output": 2.0, "reasoning": 1.25},
+            }
+        }
+        base_snap = copy.deepcopy(base)
+        inc_snap = copy.deepcopy(incoming)
+
+        # Default strategy is keep_existing
+        keep = pricing_overrides.diff_and_merge_overrides(base, incoming)
+        self._assert_contract(keep)
+        self.assertEqual(base, base_snap)
+        self.assertEqual(incoming, inc_snap)
+        self.assertEqual(keep["strategy"], "keep_existing")
+        self.assertTrue(keep["changed"])
+        self.assertEqual(keep["summary"]["base_models"], 4)
+        self.assertEqual(keep["summary"]["incoming_models"], 4)
+        self.assertEqual(keep["summary"]["merged_models"], 5)
+        self.assertEqual([x["model"] for x in keep["added"]], ["zhipu/glm-5.4"])
+        self.assertEqual(keep["updated"], [])
+        self.assertEqual(keep["unchanged"], ["same-model"])
+        self.assertEqual(
+            [x["model"] for x in keep["skipped_conflicts"]],
+            ["OpenAI/GPT-5", "meta-only"],
+        )
+        # Base entry preserved on conflict, no case duplicate in merged["models"]
+        self.assertIn("OpenAI/GPT-5", keep["merged"]["models"])
+        self.assertNotIn("openai/gpt-5", keep["merged"]["models"])
+        self.assertEqual(keep["merged"]["models"]["OpenAI/GPT-5"]["input"], 0.1)
+        self.assertEqual(keep["merged"]["models"]["OpenAI/GPT-5"]["note"], "old")
+
+        # Mutating returned merged dict must not leak back into inputs
+        keep["merged"]["models"]["keep-only"]["input"] = 999.0
+        self.assertEqual(base["models"]["keep-only"]["input"], 1.0)
+
+        # prefer_incoming strategy
+        pref = pricing_overrides.diff_and_merge_overrides(
+            base, incoming, strategy="prefer_incoming"
+        )
+        self._assert_contract(pref)
+        self.assertEqual(base, base_snap)
+        self.assertEqual(incoming, inc_snap)
+        self.assertEqual(pref["strategy"], "prefer_incoming")
+        self.assertEqual(pref["skipped_conflicts"], [])
+        self.assertEqual(pref["unchanged"], ["same-model"])
+        self.assertEqual([x["model"] for x in pref["added"]], ["zhipu/glm-5.4"])
+        self.assertEqual([x["model"] for x in pref["updated"]], ["OpenAI/GPT-5", "meta-only"])
+
+        upd_gpt = pref["updated"][0]
+        # Exact Decimal: 0.3 - 0.1 == 0.2 (not 0.19999999999999998)
+        self.assertEqual(upd_gpt["rate_deltas"]["input"], 0.2)
+        self.assertIsNone(upd_gpt["rate_deltas"]["cache_read"])
+        self.assertNotIn("output", upd_gpt["rate_deltas"])
+        self.assertEqual(pref["merged"]["models"]["OpenAI/GPT-5"]["input"], 0.3)
+        self.assertEqual(pref["merged"]["models"]["OpenAI/GPT-5"]["cache_read"], 0.25)
+
+        upd_meta = pref["updated"][1]
+        self.assertEqual(upd_meta["rate_deltas"], {})
+        self.assertTrue(upd_meta["after"]["free"])
+        self.assertEqual(upd_meta["after"]["note"], "local")
+
+        # Deterministic regardless of dict insertion order
+        rev_base = {"schema_version": 1, "models": dict(reversed(list(base["models"].items())))}
+        rev_inc = {"overrides": dict(reversed(list(incoming["overrides"].items())))}
+        self.assertEqual(
+            pricing_overrides.diff_and_merge_overrides(rev_base, rev_inc, strategy="prefer_incoming"),
+            pref,
+        )
+
+    def test_invalid_strategy_and_empty_none_payloads(self) -> None:
+        for bad_strat in ("replace", "", None, 123, True):
+            with self.subTest(strategy=bad_strat):
+                with self.assertRaises(ValueError):
+                    pricing_overrides.diff_and_merge_overrides({}, {}, strategy=bad_strat)  # type: ignore[arg-type]
+
+        for empty_a in (None, {}, {"schema_version": 1, "models": {}}, {"schema": 1, "overrides": {}}):
+            for empty_b in (None, {}):
+                res = pricing_overrides.diff_and_merge_overrides(empty_a, empty_b)
+                self._assert_contract(res)
+                self.assertFalse(res["changed"])
+                self.assertEqual(res["merged"]["models"], {})
+                self.assertEqual(res["rejected"], {"base": [], "incoming": []})
+
+    def test_rejects_malformed_payloads_and_invalid_entries_safely(self) -> None:
+        for bad_payload, expected_reason in (
+            (["not-a-dict"], "invalid_payload"),
+            ("bad", "invalid_payload"),
+            (42, "invalid_payload"),
+            (True, "invalid_payload"),
+            ({"schema_version": 99, "models": {}}, "invalid_schema_version"),
+            ({"schema": True, "overrides": {}}, "invalid_schema_version"),
+            ({"schema": 1, "schema_version": 2, "models": {}}, "invalid_schema_version"),
+            ({"models": {}, "overrides": {}}, "ambiguous_payload"),
+            ({"schema_version": 1}, "missing_models"),
+            ({"models": []}, "invalid_models"),
+            ({"overrides": "bad"}, "invalid_overrides"),
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                res = pricing_overrides.diff_and_merge_overrides(
+                    bad_payload, {"good": {"input": 1, "output": 2}}
+                )
+                self._assert_contract(res)
+                self.assertEqual(res["rejected"]["base"], [{"model": None, "reason": expected_reason}])
+                self.assertEqual(list(res["merged"]["models"].keys()), ["good"])
+
+        dirty_incoming = {
+            "models": {
+                "good": {"input": 1.5, "output": 3.0},
+                "My-Dup": {"input": 2.0, "output": 4.0},
+                "my-dup": {"input": 2.5, "output": 5.0},
+                "neg-rate": {"input": -1, "output": 2},
+                "nan-rate": {"input": float("nan"), "output": 2},
+                "inf-rate": {"input": float("inf"), "output": 2},
+                "bool-rate": {"input": True, "output": 2},
+                "neg-zero": {"input": -0.0, "output": 2},
+                "huge-10-400": {"input": 10**400, "output": 2},
+                "huge-10-5000": {"input": 10**5000, "output": 2},
+                "str-rate": {"input": "abc", "output": 2},
+                "bad-free": {"free": True, "input": 1.0},
+                "bad-free-reasoning": {"free": True, "reasoning": 0.5},
+                "bad-free-flag": {"free": "yes", "input": 0, "output": 0},
+                "miss-out": {"input": 1.0},
+                "not-dict": [1, 2, 3],
+                "bad-note": {"input": 1, "output": 2, "note": "x\nline"},
+                "   ": {"input": 1, "output": 2},
+                123: {"input": 1, "output": 2},
+                "bad\x00ctrl": {"input": 1, "output": 2},
+            }
+        }
+        res = pricing_overrides.diff_and_merge_overrides(
+            {"base-bad": {"input": float("nan"), "output": 1}, "base-ok": {"input": 1, "output": 1}},
+            dirty_incoming,
+        )
+        self._assert_contract(res)
+        self.assertEqual(res["summary"]["rejected_base"], 1)
+        self.assertEqual(res["rejected"]["base"], [{"model": "base-bad", "reason": "invalid_rate"}])
+        # Lower-case canonical "my-dup" wins over "My-Dup"; "My-Dup" rejected as duplicate_model_id
+        self.assertEqual(sorted(res["merged"]["models"].keys()), ["base-ok", "good", "my-dup"])
+        self.assertEqual(res["merged"]["models"]["my-dup"]["input"], 2.5)
+        reasons_by_model = {item["model"]: item["reason"] for item in res["rejected"]["incoming"]}
+        self.assertEqual(reasons_by_model["My-Dup"], "duplicate_model_id")
+        self.assertEqual(reasons_by_model["neg-rate"], "invalid_rate")
+        self.assertEqual(reasons_by_model["nan-rate"], "invalid_rate")
+        self.assertEqual(reasons_by_model["inf-rate"], "invalid_rate")
+        self.assertEqual(reasons_by_model["bool-rate"], "invalid_rate")
+        self.assertEqual(reasons_by_model["neg-zero"], "invalid_rate")
+        self.assertEqual(reasons_by_model["huge-10-400"], "invalid_rate")
+        self.assertEqual(reasons_by_model["huge-10-5000"], "invalid_rate")
+        self.assertEqual(reasons_by_model["str-rate"], "invalid_rate")
+        self.assertEqual(reasons_by_model["bad-free"], "free_rate_conflict")
+        self.assertEqual(reasons_by_model["bad-free-reasoning"], "free_rate_conflict")
+        self.assertEqual(reasons_by_model["bad-free-flag"], "invalid_free_flag")
+        self.assertEqual(reasons_by_model["miss-out"], "need_input_output")
+        self.assertEqual(reasons_by_model["not-dict"], "invalid_override_entry")
+        self.assertEqual(reasons_by_model["bad-note"], "invalid_note")
+        self.assertIn("invalid_model_id", reasons_by_model.values())
+
+    def test_render_override_diff_markdown_bilingual_empty_truncation_and_degradation(self) -> None:
+        # Empty / no changes renders NO empty tables
+        empty_report = pricing_overrides.diff_and_merge_overrides(
+            {"m": {"input": 1, "output": 2}},
+            {"m": {"input": "1.0", "output": 2.0}},
+        )
+        en_empty = pricing_overrides.render_override_diff_markdown(empty_report, lang="en")
+        zh_empty = pricing_overrides.render_override_diff_markdown(empty_report, lang="zh")
+        self.assertIn("[NO CHANGES]", en_empty)
+        self.assertIn("No changes to apply.", en_empty)
+        self.assertEqual([ln for ln in en_empty.splitlines() if ln.startswith("| ")], [])
+        self.assertNotIn("\u2013", en_empty)
+        self.assertNotIn("\u2014", en_empty)
+        self.assertNotIn("\u2192", en_empty)
+        en_empty.encode("ascii")
+        en_empty.encode("cp1252")
+
+        self.assertIn("[无变更]", zh_empty)
+        self.assertIn("无变更", zh_empty)
+        self.assertEqual([ln for ln in zh_empty.splitlines() if ln.startswith("| ")], [])
+        self.assertIn("→", zh_empty)
+
+        # Rich diff with added + updated + rejected
+        base = {
+            "m-upd": {"input": 0.1, "output": 1.0, "note": "v1"},
+            "m-conf": {"input": 2.0, "output": 4.0},
+        }
+        inc = {
+            "m-upd": {"input": 0.3, "output": 1.0, "cache_read": 0.05, "note": "v2"},
+            "m-add-1": {"input": 1.0, "output": 2.0},
+            "m-add-2": {"input": 3.0, "output": 6.0, "free": False},
+            "m-add-3": {"free": True, "note": "local"},
+            "m-bad": {"input": -1, "output": 2},
+        }
+        rep_pref = pricing_overrides.diff_and_merge_overrides(base, inc, strategy="prefer_incoming")
+        snap = copy.deepcopy(rep_pref)
+        en_md = pricing_overrides.render_override_diff_markdown(rep_pref, lang="en", max_rows=2)
+        zh_md = pricing_overrides.render_override_diff_markdown(rep_pref, lang="zh", max_rows=2)
+        self.assertEqual(rep_pref, snap)
+        self.assertIn("[CHANGED]", en_md)
+        self.assertIn("-> ", en_md)
+        self.assertIn("+$0.2", en_md)
+        self.assertIn("_+1 more added._", en_md)
+        self.assertIn("`m-bad`", en_md)
+        self.assertNotIn("\u2013", en_md)
+        self.assertNotIn("\u2014", en_md)
+        self.assertNotIn("\u2192", en_md)
+        en_md.encode("ascii")
+        en_md.encode("cp1252")
+        self._assert_all_tables_constant_cols(en_md)
+
+        self.assertIn("[有变更]", zh_md)
+        self.assertIn("→", zh_md)
+        self.assertIn("_另有 1 项新增。_", zh_md)
+        self._assert_all_tables_constant_cols(zh_md)
+
+        # keep_existing conflicts rendered even when changed == False
+        rep_conf = pricing_overrides.diff_and_merge_overrides(
+            {"m": {"input": 1, "output": 2}},
+            {"m": {"input": 9, "output": 9}},
+            strategy="keep_existing",
+        )
+        en_conf = pricing_overrides.render_override_diff_markdown(rep_conf, lang="en")
+        self.assertIn("[NO CHANGES]", en_conf)
+        self.assertIn("#### Skipped Conflicts", en_conf)
+        en_conf.encode("cp1252")
+        self._assert_all_tables_constant_cols(en_conf)
+
+        # max_rows=0 shows no data rows and reports +N more
+        en_zero = pricing_overrides.render_override_diff_markdown(rep_pref, lang="en", max_rows=0)
+        self.assertNotIn("| Model | Input |", en_zero)
+        self.assertIn("_+3 more added._", en_zero)
+        en_zero.encode("cp1252")
+
+        # Invalid args
+        for bad_lang in ("fr", "EN", None, 1):
+            with self.assertRaises(ValueError):
+                pricing_overrides.render_override_diff_markdown(rep_pref, lang=bad_lang)  # type: ignore[arg-type]
+        for bad_max in (-1, True, False, "5", 1.5, None):
+            with self.assertRaises(ValueError):
+                pricing_overrides.render_override_diff_markdown(rep_pref, max_rows=bad_max)  # type: ignore[arg-type]
+
+        # Malformed report inputs degrade gracefully
+        for bad in (None, [], "bad", 42, True):
+            for lang in ("en", "zh"):
+                md = pricing_overrides.render_override_diff_markdown(bad, lang=lang)
+                self.assertIn("[INVALID]" if lang == "en" else "[异常]", md)
+                if lang == "en":
+                    md.encode("ascii")
+                    md.encode("cp1252")
+
+        # Polluted summary, NaN, Inf, -0.0, 10**400, 10**5000, non-dict items
+        polluted = {
+            "schema": pricing_overrides.OVERRIDE_DIFF_SCHEMA,
+            "strategy": "keep_existing",
+            "changed": True,
+            "summary": {
+                "base_models": True,
+                "merged_models": -5,
+                "added": float("nan"),
+                "updated": float("inf"),
+                "unchanged": "99",
+                "skipped_conflicts": 10**400,
+                "rejected_base": -1,
+                "rejected_incoming": None,
+            },
+            "added": [
+                "not-a-dict",
+                {
+                    "model": "m-weird",
+                    "after": {
+                        "input": float("nan"),
+                        "output": float("inf"),
+                        "cache_read": -0.0,
+                        "cache_write": 10**400,
+                        "reasoning": 10**5000,
+                    },
+                },
+            ],
+            "updated": [
+                "not-a-dict",
+                {
+                    "model": "m-upd-weird",
+                    "before": {"input": -0.0, "output": 10**400},
+                    "after": {"input": float("nan"), "output": 10**5000},
+                    "rate_deltas": {"input": float("inf"), "output": -0.0},
+                },
+            ],
+            "skipped_conflicts": ["not-a-dict"],
+            "rejected": {"base": ["not-a-dict"], "incoming": [{"model": "x", "reason": "bad"}]},
+        }
+        for lang in ("en", "zh"):
+            md_pol = pricing_overrides.render_override_diff_markdown(polluted, lang=lang)
+            self.assertNotIn("nan", md_pol.lower())
+            self.assertNotIn("inf", md_pol.lower())
+            self.assertNotIn("-0.0", md_pol)
+            self.assertNotIn("True", md_pol)
+            self._assert_all_tables_constant_cols(md_pol)
+            if lang == "en":
+                md_pol.encode("ascii")
+                md_pol.encode("cp1252")
+
+    def test_red_team_override_diff_markdown_and_tricky_paths(self) -> None:
+        rt = PricingOverridesRedTeamMarkdownTests()
+        evil = (
+            rt._evil_sample()
+            + " "
+            + r"C:\Program Files (x86)\My.App v2\Node.js Projects\secret.json "
+            + "/opt/My.App v2/Node.js Projects/config.yaml "
+            + "/Users/Alice (Work)/My.App v2/secret.log "
+            + "file:///C:/Program Files (x86)/My.App v2/a.txt "
+            + r"\\server\share\Program Files (x86)\My.App v2\secret.xlsx "
+            + "~alice/Node.js Projects/secret.env "
+            + "zhipu/glm-5.4 2026/12/29"
+        )
+        report = {
+            "schema": pricing_overrides.OVERRIDE_DIFF_SCHEMA,
+            "strategy": "keep_existing",
+            "changed": True,
+            "summary": {
+                "base_models": 1,
+                "incoming_models": 1,
+                "merged_models": 2,
+                "added": 1,
+                "updated": 1,
+                "unchanged": 0,
+                "skipped_conflicts": 1,
+                "rejected_base": 0,
+                "rejected_incoming": 1,
+            },
+            "added": [{"model": evil, "after": {"input": 1.0, "output": 2.0, "note": evil}}],
+            "updated": [
+                {
+                    "model": "openai/gpt-5",
+                    "before": {"input": 1.0, "output": 2.0, "note": evil},
+                    "after": {"input": 2.0, "output": 2.0, "note": "ok|pipe\\`tick`"},
+                    "rate_deltas": {"input": 1.0},
+                }
+            ],
+            "skipped_conflicts": [
+                {
+                    "model": "zhipu/glm-5.4",
+                    "existing": {"input": 1.0, "output": 2.0, "note": evil},
+                    "incoming": {"input": 3.0, "output": 4.0, "note": evil},
+                }
+            ],
+            "rejected": {"base": [], "incoming": [{"model": evil, "reason": "red|team\\`r`"}]},
+        }
+        tricky_leaks = (
+            "Program Files",
+            "(x86)",
+            "My.App",
+            "Node.js Projects",
+            "secret.json",
+            "config.yaml",
+            "Alice (Work)",
+            "secret.xlsx",
+            "secret.env",
+        )
+        for lang in ("en", "zh"):
+            with self.subTest(lang=lang):
+                md = pricing_overrides.render_override_diff_markdown(report, lang=lang)
+                rt._assert_sanitized(md, lang=lang)
+                for leak in tricky_leaks:
+                    self.assertNotIn(leak, md, f"leaked {leak!r} in:\n{md}")
+                for kept in ("zhipu/glm-5.4", "2026/12/29"):
+                    self.assertIn(kept, md, f"lost safe token {kept!r} in:\n{md}")
+                self._assert_all_tables_constant_cols(md)
+
+                # Verify upgraded path redaction also protects lint & discount tiers renderers.
+                lint_md = pricing_overrides.render_lint_markdown(
+                    {"ok": False, "issues": [{"severity": "error", "code": "c", "model": "m", "en": evil, "zh": evil}]},
+                    lang=lang,
+                )
+                for leak in tricky_leaks:
+                    self.assertNotIn(leak, lint_md, f"lint leaked {leak!r}")
+                tier_md = pricing_overrides.render_discount_tiers_markdown(
+                    {"tiers_pct": [0, 10], "models": {evil: {"tiers": [{"rates": {"input": 1}}, {"rates": {"input": 0.9}}]}}},
+                    lang=lang,
+                )
+                for leak in tricky_leaks:
+                    self.assertNotIn(leak, tier_md, f"tiers leaked {leak!r}")
+
+    def test_redos_50kb_override_diff_markdown(self) -> None:
+        import time
+
+        adversarial_units = (
+            "/a " * 6000,
+            "C:\\" + "word " * 4000,
+            "//" + "seg/" * 5000,
+            "file:///" + "dir " * 5000,
+            "file:///" + "a/b " * 5000,
+            "Program Files (x86) My.App v2 " * 1000,
+            "\x1b[" + "1;" * 10000,
+            "\x1b]0;" + "x" * 20000,
+            "\\|" * 10000,
+        )
+        for idx, blob in enumerate(adversarial_units):
+            sample = (blob * (50_000 // max(len(blob), 1) + 1))[:50_000]
+            report = {
+                "schema": pricing_overrides.OVERRIDE_DIFF_SCHEMA,
+                "strategy": "prefer_incoming",
+                "changed": True,
+                "added": [{"model": sample, "after": {"input": 1.0, "output": 2.0, "note": sample}}],
+                "updated": [],
+                "skipped_conflicts": [],
+                "rejected": {"base": [], "incoming": [{"model": sample, "reason": "bad"}]},
+            }
+            with self.subTest(unit=idx):
+                t0 = time.perf_counter()
+                pricing_overrides.render_override_diff_markdown(report, lang="en")
+                dt = time.perf_counter() - t0
+                self.assertLess(dt, 0.5, f"diff md took {dt:.4f}s for unit {idx}")
+
+    def test_cold_import_guard_no_calendar(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tokens-ov-dm-cold-") as tmp:
+            env = {
+                "HOME": tmp,
+                "XDG_CACHE_HOME": tmp,
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(SRC),
+                "PYTHONIOENCODING": "utf-8",
+            }
+            for win_key in ("USERPROFILE", "SystemRoot", "PATHEXT"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
+            script = (
+                "import json, sys\n"
+                "import tokens_cli.config\n"
+                "before = set(sys.modules)\n"
+                "import tokens_cli.pricing_overrides\n"
+                "delta = sorted(set(sys.modules) - before)\n"
+                "forbidden = [m for m in ('tempfile', 'shutil', 'subprocess', 'urllib', 'calendar') if m in delta]\n"
+                "print(json.dumps({'forbidden': forbidden}))\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["forbidden"], [])
+
+    def test_r168_tail_paths_dates_vendors_and_eof_escapes(self) -> None:
+        cases = [
+            ("err C:\\Program Files (x86)", "err [path]"),
+            ("err /Users/alice/foo bar baz.txt", "err [path]"),
+            ("err /Users/alice/notes with spaces.md", "err [path]"),
+            ("err /home/alice/file.txt 2026/12/29", "err [path] 2026/12/29"),
+            ("err /opt/Node.js Projects/app.js 2026/12/29", "err [path] 2026/12/29"),
+            ("err /Users/alice/app.json myvendor/model-x", "err [path] myvendor/model-x"),
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err [path] and zhipu/glm-5.4"),
+            ("err (/Users/alice/My.App v1/secret.json)", "err ([path])"),
+            ("ok\x1b[31", "ok"),
+            ("ok\x1b[38;5;", "ok"),
+            ("ok\x9b31", "ok"),
+            ("ok\x1b(", "ok"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, pricing_overrides._rt_strip_and_redact(raw, "en"))
+
+
 if __name__ == "__main__":
     unittest.main()
