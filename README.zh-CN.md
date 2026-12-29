@@ -92,7 +92,7 @@ tokens serve --open
 ### 3. 一行接通状态栏、预算、热力图与 MCP
 
 ```sh
-tokens setup mcp-claude --dry-run          # 注册只读 tokens mcp v3（0600 备份）
+tokens setup mcp-claude --dry-run          # 注册只读 tokens mcp v3.2（0600 备份）
 tokens setup starship                      # 托管 [custom.tokens] 配置块（另支持 tmux、swiftbar、raycast、sketchybar、waybar）
 tokens budget set --monthly 100 --daily 10 # 离线预算 + 看板水位线 + {budget} 占位符
 tokens budget check --fail-on warn         # 只读 CI / pre-push 预算门禁（退出码 10/11）
@@ -108,7 +108,7 @@ tokens badge --metric tokens --period month --output badge.svg
 - **Apple 液态玻璃 Bento 看板 + BigInt 模型费用回放** — 底部浮动玻璃坞、`⌘K` 命令面板、发光套餐额度环、**只读每日预算水位线**与坞内预算胶囊（`demo` / `anonymize` / 非 USD 下诚实隐藏）、纯 `BigInt` **「换个模型，费用会变多少？」**回放（`replay.js`，零浮点/联网/存储）、可选「Token 山境」、三材质 3D 倾斜 **2× Retina PNG 分享卡**（液态玻璃 / 钛金属 / 极简墨），以及收拢数据寻迹、额度到期追踪与导出的**深度分析**页；遵循系统 `prefers-reduced-transparency` / `prefers-contrast` 无障碍降级，并内置暗色安全的 `@media print` 打印样式。
 - **可公开分享的零联网 README 视觉产物** — 生成自适应贡献热力图（`tokens heatmap`）、Shields.io 风格 SVG 徽章（`tokens badge`）与 `term`/`md`/`1200×630 SVG`/`json` 周期回顾（`tokens wrapped`），不含提示词、仓库名、路径或会话 ID。
 - **零依赖本地只读 MCP v3.2 服务器（`tokens mcp`）** — 通过 stdio JSON-RPC 2.0 暴露 **9 个只读工具**（含 `tokens_budget_status`、`tokens_period_diff`、`tokens_compare_models`、`tokens_cost_audit`、`tokens_project_breakdown`）、**7 个 `tokens://*` Resources**（含 `tokens://summary/month`、`tokens://projects/top`）与 **4 个双语 Prompts**，全程零联网、不写缓存。
-- **预算、CI 门禁、项目排行、审计与模型模拟** — 离线设预算上限（`tokens budget set --dry-run`）、月末预测与建议值（`tokens budget status --forecast --suggest`）、CI / 定时任务门禁（`tokens budget check`，退出码 `10`/`11`）、快速仓库花费排行（`tokens projects`）、定位花费变化（`tokens audit`、`tokens diff`）、终端实时监视 `/api/line`（`tokens watch --compact`），并离线回放真实负载对比候选模型（`tokens compare --cache-sweep | --optimize | --plan-roi`）。
+- **预算、离线告警、CI 门禁、项目排行、审计与模型模拟** — 预览或写入离线预算上限（`tokens budget set --dry-run`）、查看月末预测与建议值（`tokens budget status --forecast --suggest`）、离线查询/回测烧钱告警及防 SSRF Webhook 预览（`tokens alerts status | simulate | preview`，零联网）、CI / 定时任务门禁（`tokens budget check`，退出码 `10`/`11`）、快速仓库花费排行（`tokens projects`）、定位花费变化与缓存 ROI（`tokens audit --cache-roi`、`tokens diff`、`tokens digest --compare`）、终端实时监视 `/api/line`（`tokens watch --compact --summary`），并离线回放候选模型或混合配比（`tokens compare --mix | --cache-sweep | --optimize | --plan-roi`）。
 - **12 个可逆生态接入目标（`tokens setup`）** — 安全接入 `claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude`、`mcp-cursor`、`mcp-codex`、`mcp-gemini`、`mcp-windsurf`，统一支持 `--dry-run`、`--uninstall`、`0600` 备份与冲突保护。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与模型/工具性价比对比；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算任务成本。
 - **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。 [定价排查指南](docs/zh/pricing-troubleshooting.md)
@@ -119,18 +119,19 @@ tokens badge --metric tokens --period month --output badge.svg
 |---|---|
 | `tokens day \| week \| month \| all` | 终端统计报告，附 14 周期迷你走势图（支持 `--since 7d`、`--until`、`--source`、`--lang`）。 |
 | `tokens serve --open` / `dashboard` | 本机回环液态玻璃实时看板（`127.0.0.1`，默认 `300` 秒）或离线 HTML 快照（`--anonymize`）。 |
-| `tokens demo --open` / `watch` | 合成数据演示看板，或终端实时监视本机 `/api/line`（`--once`、`--compact`、`--demo`）。 |
+| `tokens demo --open` / `watch` | 合成数据演示看板，或终端实时监视本机 `/api/line`（`--once`、`--compact`、`watch --summary`、`--demo`）。 |
 | `tokens heatmap` / `badge` / `wrapped` | 自适应 GitHub README SVG 热力图（`4–52` 周）、Shields.io 风格徽章与隐私安全 `term`/`md`/`svg`/`json` 回顾。 |
-| `tokens card` / `compare` / `projects` | 1200×630 SVG 摘要卡、离线模型成本模拟（`--cache-sweep`、`--optimize`、`--plan-roi`），以及快速按项目目录名统计花费与 Token 排行榜（`--format term\|md\|json`）。 |
+| `tokens card` / `compare` / `projects` | 1200×630 SVG 摘要卡、离线模型成本模拟（`--mix`、`--cache-sweep`、`--optimize`、`--plan-roi`），以及快速按项目目录名统计花费与 Token 排行榜（`--format term\|md\|json`）。 |
 | `tokens mcp` | 零依赖、只读、零联网 stdio MCP v3.2 服务器（9 工具、7 `tokens://*` 资源、4 双语提示模板）。 |
-| `tokens budget status \| set \| clear \| check` | 离线月/日预算（`0600`、`--dry-run`、`--forecast`、`--suggest`）、看板水位线、`{budget}` 占位符与只读 CI 门禁（`--fail-on warn\|over`、`github-summary`）。 |
-| `tokens diff` / `audit` | 前后等长周期花费与效率对比及变化归因审计（`--period day\|week\|month`、`--json`、`--anonymize`）。 |
+| `tokens budget status \| set \| clear \| check` | 离线月/日预算（`0600`；`budget set --dry-run` 预览写入，`budget status --forecast --suggest` 查看预测与建议值）、看板水位线、`{budget}` 占位符与只读 CI 门禁（`--fail-on warn\|over`、`github-summary`）。 |
+| `tokens alerts status \| simulate \| preview` | 纯离线只读烧钱告警状态、阈值回测（`--demo`、`--threshold`）与防 SSRF Webhook 预览（`generic\|slack\|discord\|feishu`，零 HTTP/DNS）。 |
+| `tokens diff` / `audit` | 前后等长周期花费与效率对比、变化归因审计与缓存 ROI 评分（`--cache-roi`、`--period day\|week\|month`、`--markdown`、`--json`、`--anonymize`）。 |
 | `tokens setup <target>` | 12 个可逆接入目标（`claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude\|cursor\|codex\|gemini\|windsurf`）。 |
-| `tokens pricing update \| search \| override \| status \| clear` | 管理本地自定义/`--free` 单价覆写（`pricing-overrides-v1.json`）与可选公开 USD 价目表缓存（`pricing-catalog-v1.json`）。 |
-| `tokens outcomes` / `quota` | 只读统计 git 提交与每 `$1` 7 天留存行；统一订阅额度窗口视图。 |
-| `tokens line` / `top` / `digest` | 经 `/api/line` 输出一行状态栏摘要、最烧钱会话排行与 ≤30 行 Markdown 摘要。 |
+| `tokens pricing update \| search \| override \| status \| clear` | 管理本地自定义/`--free` 单价覆写（`pricing override diff <file>` 只读差异预览）与可选公开 USD 价目表缓存（`pricing-catalog-v1.json`）。 |
+| `tokens outcomes` / `quota` | 只读统计 git 提交与每 `$1` 7 天留存行；统一订阅额度窗口，支持路由建议（`quota --route [--exclude]`）与官方安全批量预算（`quota --batch-budget [--safety-margin]`、`--markdown`）。 |
+| `tokens line` / `top` / `digest` | 经 `/api/line` 输出一行状态栏摘要、最烧钱会话排行与 ≤30 行 Markdown 摘要（`digest --compare` 支持相邻等长周期对比）。 |
 | `tokens export` / `completion` | 多格式导出（`--format csv\|json\|jsonl\|md`，原子写入）与零依赖 `bash\|zsh\|fish` 自动补全。 |
-| `tokens doctor` / `service` | 环境、定价、预算、MCP 注册与 Cline 编辑器体检，以及开机自启后台服务。 |
+| `tokens doctor` / `service` | 环境、定价、预算、MCP 注册、9 源路径体检（`doctor --paths`）与 CCR SQLite/WAL 专项诊断（`doctor --ccr`，均支持 `--markdown`/`--json`），以及开机自启后台服务。 |
 
 完整参数、相对日期别名、`--json` 输出稳定性说明与示例见[中文 CLI 参考](https://lingxi-fur.github.io/tokens/zh/cli.html)。
 
