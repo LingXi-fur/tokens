@@ -2405,12 +2405,14 @@ class CcrWiringIntegrationTests(unittest.TestCase):
                 "TOKENS_CCR_DB": str(db),
                 "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
             }):
-                fp1 = store._fingerprint()
+                snap_supported = live_snapshot._supported()
+                fp1 = store._fingerprint() if snap_supported else None
                 sig1 = dash._file_signature()
                 with mock.patch.dict(os.environ, {"TOKENS_CCR_INCLUDE_ANTHROPIC": "1"}):
-                    fp_inc = store._fingerprint()
+                    fp_inc = store._fingerprint() if snap_supported else None
                     sig_inc = dash._file_signature()
-                self.assertNotEqual(fp1, fp_inc)
+                if snap_supported:
+                    self.assertNotEqual(fp1, fp_inc)
                 self.assertNotEqual(sig1, sig_inc)
 
                 con = sqlite3.connect(str(db))
@@ -2431,9 +2433,10 @@ class CcrWiringIntegrationTests(unittest.TestCase):
                 )
                 con.commit()
                 try:
-                    fp_wal = store._fingerprint()
+                    fp_wal = store._fingerprint() if snap_supported else None
                     sig_wal = dash._file_signature()
-                    self.assertNotEqual(fp1, fp_wal)
+                    if snap_supported:
+                        self.assertNotEqual(fp1, fp_wal)
                     self.assertNotEqual(sig1, sig_wal)
                 finally:
                     con.close()
