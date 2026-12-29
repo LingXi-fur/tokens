@@ -318,13 +318,23 @@ class PricingEvidenceTests(unittest.TestCase):
                 self.assertTrue(all("neon_reference" not in r for r in n_rows))
                 self.assertIsNone(outcomes._record_rates(n_rows[0], rates))
 
-                # Mixed base Neon observations (True + False) must reject neon_reference.
+                # Additional base Neon rows on other/legacy slots do not revoke
+                # neon_reference when M535 is observed on base Neon and every
+                # Neon-S row unanimously matches M535.
                 (ag_dir / "n-bad.db").unlink()
-                write_db(str(ag_dir / "n-base-bad.db"), [
-                    (0, gen_blob("gemini-4-neon", "nb-bad", enums=("MODEL_PLACEHOLDER_M999",))),
+                write_db(str(ag_dir / "n-base-legacy.db"), [
+                    (0, gen_blob("gemini-4-neon", "nb-legacy", enums=("MODEL_PLACEHOLDER_M999",))),
                 ])
                 recs_base_mix = readers.read_all(sources=("antigravity",), use_cache=True)
                 n_rows = [r for r in recs_base_mix if r["model"] == "gemini-4-neon-s"]
+                self.assertEqual(len(n_rows), 1)
+                self.assertIs(n_rows[0].get("neon_reference"), True)
+
+                # Removing the matching M535 base row (leaving only legacy M999 base)
+                # must revoke neon_reference immediately.
+                (ag_dir / "n-base.db").unlink()
+                recs_legacy_only = readers.read_all(sources=("antigravity",), use_cache=True)
+                n_rows = [r for r in recs_legacy_only if r["model"] == "gemini-4-neon-s"]
                 self.assertEqual(len(n_rows), 1)
                 self.assertNotIn("neon_reference", n_rows[0])
 
