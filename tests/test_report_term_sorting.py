@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 sys.path.insert(0, str(SRC))
 
-from tokens_cli import aggregate, readers, report_term
+from tokens_cli import aggregate, config, readers, report_html, report_term
 
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
@@ -1497,6 +1497,167 @@ class ReportTermMarkdownTests(unittest.TestCase):
             md = report_term.render_markdown("day", weird_rows, focus_date="2026-11-10", lang="en", max_models=limit)
             self.assertNotIn("inf%", md.lower())
             self.assertNotIn("nan", md.lower())
+
+
+class ReportHtmlGlassA11yPrintTests(unittest.TestCase):
+    def _sample_rows_30(self):
+        return [
+            (
+                f"2026-06-{d:02d}",
+                {
+                    "total": 100_000 + d * 5_000,
+                    "calls": 10 + d,
+                    "cache_read": 40_000 + d * 1_000,
+                    "by_model": [
+                        ("claude-sonnet-4-5", 60_000 + d * 3_000),
+                        ("gpt-5-codex", 40_000 + d * 2_000),
+                    ],
+                    "by_source": [
+                        ("claude", 60_000 + d * 3_000),
+                        ("codex", 40_000 + d * 2_000),
+                    ],
+                },
+            )
+            for d in range(1, 31)
+        ]
+
+    def _render_html(self, mode, rows, focus_date, focus_label, all_sources, lang="en", discovery=None):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "OUT_DIR", tmp):
+            out = report_html.write_report(
+                mode, rows, focus_date, focus_label, all_sources, lang=lang, discovery=discovery,
+            )
+            return Path(out).read_text(encoding="utf-8")
+
+    def test_glass_a11y_media_queries_print_and_semantics_bilingual(self):
+        rows = self._sample_rows_30()
+        for lang, focus_label, expected_skip in (
+            ("en", "Today", "Skip to content"),
+            ("zh", "今天", "跳至正文内容"),
+        ):
+            with self.subTest(lang=lang):
+                doc = self._render_html("day", rows, "2026-06-30", focus_label, ["claude", "codex"], lang=lang)
+                style = doc.split("<style>", 1)[1].split("</style>", 1)[0]
+                self.assertEqual(style.count("{"), style.count("}"))
+
+                # Apple Liquid Glass accessibility media queries (pure CSS, 0 JS).
+                self.assertIn("@media (prefers-reduced-transparency: reduce){", style)
+                self.assertIn("@media (prefers-contrast: more){", style)
+                self.assertRegex(style, r"@media \(prefers-reduced-motion:\s*reduce\)\{")
+                self.assertIn("@media print{", style)
+
+                # Reduced transparency switches glass surfaces to opaque theme token and drops blur.
+                rt_block = style.split("@media (prefers-reduced-transparency: reduce){", 1)[1].split(
+                    "@media (prefers-contrast: more){", 1
+                )[0]
+                self.assertIn("-webkit-backdrop-filter:none", rt_block)
+                self.assertIn("backdrop-filter:none", rt_block)
+                self.assertIn("background-image:none", rt_block)
+                self.assertIn(".page-bg{background:var(--bg)}", rt_block)
+
+                # High contrast adapts both light/dark themes and boosts borders, focus, peak stroke.
+                hc_block = style.split("@media (prefers-contrast: more){", 1)[1].split("@page{", 1)[0]
+                self.assertIn("@media (prefers-color-scheme: dark){", hc_block)
+                self.assertIn("--ink:#000", hc_block)
+                self.assertIn("--ink:#fff", hc_block)
+                self.assertIn("border-width:1.5px", hc_block)
+                self.assertIn(".bar.bar-peak{stroke:var(--ink);stroke-width:1.5}", hc_block)
+                self.assertIn("outline:3px solid", hc_block)
+
+                # Reduced motion suppresses transitions, animations, scroll smoothing, and pill transforms.
+                rm_block = style.split("@media (prefers-reduced-motion:reduce){", 1)[1].split(
+                    "@media (prefers-reduced-transparency: reduce){", 1
+                )[0]
+                self.assertIn("scroll-behavior:auto!important", rm_block)
+                self.assertIn("transition:none!important", rm_block)
+                self.assertIn("animation:none!important", rm_block)
+                self.assertIn("transform:none", rm_block)
+
+                # Print / PDF polish.
+                print_block = style.split("@media print{", 1)[1]
+                self.assertRegex(print_block, r"break-inside:\s*avoid")
+                self.assertIn("page-break-inside:avoid", print_block)
+                self.assertIn("break-after:avoid", print_block)
+                self.assertIn("print-color-adjust:exact", print_block)
+                self.assertIn("backdrop-filter:none", print_block)
+                self.assertIn(".skip-link{display:none!important}", print_block)
+                self.assertIn("svg{max-width:100%}", print_block)
+
+                # Semantic landmarks, skip link, table headers, SVG roles, and unique ids.
+                self.assertIn(f"<html lang={lang}>", doc)
+                self.assertIn('<main class="wrap">', doc)
+                self.assertIn(f'<a class="skip-link" href="#content">{expected_skip}</a>', doc)
+                self.assertIn('id="content"', doc)
+                self.assertIn('<th scope="col"', doc)
+                self.assertIn('role="img"', doc)
+                self.assertIn("aria-label=", doc)
+                ids = re.findall(r'\bid="([^"]+)"', doc)
+                self.assertEqual(len(ids), len(set(ids)), f"duplicate ids: {ids}")
+
+                # Zero JS, zero inline handlers, zero external URLs, strict size budget (< 40 KB < 42 KB).
+                low = doc.lower()
+                self.assertNotIn("<script", low)
+                self.assertIsNone(re.search(r"\son[a-z]+\s*=", low))
+                self.assertNotIn("http://", low)
+                self.assertNotIn("https://", low)
+                self.assertNotIn("xmlns", low)
+                size_bytes = len(doc.encode("utf-8"))
+                self.assertLess(size_bytes, 40_000, f"30-day {lang} HTML exceeded 40KB: {size_bytes}")
+                self.assertLess(size_bytes, 42 * 1024)
+
+    def test_xss_escaping_and_malformed_values_degrade_safely(self):
+        evil = '<script>alert(1)</script>" onmouseover="x'
+        dirty_rows = [
+            (
+                evil,
+                {
+                    "total": float("nan"),
+                    "calls": -3,
+                    "cache_read": float("inf"),
+                    "by_model": [(evil, float("inf")), ("ok", -1)],
+                    "by_source": [(evil, None), ("claude", True)],
+                },
+            ),
+            "not-a-tuple",
+            ("2026-06-02", "not-a-dict"),
+        ]
+        doc = self._render_html("day", dirty_rows, "2026-06-02", evil, [evil], lang="en", discovery=evil)
+        low = doc.lower()
+        self.assertNotIn("<script", low)
+        self.assertNotIn('onmouseover="x', low)
+        self.assertNotIn("nan", low)
+        self.assertNotIn("inf%", low)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+        self.assertIn('href="#content"', doc)
+
+    def test_cold_import_skips_heavy_modules(self):
+        script = (
+            "import json, sys; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "before = set(sys.modules); "
+            "import tokens_cli.report_html; "
+            "loaded = sorted(set(sys.modules) - before); "
+            "print(json.dumps(loaded))"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-S", "-c", script, str(SRC)],
+                env=_isolated_python_env(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
+            loaded = set(json.loads(proc.stdout.strip()))
+            for forbidden in (
+                "sqlite3",
+                "http",
+                "ssl",
+                "socket",
+                "tokens_cli.aggregate",
+                "tokens_cli.dashboard",
+                "tokens_cli.readers",
+            ):
+                self.assertNotIn(forbidden, loaded)
 
 
 if __name__ == "__main__":

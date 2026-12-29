@@ -50,6 +50,7 @@ TEXT = {
         "theme_toggle_aria": "切换浅色/暗色主题",
         "theme_to_dark": "暗色",
         "theme_to_light": "浅色",
+        "skip_to_content": "跳至正文内容",
         "footer": "by <b>tokens</b> · 数据来自 {paths} · 亮/暗可切换",
         "units": (("亿", 1_0000_0000), ("万", 1_0000)),
     },
@@ -85,6 +86,7 @@ TEXT = {
         "theme_toggle_aria": "Toggle light/dark theme",
         "theme_to_dark": "Dark",
         "theme_to_light": "Light",
+        "skip_to_content": "Skip to content",
         "footer": "by <b>tokens</b> · Data from {paths} · Light/dark toggleable",
         "units": (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)),
     },
@@ -172,25 +174,26 @@ def _shorten_css_vars(css, keep=_CSS_KEEP_VARS):
 
 def _compact_css(css, shorten_vars=True):
     """Strip CSS comments and redundant whitespace while keeping strings and selectors safe."""
-    out = []
-    pos = 0
-    for m in _CSS_TOKEN_RE.finditer(css):
-        chunk = css[pos:m.start()]
+    def _clean(chunk):
         chunk = re.sub(r"\s+", " ", chunk)
         chunk = re.sub(r"\s*([{}:;,>])\s*", r"\1", chunk)
         chunk = chunk.replace("prefers-color-scheme:dark", "prefers-color-scheme: dark")
-        chunk = chunk.replace(";}", "}")
-        out.append(chunk)
+        chunk = chunk.replace(
+            "prefers-reduced-transparency:reduce",
+            "prefers-reduced-transparency: reduce",
+        )
+        chunk = chunk.replace("prefers-contrast:more", "prefers-contrast: more")
+        return chunk.replace(";}", "}")
+
+    out = []
+    pos = 0
+    for m in _CSS_TOKEN_RE.finditer(css):
+        out.append(_clean(css[pos:m.start()]))
         tok = m.group(0)
         if not tok.startswith("/*"):
             out.append(tok)
         pos = m.end()
-    chunk = css[pos:]
-    chunk = re.sub(r"\s+", " ", chunk)
-    chunk = re.sub(r"\s*([{}:;,>])\s*", r"\1", chunk)
-    chunk = chunk.replace("prefers-color-scheme:dark", "prefers-color-scheme: dark")
-    chunk = chunk.replace(";}", "}")
-    out.append(chunk)
+    out.append(_clean(css[pos:]))
     res = "".join(out).strip()
     if shorten_vars:
         res = _shorten_css_vars(res)
@@ -864,6 +867,21 @@ _DARK_VARS = """
   color-scheme:dark;
 """
 
+_HC_LIGHT = (
+    "--ink:#000;--dim:#1f2328;--faint:#374151;"
+    "--edge-line:rgba(0,0,0,.38);--edge-strong:rgba(0,0,0,.64);--accent:#003d99;"
+)
+_HC_DARK = (
+    "--ink:#fff;--dim:#e2e6ee;--faint:#c5cbd6;"
+    "--edge-line:rgba(255,255,255,.42);--edge-strong:rgba(255,255,255,.68);--accent:#8ec0ff;"
+)
+
+_TOGGLE_SEL = (
+    ":root:has(#tokens-theme-toggle:checked),"
+    ".theme-toggle-input:checked ~ .wrap,"
+    ".theme-toggle-input:checked ~ .page-bg"
+)
+
 _STYLE_RAW = (
     ":root{\n"
     '  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","PingFang SC","Hiragino Sans GB","Helvetica Neue",system-ui,sans-serif;\n'
@@ -934,6 +952,22 @@ body{
   border:0;
   opacity:0;
 }
+.skip-link{
+  position:fixed;
+  top:10px;
+  left:10px;
+  z-index:99;
+  padding:7px 12px;
+  border-radius:999px;
+  font-size:12px;
+  font-weight:600;
+  color:var(--ink);
+  background:var(--panel-solid);
+  border:1.5px solid var(--accent);
+  text-decoration:none;
+  transform:translateY(-160%);
+}
+.skip-link:focus-visible{transform:translateY(0);outline:2px solid var(--accent);outline-offset:2px}
 .wrap{
   max-width:1060px;
   margin:0 auto;
@@ -1325,9 +1359,36 @@ a{color:var(--accent)}
   th,td{padding:8px 10px}
 }
 @media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto!important}
   *{transition:none!important;animation:none!important}
+  .theme-pill:hover,.theme-pill:active{transform:none}
 }
-@page{margin:14mm}
+@media (prefers-reduced-transparency: reduce){
+  .page-bg{background:var(--bg)}
+  .kpi,.card,.theme-pill,.insight,.legend-more summary,.table-more summary{
+    background-color:var(--panel-solid);background-image:none;
+    border-color:var(--edge-strong);-webkit-backdrop-filter:none;backdrop-filter:none;
+  }
+  .delta{background-image:none}
+}
+"""
+    + "@media (prefers-contrast: more){\n"
+    + f"  :root{{{_HC_LIGHT}}}\n"
+    + f"  {_TOGGLE_SEL}{{{_HC_DARK}}}\n"
+    + "  @media (prefers-color-scheme: dark){\n"
+    + f"    :root{{{_HC_DARK}}}\n"
+    + f"    {_TOGGLE_SEL}{{{_HC_LIGHT}}}\n"
+    + "  }\n"
+    + "  .kpi,.card,.insight,.theme-pill{border-width:1.5px;border-color:var(--edge-strong)}\n"
+    + "  .delta{border-width:1.5px}\n"
+    + "  .peak-pill{border-color:var(--accent)}\n"
+    + "  .bar.bar-peak{stroke:var(--ink);stroke-width:1.5}\n"
+    + "  .tick,.xlabel{fill:var(--ink)}\n"
+    + "  .theme-toggle-input:focus-visible ~ .wrap .theme-pill,"
+      ".legend-more summary:focus-visible,.table-more summary:focus-visible,"
+      ".skip-link:focus-visible{outline:3px solid var(--accent);outline-offset:2px}\n"
+    + "}\n"
+    + """@page{margin:14mm}
 @media print{
   :root,
   :root:has(#tokens-theme-toggle:checked),
@@ -1365,6 +1426,7 @@ a{color:var(--accent)}
     color-scheme:light;
   }
   .theme-toggle-input,.theme-pill,.page-bg{display:none!important}
+  .skip-link{display:none!important}
   body,.wrap,.card,.kpi,.insight,.bar,.slice,.pie-hole,.share-fill,.cache-fill{transition:none!important}
   body{
     background:#fff!important;
@@ -1376,7 +1438,9 @@ a{color:var(--accent)}
     print-color-adjust:exact;
   }
   .wrap{max-width:none;gap:12px;color:#111827!important}
-  .hero{padding:0 0 2px}
+  .hero{padding:0 0 2px;break-inside:avoid;page-break-inside:avoid}
+  h1,h2{break-after:avoid;page-break-after:avoid}
+  svg{max-width:100%}
   .kpis{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .kpis.kpis-4{grid-template-columns:repeat(4,minmax(0,1fr))}
   .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
@@ -1564,7 +1628,7 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 
     cols = report_term._top_model_columns(clean_rows)
     col_name = {m: config.pretty_model(m) for m in cols}
-    model_th = "".join(f'<th class="num">{_esc(col_name[m])}</th>' for m in cols)
+    model_th = "".join(f'<th scope="col" class="num">{_esc(col_name[m])}</th>' for m in cols)
 
     table_rows = []
     for p, s2 in clean_rows:
@@ -1582,8 +1646,8 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
     pt = t["period_title"].get(mode, "")
     period_col = (pt + t["period_col"] if t is TEXT["zh"] else t["period_col"])
     thead_html = (
-        f'<thead><tr><th>{_esc(period_col)}</th><th class="num">{_esc(t["total"])}</th>'
-        f'{model_th}<th class="num">{_esc(t["calls"])}</th></tr></thead>'
+        f'<thead><tr><th scope="col">{_esc(period_col)}</th><th scope="col" class="num">{_esc(t["total"])}</th>'
+        f'{model_th}<th scope="col" class="num">{_esc(t["calls"])}</th></tr></thead>'
     )
     details_body_html, details_folded = _details_table_html(
         table_rows, thead_html, t["no_data"], 3 + len(cols), more_label=t["table_more"],
@@ -1630,6 +1694,7 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 <input type="checkbox" id="tokens-theme-toggle" class="theme-toggle-input" aria-label="{theme_aria}">
 <div class="page-bg" aria-hidden="true"></div>
 <main class="wrap">
+<a class="skip-link" href="#content">{_esc(t['skip_to_content'])}</a>
 <header class="hero">
 <div class="hero-copy">
 <h1>{_esc(title)}</h1>
@@ -1638,7 +1703,7 @@ def write_report(mode, rows, focus_date, focus_label, all_sources, lang="zh", di
 {theme_pill}
 </header>
 
-<section class="kpis{kpis_cls}">
+<section class="kpis{kpis_cls}" id="content">
  <div class="kpi"><div class="l">{_esc(t['kpi_total'].format(focus=str(focus_label)))}</div><div class="v">{_fmt(focus['total'])}</div>{delta_html}</div>
  <div class="kpi"><div class="l">{_esc(t['kpi_calls'])}</div><div class="v">{_fmt(focus['calls'])}</div></div>
  <div class="kpi"><div class="l">{_esc(t['kpi_models'])}</div><div class="v">{_fmt(len(focus['by_model']))}</div></div>{cache_kpi_html}
