@@ -2336,6 +2336,856 @@ def render_quota_fleet_markdown(fleet_report, *, lang="en") -> str:
     return "\n".join(lines)
 
 
+ROUTING_ADVICE_SCHEMA = "tokens.quota_routing_advice.v1"
+ROUTING_RECOMMENDED_BELOW_PCT = 75.0
+ROUTING_AVOID_AT_PCT = 95.0
+ROUTING_OFFICIAL_BONUS_PCT = 10.0
+
+_ROUTING_WIN_DIR = rf"{_FLEET_PATH_SEG}+(?:[ ]{_FLEET_PATH_SEG}+){{0,4}}"
+_ROUTING_PATH_TAIL = rf"{_FLEET_PATH_SEG}+(?:(?:[ ]{_FLEET_PATH_SEG}+){{0,3}}[ ]{_FLEET_PATH_SEG}+\.[A-Za-z0-9]{{1,8}})?"
+_ROUTING_PATH_RE = re.compile(
+    r"(?i)(?:"
+    rf"\bfile:(?://|/)[^\s\\/|]*(?:(?:\\|/)(?:{_FLEET_PATH_DIR}(?:\\|/))*(?:{_ROUTING_PATH_TAIL})?)?"
+    rf"|\\\\{_FLEET_PATH_SEG}+\\(?:{_ROUTING_WIN_DIR}\\)*(?:{_ROUTING_PATH_TAIL})?"
+    rf"|(?<![A-Za-z0-9:])//{_FLEET_PATH_SEG}+/(?:{_FLEET_PATH_DIR}/)*(?:{_ROUTING_PATH_TAIL})?"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![\w/])~[A-Za-z0-9._-]*\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![\w/])~[A-Za-z0-9._-]*/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL}"
+    rf"|(?<![A-Za-z0-9:])/{{1,2}}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/(?:{_FLEET_PATH_DIR}/)*{_ROUTING_PATH_TAIL})?"
+    rf"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\(?:{_ROUTING_WIN_DIR}\\)*{_ROUTING_PATH_TAIL})?"
+    rf"|(?<![\w/:])/(?:[A-Za-z._-][^/\s|]*/)+{_ROUTING_PATH_TAIL}"
+    r")"
+)
+
+_ROUTING_THROTTLED_STATUSES = frozenset({
+    "limited",
+    "throttled",
+    "exhausted",
+    "blocked",
+    "hit",
+    "rate_limited",
+    "rate-limited",
+})
+_ROUTING_EXPIRED_STATUSES = frozenset({"expired", "stale"})
+_ROUTING_VALID_STATUSES = frozenset({"ready", "caution", "throttled", "no_signal"})
+
+_ROUTING_STATUS_LABELS = {
+    "en": {
+        "ready": "ready",
+        "caution": "caution",
+        "throttled": "throttled",
+        "no_signal": "no signal",
+    },
+    "zh": {
+        "ready": "可用",
+        "caution": "偏紧",
+        "throttled": "全线限流",
+        "no_signal": "无可用信号",
+    },
+}
+
+_ROUTING_TIER_LABELS = {
+    "en": {
+        "recommended": "recommended",
+        "caution": "caution",
+        "avoid": "avoid",
+    },
+    "zh": {
+        "recommended": "推荐",
+        "caution": "谨慎",
+        "avoid": "避免",
+    },
+}
+
+_ROUTING_SOURCE_LABELS = {
+    "en": {
+        "official": "official",
+        "estimate": "estimate",
+        "limit_event": "limit event",
+        "unsupported": "unsupported",
+    },
+    "zh": {
+        "official": "官方",
+        "estimate": "估算",
+        "limit_event": "限流事件",
+        "unsupported": "无信号",
+    },
+}
+
+
+def _routing_number(value):
+    """Return a finite non-negative float (normalizing -0.0), or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _routing_round(value, ndigits=1):
+    num = _routing_number(value)
+    if num is None:
+        return None
+    rounded = round(num, ndigits)
+    if not math.isfinite(rounded):
+        return None
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def _routing_clean_text(value):
+    """Strip ANSI, C1, bidi/Cf, and control chars; collapse whitespace."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, float) and not math.isfinite(value):
+        return ""
+    if not isinstance(value, str):
+        try:
+            text = str(value)
+        except Exception:
+            return ""
+    else:
+        text = value
+    text = _FLEET_ANSI_RE.sub("", text)
+    text = _FLEET_BIDI_CTRL_RE.sub("", text)
+    if not text.isascii():
+        import unicodedata
+        text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = _FLEET_CTRL_RE.sub(" ", text)
+    return _FLEET_WS_RE.sub(" ", text).strip()
+
+
+def _routing_md_cell(value, *, fallback="-"):
+    """Sanitize untrusted text for a single routing-advice Markdown cell."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    if isinstance(value, float) and not math.isfinite(value):
+        return fallback
+    if not isinstance(value, str):
+        try:
+            text = str(value)
+        except Exception:
+            return fallback
+    else:
+        text = value
+    text = _FLEET_ANSI_RE.sub("", text)
+    text = _FLEET_BIDI_CTRL_RE.sub("", text)
+    if not text.isascii():
+        import unicodedata
+        text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = _FLEET_CTRL_RE.sub(" ", text)
+    text = _ROUTING_PATH_RE.sub("", text)
+    text = text.replace("`", "")
+    text = _FLEET_WS_RE.sub(" ", text).strip()
+    if not text:
+        return fallback
+    # Escape backslashes before pipes so `\|` cannot unescape the cell delimiter.
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _routing_source_type(raw):
+    if not isinstance(raw, str):
+        return "unsupported"
+    norm = _routing_clean_text(raw).lower()
+    if norm == "official":
+        return "official"
+    if norm in ("estimate", "estimated"):
+        return "estimate"
+    if norm in ("event", "limit_event", "limit event", "limit-event", "rate_limit", "429"):
+        return "limit_event"
+    return "unsupported"
+
+
+def _routing_status_norm(raw):
+    if not isinstance(raw, str):
+        return ""
+    return _routing_clean_text(raw).lower()
+
+
+def _routing_reset_seconds(obj, now_ts):
+    if not isinstance(obj, dict):
+        return None
+    for sec_key in ("reset_seconds", "remaining_seconds", "resets_in_seconds"):
+        secs = _routing_number(obj.get(sec_key))
+        if secs is not None:
+            return secs
+    mins = _routing_number(obj.get("remaining_minutes"))
+    if mins is not None:
+        return _routing_number(mins * 60.0)
+    if now_ts is not None:
+        reset_ts = _to_epoch(obj.get("resets_at"))
+        if reset_ts is not None:
+            diff = reset_ts - now_ts
+            if math.isfinite(diff) and diff >= 0.0:
+                return 0.0 if diff == 0.0 else diff
+    return None
+
+
+def _routing_extract_exclude(exclude):
+    excluded_keys = set()
+    excluded_list = []
+    if exclude is None or isinstance(exclude, (str, bytes)):
+        return excluded_keys, excluded_list
+    try:
+        iterator = iter(exclude)
+    except TypeError:
+        return excluded_keys, excluded_list
+    for item in iterator:
+        if not isinstance(item, str):
+            continue
+        cleaned = _routing_clean_text(item)
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in excluded_keys:
+            excluded_keys.add(key)
+            excluded_list.append(cleaned)
+    excluded_list.sort(key=lambda s: (s.lower(), s))
+    return excluded_keys, excluded_list
+
+
+def _routing_is_excluded(excluded_keys, *candidates):
+    if not excluded_keys:
+        return False
+    for cand in candidates:
+        if isinstance(cand, str):
+            cleaned = _routing_clean_text(cand)
+            if cleaned and cleaned.lower() in excluded_keys:
+                return True
+    return False
+
+
+def _routing_from_entries(entries, now_ts):
+    """Aggregate per-tool routing candidates from report ``entries``."""
+    grouped = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_source = _fleet_str(entry.get("source"))
+        if not raw_source:
+            continue
+        tool = _routing_clean_text(raw_source)
+        if not tool:
+            continue
+        key = tool.lower()
+        raw_label = _fleet_str(entry.get("label"))
+        label_clean = _routing_clean_text(raw_label) if raw_label else ""
+        rec = grouped.get(key)
+        if rec is None:
+            rec = {
+                "tool": tool,
+                "aliases": {tool, label_clean} - {""},
+                "peak_used_pct": None,
+                "peak_source_type": None,
+                "reset_seconds": None,
+                "throttled": False,
+                "has_active_event": False,
+                "has_official": False,
+                "has_estimate": False,
+            }
+            grouped[key] = rec
+        elif label_clean:
+            rec["aliases"].add(label_clean)
+
+        sig = _routing_source_type(entry.get("signal"))
+        status_norm = _routing_status_norm(entry.get("status"))
+        if status_norm in _ROUTING_EXPIRED_STATUSES or status_norm == "unavailable":
+            continue
+        if sig == "unsupported" and status_norm not in _ROUTING_THROTTLED_STATUSES:
+            # No usable signal on this entry (e.g. signal == "none").
+            if entry.get("used_percent") is None and entry.get("has_hit") is not True:
+                continue
+
+        explicit_secs = None
+        for sec_key in ("reset_seconds", "remaining_seconds", "resets_in_seconds"):
+            val = _routing_number(entry.get(sec_key))
+            if val is not None:
+                explicit_secs = val
+                break
+        if explicit_secs is None and now_ts is not None:
+            reset_ts = _to_epoch(entry.get("resets_at"))
+            if reset_ts is not None and reset_ts <= now_ts:
+                continue
+
+        used = _routing_number(entry.get("used_percent"))
+        is_hit = (
+            entry.get("throttled") is True
+            or entry.get("has_hit") is True
+            or status_norm in _ROUTING_THROTTLED_STATUSES
+        )
+        if sig == "official" and (used is not None or is_hit):
+            rec["has_official"] = True
+        elif sig == "estimate" and (used is not None or is_hit):
+            rec["has_estimate"] = True
+        elif sig == "limit_event":
+            rec["has_active_event"] = True
+
+        if is_hit:
+            rec["throttled"] = True
+        if used is not None:
+            if rec["peak_used_pct"] is None or used > rec["peak_used_pct"]:
+                rec["peak_used_pct"] = used
+                rec["peak_source_type"] = sig
+            elif used == rec["peak_used_pct"]:
+                # On equal peak, avoid over-claiming official over estimate.
+                if sig == "estimate" or rec["peak_source_type"] is None:
+                    rec["peak_source_type"] = sig
+
+        secs = _routing_reset_seconds(entry, now_ts)
+        if secs is not None:
+            if rec["reset_seconds"] is None or secs < rec["reset_seconds"]:
+                rec["reset_seconds"] = secs
+
+    items = []
+    for rec in grouped.values():
+        if rec["peak_used_pct"] is not None:
+            source_type = rec["peak_source_type"] or "unsupported"
+            if source_type == "official" and rec["has_estimate"]:
+                source_type = "estimate"
+        elif rec["has_active_event"]:
+            source_type = "limit_event"
+        elif rec["has_estimate"]:
+            source_type = "estimate"
+        elif rec["has_official"]:
+            source_type = "official"
+        else:
+            source_type = "unsupported"
+        items.append({
+            "tool": rec["tool"],
+            "aliases": rec["aliases"],
+            "source_type": source_type,
+            "peak_used_pct": rec["peak_used_pct"],
+            "reset_seconds": rec["reset_seconds"],
+            "throttled": rec["throttled"],
+        })
+    return items
+
+
+def _routing_from_tools(tools, now_ts):
+    items = []
+    for raw in tools:
+        if not isinstance(raw, dict):
+            continue
+        tool_raw = (
+            _fleet_str(raw.get("tool"))
+            or _fleet_str(raw.get("source"))
+            or _fleet_str(raw.get("name"))
+            or _fleet_str(raw.get("label"))
+        )
+        if not tool_raw:
+            continue
+        tool = _routing_clean_text(tool_raw)
+        if not tool:
+            continue
+        aliases = {tool}
+        for alias_key in ("tool", "source", "name", "label"):
+            val = _fleet_str(raw.get(alias_key))
+            if val:
+                cleaned_alias = _routing_clean_text(val)
+                if cleaned_alias:
+                    aliases.add(cleaned_alias)
+
+        status_norm = _routing_status_norm(
+            _fleet_str(raw.get("status")) or _fleet_str(raw.get("status_level"))
+        )
+        raw_sig = (
+            _fleet_str(raw.get("source_type"))
+            or _fleet_str(raw.get("signal"))
+            or _fleet_str(raw.get("kind"))
+        )
+        if status_norm in _ROUTING_EXPIRED_STATUSES or status_norm in ("unavailable", "unsupported"):
+            items.append({
+                "tool": tool,
+                "aliases": aliases,
+                "source_type": "unsupported",
+                "peak_used_pct": None,
+                "reset_seconds": None,
+                "throttled": False,
+            })
+            continue
+
+        source_type = _routing_source_type(raw_sig)
+        peak = None
+        for peak_key in ("peak_used_pct", "peak_used", "used_percent"):
+            val = _routing_number(raw.get(peak_key))
+            if val is not None:
+                peak = val
+                break
+
+        secs = _routing_reset_seconds(raw, now_ts)
+        if secs is None and isinstance(raw.get("next_reset"), dict):
+            secs = _routing_reset_seconds(raw["next_reset"], now_ts)
+        elif secs is None:
+            secs = _routing_number(raw.get("next_reset"))
+
+        throttled = (
+            raw.get("throttled") is True
+            or raw.get("has_hit") is True
+            or status_norm in _ROUTING_THROTTLED_STATUSES
+        )
+        items.append({
+            "tool": tool,
+            "aliases": aliases,
+            "source_type": source_type,
+            "peak_used_pct": peak,
+            "reset_seconds": secs,
+            "throttled": throttled,
+        })
+    return items
+
+
+def _routing_from_summary(summary, now_ts):
+    merged = {}
+    active_count = _fleet_count(summary.get("active_tools"))
+    healthy_count = _fleet_count(summary.get("healthy_tools"))
+    tight_count = _fleet_count(summary.get("tight_tools"))
+    exhausted_count = _fleet_count(summary.get("exhausted_tools"))
+    all_exhausted = (
+        exhausted_count > 0
+        and healthy_count == 0
+        and tight_count == 0
+        and (active_count == 0 or active_count == exhausted_count)
+    )
+
+    best = summary.get("best_available")
+    if isinstance(best, dict):
+        src = _fleet_str(best.get("source")) or _fleet_str(best.get("tool")) or _fleet_str(best.get("label"))
+        tool = _routing_clean_text(src) if src else ""
+        if tool:
+            aliases = {tool}
+            lbl = _fleet_str(best.get("label"))
+            if lbl:
+                lbl_clean = _routing_clean_text(lbl)
+                if lbl_clean:
+                    aliases.add(lbl_clean)
+            raw_sig = _fleet_str(best.get("source_type")) or _fleet_str(best.get("signal"))
+            status_norm = _routing_status_norm(
+                _fleet_str(best.get("status_level")) or _fleet_str(best.get("status"))
+            )
+            peak = None
+            for peak_key in ("peak_used_pct", "peak_used", "used_percent"):
+                val = _routing_number(best.get(peak_key))
+                if val is not None:
+                    peak = val
+                    break
+            merged[tool.lower()] = {
+                "tool": tool,
+                "aliases": aliases,
+                "source_type": _routing_source_type(raw_sig),
+                "peak_used_pct": peak,
+                "reset_seconds": _routing_reset_seconds(best, now_ts),
+                "throttled": (
+                    best.get("throttled") is True
+                    or best.get("has_hit") is True
+                    or status_norm in _ROUTING_THROTTLED_STATUSES
+                ),
+            }
+
+    nxt = summary.get("next_reset")
+    if isinstance(nxt, dict):
+        src = _fleet_str(nxt.get("source")) or _fleet_str(nxt.get("tool")) or _fleet_str(nxt.get("label"))
+        tool = _routing_clean_text(src) if src else ""
+        if tool:
+            key = tool.lower()
+            secs = _routing_reset_seconds(nxt, now_ts)
+            lbl = _fleet_str(nxt.get("label"))
+            lbl_clean = _routing_clean_text(lbl) if lbl else ""
+            raw_sig = _fleet_str(nxt.get("source_type")) or _fleet_str(nxt.get("signal"))
+            status_norm = _routing_status_norm(
+                _fleet_str(nxt.get("status_level")) or _fleet_str(nxt.get("status"))
+            )
+            nxt_throttled = (
+                nxt.get("throttled") is True
+                or nxt.get("has_hit") is True
+                or status_norm in _ROUTING_THROTTLED_STATUSES
+                or all_exhausted
+            )
+            existing = merged.get(key)
+            if existing is not None:
+                if lbl_clean:
+                    existing["aliases"].add(lbl_clean)
+                if secs is not None and (
+                    existing["reset_seconds"] is None or secs < existing["reset_seconds"]
+                ):
+                    existing["reset_seconds"] = secs
+                if nxt_throttled:
+                    existing["throttled"] = True
+            else:
+                peak = None
+                for peak_key in ("peak_used_pct", "peak_used", "used_percent"):
+                    val = _routing_number(nxt.get(peak_key))
+                    if val is not None:
+                        peak = val
+                        break
+                aliases = {tool}
+                if lbl_clean:
+                    aliases.add(lbl_clean)
+                merged[key] = {
+                    "tool": tool,
+                    "aliases": aliases,
+                    "source_type": _routing_source_type(raw_sig),
+                    "peak_used_pct": peak,
+                    "reset_seconds": secs,
+                    "throttled": nxt_throttled,
+                }
+    return list(merged.values())
+
+
+def recommend_next_tool(report_or_fleet, *, prefer_official=True, exclude=None):
+    """Recommend which AI coding tool to route the next task to.
+
+    Accepts the dict returned by :func:`summarize_quota_fleet`, a full report
+    from :func:`summarize_sources` / :func:`collect`, or an explicit
+    ``{"tools": [...]}`` dict. Pure, offline, deterministic, and never mutates
+    its inputs. Degrades safely to ``status="no_signal"`` on malformed input.
+    """
+    prefer = bool(prefer_official)
+    excluded_keys, excluded_list = _routing_extract_exclude(exclude)
+
+    empty = {
+        "schema": ROUTING_ADVICE_SCHEMA,
+        "status": "no_signal",
+        "best_tool": None,
+        "best_headroom_pct": None,
+        "next_reset_tool": None,
+        "next_reset_seconds": None,
+        "prefer_official": prefer,
+        "recommended": [],
+        "caution": [],
+        "avoid": [],
+        "unknown": [],
+        "excluded": excluded_list,
+    }
+    if not isinstance(report_or_fleet, dict):
+        return empty
+
+    now_ts = None
+    for now_key in ("now", "generated_at"):
+        if now_key in report_or_fleet:
+            candidate = _to_epoch(report_or_fleet.get(now_key))
+            if candidate is not None:
+                now_ts = candidate
+                break
+
+    raw_tools = report_or_fleet.get("tools")
+    raw_entries = report_or_fleet.get("entries")
+    raw_sources = report_or_fleet.get("sources")
+    if isinstance(raw_tools, (list, tuple)):
+        candidates = _routing_from_tools(raw_tools, now_ts)
+    elif isinstance(raw_entries, (list, tuple)):
+        candidates = _routing_from_entries(raw_entries, now_ts)
+    elif isinstance(raw_sources, (list, tuple)) and any(isinstance(s, dict) for s in raw_sources):
+        candidates = _routing_from_tools(raw_sources, now_ts)
+    else:
+        summary = (
+            report_or_fleet["fleet_summary"]
+            if isinstance(report_or_fleet.get("fleet_summary"), dict)
+            else report_or_fleet
+        )
+        candidates = _routing_from_summary(summary, now_ts)
+
+    seen_tools = set()
+    for item in candidates:
+        seen_tools.add(item["tool"].lower())
+        for alias in item.get("aliases") or ():
+            seen_tools.add(alias.lower())
+
+    for extra_key in ("unsupported", "unavailable", "no_signal"):
+        extras = report_or_fleet.get(extra_key)
+        if not isinstance(extras, (list, tuple)):
+            continue
+        for extra in extras:
+            if isinstance(extra, str):
+                tool = _routing_clean_text(extra)
+                aliases = {tool} if tool else set()
+            elif isinstance(extra, dict):
+                src = (
+                    _fleet_str(extra.get("tool"))
+                    or _fleet_str(extra.get("source"))
+                    or _fleet_str(extra.get("name"))
+                    or _fleet_str(extra.get("label"))
+                )
+                tool = _routing_clean_text(src) if src else ""
+                aliases = {tool} if tool else set()
+            else:
+                continue
+            if not tool or tool.lower() in seen_tools:
+                continue
+            seen_tools.add(tool.lower())
+            candidates.append({
+                "tool": tool,
+                "aliases": aliases,
+                "source_type": "unsupported",
+                "peak_used_pct": None,
+                "reset_seconds": None,
+                "throttled": False,
+            })
+
+    recommended = []
+    caution = []
+    avoid = []
+    unknown = []
+
+    for item in candidates:
+        aliases = item.get("aliases") or {item["tool"]}
+        if _routing_is_excluded(excluded_keys, item["tool"], *aliases):
+            continue
+        peak = _routing_number(item.get("peak_used_pct"))
+        secs = _routing_number(item.get("reset_seconds"))
+        source_type = _routing_source_type(item.get("source_type"))
+        throttled = item.get("throttled") is True
+        public = {
+            "tool": item["tool"],
+            "source_type": source_type,
+            "peak_used_pct": peak,
+            "reset_seconds": secs,
+            "throttled": throttled,
+        }
+        if throttled or source_type == "limit_event" or (peak is not None and peak >= ROUTING_AVOID_AT_PCT):
+            avoid.append(public)
+        elif peak is not None and peak >= ROUTING_RECOMMENDED_BELOW_PCT:
+            caution.append(public)
+        elif peak is not None:
+            recommended.append(public)
+        else:
+            unknown.append(public)
+
+    def _usage_sort_key(row):
+        peak = row["peak_used_pct"]
+        is_official = row["source_type"] == "official"
+        bonus = ROUTING_OFFICIAL_BONUS_PCT if (prefer and is_official) else 0.0
+        score = peak - bonus
+        return (
+            score,
+            0 if is_official else 1,
+            peak,
+            row["tool"].lower(),
+            row["tool"],
+        )
+
+    def _avoid_sort_key(row):
+        secs = row["reset_seconds"]
+        peak = row["peak_used_pct"]
+        return (
+            0 if secs is not None else 1,
+            secs if secs is not None else 0.0,
+            0 if peak is not None else 1,
+            peak if peak is not None else 0.0,
+            row["tool"].lower(),
+            row["tool"],
+        )
+
+    recommended.sort(key=_usage_sort_key)
+    caution.sort(key=_usage_sort_key)
+    avoid.sort(key=_avoid_sort_key)
+    unknown.sort(key=lambda row: (row["tool"].lower(), row["tool"]))
+
+    if recommended:
+        status = "ready"
+        best_tool = recommended[0]["tool"]
+        best_headroom_pct = _routing_round(max(0.0, 100.0 - recommended[0]["peak_used_pct"]), 1)
+        next_reset_tool = None
+        next_reset_seconds = None
+    elif caution:
+        status = "caution"
+        best_tool = caution[0]["tool"]
+        best_headroom_pct = _routing_round(max(0.0, 100.0 - caution[0]["peak_used_pct"]), 1)
+        next_reset_tool = None
+        next_reset_seconds = None
+    elif avoid:
+        status = "throttled"
+        best_tool = None
+        best_headroom_pct = None
+        if avoid[0]["reset_seconds"] is not None:
+            next_reset_tool = avoid[0]["tool"]
+            next_reset_seconds = avoid[0]["reset_seconds"]
+        else:
+            next_reset_tool = None
+            next_reset_seconds = None
+    else:
+        status = "no_signal"
+        best_tool = None
+        best_headroom_pct = None
+        next_reset_tool = None
+        next_reset_seconds = None
+
+    return {
+        "schema": ROUTING_ADVICE_SCHEMA,
+        "status": status,
+        "best_tool": best_tool,
+        "best_headroom_pct": best_headroom_pct,
+        "next_reset_tool": next_reset_tool,
+        "next_reset_seconds": next_reset_seconds,
+        "prefer_official": prefer,
+        "recommended": recommended,
+        "caution": caution,
+        "avoid": avoid,
+        "unknown": unknown,
+        "excluded": excluded_list,
+    }
+
+
+def _routing_fmt_pct(value, fallback="-"):
+    num = _routing_number(value)
+    if num is None:
+        return fallback
+    rounded = round(num, 1)
+    if rounded == 0.0:
+        rounded = 0.0
+    return f"{_fmt_number(rounded)}%"
+
+
+def _routing_fmt_reset(seconds, *, lang="en", is_zh=False):
+    num = _routing_number(seconds)
+    if num is None:
+        return "-"
+    rendered = format_reset_countdown(num, lang=lang)
+    if not is_zh and rendered == "\u2014":
+        return "-"
+    return rendered
+
+
+def render_routing_advice_markdown(advice, *, lang="en") -> str:
+    """Render a compact bilingual Markdown card for quota routing advice.
+
+    Accepts the dict returned by :func:`recommend_next_tool`, or directly
+    accepts inputs supported by :func:`recommend_next_tool`. Sanitizes ANSI,
+    8-bit C1, bidi/``Cf``/control characters, local paths, backticks, and
+    Markdown table delimiters. English output is strictly cp1252-safe and uses
+    plain ASCII ``-`` placeholders.
+    """
+    is_zh = _fleet_is_zh(lang)
+    loc = "zh" if is_zh else "en"
+    title = "### 额度派活建议" if is_zh else "### Quota Routing Advice"
+    empty_note = (
+        "暂无可用于排序的额度信号。"
+        if is_zh
+        else "No comparable quota signals available."
+    )
+
+    if isinstance(advice, dict) and advice.get("schema") == ROUTING_ADVICE_SCHEMA:
+        data = advice
+    elif isinstance(advice, dict):
+        data = recommend_next_tool(advice)
+    else:
+        data = recommend_next_tool(None)
+
+    raw_status = _routing_status_norm(_fleet_str(data.get("status")))
+    status = raw_status if raw_status in _ROUTING_VALID_STATUSES else "no_signal"
+    status_label = _ROUTING_STATUS_LABELS[loc][status]
+
+    best_tool = _routing_md_cell(data.get("best_tool"), fallback="-")
+    headroom_num = _routing_number(data.get("best_headroom_pct"))
+    headroom_text = _routing_fmt_pct(headroom_num) if headroom_num is not None else None
+
+    if status in ("ready", "caution") and best_tool != "-":
+        if is_zh:
+            rec_part = (
+                f"{best_tool}（剩余 {headroom_text}）"
+                if headroom_text is not None
+                else best_tool
+            )
+            summary_line = f"**状态：** {status_label} | **推荐工具：** {rec_part}"
+        else:
+            rec_part = (
+                f"{best_tool} ({headroom_text} headroom)"
+                if headroom_text is not None
+                else best_tool
+            )
+            summary_line = f"**Status:** {status_label} | **Recommended:** {rec_part}"
+    elif status == "throttled":
+        next_tool = _routing_md_cell(data.get("next_reset_tool"), fallback="-")
+        next_secs = _routing_number(data.get("next_reset_seconds"))
+        if next_tool != "-" and next_secs is not None:
+            countdown = _routing_fmt_reset(next_secs, lang=lang, is_zh=is_zh)
+            if is_zh:
+                reset_text = (
+                    f"{next_tool} {countdown}"
+                    if countdown == "已到期"
+                    else f"{next_tool} 约 {countdown}后"
+                )
+            else:
+                reset_text = (
+                    f"{next_tool} {countdown}"
+                    if countdown == "now"
+                    else f"{next_tool} in {countdown}"
+                )
+        else:
+            reset_text = "-"
+        if is_zh:
+            summary_line = f"**状态：** {status_label} | **推荐工具：** - | **最快重置：** {reset_text}"
+        else:
+            summary_line = f"**Status:** {status_label} | **Recommended:** - | **Next reset:** {reset_text}"
+    else:
+        if is_zh:
+            summary_line = f"**状态：** {status_label} | **推荐工具：** -"
+        else:
+            summary_line = f"**Status:** {status_label} | **Recommended:** -"
+
+    lines = [title, "", summary_line]
+
+    table_rows = []
+    tier_labels = _ROUTING_TIER_LABELS[loc]
+    source_labels = _ROUTING_SOURCE_LABELS[loc]
+    for tier_key in ("recommended", "caution", "avoid"):
+        bucket = data.get(tier_key)
+        if not isinstance(bucket, (list, tuple)):
+            continue
+        for row in bucket:
+            if not isinstance(row, dict):
+                continue
+            tool_cell = _routing_md_cell(row.get("tool"), fallback="-")
+            src_key = _routing_source_type(row.get("source_type"))
+            src_cell = source_labels[src_key]
+            used_cell = _routing_fmt_pct(row.get("peak_used_pct"), fallback="-")
+            reset_cell = _routing_fmt_reset(row.get("reset_seconds"), lang=lang, is_zh=is_zh)
+            table_rows.append((tier_labels[tier_key], tool_cell, src_cell, used_cell, reset_cell))
+
+    if table_rows:
+        header = (
+            "| 建议等级 | 工具 | 数据来源 | 峰值占用 | 下次重置 |"
+            if is_zh
+            else "| Tier | Tool | Source Type | Peak Used | Next Reset |"
+        )
+        separator = "| --- | --- | --- | --- | --- |"
+        lines.extend(["", header, separator])
+        for tier_cell, tool_cell, src_cell, used_cell, reset_cell in table_rows:
+            lines.append(f"| {tier_cell} | {tool_cell} | {src_cell} | {used_cell} | {reset_cell} |")
+    else:
+        lines.extend(["", empty_note])
+
+    raw_unknown = data.get("unknown")
+    if isinstance(raw_unknown, (list, tuple)):
+        seen_unknown = set()
+        unknown_labels = []
+        for item in raw_unknown:
+            if isinstance(item, dict):
+                raw_name = item.get("tool")
+            elif isinstance(item, str):
+                raw_name = item
+            else:
+                continue
+            label = _routing_md_cell(raw_name, fallback="")
+            if not label:
+                continue
+            dedupe = label.lower()
+            if dedupe in seen_unknown:
+                continue
+            seen_unknown.add(dedupe)
+            unknown_labels.append(label)
+        if unknown_labels:
+            if is_zh:
+                lines.extend(["", f"> 无可用额度信号：{'、'.join(unknown_labels)}"])
+            else:
+                lines.extend(["", f"> No usable quota signal: {', '.join(unknown_labels)}"])
+
+    return "\n".join(lines)
+
+
 def _entry(source, *, group=None, window=None, window_minutes=None,
            used_percent=None, resets_at=None, signal="none",
            status="unavailable", observed_at=None, reason=None, pace=None,
