@@ -4400,6 +4400,15 @@ class OfficialBatchBudgetTests(unittest.TestCase):
             "notes.md",
             quota_official._md_cell("see /Users/alice/a.txt and notes.md", fallback="-"),
         )
+        for raw, expected in (
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err and zhipu/glm-5.4"),
+            ("err /opt/Node.js Projects/app.js and 2026/12/29", "err and 2026/12/29"),
+            ("err /opt/Node.js Projects/app.js and/or zhipu/glm-5.4", "err and/or zhipu/glm-5.4"),
+            ("see /Users/alice/docs and openai/gpt-5 or zhipu/glm-5.4", "see and openai/gpt-5 or zhipu/glm-5.4"),
+            ("see /Users/alice/docs and and/or fallback", "see and and/or fallback"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, quota_official._md_cell(raw, fallback="-"))
 
 
 

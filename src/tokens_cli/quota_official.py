@@ -64,6 +64,14 @@ _MD_PATH_CONNECTORS = frozenset({
 _MD_PATH_PREFIX_STOP = re.compile(
     r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
 )
+_MD_PRESERVED_SLASH_RE = re.compile(
+    r"(?i)^(?:"
+    r"\d{4}/\d{2}/\d{2}"
+    r"|and/or"
+    r"|(?:openai|anthropic|google|zhipu|deepseek|meta|meta-llama|mistral|cohere|"
+    r"qwen|moonshot|minimax|xai|bedrock|azure|vertex|openrouter|groq|together|perplexity|vendor)/[A-Za-z0-9._-]+"
+    r")\Z"
+)
 _MD_TERMINAL_FILE_EXTS = frozenset({
     "txt", "log", "json", "jsonl", "csv", "xml", "html", "css", "md",
     "yml", "yaml", "toml", "pdf", "xlsx", "docx", "pem", "key", "env",
@@ -607,6 +615,8 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
             break
         if _MD_PATH_PREFIX_STOP.match(tok):
             break
+        if _MD_PRESERVED_SLASH_RE.match(tok.rstrip(".,:")):
+            break
         has_ext, is_terminal, is_js_like, is_dotted = _md_tok_ext_flags(tok)
         if prev_was_terminal_ext:
             if prev_was_js_like and (
@@ -639,7 +649,13 @@ def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
                         break
                     look += 1
                 ltok = text[lt_start:look]
-                if not ltok or _MD_PATH_PREFIX_STOP.match(ltok) or ltok.endswith("."):
+                ltok_s = ltok.rstrip(".,:")
+                if (
+                    not ltok
+                    or _MD_PATH_PREFIX_STOP.match(ltok)
+                    or _MD_PRESERVED_SLASH_RE.match(ltok_s)
+                    or ltok.endswith(".")
+                ):
                     break
                 if "/" in ltok or "\\" in ltok:
                     has_path_ahead = True
