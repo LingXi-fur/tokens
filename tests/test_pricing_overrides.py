@@ -3184,6 +3184,25 @@ class PricingOverridesDiffAndMergeTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout)["forbidden"], [])
 
+    def test_r168_tail_paths_dates_vendors_and_eof_escapes(self) -> None:
+        cases = [
+            ("err C:\\Program Files (x86)", "err [path]"),
+            ("err /Users/alice/foo bar baz.txt", "err [path]"),
+            ("err /Users/alice/notes with spaces.md", "err [path]"),
+            ("err /home/alice/file.txt 2026/12/29", "err [path] 2026/12/29"),
+            ("err /opt/Node.js Projects/app.js 2026/12/29", "err [path] 2026/12/29"),
+            ("err /Users/alice/app.json myvendor/model-x", "err [path] myvendor/model-x"),
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err [path] and zhipu/glm-5.4"),
+            ("err (/Users/alice/My.App v1/secret.json)", "err ([path])"),
+            ("ok\x1b[31", "ok"),
+            ("ok\x1b[38;5;", "ok"),
+            ("ok\x9b31", "ok"),
+            ("ok\x1b(", "ok"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, pricing_overrides._rt_strip_and_redact(raw, "en"))
+
 
 if __name__ == "__main__":
     unittest.main()

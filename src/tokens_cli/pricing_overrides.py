@@ -1729,15 +1729,15 @@ def _finalize_lint_result(issues: list[dict[str, Any]]) -> dict[str, Any]:
 
 _RT_ANSI_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
+    r"\[[0-?]*[ -/]*[@-~]?"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
-    r"|[()*+][ -~]"
+    r"|[()*+][ -~]?"
     r"|[@-Z\\-_]"
     r")"
 )
 _RT_C1_ESC_RE = re.compile(
-    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"\x9b[0-?]*[ -/]*[@-~]?"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
 )
@@ -1754,7 +1754,14 @@ _RT_PATH_ANCHOR_RE = re.compile(
 )
 _RT_PATH_HARD_STOP = frozenset("`\"'<>|,;[]\n\r")
 _RT_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
+_RT_KNOWN_FILE_EXT_RE = re.compile(
+    r"\.(?:py|js|ts|tsx|jsx|md|sh|db|sqlite|gz|log|txt|yml|yaml|toml|csv|xml|"
+    r"html|css|pdf|xlsx|docx|pem|key|env|cfg|ini|conf|zip|tar|bin|exe|json|jsonl)\Z"
+)
+_RT_ARCH_TAG_RE = re.compile(r"(?i)\A\((?:x86|x64|arm64|32-bit|64-bit)\)\Z")
 _RT_URL_START_RE = re.compile(r"(?i)(?:https?|ftp|file):")
+_RT_NEW_PATH_WORD_RE = re.compile(r"(?i)\A(?:https?:|ftp:|file:|[A-Za-z]:[\\/]|~|[\\/])")
+_RT_DATE_START_RE = re.compile(r"\d{4}/\d{2}/\d{2}(?:\Z|[\s`\"'<>|,;\])])")
 _RT_PROSE_STOP_WORDS = frozenset(
     {
         "and", "or", "vs", "with", "for", "from", "into", "onto", "over", "under",
@@ -1763,6 +1770,28 @@ _RT_PROSE_STOP_WORDS = frozenset(
     }
 )
 _RT_WS_RE = re.compile(r"\s+")
+
+
+def _rt_after_slash_looks_like_path_cont(text: str, after_sep: int) -> bool:
+    """Return True if the segment after '/' continues a filesystem path rather than vendor/model."""
+    n = len(text)
+    scan = after_sep
+    for _ in range(3):
+        w_start = scan
+        while scan < n and text[scan] not in "/\\" and text[scan] not in _RT_PATH_HARD_STOP and not text[scan].isspace():
+            scan += 1
+        if scan == w_start:
+            return False
+        word = text[w_start:scan]
+        if scan < n and text[scan] in "/\\":
+            return True
+        if _RT_EXT_RE.search(word) or "_" in word:
+            return True
+        if scan >= n or text[scan] != " ":
+            return False
+        while scan < n and text[scan] == " ":
+            scan += 1
+    return False
 
 
 def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: bool, sep_hint: str) -> int:
@@ -1790,7 +1819,6 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
         scan = pos
         found_sep = False
         sep_char = ""
-        stop_early = False
 
         for _ in range(5):
             w_start = scan
@@ -1806,7 +1834,6 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
                 break
 
             if scan >= n or text[scan] in _RT_PATH_HARD_STOP:
-                stop_early = True
                 break
 
             # Peek across a single space to see if the next word continues this path segment.
@@ -1814,7 +1841,6 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
             while sp < n and text[sp] == " ":
                 sp += 1
             if sp >= n or text[sp] in _RT_PATH_HARD_STOP or text[sp] in "/\\" or text[sp].isspace():
-                stop_early = True
                 break
             scan = sp
 
@@ -1822,16 +1848,19 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
             break
 
         if found_sep:
-            # Guard against swallowing prose or vendor/model IDs after a finished filename.
-            # Example: "err /opt/Node.js Projects/app.js and zhipu/glm-5.4"
-            # vs:      "D:\Program Files (x86)\My.App v2\Node.js Projects\secret.json"
+            # Guard against swallowing prose, dates, URLs, or vendor/model IDs after a filename.
             cut_idx = -1
             if len(words) > 1:
                 for idx in range(len(words) - 1):
                     w_txt = text[words[idx][0]:words[idx][1]]
-                    nxt_txt = text[words[idx + 1][0]:words[idx + 1][1]]
+                    nxt_start = words[idx + 1][0]
+                    nxt_txt = text[nxt_start:words[idx + 1][1]]
                     nxt_low = nxt_txt.lower()
-                    if nxt_txt.startswith("~"):
+                    if (
+                        nxt_txt.startswith("~")
+                        or _RT_DATE_START_RE.match(text, nxt_start)
+                        or (idx + 1 == len(words) - 1 and (nxt_low + "/") in _LINT_FIRST_PARTY_PREFIXES)
+                    ):
                         cut_idx = idx
                         break
                     if not _RT_EXT_RE.search(w_txt):
@@ -1840,21 +1869,24 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
                         nxt_low in _RT_PROSE_STOP_WORDS
                         or _RT_URL_START_RE.match(nxt_txt)
                         or (sep_hint == "\\" and sep_char == "/")
-                        or (idx + 1 == len(words) - 1 and (nxt_low + "/") in _LINT_FIRST_PARTY_PREFIXES)
+                        or (
+                            idx + 1 == len(words) - 1
+                            and sep_char == "/"
+                            and _RT_KNOWN_FILE_EXT_RE.search(w_txt)
+                            and not _rt_after_slash_looks_like_path_cont(text, scan + 1)
+                        )
                     ):
                         cut_idx = idx
                         break
-            else:
-                # Single word before a separator after a Windows-style path: check known vendor prefix.
-                pass
 
             if cut_idx >= 0:
                 end = words[cut_idx][1]
                 break
 
-            # Also check if the very last word starts a URL (e.g. "file.txt https://...").
-            last_txt = text[words[-1][0]:words[-1][1]]
-            if _RT_URL_START_RE.match(last_txt) and len(words) > 1:
+            # Also check if the very last word starts a URL or date (e.g. "file.txt https://...").
+            last_start = words[-1][0]
+            last_txt = text[last_start:words[-1][1]]
+            if len(words) > 1 and (_RT_URL_START_RE.match(last_txt) or _RT_DATE_START_RE.match(text, last_start)):
                 end = words[0][1]
                 break
 
@@ -1868,20 +1900,17 @@ def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: boo
 
         # No separator within 5 words: treat as the final tail segment.
         w0_txt = text[words[0][0]:words[0][1]]
-        if _RT_EXT_RE.search(w0_txt):
-            end = words[0][1]
-        elif len(words) >= 2:
-            w1_txt = text[words[1][0]:words[1][1]]
-            if (
-                _RT_EXT_RE.search(w1_txt)
-                and w1_txt.lower() not in _RT_PROSE_STOP_WORDS
-                and not _RT_URL_START_RE.match(w1_txt)
-            ):
-                end = words[1][1]
-            else:
-                end = words[0][1]
-        else:
-            end = words[0][1]
+        end = words[0][1]
+        if not _RT_EXT_RE.search(w0_txt) and len(words) >= 2:
+            for k in range(1, len(words)):
+                wk_start = words[k][0]
+                wk_txt = text[wk_start:words[k][1]]
+                if _RT_NEW_PATH_WORD_RE.match(wk_txt) or _RT_DATE_START_RE.match(text, wk_start):
+                    break
+                if _RT_ARCH_TAG_RE.match(wk_txt):
+                    end = words[k][1]
+                elif _RT_EXT_RE.search(wk_txt) and not wk_txt.startswith("."):
+                    end = words[k][1]
         break
 
     # Do not swallow unmatched trailing ')' from markdown wrappers like ([path]).

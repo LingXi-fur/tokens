@@ -3279,6 +3279,64 @@ class ConfigSourcePathsTests(unittest.TestCase):
         )
         self.assertIsNone(forbidden_re.search(source))
 
+    def test_r168_placeholders_tail_paths_eof_escapes_and_exception_guards(self):
+        # P1-2: $XDG_CONFIG_HOME and $APPDATA allowlisted placeholders preserved verbatim
+        rep_xdg = config.inspect_source_paths(
+            env={"XDG_CONFIG_HOME": "/tmp/xdg-r168"},
+            home="/nonexistent-r168-home",
+            platform="linux",
+        )
+        md_xdg = config.render_source_paths_markdown(rep_xdg, lang="en")
+        self.assertIn("`$XDG_CONFIG_HOME/{editor}/User/globalStorage/{ext}/tasks`", md_xdg)
+        md_xdg.encode("cp1252")
+
+        rep_app = config.inspect_source_paths(
+            env={"APPDATA": r"C:\Users\u\AppData\Roaming"},
+            home="/nonexistent-r168-home",
+            platform="win32",
+        )
+        md_app = config.render_source_paths_markdown(rep_app, lang="en")
+        self.assertIn("`$APPDATA/{editor}/User/globalStorage/{ext}/tasks`", md_app)
+        md_app.encode("cp1252")
+
+        # Hostile traversal via $APPDATA/... or extended placeholder MUST be redacted
+        for evil in (
+            "$APPDATA/../../Users/alice/secret.txt",
+            "$XDG_CONFIG_HOME/{editor}/User/globalStorage/{ext}/tasks/../../secret.txt",
+        ):
+            self.assertEqual("[path]", config._md_sanitize_text(evil, lang="en"))
+
+        # P1-1 + P2-1 + P2-3: multi-word tails, prose/URL/vendor/date preservation, EOF CSI/charset
+        cases = [
+            ("err C:\\Program Files (x86)", "err [path]"),
+            ("err /Users/alice/foo bar baz.txt", "err [path]"),
+            ("err /Users/alice/notes with spaces.md", "err [path]"),
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err [path] and zhipu/glm-5.4"),
+            ("err C:\\Users\\alice\\cfg.json and https://example.com/a/b", "err [path] and https://example.com/a/b"),
+            ("err D:/Program Files (x86)/My App/key.pem openai/gpt-5", "err [path] openai/gpt-5"),
+            ("err /var/tmp/foo/bar/baz.log on 2026/12/29", "err [path] on 2026/12/29"),
+            ("err C:\\Program Files (x86)\\foo.txt https://example.com/x", "err [path] https://example.com/x"),
+            ("err /Users/alice/a.json openai/gpt-5", "err [path] openai/gpt-5"),
+            ("err /Users/alice/app.json myvendor/model-x", "err [path] myvendor/model-x"),
+            ("ok\x1b[31", "ok"),
+            ("ok\x1b[38;5;", "ok"),
+            ("ok\x9b31", "ok"),
+            ("ok\x1b(", "ok"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, config._md_sanitize_text(raw, lang="en"))
+
+        # P2-4: expanduser ValueError & non-str TOKENS_CLINE_DIR
+        with mock.patch("os.path.expanduser", side_effect=ValueError("bad home")):
+            self.assertEqual("", config.resolve_ccr_db(env={"TOKENS_CCR_DB": "~/db.sqlite"}))
+        res_bad_cline = config.inspect_source_paths(
+            env={"TOKENS_CLINE_DIR": 123},
+            home="/nonexistent-r168-home",
+            platform="linux",
+        )
+        self.assertEqual(8, res_bad_cline["total_sources"])
+
 
 if __name__ == "__main__":
     unittest.main()

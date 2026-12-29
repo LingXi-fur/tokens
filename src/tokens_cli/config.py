@@ -159,7 +159,7 @@ def resolve_cline_dirs(env=None, home=None, platform=None):
         return tuple(out)
 
     override = env_map.get("TOKENS_CLINE_DIR")
-    if override:
+    if isinstance(override, str) and override:
         parts = [entry.strip() for entry in override.split(sep) if entry.strip()]
         if parts:
             return _dedup(parts)
@@ -508,8 +508,8 @@ def resolve_ccr_db(env=None, home=None):
         if cleaned:
             if "\x00" in cleaned:
                 return ""
-            expanded = os.path.expanduser(cleaned)
             try:
+                expanded = os.path.expanduser(cleaned)
                 if os.path.isdir(expanded):
                     direct = os.path.join(expanded, "usage.sqlite")
                     if os.path.exists(direct):
@@ -697,7 +697,7 @@ def inspect_source_paths(env=None, home=None, platform=None):
             cline_display = "~/.config/{editor}/User/globalStorage/{ext}/tasks"
     try:
         cline_paths = list(resolve_cline_dirs(env=env_map, home=base_home, platform=platform))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         cline_paths = []
     specs.append(("cline", "dir", cline_env_vars, cline_via, cline_display, cline_paths))
 
@@ -773,15 +773,15 @@ def _get_md_sanitizer():
 
     ansi_7bit = re.compile(
         r"\x1b(?:"
-        r"\[[0-?]*[ -/]*[@-~]"
+        r"\[[0-?]*[ -/]*[@-~]?"
         r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
         r"|[PX^_][^\x1b]*(?:\x1b\\)?"
-        r"|[()*+][ -~]"
+        r"|[()*+][ -~]?"
         r"|[@-Z\\-_]"
         r")"
     )
     ansi_c1 = re.compile(
-        r"\x9b[0-?]*[ -/]*[@-~]"
+        r"\x9b[0-?]*[ -/]*[@-~]?"
         r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
         r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
     )
@@ -789,7 +789,8 @@ def _get_md_sanitizer():
     # Linear-time root-prefix finder (no nested quantifiers).
     path_root_re = re.compile(
         r"(?i)(?:"
-        r"(?P<fileuri>\bfile:(?://|/))"
+        r"(?P<envplaceholder>\$[A-Z][A-Z0-9_]{1,31})"
+        r"|(?P<fileuri>\bfile:(?://|/))"
         r"|(?P<unc>(?<![A-Za-z0-9:])(?:\\\\|//))"
         r"|(?P<win>(?<![A-Za-z0-9_])[A-Za-z]:[\\/])"
         r"|(?P<winroot>\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\)"
@@ -799,9 +800,27 @@ def _get_md_sanitizer():
         r"|(?P<posixmulti>(?<![A-Za-z0-9._:/-])/(?=[^\s\\/`\"'<>|,;\[\]]+/))"
         r")"
     )
-    win_arch_tag_re = re.compile(r"\((?:x86|x64|arm64|32-bit|64-bit)\)", re.IGNORECASE)
-    nested_root_word_re = re.compile(r"(?i)^(?:[\\/]|~|file:|[A-Za-z]:[\\/])")
-    hard_delims = frozenset("`\"'<>|,;[]")
+    win_arch_tag_re = re.compile(r"\A\((?:x86|x64|arm64|32-bit|64-bit)\)\Z", re.IGNORECASE)
+    nested_root_word_re = re.compile(r"(?i)\A(?:https?:|ftp:|file:|[A-Za-z]:[\\/]|~|[\\/])")
+    ext_re = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
+    known_ext_re = re.compile(
+        r"\.(?:py|js|ts|tsx|jsx|md|sh|db|sqlite|gz|log|txt|yml|yaml|toml|csv|xml|"
+        r"html|css|pdf|xlsx|docx|pem|key|env|cfg|ini|conf|zip|tar|bin|exe|json|jsonl)\Z"
+    )
+    date_re = re.compile(r"\d{4}/\d{2}/\d{2}(?:\Z|[\s`\"'<>|,;\])])")
+    url_start_re = re.compile(r"(?i)(?:https?|ftp|file):")
+    prose_stop_words = frozenset({
+        "and", "or", "vs", "with", "for", "from", "into", "onto", "over", "under",
+        "at", "by", "in", "of", "on", "to", "as", "is", "are", "was", "were",
+        "see", "use", "via", "not", "but", "then", "than", "the", "this", "that",
+    })
+    vendor_prefixes = frozenset({
+        "openai/", "anthropic/", "google/", "meta-llama/", "deepseek/",
+        "mistral/", "qwen/", "zhipu/", "xai/", "cohere/", "openrouter/",
+        "bedrock/", "vertex/", "azure/", "groq/", "together/", "perplexity/",
+        "moonshot/", "minimax/", "vendor/",
+    })
+    hard_delims = frozenset("`\"'<>|,;[]\n\r")
     safe_placeholders = tuple(sorted(_SAFE_DISPLAY_PATHS, key=len, reverse=True))
     _MD_SANITIZER_CACHE = (
         unicodedata,
@@ -813,104 +832,181 @@ def _get_md_sanitizer():
         nested_root_word_re,
         hard_delims,
         safe_placeholders,
+        ext_re,
+        known_ext_re,
+        date_re,
+        url_start_re,
+        prose_stop_words,
+        vendor_prefixes,
     )
     return _MD_SANITIZER_CACHE
 
 
-def _consume_path_tail(text, start, sep_chars, hard_delims, win_arch_tag_re, nested_root_word_re):
-    """Consume a matched path body in linear time, handling spaces/parens/dots."""
+def _after_slash_looks_like_path_cont(text, after_sep, hard_delims, ext_re):
+    """Return True if the segment after '/' looks like a filesystem continuation."""
     n = len(text)
-    pos = start
-    paren_depth = 0
-    while pos < n:
-        # Consume one non-whitespace, non-delimiter, non-separator run.
-        seg_start = pos
-        while pos < n:
-            ch = text[pos]
-            if ch.isspace() or ch in hard_delims or ch in sep_chars:
-                break
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                if paren_depth == 0:
-                    break
-                paren_depth -= 1
-            pos += 1
-        if pos < n and text[pos] in sep_chars:
-            pos += 1
-            continue
-        if pos >= n or text[pos] != " ":
-            break
-        # Look ahead at most 3 space-separated words (<= 128 chars) for a
-        # continuing directory separator (e.g. "Program Files (x86)\\",
-        # "My.App v2\\", "Node.js Projects/").
-        look = pos
-        limit = min(n, pos + 128)
-        consumed_to = None
-        words = 0
-        temp_depth = paren_depth
-        while look < limit and words < 3:
-            while look < limit and text[look] == " ":
-                look += 1
-            if look >= limit:
-                break
-            w_start = look
-            w_depth = temp_depth
-            stop_delim = False
-            while look < limit:
-                ch = text[look]
-                if ch == " " or ch in sep_chars:
-                    break
-                if ch in hard_delims:
-                    stop_delim = True
-                    break
-                if ch == "(":
-                    w_depth += 1
-                elif ch == ")":
-                    if w_depth == 0:
-                        stop_delim = True
-                        break
-                    w_depth -= 1
-                look += 1
-            word = text[w_start:look]
-            if not word or nested_root_word_re.match(word):
-                break
-            if stop_delim:
-                break
-            words += 1
-            temp_depth = w_depth
-            if look < n and text[look] in sep_chars:
-                consumed_to = look + 1
-                paren_depth = temp_depth
-                break
-            if words == 1 and win_arch_tag_re.fullmatch(word):
-                consumed_to = look
-                paren_depth = temp_depth
-                break
-        if consumed_to is not None:
-            pos = consumed_to
-            if text[pos - 1] in sep_chars:
-                continue
-            break
-        if pos == seg_start:
-            break
-        break
-    return pos
+    scan = after_sep
+    for _ in range(3):
+        w_start = scan
+        while scan < n and text[scan] not in "/\\" and text[scan] not in hard_delims and not text[scan].isspace():
+            scan += 1
+        if scan == w_start:
+            return False
+        word = text[w_start:scan]
+        if scan < n and text[scan] in "/\\":
+            return True
+        if ext_re.search(word) or "_" in word:
+            return True
+        if scan >= n or text[scan] != " ":
+            return False
+        while scan < n and text[scan] == " ":
+            scan += 1
+    return False
 
 
-def _redact_embedded_paths_linear(text, san):
-    """Redact real host paths in O(n) while keeping canonical ``~/`` placeholders."""
+def _consume_path_tail(text, anchor_start, start, sep_chars, san):
+    """Consume a matched path body in strict linear time, keeping prose/URLs/dates/models."""
     (
         _unicodedata,
         _ansi_7bit,
         _ansi_c1,
         _ws_re,
-        path_root_re,
+        _path_root_re,
         win_arch_tag_re,
         nested_root_word_re,
         hard_delims,
-        safe_placeholders,
+        _safe_placeholders,
+        ext_re,
+        known_ext_re,
+        date_re,
+        url_start_re,
+        prose_stop_words,
+        vendor_prefixes,
     ) = san
+    n = len(text)
+    pos = start
+    end = pos
+    sep_hint = "\\" if sep_chars == "\\" else ("/" if sep_chars == "/" else "")
+
+    while pos < n:
+        ch = text[pos]
+        if ch in hard_delims or ch.isspace():
+            break
+        if ch in sep_chars:
+            pos += 1
+            end = pos
+            if not sep_hint:
+                sep_hint = ch
+            continue
+
+        words = []
+        scan = pos
+        found_sep = False
+        sep_char = ""
+
+        for _ in range(5):
+            w_start = scan
+            while scan < n and text[scan] not in "/\\" and text[scan] not in hard_delims and not text[scan].isspace():
+                scan += 1
+            if scan == w_start:
+                break
+            words.append((w_start, scan))
+
+            if scan < n and text[scan] in sep_chars:
+                found_sep = True
+                sep_char = text[scan]
+                break
+            if scan < n and text[scan] in "/\\":
+                break
+            if scan >= n or text[scan] in hard_delims:
+                break
+
+            sp = scan
+            while sp < n and text[sp] == " ":
+                sp += 1
+            if sp >= n or text[sp] in hard_delims or text[sp] in "/\\" or text[sp].isspace():
+                break
+            scan = sp
+
+        if not words:
+            break
+
+        if found_sep:
+            cut_idx = -1
+            if len(words) > 1:
+                for idx in range(len(words) - 1):
+                    w_txt = text[words[idx][0]:words[idx][1]]
+                    nxt_start = words[idx + 1][0]
+                    nxt_txt = text[nxt_start:words[idx + 1][1]]
+                    nxt_low = nxt_txt.lower()
+                    if (
+                        nested_root_word_re.match(nxt_txt)
+                        or date_re.match(text, nxt_start)
+                        or (idx + 1 == len(words) - 1 and (nxt_low + "/") in vendor_prefixes)
+                    ):
+                        cut_idx = idx
+                        break
+                    if not ext_re.search(w_txt):
+                        continue
+                    if (
+                        nxt_low in prose_stop_words
+                        or url_start_re.match(nxt_txt)
+                        or (sep_hint == "\\" and sep_char == "/")
+                        or (
+                            idx + 1 == len(words) - 1
+                            and sep_char == "/"
+                            and known_ext_re.search(w_txt)
+                            and not _after_slash_looks_like_path_cont(text, scan + 1, hard_delims, ext_re)
+                        )
+                    ):
+                        cut_idx = idx
+                        break
+
+            if cut_idx >= 0:
+                end = words[cut_idx][1]
+                break
+
+            last_start = words[-1][0]
+            last_txt = text[last_start:words[-1][1]]
+            if len(words) > 1 and (url_start_re.match(last_txt) or date_re.match(text, last_start)):
+                end = words[0][1]
+                break
+
+            pos = scan + 1
+            end = pos
+            if not sep_hint:
+                sep_hint = sep_char
+            continue
+
+        # No separator within 5 words: final tail segment.
+        w0_txt = text[words[0][0]:words[0][1]]
+        end = words[0][1]
+        if not ext_re.search(w0_txt) and len(words) >= 2:
+            for k in range(1, len(words)):
+                wk_start = words[k][0]
+                wk_txt = text[wk_start:words[k][1]]
+                if nested_root_word_re.match(wk_txt) or date_re.match(text, wk_start):
+                    break
+                if win_arch_tag_re.match(wk_txt):
+                    end = words[k][1]
+                elif ext_re.search(wk_txt) and not wk_txt.startswith("."):
+                    end = words[k][1]
+        break
+
+    while end > anchor_start and text[end - 1] == ")":
+        segment = text[anchor_start:end]
+        if segment.count(")") > segment.count("("):
+            end -= 1
+        else:
+            break
+    return end
+
+
+def _redact_embedded_paths_linear(text, san):
+    """Redact real host paths in O(n) while keeping canonical allowlisted placeholders."""
+    path_root_re = san[4]
+    hard_delims = san[7]
+    safe_placeholders = san[8]
     n = len(text)
     out = []
     cursor = 0
@@ -922,12 +1018,10 @@ def _redact_embedded_paths_linear(text, san):
         start = match.start()
         end = match.end()
         group = match.lastgroup
-        if group == "tildehome":
+        if group in ("tildehome", "envplaceholder"):
             # Keep exact allowlisted safe placeholders verbatim (bounded on the right).
             kept = None
             for placeholder in safe_placeholders:
-                if not placeholder.startswith("~/"):
-                    continue
                 if text.startswith(placeholder, start):
                     after = start + len(placeholder)
                     if after >= n or text[after].isspace() or text[after] in hard_delims or text[after] == ")":
@@ -937,6 +1031,16 @@ def _redact_embedded_paths_linear(text, san):
                 out.append(text[cursor:start])
                 out.append(kept)
                 cursor = start + len(kept)
+                continue
+            if group == "envplaceholder":
+                if end < n and text[end] in "/\\":
+                    tail_end = _consume_path_tail(text, start, end + 1, "\\/", san)
+                    out.append(text[cursor:start])
+                    out.append("[path]")
+                    cursor = max(tail_end, end + 1)
+                    continue
+                out.append(text[cursor:end])
+                cursor = end
                 continue
         if group == "unc":
             # Reject bare "//" or "\\" without a host segment.
@@ -958,18 +1062,14 @@ def _redact_embedded_paths_linear(text, san):
             sep_chars = "/"
         else:
             sep_chars = "\\/"
-        tail_end = _consume_path_tail(
-            text, end, sep_chars, hard_delims, win_arch_tag_re, nested_root_word_re
-        )
-        # For posixmulti, require at least one slash inside the consumed tail
-        # (so single tokens like "/api" aren't over-redacted? Actually "/a/b" has a slash).
+        tail_end = _consume_path_tail(text, start, end, sep_chars, san)
         if group == "posixmulti" and "/" not in text[end:tail_end]:
             out.append(text[cursor:end])
             cursor = end
             continue
         out.append(text[cursor:start])
         out.append("[path]")
-        cursor = tail_end
+        cursor = max(tail_end, end)
     return "".join(out)
 
 
