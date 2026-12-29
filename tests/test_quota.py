@@ -3831,5 +3831,585 @@ class QuotaRoutingAdvisorTests(unittest.TestCase):
         self.assertIn("openai/gpt-5", md, md)
 
 
+class OfficialBatchBudgetTests(unittest.TestCase):
+    """Contracts for quota_official.estimate_safe_batch_budget and render_batch_budget_markdown."""
+
+    @staticmethod
+    def _assert_no_neg_zero(testcase, obj, path="$"):
+        import math
+        if isinstance(obj, float):
+            testcase.assertFalse(
+                obj == 0.0 and math.copysign(1.0, obj) < 0.0,
+                msg=f"negative zero found at {path}",
+            )
+        elif isinstance(obj, dict):
+            for key, val in obj.items():
+                OfficialBatchBudgetTests._assert_no_neg_zero(testcase, val, f"{path}.{key}")
+        elif isinstance(obj, (list, tuple)):
+            for idx, val in enumerate(obj):
+                OfficialBatchBudgetTests._assert_no_neg_zero(testcase, val, f"{path}[{idx}]")
+
+    def test_batch_budget_schema_validation_and_purity(self):
+        import copy
+        from tokens_cli import quota_official
+
+        self.assertEqual(
+            "tokens.official_batch_budget.v1",
+            quota_official.OFFICIAL_BATCH_BUDGET_SCHEMA,
+        )
+
+        sample = {
+            "windows": {
+                "five_hour": {
+                    "used_percentage": 40.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                },
+                "seven_day": {
+                    "used_percentage": 30.0,
+                    "resets_at": (NOW + timedelta(days=4)).isoformat(),
+                },
+            }
+        }
+        snapshot_in = copy.deepcopy(sample)
+        res = quota_official.estimate_safe_batch_budget(sample, now=NOW)
+        self.assertEqual(snapshot_in, sample)
+        self.assertEqual("tokens.official_batch_budget.v1", res["schema"])
+        self.assertEqual("go", res["verdict"])
+        self.assertEqual("full", res["recommended_parallelism"])
+        self.assertEqual(15.0, res["safety_margin_pct"])
+        self.assertEqual(85.0, res["safe_ceiling_pct"])
+        self.assertEqual("five_hour", res["binding_window"])
+        self.assertEqual("5h", res["binding_label"])
+        self.assertEqual(45.0, res["usable_headroom_pct"])
+        self.assertEqual(22.5, res["safe_hourly_budget_pct"])
+        self.assertEqual(2, res["active_windows"])
+        self.assertEqual(0, res["expired_windows"])
+        self.assertEqual(0, res["unusable_windows"])
+        json.dumps(res, allow_nan=False)
+        self._assert_no_neg_zero(self, res)
+
+        # Invalid safety_margin_pct values raise ValueError.
+        for idx, bad_margin in enumerate((
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "15",
+            None,
+            [],
+            -0.1,
+            100.0,
+            105,
+            99.95,
+            10 ** 400,
+            10 ** 5000,
+        )):
+            with self.assertRaises(ValueError, msg=f"bad_margin case {idx} ({type(bad_margin).__name__})"):
+                quota_official.estimate_safe_batch_budget(
+                    sample,
+                    safety_margin_pct=bad_margin,
+                    now=NOW,
+                )
+
+        # Valid boundaries: 0.0, -0.0, 99.9.
+        zero_m = quota_official.estimate_safe_batch_budget(
+            sample, safety_margin_pct=-0.0, now=NOW
+        )
+        self.assertEqual(0.0, zero_m["safety_margin_pct"])
+        self.assertEqual(100.0, zero_m["safe_ceiling_pct"])
+        self._assert_no_neg_zero(self, zero_m)
+
+        high_m = quota_official.estimate_safe_batch_budget(
+            sample, safety_margin_pct=99.9, now=NOW
+        )
+        self.assertEqual(99.9, high_m["safety_margin_pct"])
+        self.assertEqual(0.1, high_m["safe_ceiling_pct"])
+        self.assertEqual("pause", high_m["verdict"])
+        self.assertEqual("pause", high_m["recommended_parallelism"])
+
+    def test_batch_budget_decisions_boundaries_and_tie_breaking(self):
+        from tokens_cli import quota_official
+
+        # 1. go -> full (usable 15.1 > 15.0, elapsed 80% -> projected 87.4% safe)
+        go_res = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "utilization": 69.9,
+                    "resets_at": (NOW + timedelta(hours=1)).isoformat(),
+                    "window_seconds": 5 * 3600,
+                }
+            ],
+            safety_margin_pct=15.0,
+            now=NOW,
+        )
+        self.assertEqual("go", go_res["verdict"])
+        self.assertEqual("full", go_res["recommended_parallelism"])
+        self.assertEqual(15.1, go_res["usable_headroom_pct"])
+
+        # 2. throttle + usable == 15.0 (elapsed 80% -> projected 87.5% safe) -> reduced
+        red_edge = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "utilization": 70.0,
+                    "resets_at": (NOW + timedelta(hours=1)).isoformat(),
+                    "window_seconds": 5 * 3600,
+                }
+            ],
+            safety_margin_pct=15.0,
+            now=NOW,
+        )
+        self.assertEqual("throttle", red_edge["verdict"])
+        self.assertEqual("reduced", red_edge["recommended_parallelism"])
+        self.assertEqual(15.0, red_edge["usable_headroom_pct"])
+
+        # 3. throttle + usable == 5.0 -> serial
+        serial_edge = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "utilization": 80.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                    "window_seconds": 5 * 3600,
+                }
+            ],
+            safety_margin_pct=15.0,
+            now=NOW,
+        )
+        self.assertEqual("throttle", serial_edge["verdict"])
+        self.assertEqual("serial", serial_edge["recommended_parallelism"])
+        self.assertEqual(5.0, serial_edge["usable_headroom_pct"])
+
+        # 4. throttle + risk_level == high (high projection) even with wide headroom -> serial
+        high_risk = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "utilization": 50.0,
+                    "resets_at": (NOW + timedelta(hours=4)).isoformat(),
+                    "window_seconds": 5 * 3600,
+                }
+            ],
+            safety_margin_pct=15.0,
+            now=NOW,
+        )
+        self.assertEqual("throttle", high_risk["verdict"])
+        self.assertEqual("serial", high_risk["recommended_parallelism"])
+        self.assertEqual("high", high_risk["windows"][0]["risk_level"])
+
+        # 5. pause when used == safe_ceiling_pct
+        pause_ceil = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "seven_day",
+                    "window": "week",
+                    "utilization": 85.0,
+                    "resets_at": (NOW + timedelta(days=2)).isoformat(),
+                    "window_seconds": 7 * 86400,
+                }
+            ],
+            safety_margin_pct=15.0,
+            now=NOW,
+        )
+        self.assertEqual("pause", pause_ceil["verdict"])
+        self.assertEqual("pause", pause_ceil["recommended_parallelism"])
+        self.assertEqual(0.0, pause_ceil["usable_headroom_pct"])
+
+        # 6. Cap safe_hourly_budget_pct at MAX_PROJECTED_UTILIZATION_PCT for tiny remaining time.
+        tiny_rem = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "utilization": 10.0,
+                    "resets_at": (NOW + timedelta(seconds=10)).isoformat(),
+                    "window_seconds": 5 * 3600,
+                }
+            ],
+            now=NOW,
+        )
+        self.assertEqual(
+            quota_official.MAX_PROJECTED_UTILIZATION_PCT,
+            tiny_rem["safe_hourly_budget_pct"],
+        )
+
+        # 7. Deterministic tie-breaking: shorter remaining_seconds beats None, then window_key.
+        tied = quota_official.estimate_safe_batch_budget(
+            [
+                {"window_key": "z_no_reset", "window": "z", "utilization": 30.0},
+                {
+                    "window_key": "b_later",
+                    "window": "b",
+                    "utilization": 30.0,
+                    "resets_at": (NOW + timedelta(hours=4)).isoformat(),
+                },
+                {
+                    "window_key": "a_sooner",
+                    "window": "a",
+                    "utilization": 30.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                },
+                {
+                    "window_key": "c_sooner_tie",
+                    "window": "c",
+                    "utilization": 30.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                },
+            ],
+            now=NOW,
+        )
+        self.assertEqual(
+            ["a_sooner", "c_sooner_tie", "b_later", "z_no_reset"],
+            [w["window_key"] for w in tied["windows"]],
+        )
+        self.assertEqual("a_sooner", tied["binding_window"])
+
+    def test_batch_budget_honesty_with_expired_unusable_and_malformed_inputs(self):
+        from tokens_cli import quota_official
+
+        for empty in (None, {}, [], "bad", 42, True, {"windows": "bad"}):
+            res = quota_official.estimate_safe_batch_budget(empty, now=NOW)
+            self.assertEqual("unknown", res["verdict"])
+            self.assertEqual("unknown", res["recommended_parallelism"])
+            self.assertIsNone(res["binding_window"])
+            self.assertIsNone(res["binding_label"])
+            self.assertIsNone(res["usable_headroom_pct"])
+            self.assertIsNone(res["safe_hourly_budget_pct"])
+            self.assertEqual(0, res["active_windows"])
+            json.dumps(res, allow_nan=False)
+
+        mixed_bad = {
+            "windows": [
+                {
+                    "window_key": "stale_win",
+                    "status": "stale",
+                    "utilization": 90.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                },
+                {
+                    "window_key": "past_win",
+                    "status": "current",
+                    "utilization": 70.0,
+                    "resets_at": NOW.isoformat(),
+                },
+                {"window_key": "missing_pct", "resets_at": (NOW + timedelta(hours=2)).isoformat()},
+                {"window_key": "nan_pct", "utilization": float("nan")},
+                {"window_key": "inf_pct", "utilization": float("inf")},
+                {"window_key": "bool_pct", "utilization": True},
+                {"window_key": "huge_400", "utilization": 10 ** 400},
+                {"window_key": "huge_5000", "utilization": 10 ** 5000},
+                "not-a-dict",
+            ]
+        }
+        res_bad = quota_official.estimate_safe_batch_budget(mixed_bad, now=NOW)
+        self.assertEqual("unknown", res_bad["verdict"])
+        self.assertEqual("unknown", res_bad["recommended_parallelism"])
+        self.assertEqual(0, res_bad["active_windows"])
+        self.assertEqual(2, res_bad["expired_windows"])
+        self.assertEqual(6, res_bad["unusable_windows"])
+        self.assertEqual([], res_bad["windows"])
+        json.dumps(res_bad, allow_nan=False)
+        self._assert_no_neg_zero(self, res_bad)
+
+        # Bad now value must not crash or invent remaining hours.
+        bad_now = quota_official.estimate_safe_batch_budget(
+            [
+                {
+                    "window_key": "five_hour",
+                    "utilization": 20.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                }
+            ],
+            now=10 ** 400,
+        )
+        self.assertEqual("go", bad_now["verdict"])
+        self.assertIsNone(bad_now["safe_hourly_budget_pct"])
+        json.dumps(bad_now, allow_nan=False)
+
+    def test_render_batch_budget_markdown_bilingual_cp1252_and_empty(self):
+        import copy
+        from tokens_cli import quota_official
+
+        summary = {
+            "windows": [
+                {
+                    "window_key": "five_hour",
+                    "window": "5h",
+                    "used_percent": 42.0,
+                    "resets_at": (NOW + timedelta(hours=2)).isoformat(),
+                    "window_minutes": 300,
+                },
+                {
+                    "window_key": "seven_day",
+                    "window": "week",
+                    "used_percent": 80.0,
+                    "resets_at": (NOW + timedelta(days=2)).isoformat(),
+                    "window_minutes": 10080,
+                },
+                {
+                    "window_key": "old_win",
+                    "window": "old",
+                    "status": "expired",
+                    "used_percent": 99.0,
+                },
+                {
+                    "window_key": "empty_win",
+                    "window": "empty",
+                    "used_percent": None,
+                },
+            ]
+        }
+        budget = quota_official.estimate_safe_batch_budget(summary, now=NOW)
+        snap = copy.deepcopy(budget)
+        en = quota_official.render_batch_budget_markdown(budget, lang="en")
+        zh = quota_official.render_batch_budget_markdown(budget, lang="zh")
+        self.assertEqual(snap, budget)
+
+        # EN must be strictly pure ASCII / cp1252 safe.
+        en.encode("cp1252")
+        for forbidden in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(forbidden, en, en)
+        self.assertIn("### Official Quota Batch Budget", en)
+        self.assertIn("**Verdict:** throttle | **Parallelism:** serial", en)
+        self.assertIn("| Window | Used | Usable | Safe Rate/hr | Projected | Risk | Verdict |", en)
+        self.assertIn("Skipped 1 expired window(s) and 1 unusable window(s)", en)
+        self.assertNotIn("99.0%", en)
+
+        self.assertIn("### 官方配额批处理预算", zh)
+        self.assertIn("**结论：** 限速 | **并发建议：** 串行", zh)
+        self.assertIn("| 窗口 | 已用 | 可用余量 | 安全速率/小时 | 预计结束 | 风险 | 结论 |", zh)
+        self.assertIn("已跳过 1 个过期窗口、1 个不可用窗口", zh)
+
+        for md in (en, zh):
+            row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+            self.assertEqual(3, len(row_lines))
+            for line in row_lines:
+                self.assertEqual(8, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+        # Empty / malformed inputs render NO empty Markdown table.
+        for bad in (None, [], "bad", 123, True, {}, {"windows": []}, {"windows": ["x"]}):
+            out_en = quota_official.render_batch_budget_markdown(bad, lang="en")
+            out_zh = quota_official.render_batch_budget_markdown(bad, lang="zh")
+            out_en.encode("cp1252")
+            self.assertNotIn("| --- |", out_en)
+            self.assertNotIn("| --- |", out_zh)
+            self.assertIn("**Binding:** -", out_en)
+            self.assertIn("No active official quota windows available", out_en)
+            self.assertIn("暂无活跃的官方配额窗口", out_zh)
+
+        # Hostile numeric/enum values degrade safely without crashing.
+        nasty = {
+            "verdict": "bogus|injected",
+            "recommended_parallelism": "evil\nline",
+            "binding_label": 10 ** 5000,
+            "usable_headroom_pct": float("nan"),
+            "safe_hourly_budget_pct": 10 ** 400,
+            "safety_margin_pct": float("inf"),
+            "safe_ceiling_pct": -0.0,
+            "expired_windows": 10 ** 5000,
+            "unusable_windows": True,
+            "windows": [
+                {
+                    "label": 10 ** 5000,
+                    "used_pct": -0.0,
+                    "usable_headroom_pct": float("nan"),
+                    "safe_hourly_budget_pct": float("-inf"),
+                    "projected_end_pct": 10 ** 400,
+                    "risk_level": "bad|risk",
+                    "verdict": "bad|verdict",
+                }
+            ],
+        }
+        nasty_en = quota_official.render_batch_budget_markdown(nasty, lang="en")
+        nasty_en.encode("cp1252")
+        for forbidden in ("bogus", "evil", "bad|risk", "bad|verdict", "NaN", "Infinity", "-0.0"):
+            self.assertNotIn(forbidden, nasty_en, nasty_en)
+        self.assertIn("| - | 0.0% | - | - | - | unknown | unknown |", nasty_en)
+
+    def test_batch_budget_red_team_sanitizer_and_redos_50kb(self):
+        import time
+        from tokens_cli import quota_official
+
+        hostile = {
+            "verdict": "go",
+            "recommended_parallelism": "full",
+            "binding_label": (
+                "Win\x1b[31;42\x1b]8;;file:///Users/alice/s\x07\x1b]0;o\x1b\\"
+                "\x9b1m\x9d0;C1_OSC\x9c\x90C1_DCS\x9c\x98C1_SOS\x9c\x9eC1_PM\x9c\x9fC1_APC\x9c"
+                "\x1b(B\u00ad\u061c\u200b\u202e\u2066\ufeff\ufff9\U0001bca0\U000e0001"
+                "\u2028\u2029\r\n`tick` \\| injected"
+            ),
+            "usable_headroom_pct": 50.0,
+            "safe_hourly_budget_pct": 10.0,
+            "safety_margin_pct": 15.0,
+            "safe_ceiling_pct": 85.0,
+            "windows": [
+                {
+                    "label": (
+                        "C:\\Program Files (x86)\\My.App v2\\secret.log "
+                        "C:\\Program Files (x86) "
+                        "/opt/My.App v2 "
+                        "/opt/Node.js Projects "
+                        "C:\\dev\\Node.js Projects\\secret.env "
+                        "(/Users/alice/a.txt) "
+                        "\\\\fileserver\\shared folder\\payroll.xlsx "
+                        "//server/share/s.txt "
+                        "~alice/my docs/key.pem "
+                        "file:///Users/alice/three.json "
+                        "\\| col_safe"
+                    ),
+                    "used_pct": 35.0,
+                    "usable_headroom_pct": 50.0,
+                    "safe_hourly_budget_pct": 10.0,
+                    "projected_end_pct": 70.0,
+                    "risk_level": "safe",
+                    "verdict": "go",
+                },
+                {
+                    "label": "https://example.com/a/b openai/gpt-5 2026/12/29 and/or \x1b(",
+                    "used_pct": 20.0,
+                    "usable_headroom_pct": 65.0,
+                    "safe_hourly_budget_pct": 12.0,
+                    "projected_end_pct": 40.0,
+                    "risk_level": "safe",
+                    "verdict": "go",
+                },
+            ],
+        }
+        md = quota_official.render_batch_budget_markdown(hostile, lang="en")
+        md.encode("cp1252")
+        for canary in (
+            "\x1b", "\x9b", "\x9d", "\x90", "\x98", "\x9e", "\x9f", "\x9c", "\x07",
+            "\u00ad", "\u061c", "\u200b", "\u202e", "\u2066", "\ufeff", "\ufff9",
+            "\U0001bca0", "\U000e0001", "\u2028", "\u2029", "`",
+            "31;42", "C1_OSC", "C1_DCS", "C1_SOS", "C1_PM", "C1_APC", "(B",
+            "Program", "Files", "x86", "My.App", "v2", "secret.log",
+            "Node.js", "Projects", "secret.env", "alice", "a.txt",
+            "fileserver", "shared", "folder", "payroll", "server", "share", "s.txt",
+            "key.pem", "three.json",
+        ):
+            self.assertNotIn(canary, md, msg=f"canary {canary!r} leaked in:\n{md}")
+
+        self.assertIn("| https://example.com/a/b openai/gpt-5 2026/12/29 and/or |", md, md)
+        for preserved in (
+            "https://example.com/a/b",
+            "openai/gpt-5",
+            "2026/12/29",
+            "and/or",
+            "\\\\\\| injected",
+            "\\\\\\| col_safe",
+        ):
+            self.assertIn(preserved, md, msg=f"missing preserved {preserved!r} in:\n{md}")
+
+        row_lines = [line for line in md.splitlines() if line.startswith("| ") and "---" not in line]
+        self.assertEqual(3, len(row_lines))
+        for line in row_lines:
+            self.assertEqual(8, _count_unescaped_pipes(line), msg=f"bad cols: {line!r}")
+
+        size = 50000
+        payloads = [
+            "\x1b[" + "1;" * (size // 2),
+            "\x1b]" + "a" * size,
+            "\x1bP" + "x" * size,
+            "\x9d" + "a" * size,
+            "\x90" + "b" * size,
+            "/Users/" + "a/b " * (size // 4),
+            "C:\\" + "dir\\" * (size // 4),
+            "C:\\" + "a " * (size // 2),
+            "C:\\" + "a.b c\\" * (size // 6),
+            "file:" + "a" * size,
+            "//" + "a/" * (size // 2),
+            "\\\\" + "a\\" * (size // 2),
+            "\u202e" * size,
+            "a\\|`b" * (size // 4),
+        ]
+        for idx, payload in enumerate(payloads):
+            card = {
+                "verdict": "go",
+                "recommended_parallelism": "full",
+                "binding_label": payload,
+                "windows": [
+                    {
+                        "label": payload,
+                        "used_pct": 10.0,
+                        "usable_headroom_pct": 75.0,
+                        "risk_level": "safe",
+                        "verdict": "go",
+                    }
+                ],
+            }
+            t0 = time.monotonic()
+            out = quota_official.render_batch_budget_markdown(card, lang="en")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5, msg=f"payload {idx} took {elapsed:.3f}s")
+            rows = [line for line in out.splitlines() if line.startswith("| ") and "---" not in line]
+            self.assertEqual(2, len(rows))
+            for line in rows:
+                self.assertEqual(8, _count_unescaped_pipes(line), msg=f"bad cols for payload {idx}")
+
+    def test_quota_official_cold_import_stays_lightweight(self):
+        import subprocess
+        env = dict(os.environ, PYTHONPATH=str(SRC))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, tokens_cli.quota_official; "
+                    "heavy = {"
+                    "'tokens_cli.readers', 'tokens_cli.quota', "
+                    "'subprocess', 'urllib', 'shutil', 'tempfile', "
+                    "'hashlib', 'calendar', 'unicodedata'"
+                    "}; "
+                    "loaded = sorted(heavy & set(sys.modules)); "
+                    "assert not loaded, f'heavy imports leaked: {loaded}'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, msg=proc.stderr or proc.stdout)
+
+    def test_r169_connector_filename_and_lowercase_js_dir_redaction(self):
+        from tokens_cli import quota_official
+
+        for raw in (
+            "/Users/alice/notes with spaces.md",
+            r"C:\Users\alice\notes with spaces.md",
+            "/Users/alice/docs/my notes with spaces.md",
+            r"\\server\share\notes with spaces.md",
+            "~/notes with spaces.md",
+            "file:///Users/alice/notes with spaces.md",
+            r"C:\Users\alice\Node.js projects",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("-", quota_official._md_cell(raw, fallback="-"))
+        self.assertEqual(
+            "https://example.com/ok report.txt",
+            quota_official._md_cell("/Users/alice/docs https://example.com/ok report.txt", fallback="-"),
+        )
+        self.assertIn(
+            "notes.md",
+            quota_official._md_cell("see /Users/alice/a.txt and notes.md", fallback="-"),
+        )
+        for raw, expected in (
+            ("err /opt/Node.js Projects/app.js and zhipu/glm-5.4", "err and zhipu/glm-5.4"),
+            ("err /opt/Node.js Projects/app.js and 2026/12/29", "err and 2026/12/29"),
+            ("err /opt/Node.js Projects/app.js and/or zhipu/glm-5.4", "err and/or zhipu/glm-5.4"),
+            ("see /Users/alice/docs and openai/gpt-5 or zhipu/glm-5.4", "see and openai/gpt-5 or zhipu/glm-5.4"),
+            ("see /Users/alice/docs and and/or fallback", "see and and/or fallback"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, quota_official._md_cell(raw, fallback="-"))
+
+
 
 
