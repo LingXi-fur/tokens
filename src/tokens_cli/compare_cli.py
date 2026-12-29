@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from . import config, lang as lang_module
 
 COMPARE_SCHEMA = 1
+MODEL_MIX_SCHEMA = "tokens.compare_model_mix.v1"
 VALID_PERIODS = ("day", "week", "month", "all")
 PERIOD_DAYS = {
     "day": 1,
@@ -4664,6 +4665,943 @@ def format_markdown(report: Dict[str, Any], lang: str = "en") -> str:
 
     footnote_key = "footnote_demo" if report.get("demo") else "footnote"
     lines.extend(["", f"> {_t(lang, footnote_key)}"])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multi-model mix simulator and bilingual Markdown card
+# ---------------------------------------------------------------------------
+
+_MIX_PATH_STOP_CHARS = frozenset("'\"<>|;,]}`")
+_MIX_PATH_STRONG_CONNECTORS = frozenset({
+    "and", "or", "see", "via", "is", "was", "then", "also",
+})
+_MIX_PATH_WEAK_CONNECTORS = frozenset({
+    "with", "from", "for", "to", "in", "on", "at", "by", "of",
+})
+_MIX_KNOWN_MODEL_PREFIXES = frozenset({
+    "openai", "anthropic", "google", "deepseek", "zhipu", "mistral",
+    "meta", "qwen", "cohere", "moonshot", "xai", "nvidia", "bedrock",
+    "azure", "vertex", "openrouter",
+})
+_MIX_DATE_SLASH_RE = re.compile(r"^\d{4}/\d{1,2}/\d{1,2}$")
+_MIX_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_MIX_FILE_EXT_RE = re.compile(
+    r"\.(?:txt|log|json|jsonl|py|js|ts|tsx|jsx|md|yml|yaml|toml|csv|xml|html|css|"
+    r"pdf|xlsx|docx|pem|key|env|sh|cfg|ini|conf|db|sqlite|zip|tar|gz|bin|exe|dmg|pkg)$",
+    re.IGNORECASE,
+)
+_MIX_ARCH_TAG_RE = re.compile(r"^\((?:x86|x64|arm64|32-bit|64-bit)\)$", re.IGNORECASE)
+_MIX_VERSION_TAG_RE = re.compile(r"^v\d+(?:\.\d+)*$", re.IGNORECASE)
+_MIX_LEFT_PREFIX_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-"
+)
+_MIX_POSIX_ROOT_NAMES = (
+    r"Users|home|root|tmp|var|private|etc|opt|usr|Library|System|Volumes|mnt|media"
+)
+_MIX_PATH_START_RE = re.compile(
+    r"(?i)"
+    r"(?P<url>\bhttps?://[^\s'\"<>|;,)\]`\\]+)"
+    r"|(?P<file>\bfile:[^\s'\"<>|;,)\]`]*)"
+    r"|(?P<unc>\\\\[^\\/\s'\"<>|;,)\]`]+\\[^\\/\s'\"<>|;,)\]`]+(?:\\[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<uncfwd>//[^\\/\s'\"<>|;,)\]`]+/[^\\/\s'\"<>|;,)\]`]+(?:/[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<win>(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]`]*)"
+    rf"|(?P<winroot>\\(?:{_MIX_POSIX_ROOT_NAMES})(?:\\[^\s'\"<>|;,)\]`]*|\b))"
+    rf"|(?P<posixroot>/(?:{_MIX_POSIX_ROOT_NAMES})(?:/[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<tilde>(?<![A-Za-z0-9_~-])~[^\s/\\:'\"<>|;,)\]`~]{0,64}[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<posixmulti>(?<![A-Za-z0-9_.\-:])/(?:[^\s/'\"<>|;,)\]`]+/)+[^\s'\"<>|;,)\]`]*)"
+)
+_MIX_PATH_PREFIX_STOP = re.compile(
+    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
+)
+
+
+def _is_safe_mix_token_int(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _safe_mix_token_int(value: Any) -> int:
+    return value if _is_safe_mix_token_int(value) else 0
+
+
+def _coerce_mix_weight(raw: Any, model_name: str) -> Decimal:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid weight for {model_name!r}: bool is not allowed")
+    if isinstance(raw, int):
+        try:
+            as_float = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"invalid weight for {model_name!r}: value out of range") from exc
+        if not math.isfinite(as_float) or raw <= 0:
+            raise ValueError(f"invalid weight for {model_name!r}: must be finite and > 0")
+        return Decimal(raw)
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw <= 0.0:
+            raise ValueError(f"invalid weight for {model_name!r}: must be finite and > 0")
+        return Decimal(str(raw))
+    if isinstance(raw, Decimal):
+        if not raw.is_finite() or raw <= 0:
+            raise ValueError(f"invalid weight for {model_name!r}: must be finite and > 0")
+        try:
+            as_float = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f"invalid weight for {model_name!r}: value out of range") from exc
+        if not math.isfinite(as_float) or as_float <= 0.0:
+            raise ValueError(f"invalid weight for {model_name!r}: must be finite and > 0")
+        return raw
+    raise ValueError(f"invalid weight for {model_name!r}: expected int, float, or Decimal")
+
+
+def _parse_mix_allocations(allocations: Any) -> List[Tuple[str, Decimal]]:
+    from collections.abc import Mapping, Sequence as AbcSequence
+
+    if isinstance(allocations, Mapping):
+        raw_items = list(allocations.items())
+    elif isinstance(allocations, AbcSequence) and not isinstance(allocations, (str, bytes, bytearray)):
+        raw_items = []
+        for entry in allocations:
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise ValueError("invalid allocation entry: expected (model, weight) pair")
+            raw_items.append((entry[0], entry[1]))
+    else:
+        raise ValueError("invalid allocations: expected mapping or sequence of (model, weight) pairs")
+
+    if not raw_items:
+        raise ValueError("invalid allocations: must not be empty")
+
+    parsed: List[Tuple[str, Decimal]] = []
+    seen = set()
+    for raw_model, raw_weight in raw_items:
+        if not isinstance(raw_model, str):
+            raise ValueError("invalid model name in allocations: expected string")
+        model_name = raw_model.strip()
+        if not model_name:
+            raise ValueError("invalid model name in allocations: must not be empty")
+        if model_name in seen:
+            raise ValueError(f"duplicate model allocation: {model_name!r}")
+        seen.add(model_name)
+        weight_dec = _coerce_mix_weight(raw_weight, model_name)
+        parsed.append((model_name, weight_dec))
+    return parsed
+
+
+def _sanitize_mix_rate_slot(raw: Any) -> Optional[Decimal]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        try:
+            if not math.isfinite(float(raw)) or raw < 0:
+                return None
+        except OverflowError:
+            return None
+        return Decimal(raw)
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0.0:
+            return None
+        return Decimal(str(raw))
+    if isinstance(raw, Decimal):
+        if not raw.is_finite() or raw < 0:
+            return None
+        try:
+            if not math.isfinite(float(raw)):
+                return None
+        except OverflowError:
+            return None
+        return raw
+    return None
+
+
+def _sanitize_injected_rates_table(rates_table: Any) -> Dict[str, List[Optional[Decimal]]]:
+    from collections.abc import Mapping
+
+    if not isinstance(rates_table, Mapping):
+        raise ValueError("invalid rates_table: expected mapping or None")
+    cleaned: Dict[str, List[Optional[Decimal]]] = {}
+    for model_key, raw_rates in rates_table.items():
+        if not isinstance(model_key, str) or not isinstance(raw_rates, (list, tuple)):
+            continue
+        if len(raw_rates) != len(PART_NAMES):
+            continue
+        cleaned[model_key] = [_sanitize_mix_rate_slot(slot) for slot in raw_rates]
+    return cleaned
+
+
+def _apportion_mix_bucket(total: int, weight_fracs: Sequence[Decimal]) -> List[int]:
+    """Deterministically conserve integer bucket totals via largest remainder."""
+    if total <= 0 or not weight_fracs:
+        return [0] * len(weight_fracs)
+    total_dec = Decimal(total)
+    floors: List[int] = []
+    remainders: List[Tuple[Decimal, int]] = []
+    for idx, frac in enumerate(weight_fracs):
+        exact = total_dec * frac
+        floored = int(exact)
+        floors.append(floored)
+        remainders.append((exact - Decimal(floored), idx))
+    leftover = total - sum(floors)
+    if leftover > 0:
+        remainders.sort(key=lambda item: (-item[0], item[1]))
+        for _, idx in remainders[:leftover]:
+            floors[idx] += 1
+    return floors
+
+
+def _empty_token_bucket() -> Dict[str, int]:
+    return {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "total": 0,
+    }
+
+
+def simulate_model_mix(
+    records: Sequence[Any],
+    allocations: Union[Dict[str, Union[float, int, Decimal]], Sequence[Tuple[str, Union[float, int, Decimal]]]],
+    *,
+    rates_table: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Simulate a weighted multi-model routing mix using exact ``Decimal`` math.
+
+    Strictly read-only: never mutates ``records``, ``allocations``, or
+    ``rates_table``. Follows honest ``billing v=1`` pricing so missing vendor
+    rate slots for non-zero token buckets are never fabricated as ``$0``.
+    """
+    from . import outcomes, pricing_catalog, pricing_overrides, readers
+
+    if records is None or isinstance(records, (str, bytes, bytearray)):
+        raise ValueError("invalid records: expected sequence of record dicts")
+    try:
+        record_iter = iter(records)
+    except TypeError as exc:
+        raise ValueError("invalid records: expected iterable of record dicts") from exc
+
+    parsed_allocs = _parse_mix_allocations(allocations)
+    try:
+        total_weight = sum((w for _, w in parsed_allocs), Decimal(0))
+    except InvalidOperation as exc:
+        raise ValueError("invalid allocations: weight sum overflow") from exc
+    if not total_weight.is_finite() or total_weight <= 0:
+        raise ValueError("invalid allocations: weight sum must be finite and > 0")
+
+    normalized: List[Tuple[str, Decimal, Decimal]] = []
+    for model_name, weight_dec in parsed_allocs:
+        try:
+            frac = weight_dec / total_weight
+            pct = weight_dec * _HUNDRED / total_weight
+        except InvalidOperation as exc:
+            raise ValueError(f"invalid weight normalization for {model_name!r}") from exc
+        if not frac.is_finite() or not pct.is_finite():
+            raise ValueError(f"invalid weight normalization for {model_name!r}")
+        normalized.append((model_name, frac, pct))
+    normalized.sort(key=lambda item: (-item[2], item[0]))
+
+    use_injected = rates_table is not None
+    if use_injected:
+        active_rates = _sanitize_injected_rates_table(rates_table)
+        builtin_rates: Dict[str, List[Optional[Decimal]]] = {}
+        builtin_entries: Dict[str, Dict[str, Any]] = {}
+        catalog: Optional[Dict[str, Any]] = None
+        override_rates: Optional[Dict[str, List[Optional[Decimal]]]] = None
+    else:
+        active_rates = outcomes._reference_rates()
+        builtin_rates = outcomes._builtin_reference_rates()
+        builtin_entries = pricing_catalog.builtin_reference_entries()
+        catalog = pricing_catalog.load_catalog()
+        override_rates = pricing_overrides.to_decimal_rates()
+
+    parts_acc = [0, 0, 0, 0, 0]
+    total_records = 0
+    actual_cost_dec = Decimal(0)
+    actual_priced_records = 0
+    actual_unpriced_records = 0
+
+    for record in record_iter:
+        if not isinstance(record, dict):
+            continue
+        total_records += 1
+
+        b_parts, uncertain = readers.billing_view(record)
+        if not uncertain and all(_is_safe_mix_token_int(p) for p in b_parts):
+            replay_parts = list(b_parts)
+        else:
+            replay_parts = [
+                _safe_mix_token_int(record.get("input")),
+                _safe_mix_token_int(record.get("output")),
+                _safe_mix_token_int(record.get("cache_read")),
+                _safe_mix_token_int(record.get("cache_write")),
+                _safe_mix_token_int(_reasoning_tokens(record)),
+            ]
+        for idx in range(len(PART_NAMES)):
+            parts_acc[idx] += replay_parts[idx]
+
+        priced_parts, resolved_rates = outcomes._model_rates(record, active_rates)
+        if (
+            priced_parts is not None
+            and resolved_rates is not None
+            and all(_is_safe_mix_token_int(p) for p in priced_parts)
+        ):
+            rec_cost = sum(
+                (Decimal(part) * rate for part, rate in zip(priced_parts, resolved_rates)
+                 if rate is not None and part),
+                Decimal(0),
+            ) / _MILLION
+            if rec_cost.is_finite():
+                actual_cost_dec += rec_cost
+                actual_priced_records += 1
+            else:
+                actual_unpriced_records += 1
+        else:
+            actual_unpriced_records += 1
+
+    total_tokens_sum = sum(parts_acc)
+    total_tokens = {
+        "input": parts_acc[0],
+        "output": parts_acc[1],
+        "cache_read": parts_acc[2],
+        "cache_write": parts_acc[3],
+        "reasoning": parts_acc[4],
+        "total": total_tokens_sum,
+    }
+
+    if total_records == 0:
+        alloc_out = [
+            {
+                "model": model_name,
+                "weight_pct": _safe_round_decimal(pct, 4),
+                "allocated_tokens": _empty_token_bucket(),
+                "cost_usd": None,
+                "effective_usd_per_1m": None,
+                "priced": False,
+            }
+            for model_name, _frac, pct in normalized
+        ]
+        return {
+            "schema": MODEL_MIX_SCHEMA,
+            "status": "no_data",
+            "total_records": 0,
+            "total_tokens": total_tokens,
+            "actual_cost_usd": None,
+            "actual_complete": False,
+            "actual_priced_records": 0,
+            "actual_unpriced_records": 0,
+            "mix_cost_usd": None,
+            "mix_complete": False,
+            "savings_usd": None,
+            "savings_pct": None,
+            "allocations": alloc_out,
+        }
+
+    actual_complete = actual_unpriced_records == 0
+    if actual_priced_records > 0:
+        actual_cost_usd = _safe_round_decimal(actual_cost_dec, 6)
+    elif actual_complete:
+        actual_cost_usd = 0.0
+    else:
+        actual_cost_usd = None
+
+    weight_fracs = [frac for _, frac, _ in normalized]
+    apportioned = [_apportion_mix_bucket(parts_acc[idx], weight_fracs) for idx in range(len(PART_NAMES))]
+
+    mix_cost_dec = Decimal(0)
+    mix_complete = True
+    alloc_out = []
+
+    for row_idx, (model_name, frac, pct) in enumerate(normalized):
+        alloc_bucket = {
+            "input": apportioned[0][row_idx],
+            "output": apportioned[1][row_idx],
+            "cache_read": apportioned[2][row_idx],
+            "cache_write": apportioned[3][row_idx],
+            "reasoning": apportioned[4][row_idx],
+        }
+        alloc_bucket["total"] = sum(alloc_bucket.values())
+
+        if use_injected:
+            rates: Optional[List[Optional[Decimal]]] = active_rates.get(model_name)
+        else:
+            rates, _rate_source, _vendor = _resolve_model_rates(
+                model_name, active_rates, builtin_rates, builtin_entries, catalog,
+                overrides=override_rates,
+            )
+
+        if rates is None or len(rates) != len(PART_NAMES) or _has_missing_rate_for_parts(parts_acc, rates):
+            priced = False
+            cost_usd = None
+            eff_usd = None
+            mix_complete = False
+        else:
+            cost_dec = Decimal(0)
+            for part_tokens, rate in zip(parts_acc, rates):
+                if part_tokens > 0 and rate is not None:
+                    cost_dec += Decimal(part_tokens) * frac * rate / _MILLION
+            if not cost_dec.is_finite():
+                priced = False
+                cost_usd = None
+                eff_usd = None
+                mix_complete = False
+            else:
+                priced = True
+                mix_cost_dec += cost_dec
+                cost_usd = _safe_round_decimal(cost_dec, 6)
+                total_alloc_dec = Decimal(total_tokens_sum) * frac
+                if total_alloc_dec > 0:
+                    eff_usd = _safe_round_decimal(cost_dec * _MILLION / total_alloc_dec, 6)
+                else:
+                    eff_usd = None
+
+        alloc_out.append({
+            "model": model_name,
+            "weight_pct": _safe_round_decimal(pct, 4),
+            "allocated_tokens": alloc_bucket,
+            "cost_usd": cost_usd,
+            "effective_usd_per_1m": eff_usd,
+            "priced": priced,
+        })
+
+    if mix_complete and mix_cost_dec.is_finite():
+        mix_cost_usd = _safe_round_decimal(mix_cost_dec, 6)
+    else:
+        mix_cost_usd = None
+        if not mix_cost_dec.is_finite():
+            mix_complete = False
+
+    savings_usd: Optional[float] = None
+    savings_pct: Optional[float] = None
+    if (
+        actual_complete
+        and mix_complete
+        and actual_cost_dec.is_finite()
+        and mix_cost_dec.is_finite()
+        and actual_cost_usd is not None
+        and mix_cost_usd is not None
+    ):
+        diff_dec = actual_cost_dec - mix_cost_dec
+        savings_usd = _safe_round_decimal(diff_dec, 6)
+        if actual_cost_dec > 0:
+            savings_pct = _safe_round_decimal(diff_dec / actual_cost_dec * _HUNDRED, 2)
+
+    return {
+        "schema": MODEL_MIX_SCHEMA,
+        "status": "ok",
+        "total_records": total_records,
+        "total_tokens": total_tokens,
+        "actual_cost_usd": actual_cost_usd,
+        "actual_complete": actual_complete,
+        "actual_priced_records": actual_priced_records,
+        "actual_unpriced_records": actual_unpriced_records,
+        "mix_cost_usd": mix_cost_usd,
+        "mix_complete": mix_complete,
+        "savings_usd": savings_usd,
+        "savings_pct": savings_pct,
+        "allocations": alloc_out,
+    }
+
+
+def _strip_mix_ansi_and_ctrl(text: str) -> str:
+    """Single-pass O(N) stripper for 7/8-bit ANSI (incl. EOF-truncated) and controls."""
+    n = len(text)
+    out: List[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        code = ord(ch)
+        if ch == "\x1b":
+            if i + 1 >= n:
+                break
+            nxt = text[i + 1]
+            if nxt == "[":
+                i += 2
+                while i < n and 0x30 <= ord(text[i]) <= 0x3F:
+                    i += 1
+                while i < n and 0x20 <= ord(text[i]) <= 0x2F:
+                    i += 1
+                if i < n and 0x40 <= ord(text[i]) <= 0x7E:
+                    i += 1
+                continue
+            if nxt == "]":
+                i += 2
+                while i < n:
+                    c = text[i]
+                    if c == "\x07":
+                        i += 1
+                        break
+                    if c == "\x1b":
+                        if i + 1 < n and text[i + 1] == "\\":
+                            i += 2
+                        break
+                    i += 1
+                continue
+            if nxt in ("P", "X", "^", "_"):
+                i += 2
+                while i < n:
+                    if text[i] == "\x1b":
+                        if i + 1 < n and text[i + 1] == "\\":
+                            i += 2
+                        break
+                    i += 1
+                continue
+            if nxt in ("(", ")", "*", "+"):
+                i += 2
+                if i < n and 0x20 <= ord(text[i]) <= 0x7E:
+                    i += 1
+                continue
+            if 0x40 <= ord(nxt) <= 0x5F or nxt in ("\\", "-", "_"):
+                i += 2
+                continue
+            i += 1
+            continue
+        if code == 0x9B:
+            i += 1
+            while i < n and 0x30 <= ord(text[i]) <= 0x3F:
+                i += 1
+            while i < n and 0x20 <= ord(text[i]) <= 0x2F:
+                i += 1
+            if i < n and 0x40 <= ord(text[i]) <= 0x7E:
+                i += 1
+            continue
+        if code == 0x9D:
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\x07" or ord(c) == 0x9C:
+                    i += 1
+                    break
+                if c == "\x1b":
+                    if i + 1 < n and text[i + 1] == "\\":
+                        i += 2
+                    break
+                i += 1
+            continue
+        if code in (0x90, 0x98, 0x9E, 0x9F):
+            i += 1
+            while i < n:
+                c = text[i]
+                if ord(c) == 0x9C:
+                    i += 1
+                    break
+                if c == "\x1b":
+                    if i + 1 < n and text[i + 1] == "\\":
+                        i += 2
+                    break
+                i += 1
+            continue
+        if ch == "\r":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            out.append(" ")
+            continue
+        if ch in ("\n", "\t", "\x85", "\u2028", "\u2029"):
+            out.append(" ")
+            i += 1
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp"):
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_mix_non_path_slash_tok(tok: str) -> bool:
+    if _MIX_DATE_SLASH_RE.match(tok):
+        return True
+    low = tok.lower()
+    if low == "and/or":
+        return True
+    if "\\" not in tok and tok.count("/") == 1:
+        left, _, right = tok.partition("/")
+        if left and right and left.lower() in _MIX_KNOWN_MODEL_PREFIXES:
+            return True
+    return False
+
+
+def _peek_mix_path_continuation(text: str, start: int, max_words: int = 6) -> bool:
+    """Bounded O(1) lookahead to allow connectors inside multi-word filenames."""
+    n = len(text)
+    idx = start
+    for _ in range(max_words):
+        ws_start = idx
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx == ws_start or idx >= n:
+            return False
+        if text[idx] in _MIX_PATH_STOP_CHARS or text[idx] == ")":
+            return False
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MIX_PATH_STOP_CHARS and text[idx] != ")":
+            idx += 1
+        tok = text[tok_start:idx]
+        if not tok:
+            return False
+        if _MIX_PATH_PREFIX_STOP.match(tok) or _is_mix_non_path_slash_tok(tok):
+            return False
+        if tok.lower() in _MIX_PATH_STRONG_CONNECTORS:
+            return False
+        if "/" in tok or "\\" in tok:
+            return True
+        if _MIX_PATH_EXT_RE.search(tok):
+            return True
+        if tok.endswith("."):
+            return False
+    return False
+
+
+def _consume_mix_path_tail(text: str, start: int, initial_paren_depth: int = 0) -> int:
+    """Consume space-separated multi-word path segments in O(N) time."""
+    n = len(text)
+    best_end = start
+    idx = start
+    plain_run = 0
+    paren_depth = max(0, initial_paren_depth)
+    prev_tok = text[:start].rsplit(None, 1)[-1] if start > 0 else ""
+
+    if paren_depth > 0 and idx < n and text[idx] == ")":
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MIX_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        if idx > tok_start:
+            best_end = idx
+            prev_tok = text[tok_start:idx]
+
+    while idx < n:
+        ws_start = idx
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx == ws_start or idx >= n:
+            break
+        if text[idx] in _MIX_PATH_STOP_CHARS:
+            break
+        if text[idx] == ")" and paren_depth == 0:
+            break
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MIX_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        tok = text[tok_start:idx]
+        if not tok:
+            break
+        if _MIX_PATH_PREFIX_STOP.match(tok) or _is_mix_non_path_slash_tok(tok):
+            break
+        tok_low = tok.lower()
+        if tok_low in _MIX_PATH_STRONG_CONNECTORS:
+            break
+        if tok_low in _MIX_PATH_WEAK_CONNECTORS:
+            if _MIX_FILE_EXT_RE.search(prev_tok):
+                break
+            if not _peek_mix_path_continuation(text, idx):
+                break
+            plain_run += 1
+            if plain_run > 6:
+                break
+            prev_tok = tok
+            continue
+        if "/" in tok or "\\" in tok:
+            best_end = idx
+            plain_run = 0
+            prev_tok = tok
+            continue
+        if _MIX_PATH_EXT_RE.search(tok):
+            best_end = idx
+            plain_run = 0
+            prev_tok = tok
+            continue
+        if _MIX_ARCH_TAG_RE.match(tok):
+            best_end = idx
+            plain_run = 0
+            prev_tok = tok
+            continue
+        if (
+            _MIX_VERSION_TAG_RE.match(tok)
+            and _MIX_PATH_EXT_RE.search(prev_tok)
+            and not _MIX_FILE_EXT_RE.search(prev_tok)
+        ):
+            best_end = idx
+            plain_run = 0
+            prev_tok = tok
+            continue
+        if tok.endswith("."):
+            break
+        plain_run += 1
+        if plain_run > 6:
+            break
+        prev_tok = tok
+    return best_end
+
+
+def _redact_mix_local_paths(text: str) -> str:
+    """Redact local filesystem paths in strictly linear time while keeping URLs and model IDs."""
+    if not text:
+        return ""
+    out: List[str] = []
+    cursor = 0
+    n = len(text)
+    while cursor < n:
+        match = _MIX_PATH_START_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        group = match.lastgroup
+        start = match.start()
+        end = match.end()
+        if group == "url":
+            out.append(text[cursor:end])
+            cursor = end
+            continue
+        if group == "posixroot":
+            left = start
+            while left > cursor and text[left - 1] in _MIX_LEFT_PREFIX_CHARS:
+                left -= 1
+            start = left
+        head_seg = text[start:end]
+        init_depth = max(0, head_seg.count("(") - head_seg.count(")"))
+        end = _consume_mix_path_tail(text, end, initial_paren_depth=init_depth)
+        out.append(text[cursor:start])
+        out.append("[redacted]")
+        cursor = end
+    return "".join(out)
+
+
+def _sanitize_mix_md_cell(value: Any, *, lang: str) -> str:
+    if value is None:
+        return ""
+    text = _strip_mix_ansi_and_ctrl(str(value))
+    text = _redact_mix_local_paths(text)
+    text = text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+    if lang == "en":
+        text = text.replace("\u2013", "-").replace("\u2014", "-").replace("\u2192", "->")
+        text = text.encode("ascii", "replace").decode("ascii")
+    return text.strip()
+
+
+def _safe_mix_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (ValueError, TypeError, OverflowError, InvalidOperation):
+        return None
+    if not math.isfinite(num):
+        return None
+    return 0.0 if num == 0.0 else num
+
+
+def _safe_mix_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        try:
+            if not math.isfinite(float(value)):
+                return None
+        except OverflowError:
+            return None
+        return value
+    return None
+
+
+def _fmt_mix_usd(value: Any, na_text: str) -> str:
+    num = _safe_mix_float(value)
+    if num is None:
+        return na_text
+    disp = round(num, 2)
+    if disp == 0.0:
+        disp = 0.0
+    if disp < 0:
+        return f"-${abs(disp):,.2f}"
+    return f"${disp:,.2f}"
+
+
+def _fmt_mix_unit_usd(value: Any, na_text: str) -> str:
+    num = _safe_mix_float(value)
+    if num is None:
+        return na_text
+    if 0.0 < abs(num) < 0.01:
+        disp = round(num, 4)
+        if disp == 0.0:
+            disp = 0.0
+        return f"-${abs(disp):,.4f}" if disp < 0 else f"${disp:,.4f}"
+    disp = round(num, 2)
+    if disp == 0.0:
+        disp = 0.0
+    return f"-${abs(disp):,.2f}" if disp < 0 else f"${disp:,.2f}"
+
+
+def _fmt_mix_pct(value: Any, na_text: str) -> str:
+    num = _safe_mix_float(value)
+    if num is None:
+        return na_text
+    disp = round(num, 1)
+    if disp == 0.0:
+        disp = 0.0
+    return f"{disp:.1f}%"
+
+
+def _fmt_mix_weight(value: Any, na_text: str) -> str:
+    num = _safe_mix_float(value)
+    if num is None:
+        return na_text
+    one_dp = f"{num:.1f}"
+    if float(one_dp) == num:
+        return f"{one_dp}%"
+    trimmed = f"{num:.4f}".rstrip("0").rstrip(".")
+    if trimmed == "-0":
+        trimmed = "0"
+    return f"{trimmed}%"
+
+
+def _extract_mix_total_tokens(value: Any) -> Optional[int]:
+    if isinstance(value, dict):
+        return _safe_mix_int(value.get("total"))
+    return _safe_mix_int(value)
+
+
+def render_model_mix_markdown(report: Any, *, lang: str = "en") -> str:
+    """Render a compact bilingual GitHub Markdown card for ``simulate_model_mix``."""
+    lang_key = "zh" if isinstance(lang, str) and lang.strip().lower().startswith("zh") else "en"
+    na = "\u2014" if lang_key == "zh" else "-"
+    title = "### \u591a\u6a21\u578b\u6df7\u5408\u6a21\u62df" if lang_key == "zh" else "### Model mix simulation"
+
+    if not isinstance(report, dict) or report.get("status") == "no_data":
+        empty_msg = (
+            "\u6682\u65e0\u53ef\u7528\u4e8e\u6a21\u62df\u7684\u7528\u91cf\u8bb0\u5f55\u3002"
+            if lang_key == "zh"
+            else "No usage records found to simulate."
+        )
+        return f"{title}\n\n{empty_msg}"
+
+    raw_allocs = report.get("allocations")
+    valid_rows: List[Dict[str, Any]] = []
+    if isinstance(raw_allocs, (list, tuple)):
+        for row in raw_allocs:
+            if isinstance(row, dict):
+                valid_rows.append(row)
+
+    total_records = _safe_mix_int(report.get("total_records"))
+    if (total_records is None or total_records == 0) and not valid_rows:
+        empty_msg = (
+            "\u6682\u65e0\u53ef\u7528\u4e8e\u6a21\u62df\u7684\u7528\u91cf\u8bb0\u5f55\u3002"
+            if lang_key == "zh"
+            else "No usage records found to simulate."
+        )
+        return f"{title}\n\n{empty_msg}"
+
+    total_tok = _extract_mix_total_tokens(report.get("total_tokens"))
+    rec_s = f"{total_records:,}" if total_records is not None else na
+    tok_s = f"{total_tok:,}" if total_tok is not None else na
+    actual_complete = report.get("actual_complete") is True
+    mix_complete = report.get("mix_complete") is True
+    unpriced_recs = _safe_mix_int(report.get("actual_unpriced_records"))
+
+    actual_s = _fmt_mix_usd(report.get("actual_cost_usd"), na)
+    if actual_s != na and not actual_complete:
+        actual_s += " (\u4e0d\u5b8c\u6574)" if lang_key == "zh" else " (incomplete)"
+    mix_s = _fmt_mix_usd(report.get("mix_cost_usd"), na)
+    savings_s = _fmt_mix_usd(report.get("savings_usd"), na)
+    pct_s = _fmt_mix_pct(report.get("savings_pct"), na)
+    if savings_s != na and pct_s != na:
+        savings_disp = f"{savings_s} ({pct_s})"
+    else:
+        savings_disp = savings_s
+
+    if lang_key == "zh":
+        summary = (
+            f"\u6c47\u603b\uff1a{rec_s} \u6761\u8bb0\u5f55 | {tok_s} tokens"
+            f" | \u5b9e\u9645\u53c2\u8003\uff1a{actual_s}"
+            f" | \u6df7\u5408\u6a21\u62df\uff1a{mix_s}"
+            f" | \u9884\u8ba1\u8282\u7701\uff1a{savings_disp}"
+        )
+    else:
+        summary = (
+            f"Summary: {rec_s} records | {tok_s} tokens"
+            f" | Actual ref: {actual_s}"
+            f" | Mix sim: {mix_s}"
+            f" | Savings: {savings_disp}"
+        )
+
+    lines = [title, "", summary]
+
+    if not actual_complete or not mix_complete:
+        notes: List[str] = []
+        if not actual_complete:
+            if unpriced_recs is not None and unpriced_recs > 0:
+                notes.append(
+                    f"\u5b9e\u9645\u8bb0\u5f55\u4e2d\u6709 {unpriced_recs:,} \u6761\u672a\u5b9a\u4ef7"
+                    if lang_key == "zh"
+                    else f"{unpriced_recs:,} unpriced actual record(s)"
+                )
+            else:
+                notes.append(
+                    "\u5b9e\u9645\u8bb0\u5f55\u5b9a\u4ef7\u4e0d\u5b8c\u6574"
+                    if lang_key == "zh"
+                    else "actual pricing incomplete"
+                )
+        if not mix_complete:
+            notes.append(
+                "\u90e8\u5206\u76ee\u6807\u6a21\u578b\u7f3a\u5931\u53c2\u8003\u8d39\u7387"
+                if lang_key == "zh"
+                else "missing target model rate(s)"
+            )
+        if lang_key == "zh":
+            notes_s = "\uff1b".join(notes)
+            lines.append(
+                f"\u63d0\u793a\uff1a\u5b9a\u4ef7\u4e0d\u5b8c\u6574\uff08{notes_s}\uff1b\u7f3a\u5931\u8d39\u7387\u4e0d\u4f1a\u88ab\u89c6\u4e3a $0\uff09\u3002"
+            )
+        else:
+            lines.append(
+                f"Note: Incomplete pricing ({'; '.join(notes)}; missing rates are never treated as $0)."
+            )
+
+    if valid_rows:
+        lines.append("")
+        if lang_key == "zh":
+            lines.append("| \u6a21\u578b | \u6743\u91cd | Tokens | \u9884\u4f30\u82b1\u8d39 | \u5747\u4ef7 $/1M | \u5b9a\u4ef7 |")
+        else:
+            lines.append("| Model | Weight | Tokens | Est. cost | Eff. $/1M | Priced |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | :---: |")
+
+        for row in valid_rows:
+            raw_model = row.get("model")
+            model_s = _sanitize_mix_md_cell(raw_model, lang=lang_key) or na
+            weight_s = _fmt_mix_weight(row.get("weight_pct"), na)
+            alloc_tok = _extract_mix_total_tokens(row.get("allocated_tokens"))
+            alloc_tok_s = f"{alloc_tok:,}" if alloc_tok is not None else na
+            priced = row.get("priced") is True
+            cost_s = _fmt_mix_usd(row.get("cost_usd"), na) if priced else na
+            eff_s = _fmt_mix_unit_usd(row.get("effective_usd_per_1m"), na) if priced else na
+            if lang_key == "zh":
+                priced_s = "\u5df2\u5b9a\u4ef7" if priced else "\u672a\u5b9a\u4ef7"
+            else:
+                priced_s = "yes" if priced else "no"
+            lines.append(
+                f"| {model_s} | {weight_s} | {alloc_tok_s} | {cost_s} | {eff_s} | {priced_s} |"
+            )
+
     return "\n".join(lines)
 
 

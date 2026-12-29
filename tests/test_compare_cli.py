@@ -4035,5 +4035,494 @@ class CompareCacheSweepTests(unittest.TestCase):
         self.assertEqual(compare_cli._fmt_sweep_savings(-0.05, -0.5, "n/a"), "-$0.05 (-0.5%)")
 
 
+class ModelMixSimulatorTests(unittest.TestCase):
+    """Tests for simulate_model_mix and render_model_mix_markdown (#281)."""
+
+    def _billing_record(
+        self,
+        model: str,
+        inp: int = 0,
+        out: int = 0,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        reasoning: int = 0,
+        *,
+        uncertain: bool = False,
+        total_override=None,
+    ):
+        total = (inp + out + cache_read + cache_write + reasoning) if total_override is None else total_override
+        return {
+            "source": "claude",
+            "model": model,
+            "input": inp,
+            "output": out,
+            "cache_read": cache_read,
+            "cache_write": cache_write,
+            "reasoning": reasoning,
+            "total": total,
+            "billing": {
+                "v": 1,
+                "present": {
+                    "input": True,
+                    "output": True,
+                    "cache_read": True,
+                    "cache_write": True,
+                    "thoughts": True,
+                },
+                "raw": {
+                    "input": inp,
+                    "output": out,
+                    "cache_read": cache_read,
+                    "cache_write": cache_write,
+                    "thoughts": reasoning,
+                },
+                "parts": [inp, out, cache_read, cache_write, reasoning],
+                "uncertain": uncertain,
+                "reasons": [],
+            },
+        }
+
+    def test_schema_constant_and_exact_decimal_math(self):
+        import copy
+        from decimal import Decimal
+        import math
+
+        self.assertEqual(compare_cli.MODEL_MIX_SCHEMA, "tokens.compare_model_mix.v1")
+        rates = {
+            "flagship": [Decimal("10"), Decimal("40"), Decimal("1"), Decimal("12"), Decimal("40")],
+            "mid": [Decimal("2"), Decimal("8"), Decimal("0.2"), Decimal("2.4"), Decimal("8")],
+            "budget": [Decimal("0.5"), Decimal("2"), Decimal("0.05"), Decimal("0.6"), Decimal("2")],
+        }
+        records = [
+            self._billing_record("flagship", inp=1_000_000, out=500_000, cache_read=2_000_000, cache_write=100_000, reasoning=50_000),
+        ]
+        allocs = {"budget": 30, "flagship": 20, "mid": 50}
+        snap_recs = copy.deepcopy(records)
+        snap_allocs = copy.deepcopy(allocs)
+        snap_rates = copy.deepcopy(rates)
+
+        report = compare_cli.simulate_model_mix(records, allocs, rates_table=rates)
+        self.assertEqual(records, snap_recs)
+        self.assertEqual(allocs, snap_allocs)
+        self.assertEqual(rates, snap_rates)
+        self.assertEqual(report["schema"], compare_cli.MODEL_MIX_SCHEMA)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["total_records"], 1)
+        self.assertTrue(report["actual_complete"])
+        self.assertEqual(report["actual_unpriced_records"], 0)
+        self.assertTrue(report["mix_complete"])
+
+        # actual = 1*10 + 0.5*40 + 2*1 + 0.1*12 + 0.05*40 = 10 + 20 + 2 + 1.2 + 2 = 35.2
+        actual_expected = Decimal("35.2")
+        mix_expected = (
+            actual_expected * Decimal("0.2")
+            + (actual_expected * Decimal("0.2")) * Decimal("0.5")
+            + (actual_expected * Decimal("0.05")) * Decimal("0.3")
+        )
+        self.assertEqual(report["actual_cost_usd"], float(round(actual_expected, 6)))
+        self.assertEqual(report["mix_cost_usd"], float(round(mix_expected, 6)))
+        self.assertEqual(report["savings_usd"], float(round(actual_expected - mix_expected, 6)))
+        expected_pct = round(float((actual_expected - mix_expected) / actual_expected * Decimal(100)), 2)
+        self.assertEqual(report["savings_pct"], expected_pct)
+
+        # Deterministic sort by (-weight_pct, model)
+        self.assertEqual([row["model"] for row in report["allocations"]], ["mid", "budget", "flagship"])
+        self.assertEqual([row["weight_pct"] for row in report["allocations"]], [50.0, 30.0, 20.0])
+
+        # Bucket conservation
+        for bucket in ("input", "output", "cache_read", "cache_write", "reasoning", "total"):
+            self.assertEqual(
+                sum(row["allocated_tokens"][bucket] for row in report["allocations"]),
+                report["total_tokens"][bucket],
+            )
+
+        # Strict JSON (no NaN/Inf) and no -0.0
+        dumped = json.dumps(report, allow_nan=False)
+        self.assertNotIn("-0.0", dumped)
+        for key in ("actual_cost_usd", "mix_cost_usd", "savings_usd", "savings_pct"):
+            val = report[key]
+            if val == 0:
+                self.assertGreater(math.copysign(1.0, val), 0.0)
+
+        # Sequence-of-tuples weights summing to 1.0 produce identical result
+        report_frac = compare_cli.simulate_model_mix(
+            records,
+            [("flagship", 0.2), ("mid", 0.5), ("budget", 0.3)],
+            rates_table=rates,
+        )
+        self.assertEqual(report_frac, report)
+
+    def test_builtin_rates_and_equal_weight_tiebreak_conservation(self):
+        from decimal import Decimal
+
+        records = [
+            self._billing_record("claude-opus-5.5", inp=1001, out=333, cache_read=777, cache_write=11, reasoning=0),
+        ]
+        report = compare_cli.simulate_model_mix(
+            records,
+            [
+                ("claude-sonnet-5.5", Decimal("1")),
+                ("claude-opus-5.5", Decimal("1")),
+                ("claude-haiku-5.5", Decimal("1")),
+            ],
+        )
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["actual_complete"])
+        self.assertTrue(report["mix_complete"])
+        # Equal weights break ties alphabetically by model name
+        self.assertEqual(
+            [row["model"] for row in report["allocations"]],
+            ["claude-haiku-5.5", "claude-opus-5.5", "claude-sonnet-5.5"],
+        )
+        for bucket in ("input", "output", "cache_read", "cache_write", "reasoning", "total"):
+            self.assertEqual(
+                sum(row["allocated_tokens"][bucket] for row in report["allocations"]),
+                report["total_tokens"][bucket],
+            )
+        json.dumps(report, allow_nan=False)
+
+        # Non-zero reasoning on Claude (missing reasoning slot) is honestly unpriced
+        unpriced_reasoning = compare_cli.simulate_model_mix(
+            [self._billing_record("claude-opus-5.5", inp=1001, out=333, reasoning=5)],
+            {"claude-sonnet-5.5": 100},
+        )
+        self.assertFalse(unpriced_reasoning["actual_complete"])
+        self.assertFalse(unpriced_reasoning["mix_complete"])
+        self.assertIsNone(unpriced_reasoning["mix_cost_usd"])
+        self.assertIsNone(unpriced_reasoning["savings_usd"])
+
+    def test_honest_unpriced_missing_slots_and_billing_evidence(self):
+        from decimal import Decimal
+
+        rates = {
+            "priced-a": [Decimal("2"), Decimal("4"), Decimal("0.2"), None, Decimal("4")],
+            "missing-cw": [Decimal("1"), Decimal("2"), Decimal("0.1"), None, Decimal("2")],
+        }
+        # Zero cache_write => priced-a IS priceable even though slot 3 is None
+        rec_no_cw = [self._billing_record("priced-a", inp=1_000_000, out=500_000)]
+        ok_rep = compare_cli.simulate_model_mix(rec_no_cw, {"missing-cw": 100}, rates_table=rates)
+        self.assertTrue(ok_rep["actual_complete"])
+        self.assertTrue(ok_rep["mix_complete"])
+        self.assertTrue(ok_rep["allocations"][0]["priced"])
+        self.assertEqual(ok_rep["savings_pct"], 50.0)
+
+        # Non-zero cache_write => missing-cw is honestly unpriced, never $0
+        rec_with_cw = [self._billing_record("priced-a", inp=1_000_000, cache_write=100)]
+        unp_rep = compare_cli.simulate_model_mix(rec_with_cw, {"missing-cw": 100}, rates_table=rates)
+        self.assertFalse(unp_rep["actual_complete"])
+        self.assertEqual(unp_rep["actual_unpriced_records"], 1)
+        self.assertIsNone(unp_rep["actual_cost_usd"])
+        self.assertFalse(unp_rep["mix_complete"])
+        self.assertIsNone(unp_rep["mix_cost_usd"])
+        self.assertIsNone(unp_rep["savings_usd"])
+        self.assertIsNone(unp_rep["savings_pct"])
+        self.assertFalse(unp_rep["allocations"][0]["priced"])
+        self.assertIsNone(unp_rep["allocations"][0]["cost_usd"])
+        self.assertIsNone(unp_rep["allocations"][0]["effective_usd_per_1m"])
+
+        # Missing billing dict => actual_unpriced_records incremented, savings None
+        no_billing_rec = [{"model": "priced-a", "input": 1000, "output": 500, "total": 1500}]
+        nb_rep = compare_cli.simulate_model_mix(
+            no_billing_rec,
+            {"missing-cw": 100},
+            rates_table=rates,
+        )
+        self.assertFalse(nb_rep["actual_complete"])
+        self.assertEqual(nb_rep["actual_unpriced_records"], 1)
+        self.assertIsNone(nb_rep["actual_cost_usd"])
+        self.assertTrue(nb_rep["mix_complete"])
+        self.assertIsNone(nb_rep["savings_usd"])
+        self.assertIsNone(nb_rep["savings_pct"])
+
+        # Zero-token priced record => actual == 0 => savings_pct is None, no -0.0
+        zero_rec = [self._billing_record("priced-a")]
+        z_rep = compare_cli.simulate_model_mix(zero_rec, {"missing-cw": 100}, rates_table=rates)
+        self.assertEqual(z_rep["actual_cost_usd"], 0.0)
+        self.assertEqual(z_rep["mix_cost_usd"], 0.0)
+        self.assertEqual(z_rep["savings_usd"], 0.0)
+        self.assertIsNone(z_rep["savings_pct"])
+
+        # Unknown target model => mix_complete=False even if actual is priced
+        unk_rep = compare_cli.simulate_model_mix(rec_no_cw, {"no-such-model": 100}, rates_table=rates)
+        self.assertTrue(unk_rep["actual_complete"])
+        self.assertFalse(unk_rep["mix_complete"])
+        self.assertIsNone(unk_rep["mix_cost_usd"])
+        self.assertIsNone(unk_rep["savings_usd"])
+
+    def test_allocation_validation_and_malformed_records(self):
+        from decimal import Decimal
+
+        rates = {"m": [Decimal("1"), Decimal("1"), Decimal("1"), Decimal("1"), Decimal("1")]}
+        bad_allocations = [
+            {},
+            [],
+            None,
+            "m:50",
+            b"m:50",
+            {"m"},
+            [("m",)],
+            [("m", 10, 20)],
+            {"": 10},
+            {"   ": 10},
+            {123: 10},
+            [("m", 50), (" m ", 50)],
+            {"m": True},
+            {"m": False},
+            {"m": float("nan")},
+            {"m": float("inf")},
+            {"m": float("-inf")},
+            {"m": 0},
+            {"m": -1},
+            {"m": 10**400},
+            {"m": Decimal("NaN")},
+            {"m": Decimal("Infinity")},
+            {"m": Decimal("1e400")},
+            {"m": "50"},
+            {"m": None},
+        ]
+        for bad in bad_allocations:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    compare_cli.simulate_model_mix([], bad, rates_table=rates)
+
+        # Invalid rates_table type
+        with self.assertRaises(ValueError):
+            compare_cli.simulate_model_mix([], {"m": 100}, rates_table="bad")
+
+        # Empty / all-malformed records => no_data
+        empty_rep = compare_cli.simulate_model_mix([None, "bad", 123, 3.14], {"m": 100}, rates_table=rates)
+        self.assertEqual(empty_rep["status"], "no_data")
+        self.assertEqual(empty_rep["total_records"], 0)
+        self.assertIsNone(empty_rep["mix_cost_usd"])
+        self.assertIsNone(empty_rep["savings_usd"])
+
+        # Malformed numeric fields inside record never crash or become NaN/10**400
+        weird_recs = [
+            {
+                "model": "m",
+                "input": True,
+                "output": float("nan"),
+                "cache_read": float("inf"),
+                "cache_write": -50,
+                "reasoning": 10**400,
+                "total": 10**400,
+            }
+        ]
+        weird_rep = compare_cli.simulate_model_mix(weird_recs, {"m": 100}, rates_table=rates)
+        self.assertEqual(weird_rep["status"], "ok")
+        self.assertEqual(weird_rep["total_tokens"]["total"], 0)
+        self.assertFalse(weird_rep["actual_complete"])
+        json.dumps(weird_rep, allow_nan=False)
+
+    def test_markdown_bilingual_cards_and_no_empty_table(self):
+        import copy
+        from decimal import Decimal
+
+        rates = {
+            "big": [Decimal("10"), Decimal("30"), Decimal("1"), Decimal("12"), Decimal("30")],
+            "small": [Decimal("1"), Decimal("3"), Decimal("0.1"), Decimal("1.2"), Decimal("3")],
+        }
+        records = [self._billing_record("big", inp=500_000, out=200_000)]
+        report = compare_cli.simulate_model_mix(records, {"big": 30, "small": 70}, rates_table=rates)
+        snap = copy.deepcopy(report)
+
+        md_en = compare_cli.render_model_mix_markdown(report, lang="en")
+        self.assertEqual(report, snap)
+        md_en.encode("cp1252")
+        md_en.encode("ascii")
+        for forbidden in ("\u2013", "\u2014", "\u2192"):
+            self.assertNotIn(forbidden, md_en)
+        self.assertIn("| Model | Weight | Tokens | Est. cost | Eff. $/1M | Priced |", md_en)
+
+        md_zh = compare_cli.render_model_mix_markdown(report, lang="zh")
+        self.assertIn("| \u6a21\u578b | \u6743\u91cd | Tokens | \u9884\u4f30\u82b1\u8d39 | \u5747\u4ef7 $/1M | \u5b9a\u4ef7 |", md_zh)
+        self.assertIn("\u5df2\u5b9a\u4ef7", md_zh)
+
+        # No-data card must not render an empty table
+        no_data = compare_cli.simulate_model_mix([], {"big": 100}, rates_table=rates)
+        for lang, missing_tok in (("en", "-"), ("zh", "\u2014")):
+            md_empty = compare_cli.render_model_mix_markdown(no_data, lang=lang)
+            self.assertNotIn("| --- |", md_empty)
+            if lang == "en":
+                md_empty.encode("cp1252")
+                md_empty.encode("ascii")
+            self.assertIsNotNone(missing_tok)
+
+        # Incomplete pricing emits honest warning note and missing placeholder
+        inc_report = compare_cli.simulate_model_mix(
+            records,
+            {"big": 50, "missing-model": 50},
+            rates_table=rates,
+        )
+        inc_en = compare_cli.render_model_mix_markdown(inc_report, lang="en")
+        inc_en.encode("cp1252")
+        self.assertIn("Incomplete pricing", inc_en)
+        self.assertIn(" | - | - | no |", inc_en)
+        inc_zh = compare_cli.render_model_mix_markdown(inc_report, lang="zh")
+        self.assertIn("\u5b9a\u4ef7\u4e0d\u5b8c\u6574", inc_zh)
+        self.assertIn(" | \u2014 | \u2014 | \u672a\u5b9a\u4ef7 |", inc_zh)
+
+    def test_markdown_red_team_sanitization_paths_and_redos(self):
+        import time
+
+        evil_models = [
+            "codex \x1b[31;42",
+            "codex \x9b31;42",
+            "codex \x1b(Bname\x1b(",
+            "ok \x1b]0;OSC_EOF",
+            "ok \x1bPDCS_EOF",
+            "ok \x1b_APC_EOF",
+            "ok \x1b^PM_EOF",
+            "ok \x1bXSOS_EOF",
+            "ok \x9d0;C1_OSC",
+            "ok \x90C1_DCS",
+            "ok \x9fC1_APC",
+            "bidi\u202e\u200b\u200f\ufeffline1\nline2\u2028line3\u2029line4",
+            r"pipe\|and`tick",
+            r"C:\Program Files (x86)\My.App v2\sub dir\notes with spaces.md",
+            r"C:\Program Files (x86)",
+            r"C:\Program Files (x86)\My.App v2",
+            "/Users/alice smith/Node.js Projects/foo bar baz.txt openai/gpt-5",
+            "/Users/alice/My (Work)/app/secret.json zhipu/glm-5.4 2026/12/29 and/or",
+            "(see /Users/bob/private.log)",
+            "file:///Users/alice/notes with spaces.md",
+            r"\\server\share\My.App v2\foo bar baz.txt",
+            "~alice/docs/notes with spaces.md",
+            "https://example.com/a/b",
+        ]
+        report = {
+            "status": "ok",
+            "total_records": 10**5000,
+            "total_tokens": {"total": float("nan")},
+            "actual_cost_usd": float("inf"),
+            "actual_complete": False,
+            "actual_unpriced_records": -0.0,
+            "mix_cost_usd": -0.0,
+            "mix_complete": True,
+            "savings_usd": float("-inf"),
+            "savings_pct": -0.0,
+            "allocations": [
+                None,
+                "bad",
+                *[
+                    {
+                        "model": m,
+                        "weight_pct": float("nan") if i == 0 else -0.0 if i == 1 else 1.0,
+                        "allocated_tokens": 10**5000 if i == 0 else {"total": 100},
+                        "cost_usd": float("inf") if i == 0 else -0.0001,
+                        "effective_usd_per_1m": -0.0,
+                        "priced": "yes" if i == 0 else True,
+                    }
+                    for i, m in enumerate(evil_models)
+                ],
+            ],
+        }
+        md = compare_cli.render_model_mix_markdown(report, lang="en")
+        md.encode("cp1252")
+        md.encode("ascii")
+
+        for leaked in (
+            "31;42", "OSC_EOF", "DCS_EOF", "APC_EOF", "PM_EOF", "SOS_EOF",
+            "C1_OSC", "C1_DCS", "C1_APC", "\x1b", "\x9b", "\x9d", "\u202e", "\u200b",
+            "Program Files", "x86", "My.App", "Node.js", "notes with spaces.md",
+            "foo bar baz.txt", "alice", "secret.json", "private.log", "server",
+            "nan", "inf", "-$0.00", "-0.0%",
+        ):
+            self.assertNotIn(leaked, md)
+
+        for preserved in (
+            "https://example.com/a/b",
+            "openai/gpt-5",
+            "zhipu/glm-5.4",
+            "2026/12/29",
+            "and/or",
+            "(see [redacted])",
+        ):
+            self.assertIn(preserved, md)
+
+        # Constant column count on every table row (escaped '\' before '|')
+        table_lines = [line for line in md.splitlines() if line.startswith("|")]
+        self.assertGreater(len(table_lines), 2)
+        for line in table_lines:
+            # Count unescaped pipes
+            unesc = 0
+            idx = 0
+            while idx < len(line):
+                if line[idx] == "\\":
+                    idx += 2
+                    continue
+                if line[idx] == "|":
+                    unesc += 1
+                idx += 1
+            self.assertEqual(unesc, 7, line)
+
+        # Malformed top-level report degrades safely without empty table
+        for bad_rep in (None, "bad", 123, [], {}):
+            bad_md = compare_cli.render_model_mix_markdown(bad_rep, lang="en")
+            bad_md.encode("ascii")
+            self.assertNotIn("| --- |", bad_md)
+
+        # 50KB ReDoS budget < 0.5s
+        adversarial = [
+            "/Users/" + "a " * 25000,
+            "/a/" * 17000,
+            "C:\\" + "a " * 25000,
+            "\x1b[" + "31;" * 16000,
+            "\x1b]0;" + "a" * 50000,
+            "\x1b]" * 25000,
+            "/tmp/a " + "with " * 10000 + "b.txt",
+        ]
+        for payload in adversarial:
+            t0 = time.monotonic()
+            out_md = compare_cli.render_model_mix_markdown(
+                {
+                    "status": "ok",
+                    "total_records": 1,
+                    "total_tokens": {"total": 1},
+                    "actual_complete": True,
+                    "mix_complete": True,
+                    "allocations": [
+                        {
+                            "model": payload,
+                            "weight_pct": 100.0,
+                            "allocated_tokens": 1,
+                            "cost_usd": 0.01,
+                            "effective_usd_per_1m": 10.0,
+                            "priced": True,
+                        }
+                    ],
+                },
+                lang="en",
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5, f"ReDoS budget exceeded: {elapsed:.3f}s")
+            out_md.encode("cp1252")
+
+    def test_compare_cli_cold_import_no_heavy_modules(self):
+        import os
+        import subprocess
+        import sys
+
+        env = {"PYTHONPATH": str(SRC)}
+        for key in ("SystemRoot", "SYSTEMROOT", "PATH"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        script = (
+            "import sys\n"
+            "import tokens_cli.compare_cli\n"
+            "banned = ('subprocess', 'urllib', 'shutil', 'tempfile', 'calendar', 'sqlite3', 'hashlib')\n"
+            "loaded = [m for m in banned if m in sys.modules]\n"
+            "assert not loaded, f'unexpected heavy imports: {loaded}'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
