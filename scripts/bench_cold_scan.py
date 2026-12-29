@@ -32,9 +32,12 @@ except ImportError:  # pragma: no cover - Windows fallback
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from tokens_cli import config, readers  # noqa: E402
+from tokens_cli import ccr_usage, config, readers  # noqa: E402
 
 SUPPORTED_SOURCES = ("claude", "codex", "gemini", "opencode", "cline", "pi", "qwen")
+EXTENDED_SOURCES = ("ccr",)
+SELECTABLE_SOURCES = SUPPORTED_SOURCES + EXTENDED_SOURCES
+_CCR_NOISE_RATIO = 9  # /v1/messages noise rows per direct-routed row
 
 _BASE_EPOCH_MS = 1794304800000  # 2026-11-10T10:00:00Z
 _BASE_ISO = "2026-11-10T10:00:00Z"
@@ -43,6 +46,39 @@ CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, slug tex
   directory text NOT NULL, time_created integer NOT NULL);
 CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL,
   seq integer NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+"""
+_CCR_SCHEMA = """
+CREATE TABLE usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    client TEXT NOT NULL DEFAULT 'unknown',
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT 'unknown',
+    logical_model TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'unknown',
+    credential_id TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    cost_source TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX usage_events_path_idx ON usage_events(path);
+CREATE INDEX usage_events_created_at_idx ON usage_events(created_at);
+"""
+_CCR_INSERT_SQL = """
+INSERT INTO usage_events (
+    created_at, request_id, client, method, path, model,
+    logical_model, provider, credential_id, status_code,
+    duration_ms, input_tokens, output_tokens,
+    cache_read_tokens, cache_write_tokens, total_tokens
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _REDIRECTED_ENV_KEYS = (
@@ -58,6 +94,8 @@ _REDIRECTED_ENV_KEYS = (
     "PI_CODING_AGENT_DIR",
     "TOKENS_QWEN_DIR",
     "QWEN_HOME",
+    "TOKENS_CCR_DB",
+    "TOKENS_CCR_INCLUDE_ANTHROPIC",
     "TOKENS_PROJECT_ROOTS",
 )
 
@@ -371,6 +409,83 @@ def _generate_qwen(root: Path, small_files: int, small_lines: int) -> None:
             json.dump({"sessionId": f"qwen-{number:04d}", "messages": messages}, handle)
 
 
+def _ccr_direct_row(index: int, tokens: int = 100) -> tuple[Any, ...]:
+    out = tokens // 2
+    cache_read = tokens * 2
+    cache_write = 10
+    total = tokens + out + cache_read + cache_write
+    return (
+        _BASE_ISO,
+        f"ccr-req-{index:08d}",
+        "synthetic",
+        "POST",
+        "/v1/chat/completions",
+        "claude-opus-5-5",
+        "zhipu/glm-5.4",
+        "zhipu",
+        "",
+        200,
+        250,
+        tokens,
+        out,
+        cache_read,
+        cache_write,
+        total,
+    )
+
+
+def _ccr_noise_row(index: int, tokens: int = 500) -> tuple[Any, ...]:
+    out = tokens // 2
+    cache_read = tokens * 2
+    cache_write = 50
+    total = tokens + out + cache_read + cache_write
+    return (
+        _BASE_ISO,
+        f"ccr-anth-{index:08d}",
+        "synthetic",
+        "POST",
+        "/v1/messages",
+        "claude-opus-5-5",
+        "",
+        "anthropic",
+        "",
+        200,
+        120,
+        tokens,
+        out,
+        cache_read,
+        cache_write,
+        total,
+    )
+
+
+def _generate_ccr(root: Path, small_files: int, small_lines: int) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    db_path = root / "usage.sqlite"
+    direct_count = max(0, small_files) * max(0, small_lines)
+    batch_size = 5000
+    with closing(sqlite3.connect(str(db_path))) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(_CCR_SCHEMA)
+        if direct_count > 0:
+            batch: list[tuple[Any, ...]] = []
+            noise_index = 0
+            for index in range(direct_count):
+                for _ in range(_CCR_NOISE_RATIO):
+                    batch.append(_ccr_noise_row(noise_index))
+                    noise_index += 1
+                    if len(batch) >= batch_size:
+                        con.executemany(_CCR_INSERT_SQL, batch)
+                        batch.clear()
+                batch.append(_ccr_direct_row(index))
+                if len(batch) >= batch_size:
+                    con.executemany(_CCR_INSERT_SQL, batch)
+                    batch.clear()
+            if batch:
+                con.executemany(_CCR_INSERT_SQL, batch)
+        con.commit()
+
+
 def _generate_source(
     source: str,
     root: Path,
@@ -392,6 +507,8 @@ def _generate_source(
         _generate_pi(root, small_files, small_lines)
     elif source == "qwen":
         _generate_qwen(root, small_files, small_lines)
+    elif source == "ccr":
+        _generate_ccr(root, small_files, small_lines)
     else:  # pragma: no cover - guarded by CLI parser
         raise ValueError(f"unsupported source: {source}")
 
@@ -533,6 +650,16 @@ def _append_incremental(source: str, root: Path) -> None:
             json.dump(payload, handle)
         return
 
+    if source == "ccr":
+        db_path = root / "usage.sqlite"
+        if not db_path.is_file():
+            _generate_ccr(root, 0, 0)
+        with closing(sqlite3.connect(str(db_path))) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute(_CCR_INSERT_SQL, _ccr_direct_row(inc_index))
+            con.commit()
+        return
+
     raise ValueError(f"unsupported source: {source}")  # pragma: no cover
 
 
@@ -562,21 +689,12 @@ def _records_per_sec(records: int, seconds: float) -> float:
     return round(rate, 2) if math.isfinite(rate) else 0.0
 
 
-def _measure(
+def _build_measure_result(
     label: str,
-    *,
-    sources: list[str] | None = None,
-    profile: bool = False,
+    elapsed: float,
+    records: list[dict[str, Any]],
+    profiler: cProfile.Profile | None = None,
 ) -> dict[str, Any]:
-    target_sources = list(sources) if sources is not None else ["claude"]
-    profiler = cProfile.Profile() if profile else None
-    if profiler is not None:
-        profiler.enable()
-    started = time.perf_counter()
-    records = readers.read_all(sources=target_sources, use_cache=True)
-    elapsed = time.perf_counter() - started
-    if profiler is not None:
-        profiler.disable()
     count = len(records)
     result: dict[str, Any] = {
         "label": label,
@@ -597,18 +715,55 @@ def _measure(
     return result
 
 
+def _measure(
+    label: str,
+    *,
+    sources: list[str] | None = None,
+    profile: bool = False,
+) -> dict[str, Any]:
+    target_sources = list(sources) if sources is not None else ["claude"]
+    profiler = cProfile.Profile() if profile else None
+    if profiler is not None:
+        profiler.enable()
+    started = time.perf_counter()
+    records = readers.read_all(sources=target_sources, use_cache=True)
+    elapsed = time.perf_counter() - started
+    if profiler is not None:
+        profiler.disable()
+    return _build_measure_result(label, elapsed, records, profiler)
+
+
+def _measure_ccr(
+    label: str,
+    db_path: Path,
+    *,
+    profile: bool = False,
+) -> dict[str, Any]:
+    resolved = ccr_usage.resolve_db_path() if os.environ.get(ccr_usage.ENV_DB) else ""
+    target = resolved or str(db_path)
+    profiler = cProfile.Profile() if profile else None
+    if profiler is not None:
+        profiler.enable()
+    started = time.perf_counter()
+    records, _partial = ccr_usage.parse_state(target)
+    elapsed = time.perf_counter() - started
+    if profiler is not None:
+        profiler.disable()
+    return _build_measure_result(label, elapsed, records, profiler)
+
+
 def _parse_sources_arg(raw: str) -> list[str]:
     parts = [item.strip().lower() for item in raw.split(",")]
     if not raw.strip() or any(not part for part in parts):
         raise ValueError(
-            f"invalid --sources value; choose from {', '.join(SUPPORTED_SOURCES)}"
+            f"invalid --sources value; choose from {', '.join(SELECTABLE_SOURCES)}"
         )
     selected: list[str] = []
     seen: set[str] = set()
     for part in parts:
-        if part not in SUPPORTED_SOURCES:
+        if part not in SELECTABLE_SOURCES:
             raise ValueError(
-                f"unknown source '{part}'; choose from {', '.join(SUPPORTED_SOURCES)}"
+                f"unknown source '{part}'; choose from {', '.join(SELECTABLE_SOURCES)}"
             )
         if part in seen:
             raise ValueError(f"duplicate source '{part}' in --sources")
@@ -690,10 +845,11 @@ def _format_markdown(
     *,
     budget_cold_ms: float | None,
     budget_warm_ms: float | None,
+    budget_inc_ms: float | None = None,
     budget_rss_mb: float | None,
 ) -> str:
     budgets_configured = any(
-        b is not None for b in (budget_cold_ms, budget_warm_ms, budget_rss_mb)
+        b is not None for b in (budget_cold_ms, budget_warm_ms, budget_inc_ms, budget_rss_mb)
     )
     budget_status = _format_budget_status(violations, budgets_configured)
     rss_label = f"{_format_rss(peak_rss_mb)} MB" if peak_rss_mb is not None else "n/a"
@@ -770,7 +926,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         action=_OnceAction,
-        help=f"Comma-separated sources ({','.join(SUPPORTED_SOURCES)}); default: claude",
+        help=f"Comma-separated sources ({','.join(SELECTABLE_SOURCES)}); default: claude",
     )
     source_group.add_argument(
         "--all-sources",
@@ -790,6 +946,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--budget-cold-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if cold_ms exceeds MS")
     parser.add_argument("--budget-warm-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if warm_ms exceeds MS")
+    parser.add_argument("--budget-inc-ms", type=str, default=None, action=_OnceAction, help="Fail (exit 1) if incremental_ms exceeds MS")
     parser.add_argument(
         "--budget-rss-mb",
         type=str,
@@ -832,6 +989,7 @@ def _configure_sandbox(sandbox: Path, cache_dir: Path) -> dict[str, Path]:
         "cline": sandbox / "cline",
         "pi": sandbox / "pi",
         "qwen": sandbox / "qwen",
+        "ccr": sandbox / "ccr",
     }
     home_dir = sandbox / "home"
     out_dir = sandbox / "out"
@@ -876,6 +1034,8 @@ def _configure_sandbox(sandbox: Path, cache_dir: Path) -> dict[str, Path]:
     os.environ["PI_CODING_AGENT_DIR"] = str(roots["pi"])
     os.environ["TOKENS_QWEN_DIR"] = str(roots["qwen"])
     os.environ["QWEN_HOME"] = ""
+    os.environ["TOKENS_CCR_DB"] = str(roots["ccr"] / "usage.sqlite")
+    os.environ["TOKENS_CCR_INCLUDE_ANTHROPIC"] = ""
     os.environ["TOKENS_PROJECT_ROOTS"] = ""
     return roots
 
@@ -924,6 +1084,24 @@ def _run_source_bench(
     config.CACHE_FILE = str(source_cache / "records-v8.json")
     _generate_source(source, root, small_files, small_lines, big_mb)
 
+    if source == "ccr":
+        db_path = root / "usage.sqlite"
+        cold = _measure_ccr("cold", db_path, profile=profile_cold)
+        warm = _measure_ccr("warm", db_path)
+        # Keep a read snapshot open so SQLite preserves the live -wal sidecar
+        # across the incremental commit and read.
+        wal_anchor = sqlite3.connect(
+            ccr_usage._ro_uri(str(db_path), immutable=False), uri=True, timeout=2
+        )
+        try:
+            wal_anchor.execute("BEGIN")
+            wal_anchor.execute("SELECT COUNT(*) FROM usage_events").fetchone()
+            _append_incremental(source, root)
+            incremental = _measure_ccr("incremental", db_path)
+        finally:
+            wal_anchor.close()
+        return cold, warm, incremental
+
     cold = _measure("cold", sources=[source], profile=profile_cold)
     warm = _measure("warm", sources=[source])
     _append_incremental(source, root)
@@ -949,6 +1127,7 @@ def main(argv: list[str] | None = None) -> int:
             selected_sources = ["claude"]
         budget_cold_ms = _parse_budget(args.budget_cold_ms, "--budget-cold-ms")
         budget_warm_ms = _parse_budget(args.budget_warm_ms, "--budget-warm-ms")
+        budget_inc_ms = _parse_budget(args.budget_inc_ms, "--budget-inc-ms")
         budget_rss_mb = _parse_budget(args.budget_rss_mb, "--budget-rss-mb")
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1001,6 +1180,12 @@ def main(argv: list[str] | None = None) -> int:
                 "metric": "warm_ms",
                 "actual_ms": round(float(warm["ms"]), 3),
                 "budget_ms": round(float(budget_warm_ms), 3),
+            })
+        if budget_inc_ms is not None and incremental["ms"] > budget_inc_ms:
+            violations.append({
+                "metric": "incremental_ms",
+                "actual_ms": round(float(incremental["ms"]), 3),
+                "budget_ms": round(float(budget_inc_ms), 3),
             })
         if (
             budget_rss_mb is not None
@@ -1064,6 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
                 "budget": {
                     "cold_ms": budget_cold_ms,
                     "warm_ms": budget_warm_ms,
+                    "inc_ms": budget_inc_ms,
                     "rss_mb": budget_rss_mb,
                     "passed": not violations,
                     "violations": violations,
@@ -1080,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
                     violations,
                     budget_cold_ms=budget_cold_ms,
                     budget_warm_ms=budget_warm_ms,
+                    budget_inc_ms=budget_inc_ms,
                     budget_rss_mb=budget_rss_mb,
                 )
             )
