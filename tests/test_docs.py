@@ -959,6 +959,55 @@ class DocsTests(unittest.TestCase):
         self.assertIn(en_url, alternates)
         self.assertIn(zh_url, alternates)
 
+    def test_nine_sources_and_ccr_are_documented_bilingually(self):
+        required_docs = (
+            ROOT / "README.md",
+            ROOT / "README.zh-CN.md",
+            DOCS / "index.html",
+            DOCS / "zh" / "index.html",
+            DOCS / "data-and-privacy.html",
+            DOCS / "zh" / "data-and-privacy.html",
+            DOCS / "cli.html",
+            DOCS / "zh" / "cli.html",
+        )
+        for path in required_docs:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(doc=str(path.relative_to(ROOT))):
+                self.assertIn("ccr", text)
+                self.assertIn("TOKENS_CCR_DB", text)
+                self.assertIn("TOKENS_CCR_INCLUDE_ANTHROPIC", text)
+                self.assertIn("Claude Code Router", text)
+
+        for path in (
+            ROOT / "README.md",
+            DOCS / "index.html",
+            DOCS / "data-and-privacy.html",
+            DOCS / "cli.html",
+        ):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(stale_en=str(path.relative_to(ROOT))):
+                self.assertNotIn("8 auto-discovered tools", text)
+                self.assertNotIn("Eight AI coding tools", text)
+                self.assertNotIn("8 sources &amp; doctor", text)
+
+        for path in (
+            ROOT / "README.zh-CN.md",
+            DOCS / "zh" / "index.html",
+            DOCS / "zh" / "data-and-privacy.html",
+            DOCS / "zh" / "cli.html",
+        ):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(stale_zh=str(path.relative_to(ROOT))):
+                self.assertNotIn("8 个自动发现工具", text)
+                self.assertNotIn("八个 AI 编程工具", text)
+                self.assertNotIn("八类来源", text)
+                self.assertNotIn("六种来源格式", text)
+
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("Claude Code Router", pyproject)
+        self.assertIn('"claude-code-router"', pyproject)
+        self.assertIn('"token-tracker"', pyproject)
+
 
 if __name__ == "__main__":
     unittest.main()
