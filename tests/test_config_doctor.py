@@ -3422,6 +3422,17 @@ class DoctorPathsCliTests(unittest.TestCase):
                 self.assertEqual(1, len(lines), f"expected single line: {err.getvalue()!r}")
                 self.assertIn(needle, lines[0])
 
+    def test_doctor_paths_zh_strict_cp1252_stdout_fallback(self):
+        buf = io.BytesIO()
+        strict_stream = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        with mock.patch("sys.stdout", strict_stream):
+            rc = cli.main(["doctor", "--paths", "--markdown", "--lang", "zh"])
+        strict_stream.flush()
+        self.assertEqual(0, rc)
+        decoded = buf.getvalue().decode("cp1252")
+        self.assertIn("ccr", decoded)
+        self.assertIn("~/.claude/projects", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()
