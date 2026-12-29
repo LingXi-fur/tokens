@@ -2490,12 +2490,15 @@ header.topbar .ctrl-btn {background-color:var(--bg-surface-alt)}
 @keyframes tk-bento-enter{0%{opacity:.01;transform:translate3d(0,8px,0)}to{opacity:1;transform:none}}
 .tk-enter{animation:tk-bento-enter 380ms var(--ease-apple-out) both}
 .tk-enter-2{animation-delay:36ms}.tk-enter-3{animation-delay:72ms}.tk-enter-4{animation-delay:108ms}
-@media (prefers-reduced-motion:reduce){.tk-nf-digit{opacity:1!important}.tk-nf-track{display:none!important}.tk-flip-moving,.tk-seg-thumb,.tk-copy-morph,.tk-copy-icons svg{transition:none!important}.tk-enter,.bar-fill.tk-bar-sheen::after{animation:none!important;transform:none!important;opacity:1!important}}
+@media (prefers-reduced-motion:reduce){.tk-nf-digit{opacity:1!important}.tk-nf-track,.bar-fill.tk-bar-sheen::after{display:none!important}.tk-flip-moving,.tk-seg-thumb,.tk-copy-morph,.tk-copy-icons svg{transition:none!important}.tk-enter{animation:none!important;transform:none!important;opacity:1!important}}
 :root[data-motion="off"] .tk-nf-digit,:root[data-motion="off"] .tk-enter{opacity:1!important;transform:none!important;animation:none!important}
 :root[data-motion="off"] .tk-nf-track,:root[data-motion="off"] .bar-fill::after{display:none!important}
-@media (prefers-reduced-transparency:reduce),(forced-colors:active){.bento-glass-dock,.tk-cmdk-sheet{box-shadow:none!important;border-color:var(--separator-strong)!important}.tk-nf-digit{opacity:1!important}.tk-nf-track{display:none!important}}
-@media (prefers-contrast:more){.bento-glass-dock,.tk-cmdk-sheet{box-shadow:var(--tk-glass-shadow)!important;border-color:var(--separator-strong)!important}.tk-copy-morph.is-copied{box-shadow:0 0 0 2px var(--accent)}}
-@media print{.tk-nf-digit,.tk-enter{opacity:1!important;transform:none!important;animation:none!important}.tk-nf-track,.tk-copy-icons,.tk-seg-thumb,.bar-fill::after{display:none!important}}
+@media (max-width:639px){.metric-seg.tk-has-thumb .tk-seg-thumb{top:4px;height:calc(100% - 8px)}}
+@media (prefers-contrast:more){.bento-glass-dock,.tk-cmdk-sheet{border-color:var(--separator-strong)!important}.tk-copy-morph.is-copied{box-shadow:0 0 0 2px var(--accent)}}
+@media (prefers-contrast:more) and (prefers-reduced-transparency:no-preference){.bento-glass-dock,.tk-cmdk-sheet{box-shadow:var(--tk-glass-shadow)!important}}
+@media (prefers-reduced-transparency:reduce),(forced-colors:active){.bento-glass-dock,.tk-cmdk-sheet{box-shadow:none!important;border-color:var(--separator-strong)!important}.tk-nf-digit{opacity:1!important}.tk-nf-track{display:none!important}.dock-ranges button[aria-pressed="true"],.tk-has-thumb button[aria-pressed="true"]{outline:1px solid currentColor}}
+@media (forced-colors:active){.dock-ranges button[aria-pressed="true"],.tk-has-thumb button[aria-pressed="true"]{outline:2px solid Highlight}}
+@media print{.tk-nf-digit,.tk-enter{opacity:1!important;transform:none!important;animation:none!important}.tk-nf-track,.tk-copy-icons,.tk-seg-thumb,.bar-fill::after{display:none!important}.tk-has-thumb button[aria-pressed="true"]{background:var(--fill-control)!important;outline:1px solid var(--separator-strong)!important}}
 
 /* ===== Accessibility & Print (Apple HIG) ===== */
 @media (prefers-reduced-transparency:reduce){

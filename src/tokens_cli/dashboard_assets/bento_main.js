@@ -722,34 +722,45 @@
   }
 
   /* ---- Wave 59 Motion Primitives ---- */
-  const nfTm = new WeakMap(), qPct = new Map();
+  const nfTm = new WeakMap(), nfRaf = new WeakMap(), qPct = new Map();
   let cPct = '', cBarW = '', sheenTm = 0, copyTm = 0;
   function renderCompactNumberFlow(el,val,prev,inst){
-    if(!el)return;clearTimeout(nfTm.get(el));nfTm.delete(el);el.dataset.nfVal=val;
+    if(!el)return;
+    val=val==null?'':String(val);prev=prev==null?'':String(prev);
+    clearTimeout(nfTm.get(el));nfTm.delete(el);
+    if(nfRaf.has(el)){cancelAnimationFrame(nfRaf.get(el));nfRaf.delete(el);}
+    el.dataset.nfVal=val;
     if(inst||isReducedMotion()||document.hidden||!prev||prev===val||!/\d/.test(val)){el.textContent=val;return;}
-    const s=el.classList.contains('ring-pct')?1.1:1.15,cs=[...val],sd=[...prev].filter(c=>/\d/.test(c));
+    const cs=[...val],sd=[...prev].filter(c=>/\d/.test(c));
     let i=sd.length-cs.filter(c=>/\d/.test(c)).length;
-    el.innerHTML=`<span class="tk-nf" aria-label="${esc(val)}">${cs.map(c=>!/\d/.test(c)?`<span class="tk-nf-static">${esc(c)}</span>`:`<span class="tk-nf-slot"><span class="tk-nf-digit">${c}</span><span class="tk-nf-track" aria-hidden="true" data-t="${c}" style="transform:translate3d(0,${(-(sd[i++]??0)*s).toFixed(2)}em,0)"></span></span>`).join('')}</span>`;
+    el.innerHTML=`<span class="tk-nf">${cs.map(c=>!/\d/.test(c)?`<span class="tk-nf-static">${esc(c)}</span>`:`<span class="tk-nf-slot"><span class="tk-nf-digit">${c}</span><span class="tk-nf-track" aria-hidden="true" data-t="${c}" style="transform:translate3d(0,${-(sd[i++]??0)*10}%,0)"></span></span>`).join('')}</span>`;
+    const tracks=[...el.querySelectorAll('.tk-nf-track')];
     void el.offsetHeight;
-    requestAnimationFrame(()=>el.querySelectorAll('.tk-nf-track').forEach(t=>{t.style.transform=`translate3d(0,${(-t.dataset.t*s).toFixed(2)}em,0)`;}));
+    const rid=requestAnimationFrame(()=>{nfRaf.delete(el);tracks.forEach(t=>{t.style.transform=`translate3d(0,${-t.dataset.t*10}%,0)`;});});
+    nfRaf.set(el,rid);
     const tm=setTimeout(()=>{if(nfTm.get(el)===tm){nfTm.delete(el);el.textContent=val;}},500);nfTm.set(el,tm);
   }
   function animateListFlip(box,sel,key,fn){
     const ok=box&&!isReducedMotion()&&!document.hidden,prev=new Map();
-    if(ok){const r=box.querySelectorAll(sel);if(r.length<=24)r.forEach(e=>{const k=key(e);if(k)prev.set(k,e.getBoundingClientRect().top);});}
+    if(ok){const r=box.querySelectorAll(sel);if(r.length<=24)r.forEach(e=>{const k=key(e),rc=k&&e.getBoundingClientRect();if(rc&&rc.height>0)prev.set(k,rc.top);});}
     fn();if(!ok||!prev.size)return;
     const nr=box.querySelectorAll(sel),mv=[];if(nr.length>24)return;
     nr.forEach(e=>{const old=prev.get(key(e)),dy=old===undefined?0:old-e.getBoundingClientRect().top;if(Math.abs(dy)>=1&&Math.abs(dy)<=420){e.style.cssText=`transition:none;transform:translate3d(0,${dy.toFixed(1)}px,0)`;e.classList.add('tk-flip-moving');mv.push(e);}});
     if(!mv.length)return;void box.offsetHeight;
-    requestAnimationFrame(()=>mv.forEach(e=>{e.style.cssText='transition:transform 320ms var(--ease-apple-out);transform:translate3d(0,0,0)';const end=()=>{e.style.cssText='';e.classList.remove('tk-flip-moving');};e.addEventListener('transitionend',end,{once:true});setTimeout(end,380);}));
+    requestAnimationFrame(()=>mv.forEach(e=>{
+      e.style.cssText='transition:transform 320ms var(--ease-apple-out);transform:translate3d(0,0,0)';
+      let done=false;const end=()=>{if(done)return;done=true;clearTimeout(tm);e.removeEventListener('transitionend',end);e.style.cssText='';e.classList.remove('tk-flip-moving');};
+      const tm=setTimeout(end,380);e.addEventListener('transitionend',end,{once:true});
+    }));
   }
   function syncSegmentedThumb(seg,btn,inst){
-    if(!seg||!btn||!btn.offsetWidth)return;
+    if(!seg)return;
     let th=seg.querySelector(':scope>.tk-seg-thumb');
+    if(!btn||!btn.offsetWidth){if(th){th.style.opacity='0';delete th.dataset.placed;}if(!btn)seg.classList.remove('tk-has-thumb');return;}
     if(!th){th=document.createElement('span');th.className='tk-seg-thumb';th.setAttribute('aria-hidden','true');seg.prepend(th);}
     const snap=!!inst||!th.dataset.placed||isReducedMotion();
     th.classList.toggle('is-instant',snap);seg.classList.add('tk-has-thumb');
-    th.style.width=btn.offsetWidth+'px';th.style.transform=`translate3d(${btn.offsetLeft}px,0,0)`;
+    th.style.opacity='';th.style.width=btn.offsetWidth+'px';th.style.transform=`translate3d(${btn.offsetLeft}px,0,0)`;
     if(snap){void th.offsetWidth;th.classList.remove('is-instant');th.dataset.placed='1';}
   }
   const syncShareThumbs=inst=>['bento-share-aspect-seg','bento-share-skin-seg'].forEach(id=>syncSegmentedThumb(document.getElementById(id),document.querySelector(`#${id} button[aria-pressed="true"]`),inst));
@@ -3695,6 +3706,7 @@
         return;
       }
       navigator.clipboard.write([item]).then(() => {
+        if (!shareModalIsOpen()) return;
         triggerCopyMorph(document.getElementById('bento-share-copy'));
         setShareStatus(en ? 'PNG copied to clipboard' : '已复制 PNG 图片到剪贴板', 'ok');
       }).catch(() => {
@@ -3943,8 +3955,8 @@
 
   function syncDockRangeThumb(instant) {
     const seg = document.getElementById('dock-ranges');
-    const active = seg?.querySelector('button[aria-pressed="true"]');
-    if (seg && active) syncSegmentedThumb(seg, active, instant);
+    const active = seg?.querySelector('button[aria-pressed="true"]') || null;
+    if (seg) syncSegmentedThumb(seg, active, instant);
   }
 
   function syncDockVisibility() {

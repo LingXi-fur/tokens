@@ -2784,6 +2784,18 @@ class DashboardWave59MotionTests(unittest.TestCase):
             ".tk-enter",
         ):
             self.assertIn(required, block)
+        # R182 P1: sheen pseudo-element hidden under reduced-motion (no static white stripe)
+        rm_lines = [ln for ln in block.splitlines() if ln.startswith("@media (prefers-reduced-motion:reduce){")]
+        self.assertEqual(1, len(rm_lines))
+        self.assertIn(".tk-nf-track,.bar-fill.tk-bar-sheen::after{display:none!important}", rm_lines[0])
+        self.assertNotIn(".bar-fill.tk-bar-sheen::after{animation:none!important", rm_lines[0])
+        # R182 P2-2: forced-colors outline + print fallback for active thumb buttons
+        self.assertIn("@media (forced-colors:active){.dock-ranges button[aria-pressed=\"true\"],.tk-has-thumb button[aria-pressed=\"true\"]{outline:2px solid Highlight}}", block)
+        self.assertIn(".tk-has-thumb button[aria-pressed=\"true\"]{background:var(--fill-control)!important", block)
+        # R182 P2-3: reduced-transparency box-shadow:none wins over prefers-contrast
+        self.assertIn("@media (prefers-contrast:more) and (prefers-reduced-transparency:no-preference){", block)
+        # R182 P3-4: mobile metric-seg thumb inset matches 4px padding
+        self.assertIn("@media (max-width:639px){.metric-seg.tk-has-thumb .tk-seg-thumb{top:4px;height:calc(100% - 8px)}}", block)
         # No new backdrop-filter and no infinite animations in Wave 59 block
         self.assertNotIn("backdrop-filter", block)
         self.assertNotIn("infinite", block)
@@ -2803,8 +2815,13 @@ class DashboardWave59MotionTests(unittest.TestCase):
             "dock-ranges",
             "bento-share-aspect-seg",
             "bento-share-skin-seg",
+            "cancelAnimationFrame(nfRaf.get(el))",
+            "rc.height>0",
+            "if(!btn)seg.classList.remove('tk-has-thumb')",
+            "if (!shareModalIsOpen()) return;",
         ):
             self.assertIn(sym, js)
+        self.assertIn("translate3d(0,${-(sd[i++]??0)*10}%,0)", js)
         self.assertIn('id="bento-share-copy"', tpl)
         self.assertIn('tk-copy-morph', tpl)
         self.assertIn('aria-hidden="true"', tpl)
