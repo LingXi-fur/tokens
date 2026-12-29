@@ -539,5 +539,34 @@ class AlertsCliFormatAndEncodingTests(unittest.TestCase):
                                     self.assertNotIn("会话", text)
 
 
+class AlertsUrlScrubPerformanceTests(unittest.TestCase):
+    def test_scrub_markdown_text_12500_urls_linear_time(self) -> None:
+        import time
+
+        urls = [f"http://a/{i}" for i in range(12500)]
+        payload = " ".join(urls)
+        t0 = time.perf_counter()
+        result = alerts._scrub_markdown_text(payload, max_len=len(payload) + 100)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"alerts._scrub_markdown_text took {elapsed:.3f}s")
+        self.assertEqual(result, payload)
+        self.assertNotIn("\x00", result)
+
+    def test_scrub_markdown_text_url_userinfo_and_order_preserved(self) -> None:
+        raw = " ".join([
+            "https://alice:hunter2@example.org/a",
+            "https://example.org/b",
+            "see /synthetic/private/file.txt",
+            "https://example.org/c",
+        ])
+        cleaned = alerts._scrub_markdown_text(raw, max_len=512)
+        self.assertIn("https://[redacted]@example.org/a", cleaned)
+        self.assertNotIn("hunter2", cleaned)
+        self.assertIn("https://example.org/b", cleaned)
+        self.assertIn("https://example.org/c", cleaned)
+        self.assertNotIn("private/file.txt", cleaned)
+        self.assertNotIn("\x00", cleaned)
+
+
 if __name__ == "__main__":
     unittest.main()

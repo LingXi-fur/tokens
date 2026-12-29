@@ -1715,6 +1715,7 @@ _MD_ANSI_DCS_RE = re.compile(
 _MD_ANSI_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 _MD_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
 _MD_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
+_MD_URL_PLACEHOLDER_RE = re.compile(r"\x00U([0-9]+)\x00")
 _MD_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
 _MD_SENSITIVE_ROOT_IN_URL_RE = re.compile(
     r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:/|$)"
@@ -1919,8 +1920,11 @@ def _scrub_markdown_text(value, *, max_len=_MAX_TEXT_LEN, raw_secrets=()):
     cleaned = _redact_md_local_paths(cleaned)
 
     if saved_urls:
-        for idx, url in enumerate(saved_urls):
-            cleaned = cleaned.replace(f"\x00U{idx}\x00", url)
+        def _restore_url(match):
+            idx = int(match.group(1))
+            return saved_urls[idx] if idx < len(saved_urls) else match.group(0)
+
+        cleaned = _MD_URL_PLACEHOLDER_RE.sub(_restore_url, cleaned)
 
     cleaned = _WEBHOOK_AUTH_BEARER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _WEBHOOK_BEARER_RE.sub(r"\1[redacted]", cleaned)

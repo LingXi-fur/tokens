@@ -2201,5 +2201,216 @@ class McpServerCliSubprocessTests(unittest.TestCase):
         self.assertEqual(expected, matched)
 
 
+class McpWave58AnalyticsTests(unittest.TestCase):
+    def _now(self) -> datetime:
+        return datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _call_tool_rpc(self, name: str, arguments: dict) -> dict:
+        raw = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        resp = mcp_server.handle_message(raw)
+        self.assertIsNotNone(resp)
+        # Strict JSON round-trip check (no NaN/Inf).
+        encoded = json.dumps(resp, allow_nan=False)
+        return json.loads(encoded)
+
+    def test_surface_counts_unchanged(self) -> None:
+        self.assertEqual(len(mcp_server._tool_definitions()), 9)
+        self.assertEqual(len(mcp_server._resource_definitions()), 7)
+        self.assertEqual(len(mcp_server._prompt_definitions()), 4)
+
+    def test_quota_status_default_unchanged(self) -> None:
+        now = self._now()
+        with mock.patch.object(quota, "load_claude_official_cache", return_value=None), \
+                mock.patch.object(quota, "_load_antigravity_cache", return_value=None), \
+                mock.patch.object(quota, "_load_cache", return_value={}):
+            res = mcp_server._tool_quota_status({}, now=now)
+        self.assertEqual(
+            set(res.keys()),
+            {"generated_at", "timezone", "source_filter", "read_only_cache", "sources"},
+        )
+        self.assertNotIn("routing_advice", res)
+        self.assertNotIn("batch_budget", res)
+
+    def test_quota_status_include_routing_and_exclude_tools(self) -> None:
+        now = self._now()
+        obs = (now - timedelta(minutes=2)).timestamp()
+        reset_5h = (now + timedelta(hours=3)).timestamp()
+        codex_entry = {
+            "kind": "codex",
+            "items": [{
+                "observed_at": obs,
+                "plan_type": "plus",
+                "limit_id": "codex",
+                "limit_name": None,
+                "window_minutes": 300,
+                "used_percent": 22.0,
+                "resets_at": reset_5h,
+            }],
+        }
+        claude_official = {
+            "v": 1,
+            "observed_at": obs,
+            "windows": {
+                "five_hour": {
+                    "used_percentage": 12.0,
+                    "resets_at": reset_5h,
+                    "observed_at": obs,
+                },
+            },
+        }
+        with mock.patch.object(quota, "load_claude_official_cache", return_value=claude_official), \
+                mock.patch.object(quota, "_load_antigravity_cache", return_value=None), \
+                mock.patch.object(quota, "_load_cache", return_value={"synth-codex": codex_entry}):
+            res = mcp_server._tool_quota_status({"include_routing": True}, now=now)
+            res_excl = mcp_server._tool_quota_status(
+                {"include_routing": True, "exclude_tools": ["claude"]},
+                now=now,
+            )
+        json.dumps(res, allow_nan=False)
+        json.dumps(res_excl, allow_nan=False)
+        self.assertIn("routing_advice", res)
+        self.assertNotIn("batch_budget", res)
+        advice = res["routing_advice"]
+        self.assertEqual(advice["best_tool"], "claude")
+        self.assertEqual(res_excl["routing_advice"]["best_tool"], "codex")
+        self.assertEqual(res_excl["routing_advice"]["excluded"], ["claude"])
+
+    def test_quota_status_include_batch_budget_official_only(self) -> None:
+        now = self._now()
+        obs = (now - timedelta(minutes=5)).timestamp()
+        reset_5h = (now + timedelta(hours=4)).timestamp()
+        codex_entry = {
+            "kind": "codex",
+            "items": [{
+                "observed_at": obs,
+                "plan_type": "plus",
+                "limit_id": "codex",
+                "limit_name": None,
+                "window_minutes": 300,
+                "used_percent": 10.0,
+                "resets_at": reset_5h,
+            }],
+        }
+        with mock.patch.object(quota, "load_claude_official_cache", return_value=None), \
+                mock.patch.object(quota, "_load_antigravity_cache", return_value=None), \
+                mock.patch.object(quota, "_load_cache", return_value={"synth-codex": codex_entry}):
+            res = mcp_server._tool_quota_status(
+                {"include_batch_budget": True, "safety_margin_pct": 20.0},
+                now=now,
+            )
+        encoded = json.dumps(res, allow_nan=False)
+        parsed = json.loads(encoded)
+        self.assertNotIn("routing_advice", parsed)
+        self.assertIn("batch_budget", parsed)
+        budget = parsed["batch_budget"]
+        self.assertEqual(budget["safety_margin_pct"], 20.0)
+        self.assertEqual(budget["safe_ceiling_pct"], 80.0)
+        self.assertEqual(budget["usable_headroom_pct"], 70.0)
+        self.assertEqual(budget["safe_hourly_budget_pct"], 17.5)
+        self.assertEqual(budget["verdict"], "go")
+
+    def test_quota_status_include_batch_budget_no_official_windows_no_fabrication(self) -> None:
+        now = self._now()
+        with mock.patch.object(quota, "load_claude_official_cache", return_value=None), \
+                mock.patch.object(quota, "_load_antigravity_cache", return_value=None), \
+                mock.patch.object(quota, "_load_cache", return_value={}):
+            res = mcp_server._tool_quota_status({"include_batch_budget": True}, now=now)
+        json.dumps(res, allow_nan=False)
+        budget = res["batch_budget"]
+        self.assertEqual(budget["verdict"], "unknown")
+        self.assertIsNone(budget["usable_headroom_pct"])
+        self.assertEqual(budget["windows"], [])
+
+    def test_quota_status_validation_errors(self) -> None:
+        bad_cases = [
+            {"include_routing": "yes"},
+            {"include_batch_budget": 1},
+            {"exclude_tools": "claude"},
+            {"exclude_tools": [123]},
+            {"exclude_tools": ["   "]},
+            {"safety_margin_pct": -0.1},
+            {"safety_margin_pct": 100.0},
+            {"safety_margin_pct": 99.95},
+            {"safety_margin_pct": float("nan")},
+            {"safety_margin_pct": float("inf")},
+            {"safety_margin_pct": float("-inf")},
+            {"safety_margin_pct": True},
+            {"safety_margin_pct": "15"},
+            {"safety_margin_pct": None},
+        ]
+        for args in bad_cases:
+            with self.subTest(args=args):
+                with self.assertRaises(mcp_server.ToolArgumentError):
+                    mcp_server._tool_quota_status(args, now=self._now())
+
+        # Also verify RPC surface returns isError=True for invalid numeric range.
+        rpc_resp = self._call_tool_rpc(
+            "tokens_quota_status",
+            {"include_batch_budget": True, "safety_margin_pct": 120},
+        )
+        self.assertTrue(rpc_resp["result"]["isError"])
+
+    def test_cost_audit_default_unchanged_and_include_cache_roi(self) -> None:
+        now = self._now()
+        ts_today = now.isoformat().replace("+00:00", "Z")
+        records = [
+            {
+                "source": "claude",
+                "model": "claude-sonnet-4.6",
+                "date": now.date().isoformat(),
+                "ts": ts_today,
+                "input": 1000,
+                "output": 200,
+                "cache_read": 4000,
+                "cache_write": 500,
+                "total": 5700,
+            },
+            {
+                "source": "claude",
+                "model": "synthetic-unpriced-xyz",
+                "date": now.date().isoformat(),
+                "ts": ts_today,
+                "input": 500,
+                "output": 100,
+                "cache_read": 1000,
+                "cache_write": 0,
+                "total": 1600,
+            },
+        ]
+        claude_source = next(s for s in source_registry.SOURCES if s.name == "claude")
+        with mock.patch("tokens_cli.sources.detect", return_value=([claude_source], [])), \
+                mock.patch("tokens_cli.readers.read_all", return_value=records):
+            default_res = mcp_server._tool_cost_audit({"period": "week"}, now=now)
+            roi_anon = mcp_server._tool_cost_audit(
+                {"period": "week", "include_cache_roi": True},
+                now=now,
+            )
+            roi_named = mcp_server._tool_cost_audit(
+                {"period": "week", "include_cache_roi": True, "anonymize": False},
+                now=now,
+            )
+        self.assertNotIn("cache_efficiency", default_res)
+        self.assertIn("cache_efficiency", roi_anon)
+        self.assertIn("cache_efficiency", roi_named)
+        json.dumps(roi_anon, allow_nan=False)
+        json.dumps(roi_named, allow_nan=False)
+
+        anon_text = json.dumps(roi_anon["cache_efficiency"], allow_nan=False)
+        self.assertNotIn("synthetic-unpriced-xyz", anon_text)
+        self.assertNotIn("claude-sonnet-4.6", anon_text)
+        self.assertEqual(roi_anon["cache_efficiency"]["unpriced_records"], 1)
+        self.assertEqual(roi_named["cache_efficiency"]["unpriced_records"], 1)
+
+        with self.assertRaises(mcp_server.ToolArgumentError):
+            mcp_server._tool_cost_audit({"include_cache_roi": "true"}, now=now)
+        with self.assertRaises(mcp_server.ToolArgumentError):
+            mcp_server._tool_period_diff({"include_cache_roi": True}, now=now)
+
+
 if __name__ == "__main__":
     unittest.main()

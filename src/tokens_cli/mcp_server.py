@@ -17,6 +17,7 @@ from decimal import Decimal
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -226,6 +227,31 @@ def _tool_definitions():
                         "type": "string",
                         "description": "Optional source filter (e.g. claude, gemini, codex, opencode, antigravity).",
                     },
+                    "include_routing": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Attach deterministic offline tool routing advice under routing_advice.",
+                    },
+                    "exclude_tools": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional tool names to exclude when computing routing_advice.",
+                    },
+                    "include_batch_budget": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Attach safe multi-agent batch budget under batch_budget using only "
+                            "genuine official cached quota windows (never fabricated)."
+                        ),
+                    },
+                    "safety_margin_pct": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 99.9,
+                        "default": 15.0,
+                        "description": "Safety headroom reserve percentage in [0.0, 99.9] for batch_budget.",
+                    },
                 },
                 "additionalProperties": False,
             },
@@ -362,6 +388,14 @@ def _tool_definitions():
                 **period_schema["properties"],
                 "anonymize": {"type": "boolean", "default": True,
                               "description": "Hide model and custom source names."},
+                "include_cache_roi": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Attach exact-Decimal prompt-cache ROI scorecard under "
+                        "cache_efficiency for the current window."
+                    ),
+                },
             },
         },
     })
@@ -806,11 +840,51 @@ def _freshness_label(status, age):
     return "unavailable"
 
 
+def _validate_exclude_tools(value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ToolArgumentError("exclude_tools must be a list of non-empty strings")
+    cleaned = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ToolArgumentError("exclude_tools must be a list of non-empty strings")
+        cleaned.append(item.strip())
+    return cleaned
+
+
+def _validate_safety_margin_pct(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ToolArgumentError("safety_margin_pct must be a finite number in [0.0, 99.9]")
+    try:
+        margin = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise ToolArgumentError(
+            "safety_margin_pct must be a finite number in [0.0, 99.9]"
+        ) from None
+    if not math.isfinite(margin) or margin < 0.0 or margin > 99.9:
+        raise ToolArgumentError("safety_margin_pct must be a finite number in [0.0, 99.9]")
+    return 0.0 if margin == 0.0 else margin
+
+
 def _tool_quota_status(arguments, *, now=None):
     from . import config, quota, sources as source_registry
 
-    _check_unexpected_keys(arguments, ("source",))
+    _check_unexpected_keys(
+        arguments,
+        ("source", "include_routing", "exclude_tools", "include_batch_budget", "safety_margin_pct"),
+    )
     source_filter = _validate_source(arguments.get("source"), source_registry)
+    include_routing = arguments.get("include_routing", False)
+    if not isinstance(include_routing, bool):
+        raise ToolArgumentError("include_routing must be a boolean")
+    exclude_tools = _validate_exclude_tools(arguments.get("exclude_tools"))
+    include_batch_budget = arguments.get("include_batch_budget", False)
+    if not isinstance(include_batch_budget, bool):
+        raise ToolArgumentError("include_batch_budget must be a boolean")
+    safety_margin_pct = _validate_safety_margin_pct(
+        arguments["safety_margin_pct"] if "safety_margin_pct" in arguments else 15.0
+    )
 
     current_now = (now or datetime.now(config.TZ)).astimezone(config.TZ)
     now_ts = current_now.timestamp()
@@ -917,13 +991,25 @@ def _tool_quota_status(arguments, *, now=None):
             "reason": None if best_status != "unavailable" else reason,
         })
 
-    return {
+    result = {
         "generated_at": current_now.isoformat(),
         "timezone": config.timezone_name(),
         "source_filter": source_filter,
         "read_only_cache": True,
         "sources": sources_out,
     }
+    if include_routing:
+        result["routing_advice"] = quota.recommend_next_tool(report, exclude=exclude_tools)
+    if include_batch_budget:
+        from . import quota_official
+
+        official_windows = quota.extract_official_windows_for_budget(report)
+        result["batch_budget"] = quota_official.estimate_safe_batch_budget(
+            official_windows,
+            safety_margin_pct=safety_margin_pct,
+            now=report.get("generated_at"),
+        )
+    return result
 
 
 def _user_overrides_counts():
@@ -1009,10 +1095,13 @@ def _tool_budget_status(arguments, *, now=None):
     return report
 
 
-def _period_inputs(arguments, now, *, private=False):
+def _period_inputs(arguments, now, *, private=False, extra_allowed=()):
     from . import config, readers, sources as source_registry
 
-    _check_unexpected_keys(arguments, ("period", "source", "timezone", "anonymize"))
+    _check_unexpected_keys(
+        arguments,
+        ("period", "source", "timezone", "anonymize") + tuple(extra_allowed),
+    )
     period = arguments.get("period", "week")
     if not isinstance(period, str) or period not in VALID_DIFF_PERIODS:
         choices = ", ".join(VALID_DIFF_PERIODS)
@@ -1036,10 +1125,33 @@ def _period_inputs(arguments, now, *, private=False):
 
 
 def _tool_cost_audit(arguments, *, now=None):
-    from . import audit_cli
+    from . import audit_cli, config
 
-    records, options = _period_inputs(arguments, now, private=True)
-    return audit_cli.build_audit(records, **options)
+    records, options = _period_inputs(
+        arguments, now, private=True, extra_allowed=("include_cache_roi",),
+    )
+    include_cache_roi = arguments.get("include_cache_roi", False)
+    if not isinstance(include_cache_roi, bool):
+        raise ToolArgumentError("include_cache_roi must be a boolean")
+    report = audit_cli.build_audit(records, **options)
+    if include_cache_roi:
+        from . import audit_core, outcomes
+
+        tz_obj, _tz_label = _validate_timezone(arguments.get("timezone"), config)
+        period_records, _cur_window = audit_cli._filter_period_records(
+            records,
+            period=options["period"],
+            sources=options["sources"],
+            today=options["today"],
+            tz=tz_obj,
+        )
+        rates_table = outcomes._reference_rates()
+        report["cache_efficiency"] = audit_core.analyze_cache_efficiency(
+            period_records,
+            rates_table=rates_table,
+            anonymize=options["anonymize"],
+        )
+    return report
 
 
 def _tool_period_diff(arguments, *, now=None):
@@ -1540,8 +1652,8 @@ def _prompt_weekly_spend_review(arguments, *, now=None):
 
     summary = _resource_summary(period, now=now)
     diff = _tool_period_diff({"period": period}, now=now)
-    summary_json = json.dumps(summary, ensure_ascii=False, indent=2)
-    diff_json = json.dumps(diff, ensure_ascii=False, indent=2)
+    summary_json = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
+    diff_json = json.dumps(diff, ensure_ascii=False, indent=2, allow_nan=False)
 
     if lang == "zh":
         description = "基于脱敏聚合用量与周期对比数据的费用复盘"
@@ -1614,7 +1726,7 @@ def _prompt_model_switch_advisor(arguments, *, now=None):
             "benchmark_candidates": candidates,
         }
 
-    grounded_json = json.dumps(grounded, ensure_ascii=False, indent=2)
+    grounded_json = json.dumps(grounded, ensure_ascii=False, indent=2, allow_nan=False)
     if lang == "zh":
         description = "基于本地参考价的模型切换成本评估建议"
         text = (
@@ -1650,7 +1762,7 @@ def _prompt_budget_health_check(arguments, *, now=None):
     _check_unexpected_keys(arguments, ("lang",))
     lang = _validate_prompt_lang(arguments.get("lang"))
     budget = _tool_budget_status({}, now=now)
-    budget_json = json.dumps(budget, ensure_ascii=False, indent=2)
+    budget_json = json.dumps(budget, ensure_ascii=False, indent=2, allow_nan=False)
 
     if lang == "zh":
         description = "基于本地脱敏预算状态的预算健康度检查"
@@ -1699,7 +1811,7 @@ def _prompt_project_spend_breakdown(arguments, *, now=None):
         },
         now=now,
     )
-    breakdown_json = json.dumps(breakdown, ensure_ascii=False, indent=2)
+    breakdown_json = json.dumps(breakdown, ensure_ascii=False, indent=2, allow_nan=False)
 
     if lang == "zh":
         description = "基于脱敏项目聚合花费数据的编码支出分布分析"
@@ -1846,7 +1958,7 @@ def handle_message(raw_text, *, err_stream=None):
                 {
                     "uri": uri,
                     "mimeType": "application/json",
-                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                    "text": json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
                 }
             ]
         })
@@ -1925,7 +2037,7 @@ def handle_message(raw_text, *, err_stream=None):
             "content": [
                 {
                     "type": "text",
-                    "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                    "text": json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False),
                 }
             ],
             "structuredContent": payload,
@@ -1936,7 +2048,7 @@ def handle_message(raw_text, *, err_stream=None):
 
 
 def _write_framed(out_stream, response, framing):
-    body = json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = json.dumps(response, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if framing == "content-length":
         header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
         out_stream.write(header + body)

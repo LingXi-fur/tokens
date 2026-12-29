@@ -4743,6 +4743,30 @@ class QuotaCliSurfaceTests(unittest.TestCase):
         self.assertNotIn("secret.json", rendered)
         rendered.encode("cp1252")
 
+    def test_redact_md_paths_12500_urls_linear_time(self) -> None:
+        import time
+        from tokens_cli import quota_official
+
+        urls = [f"http://a/{i}" for i in range(12500)]
+        payload = " ".join(urls)
+        t0 = time.perf_counter()
+        result = quota_official._redact_md_paths(payload)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"quota_official._redact_md_paths took {elapsed:.3f}s")
+        self.assertEqual(result, payload)
+        self.assertNotIn("\x00", result)
+
+    def test_redact_md_paths_preserves_order_and_ignores_out_of_range_placeholder(self) -> None:
+        from tokens_cli import quota_official
+
+        raw = "https://u:p@example.org/0 https://example.org/1 \x00U999999\x00 /synthetic/secret.json"
+        result = quota_official._redact_md_paths(raw)
+        self.assertIn("https://example.org/0", result)
+        self.assertNotIn("u:p@", result)
+        self.assertIn("https://example.org/1", result)
+        self.assertIn("\x00U999999\x00", result)
+        self.assertNotIn("secret.json", result)
+
 
 
 
