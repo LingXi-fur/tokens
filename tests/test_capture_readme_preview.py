@@ -884,5 +884,195 @@ class BenchColdScanMarkdownTests(unittest.TestCase):
         self.assertEqual(20.0, self.bench._records_per_sec(10, 0.5))
 
 
+class BenchColdScanCcrTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import bench_cold_scan as bench  # noqa: E402
+
+        cls.bench = bench
+        cls.script_path = SCRIPTS / "bench_cold_scan.py"
+
+    def _run_bench(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                code = self.bench.main(argv)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 2
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_ccr_json_skips_anthropic_noise_counts_wal_inc_and_leaks_no_paths(self):
+        import json
+
+        before_env = dict(os.environ)
+        code, stdout, stderr = self._run_bench([
+            "--sources", "ccr", "--small-files", "2", "--small-lines", "20",
+            "--big-mb", "", "--json",
+        ])
+        self.assertEqual(0, code, stderr)
+        payload = json.loads(stdout)
+        strict = json.dumps(payload, allow_nan=False)
+        self.assertEqual(["ccr"], payload["sources"])
+        self.assertEqual(40, payload["records"])
+        self.assertEqual(41, payload["incremental_records"])
+        self.assertEqual(40 * 360, payload["tokens"])
+        self.assertEqual(41 * 360, payload["incremental_tokens"])
+        self.assertTrue(payload["budget"]["passed"])
+        self.assertEqual([], payload["budget"]["violations"])
+        ccr_row = payload["per_source"]["ccr"]
+        self.assertEqual(40, ccr_row["records"])
+        self.assertEqual(41, ccr_row["incremental_records"])
+        self.assertGreaterEqual(ccr_row["cold_ms"], 0.0)
+        self.assertGreaterEqual(ccr_row["warm_ms"], 0.0)
+        self.assertGreaterEqual(ccr_row["incremental_ms"], 0.0)
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            "tokens-cold-scan-",
+        ):
+            if leak:
+                self.assertNotIn(leak, strict)
+        self.assertEqual(before_env, dict(os.environ))
+
+    def test_ccr_combines_with_claude_and_handles_zero_rows(self):
+        import json
+
+        code, stdout, stderr = self._run_bench([
+            "--sources", "claude,ccr", "--small-files", "1", "--small-lines", "4",
+            "--big-mb", "", "--json",
+        ])
+        self.assertEqual(0, code, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(["claude", "ccr"], payload["sources"])
+        self.assertEqual(8, payload["records"])
+        self.assertEqual(10, payload["incremental_records"])
+        self.assertEqual(4, payload["per_source"]["claude"]["records"])
+        self.assertEqual(5, payload["per_source"]["claude"]["incremental_records"])
+        self.assertEqual(4, payload["per_source"]["ccr"]["records"])
+        self.assertEqual(5, payload["per_source"]["ccr"]["incremental_records"])
+
+        code_zero, out_zero, err_zero = self._run_bench([
+            "--sources", "ccr", "--small-files", "0", "--small-lines", "0",
+            "--big-mb", "", "--json",
+        ])
+        self.assertEqual(0, code_zero, err_zero)
+        zero_payload = json.loads(out_zero)
+        self.assertEqual(0, zero_payload["records"])
+        self.assertEqual(1, zero_payload["incremental_records"])
+
+    def test_ccr_schema_uses_path_index_canonical_model_and_live_wal(self):
+        import sqlite3
+        from tokens_cli import ccr_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ccr"
+            self.bench._generate_ccr(root, 1, 5)
+            db_path = root / "usage.sqlite"
+            con = sqlite3.connect(str(db_path))
+            try:
+                total_rows = con.execute("SELECT COUNT(*) FROM usage_events").fetchone()[0]
+                noise_rows = con.execute(
+                    "SELECT COUNT(*) FROM usage_events WHERE path = '/v1/messages'"
+                ).fetchone()[0]
+                sql, params = ccr_usage._build_query(
+                    {row[1] for row in con.execute("PRAGMA table_info(usage_events)").fetchall()},
+                    include_anthropic=False,
+                    path_nullable=False,
+                )
+                plan = "\n".join(
+                    str(row[-1]) for row in con.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+                )
+            finally:
+                con.close()
+            self.assertEqual(50, total_rows)
+            self.assertEqual(45, noise_rows)
+            self.assertIn("USING INDEX usage_events_path_idx", plan)
+
+            records, partial = ccr_usage.parse_state(str(db_path))
+            self.assertEqual(0, partial)
+            self.assertEqual(5, len(records))
+            self.assertTrue(all(rec["model"] == "glm-5.4" for rec in records))
+
+            wal_anchor = sqlite3.connect(
+                ccr_usage._ro_uri(str(db_path), immutable=False), uri=True, timeout=2
+            )
+            try:
+                wal_anchor.execute("BEGIN")
+                wal_anchor.execute("SELECT COUNT(*) FROM usage_events").fetchone()
+                self.bench._append_incremental("ccr", root)
+                self.assertNotEqual("nowal", ccr_usage.wal_signature(str(db_path)))
+                inc_records, inc_partial = ccr_usage.parse_state(str(db_path))
+                self.assertEqual(0, inc_partial)
+                self.assertEqual(6, len(inc_records))
+            finally:
+                wal_anchor.close()
+
+    def test_ccr_markdown_is_cp1252_safe_and_leak_free(self):
+        code, stdout, stderr = self._run_bench([
+            "--sources", "ccr", "--small-files", "2", "--small-lines", "20",
+            "--big-mb", "", "--markdown",
+        ])
+        self.assertEqual(0, code, stderr)
+        stdout.encode("ascii")
+        stdout.encode("cp1252")
+        self.assertIn("| Source | Records | Median ms | Min-Max ms | Records/s |", stdout)
+        self.assertIn("| ccr | 40 | ", stdout)
+        self.assertIn("| Total | 40 | ", stdout)
+        self.assertIn("- Budget Status: PASS (no budget)", stdout)
+        for leak in (
+            str(Path.home()),
+            os.getcwd(),
+            tempfile.gettempdir(),
+            "tokens-cold-scan-",
+        ):
+            if leak:
+                self.assertNotIn(leak, stdout)
+
+    def test_ccr_budget_gates_and_inc_ms_validation(self):
+        import json
+
+        code, stdout, stderr = self._run_bench([
+            "--sources", "ccr", "--small-files", "2", "--small-lines", "20",
+            "--big-mb", "", "--budget-cold-ms", "0.0001", "--json",
+        ])
+        self.assertEqual(1, code)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["budget"]["passed"])
+        self.assertEqual("cold_ms", payload["budget"]["violations"][0]["metric"])
+        self.assertIn("budget exceeded: cold_ms", stderr)
+
+        code_inc, out_inc, err_inc = self._run_bench([
+            "--sources", "ccr", "--small-files", "2", "--small-lines", "20",
+            "--big-mb", "", "--budget-inc-ms", "0.0001", "--json",
+        ])
+        self.assertEqual(1, code_inc)
+        inc_payload = json.loads(out_inc)
+        self.assertFalse(inc_payload["budget"]["passed"])
+        self.assertEqual("incremental_ms", inc_payload["budget"]["violations"][0]["metric"])
+        self.assertEqual(0.0001, inc_payload["budget"]["inc_ms"])
+        self.assertIn("budget exceeded: incremental_ms", err_inc)
+
+        code_md, out_md, err_md = self._run_bench([
+            "--sources", "ccr", "--small-files", "1", "--small-lines", "2",
+            "--big-mb", "", "--budget-inc-ms", "100000", "--markdown",
+        ])
+        self.assertEqual(0, code_md, err_md)
+        out_md.encode("cp1252")
+        self.assertIn("- Budget Status: PASS", out_md)
+        self.assertNotIn("no budget", out_md)
+
+        for bad in (
+            ["--budget-inc-ms", "-1"],
+            ["--budget-inc-ms", "-0.0"],
+            ["--budget-inc-ms", "nan"],
+            ["--budget-inc-ms", "10", "--budget-inc-ms", "20"],
+        ):
+            with self.subTest(argv=bad):
+                bad_code, _, bad_err = self._run_bench(bad)
+                self.assertEqual(2, bad_code)
+                self.assertTrue(bad_err.strip())
+
+
 if __name__ == "__main__":
     unittest.main()
