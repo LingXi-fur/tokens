@@ -4727,6 +4727,12 @@ class CompareMixCliTests(unittest.TestCase):
             "a=1,a=2",
             "a=１０",
             "a\x1b[31m=1",
+            "glm-5.4=50,glm-5.4\u202e=50",
+            "a\u202e=1",
+            "a\u200b=1",
+            "\ufeffa=1",
+            "a\u2028=1",
+            "a\u2029=1",
             "x" * 129 + "=1",
             ",".join(f"m{i}=1" for i in range(33)),
             "a=1," * 1025,
@@ -4845,22 +4851,32 @@ class CompareMixCliTests(unittest.TestCase):
         self.assertEqual(rc_help, 0, help_err)
         self.assertIn("--mix", help_out)
 
-        env = {"PYTHONPATH": str(SRC), "TOKENS_LANG": "en"}
-        for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "PATH"):
-            if key in os.environ:
-                env[key] = os.environ[key]
-        proc = subprocess.run(
-            [
-                sys.executable, "-m", "tokens_cli.cli",
-                "compare", "--demo", "--mix", "claude-sonnet-5.5=70,claude-haiku-5.5=30", "--json",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "PYTHONPATH": str(SRC),
+                "TOKENS_LANG": "en",
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "XDG_CACHE_HOME": os.path.join(tmp, "cache"),
+                "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+                "APPDATA": os.path.join(tmp, "appdata"),
+                "LOCALAPPDATA": os.path.join(tmp, "localappdata"),
+            }
+            for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "PATH"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+            proc = subprocess.run(
+                [
+                    sys.executable, "-m", "tokens_cli.cli",
+                    "compare", "--demo", "--mix", "claude-sonnet-5.5=70,claude-haiku-5.5=30", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+                check=False,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["schema"], compare_cli.MODEL_MIX_SCHEMA)

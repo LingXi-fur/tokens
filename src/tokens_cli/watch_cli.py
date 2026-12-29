@@ -3802,7 +3802,7 @@ def run_cli(raw_argv=None) -> int:
             budget_cfg = _load_readonly_budget_config()
 
         payload = None
-        if args.json or export_snapshot is not None:
+        if export_snapshot is not None or (args.json and not args.summary):
             payload = build_payload(
                 current,
                 None,

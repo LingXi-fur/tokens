@@ -964,6 +964,8 @@ def _parse_mix_spec_value(
         return None, "err_mix_reason_empty"
     if len(raw) > _MAX_MIX_SPEC_LEN:
         return None, "err_mix_reason_len"
+    if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in raw):
+        return None, "err_mix_reason_model"
     stripped = raw.strip()
     if not stripped:
         return None, "err_mix_reason_empty"
@@ -984,8 +986,6 @@ def _parse_mix_spec_value(
             return None, "err_mix_reason_model"
         if len(model_name) > _MAX_MIX_MODEL_LEN:
             return None, "err_mix_reason_len"
-        if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in model_name):
-            return None, "err_mix_reason_model"
         if model_name in seen_models:
             return None, "err_mix_reason_duplicate"
 
