@@ -1119,7 +1119,7 @@ _WEBHOOK_POSIX_ROOT_RE = re.compile(
     r"(?:/[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?|\b)"
 )
 _WEBHOOK_TILDE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])~[^\s/\\:'\"<>|;,)\]}]*[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
+    r"(?<![A-Za-z0-9_~-])~[^\s/\\:'\"<>|;,)\]\}~]{0,64}[\\/][^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+[\\/][^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
 )
 _WEBHOOK_POSIX_MULTI_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])/(?:[^\s/'\"<>|;,)\]}]+/)+[^\s'\"<>|;,)\]}]*")
@@ -1644,4 +1644,641 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
         "content": fallback_text[:2000],
         "allowed_mentions": {"parse": []},
         "embeds": [embed],
+    }
+
+
+WEBHOOK_PREVIEW_SCHEMA = "tokens.alert_webhook_preview.v1"
+_MD_MAX_COUNT = 10**12
+_MD_MAX_ROWS_LIMIT = 1000
+_MD_PATH_STOP_CHARS = frozenset("'\"<>|;,)]}`")
+_MD_PATH_CONNECTORS = frozenset({
+    "and", "or", "with", "from", "for", "to", "in", "on", "at",
+    "is", "was", "by", "of", "see", "via", "then", "also",
+})
+_MD_PATH_PREFIX_STOP = re.compile(
+    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
+)
+_MD_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_MD_ANSI_CHARSET_RE = re.compile(r"\x1b[()*+][ -~]")
+_MD_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
+_MD_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
+_MD_ANSI_DCS_RE = re.compile(
+    r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
+)
+_MD_ANSI_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_MD_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
+_MD_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
+_MD_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
+_MD_SENSITIVE_ROOT_IN_URL_RE = re.compile(
+    r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:/|$)"
+)
+_MD_KNOWN_SECRET_RE = re.compile(
+    r"\b(?:"
+    r"sk-[A-Za-z0-9_-]{4,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{6,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")\b"
+)
+_MD_PATH_START_RE = re.compile(
+    r"(?i)"
+    r"(?P<file>\bfile:[^\s'\"<>|;,)\]`]*)"
+    r"|(?P<unc>\\\\[^\\/\s'\"<>|;,)\]`]+\\[^\\/\s'\"<>|;,)\]`]+(?:\\[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<uncfwd>//[^\\/\s'\"<>|;,)\]`]+/[^\\/\s'\"<>|;,)\]`]+(?:/[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<win>(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<winroot>\\(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:\\[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<posixroot>/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System)(?:/[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<tilde>(?<![A-Za-z0-9_~-])~[^\s/\\:'\"<>|;,)\]`~]{0,64}[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<posixmulti>(?<![A-Za-z0-9_.\-:])/(?:[^\s/'\"<>|;,)\]`]+/)+[^\s'\"<>|;,)\]`]*)"
+)
+_MD_LEFT_PREFIX_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
+_MD_SEVERITY_BUCKETS = ("critical", "high", "warn", "info")
+_MD_SEVERITY_MAP = {
+    "critical": "critical",
+    "crit": "critical",
+    "fatal": "critical",
+    "error": "critical",
+    "high": "high",
+    "alert": "high",
+    "warn": "warn",
+    "warning": "warn",
+    "medium": "warn",
+    "info": "info",
+    "low": "info",
+    "notice": "info",
+}
+_MD_BADGE_EN = {
+    "none": "CLEAR",
+    "info": "WARN",
+    "warn": "WARN",
+    "high": "ALERT",
+    "critical": "CRITICAL",
+}
+_MD_BADGE_ZH = {
+    "none": "正常",
+    "info": "警告",
+    "warn": "警告",
+    "high": "告警",
+    "critical": "严重",
+}
+_MD_SEV_LABEL_ZH = {
+    "critical": "严重",
+    "high": "高",
+    "warn": "警告",
+    "info": "提示",
+}
+
+
+def _consume_md_path_tail(text, start):
+    """Consume space-separated multi-word path continuations in O(N) time."""
+    n = len(text)
+    best_end = start
+    idx = start
+    plain_run = 0
+    while idx < n:
+        ws_start = idx
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx == ws_start or idx >= n:
+            break
+        if text[idx] in _MD_PATH_STOP_CHARS:
+            break
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MD_PATH_STOP_CHARS:
+            idx += 1
+        tok = text[tok_start:idx]
+        if not tok:
+            break
+        if _MD_PATH_PREFIX_STOP.match(tok):
+            break
+        if tok.lower() in _MD_PATH_CONNECTORS:
+            break
+        if "/" in tok or "\\" in tok:
+            best_end = idx
+            plain_run = 0
+            continue
+        if _MD_PATH_EXT_RE.search(tok):
+            best_end = idx
+            plain_run = 0
+            continue
+        if tok.endswith("."):
+            break
+        plain_run += 1
+        if plain_run > 6:
+            break
+    return best_end
+
+
+def _redact_md_local_paths(text):
+    """Redact local filesystem paths in strictly linear time."""
+    if not text:
+        return ""
+    out = []
+    cursor = 0
+    n = len(text)
+    while cursor < n:
+        match = _MD_PATH_START_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        start = match.start()
+        end = match.end()
+        group = match.lastgroup
+        if group == "posixroot":
+            # Expand left over short non-delimiter prefixes (e.g. ``prefix/Users/`` or ``dir:/TMP/``).
+            left = start
+            while left > cursor and text[left - 1] in _MD_LEFT_PREFIX_CHARS:
+                left -= 1
+            start = left
+        if group in ("file", "unc", "uncfwd", "win", "winroot", "posixroot", "tilde"):
+            end = _consume_md_path_tail(text, end)
+        out.append(text[cursor:start])
+        out.append("[redacted]")
+        cursor = end
+    return "".join(out)
+
+
+def _scrub_markdown_text(value, *, max_len=_MAX_TEXT_LEN, raw_secrets=()):
+    """Strip ANSI/C1/bidi/controls and redact local paths, secrets, and raw sessions."""
+    if value is None or isinstance(value, bool):
+        return ""
+    import unicodedata
+
+    cleaned = str(value)
+    cleaned = _MD_ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_DCS_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_CHARSET_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _MD_ANSI_SINGLE_ESC_RE.sub("", cleaned)
+    cleaned = _MD_LINE_BREAKS_RE.sub(" ", cleaned)
+    cleaned = "".join(
+        ch for ch in cleaned
+        if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    # Redact webhook secret URLs before protecting benign https/http URLs.
+    cleaned = _WEBHOOK_URL_SECRET_RE.sub("[redacted]", cleaned)
+
+    saved_urls = []
+
+    def _protect_url(match):
+        url = match.group(0)
+        if _MD_SENSITIVE_ROOT_IN_URL_RE.search(url):
+            return url
+        safe_url = _MD_URL_USERINFO_RE.sub(r"\1[redacted]@", url)
+        idx = len(saved_urls)
+        saved_urls.append(safe_url)
+        return f"\x00U{idx}\x00"
+
+    cleaned = _MD_HTTP_URL_RE.sub(_protect_url, cleaned)
+    cleaned = _redact_md_local_paths(cleaned)
+
+    if saved_urls:
+        for idx, url in enumerate(saved_urls):
+            cleaned = cleaned.replace(f"\x00U{idx}\x00", url)
+
+    cleaned = _WEBHOOK_AUTH_BEARER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _WEBHOOK_BEARER_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _MD_KNOWN_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_KV_SECRET_RE.sub(_replace_webhook_kv_secret, cleaned)
+    for secret in raw_secrets:
+        if isinstance(secret, str) and secret:
+            cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned
+
+
+def _md_ensure_cp1252(text):
+    """Normalize punctuation and enforce strict cp1252 encodability for EN output."""
+    normalized = (
+        str(text)
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace("\u2192", "->")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2026", "...")
+    )
+    return normalized.encode("cp1252", errors="replace").decode("cp1252")
+
+
+def _is_cp1252_text(text):
+    try:
+        text.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _md_cell(value, *, is_zh, max_len=_MAX_TEXT_LEN, raw_secrets=()):
+    """Sanitize and escape a Markdown table cell (``\\``, ``|``, `` ` ``)."""
+    text = _scrub_markdown_text(value, max_len=max_len, raw_secrets=raw_secrets)
+    if not is_zh:
+        text = _md_ensure_cp1252(text)
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+
+
+def _safe_nonneg_int(raw, *, default=0):
+    """Convert a strictly non-negative bounded int (rejecting bool/float/str/NaN/Inf)."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return default
+    if raw < 0 or raw > _MD_MAX_COUNT:
+        return default
+    return raw
+
+
+def _normalize_md_max_rows(max_rows):
+    """Normalize ``max_rows`` safely, falling back to ``MAX_RECENT`` on bad inputs."""
+    if isinstance(max_rows, bool) or max_rows is None:
+        return MAX_RECENT
+    if isinstance(max_rows, int):
+        if max_rows <= 0:
+            return MAX_RECENT
+        return min(max_rows, _MD_MAX_ROWS_LIMIT)
+    if isinstance(max_rows, float):
+        if not math.isfinite(max_rows) or max_rows < 1:
+            return MAX_RECENT
+        return min(int(max_rows), _MD_MAX_ROWS_LIMIT)
+    return MAX_RECENT
+
+
+def _normalize_md_severity(raw, *, default="warn"):
+    if not isinstance(raw, str):
+        return default
+    cleaned = raw.strip().lower()
+    return _MD_SEVERITY_MAP.get(cleaned, default)
+
+
+def _format_usd_clean(raw, *, default=0.0):
+    val = _norm_webhook_usd(raw, default=default)
+    if val is None or val == 0.0:
+        return "$0.00"
+    return f"${val:,.2f}"
+
+
+def _extract_md_event(item, *, is_zh):
+    """Extract a privacy-scrubbed display row from one alert event entry."""
+    raw_secrets = []
+    if isinstance(item, AlertEvent):
+        (src, raw_session), cost_val, base_val, rsn = item
+        if isinstance(raw_session, str) and raw_session:
+            raw_secrets.append(raw_session)
+        raw = {
+            "source": src,
+            "cost": cost_val,
+            "baseline": base_val,
+            "reason": rsn,
+            "severity": getattr(item, "severity", SEVERITY_WARNING),
+        }
+    elif isinstance(item, dict):
+        raw = item
+        for key in ("raw_session", "session_id", "session"):
+            val = raw.get(key)
+            if isinstance(val, str) and val:
+                raw_secrets.append(val)
+        skey = raw.get("session_key")
+        if isinstance(skey, str) and skey and not _SESSION_KEY_RE.match(skey):
+            raw_secrets.append(skey)
+    else:
+        return None
+
+    severity = _normalize_md_severity(raw.get("severity"), default="warn")
+
+    src_label = "Unknown"
+    raw_source = raw.get("source")
+    raw_tool = raw.get("tool")
+    raw_label = raw.get("label")
+    if isinstance(raw_source, str) and raw_source in source_registry.BY_NAME:
+        src_label = source_registry.BY_NAME[raw_source].label
+    elif isinstance(raw_label, str) and raw_label.strip():
+        cleaned = _scrub_markdown_text(raw_label, max_len=64, raw_secrets=raw_secrets)
+        if cleaned and cleaned != "[redacted]":
+            src_label = cleaned
+    elif isinstance(raw_tool, str) and raw_tool.strip():
+        cleaned = _scrub_markdown_text(raw_tool, max_len=64, raw_secrets=raw_secrets)
+        lower_tool = cleaned.lower()
+        if lower_tool in source_registry.BY_NAME:
+            src_label = source_registry.BY_NAME[lower_tool].label
+        elif cleaned and cleaned != "[redacted]":
+            src_label = cleaned
+    elif isinstance(raw_source, str) and raw_source.strip():
+        cleaned = _scrub_markdown_text(raw_source, max_len=64, raw_secrets=raw_secrets)
+        if cleaned and cleaned != "[redacted]":
+            src_label = cleaned
+
+    raw_cost = raw.get("cost_usd") if raw.get("cost_usd") is not None else raw.get("cost")
+    cost_usd = _norm_webhook_usd(raw_cost, default=0.0)
+    raw_base = raw.get("baseline_usd") if raw.get("baseline_usd") is not None else raw.get("baseline")
+    base_usd = _norm_webhook_usd(raw_base, default=None)
+    raw_thr = raw.get("threshold_usd") if raw.get("threshold_usd") is not None else raw.get("threshold")
+    thr_usd = _norm_webhook_usd(raw_thr, default=None)
+
+    raw_reason = raw.get("reason") if raw.get("reason") is not None else raw.get("rule")
+    cleaned_reason = _scrub_markdown_text(raw_reason, max_len=128, raw_secrets=raw_secrets)
+    reason_key = cleaned_reason.lower()
+    scrubbed_msg = _scrub_markdown_text(raw.get("message"), max_len=_MAX_TEXT_LEN, raw_secrets=raw_secrets)
+
+    if is_zh:
+        if scrubbed_msg:
+            reason_text = scrubbed_msg
+        elif reason_key == "p99":
+            if base_usd is not None and base_usd > 0:
+                reason_text = f"P99 异常波动（基线 ${base_usd:,.2f}）"
+            else:
+                reason_text = "P99 异常波动"
+        elif reason_key == "absolute":
+            if thr_usd is not None and thr_usd > 0:
+                reason_text = f"超过绝对阈值（${thr_usd:,.2f}）"
+            else:
+                reason_text = "超过绝对阈值"
+        elif cleaned_reason:
+            reason_text = cleaned_reason
+        else:
+            reason_text = "花费告警"
+    else:
+        if scrubbed_msg and _is_cp1252_text(scrubbed_msg):
+            reason_text = scrubbed_msg
+        elif reason_key == "p99":
+            if base_usd is not None and base_usd > 0:
+                reason_text = f"p99 spike (baseline ${base_usd:,.2f})"
+            else:
+                reason_text = "p99 spike"
+        elif reason_key == "absolute":
+            if thr_usd is not None and thr_usd > 0:
+                reason_text = f"absolute threshold (${thr_usd:,.2f})"
+            else:
+                reason_text = "absolute threshold"
+        elif cleaned_reason:
+            reason_text = cleaned_reason
+        elif scrubbed_msg:
+            reason_text = scrubbed_msg
+        else:
+            reason_text = "spend alert"
+
+    return {
+        "severity": severity,
+        "source": src_label,
+        "cost_usd": cost_usd,
+        "reason": reason_text,
+        "raw_secrets": tuple(raw_secrets),
+    }
+
+
+def _highest_md_severity(counts, *, total=0, hint=None):
+    if counts["critical"] > 0:
+        return "critical"
+    if counts["high"] > 0:
+        return "high"
+    if counts["warn"] > 0:
+        return "warn"
+    if counts["info"] > 0:
+        return "info"
+    if total > 0:
+        return _normalize_md_severity(hint, default="warn")
+    if isinstance(hint, str):
+        norm = hint.strip().lower()
+        if norm in _MD_SEVERITY_MAP:
+            return _MD_SEVERITY_MAP[norm]
+    return "none"
+
+
+def render_alerts_markdown(report, *, lang="en", max_rows=20):
+    """Render alert diagnostics, history summaries, or event lists as GitHub Markdown.
+
+    Accepts output from :func:`simulate_alerts`, :func:`summarize_alert_history`,
+    an explicit list/tuple of alert events, or dicts containing ``"alerts"``,
+    ``"events"``, or ``"recent"``.  Strictly offline, read-only, privacy-scrubbed,
+    and guaranteed ``cp1252``-encodable when ``lang="en"``.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    limit = _normalize_md_max_rows(max_rows)
+
+    raw_events = None
+    is_summary_only = False
+    suppressed_cooldown = 0
+    threshold_usd = None
+    in_window = None
+    window_hours = None
+    max_cost = None
+    hint_severity = None
+    counts = {bucket: 0 for bucket in _MD_SEVERITY_BUCKETS}
+    total_count = 0
+
+    if isinstance(report, (list, tuple)):
+        raw_events = report
+    elif isinstance(report, dict):
+        if isinstance(report.get("would_fire"), (list, tuple)):
+            raw_events = report["would_fire"]
+            suppressed = report.get("suppressed")
+            if isinstance(suppressed, (list, tuple)):
+                suppressed_cooldown = sum(
+                    1 for entry in suppressed
+                    if isinstance(entry, dict) and entry.get("suppression_reason") == "cooldown"
+                )
+        elif isinstance(report.get("alerts"), (list, tuple)):
+            raw_events = report["alerts"]
+        elif isinstance(report.get("events"), (list, tuple)):
+            raw_events = report["events"]
+        elif isinstance(report.get("recent"), (list, tuple)):
+            raw_events = report["recent"]
+        else:
+            is_summary_only = True
+
+        if "suppressed_cooldown" in report:
+            suppressed_cooldown = _safe_nonneg_int(
+                report.get("suppressed_cooldown"),
+                default=suppressed_cooldown,
+            )
+        threshold_usd = _norm_webhook_usd(report.get("threshold_usd"), default=None)
+        hint_severity = report.get("highest_severity")
+
+        if is_summary_only:
+            total_count = _safe_nonneg_int(report.get("total"), default=0)
+            by_sev = report.get("by_severity")
+            if isinstance(by_sev, dict):
+                for raw_key, raw_val in by_sev.items():
+                    bucket = _normalize_md_severity(raw_key, default=None)
+                    if bucket in counts:
+                        counts[bucket] += _safe_nonneg_int(raw_val, default=0)
+            if "in_window" in report:
+                in_window = _safe_nonneg_int(report.get("in_window"), default=None)
+            win_dec = _to_finite_nonneg_decimal(report.get("window_hours"))
+            if win_dec is not None and win_dec <= _MAX_HISTORY_WINDOW_HOURS:
+                win_val = _safe_float(win_dec, default=None)
+                if win_val is not None:
+                    window_hours = 0.0 if win_val == 0.0 else win_val
+            max_cost = _norm_webhook_usd(report.get("max_cost"), default=None)
+
+    events = []
+    if raw_events is not None:
+        for item in raw_events:
+            extracted = _extract_md_event(item, is_zh=is_zh)
+            if extracted is None:
+                continue
+            events.append(extracted)
+            counts[extracted["severity"]] += 1
+        total_count = len(events)
+
+    highest = _highest_md_severity(counts, total=total_count, hint=hint_severity)
+    badge = _MD_BADGE_ZH[highest] if is_zh else _MD_BADGE_EN[highest]
+
+    lines = []
+    if is_zh:
+        lines.append(f"### 花费告警 - `{badge}`")
+        lines.append("")
+        parts = [
+            f"告警数：**{total_count}**",
+            f"严重：{counts['critical']}",
+            f"高：{counts['high']}",
+            f"警告：{counts['warn']}",
+            f"提示：{counts['info']}",
+        ]
+        if suppressed_cooldown > 0:
+            parts.append(f"冷却抑制：{suppressed_cooldown}")
+        if threshold_usd is not None:
+            parts.append(f"阈值：{_format_usd_clean(threshold_usd)}")
+        if in_window is not None:
+            if window_hours is not None:
+                win_label = f"{window_hours:g}h"
+                parts.append(f"窗口内（{win_label}）：{in_window}")
+            else:
+                parts.append(f"窗口内：{in_window}")
+        if max_cost is not None and total_count > 0:
+            parts.append(f"最高花费：{_format_usd_clean(max_cost)}")
+        lines.append(" | ".join(parts))
+        lines.append("")
+
+        if events:
+            lines.append("| 级别 | 来源 | 估算花费 | 原因 |")
+            lines.append("| --- | --- | ---: | --- |")
+            for ev in events[:limit]:
+                sev_cell = _md_cell(_MD_SEV_LABEL_ZH[ev["severity"]], is_zh=True, max_len=16)
+                src_cell = _md_cell(ev["source"], is_zh=True, max_len=64, raw_secrets=ev["raw_secrets"])
+                cost_cell = _format_usd_clean(ev["cost_usd"])
+                reason_cell = _md_cell(ev["reason"], is_zh=True, max_len=_MAX_TEXT_LEN, raw_secrets=ev["raw_secrets"])
+                lines.append(f"| {sev_cell} | {src_cell} | {cost_cell} | {reason_cell} |")
+            overflow = len(events) - limit
+            if overflow > 0:
+                lines.append("")
+                lines.append(f"_... 另有 {overflow} 条_")
+        elif total_count == 0:
+            lines.append("一切正常，未触发花费告警。")
+    else:
+        lines.append(f"### Spend Alerts - `{badge}`")
+        lines.append("")
+        parts = [
+            f"Events: **{total_count}**",
+            f"critical: {counts['critical']}",
+            f"high: {counts['high']}",
+            f"warn: {counts['warn']}",
+            f"info: {counts['info']}",
+        ]
+        if suppressed_cooldown > 0:
+            parts.append(f"cooldown suppressed: {suppressed_cooldown}")
+        if threshold_usd is not None:
+            parts.append(f"threshold: {_format_usd_clean(threshold_usd)}")
+        if in_window is not None:
+            if window_hours is not None:
+                win_label = f"{window_hours:g}h"
+                parts.append(f"in window ({win_label}): {in_window}")
+            else:
+                parts.append(f"in window: {in_window}")
+        if max_cost is not None and total_count > 0:
+            parts.append(f"max spend: {_format_usd_clean(max_cost)}")
+        lines.append(" | ".join(parts))
+        lines.append("")
+
+        if events:
+            lines.append("| Severity | Source | Est. Spend | Reason |")
+            lines.append("| --- | --- | ---: | --- |")
+            for ev in events[:limit]:
+                sev_cell = _md_cell(ev["severity"], is_zh=False, max_len=16)
+                src_cell = _md_cell(ev["source"], is_zh=False, max_len=64, raw_secrets=ev["raw_secrets"])
+                cost_cell = _format_usd_clean(ev["cost_usd"])
+                reason_cell = _md_cell(ev["reason"], is_zh=False, max_len=_MAX_TEXT_LEN, raw_secrets=ev["raw_secrets"])
+                lines.append(f"| {sev_cell} | {src_cell} | {cost_cell} | {reason_cell} |")
+            overflow = len(events) - limit
+            if overflow > 0:
+                lines.append("")
+                lines.append(f"_... and {overflow} more_")
+        elif total_count == 0:
+            lines.append("All clear - no spend alerts triggered.")
+
+    output = "\n".join(lines).rstrip() + "\n"
+    if not is_zh:
+        output = _md_ensure_cp1252(output)
+    return output
+
+
+def _extract_safe_target_host(url):
+    """Extract only the validated lowercase ASCII hostname (no creds/path/query)."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    host = parts.hostname
+    if not isinstance(host, str) or not host:
+        return None
+    host = host.rstrip(".")
+    if not host or not host.isascii():
+        return None
+    for bad in ("@", "?", "#", "/", "\\"):
+        if bad in host:
+            return None
+    return host.lower()
+
+
+def preview_webhook_dispatch(alert_event, url, *, target="generic", lang="en"):
+    """Preview an outbound webhook dispatch completely offline with zero network I/O.
+
+    Combines :func:`validate_webhook_url` and :func:`format_webhook_payload` into
+    a strictly JSON-serializable preview envelope.  Never echoes credentials,
+    query strings, webhook secret path tokens, or blocked/private IP addresses.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    lang_code = "zh" if is_zh else "en"
+    raw_target = target.strip().lower() if isinstance(target, str) else ""
+    norm_target = _scrub_webhook_text(raw_target, max_len=32)
+
+    url_valid, url_reason = validate_webhook_url(url)
+    url_valid = bool(url_valid)
+    target_host = _extract_safe_target_host(url) if url_valid else None
+    if target_host is None and url_valid:
+        url_valid = False
+        url_reason = "invalid_host"
+
+    payload = None
+    payload_bytes = 0
+    error = None
+    if raw_target not in _WEBHOOK_TARGETS:
+        error = "unsupported_target"
+    else:
+        try:
+            payload = format_webhook_payload(alert_event, target=raw_target, lang=lang_code)
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            payload_bytes = len(encoded)
+        except (ValueError, TypeError):
+            payload = None
+            payload_bytes = 0
+            error = "payload_error"
+
+    return {
+        "schema": WEBHOOK_PREVIEW_SCHEMA,
+        "ready": bool(url_valid and payload is not None and error is None),
+        "target": norm_target,
+        "lang": lang_code,
+        "url_valid": url_valid,
+        "url_reason": url_reason,
+        "target_host": target_host,
+        "payload_bytes": payload_bytes,
+        "payload": payload,
+        "error": error,
     }
