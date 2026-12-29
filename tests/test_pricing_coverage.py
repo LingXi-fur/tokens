@@ -1127,6 +1127,38 @@ class PricingCoverageCliTests(unittest.TestCase):
         self.assertNotIn("[click](https://evil.example)", md_en)
         self.assertIn("\\[click\\](https://evil.example)&lt;img src=x&gt;", md_en)
 
+    def test_r186_n1_extreme_catalog_rate_falls_back_to_placeholder(self) -> None:
+        # N1: catalog allows rates up to 1e9 while override formatter caps at 1e5;
+        # missing_rate recommendation must fall back to <IN>/<OUT> instead of raising.
+        pricing_catalog.save_catalog(
+            {
+                "schema": pricing_catalog.CATALOG_SCHEMA,
+                "updated_at": "2026-12-28T00:00:00Z",
+                "sources": ["litellm"],
+                "prices": {
+                    "extreme-rate-model": {
+                        "vendor": "acme",
+                        "rates": ["200000", "300000", "", "", ""],
+                        "catalog": "litellm",
+                        "catalog_label": "LiteLLM",
+                        "date": "2026-12-28",
+                        "tier": "Catalog rate",
+                    },
+                },
+            },
+            cache_dir=self.cache_dir,
+        )
+        records = [
+            _make_record(source="claude", model="extreme-rate-model", inp=100, out=100, cache_write=50),
+        ]
+        report = pricing_coverage.collect_coverage(
+            records=records, now=FIXED_TODAY, cache_dir=self.cache_dir
+        )
+        override_recs = [r for r in report["recommendations"] if r["kind"] == "set_override"]
+        self.assertEqual(len(override_recs), 1)
+        self.assertIn("--input <IN> --output <OUT>", override_recs[0]["command"])
+        self.assertIn("--cache-write <CW>", override_recs[0]["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

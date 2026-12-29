@@ -471,7 +471,10 @@ def _format_override_set_command(
 def _fmt_known_rate(rates: list[Decimal | None] | None, index: int, placeholder: str) -> str:
     if rates is None or index >= len(rates) or rates[index] is None:
         return placeholder
-    formatted = pricing_overrides.format_rate_str(rates[index])
+    try:
+        formatted = pricing_overrides.format_rate_str(rates[index])
+    except ValueError:
+        return placeholder
     return formatted if formatted else placeholder
 
 
