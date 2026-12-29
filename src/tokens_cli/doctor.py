@@ -1913,59 +1913,145 @@ def _print_with_encoding_fallback(text, *, end="\n"):
 
 
 def _count_ccr_skipped_anthropic(env=None):
-    """Read-only indexed count of skipped ``/v1/messages`` rows in CCR SQLite."""
+    """Read-only exact all-time count of valid ``/v1/messages`` rows skipped by default.
+
+    Aligns with ``ccr_usage.parse_state()``: matches ``/v1/messages``,
+    ``/v1/messages/``, and ``/v1/messages?...`` via
+    ``_is_anthropic_messages_path``, requires integer ``status_code`` in
+    200..299 (rejecting floats such as ``200.5``), validates token/timestamp
+    fields, and deduplicates by ``request_id`` in deterministic row order.
+    """
     from . import ccr_usage
 
     candidate = ccr_usage.resolve_db_path(env=env)
     if not ccr_usage._is_safe_regular_file(candidate):
         return None
+
+    def _fetch(conn):
+        info = conn.execute("PRAGMA table_info(usage_events)").fetchall()
+        if not info:
+            return None, None
+        cols = {str(r[1]) for r in info if len(r) > 1 and isinstance(r[1], str)}
+        if "path" not in cols:
+            return None, None
+        for req in ccr_usage._REQUIRED_COLUMNS:
+            if req not in cols:
+                return None, None
+        order_expr = "id" if "id" in cols else "rowid"
+        select_sql = ", ".join((
+            order_expr,
+            "created_at",
+            "request_id" if "request_id" in cols else "''",
+            "path",
+            "cache_read_tokens" if "cache_read_tokens" in cols else "NULL",
+            "cache_write_tokens" if "cache_write_tokens" in cols else "NULL",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens" if "total_tokens" in cols else "NULL",
+            "status_code" if "status_code" in cols else "200",
+        ))
+        where = (
+            " WHERE typeof(status_code) = 'integer' AND status_code >= 200 AND status_code <= 299"
+            if "status_code" in cols
+            else ""
+        )
+        return cols, conn.execute(f"SELECT {select_sql} FROM usage_events{where}").fetchall()
+
     con = None
+    cols = None
+    rows = None
     try:
         con = ccr_usage._connect_ro(candidate)
         try:
-            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
-            cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
-            if "path" not in cols:
-                return None
-            if "status_code" in cols:
-                row = con.execute(
-                    "SELECT COUNT(*) FROM usage_events WHERE path = ?"
-                    " AND status_code >= 200 AND status_code <= 299",
-                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
-                ).fetchone()
-            else:
-                row = con.execute(
-                    "SELECT COUNT(*) FROM usage_events WHERE path = ?",
-                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
-                ).fetchone()
+            cols, rows = _fetch(con)
         except sqlite3.Error as exc:
             if not ccr_usage._is_ro_wal_open_error(exc):
                 return None
             con.close()
             con = ccr_usage._connect_ro(candidate, immutable=True)
-            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
-            cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
-            if "path" not in cols:
-                return None
-            if "status_code" in cols:
-                row = con.execute(
-                    "SELECT COUNT(*) FROM usage_events WHERE path = ?"
-                    " AND status_code >= 200 AND status_code <= 299",
-                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
-                ).fetchone()
-            else:
-                row = con.execute(
-                    "SELECT COUNT(*) FROM usage_events WHERE path = ?",
-                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
-                ).fetchone()
+            cols, rows = _fetch(con)
     except (OSError, ValueError, sqlite3.Error):
         return None
     finally:
         if con is not None:
             con.close()
-    if row and isinstance(row[0], int) and not isinstance(row[0], bool) and row[0] >= 0:
-        return row[0]
-    return None
+
+    if cols is None or rows is None:
+        return None
+
+    has_cr = "cache_read_tokens" in cols
+    has_cw = "cache_write_tokens" in cols
+    has_total = "total_tokens" in cols
+    has_status = "status_code" in cols
+    safe_tokens = readers._safe_tokens
+    to_local_date = readers._to_local_date
+    parse_ts = ccr_usage._parse_timestamp_utc
+    is_anth = ccr_usage._is_anthropic_messages_path
+
+    rows = sorted(
+        rows,
+        key=lambda row: (
+            0 if type(row[0]) is int else 1,
+            row[0] if type(row[0]) is int else 0,
+            str(row[1]) if row[1] is not None else "",
+        ),
+    )
+
+    seen_request_ids = set()
+    skipped = 0
+    for (
+        _row_ord,
+        created_at,
+        request_id,
+        raw_path,
+        raw_cr,
+        raw_cw,
+        raw_input,
+        raw_output,
+        raw_total,
+        status_code,
+    ) in rows:
+        if has_status and (type(status_code) is not int or status_code < 200 or status_code > 299):
+            continue
+        req_id = request_id.strip() if isinstance(request_id, str) else ""
+        if req_id and req_id in seen_request_ids:
+            continue
+        inp = safe_tokens(raw_input)
+        outp = safe_tokens(raw_output)
+        if inp is None or outp is None:
+            continue
+        cache_read = 0
+        if has_cr and raw_cr is not None:
+            parsed_cr = safe_tokens(raw_cr)
+            if parsed_cr is None:
+                continue
+            cache_read = parsed_cr
+        cache_write = 0
+        if has_cw and raw_cw is not None:
+            parsed_cw = safe_tokens(raw_cw)
+            if parsed_cw is None:
+                continue
+            cache_write = parsed_cw
+        if has_total and raw_total is not None:
+            if safe_tokens(raw_total) is None:
+                continue
+        total = inp + outp + cache_read + cache_write
+        if total == 0 or safe_tokens(total) is None:
+            continue
+        ts_utc = parse_ts(created_at)
+        if ts_utc is None:
+            continue
+        try:
+            local_date = to_local_date(ts_utc)
+        except (OverflowError, OSError, ValueError):
+            continue
+        if not local_date:
+            continue
+        if req_id:
+            seen_request_ids.add(req_id)
+        if is_anth(raw_path):
+            skipped += 1
+    return skipped
 
 
 def _ccr_model_builtin_priced(entry, rates_table):
@@ -2045,9 +2131,9 @@ def _format_ccr_status_plain(summary, *, lang="en", store_info=None, skipped_ant
             )
         elif skipped_ok:
             mode_label = (
-                f"跳过 /v1/messages（避免重复统计；已跳过 {skipped_anthropic:,} 条）"
+                f"跳过 /v1/messages（避免重复统计；全量已跳过 {skipped_anthropic:,} 条）"
                 if is_zh
-                else f"skip /v1/messages (avoid double-counting; skipped {skipped_anthropic:,})"
+                else f"skip /v1/messages (avoid double-counting; skipped {skipped_anthropic:,} all-time)"
             )
         else:
             mode_label = (

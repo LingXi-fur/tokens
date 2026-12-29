@@ -1902,6 +1902,45 @@ def _print_safe(text):
         print(safe)
 
 
+def _write_text_atomic(output, text):
+    """Atomically write UTF-8 text, refusing symlink or directory targets."""
+    import tempfile
+
+    expanded = os.path.expanduser(output)
+    if os.path.islink(expanded):
+        raise OSError("refusing to overwrite symlink")
+    abs_output = os.path.abspath(expanded)
+    if os.path.islink(abs_output):
+        raise OSError("refusing to overwrite symlink")
+    if os.path.isdir(abs_output):
+        raise OSError("target is a directory")
+    parent = os.path.dirname(abs_output)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=".digest-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(text)
+        if os.path.islink(abs_output):
+            raise OSError("refusing to overwrite symlink")
+        os.replace(tmp_path, abs_output)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def run(args, sources, lang):
     """CLI entry point: print Markdown (or comparison) and optionally copy/write it."""
     if args.day and (args.since or args.until):
@@ -1964,9 +2003,7 @@ def run(args, sources, lang):
         _print_safe(rendered)
     if args.output:
         try:
-            path = os.path.expanduser(args.output)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(rendered + "\n")
+            _write_text_atomic(args.output, rendered + "\n")
         except OSError as exc:
             print(f"Could not write {args.output}: {exc}", file=sys.stderr)
             return 1

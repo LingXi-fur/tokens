@@ -1413,7 +1413,8 @@ def main(argv=None):
             store_info = ccr_usage.inspect_ccr_store()
             skipped = (
                 doctor._count_ccr_skipped_anthropic()
-                if store_info.get("exists") and store_info.get("readable")
+                if summary.get("status") in ("ok", "no_data")
+                and store_info.get("exists") and store_info.get("readable")
                 and not summary.get("include_anthropic")
                 else None
             )

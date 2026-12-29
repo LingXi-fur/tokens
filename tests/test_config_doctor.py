@@ -3567,7 +3567,7 @@ class DoctorPathsCliTests(unittest.TestCase):
                     self.assertIn("tokens doctor --ccr", plain_en)
                     self.assertIn("Status:  ok", plain_en)
                     self.assertIn("WAL:     present", plain_en)
-                    self.assertIn("skipped 2", plain_en)
+                    self.assertIn("skipped 2 all-time", plain_en)
                     self.assertIn("Pricing: 1/2 models covered by built-in rates", plain_en)
                     self.assertIn("my-private-model-xyz", plain_en)
                     self.assertIn("unpriced", plain_en)
@@ -3582,7 +3582,7 @@ class DoctorPathsCliTests(unittest.TestCase):
                     plain_zh = out_p_zh.getvalue()
                     self.assertIn("状态：正常", plain_zh)
                     self.assertIn("WAL：存在", plain_zh)
-                    self.assertIn("已跳过 2 条", plain_zh)
+                    self.assertIn("全量已跳过 2 条", plain_zh)
                     self.assertIn("内置定价：1/2 个模型已覆盖", plain_zh)
                     self.assertNotIn("custom-secret.sqlite", plain_zh)
 
@@ -3608,6 +3608,68 @@ class DoctorPathsCliTests(unittest.TestCase):
                                 json.loads(decoded)
             finally:
                 wal_con.close()
+
+    def test_doctor_ccr_skipped_anthropic_parity_and_no_second_open_on_unreadable(self):
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).date()
+        iso_today = today.isoformat() + "T10:00:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "parity.sqlite")
+            rows = [
+                # Valid non-anthropic
+                (iso_today, "r-chat", "c", "POST", "/v1/chat/completions",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # 3 distinct valid /v1/messages variants -> count = 3
+                (iso_today, "r-m1", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                (iso_today, "r-m2", "c", "POST", "/v1/messages/",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                (iso_today, "r-m3", "c", "POST", "/v1/messages?beta=1",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Duplicate request_id -> must NOT be double-counted
+                (iso_today, "r-m1", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Duplicate request_id already used by non-anthropic -> must NOT be counted
+                (iso_today, "r-chat", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, 150),
+                # Float status_code=200.5 -> rejected by parse_state, must NOT be counted
+                (iso_today, "r-float", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200.5, 10, 100, 50, 0, 0, 150),
+                # Malformed total_tokens -> rejected by parse_state, must NOT be counted
+                (iso_today, "r-badtot", "c", "POST", "/v1/messages",
+                 "claude-sonnet-4.6", "", "anthropic", "", 200, 10, 100, 50, 0, 0, -1),
+            ]
+            self._make_ccr_sqlite(db_path, rows, wal=False)
+            env_patch = {
+                "HOME": tmp,
+                "USERPROFILE": tmp,
+                "TOKENS_CCR_DB": db_path,
+                "TOKENS_CCR_INCLUDE_ANTHROPIC": "",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                self.assertEqual(3, doctor._count_ccr_skipped_anthropic())
+                out_en, out_zh = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_en):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "en"]))
+                with contextlib.redirect_stdout(out_zh):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "zh"]))
+                self.assertIn("skipped 3 all-time", out_en.getvalue())
+                self.assertIn("全量已跳过 3 条", out_zh.getvalue())
+
+            # Unreadable DB must NOT trigger a second SQLite open via _count_ccr_skipped_anthropic
+            corrupt = os.path.join(tmp, "corrupt.sqlite")
+            with open(corrupt, "wb") as fh:
+                fh.write(b"not a sqlite database")
+            env_bad = dict(env_patch, TOKENS_CCR_DB=corrupt)
+            with mock.patch.dict(os.environ, env_bad, clear=False), \
+                    mock.patch.object(
+                        doctor, "_count_ccr_skipped_anthropic",
+                        side_effect=AssertionError("must not reopen unreadable DB"),
+                    ):
+                out_bad = io.StringIO()
+                with contextlib.redirect_stdout(out_bad):
+                    self.assertEqual(0, cli.main(["doctor", "--ccr", "--lang", "en"]))
+                self.assertIn("Status:  unreadable", out_bad.getvalue())
 
     def test_doctor_ccr_plain_sanitizes_control_bidi_and_paths(self):
         evil_summary = {

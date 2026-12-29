@@ -1136,6 +1136,66 @@ class DigestTests(unittest.TestCase):
                 self.assertEqual(0, rc_day)
                 self.assertIn("### AI Usage Period Comparison", buf_day.getvalue())
 
+    def test_cli_digest_output_atomic_and_rejects_symlink(self):
+        records = [
+            _digest_record("2026-12-03", source="claude", session="c1", cwd="/synthetic/proj"),
+            _digest_record("2026-11-28", source="claude", session="p1", cwd="/synthetic/proj"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "wb") as fh:
+                fh.write(b"do-not-overwrite\n")
+            link = os.path.join(tmp, "out-link.md")
+            os.symlink(victim, link)
+            target_dir = os.path.join(tmp, "adir")
+            os.makedirs(target_dir)
+            normal_out = os.path.join(tmp, "nested", "digest-cmp.md")
+
+            with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                    mock.patch.object(outcomes, "_load_outcomes_cache",
+                                      return_value=outcomes._empty_cache()), \
+                    mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                    mock.patch.object(digest.readers, "read_all", return_value=records), \
+                    mock.patch.object(
+                        cli.source_registry, "resolve",
+                        return_value=(["claude"], [cli.source_registry.BY_NAME["claude"]], [], True),
+                    ):
+                # Symlink target must be rejected without touching victim
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = cli.main([
+                        "digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--lang", "en", "--output", link,
+                    ])
+                self.assertEqual(1, rc)
+                self.assertIn("symlink", err_buf.getvalue())
+                self.assertNotIn("Traceback", err_buf.getvalue())
+                with open(victim, "rb") as fh:
+                    self.assertEqual(b"do-not-overwrite\n", fh.read())
+
+                # Directory target must be rejected cleanly
+                err_dir = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_dir):
+                    rc_dir = cli.main([
+                        "digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--lang", "en", "--output", target_dir,
+                    ])
+                self.assertEqual(1, rc_dir)
+                self.assertNotIn("Traceback", err_dir.getvalue())
+
+                # Regular nested path writes atomically and leaves no .digest-*.tmp
+                out_ok = io.StringIO()
+                with contextlib.redirect_stdout(out_ok):
+                    rc_ok = cli.main([
+                        "digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--lang", "en", "--output", normal_out,
+                    ])
+                self.assertEqual(0, rc_ok)
+                with open(normal_out, "r", encoding="utf-8") as fh:
+                    self.assertEqual(out_ok.getvalue(), fh.read())
+                leftovers = [name for name in os.listdir(os.path.dirname(normal_out)) if name.startswith(".digest-")]
+                self.assertEqual([], leftovers)
+
     def test_cli_digest_compare_strict_cp1252_stdout(self):
         records = [
             _digest_record("2026-12-03", source="claude", session="c1", cwd="/synthetic/proj"),
