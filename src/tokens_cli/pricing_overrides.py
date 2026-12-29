@@ -1729,49 +1729,228 @@ def _finalize_lint_result(issues: list[dict[str, Any]]) -> dict[str, Any]:
 
 _RT_ANSI_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
+    r"\[[0-?]*[ -/]*[@-~]?"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
-    r"|[()*+][ -~]"
+    r"|[()*+][ -~]?"
     r"|[@-Z\\-_]"
     r")"
 )
 _RT_C1_ESC_RE = re.compile(
-    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"\x9b[0-?]*[ -/]*[@-~]?"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c)?"
 )
-_RT_PATH_SEG = r"[^\s\\/`\"'<>|,;\])\n]"
-_RT_PATH_DIR_WORD = rf"(?!{_RT_PATH_SEG}*\.[a-zA-Z]{{2,5}}(?: |$)){_RT_PATH_SEG}+"
-_RT_PATH_DIR = rf"(?:{_RT_PATH_DIR_WORD}(?:[ ]{_RT_PATH_DIR_WORD}){{0,4}}|{_RT_PATH_SEG}+)"
-_RT_PATH_TAIL = (
-    rf"(?:{_RT_PATH_DIR_WORD}[ ]{_RT_PATH_SEG}+\.[A-Za-z0-9]{{1,8}}|{_RT_PATH_SEG}+)"
+_RT_PATH_ANCHOR_RE = re.compile(
+    r"(?i)(?:"
+    r"\bfile:(?://|/)"
+    r"|(?<![A-Za-z0-9:])(?:\\\\|//)"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"|(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/]"
+    r"|(?<![A-Za-z0-9._:/-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
+    r"|\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
+    r"|(?<![A-Za-z0-9._:/-])/(?=[^\s\\/`\"'<>|,;\[\]\n]+/)"
+    r")"
 )
-_RT_PATH_FILE_RE = re.compile(
-    rf"(?i)\bfile:(?://|/)[^\s\\/`\"'<>|,;\])\n]*(?:(?:\\|/)(?:{_RT_PATH_DIR}(?:\\|/))*({_RT_PATH_TAIL})?)?"
+_RT_PATH_HARD_STOP = frozenset("`\"'<>|,;[]\n\r")
+_RT_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\Z")
+_RT_KNOWN_FILE_EXT_RE = re.compile(
+    r"\.(?:py|js|ts|tsx|jsx|md|sh|db|sqlite|gz|log|txt|yml|yaml|toml|csv|xml|"
+    r"html|css|pdf|xlsx|docx|pem|key|env|cfg|ini|conf|zip|tar|bin|exe|json|jsonl)\Z"
 )
-_RT_PATH_UNC_RE = re.compile(
-    rf"(?<![A-Za-z0-9:])(?:\\\\|//){_RT_PATH_SEG}+(?:\\|/)"
-    rf"(?:{_RT_PATH_DIR}(?:\\|/))*({_RT_PATH_TAIL}(?:\\|/)?)?"
-)
-_RT_PATH_WIN_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:{_RT_PATH_DIR}[\\/])*{_RT_PATH_TAIL}"
-)
-_RT_PATH_TILDE_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:-])~[A-Za-z0-9._-]*[\\/](?:{_RT_PATH_DIR}[\\/])*{_RT_PATH_TAIL}"
-)
-_RT_PATH_POSIX_ROOT_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9._:/-])/(?:Users|home|private|tmp|var|etc|opt|mnt|Volumes|srv|root|proc|sys|usr|lib|bin)/"
-    rf"(?:{_RT_PATH_DIR}/)*{_RT_PATH_TAIL}"
-)
-_RT_PATH_WIN_ROOT_BS_RE = re.compile(
-    r"(?i)\\(?:Users|home|private|tmp|var|etc|opt|root|Library|System)\\"
-    rf"(?:{_RT_PATH_DIR}\\)*{_RT_PATH_TAIL}"
-)
-_RT_PATH_POSIX_MULTI_RE = re.compile(
-    rf"(?<![A-Za-z0-9._:/-])/(?:{_RT_PATH_SEG}+/)+{_RT_PATH_TAIL}"
+_RT_ARCH_TAG_RE = re.compile(r"(?i)\A\((?:x86|x64|arm64|32-bit|64-bit)\)\Z")
+_RT_URL_START_RE = re.compile(r"(?i)(?:https?|ftp|file):")
+_RT_NEW_PATH_WORD_RE = re.compile(r"(?i)\A(?:https?:|ftp:|file:|[A-Za-z]:[\\/]|~|[\\/])")
+_RT_DATE_START_RE = re.compile(r"\d{4}/\d{2}/\d{2}(?:\Z|[\s`\"'<>|,;\])])")
+_RT_PROSE_STOP_WORDS = frozenset(
+    {
+        "and", "or", "vs", "with", "for", "from", "into", "onto", "over", "under",
+        "at", "by", "in", "of", "on", "to", "as", "is", "are", "was", "were",
+        "see", "use", "via", "not", "but", "then", "than", "the", "this", "that",
+    }
 )
 _RT_WS_RE = re.compile(r"\s+")
+
+
+def _rt_after_slash_looks_like_path_cont(text: str, after_sep: int) -> bool:
+    """Return True if the segment after '/' continues a filesystem path rather than vendor/model."""
+    n = len(text)
+    scan = after_sep
+    for _ in range(3):
+        w_start = scan
+        while scan < n and text[scan] not in "/\\" and text[scan] not in _RT_PATH_HARD_STOP and not text[scan].isspace():
+            scan += 1
+        if scan == w_start:
+            return False
+        word = text[w_start:scan]
+        if scan < n and text[scan] in "/\\":
+            return True
+        if _RT_EXT_RE.search(word) or "_" in word:
+            return True
+        if scan >= n or text[scan] != " ":
+            return False
+        while scan < n and text[scan] == " ":
+            scan += 1
+    return False
+
+
+def _rt_consume_path(text: str, anchor_start: int, pos: int, *, is_file_uri: bool, sep_hint: str) -> int:
+    """Advance past a matched filesystem path in strict linear time."""
+    n = len(text)
+    if is_file_uri and pos < n and text[pos] in "/\\":
+        pos += 1
+    end = pos
+    had_dir_sep = sep_hint != ""
+
+    while pos < n:
+        ch = text[pos]
+        if ch in _RT_PATH_HARD_STOP or ch.isspace():
+            break
+        if ch in "/\\":
+            if not is_file_uri and not had_dir_sep:
+                break
+            pos += 1
+            end = pos
+            had_dir_sep = True
+            continue
+
+        # Collect up to 5 space-separated words looking for a directory separator.
+        words: list[tuple[int, int]] = []
+        scan = pos
+        found_sep = False
+        sep_char = ""
+
+        for _ in range(5):
+            w_start = scan
+            while scan < n and text[scan] not in "/\\" and text[scan] not in _RT_PATH_HARD_STOP and not text[scan].isspace():
+                scan += 1
+            if scan == w_start:
+                break
+            words.append((w_start, scan))
+
+            if scan < n and text[scan] in "/\\":
+                found_sep = True
+                sep_char = text[scan]
+                break
+
+            if scan >= n or text[scan] in _RT_PATH_HARD_STOP:
+                break
+
+            # Peek across a single space to see if the next word continues this path segment.
+            sp = scan
+            while sp < n and text[sp] == " ":
+                sp += 1
+            if sp >= n or text[sp] in _RT_PATH_HARD_STOP or text[sp] in "/\\" or text[sp].isspace():
+                break
+            scan = sp
+
+        if not words:
+            break
+
+        if found_sep:
+            # Guard against swallowing prose, dates, URLs, or vendor/model IDs after a filename.
+            cut_idx = -1
+            if len(words) > 1:
+                for idx in range(len(words) - 1):
+                    w_txt = text[words[idx][0]:words[idx][1]]
+                    nxt_start = words[idx + 1][0]
+                    nxt_txt = text[nxt_start:words[idx + 1][1]]
+                    nxt_low = nxt_txt.lower()
+                    if (
+                        nxt_txt.startswith("~")
+                        or _RT_DATE_START_RE.match(text, nxt_start)
+                        or (idx + 1 == len(words) - 1 and (nxt_low + "/") in _LINT_FIRST_PARTY_PREFIXES)
+                    ):
+                        cut_idx = idx
+                        break
+                    if not _RT_EXT_RE.search(w_txt):
+                        continue
+                    if (
+                        nxt_low in _RT_PROSE_STOP_WORDS
+                        or _RT_URL_START_RE.match(nxt_txt)
+                        or (sep_hint == "\\" and sep_char == "/")
+                        or (
+                            idx + 1 == len(words) - 1
+                            and sep_char == "/"
+                            and _RT_KNOWN_FILE_EXT_RE.search(w_txt)
+                            and not _rt_after_slash_looks_like_path_cont(text, scan + 1)
+                        )
+                    ):
+                        cut_idx = idx
+                        break
+
+            if cut_idx >= 0:
+                end = words[cut_idx][1]
+                break
+
+            # Also check if the very last word starts a URL or date (e.g. "file.txt https://...").
+            last_start = words[-1][0]
+            last_txt = text[last_start:words[-1][1]]
+            if len(words) > 1 and (_RT_URL_START_RE.match(last_txt) or _RT_DATE_START_RE.match(text, last_start)):
+                end = words[0][1]
+                break
+
+            # Accept this directory segment and advance past the separator.
+            pos = scan + 1
+            end = pos
+            had_dir_sep = True
+            if not sep_hint:
+                sep_hint = sep_char
+            continue
+
+        # No separator within 5 words: treat as the final tail segment.
+        w0_txt = text[words[0][0]:words[0][1]]
+        end = words[0][1]
+        if not _RT_EXT_RE.search(w0_txt) and len(words) >= 2:
+            for k in range(1, len(words)):
+                wk_start = words[k][0]
+                wk_txt = text[wk_start:words[k][1]]
+                if _RT_NEW_PATH_WORD_RE.match(wk_txt) or _RT_DATE_START_RE.match(text, wk_start):
+                    break
+                if _RT_ARCH_TAG_RE.match(wk_txt):
+                    end = words[k][1]
+                elif _RT_EXT_RE.search(wk_txt) and not wk_txt.startswith("."):
+                    end = words[k][1]
+        break
+
+    # Do not swallow unmatched trailing ')' from markdown wrappers like ([path]).
+    while end > anchor_start and text[end - 1] == ")":
+        segment = text[anchor_start:end]
+        if segment.count(")") > segment.count("("):
+            end -= 1
+        else:
+            break
+    return end
+
+
+def _rt_redact_paths(text: str) -> str:
+    if not text:
+        return text
+    out: list[str] = []
+    cursor = 0
+    n = len(text)
+    while cursor < n:
+        match = _RT_PATH_ANCHOR_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        start = match.start()
+        m_end = match.end()
+        matched = match.group(0)
+        is_file_uri = matched[:5].lower() == "file:"
+        if matched.startswith("\\\\"):
+            sep_hint = "\\"
+        elif matched.startswith("//"):
+            sep_hint = "/"
+        elif matched[-1] in "/\\" and not is_file_uri:
+            sep_hint = matched[-1]
+        else:
+            sep_hint = ""
+        path_end = _rt_consume_path(text, start, m_end, is_file_uri=is_file_uri, sep_hint=sep_hint)
+        out.append(text[cursor:start])
+        out.append("[path]")
+        cursor = max(path_end, m_end)
+    return "".join(out)
 
 _DISCOUNT_TIERS_SCHEMA = "tokens.pricing_discount_tiers.v1"
 _DISCOUNT_RATE_LABELS = {
@@ -1812,13 +1991,7 @@ def _rt_strip_and_redact(value: Any, lang: str, *, redact_paths: bool = True) ->
             out.append(ch)
     cleaned = _RT_WS_RE.sub(" ", "".join(out)).strip()
     if redact_paths and cleaned:
-        cleaned = _RT_PATH_FILE_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_UNC_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_WIN_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_TILDE_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_POSIX_ROOT_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_WIN_ROOT_BS_RE.sub("[path]", cleaned)
-        cleaned = _RT_PATH_POSIX_MULTI_RE.sub("[path]", cleaned)
+        cleaned = _rt_redact_paths(cleaned)
     if lang == "en":
         folded: list[str] = []
         for ch in cleaned:
@@ -2221,5 +2394,643 @@ def render_discount_tiers_markdown(matrix: Any, *, lang: str = "en") -> str:
                         val = rates_map.get(field)
                 cells.append(_safe_tier_rate_cell(val, lang))
             lines.append("| " + " | ".join(cells) + " |")
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Offline pricing overrides diff & merge preview + bilingual audit card
+# ---------------------------------------------------------------------------
+
+OVERRIDE_DIFF_SCHEMA = "tokens.pricing_overrides_diff.v1"
+_OVERRIDE_DIFF_STRATEGIES = ("keep_existing", "prefer_incoming")
+
+
+def _dm_safe_model_label(raw_model: Any) -> str | None:
+    if not isinstance(raw_model, str):
+        return None
+    cleaned = _lint_clean_text(raw_model, max_len=MAX_MODEL_LEN, redact_paths=True)
+    return cleaned or None
+
+
+def _dm_parse_entry_strict(raw: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw, dict):
+        return None, "invalid_override_entry"
+    raw_free = raw.get("free", False)
+    if not isinstance(raw_free, bool):
+        return None, "invalid_free_flag"
+
+    if raw_free:
+        for field in _RATE_FIELDS:
+            val = raw.get(field)
+            if val is not None:
+                try:
+                    dec = _parse_rate_decimal(val)
+                except ValueError:
+                    return None, "invalid_rate"
+                if dec != _LINT_ZERO:
+                    return None, "free_rate_conflict"
+        inp = out = cache_read = cache_write = 0.0
+    else:
+        if raw.get("input") is None or raw.get("output") is None:
+            return None, "need_input_output"
+        try:
+            inp = validate_rate(raw.get("input"), allow_none=False)
+            out = validate_rate(raw.get("output"), allow_none=False)
+            cache_read = validate_rate(raw.get("cache_read"), allow_none=True)
+            cache_write = validate_rate(raw.get("cache_write"), allow_none=True)
+        except ValueError:
+            return None, "invalid_rate"
+
+    has_reasoning = "reasoning" in raw
+    reasoning_val: float | None = None
+    if has_reasoning:
+        try:
+            reasoning_val = validate_rate(raw.get("reasoning"), allow_none=True)
+        except ValueError:
+            return None, "invalid_rate"
+        if raw_free and reasoning_val is not None and reasoning_val != 0.0:
+            return None, "free_rate_conflict"
+
+    try:
+        note = _validate_note(raw.get("note"))
+    except ValueError:
+        return None, "invalid_note"
+
+    entry: dict[str, Any] = {
+        "input": 0.0 if inp == 0.0 else inp,
+        "output": 0.0 if out == 0.0 else out,
+        "cache_read": None if cache_read is None else (0.0 if cache_read == 0.0 else cache_read),
+        "cache_write": None if cache_write is None else (0.0 if cache_write == 0.0 else cache_write),
+        "free": raw_free,
+    }
+    if has_reasoning:
+        entry["reasoning"] = (
+            None if reasoning_val is None else (0.0 if reasoning_val == 0.0 else reasoning_val)
+        )
+    if note:
+        entry["note"] = note
+    return entry, None
+
+
+def _dm_extract_entries(
+    payload: Any,
+) -> tuple[dict[str, tuple[str, dict[str, Any]]], list[dict[str, Any]]]:
+    """Defensively parse a payload into ``{norm_key: (canonical_key, entry)}`` + rejections."""
+    rejected: list[dict[str, Any]] = []
+    if payload is None:
+        return {}, rejected
+    if not isinstance(payload, dict):
+        rejected.append({"model": None, "reason": "invalid_payload"})
+        return {}, rejected
+    if not payload:
+        return {}, rejected
+
+    has_sv = "schema_version" in payload
+    has_s = "schema" in payload
+    schema_bad = False
+    if has_sv:
+        sv = payload["schema_version"]
+        if isinstance(sv, bool) or sv != EXPORT_SCHEMA_VERSION:
+            schema_bad = True
+    if has_s:
+        s = payload["schema"]
+        if isinstance(s, bool) or s != OVERRIDES_SCHEMA:
+            schema_bad = True
+    if has_sv and has_s and not schema_bad and payload["schema_version"] != payload["schema"]:
+        schema_bad = True
+    if schema_bad:
+        rejected.append({"model": None, "reason": "invalid_schema_version"})
+        return {}, rejected
+
+    has_overrides = "overrides" in payload
+    has_models = "models" in payload
+    if has_overrides and has_models:
+        rejected.append({"model": None, "reason": "ambiguous_payload"})
+        return {}, rejected
+    if has_overrides:
+        raw_map = payload["overrides"]
+        if not isinstance(raw_map, dict):
+            rejected.append({"model": None, "reason": "invalid_overrides"})
+            return {}, rejected
+    elif has_models:
+        raw_map = payload["models"]
+        if not isinstance(raw_map, dict):
+            rejected.append({"model": None, "reason": "invalid_models"})
+            return {}, rejected
+    elif has_sv or has_s:
+        rejected.append({"model": None, "reason": "missing_models"})
+        return {}, rejected
+    else:
+        raw_map = payload
+
+    def _sort_key(item: tuple[Any, Any]) -> tuple[int, str, int, str]:
+        raw_k = item[0]
+        if isinstance(raw_k, str):
+            trimmed = raw_k.strip()
+            low = trimmed.lower()
+            return (0, low, 0 if trimmed == low else 1, trimmed)
+        try:
+            label = str(raw_k)
+        except Exception:
+            label = ""
+        return (1, label, 0, label)
+
+    accepted: dict[str, tuple[str, dict[str, Any]]] = {}
+    for raw_model, raw_spec in sorted(raw_map.items(), key=_sort_key):
+        safe_model = _dm_safe_model_label(raw_model)
+        try:
+            model = validate_model_id(raw_model)
+        except ValueError:
+            rejected.append({"model": safe_model, "reason": "invalid_model_id"})
+            continue
+
+        norm_key = model.lower()
+        if norm_key in accepted:
+            rejected.append({"model": safe_model, "reason": "duplicate_model_id"})
+            continue
+
+        entry, reason = _dm_parse_entry_strict(raw_spec)
+        if reason is not None or entry is None:
+            rejected.append({"model": safe_model, "reason": reason or "invalid_override_entry"})
+            continue
+
+        accepted[norm_key] = (model, entry)
+
+    rejected.sort(key=lambda item: (item["model"] or "", item["reason"]))
+    return accepted, rejected
+
+
+def _dm_compare_entries(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> tuple[bool, dict[str, float | None]]:
+    """Compare two normalized entries with exact Decimal arithmetic.
+
+    Returns ``(is_different, rate_deltas)`` where ``rate_deltas`` maps each changed
+    rate field to ``(after - before)`` rounded to 6 decimals (no ``-0.0``), or
+    ``None`` when exactly one side is unset (``None``).
+    """
+    rate_deltas: dict[str, float | None] = {}
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for field in _DIFF_RATE_FIELDS:
+            b_raw = before.get(field)
+            a_raw = after.get(field)
+            b_dec = None if b_raw is None else _parse_rate_decimal(b_raw)
+            a_dec = None if a_raw is None else _parse_rate_decimal(a_raw)
+            if b_dec == a_dec:
+                continue
+            if b_dec is None or a_dec is None:
+                rate_deltas[field] = None
+            else:
+                delta_dec = (a_dec - b_dec).quantize(_QUANT_6, rounding=ROUND_HALF_UP)
+                rate_deltas[field] = _dec_to_float(delta_dec)
+
+    meta_changed = (
+        (before.get("free") is True) != (after.get("free") is True)
+        or before.get("note", "") != after.get("note", "")
+    )
+    return (bool(rate_deltas) or meta_changed), rate_deltas
+
+
+def diff_and_merge_overrides(
+    base_payload: Any,
+    incoming_payload: Any,
+    *,
+    strategy: str = "keep_existing",
+) -> dict[str, Any]:
+    """Pure offline read-only diff and merge preview for pricing overrides.
+
+    Accepts ``None``, ``{}``, unwrapped ``{model: entry}``, ``{"models": {...}}``,
+    or ``{"overrides": {...}}`` payloads. Never mutates inputs, never touches disk,
+    and rejects invalid entries deterministically into ``rejected`` without
+    polluting ``merged["models"]``.
+    """
+    if not isinstance(strategy, str) or strategy not in _OVERRIDE_DIFF_STRATEGIES:
+        raise ValueError(
+            f"invalid strategy {strategy!r}; expected one of: "
+            + ", ".join(_OVERRIDE_DIFF_STRATEGIES)
+        )
+
+    base_map, rejected_base = _dm_extract_entries(base_payload)
+    incoming_map, rejected_incoming = _dm_extract_entries(incoming_payload)
+
+    merged_models: dict[str, dict[str, Any]] = {}
+    added: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    skipped_conflicts: list[dict[str, Any]] = []
+    unchanged: list[str] = []
+
+    all_norm_keys = sorted(set(base_map.keys()) | set(incoming_map.keys()))
+    for norm_key in all_norm_keys:
+        in_base = norm_key in base_map
+        in_inc = norm_key in incoming_map
+        if in_base and not in_inc:
+            b_model, b_entry = base_map[norm_key]
+            merged_models[b_model] = copy.deepcopy(b_entry)
+        elif in_inc and not in_base:
+            i_model, i_entry = incoming_map[norm_key]
+            merged_models[i_model] = copy.deepcopy(i_entry)
+            added.append({"model": i_model, "after": copy.deepcopy(i_entry)})
+        else:
+            b_model, b_entry = base_map[norm_key]
+            _i_model, i_entry = incoming_map[norm_key]
+            is_diff, rate_deltas = _dm_compare_entries(b_entry, i_entry)
+            if not is_diff:
+                merged_models[b_model] = copy.deepcopy(b_entry)
+                unchanged.append(b_model)
+            elif strategy == "keep_existing":
+                merged_models[b_model] = copy.deepcopy(b_entry)
+                skipped_conflicts.append(
+                    {
+                        "model": b_model,
+                        "existing": copy.deepcopy(b_entry),
+                        "incoming": copy.deepcopy(i_entry),
+                    }
+                )
+            else:
+                merged_models[b_model] = copy.deepcopy(i_entry)
+                updated.append(
+                    {
+                        "model": b_model,
+                        "before": copy.deepcopy(b_entry),
+                        "after": copy.deepcopy(i_entry),
+                        "rate_deltas": rate_deltas,
+                    }
+                )
+
+    ordered_merged = dict(sorted(merged_models.items()))
+    added.sort(key=lambda item: item["model"])
+    updated.sort(key=lambda item: item["model"])
+    skipped_conflicts.sort(key=lambda item: item["model"])
+    unchanged.sort()
+
+    return {
+        "schema": OVERRIDE_DIFF_SCHEMA,
+        "strategy": strategy,
+        "changed": bool(added or updated),
+        "summary": {
+            "base_models": len(base_map),
+            "incoming_models": len(incoming_map),
+            "merged_models": len(ordered_merged),
+            "added": len(added),
+            "updated": len(updated),
+            "unchanged": len(unchanged),
+            "skipped_conflicts": len(skipped_conflicts),
+            "rejected_base": len(rejected_base),
+            "rejected_incoming": len(rejected_incoming),
+        },
+        "added": added,
+        "updated": updated,
+        "skipped_conflicts": skipped_conflicts,
+        "unchanged": unchanged,
+        "rejected": {
+            "base": rejected_base,
+            "incoming": rejected_incoming,
+        },
+        "merged": {
+            "schema_version": EXPORT_SCHEMA_VERSION,
+            "models": ordered_merged,
+        },
+    }
+
+
+def _dm_safe_dec(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        text = repr(value) if isinstance(value, float) else str(value)
+    except Exception:
+        return None
+    if len(text) > _MAX_RAW_RATE_LEN or not text.isascii():
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    if abs(dec) > _MAX_RATE_DEC:
+        return None
+    return Decimal("0") if dec == 0 else dec
+
+
+def _dm_fmt_dec(dec: Decimal) -> str:
+    if dec == 0:
+        return "0"
+    fixed = format(dec, "f")
+    if "." in fixed:
+        fixed = fixed.rstrip("0").rstrip(".") or "0"
+    return fixed
+
+
+def _dm_safe_rate_cell(value: Any, lang: str) -> str:
+    dash = _MD_NONE[lang]
+    dec = _dm_safe_dec(value)
+    if dec is None:
+        return dash
+    if dec < 0:
+        return "-$" + _dm_fmt_dec(abs(dec))
+    return "$" + _dm_fmt_dec(dec)
+
+
+def _dm_safe_delta_str(value: Any, lang: str) -> str:
+    dec = _dm_safe_dec(value)
+    if dec is None:
+        return _MD_NONE[lang]
+    if dec == 0:
+        return "$0"
+    if dec > 0:
+        return "+$" + _dm_fmt_dec(dec)
+    return "-$" + _dm_fmt_dec(abs(dec))
+
+
+def _dm_compact_entry_cell(entry: Any, lang: str) -> str:
+    dash = _MD_NONE[lang]
+    if not isinstance(entry, dict):
+        return dash
+    parts: list[str] = []
+    if entry.get("free") is True:
+        parts.append("free" if lang == "en" else "免费")
+    for short_en, short_zh, field in (
+        ("in", "输入", "input"),
+        ("out", "输出", "output"),
+        ("cr", "缓读", "cache_read"),
+        ("cw", "缓写", "cache_write"),
+        ("rs", "推理", "reasoning"),
+    ):
+        if field in ("cache_read", "cache_write", "reasoning") and entry.get(field) is None:
+            continue
+        lbl = short_en if lang == "en" else short_zh
+        parts.append(f"{lbl}={_dm_safe_rate_cell(entry.get(field), lang)}")
+    note = entry.get("note")
+    if note is not None:
+        clean_note = _rt_md_cell(note, lang, fallback="")
+        if clean_note:
+            note_lbl = "note" if lang == "en" else "备注"
+            parts.append(f"{note_lbl}={clean_note}")
+    if not parts:
+        return dash
+    return ", ".join(parts)
+
+
+def _dm_format_update_changes(item: dict[str, Any], lang: str) -> str:
+    arrow = "->" if lang == "en" else "→"
+    dash = _MD_NONE[lang]
+    before = item.get("before") if isinstance(item.get("before"), dict) else {}
+    after = item.get("after") if isinstance(item.get("after"), dict) else {}
+    deltas = item.get("rate_deltas") if isinstance(item.get("rate_deltas"), dict) else {}
+    labels = _DISCOUNT_RATE_LABELS[lang]
+    parts: list[str] = []
+
+    seen_fields: list[str] = []
+    for field in _DIFF_RATE_FIELDS:
+        if field in deltas or (
+            (field in before or field in after)
+            and _dm_safe_dec(before.get(field)) != _dm_safe_dec(after.get(field))
+        ):
+            seen_fields.append(field)
+
+    for field in seen_fields:
+        lbl = labels[field]
+        b_str = _dm_safe_rate_cell(before.get(field), lang)
+        a_str = _dm_safe_rate_cell(after.get(field), lang)
+        d_raw = deltas.get(field)
+        d_dec = _dm_safe_dec(d_raw)
+        if d_dec is not None:
+            parts.append(f"{lbl}: {b_str} {arrow} {a_str} ({_dm_safe_delta_str(d_dec, lang)})")
+        else:
+            parts.append(f"{lbl}: {b_str} {arrow} {a_str}")
+
+    b_free = before.get("free") is True
+    a_free = after.get("free") is True
+    if b_free != a_free:
+        free_lbl = "free" if lang == "en" else "免费"
+        parts.append(f"{free_lbl}: {str(b_free).lower()} {arrow} {str(a_free).lower()}")
+
+    b_note = before.get("note")
+    a_note = after.get("note")
+    b_note_clean = _rt_md_cell(b_note, lang, fallback=dash) if b_note else dash
+    a_note_clean = _rt_md_cell(a_note, lang, fallback=dash) if a_note else dash
+    if b_note_clean != a_note_clean:
+        note_lbl = "note" if lang == "en" else "备注"
+        parts.append(f"{note_lbl}: {b_note_clean} {arrow} {a_note_clean}")
+
+    if not parts:
+        return dash
+    sep = "; " if lang == "en" else "；"
+    return sep.join(parts)
+
+
+def render_override_diff_markdown(
+    diff_report: Any,
+    *,
+    lang: str = "en",
+    max_rows: int = 20,
+) -> str:
+    """Render a ``diff_and_merge_overrides()`` dict as an EN/ZH Markdown audit card.
+
+    Applies red-team sanitization (7/8-bit ANSI/C1 escapes including unterminated
+    OSC/DCS/APC/PM/SOS and charset escapes, bidi/``Cf``, control/line separators,
+    linear-time path redaction preserving URLs/vendor models/dates, backticks, and
+    ``\\``-before-``|`` escaping). EN output is pure ASCII (``cp1252``-safe). Never
+    mutates ``diff_report`` or raises on malformed report content.
+    """
+    _validate_md_lang(lang)
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 0:
+        raise ValueError("max_rows must be a non-negative integer")
+
+    dash = _MD_NONE[lang]
+    arrow = "->" if lang == "en" else "→"
+
+    if not isinstance(diff_report, dict):
+        if lang == "en":
+            return "\n".join(
+                (
+                    "### Pricing Overrides Diff [INVALID]",
+                    "",
+                    "Malformed diff report: expected a JSON object.",
+                )
+            ) + "\n"
+        return "\n".join(
+            (
+                "### 定价覆盖合并预览 [异常]",
+                "",
+                "合并报告格式异常：预期为 JSON 对象。",
+            )
+        ) + "\n"
+
+    strategy = _rt_md_cell(diff_report.get("strategy"), lang, fallback=dash)
+    if len(strategy) > 40:
+        strategy = strategy[:40]
+
+    raw_added = diff_report.get("added")
+    raw_updated = diff_report.get("updated")
+    raw_conflicts = diff_report.get("skipped_conflicts")
+    raw_rejected = diff_report.get("rejected")
+
+    added_list = raw_added if isinstance(raw_added, list) else []
+    updated_list = raw_updated if isinstance(raw_updated, list) else []
+    conflicts_list = raw_conflicts if isinstance(raw_conflicts, list) else []
+    rejected_base: list[Any] = []
+    rejected_incoming: list[Any] = []
+    if isinstance(raw_rejected, dict):
+        if isinstance(raw_rejected.get("base"), list):
+            rejected_base = raw_rejected["base"]
+        if isinstance(raw_rejected.get("incoming"), list):
+            rejected_incoming = raw_rejected["incoming"]
+    rejected_rows: list[tuple[str, Any]] = [
+        ("base" if lang == "en" else "基线", item) for item in rejected_base
+    ] + [
+        ("incoming" if lang == "en" else "待合并", item) for item in rejected_incoming
+    ]
+
+    raw_summary = diff_report.get("summary")
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+
+    def _cnt(key: str, fallback: int | None) -> str:
+        val = _safe_nonneg_int(summary.get(key))
+        if val is not None:
+            return str(val)
+        return dash if fallback is None else str(fallback)
+
+    base_cnt = _cnt("base_models", None)
+    merged_cnt = _cnt("merged_models", None)
+    added_cnt = _cnt("added", len(added_list))
+    updated_cnt = _cnt("updated", len(updated_list))
+    unchanged_cnt = _cnt("unchanged", len(diff_report["unchanged"]) if isinstance(diff_report.get("unchanged"), list) else None)
+    conflicts_cnt = _cnt("skipped_conflicts", len(conflicts_list))
+    rej_base_cnt = _cnt("rejected_base", len(rejected_base))
+    rej_inc_cnt = _cnt("rejected_incoming", len(rejected_incoming))
+
+    has_changes = (diff_report.get("changed") is True) or bool(added_list) or bool(updated_list)
+    if lang == "en":
+        status = "CHANGED" if has_changes else "NO CHANGES"
+        lines = [
+            f"### Pricing Overrides Diff [{status}]",
+            "",
+            (
+                f"Strategy: {strategy} | Base: {base_cnt} {arrow} Merged: {merged_cnt} | "
+                f"Added: {added_cnt} | Updated: {updated_cnt} | Unchanged: {unchanged_cnt} | "
+                f"Conflicts: {conflicts_cnt} | Rejected: {rej_base_cnt}/{rej_inc_cnt}"
+            ),
+        ]
+    else:
+        status = "有变更" if has_changes else "无变更"
+        lines = [
+            f"### 定价覆盖合并预览 [{status}]",
+            "",
+            (
+                f"策略：{strategy} | 基线：{base_cnt} {arrow} 合并后：{merged_cnt} | "
+                f"新增：{added_cnt} | 更新：{updated_cnt} | 未变：{unchanged_cnt} | "
+                f"冲突跳过：{conflicts_cnt} | 拒绝：{rej_base_cnt}/{rej_inc_cnt}"
+            ),
+        ]
+
+    if not added_list and not updated_list and not conflicts_list and not rejected_rows:
+        lines.append("")
+        lines.append(
+            "No changes to apply." if lang == "en" else "无变更，合并结果与基线一致。"
+        )
+        return "\n".join(lines) + "\n"
+
+    def _overflow_line(remaining: int, kind_en: str, kind_zh: str) -> str:
+        if lang == "en":
+            return f"_+{remaining} more {kind_en}._"
+        return f"_另有 {remaining} 项{kind_zh}。_"
+
+    if added_list:
+        lines.append("")
+        lines.append("#### Added" if lang == "en" else "#### 新增")
+        visible = added_list[:max_rows]
+        if visible:
+            lines.append("")
+            if lang == "en":
+                lines.append("| Model | Input | Output | Cache Read | Cache Write | Reasoning | Note |")
+            else:
+                lines.append("| 模型 | 输入 | 输出 | 缓存读取 | 缓存写入 | 推理 | 备注 |")
+            lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
+            for item in visible:
+                if not isinstance(item, dict):
+                    lines.append(f"| {dash} | {dash} | {dash} | {dash} | {dash} | {dash} | {dash} |")
+                    continue
+                model_cell = _rt_md_code_cell(item.get("model"), lang, fallback=dash)
+                after = item.get("after") if isinstance(item.get("after"), dict) else {}
+                note_parts: list[str] = []
+                if after.get("free") is True:
+                    note_parts.append(_MD_FREE[lang])
+                if after.get("note") is not None:
+                    note_clean = _rt_md_cell(after.get("note"), lang, fallback="")
+                    if note_clean:
+                        note_parts.append(note_clean)
+                cells = [model_cell]
+                for field in _DIFF_RATE_FIELDS:
+                    cells.append(_dm_safe_rate_cell(after.get(field), lang))
+                cells.append(" ".join(note_parts) if note_parts else dash)
+                lines.append("| " + " | ".join(cells) + " |")
+        if len(added_list) > max_rows:
+            lines.append("")
+            lines.append(_overflow_line(len(added_list) - max_rows, "added", "新增"))
+
+    if updated_list:
+        lines.append("")
+        lines.append("#### Updated" if lang == "en" else "#### 更新")
+        visible = updated_list[:max_rows]
+        if visible:
+            lines.append("")
+            lines.append("| Model | Changes |" if lang == "en" else "| 模型 | 变更明细 |")
+            lines.append("| --- | --- |")
+            for item in visible:
+                if not isinstance(item, dict):
+                    lines.append(f"| {dash} | {dash} |")
+                    continue
+                model_cell = _rt_md_code_cell(item.get("model"), lang, fallback=dash)
+                changes_cell = _dm_format_update_changes(item, lang)
+                lines.append(f"| {model_cell} | {changes_cell} |")
+        if len(updated_list) > max_rows:
+            lines.append("")
+            lines.append(_overflow_line(len(updated_list) - max_rows, "updated", "更新"))
+
+    if conflicts_list:
+        lines.append("")
+        lines.append("#### Skipped Conflicts" if lang == "en" else "#### 冲突跳过")
+        visible = conflicts_list[:max_rows]
+        if visible:
+            lines.append("")
+            lines.append(
+                "| Model | Existing | Incoming |" if lang == "en" else "| 模型 | 已有 | 待合并 |"
+            )
+            lines.append("| --- | --- | --- |")
+            for item in visible:
+                if not isinstance(item, dict):
+                    lines.append(f"| {dash} | {dash} | {dash} |")
+                    continue
+                model_cell = _rt_md_code_cell(item.get("model"), lang, fallback=dash)
+                exist_cell = _dm_compact_entry_cell(item.get("existing"), lang)
+                inc_cell = _dm_compact_entry_cell(item.get("incoming"), lang)
+                lines.append(f"| {model_cell} | {exist_cell} | {inc_cell} |")
+        if len(conflicts_list) > max_rows:
+            lines.append("")
+            lines.append(_overflow_line(len(conflicts_list) - max_rows, "conflicts", "冲突"))
+
+    if rejected_rows:
+        lines.append("")
+        lines.append("#### Rejected" if lang == "en" else "#### 已拒绝")
+        visible_rej = rejected_rows[:max_rows]
+        if visible_rej:
+            lines.append("")
+            lines.append("| Source | Model | Reason |" if lang == "en" else "| 来源 | 模型 | 原因 |")
+            lines.append("| --- | --- | --- |")
+            for source_label, item in visible_rej:
+                if not isinstance(item, dict):
+                    lines.append(f"| {source_label} | {dash} | `invalid_entry` |")
+                    continue
+                model_cell = _rt_md_code_cell(item.get("model"), lang, fallback=dash)
+                reason_cell = _rt_md_code_cell(item.get("reason"), lang, fallback=dash)
+                lines.append(f"| {source_label} | {model_cell} | {reason_cell} |")
+        if len(rejected_rows) > max_rows:
+            lines.append("")
+            lines.append(_overflow_line(len(rejected_rows) - max_rows, "rejected", "拒绝"))
 
     return "\n".join(lines) + "\n"
