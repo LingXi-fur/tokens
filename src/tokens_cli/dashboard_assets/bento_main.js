@@ -33,6 +33,7 @@
     expandedModel: null,
     ringsAnimated: false,
     lastReelStr: '',
+    entranceDone: false,
   };
 
   let currentAgg = null;
@@ -720,6 +721,59 @@
     return `<span class="reel-root" aria-label="${esc(str)}">${inner}</span>`;
   }
 
+  /* ---- Wave 59 Motion Primitives ---- */
+  const nfTm = new WeakMap(), nfRaf = new WeakMap(), qPct = new Map();
+  let cPct = '', cBarW = '', sheenTm = 0, copyTm = 0;
+  function renderCompactNumberFlow(el,val,prev,inst){
+    if(!el)return;
+    val=val==null?'':String(val);prev=prev==null?'':String(prev);
+    clearTimeout(nfTm.get(el));nfTm.delete(el);
+    if(nfRaf.has(el)){cancelAnimationFrame(nfRaf.get(el));nfRaf.delete(el);}
+    el.dataset.nfVal=val;
+    if(inst||isReducedMotion()||document.hidden||!prev||prev===val||!/\d/.test(val)){el.textContent=val;return;}
+    const cs=[...val],sd=[...prev].filter(c=>/\d/.test(c));
+    let i=sd.length-cs.filter(c=>/\d/.test(c)).length;
+    el.innerHTML=`<span class="tk-nf">${cs.map(c=>!/\d/.test(c)?`<span class="tk-nf-static">${esc(c)}</span>`:`<span class="tk-nf-slot"><span class="tk-nf-digit">${c}</span><span class="tk-nf-track" aria-hidden="true" data-t="${c}" style="transform:translate3d(0,${-(sd[i++]??0)*10}%,0)"></span></span>`).join('')}</span>`;
+    const tracks=[...el.querySelectorAll('.tk-nf-track')];
+    void el.offsetHeight;
+    const rid=requestAnimationFrame(()=>{nfRaf.delete(el);tracks.forEach(t=>{t.style.transform=`translate3d(0,${-t.dataset.t*10}%,0)`;});});
+    nfRaf.set(el,rid);
+    const tm=setTimeout(()=>{if(nfTm.get(el)===tm){nfTm.delete(el);el.textContent=val;}},500);nfTm.set(el,tm);
+  }
+  function animateListFlip(box,sel,key,fn){
+    const ok=box&&!isReducedMotion()&&!document.hidden,prev=new Map();
+    if(ok){const r=box.querySelectorAll(sel);if(r.length<=24)r.forEach(e=>{const k=key(e),rc=k&&e.getBoundingClientRect();if(rc&&rc.height>0)prev.set(k,rc.top);});}
+    fn();if(!ok||!prev.size)return;
+    const nr=box.querySelectorAll(sel),mv=[];if(nr.length>24)return;
+    nr.forEach(e=>{const old=prev.get(key(e)),dy=old===undefined?0:old-e.getBoundingClientRect().top;if(Math.abs(dy)>=1&&Math.abs(dy)<=420){e.style.cssText=`transition:none;transform:translate3d(0,${dy.toFixed(1)}px,0)`;e.classList.add('tk-flip-moving');mv.push(e);}});
+    if(!mv.length)return;void box.offsetHeight;
+    requestAnimationFrame(()=>mv.forEach(e=>{
+      e.style.cssText='transition:transform 320ms var(--ease-apple-out);transform:translate3d(0,0,0)';
+      let done=false;const end=()=>{if(done)return;done=true;clearTimeout(tm);e.removeEventListener('transitionend',end);e.style.cssText='';e.classList.remove('tk-flip-moving');};
+      const tm=setTimeout(end,380);e.addEventListener('transitionend',end,{once:true});
+    }));
+  }
+  function syncSegmentedThumb(seg,btn,inst){
+    if(!seg)return;
+    let th=seg.querySelector(':scope>.tk-seg-thumb');
+    if(!btn||!btn.offsetWidth){if(th){th.style.opacity='0';delete th.dataset.placed;}if(!btn)seg.classList.remove('tk-has-thumb');return;}
+    if(!th){th=document.createElement('span');th.className='tk-seg-thumb';th.setAttribute('aria-hidden','true');seg.prepend(th);}
+    const snap=!!inst||!th.dataset.placed||isReducedMotion();
+    th.classList.toggle('is-instant',snap);seg.classList.add('tk-has-thumb');
+    th.style.opacity='';th.style.width=btn.offsetWidth+'px';th.style.transform=`translate3d(${btn.offsetLeft}px,0,0)`;
+    if(snap){void th.offsetWidth;th.classList.remove('is-instant');th.dataset.placed='1';}
+  }
+  const syncShareThumbs=inst=>['bento-share-aspect-seg','bento-share-skin-seg'].forEach(id=>syncSegmentedThumb(document.getElementById(id),document.querySelector(`#${id} button[aria-pressed="true"]`),inst));
+  function triggerCacheBarSheen(el,w){const ch=cBarW&&cBarW!==w;cBarW=w;if(!el||!ch||isReducedMotion()||document.hidden)return;clearTimeout(sheenTm);el.classList.remove('tk-bar-sheen');void el.offsetWidth;el.classList.add('tk-bar-sheen');sheenTm=setTimeout(()=>el.classList.remove('tk-bar-sheen'),720);}
+  function triggerCopyMorph(btn){if(!btn)return;clearTimeout(copyTm);btn.classList.add('is-copied');copyTm=setTimeout(()=>btn.classList.remove('is-copied'),1600);}
+  function runBentoEntrance(){
+    if(bentoState.entranceDone||isReducedMotion()||document.hidden){bentoState.entranceDone=true;return;}
+    bentoState.entranceDone=true;
+    const rows=[['.bento-hero-card','tk-enter-1'],['.bento-right-col','tk-enter-1'],['#bento-section-quota','tk-enter-2'],['#bento-section-models','tk-enter-3'],['#bento-insights-strip','tk-enter-4']].map(([s,c])=>[document.querySelector(s),c]).filter(([e])=>e&&!e.hidden);
+    rows.forEach(([e,c])=>e.classList.add('tk-enter',c));
+    if(rows.length)setTimeout(()=>rows.forEach(([e,c])=>e.classList.remove('tk-enter',c)),560);
+  }
+
   function updateRangeThumb() {
     const seg = document.getElementById('bento-range-seg');
     const thumb = document.getElementById('bento-range-thumb');
@@ -1357,14 +1411,15 @@
       return `<button type="button" class="storage-seg${isDim ? ' is-dim' : ''}" data-tool="${esc(tr.id)}" aria-pressed="${isSel}" aria-label="${esc(aria)}" title="${esc(aria)}" style="flex:${Math.max(val, total * 0.015).toFixed(4)} 1 0;background:${color}"></button>`;
     }).join('');
 
-    legend.innerHTML = tools.map((tr, i) => {
-      const val = useCost ? tr.cost : tr.tokens;
-      const pct = (val / total) * 100;
-      const isSel = bentoState.toolFilter === tr.id;
-      const isDim = bentoState.toolFilter && !isSel;
-      const color = colorFor(tr);
-      const amtText = useCost ? fmtScaledCost(tr.costScaled) : fmtTokensCompact(tr.tokens);
-      return `
+    animateListFlip(legend, '.tool-row', r => r.dataset.tool, () => {
+      legend.innerHTML = tools.map((tr, i) => {
+        const val = useCost ? tr.cost : tr.tokens;
+        const pct = (val / total) * 100;
+        const isSel = bentoState.toolFilter === tr.id;
+        const isDim = bentoState.toolFilter && !isSel;
+        const color = colorFor(tr);
+        const amtText = useCost ? fmtScaledCost(tr.costScaled) : fmtTokensCompact(tr.tokens);
+        return `
         <button type="button" class="tool-row${isDim ? ' is-dim' : ''}" data-tool="${esc(tr.id)}" aria-pressed="${isSel}">
           <span class="tool-badge" aria-hidden="true">${TOOL_ICONS[tr.id] || TOOL_ICONS.other}</span>
           <span class="tool-name-wrap">
@@ -1374,7 +1429,8 @@
           <span class="tool-amt num">${esc(amtText)}</span>
           <span class="tool-pct num">${pct.toFixed(0)}%</span>
         </button>`;
-    }).join('');
+      }).join('');
+    });
 
     const bindItem = btn => {
       btn.addEventListener('click', () => {
@@ -1455,15 +1511,23 @@
     const barEl = document.getElementById('bento-kpi-cache-bar');
     if (day) {
       const rate = day.tokens > 0 ? day.cr / day.tokens * 100 : 0;
-      cacheEl.textContent = day.tokens ? rate.toFixed(1) + '%' : '—';
+      const nextCache = day.tokens ? rate.toFixed(1) + '%' : '—';
+      renderCompactNumberFlow(cacheEl, nextCache, cPct, false);
+      cPct = nextCache;
       savedEl.textContent = (en ? 'Read ' : '缓存读 ') + fmtTokensCompact(day.cr);
-      barEl.style.width = Math.min(100, rate).toFixed(1) + '%';
+      const nextW = Math.min(100, rate).toFixed(1) + '%';
+      barEl.style.width = nextW;
+      triggerCacheBarSheen(barEl, nextW);
       setKpiTokensText(document.getElementById('bento-kpi-tokens'), fmtTokensCompact(day.tokens));
       document.getElementById('bento-kpi-calls').textContent = fmtInt(day.calls) + (en ? ' calls' : ' 次调用');
       document.getElementById('bento-kpi-today').textContent = day.date;
       return;
     }
-    if (cacheEl) cacheEl.textContent = currentAgg.cacheHit.toFixed(1) + '%';
+    const nextCache = currentAgg.cacheHit.toFixed(1) + '%';
+    if (cacheEl) {
+      renderCompactNumberFlow(cacheEl, nextCache, cPct, false);
+      cPct = nextCache;
+    }
     if (savedEl) {
       if (currentAgg.savedScaled > 0n) {
         savedEl.textContent = en
@@ -1475,7 +1539,11 @@
           : `缓存读 ${fmtTokensCompact(currentAgg.cacheRead)}`;
       }
     }
-    if (barEl) barEl.style.width = Math.min(100, currentAgg.cacheHit).toFixed(1) + '%';
+    if (barEl) {
+      const nextW = Math.min(100, currentAgg.cacheHit).toFixed(1) + '%';
+      barEl.style.width = nextW;
+      triggerCacheBarSheen(barEl, nextW);
+    }
 
     const tokEl = document.getElementById('bento-kpi-tokens');
     const callsEl = document.getElementById('bento-kpi-calls');
@@ -1867,7 +1935,17 @@
       });
     }
 
-    grid.querySelectorAll('.ring-tile').forEach(tile => {
+    grid.querySelectorAll('.ring-tile').forEach((tile, idx) => {
+      const q = items[idx];
+      const pctEl = tile.querySelector('.ring-pct');
+      if (q && pctEl) {
+        const nextPct = pctEl.textContent || '';
+        const prevPct = animateFirst ? nextPct.replace(/\d/g, '0') : (qPct.get(q.id) || '');
+        qPct.set(q.id, nextPct);
+        if (animateFirst || (prevPct && prevPct !== nextPct)) {
+          renderCompactNumberFlow(pctEl, nextPct, prevPct, reduced);
+        }
+      }
       tile.addEventListener('click', () => {
         const id = tile.dataset.quotaTool;
         bentoState.toolFilter = bentoState.toolFilter === id ? null : id;
@@ -1901,17 +1979,18 @@
       return;
     }
 
-    container.innerHTML = currentAgg.models.map(m => {
-      const hit = m.tokens > 0 ? (m.cr / m.tokens) * 100 : 0;
-      const isExp = bentoState.expandedModel === m.key;
-      const costText = m.priced
-        ? fmtScaledCost(m.costScaled)
-        : (m.uncertain ? (en ? 'Unverified' : '口径未确认') : (en ? 'Unpriced' : '待定价'));
-      const savedText = m.savedScaled > 0n ? fmtScaledCost(m.savedScaled) : '—';
-      const overrideBadge = m.isUserOverride
-        ? `<span class="pricing-catalog-badge pricing-override-badge">${esc(en ? 'Override' : '本地覆写')}</span>`
-        : '';
-      return `
+    animateListFlip(container, '.model-item', r => r.querySelector('.model-trigger')?.dataset.model, () => {
+      container.innerHTML = currentAgg.models.map(m => {
+        const hit = m.tokens > 0 ? (m.cr / m.tokens) * 100 : 0;
+        const isExp = bentoState.expandedModel === m.key;
+        const costText = m.priced
+          ? fmtScaledCost(m.costScaled)
+          : (m.uncertain ? (en ? 'Unverified' : '口径未确认') : (en ? 'Unpriced' : '待定价'));
+        const savedText = m.savedScaled > 0n ? fmtScaledCost(m.savedScaled) : '—';
+        const overrideBadge = m.isUserOverride
+          ? `<span class="pricing-catalog-badge pricing-override-badge">${esc(en ? 'Override' : '本地覆写')}</span>`
+          : '';
+        return `
         <div class="model-item">
           <button type="button" class="model-trigger" data-model="${esc(m.key)}" data-source="${esc(m.source)}" aria-expanded="${isExp}">
             <span class="model-name-cell">
@@ -1934,7 +2013,8 @@
             <div><div class="md-k">${en ? 'Calls' : '调用次数'}</div><div class="md-v num">${esc(fmtInt(m.calls))}</div></div>
           </div>
         </div>`;
-    }).join('');
+      }).join('');
+    });
 
     container.querySelectorAll('.model-trigger').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2032,7 +2112,7 @@
     setText('bento-share-btn-label', '分享卡片', 'Share card');
     setText('bento-share-title', '分享匿名卡片', 'Share anonymous card');
     setText('bento-share-sub', '纯本地生成 PNG，不含项目路径、会话标题或备注', 'Generated locally as PNG — no project paths, session titles, or notes');
-    setText('bento-share-copy', '复制图片', 'Copy PNG');
+    setText('bento-share-copy-label', '复制图片', 'Copy PNG');
     setText('bento-share-download', '保存 PNG', 'Download PNG');
 
     const shareBtn = document.getElementById('bento-share-btn');
@@ -2178,6 +2258,7 @@
     updateGlassDock();
     syncBorderBeam();
     if (shareModalIsOpen()) renderBentoShareModalPreview();
+    runBentoEntrance();
   }
 
   /* ---- Interactive Event Bindings ---- */
@@ -2465,6 +2546,8 @@
 
   window.addEventListener('resize', () => {
     updateRangeThumb();
+    syncDockRangeThumb(true);
+    if (shareModalIsOpen()) syncShareThumbs(true);
     drawBentoChart();
   }, { passive: true });
 
@@ -3495,19 +3578,15 @@
   }
 
   function syncShareSkinButtons() {
-    document.querySelectorAll('#bento-share-skin-seg button[data-share-skin]').forEach(btn => {
-      btn.setAttribute('aria-pressed', String(btn.dataset.shareSkin === shareCardSkin));
-    });
-    const preview = document.getElementById('bento-share-preview');
-    if (preview) preview.setAttribute('data-skin', shareCardSkin);
+    let a; document.querySelectorAll('#bento-share-skin-seg button[data-share-skin]').forEach(b => { const on = b.dataset.shareSkin === shareCardSkin; b.setAttribute('aria-pressed', String(on)); if (on) a = b; });
+    document.getElementById('bento-share-preview')?.setAttribute('data-skin', shareCardSkin);
+    if (a) syncSegmentedThumb(document.getElementById('bento-share-skin-seg'), a, false);
   }
 
   function syncShareAspectButtons() {
-    document.querySelectorAll('#bento-share-aspect-seg button[data-share-aspect]').forEach(btn => {
-      btn.setAttribute('aria-pressed', String(btn.dataset.shareAspect === shareCardAspect));
-    });
-    const preview = document.getElementById('bento-share-preview');
-    if (preview) preview.setAttribute('data-aspect', shareCardAspect);
+    let a; document.querySelectorAll('#bento-share-aspect-seg button[data-share-aspect]').forEach(b => { const on = b.dataset.shareAspect === shareCardAspect; b.setAttribute('aria-pressed', String(on)); if (on) a = b; });
+    document.getElementById('bento-share-preview')?.setAttribute('data-aspect', shareCardAspect);
+    if (a) syncSegmentedThumb(document.getElementById('bento-share-aspect-seg'), a, false);
   }
 
   function renderBentoShareModalPreview() {
@@ -3544,12 +3623,15 @@
       document.body.classList.add('modal-open');
       if (dlBtn) dlBtn.focus();
     }
+    requestAnimationFrame(() => syncShareThumbs(true));
     syncDockVisibility();
   }
 
   function closeBentoShareModal() {
     const modal = document.getElementById('bento-share-modal');
     if (!modal || !modal.classList.contains('open')) return;
+    clearTimeout(copyTm);
+    document.getElementById('bento-share-copy')?.classList.remove('is-copied');
     resetShareTilt();
     if (typeof closeModal === 'function') {
       closeModal(modal);
@@ -3624,6 +3706,8 @@
         return;
       }
       navigator.clipboard.write([item]).then(() => {
+        if (!shareModalIsOpen()) return;
+        triggerCopyMorph(document.getElementById('bento-share-copy'));
         setShareStatus(en ? 'PNG copied to clipboard' : '已复制 PNG 图片到剪贴板', 'ok');
       }).catch(() => {
         setShareStatus(fallbackMsg, 'warn');
@@ -3869,6 +3953,12 @@
     renderBentoAll(false);
   }
 
+  function syncDockRangeThumb(instant) {
+    const seg = document.getElementById('dock-ranges');
+    const active = seg?.querySelector('button[aria-pressed="true"]') || null;
+    if (seg) syncSegmentedThumb(seg, active, instant);
+  }
+
   function syncDockVisibility() {
     const dock = document.getElementById('bento-glass-dock');
     if (!dock) return;
@@ -3880,6 +3970,7 @@
     const shouldShow = (window.scrollY > 140) && !isDeepAnalysisOpen() && !anyModalOpen;
     dock.classList.toggle('is-visible', shouldShow);
     dock.setAttribute('aria-hidden', String(!shouldShow));
+    if (shouldShow) requestAnimationFrame(() => syncDockRangeThumb(false));
   }
 
   function updateGlassDock() {
@@ -3947,6 +4038,7 @@
     document.querySelectorAll('#dock-ranges button[data-dock-range]').forEach(btn => {
       btn.setAttribute('aria-pressed', String(btn.dataset.dockRange === bentoState.range));
     });
+    syncDockRangeThumb(false);
     syncDockVisibility();
   }
 
