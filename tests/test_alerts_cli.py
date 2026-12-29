@@ -35,6 +35,8 @@ def _isolated_env(tmp_dir: str, *, lang: str = "en") -> dict[str, str]:
         "USERPROFILE": tmp_dir,
         "XDG_CACHE_HOME": os.path.join(tmp_dir, "cache"),
         "XDG_CONFIG_HOME": os.path.join(tmp_dir, "config"),
+        "XDG_DATA_HOME": os.path.join(tmp_dir, "data"),
+        "XDG_STATE_HOME": os.path.join(tmp_dir, "state"),
         "APPDATA": os.path.join(tmp_dir, "appdata"),
         "LOCALAPPDATA": os.path.join(tmp_dir, "localappdata"),
         "TOKENS_LANG": lang,
@@ -202,6 +204,83 @@ class AlertsCliStatusTests(unittest.TestCase):
                 self.assertIn("花费告警状态", out_p)
                 self.assertNotIn("alice", out_p)
                 self.assertNotIn("\u202e", out_p)
+
+    def test_status_redacts_webhook_variants_ansi_osc_and_neg_zero(self) -> None:
+        import math
+        import time
+
+        webhook_variants = [
+            ("https://open.feishu.cn:443/open-apis/bot/v2/hook/PORT_SECRET_5678", "PORT_SECRET_5678"),
+            ("https://user:pass@open.feishu.cn/open-apis/bot/v2/hook/UINFO_SECRET_9012", "UINFO_SECRET_9012"),
+            ("https://open.feishu.cn./open-apis/bot/v2/hook/TRAIL_DOT_SECRET", "TRAIL_DOT_SECRET"),
+            ("https://hooks.slack.com:443/services/T0/B0/SLACK_PORT_SECRET", "SLACK_PORT_SECRET"),
+            ("https://user:pass@hooks.slack.com/services/T0/B0/SLACK_UINFO_SECRET", "SLACK_UINFO_SECRET"),
+            ("https://discord.com:443/api/webhooks/123/DISCORD_PORT_SECRET", "DISCORD_PORT_SECRET"),
+            ("https://user:pass@discord.com/api/webhooks/123/DISCORD_UINFO_SECRET", "DISCORD_UINFO_SECRET"),
+            ("https://open.larksuite.com/open-apis/bot/v2/hook/LARK_SECRET_9999", "LARK_SECRET_9999"),
+            ("https://user:pass@discordapp.com.:443/api/webhooks/123/DCAPP_FULL_SECRET", "DCAPP_FULL_SECRET"),
+        ]
+        # Verify linear-time ReDoS safety on 100k adversarial inputs
+        for sample in (
+            "https://" + "a" * 100_000,
+            "https://a@" * 10_000,
+            "https://open.feishu.cn/open-apis/bot/v2/hook/" + "x" * 100_000,
+        ):
+            t0 = time.monotonic()
+            alerts._WEBHOOK_URL_SECRET_RE.sub("[redacted]", sample)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5, f"ReDoS regression: {elapsed:.3f}s")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            now = datetime.now(timezone.utc)
+            url_blob = " ".join(url for url, _ in webhook_variants)
+            msg = (
+                "hi \x1b[31mRED\x1b[0m \x9b31mC1 "
+                "\x1b]8;;https://evil.example\x07CLICK\x1b]8;;\x07 "
+                f"\u202eBIDI {url_blob}"
+            )
+            state = {
+                "v": 1,
+                "notified": {},
+                "recent": [
+                    {
+                        "source": "claude",
+                        "label": "Claude Code",
+                        "cost": -0.001,
+                        "baseline": -0.0,
+                        "reason": "p99",
+                        "severity": "warning",
+                        "message": msg,
+                        "at": now.isoformat(timespec="seconds"),
+                        "at_ts": (now - timedelta(minutes=5)).timestamp(),
+                    }
+                ],
+            }
+            (cache_dir / alerts.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+
+            with mock.patch.object(config, "CACHE_DIR", cache_dir):
+                for mode in ("--json", "--markdown", "plain"):
+                    with self.subTest(mode=mode):
+                        args = ["alerts", "status", "--lang", "en"]
+                        if mode != "plain":
+                            args.append(mode)
+                        rc, out, err = _run_alerts(args)
+                        self.assertEqual(rc, 0, err)
+                        for _, secret in webhook_variants:
+                            self.assertNotIn(secret, out)
+                        for frag in ("[31m", "[0m", "]8;;", "evil.example", "\x1b", "\x9b", "\u202e", "$-0.00"):
+                            self.assertNotIn(frag, out)
+                        if mode == "--json":
+                            self.assertNotIn("-0.0", out)
+                            data = json.loads(out)
+                            entry = data["recent"][0]
+                            self.assertEqual(entry["cost"], 0.0)
+                            self.assertEqual(entry["baseline"], 0.0)
+                            self.assertEqual(math.copysign(1.0, entry["cost"]), 1.0)
+                            self.assertEqual(math.copysign(1.0, entry["baseline"]), 1.0)
+                        else:
+                            out.encode("cp1252")
 
     def test_status_rejects_invalid_hours(self) -> None:
         bad_hours = ["0", "-1", "8761", "1.5", "abc", "2_4", "２４", "+24", "24\n"]

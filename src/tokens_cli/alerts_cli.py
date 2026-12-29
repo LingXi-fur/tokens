@@ -750,8 +750,8 @@ def _run_status(
     from . import alerts
 
     cfg = alerts.doctor_status()
-    history = alerts.summarize_alert_history(window_hours=hours)
     state = alerts.load_state()
+    history = alerts._summarize_history_from_state(state, window_hours=hours)
     raw_recent = state.get("recent") if isinstance(state, dict) else []
     recent = []
     for entry in alerts._public_recent(raw_recent if isinstance(raw_recent, list) else []):
@@ -808,7 +808,6 @@ def _run_simulate(
             return 2
 
     prev_tz = config.TZ
-    prev_tz_name = getattr(config, "TZ_NAME", None)
     try:
         if tz_override is not None:
             try:
@@ -880,8 +879,6 @@ def _run_simulate(
     finally:
         if tz_override is not None:
             config.TZ = prev_tz
-            if prev_tz_name is not None:
-                config.TZ_NAME = prev_tz_name
 
     thr_float = (
         alerts._safe_float(effective_thr, default=None)
