@@ -29,31 +29,62 @@ _WINDOW_DEFAULTS = {
 }
 _KNOWN_WINDOW_ORDER = ("five_hour", "seven_day", "extra_usage")
 
+OFFICIAL_BATCH_BUDGET_SCHEMA = "tokens.official_batch_budget.v1"
+
 _MD_ANSI_RE = re.compile(
     r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
+    r"\[[0-?]*[ -/]*[@-~]?"
     r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
     r"|[PX^_][^\x1b]*(?:\x1b\\)?"
-    r"|[()*+][ -~]"
+    r"|[()*+][ -~]?"
     r"|[@-Z\\-_]"
     r")"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]?"
     r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
     r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
 )
-_MD_BIDI_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
-_MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+# Full Unicode Cf (format/bidi) character class without importing unicodedata.
+_MD_BIDI_RE = re.compile(
+    r"[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb"
+    r"\U000110bd\U000110cd\U00013430-\U00013438\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f]+"
+)
+_MD_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_MD_HTTP_URL_RE = re.compile(r"(?i)\bhttps?://[^\s'\"<>|;,)\]`\\]+")
+_MD_URL_USERINFO_RE = re.compile(r"(?i)^(https?://)[^/?#@\s]+@")
+_MD_SENSITIVE_ROOT_IN_URL_RE = re.compile(
+    r"(?i)/(?:Users|home|root|tmp|var|private|etc|opt|usr|Library|System|mnt|media|Volumes)(?:/|$)"
+)
+_MD_PATH_STOP_CHARS = frozenset("'\"<>|;,]}`")
+_MD_PATH_CONNECTORS = frozenset({
+    "and", "or", "with", "from", "for", "to", "in", "on", "at",
+    "is", "was", "by", "of", "see", "via", "then", "also",
+})
+_MD_PATH_PREFIX_STOP = re.compile(
+    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
+)
+_MD_TERMINAL_FILE_EXTS = frozenset({
+    "txt", "log", "json", "jsonl", "csv", "xml", "html", "css", "md",
+    "yml", "yaml", "toml", "pdf", "xlsx", "docx", "pem", "key", "env",
+    "sh", "cfg", "ini", "conf", "db", "sqlite", "zip", "tar", "gz",
+    "bin", "exe", "dmg", "pkg",
+})
+_MD_JS_LIKE_EXTS = frozenset({"js", "mjs", "cjs", "ts"})
+_MD_VERSION_TOK_RE = re.compile(r"(?i)^v\d+(?:\.\d+)*$")
+_MD_LEFT_PREFIX_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-"
+)
 _MD_PATH_RE = re.compile(
-    r"(?i)(?:"
-    r"\bfile:[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*"
-    r"|\\\\[^\\/\s|]+\\[^\\/\s|]+(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
-    r"|//[^\\/\s|]+/[^\\/\s|]+(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s|]*(?:\s+[^\s|]+[\\/][^\s|]*)*"
-    r"|(?<![\w/])~[\\/][^\s|]+"
-    r"|/{1,2}(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:/[^\s|]*(?:\s+[^\s|]+/[^\s|]*)*)?"
-    r"|\\(?:Users|home|private|var|tmp|etc|opt|root|mnt|media|Volumes)\b(?:\\[^\s|]*(?:\s+[^\s|]+\\[^\s|]*)*)?"
-    r"|(?<![\w/])/(?:[A-Za-z._-][^/\s|]*/)+[^\s|]*"
-    r")"
+    r"(?i)"
+    r"(?P<file>\bfile:[^\s'\"<>|;,)\]`]*)"
+    r"|(?P<unc>\\\\[^\\/\s'\"<>|;,)\]`]+\\[^\\/\s'\"<>|;,)\]`]+(?:\\[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<uncfwd>//[^\\/\s'\"<>|;,)\]`]+/[^\\/\s'\"<>|;,)\]`]+(?:/[^\s'\"<>|;,)\]`]*)?)"
+    r"|(?P<win>(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<winroot>\\(?:Users|home|private|var|tmp|etc|opt|usr|Library|System|root|mnt|media|Volumes)(?:\\[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<posixroot>/(?:Users|home|private|var|tmp|etc|opt|usr|Library|System|root|mnt|media|Volumes)(?:/[^\s'\"<>|;,)\]`]*|\b))"
+    r"|(?P<tilde>(?<![A-Za-z0-9_~-])~[^\s/\\:'\"<>|;,)\]`~]{0,64}[\\/][^\s'\"<>|;,)\]`]*)"
+    r"|(?P<posixmulti>(?<![A-Za-z0-9_.\-:])/(?:[^\s/'\"<>|;,)\]`]+/)+[^\s'\"<>|;,)\]`]*)"
 )
 _MD_WS_RE = re.compile(r"\s+")
 
@@ -67,15 +98,42 @@ _STATUS_LABELS_ZH = {
     "unknown": "未知",
 }
 
+_BATCH_VERDICT_RANK = {
+    "pause": 0,
+    "throttle": 1,
+    "go": 2,
+}
+_BATCH_VERDICT_LABELS_ZH = {
+    "go": "放行",
+    "throttle": "限速",
+    "pause": "暂停",
+    "unknown": "未知",
+}
+_BATCH_PARALLELISM_LABELS_ZH = {
+    "full": "全速",
+    "reduced": "降级",
+    "serial": "串行",
+    "pause": "暂停",
+    "unknown": "未知",
+}
+_BATCH_VALID_VERDICTS = frozenset({"go", "throttle", "pause", "unknown"})
+_BATCH_VALID_PARALLELISM = frozenset({"full", "reduced", "serial", "pause", "unknown"})
+_BATCH_VALID_RISK_LEVELS = frozenset({"safe", "caution", "high", "exhausted", "unknown"})
+_MD_MAX_INT_DIGITS = 200
+
 
 def _epoch(value):
     """Accept epoch seconds or ISO timestamps; return float seconds or None."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value):
+        try:
+            num = float(value)
+        except (OverflowError, ValueError, TypeError):
             return None
-        return float(value)
+        if not math.isfinite(num):
+            return None
+        return num
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -86,16 +144,50 @@ def _epoch(value):
             return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.timestamp()
+        try:
+            ts = parsed.timestamp()
+        except (OverflowError, ValueError, OSError):
+            return None
+        return ts if math.isfinite(ts) else None
     return None
 
 
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value):
+    try:
+        num = float(value)
+    except (OverflowError, ValueError, TypeError):
         return None
-    return float(value)
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _safe_str(value, *, fallback=""):
+    """Convert arbitrary values to string without crashing on huge ints (10**5000)."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    if isinstance(value, float) and not math.isfinite(value):
+        return fallback
+    if isinstance(value, int) and abs(value) >= 10**_MD_MAX_INT_DIGITS:
+        return fallback
+    try:
+        return str(value)
+    except (ValueError, TypeError, OverflowError):
+        return fallback
+
+
+def _safe_nonneg_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, int):
+        if value < 0 or value >= 10**_MD_MAX_INT_DIGITS:
+            return 0
+        return value
+    if not math.isfinite(value) or value < 0.0 or value >= 10**12:
+        return 0
+    return int(value)
 
 
 def _iso(epoch, tz):
@@ -422,14 +514,221 @@ def forecast_window_headroom(window_summary, *, now=None):
     }
 
 
+def _md_tok_ext_flags(tok):
+    """Return ``(has_ext, is_terminal, is_js_like, is_dotted)`` in O(len(tail)) time."""
+    if not tok:
+        return False, False, False, False
+    dot = tok.rfind(".")
+    if dot <= 0 or dot >= len(tok) - 1:
+        return False, False, False, False
+    ext = tok[dot + 1:]
+    if len(ext) > 8:
+        return False, False, False, False
+    # Ensure the stem character immediately before the dot is not a delimiter/space.
+    prev = tok[dot - 1]
+    if prev in "./\\ " or prev.isspace():
+        return False, False, False, False
+    ext_lower = ext.lower()
+    is_alnum = ext.isascii() and ext.isalnum()
+    is_dotted = (
+        len(ext) >= 2
+        and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in ext)
+    )
+    if not is_alnum:
+        return False, False, False, is_dotted
+    return (
+        True,
+        ext_lower in _MD_TERMINAL_FILE_EXTS,
+        ext_lower in _MD_JS_LIKE_EXTS,
+        is_dotted,
+    )
+
+
+def _consume_md_path_tail(text, start, initial_paren_depth=0, head_tok=""):
+    """Consume space-separated multi-word path continuations in O(N) time.
+
+    Handles balanced parenthesized segments such as ``Program Files (x86)``
+    and dotted directory names such as ``My.App v2`` or ``Node.js Projects``,
+    while stopping cleanly at terminal file extensions, prose connectors,
+    markdown table separators, and unmatched closing parentheses.
+    """
+    n = len(text)
+    best_end = start
+    idx = start
+    plain_run = 0
+    paren_depth = max(0, initial_paren_depth)
+    _, prev_was_terminal_ext, prev_was_js_like, prev_was_dotted = _md_tok_ext_flags(head_tok)
+
+    # Continue immediately if the head match stopped at a balanced ')' inside a segment.
+    if paren_depth > 0 and idx < n and text[idx] == ")":
+        tok_start = idx
+        while idx < n and not text[idx].isspace() and text[idx] not in _MD_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        if idx > tok_start:
+            best_end = idx
+            tail_tok = text[tok_start:idx]
+            _, prev_was_terminal_ext, prev_was_js_like, prev_was_dotted = _md_tok_ext_flags(tail_tok)
+
+    while idx < n:
+        ws_start = idx
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx == ws_start or idx >= n:
+            break
+        if text[idx] in _MD_PATH_STOP_CHARS:
+            break
+        if text[idx] == ")" and paren_depth == 0:
+            break
+        if text.startswith("\x00U", idx):
+            break
+        tok_start = idx
+        saw_open = False
+        while idx < n and not text[idx].isspace() and text[idx] not in _MD_PATH_STOP_CHARS:
+            ch = text[idx]
+            if ch == "(":
+                paren_depth += 1
+                saw_open = True
+            elif ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                else:
+                    break
+            idx += 1
+        tok = text[tok_start:idx]
+        if not tok:
+            break
+        if _MD_PATH_PREFIX_STOP.match(tok):
+            break
+        has_ext, is_terminal, is_js_like, is_dotted = _md_tok_ext_flags(tok)
+        if prev_was_terminal_ext:
+            if prev_was_js_like and (
+                (tok[0].isupper() and tok.isalpha())
+                or (len(tok) > 1 and "\\" in tok and not (idx < n and text[idx] == "|"))
+            ):
+                best_end = idx
+                plain_run = 0
+                prev_was_terminal_ext = is_terminal
+                prev_was_js_like = is_js_like
+                prev_was_dotted = is_dotted
+                continue
+            break
+        if tok.lower() in _MD_PATH_CONNECTORS:
+            break
+        # Never swallow a standalone escape right before a Markdown pipe delimiter.
+        if tok == "\\" and idx < n and text[idx] == "|":
+            break
+        tok_had_balanced_paren = saw_open and paren_depth == 0 and tok.endswith(")")
+        if "/" in tok or "\\" in tok:
+            best_end = idx
+            plain_run = 0
+            prev_was_terminal_ext = is_terminal
+            prev_was_js_like = is_js_like
+            prev_was_dotted = is_dotted
+            continue
+        if has_ext:
+            best_end = idx
+            plain_run = 0
+            prev_was_terminal_ext = is_terminal
+            prev_was_js_like = is_js_like
+            prev_was_dotted = is_dotted
+            continue
+        if tok_had_balanced_paren and plain_run <= 3:
+            best_end = idx
+            plain_run = 0
+            prev_was_terminal_ext = False
+            prev_was_js_like = False
+            prev_was_dotted = False
+            continue
+        if (
+            prev_was_dotted
+            and not tok.endswith(".")
+            and (_MD_VERSION_TOK_RE.match(tok) or (tok[0].isupper() and tok.isalpha()))
+        ):
+            best_end = idx
+            plain_run = 0
+            prev_was_terminal_ext = False
+            prev_was_js_like = False
+            prev_was_dotted = False
+            continue
+        if tok.endswith("."):
+            break
+        prev_was_terminal_ext = False
+        prev_was_js_like = False
+        prev_was_dotted = False
+        plain_run += 1
+        if plain_run > 6:
+            break
+    return best_end
+
+
+def _redact_md_paths(text):
+    """Redact local filesystem paths in strictly linear time while keeping URLs."""
+    if not text:
+        return ""
+    saved_urls = []
+
+    def _protect_url(match):
+        url = match.group(0)
+        if _MD_SENSITIVE_ROOT_IN_URL_RE.search(url):
+            return url
+        safe_url = _MD_URL_USERINFO_RE.sub(r"\1", url)
+        slot = len(saved_urls)
+        saved_urls.append(safe_url)
+        return f"\x00U{slot}\x00"
+
+    cleaned = _MD_HTTP_URL_RE.sub(_protect_url, text)
+    out = []
+    cursor = 0
+    n = len(cleaned)
+    while cursor < n:
+        match = _MD_PATH_RE.search(cleaned, cursor)
+        if match is None:
+            out.append(cleaned[cursor:])
+            break
+        start = match.start()
+        end = match.end()
+        group = match.lastgroup
+        if group == "posixroot":
+            left = start
+            while left > cursor and cleaned[left - 1] in _MD_LEFT_PREFIX_CHARS:
+                left -= 1
+            start = left
+        if group in ("file", "unc", "uncfwd", "win", "winroot", "posixroot", "tilde"):
+            head_seg = cleaned[start:end]
+            init_depth = max(0, head_seg.count("(") - head_seg.count(")"))
+            end = _consume_md_path_tail(
+                cleaned,
+                end,
+                initial_paren_depth=init_depth,
+                head_tok=head_seg,
+            )
+        out.append(cleaned[cursor:start])
+        cursor = end
+    result = "".join(out)
+    if saved_urls:
+        for slot, url in enumerate(saved_urls):
+            result = result.replace(f"\x00U{slot}\x00", url)
+    return result
+
+
 def _md_cell(value, *, fallback="\u2014"):
     """Sanitize untrusted text for safe single-cell Markdown table output."""
-    if value is None:
+    raw = _safe_str(value, fallback=None)
+    if raw is None:
         return fallback
-    text = _MD_ANSI_RE.sub("", str(value))
+    text = _MD_ANSI_RE.sub("", raw)
     text = _MD_BIDI_RE.sub("", text)
     text = _MD_CTRL_RE.sub(" ", text)
-    text = _MD_PATH_RE.sub("", text)
+    text = _redact_md_paths(text)
+    text = text.replace("`", "")
     text = _MD_WS_RE.sub(" ", text).strip()
     if not text:
         return fallback
@@ -437,17 +736,17 @@ def _md_cell(value, *, fallback="\u2014"):
     return text.replace("\\", "\\\\").replace("|", "\\|")
 
 
-def _fmt_pct(value):
+def _fmt_pct(value, *, fallback="\u2014"):
     num = _number(value)
     if num is None:
-        return "\u2014"
+        return fallback
     return f"{_zero_norm(round(num, 1)):.1f}%"
 
 
-def _fmt_rate(value):
+def _fmt_rate(value, *, fallback="\u2014"):
     num = _number(value)
     if num is None:
-        return "\u2014"
+        return fallback
     return f"{_zero_norm(round(num, 2)):.2f}%/h"
 
 
@@ -622,5 +921,314 @@ def render_official_quota_markdown(summary, *, lang="en", now=None):
             else "> Note: Some cached windows are expired or stale and are shown without figures."
         )
         lines.extend(["", note])
+
+    return "\n".join(lines)
+
+
+def _validate_safety_margin_pct(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("safety_margin_pct must be a finite number in [0.0, 99.9]")
+    try:
+        margin = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise ValueError("safety_margin_pct must be a finite number in [0.0, 99.9]") from exc
+    if not math.isfinite(margin) or margin < 0.0 or margin > 99.9:
+        raise ValueError("safety_margin_pct must be a finite number in [0.0, 99.9]")
+    return _zero_norm(round(margin, 1))
+
+
+def estimate_safe_batch_budget(summary, *, safety_margin_pct=15.0, now=None):
+    """Evaluate official quota windows for safe multi-agent batch dispatch.
+
+    Pure read-only helper with zero I/O. Never mutates ``summary`` and never
+    invents missing official figures. All returned values are strictly JSON-safe
+    (no ``NaN``, ``Inf``, or ``-0.0``).
+    """
+    margin = _validate_safety_margin_pct(safety_margin_pct)
+    safe_ceiling_pct = _zero_norm(round(100.0 - margin, 1))
+
+    raw_windows, top_stale = _extract_official_windows(summary)
+    now_ts = (
+        datetime.now(timezone.utc).timestamp()
+        if now is None
+        else _to_epoch(now)
+    )
+    if now_ts is not None and not math.isfinite(now_ts):
+        now_ts = None
+
+    expired_windows = 0
+    unusable_windows = 0
+    active_entries = []
+
+    for idx, item in enumerate(raw_windows):
+        if top_stale and not item.get("status"):
+            item = dict(item, status="stale")
+        status_raw = item.get("status")
+        status_norm = status_raw.strip().lower() if isinstance(status_raw, str) else ""
+        reset_ts = _to_epoch(item.get("resets_at"))
+        remaining_seconds = None
+        past_reset = False
+        if reset_ts is not None and now_ts is not None:
+            diff = reset_ts - now_ts
+            if math.isfinite(diff):
+                if diff <= 0.0:
+                    past_reset = True
+                else:
+                    remaining_seconds = diff
+
+        if status_norm in ("expired", "stale") or past_reset:
+            expired_windows += 1
+            continue
+
+        used = _extract_utilization(item)
+        if used is None:
+            unusable_windows += 1
+            continue
+
+        used_pct = _zero_norm(round(used, 1))
+        usable_headroom_pct = _zero_norm(round(max(0.0, safe_ceiling_pct - used), 1))
+        headroom = forecast_window_headroom(item, now=now_ts if now_ts is not None else now)
+        risk_level = headroom["risk_level"]
+
+        safe_hourly_budget_pct = None
+        if remaining_seconds is not None and remaining_seconds > 0.0:
+            raw_hours = remaining_seconds / 3600.0
+            if math.isfinite(raw_hours) and raw_hours > 0.0:
+                rate = usable_headroom_pct / raw_hours
+                if math.isfinite(rate) and rate >= 0.0:
+                    safe_hourly_budget_pct = _zero_norm(
+                        round(min(MAX_PROJECTED_UTILIZATION_PCT, rate), 2)
+                    )
+
+        if used >= safe_ceiling_pct or used >= 100.0:
+            win_verdict = "pause"
+        elif usable_headroom_pct <= 15.0 or risk_level in ("caution", "high", "exhausted"):
+            win_verdict = "throttle"
+        else:
+            win_verdict = "go"
+
+        raw_key = item.get("window_key") or item.get("window") or item.get("label")
+        window_key = _safe_str(raw_key, fallback="").strip() or f"window_{idx}"
+        raw_label = item.get("window") or item.get("window_key") or item.get("label")
+        window_label = _safe_str(raw_label, fallback="").strip() or window_key
+
+        active_entries.append((
+            (
+                _BATCH_VERDICT_RANK[win_verdict],
+                usable_headroom_pct,
+                0 if remaining_seconds is not None else 1,
+                remaining_seconds if remaining_seconds is not None else 0.0,
+                window_key,
+            ),
+            {
+                "window_key": window_key,
+                "label": window_label,
+                "used_pct": used_pct,
+                "remaining_pct": headroom["remaining_pct"],
+                "usable_headroom_pct": usable_headroom_pct,
+                "remaining_hours": headroom["remaining_hours"],
+                "safe_hourly_budget_pct": safe_hourly_budget_pct,
+                "projected_end_pct": headroom["projected_end_pct"],
+                "risk_level": risk_level,
+                "verdict": win_verdict,
+            },
+        ))
+
+    if not active_entries:
+        return {
+            "schema": OFFICIAL_BATCH_BUDGET_SCHEMA,
+            "verdict": "unknown",
+            "recommended_parallelism": "unknown",
+            "safety_margin_pct": margin,
+            "safe_ceiling_pct": safe_ceiling_pct,
+            "binding_window": None,
+            "binding_label": None,
+            "usable_headroom_pct": None,
+            "safe_hourly_budget_pct": None,
+            "active_windows": 0,
+            "expired_windows": expired_windows,
+            "unusable_windows": unusable_windows,
+            "windows": [],
+        }
+
+    active_entries.sort(key=lambda pair: pair[0])
+    ordered_windows = [pair[1] for pair in active_entries]
+    binding = ordered_windows[0]
+    binding_verdict = binding["verdict"]
+    if binding_verdict == "pause":
+        recommended_parallelism = "pause"
+    elif binding_verdict == "throttle":
+        if binding["usable_headroom_pct"] <= 5.0 or binding["risk_level"] == "high":
+            recommended_parallelism = "serial"
+        else:
+            recommended_parallelism = "reduced"
+    else:
+        recommended_parallelism = "full"
+
+    return {
+        "schema": OFFICIAL_BATCH_BUDGET_SCHEMA,
+        "verdict": binding_verdict,
+        "recommended_parallelism": recommended_parallelism,
+        "safety_margin_pct": margin,
+        "safe_ceiling_pct": safe_ceiling_pct,
+        "binding_window": binding["window_key"],
+        "binding_label": binding["label"],
+        "usable_headroom_pct": binding["usable_headroom_pct"],
+        "safe_hourly_budget_pct": binding["safe_hourly_budget_pct"],
+        "active_windows": len(ordered_windows),
+        "expired_windows": expired_windows,
+        "unusable_windows": unusable_windows,
+        "windows": ordered_windows,
+    }
+
+
+def _safe_budget_enum(value, valid, default="unknown"):
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in valid:
+            return norm
+    return default
+
+
+def _format_skipped_note(expired_count, unusable_count, *, is_zh):
+    if expired_count <= 0 and unusable_count <= 0:
+        return None
+    if is_zh:
+        parts = []
+        if expired_count > 0:
+            parts.append(f"{expired_count} 个过期窗口")
+        if unusable_count > 0:
+            parts.append(f"{unusable_count} 个不可用窗口")
+        return f"> 提示：已跳过 {'、'.join(parts)}，未编造任何数值。"
+    parts = []
+    if expired_count > 0:
+        parts.append(f"{expired_count} expired window(s)")
+    if unusable_count > 0:
+        parts.append(f"{unusable_count} unusable window(s)")
+    return f"> Note: Skipped {' and '.join(parts)}; no figures were invented."
+
+
+def render_batch_budget_markdown(budget, *, lang="en"):
+    """Render a compact bilingual Markdown decision card for batch budgeting.
+
+    Never mutates ``budget``. English output is strictly pure ASCII (cp1252-safe)
+    and uses ``"-"`` for missing figures. Sanitizes ANSI/C1/bidi/Cf/control
+    sequences, local filesystem paths, backticks, and Markdown table characters.
+    """
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    title = "### 官方配额批处理预算" if is_zh else "### Official Quota Batch Budget"
+
+    if not isinstance(budget, dict):
+        verdict = "unknown"
+        parallelism = "unknown"
+        binding_text = "-"
+        usable_text = "-"
+        rate_text = "-"
+        margin_num = None
+        ceiling_num = None
+        expired_count = 0
+        unusable_count = 0
+        valid_rows = []
+    else:
+        verdict = _safe_budget_enum(budget.get("verdict"), _BATCH_VALID_VERDICTS)
+        parallelism = _safe_budget_enum(
+            budget.get("recommended_parallelism"),
+            _BATCH_VALID_PARALLELISM,
+        )
+        raw_binding = budget.get("binding_label")
+        if raw_binding is None or raw_binding == "":
+            raw_binding = budget.get("binding_window")
+        binding_text = _md_cell(raw_binding, fallback="-")
+        usable_text = _fmt_pct(budget.get("usable_headroom_pct"), fallback="-")
+        rate_text = _fmt_rate(budget.get("safe_hourly_budget_pct"), fallback="-")
+        margin_num = _number(budget.get("safety_margin_pct"))
+        ceiling_num = _number(budget.get("safe_ceiling_pct"))
+        expired_count = _safe_nonneg_int(budget.get("expired_windows"))
+        unusable_count = _safe_nonneg_int(budget.get("unusable_windows"))
+        raw_windows = budget.get("windows")
+        valid_rows = (
+            [item for item in raw_windows if isinstance(item, dict)]
+            if isinstance(raw_windows, (list, tuple))
+            else []
+        )
+
+    verdict_text = _BATCH_VERDICT_LABELS_ZH[verdict] if is_zh else verdict
+    parallel_text = _BATCH_PARALLELISM_LABELS_ZH[parallelism] if is_zh else parallelism
+
+    if is_zh:
+        summary_parts = [
+            f"**结论：** {verdict_text}",
+            f"**并发建议：** {parallel_text}",
+            f"**约束窗口：** {binding_text}",
+            f"**可用余量：** {usable_text}",
+            f"**安全速率/小时：** {rate_text}",
+        ]
+        if margin_num is not None and ceiling_num is not None:
+            summary_parts.append(
+                f"**预留：** {_fmt_pct(margin_num, fallback='-')}"
+                f"（上限 {_fmt_pct(ceiling_num, fallback='-')}）"
+            )
+    else:
+        summary_parts = [
+            f"**Verdict:** {verdict_text}",
+            f"**Parallelism:** {parallel_text}",
+            f"**Binding:** {binding_text}",
+            f"**Usable Headroom:** {usable_text}",
+            f"**Safe Rate/hr:** {rate_text}",
+        ]
+        if margin_num is not None and ceiling_num is not None:
+            summary_parts.append(
+                f"**Margin:** {_fmt_pct(margin_num, fallback='-')}"
+                f" (ceiling {_fmt_pct(ceiling_num, fallback='-')})"
+            )
+
+    summary_line = " | ".join(summary_parts)
+    skipped_note = _format_skipped_note(expired_count, unusable_count, is_zh=is_zh)
+
+    if not valid_rows:
+        empty_note = (
+            "暂无活跃的官方配额窗口可用于批处理预算评估。"
+            if is_zh
+            else "No active official quota windows available for batch budgeting."
+        )
+        lines = [title, "", summary_line, "", empty_note]
+        if skipped_note:
+            lines.extend(["", skipped_note])
+        return "\n".join(lines)
+
+    header = (
+        "| 窗口 | 已用 | 可用余量 | 安全速率/小时 | 预计结束 | 风险 | 结论 |"
+        if is_zh
+        else "| Window | Used | Usable | Safe Rate/hr | Projected | Risk | Verdict |"
+    )
+    separator = "| --- | --- | --- | --- | --- | --- | --- |"
+    lines = [title, "", summary_line, "", header, separator]
+
+    for item in valid_rows:
+        label_src = item.get("label") or item.get("window") or item.get("window_key")
+        label = _md_cell(label_src, fallback="-")
+        used_cell = _fmt_pct(item.get("used_pct"), fallback="-")
+        usable_cell = _fmt_pct(item.get("usable_headroom_pct"), fallback="-")
+        rate_cell = _fmt_rate(item.get("safe_hourly_budget_pct"), fallback="-")
+        proj_cell = _fmt_pct(item.get("projected_end_pct"), fallback="-")
+        risk_key = _safe_budget_enum(item.get("risk_level"), _BATCH_VALID_RISK_LEVELS)
+        risk_text = (
+            _STATUS_LABELS_ZH.get(risk_key, _STATUS_LABELS_ZH["unknown"])
+            if is_zh
+            else risk_key
+        )
+        win_verdict_key = _safe_budget_enum(item.get("verdict"), _BATCH_VALID_VERDICTS)
+        win_verdict_text = (
+            _BATCH_VERDICT_LABELS_ZH.get(win_verdict_key, _BATCH_VERDICT_LABELS_ZH["unknown"])
+            if is_zh
+            else win_verdict_key
+        )
+        lines.append(
+            f"| {label} | {used_cell} | {usable_cell} | {rate_cell} "
+            f"| {proj_cell} | {risk_text} | {win_verdict_text} |"
+        )
+
+    if skipped_note:
+        lines.extend(["", skipped_note])
 
     return "\n".join(lines)
