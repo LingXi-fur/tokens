@@ -2661,3 +2661,74 @@ class SessionContextTests(unittest.TestCase):
         wire = dashboard_wire.encode_payload(legacy)
         decoded = dashboard_wire.decode_payload(wire)
         self.assertNotIn("session_context", decoded)
+
+
+class DashboardGlassA11yPrintTests(unittest.TestCase):
+    """Contracts for restrained Apple Liquid Glass a11y & print CSS rules."""
+
+    def test_a11y_and_print_media_rules_present(self):
+        css = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        marker = "/* ===== Accessibility & Print (Apple HIG) ===== */"
+        tail_marker = "/* ===== 暗色模式苹果中性灰阶与材质收口（浅色模式不触动） ===== */"
+        self.assertIn(marker, css)
+        self.assertIn(tail_marker, css)
+        block = css.split(marker, 1)[1].split(tail_marker, 1)[0]
+
+        # Reduced transparency: covers late high-specificity header.topbar and .chart-tooltip
+        self.assertIn("@media (prefers-reduced-transparency:reduce){", block)
+        self.assertIn("@media (prefers-reduced-transparency:reduce) and (prefers-color-scheme:dark){", block)
+        self.assertIn("header.topbar,.popover,.chart-tooltip,.view-pop,.signal-pop,.probe", block)
+        self.assertIn("-webkit-backdrop-filter:none!important;backdrop-filter:none!important", block)
+        self.assertIn(":root[data-theme=dark]{--glass-bg:var(--bg-surface)}", block)
+
+        # Increased contrast: both themes + keyboard focus ring
+        self.assertIn("@media (prefers-contrast:more){", block)
+        self.assertIn("@media (prefers-contrast:more) and (prefers-color-scheme:dark){", block)
+        self.assertIn(":focus-visible{outline:2px solid var(--accent)!important;outline-offset:2px!important}", block)
+
+        # Print/PDF export: ink-saving white surface, hidden chrome, preserved charts
+        self.assertIn("@media print{", block)
+        self.assertIn("color-scheme:light", block)
+        for token in ("--bg-surface-alt:#F2F2F7", "--bg-elevated:#FFF", "--track:#E5E5EA", ".bento-share-modal"):
+            self.assertIn(token, block)
+        self.assertIn(".topbar-controls", block)
+        self.assertIn(".bento-glass-dock", block)
+        self.assertIn(".tk-cmdk-modal", block)
+        self.assertIn("break-inside:avoid", block)
+        self.assertIn("print-color-adjust:exact", block)
+        self.assertIn("svg,canvas{max-width:100%!important;height:auto!important;break-inside:avoid}", block)
+
+        # All CSS variables referenced by the new block must be statically defined
+        css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        defined = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", css_no_comments))
+        refs = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", block))
+        self.assertEqual(set(), refs - defined)
+
+        # Lightweight increment budget (< 3.5 KB)
+        self.assertLess(len(block.encode("utf-8")), 3584)
+
+    def test_dashboard_css_integrity_and_no_external_assets(self):
+        raw = (ASSETS / "dashboard.css").read_text(encoding="utf-8")
+        css = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+        self.assertEqual(css.count("{"), css.count("}"))
+        self.assertEqual([], re.findall(r"https?://", css))
+        self.assertEqual([], re.findall(r"/Users/|/home/|C:\\\\", raw))
+        # Known legacy / JS-injected inline custom properties only
+        defined = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", css))
+        refs = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", css))
+        allowed_dynamic = {
+            "--delta-color", "--hud-b", "--hud-r", "--leader-share", "--line",
+            "--mc", "--mx", "--my", "--season-color", "--season-span",
+            "--sheen-op", "--sheen-x", "--sheen-y", "--surface-solid", "--text",
+            "--tilt-x", "--tilt-y", "--tk-glass-mx", "--tk-glass-my",
+            "--trail-color", "--warn",
+        }
+        self.assertEqual(set(), (refs - defined) - allowed_dynamic)
+        # Rendered HTML embeds the new a11y/print CSS cleanly
+        html = report_dashboard.render_dashboard({"v": 1, "s": [], "d": {}})
+        for token in (
+            "@media (prefers-reduced-transparency:reduce){",
+            "@media (prefers-contrast:more){",
+            "@media print{",
+        ):
+            self.assertIn(token, html)
