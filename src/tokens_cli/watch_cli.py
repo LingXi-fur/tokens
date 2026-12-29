@@ -136,6 +136,7 @@ _STRINGS = {
         "err_markdown_requires_summary": "error: --markdown requires --summary",
         "err_markdown_json_conflict": "error: --markdown cannot be combined with --json",
         "err_invalid_source": "error: invalid value for --source: {value}",
+        "err_source_requires_demo": "error: --source requires --demo in watch mode",
         "oneline_prefix": "tokens:",
         "oneline_unavailable": "tokens: data unavailable",
         "oneline_tokens": "{count} tok",
@@ -189,6 +190,7 @@ _STRINGS = {
         "err_markdown_requires_summary": "错误：--markdown 必须与 --summary 同时使用",
         "err_markdown_json_conflict": "错误：--markdown 不能与 --json 同时使用",
         "err_invalid_source": "错误：--source 的值无效：{value}",
+        "err_source_requires_demo": "错误：watch 模式下 --source 目前需与 --demo 联用",
         "oneline_prefix": "用量:",
         "oneline_unavailable": "用量: 数据不可用",
         "oneline_tokens": "{count} tok",
@@ -3788,6 +3790,9 @@ def run_cli(raw_argv=None) -> int:
     if args.source:
         from . import sources as source_reg
 
+        if not args.demo:
+            _safe_write(sys.stderr, _STRINGS[err_lang]["err_source_requires_demo"] + "\n")
+            return 2
         valid_sources = set(source_reg.NAMES) | {"auto"}
         for raw_src in args.source:
             if raw_src not in valid_sources:

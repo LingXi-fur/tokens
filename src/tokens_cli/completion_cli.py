@@ -315,7 +315,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--period", "--lang", "--cache-roi", "--markdown", "--json",
         "--source", "--timezone", "--anonymize", "--demo", "--no-cache", "--help",
     ),
-    "watch": ("--port", "--interval", "--lang", "--once", "--demo", "--summary", "--markdown", "--help"),
+    "watch": (
+        "--port", "--interval", "--source", "--lang", "--once", "--demo",
+        "--summary", "--markdown", "--help",
+    ),
     "compare": (
         "--period", "--models", "--mix", "--source", "--format", "--sort", "--top", "--demo",
         "--lang", "--timezone", "--no-cache", "--help",

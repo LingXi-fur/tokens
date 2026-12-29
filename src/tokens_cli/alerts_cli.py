@@ -495,12 +495,18 @@ def _attach_demo_ccr_alert_sessions(
             rec["session"] = f"demo-ccr-{rec.get('date') or today_str}"
             if rec.get("date") == today_str:
                 last_today_ccr_idx = len(out)
+                raw_ts = str(rec.get("ts") or "")
+                if raw_ts.endswith(("Z", "z")):
+                    raw_ts = raw_ts[:-1] + "+00:00"
                 try:
-                    parsed = datetime.fromisoformat(str(rec.get("ts") or ""))
+                    parsed = datetime.fromisoformat(raw_ts)
                 except ValueError:
                     parsed = None
-                if parsed is not None and window_start < parsed <= window_end:
-                    has_today_ccr_in_window = True
+                if parsed is not None:
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=tz)
+                    if window_start < parsed <= window_end:
+                        has_today_ccr_in_window = True
         out.append(rec)
 
     if last_today_ccr_idx is not None and not has_today_ccr_in_window:
