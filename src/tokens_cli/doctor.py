@@ -1246,8 +1246,7 @@ def _source_label(source):
 
 def _pricing_reason(record, rates_table):
     """Why `_model_rates` refused this record: name, component, or evidence."""
-    model = record.get("model")
-    rates = rates_table.get(model) if isinstance(model, str) else None
+    rates = outcomes._record_rates(record, rates_table)
     if rates is None:
         return REASON_UNKNOWN_MODEL, []
     parts, uncertain = readers.billing_view(record)
