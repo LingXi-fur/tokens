@@ -4152,5 +4152,350 @@ class BudgetCheckForecastTests(_TempCacheMixin, unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
 
 
+class BudgetSetDryRunTests(_TempCacheMixin, unittest.TestCase):
+    def test_without_dry_run_remains_backward_compatible(self):
+        code, out, err = _run_cli(["budget", "set", "--monthly", "100", "--daily", "12.5", "--json"])
+        self.assertEqual(0, code, err)
+        self.assertEqual("", err)
+        saved = json.loads(out)
+        self.assertEqual(
+            {"schema", "monthly_usd", "daily_usd", "warn_percent", "updated_at", "path"},
+            set(saved.keys()),
+        )
+        self.assertEqual(1, saved["schema"])
+        self.assertEqual(100.0, saved["monthly_usd"])
+        self.assertEqual(12.5, saved["daily_usd"])
+        self.assertEqual(80, saved["warn_percent"])
+        self.assertTrue(saved["updated_at"].endswith("Z"))
+        cfg_path = Path(self.cache_dir) / budget_cli.CACHE_NAME
+        self.assertTrue(cfg_path.is_file())
+        self.assertEqual(saved["path"], str(cfg_path))
+
+    def test_dry_run_never_creates_missing_parent_dir_or_file(self):
+        missing_parent = Path(self.cache_dir) / "nested" / "does-not-exist"
+        missing_cfg = missing_parent / budget_cli.CACHE_NAME
+        self.assertFalse(missing_parent.exists())
+        self.assertFalse(missing_cfg.exists())
+
+        with mock.patch.object(config, "CACHE_DIR", str(missing_parent)), \
+             mock.patch.object(budget_cli, "save_budget", side_effect=AssertionError("must not save")):
+            code_term, out_term, err_term = _run_cli([
+                "budget", "set",
+                "--monthly", "200",
+                "--daily", "15",
+                "--tool", "claude=80",
+                "--dry-run",
+            ])
+            code_json, out_json, err_json = _run_cli([
+                "budget", "set",
+                "--monthly", "200",
+                "--daily", "15",
+                "--tool", "claude=80",
+                "--dry-run",
+                "--json",
+            ])
+
+        self.assertEqual(0, code_term, err_term)
+        self.assertEqual("", err_term)
+        self.assertEqual(0, code_json, err_json)
+        self.assertEqual("", err_json)
+        self.assertFalse(missing_cfg.exists())
+        self.assertFalse(missing_parent.exists())
+        self.assertFalse((Path(self.cache_dir) / "nested").exists())
+
+        # Strict JSON safety, keys, and zero host path leakage.
+        data = json.loads(out_json)
+        reencoded = json.dumps(data, allow_nan=False)
+        self.assertNotIn("-0.0", reencoded)
+        self.assertNotIn("-0.0", out_json)
+        self.assertEqual(
+            {
+                "schema", "action", "dry_run", "saved", "changed",
+                "before", "after", "changes",
+                "monthly_usd", "daily_usd", "warn_percent", "tool_monthly_usd",
+            },
+            set(data.keys()),
+        )
+        self.assertEqual(budget_cli.BUDGET_SCHEMA, data["schema"])
+        self.assertEqual("set", data["action"])
+        self.assertTrue(data["dry_run"])
+        self.assertFalse(data["saved"])
+        self.assertTrue(data["changed"])
+        self.assertEqual(200.0, data["monthly_usd"])
+        self.assertEqual(15.0, data["daily_usd"])
+        self.assertEqual(80, data["warn_percent"])
+        self.assertEqual({"claude": 80.0}, data["tool_monthly_usd"])
+        self.assertEqual(
+            [
+                {"field": "monthly_usd", "before": None, "after": 200.0},
+                {"field": "daily_usd", "before": None, "after": 15.0},
+                {"field": "tool_monthly_usd.claude", "before": None, "after": 80.0},
+            ],
+            data["changes"],
+        )
+        for rendered in (out_term, out_json):
+            self.assertNotIn(str(missing_parent), rendered)
+            self.assertNotIn(self.cache_dir, rendered)
+            self.assertNotIn(budget_cli.CACHE_NAME, rendered)
+        out_term.encode("cp1252")
+        self.assertNotIn("\u2192", out_term)
+        self.assertNotIn("\u2013", out_term)
+        self.assertIn("[DRY-RUN]", out_term)
+        self.assertIn("No changes written", out_term)
+        self.assertIn("monthly_usd: unset -> $200.00", out_term)
+        self.assertIn("daily_usd: unset -> $15.00", out_term)
+        self.assertIn("tool claude: unset -> $80.00", out_term)
+
+    def test_dry_run_existing_config_content_and_mtime_unchanged(self):
+        cfg, cfg_path = budget_cli.update_budget(
+            monthly_usd=100.0,
+            daily_usd=10.0,
+            warn_percent=80,
+            tool_monthly_usd={"codex": 50.0, "gemini": 30.0},
+            cache_dir=self.cache_dir,
+            now=datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(100.0, cfg["monthly_usd"])
+        raw_before = Path(cfg_path).read_bytes()
+        stat_before = Path(cfg_path).stat()
+
+        with mock.patch.object(budget_cli, "save_budget", side_effect=AssertionError("must not save")):
+            # Update monthly, warn-pct, add claude, clear codex.
+            code, out, err = _run_cli([
+                "budget", "set",
+                "--monthly", "200",
+                "--warn-pct", "90",
+                "--tool", "claude=80",
+                "--tool", "gemini=45",
+                "--clear-tool", "codex",
+                "--dry-run",
+                "--json",
+            ])
+            self.assertEqual(0, code, err)
+            self.assertEqual("", err)
+            data = json.loads(out)
+            self.assertTrue(data["changed"])
+            self.assertFalse(data["saved"])
+            self.assertTrue(data["dry_run"])
+            self.assertEqual(
+                [
+                    {"field": "monthly_usd", "before": 100.0, "after": 200.0},
+                    {"field": "warn_percent", "before": 80, "after": 90},
+                    {"field": "tool_monthly_usd.claude", "before": None, "after": 80.0},
+                    {"field": "tool_monthly_usd.codex", "before": 50.0, "after": None},
+                    {"field": "tool_monthly_usd.gemini", "before": 30.0, "after": 45.0},
+                ],
+                data["changes"],
+            )
+            self.assertEqual(["claude", "gemini"], list(data["after"]["tool_monthly_usd"].keys()))
+            self.assertEqual(["claude", "gemini"], list(data["tool_monthly_usd"].keys()))
+            self.assertNotIn(self.cache_dir, out)
+            self.assertNotIn(budget_cli.CACHE_NAME, out)
+
+            # Term output EN + ZH.
+            code_en, term_en, err_en = _run_cli([
+                "budget", "set",
+                "--monthly", "200",
+                "--tool", "claude=80",
+                "--clear-tool", "codex",
+                "--dry-run",
+                "--lang", "en",
+            ])
+            code_zh, term_zh, err_zh = _run_cli([
+                "budget", "set",
+                "--monthly", "200",
+                "--tool", "claude=80",
+                "--clear-tool", "codex",
+                "--dry-run",
+                "--lang", "zh",
+            ])
+            self.assertEqual(0, code_en, err_en)
+            self.assertEqual(0, code_zh, err_zh)
+            term_en.encode("cp1252")
+            self.assertNotIn("\u2192", term_en)
+            self.assertNotIn("\u2013", term_en)
+            self.assertIn("monthly_usd: $100.00 -> $200.00", term_en)
+            self.assertIn("tool claude: unset -> $80.00", term_en)
+            self.assertIn("tool codex: $50.00 -> removed", term_en)
+            self.assertIn("[演练]", term_zh)
+            self.assertIn("未写入磁盘", term_zh)
+            self.assertIn("monthly_usd: $100.00 -> $200.00", term_zh)
+            self.assertIn("tool claude: 未设置 -> $80.00", term_zh)
+            self.assertIn("tool codex: $50.00 -> 已移除", term_zh)
+            for rendered in (term_en, term_zh):
+                self.assertNotIn(self.cache_dir, rendered)
+                self.assertNotIn(budget_cli.CACHE_NAME, rendered)
+
+            # Idempotent update reports no changes.
+            code_id_j, id_json, err_id_j = _run_cli([
+                "budget", "set", "--monthly", "100", "--warn-pct", "80", "--dry-run", "--json",
+            ])
+            code_id_en, id_en, err_id_en = _run_cli([
+                "budget", "set", "--monthly", "100", "--dry-run", "--lang", "en",
+            ])
+            code_id_zh, id_zh, err_id_zh = _run_cli([
+                "budget", "set", "--clear-tool", "pi", "--dry-run", "--lang", "zh",
+            ])
+            self.assertEqual(0, code_id_j, err_id_j)
+            self.assertEqual(0, code_id_en, err_id_en)
+            self.assertEqual(0, code_id_zh, err_id_zh)
+            id_data = json.loads(id_json)
+            self.assertFalse(id_data["changed"])
+            self.assertEqual([], id_data["changes"])
+            self.assertEqual(id_data["before"], id_data["after"])
+            id_en.encode("cp1252")
+            self.assertIn("No changes", id_en)
+            self.assertIn("无变更", id_zh)
+
+        self.assertEqual(raw_before, Path(cfg_path).read_bytes())
+        stat_after = Path(cfg_path).stat()
+        self.assertEqual(stat_before.st_mtime_ns, stat_after.st_mtime_ns)
+        self.assertEqual(stat_before.st_size, stat_after.st_size)
+
+    def test_plan_budget_update_pure_no_mutation_and_validation(self):
+        original = {
+            "schema": 1,
+            "monthly_usd": 100,
+            "daily_usd": None,
+            "warn_percent": 80,
+            "tool_monthly_usd": {"codex": 40, "claude": 60},
+            "updated_at": "2026-12-01T00:00:00Z",
+        }
+        snapshot_copy = json.loads(json.dumps(original))
+
+        with mock.patch.object(budget_cli, "load_budget", side_effect=AssertionError("must not read disk")), \
+             mock.patch.object(budget_cli, "save_budget", side_effect=AssertionError("must not write disk")):
+            plan = budget_cli.plan_budget_update(
+                tool_monthly_usd={"qwen": 25.0, "antigravity": 15.0},
+                clear_tools=["codex"],
+                warn_percent=85,
+                cache_dir="/nonexistent/should-not-be-touched",
+                current_cfg=original,
+            )
+
+        self.assertEqual(snapshot_copy, original)
+        self.assertEqual(["claude", "codex"], list(plan["before"]["tool_monthly_usd"].keys()))
+        self.assertEqual(["antigravity", "claude", "qwen"], list(plan["after"]["tool_monthly_usd"].keys()))
+        self.assertTrue(plan["changed"])
+        self.assertEqual(
+            [
+                {"field": "warn_percent", "before": 80, "after": 85},
+                {"field": "tool_monthly_usd.antigravity", "before": None, "after": 15.0},
+                {"field": "tool_monthly_usd.codex", "before": 40.0, "after": None},
+                {"field": "tool_monthly_usd.qwen", "before": None, "after": 25.0},
+            ],
+            plan["changes"],
+        )
+        # Mutating returned snapshots must not mutate input.
+        plan["before"]["tool_monthly_usd"]["claude"] = 999.0
+        self.assertEqual(60, original["tool_monthly_usd"]["claude"])
+        # Strict JSON safety.
+        encoded = json.dumps(plan, allow_nan=False)
+        self.assertNotIn("-0.0", encoded)
+
+        # Minimal current_cfg without updated_at is supported.
+        minimal_plan = budget_cli.plan_budget_update(
+            daily_usd=10.0,
+            current_cfg={"monthly_usd": 100.0},
+        )
+        self.assertEqual(100.0, minimal_plan["before"]["monthly_usd"])
+        self.assertEqual(10.0, minimal_plan["after"]["daily_usd"])
+
+        # Corrupt current_cfg behaves like unconfigured.
+        corrupt_plan = budget_cli.plan_budget_update(
+            monthly_usd=50.0,
+            current_cfg={"schema": 2, "monthly_usd": 999.0},
+        )
+        self.assertIsNone(corrupt_plan["before"]["monthly_usd"])
+        self.assertEqual(50.0, corrupt_plan["after"]["monthly_usd"])
+
+        # Programmatic invalid inputs raise ValueError matching update_budget semantics.
+        for kwargs in (
+            {"current_cfg": {}},
+            {"warn_percent": 90, "current_cfg": {}},
+            {"clear_tools": ["claude"], "current_cfg": {"tool_monthly_usd": {"claude": 50.0}}},
+            {"tool_monthly_usd": {"claude": 50.0}, "clear_tools": ["claude"], "current_cfg": {}},
+            {"tool_monthly_usd": {"not-a-source": 50.0}, "current_cfg": {}},
+            {"monthly_usd": -1.0, "current_cfg": {}},
+            {"monthly_usd": -0.0, "current_cfg": {}},
+            {"monthly_usd": float("nan"), "current_cfg": {}},
+            {"monthly_usd": float("inf"), "current_cfg": {}},
+            {"warn_percent": 0, "monthly_usd": 10.0, "current_cfg": {}},
+            {"warn_percent": 101, "monthly_usd": 10.0, "current_cfg": {}},
+            {"warn_percent": True, "monthly_usd": 10.0, "current_cfg": {}},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    budget_cli.plan_budget_update(**kwargs)
+
+    def test_dry_run_invalid_arguments_exit_2_zero_writes(self):
+        missing_parent = Path(self.cache_dir) / "never-created"
+        bad_cases = [
+            ["budget", "set", "--dry-run"],
+            ["budget", "set", "--warn-pct", "90", "--dry-run"],
+            ["budget", "set", "--monthly", "-5", "--dry-run"],
+            ["budget", "set", "--monthly", "0", "--dry-run"],
+            ["budget", "set", "--monthly=nan", "--dry-run"],
+            ["budget", "set", "--monthly=inf", "--dry-run"],
+            ["budget", "set", "--daily", "-1", "--dry-run"],
+            ["budget", "set", "--tool", "bogus=10", "--dry-run"],
+            ["budget", "set", "--tool", "claude=-5", "--dry-run"],
+            ["budget", "set", "--tool", "claude=10", "--clear-tool", "claude", "--dry-run"],
+            ["budget", "set", "--monthly", "100", "--warn-pct", "0", "--dry-run"],
+            ["budget", "set", "--monthly", "100", "--warn-pct", "101", "--dry-run"],
+            ["budget", "set", "--dry-run", "--lang", "zh"],
+        ]
+        with mock.patch.object(config, "CACHE_DIR", str(missing_parent)), \
+             mock.patch.object(budget_cli, "save_budget", side_effect=AssertionError("must not save")):
+            for argv in bad_cases:
+                with self.subTest(argv=argv):
+                    code, _out, err = _run_cli(argv)
+                    self.assertEqual(2, code, f"expected exit 2 for {argv}, got {code}: {err!r}")
+                    lines = [ln for ln in err.splitlines() if ln.strip()]
+                    self.assertEqual(1, len(lines), f"expected single-line stderr for {argv}: {err!r}")
+                    self.assertFalse(missing_parent.exists())
+
+    def test_dry_run_help_and_cold_import_hygiene(self):
+        code_en, help_en, _ = _run_cli(["budget", "set", "--help", "--lang", "en"])
+        code_zh, help_zh, _ = _run_cli(["budget", "set", "--help", "--lang", "zh"])
+        self.assertEqual(0, code_en)
+        self.assertEqual(0, code_zh)
+        self.assertIn("--dry-run", help_en)
+        self.assertIn("--dry-run", help_zh)
+        self.assertIn("不写入磁盘", help_zh)
+        help_en.encode("cp1252")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "import tokens_cli.budget_cli\n"
+                "for mod in ('calendar', 'shutil', 'tempfile', 'subprocess', 'urllib'):\n"
+                "    assert mod not in sys.modules, mod\n",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+        # Non-finite values in manually constructed plans stay cp1252-safe in EN
+        nan_out = budget_cli.format_set_dry_run(
+            {
+                "changed": True,
+                "changes": [{"field": "monthly_usd", "before": float("nan"), "after": 100.0}],
+                "summary": {},
+            },
+            lang="en",
+        )
+        nan_out.encode("cp1252")
+        self.assertIn("- -> $100.00", nan_out)
+
+
 if __name__ == "__main__":
     unittest.main()
