@@ -3889,6 +3889,28 @@ class WatchSummaryCliTests(unittest.TestCase):
                             out.encode("cp1252")
                             out[out.index("Watch Session Summary"):].encode("ascii")
 
+    def test_sanitize_summary_core_12500_urls_linear_time(self) -> None:
+        import time
+
+        urls = [f"http://a/{i}" for i in range(12500)]
+        payload = " ".join(urls)
+        t0 = time.perf_counter()
+        result = watch_cli._sanitize_summary_core(payload)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"watch_cli._sanitize_summary_core took {elapsed:.3f}s")
+        self.assertEqual(result, payload)
+        self.assertNotIn("\x00", result)
+
+    def test_sanitize_summary_core_url_userinfo_and_order_preserved(self) -> None:
+        raw = "https://bob:s3cr3t@example.org/0 https://example.org/1 /synthetic/local/path.json https://example.org/2"
+        cleaned = watch_cli._sanitize_summary_core(raw)
+        self.assertIn("https://[redacted]@example.org/0", cleaned)
+        self.assertNotIn("s3cr3t", cleaned)
+        self.assertIn("https://example.org/1", cleaned)
+        self.assertIn("https://example.org/2", cleaned)
+        self.assertNotIn("path.json", cleaned)
+        self.assertNotIn("\x00", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()
