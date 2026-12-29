@@ -89,18 +89,22 @@ _CLI_TEXT = {
         "since_after_until": "--since must not be after --until ({since} > {until})",
         "req_models": "--models requires doctor mode",
         "req_paths": "--paths requires doctor mode",
-        "req_markdown": "--markdown requires doctor --paths or quota mode",
+        "req_ccr": "--ccr requires doctor mode",
+        "req_compare": "--compare requires digest mode",
+        "req_markdown": "--markdown requires doctor --paths, doctor --ccr, quota, or digest --compare",
         "req_route": "--route requires quota mode",
         "req_exclude": "--exclude requires quota --route mode",
         "req_batch_budget": "--batch-budget requires quota mode",
         "req_safety_margin": "--safety-margin requires quota --batch-budget mode",
         "conflict_paths_models": "--paths and --models cannot be used together",
+        "conflict_paths_ccr": "--paths and --ccr cannot be used together",
+        "conflict_ccr_models": "--ccr and --models cannot be used together",
         "conflict_json_markdown": "--json and --markdown cannot be used together",
         "conflict_route_batch_budget": "--route and --batch-budget cannot be used together",
         "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
         "req_format": "--format requires line or export mode",
         "req_limit": "--limit requires top mode",
-        "req_json": "--json requires doctor, quota, outcomes, line, or top",
+        "req_json": "--json requires doctor, quota, outcomes, line, top, or digest --compare",
         "req_kind": "--kind requires export mode",
         "req_csv_jsonl": "--csv and --jsonl require export mode",
         "req_no_bom": "--no-bom requires export mode",
@@ -137,18 +141,22 @@ _CLI_TEXT = {
         "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
         "req_models": "--models 只能用于 doctor 模式",
         "req_paths": "--paths 只能用于 doctor 模式",
-        "req_markdown": "--markdown 只能用于 doctor --paths 或 quota 模式",
+        "req_ccr": "--ccr 只能用于 doctor 模式",
+        "req_compare": "--compare 只能用于 digest 模式",
+        "req_markdown": "--markdown 只能用于 doctor --paths、doctor --ccr、quota 或 digest --compare",
         "req_route": "--route 只能用于 quota 模式",
         "req_exclude": "--exclude 只能用于 quota --route 模式",
         "req_batch_budget": "--batch-budget 只能用于 quota 模式",
         "req_safety_margin": "--safety-margin 只能用于 quota --batch-budget 模式",
         "conflict_paths_models": "--paths 和 --models 不能同时使用",
+        "conflict_paths_ccr": "--paths 和 --ccr 不能同时使用",
+        "conflict_ccr_models": "--ccr 和 --models 不能同时使用",
         "conflict_json_markdown": "--json 和 --markdown 不能同时使用",
         "conflict_route_batch_budget": "--route 和 --batch-budget 不能同时使用",
         "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
         "req_format": "--format 只能用于 line 或 export 模式",
         "req_limit": "--limit 只能用于 top 模式",
-        "req_json": "--json 只能用于 doctor、quota、outcomes、line 或 top",
+        "req_json": "--json 只能用于 doctor、quota、outcomes、line、top 或 digest --compare",
         "req_kind": "--kind 只能用于 export 模式",
         "req_csv_jsonl": "--csv 和 --jsonl 只能用于 export 模式",
         "req_no_bom": "--no-bom 只能用于 export 模式",
@@ -485,12 +493,13 @@ _HELP_TEXT = {
         "no_cache": "ignore the file cache and re-read logs",
         "models": "with doctor, show how Claude request names map to models",
         "paths": "with doctor, show privacy-safe source path diagnostics (read-only)",
-        "markdown": "print a GitHub-flavored Markdown card (doctor paths or quota)",
+        "ccr": "with doctor, show read-only Claude Code Router (ccr) SQLite diagnostics",
+        "markdown": "print a GitHub-flavored Markdown card (doctor paths/ccr, quota, or digest compare)",
         "route": "with quota, recommend which AI tool to route the next task to",
         "exclude": "with quota --route, comma-separated tool names to exclude",
         "batch_budget": "with quota, evaluate safe parallel batch budget from official windows only",
         "safety_margin": "with quota --batch-budget, reserve margin percentage in [0, 99.9] (default: 15.0)",
-        "json": "with doctor, quota, outcomes, line, or top, print machine-readable JSON",
+        "json": "with doctor, quota, outcomes, line, top, or digest compare, print machine-readable JSON",
         "limit": "with top, maximum number of sessions to show (default: 10)",
         "kind": "with export, dataset to export: daily, cost, or sessions (default: daily)",
         "csv": "with export, write RFC 4180 CSV (default)",
@@ -502,6 +511,7 @@ _HELP_TEXT = {
         "format": "with line, custom template using {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}; with export, output format: csv, json, jsonl, or md",
         "format_export": "with export, output format: csv, json, jsonl, or md (default: csv)",
         "day": "with digest, report only today",
+        "compare": "with digest, compare the selected window against the previous equal-length period",
         "copy": "with digest, copy the Markdown to the clipboard",
         "interval": "live Dashboard check interval in seconds (default: 300)",
         "port": "live Dashboard loopback port for serve/line; 0 chooses a free port (default: 8765)",
@@ -526,10 +536,10 @@ _HELP_TEXT = {
         "ex_dashboard": "Examples:\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
         "ex_demo": "Examples:\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "Examples:\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
-        "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
+        "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown\n  tokens doctor --ccr --markdown",
         "ex_quota": "Examples:\n  tokens quota\n  tokens quota --source codex --json\n  tokens quota --route --exclude codex,opencode\n  tokens quota --batch-budget --safety-margin 20 --markdown",
         "ex_outcomes": "Examples:\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
-        "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
+        "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md\n  tokens digest --compare --json",
         "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "Examples:\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
         "ex_card": "Examples:\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --skin glass --lang zh --output -",
@@ -558,12 +568,13 @@ _HELP_TEXT = {
         "no_cache": "忽略文件缓存，重新读取日志",
         "models": "与 doctor 联用：展示 Claude 请求名到模型的归属",
         "paths": "与 doctor 联用：只读展示隐私安全的数据源路径诊断",
-        "markdown": "输出 GitHub 风格 Markdown 卡片（doctor paths 或 quota）",
+        "ccr": "与 doctor 联用：只读展示 Claude Code Router（ccr）SQLite 健康与路由诊断",
+        "markdown": "输出 GitHub 风格 Markdown 卡片（doctor paths/ccr、quota 或 digest compare）",
         "route": "与 quota 联用：根据额度余量推荐下一个派活工具",
         "exclude": "与 quota --route 联用：逗号分隔要排除的工具名",
         "batch_budget": "与 quota 联用：仅基于官方额度窗口评估安全并行批量预算",
         "safety_margin": "与 quota --batch-budget 联用：预留安全余量百分比，范围 [0, 99.9]（默认 15.0）",
-        "json": "与 doctor、quota、outcomes、line 或 top 联用：输出机器可读 JSON",
+        "json": "与 doctor、quota、outcomes、line、top 或 digest compare 联用：输出机器可读 JSON",
         "limit": "与 top 联用：最多显示的会话数（默认 10）",
         "kind": "与 export 联用：导出数据集 daily、cost 或 sessions（默认 daily）",
         "csv": "与 export 联用：输出 RFC 4180 CSV（默认）",
@@ -575,6 +586,7 @@ _HELP_TEXT = {
         "format": "与 line 联用：自定义模板，可用 {cost} {session_cost} {tokens} {top} {top_share} {delta} {age} {unpriced} {quota} {budget}；与 export 联用：输出格式 csv、json、jsonl 或 md",
         "format_export": "与 export 联用：输出格式 csv、json、jsonl 或 md（默认 csv）",
         "day": "与 digest 联用：只统计今天",
+        "compare": "与 digest 联用：将选定时间窗口与紧邻的前一个等长周期自动对比",
         "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
         "interval": "实时 Dashboard 检查间隔秒数（默认 300）",
         "port": "serve/line 的实时 Dashboard 本机回环端口；0 表示自动选空闲端口（默认 8765）",
@@ -599,10 +611,10 @@ _HELP_TEXT = {
         "ex_dashboard": "示例：\n  tokens dashboard --open\n  tokens dashboard --anonymize --output out/dash",
         "ex_demo": "示例：\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "示例：\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
-        "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
+        "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown\n  tokens doctor --ccr --markdown",
         "ex_quota": "示例：\n  tokens quota\n  tokens quota --source codex --json\n  tokens quota --route --exclude codex,opencode\n  tokens quota --batch-budget --safety-margin 20 --markdown",
         "ex_outcomes": "示例：\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
-        "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
+        "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md\n  tokens digest --compare --json",
         "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
         "ex_export": "示例：\n  tokens export --kind daily --output daily.csv\n  tokens export --kind sessions --format jsonl --output sessions.jsonl\n  tokens export --kind cost --format md",
         "ex_card": "示例：\n  tokens card --demo --output card.svg\n  tokens card --since 30d --theme light --skin glass --lang zh --output -",
@@ -628,6 +640,7 @@ _OPTION_HELP = (
     ("--output", "output"),
     ("--models", "models"),
     ("--paths", "paths"),
+    ("--ccr", "ccr"),
     ("--markdown", "markdown"),
     ("--route", "route"),
     ("--exclude", "exclude"),
@@ -644,6 +657,7 @@ _OPTION_HELP = (
     ("--demo", "demo"),
     ("--format", "format"),
     ("--day", "day"),
+    ("--compare", "compare"),
     ("--copy", "copy"),
     ("--interval", "interval"),
     ("--port", "port"),
@@ -664,14 +678,14 @@ _COMMAND_OPTIONS = {
              "--output", "--timezone", "--lang", "--no-cache"},
     "serve": {"--since", "--until", "--source", "--anonymize", "--open",
               "--interval", "--port", "--timezone", "--lang", "--no-cache"},
-    "doctor": {"--since", "--until", "--source", "--models", "--paths", "--markdown",
+    "doctor": {"--since", "--until", "--source", "--models", "--paths", "--ccr", "--markdown",
                "--json", "--output", "--timezone", "--lang", "--no-cache"},
     "quota": {"--source", "--route", "--exclude", "--batch-budget", "--safety-margin",
               "--markdown", "--json", "--timezone", "--lang", "--no-cache"},
     "outcomes": {"--since", "--until", "--source", "--json",
                  "--timezone", "--lang", "--no-cache"},
     "digest": {"--since", "--until", "--source", "--anonymize", "--output",
-               "--day", "--copy", "--timezone", "--lang", "--no-cache"},
+               "--day", "--compare", "--markdown", "--json", "--copy", "--timezone", "--lang", "--no-cache"},
     "top": {"--since", "--until", "--source", "--anonymize", "--json", "--limit",
             "--timezone", "--lang", "--no-cache"},
     "export": {"--since", "--until", "--source", "--anonymize", "--output",
@@ -724,6 +738,8 @@ def _add_options(parser, lang, allowed, command=None):
         parser.add_argument("--models", action="store_true", help=text("models"))
     if want("--paths"):
         parser.add_argument("--paths", action="store_true", help=text("paths"))
+    if want("--ccr"):
+        parser.add_argument("--ccr", action="store_true", help=text("ccr"))
     if want("--markdown"):
         parser.add_argument("--markdown", action="store_true", help=text("markdown"))
     if want("--route"):
@@ -761,6 +777,8 @@ def _add_options(parser, lang, allowed, command=None):
             parser.add_argument("--format", metavar="TEMPLATE", help=text("format"))
     if want("--day"):
         parser.add_argument("--day", action="store_true", help=text("day"))
+    if want("--compare"):
+        parser.add_argument("--compare", action="store_true", help=text("compare"))
     if want("--copy"):
         parser.add_argument("--copy", action="store_true", help=text("copy"))
     if want("--interval"):
@@ -1072,9 +1090,21 @@ def _configure(args, parser):
         _fail(parser, "req_models")
     if args.paths and args.range != "doctor":
         _fail(parser, "req_paths")
+    if args.ccr and args.range != "doctor":
+        _fail(parser, "req_ccr")
     if args.paths and args.models:
         _fail(parser, "conflict_paths_models")
-    if args.markdown and not ((args.range == "doctor" and args.paths) or args.range == "quota"):
+    if args.paths and args.ccr:
+        _fail(parser, "conflict_paths_ccr")
+    if args.ccr and args.models:
+        _fail(parser, "conflict_ccr_models")
+    if args.compare and args.range != "digest":
+        _fail(parser, "req_compare")
+    if args.markdown and not (
+        (args.range == "doctor" and (args.paths or args.ccr))
+        or args.range == "quota"
+        or (args.range == "digest" and args.compare)
+    ):
         _fail(parser, "req_markdown")
     if args.json and args.markdown:
         _fail(parser, "conflict_json_markdown")
@@ -1092,7 +1122,10 @@ def _configure(args, parser):
         _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
         _fail(parser, "req_limit")
-    if args.json and not (args.range in ("doctor", "quota", "outcomes", "line", "top")):
+    if args.json and not (
+        args.range in ("doctor", "quota", "outcomes", "line", "top")
+        or (args.range == "digest" and args.compare)
+    ):
         _fail(parser, "req_json")
     if args.kind is not None and args.range != "export":
         _fail(parser, "req_kind")
@@ -1368,6 +1401,29 @@ def main(argv=None):
             print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
         else:
             doctor.print_source_paths(report, lang=args.lang)
+        return 0
+    if args.range == "doctor" and args.ccr:
+        from . import ccr_usage
+        summary = ccr_usage.summarize_ccr_usage()
+        if args.json:
+            _print_json_safe(summary)
+        elif args.markdown:
+            doctor.print_ccr_status(summary, lang=args.lang, markdown=True)
+        else:
+            store_info = ccr_usage.inspect_ccr_store()
+            skipped = (
+                doctor._count_ccr_skipped_anthropic()
+                if store_info.get("exists") and store_info.get("readable")
+                and not summary.get("include_anthropic")
+                else None
+            )
+            doctor.print_ccr_status(
+                summary,
+                lang=args.lang,
+                markdown=False,
+                store_info=store_info,
+                skipped_anthropic=skipped,
+            )
         return 0
     selected_sources, detected, skipped, auto_used = source_registry.resolve(
         args.source or config.DEFAULT_SOURCES)

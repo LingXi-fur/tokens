@@ -1049,6 +1049,152 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(2.80, data["previous_cost"])
         self.assertEqual(-50.0, data["delta_pct"])
 
+    def test_cli_digest_compare_markdown_json_anonymize_output_copy(self):
+        records = [
+            _digest_record("2026-12-03", source="claude", session="c1", cwd="/synthetic/secret-alpha"),
+            _digest_record("2026-12-04", source="codex", session="c2", cwd="/synthetic/secret-alpha"),
+            _digest_record("2026-11-28", source="claude", session="p1", cwd="/synthetic/secret-alpha"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_md = os.path.join(tmp, "cmp.md")
+            out_json = os.path.join(tmp, "cmp.json")
+            copied = []
+            with mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                    mock.patch.object(outcomes, "_load_outcomes_cache",
+                                      return_value=outcomes._empty_cache()), \
+                    mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                    mock.patch.object(digest.readers, "read_all", return_value=records), \
+                    mock.patch.object(digest, "copy_to_clipboard",
+                                      side_effect=lambda text: copied.append(text) or True), \
+                    mock.patch.object(
+                        cli.source_registry, "resolve",
+                        return_value=(["claude", "codex"],
+                                      [cli.source_registry.BY_NAME["claude"],
+                                       cli.source_registry.BY_NAME["codex"]],
+                                      [], True),
+                    ):
+                # Default --compare (Markdown, EN) suppresses Detected: prefix
+                buf_en = io.StringIO()
+                with contextlib.redirect_stdout(buf_en):
+                    rc = cli.main([
+                        "digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--lang", "en", "--output", out_md, "--copy",
+                    ])
+                self.assertEqual(0, rc)
+                en_text = buf_en.getvalue()
+                self.assertNotIn("Detected:", en_text)
+                self.assertTrue(en_text.lstrip().startswith("### AI Usage Period Comparison"))
+                en_text.encode("cp1252", errors="strict")
+                self.assertIn("2026-11-26..2026-12-02", en_text)
+                self.assertIn("2026-12-03..2026-12-09", en_text)
+                self.assertEqual(en_text.strip(), copied[-1].strip())
+                with open(out_md, "r", encoding="utf-8") as fh:
+                    self.assertEqual(en_text, fh.read())
+
+                # Explicit --compare --markdown --lang zh suppresses Detected:
+                buf_zh = io.StringIO()
+                with contextlib.redirect_stdout(buf_zh):
+                    rc_zh = cli.main([
+                        "digest", "--compare", "--markdown",
+                        "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--lang", "zh",
+                    ])
+                self.assertEqual(0, rc_zh)
+                zh_text = buf_zh.getvalue()
+                self.assertNotIn("Detected:", zh_text)
+                self.assertNotIn("检测到", zh_text)
+                self.assertTrue(zh_text.lstrip().startswith("### AI 用量周期对比"))
+
+                # --compare --json --anonymize outputs strict JSON without raw project/source names
+                buf_j = io.StringIO()
+                with contextlib.redirect_stdout(buf_j):
+                    rc_j = cli.main([
+                        "digest", "--compare", "--json", "--anonymize",
+                        "--since", CURRENT[0], "--until", CURRENT[1],
+                        "--output", out_json, "--copy",
+                    ])
+                self.assertEqual(0, rc_j)
+                raw_j = buf_j.getvalue()
+                self.assertNotIn("Detected:", raw_j)
+                self.assertNotIn("secret-alpha", raw_j)
+                payload = json.loads(raw_j)
+                json.dumps(payload, allow_nan=False)
+                self.assertEqual(digest.DIGEST_COMPARE_SCHEMA, payload["schema"])
+                self.assertTrue(payload["anonymized"])
+                self.assertEqual("ok", payload["status"])
+                self.assertTrue(all(r["name"].startswith("Tool-") for r in payload["by_tool"]))
+                self.assertTrue(all(r["name"].startswith("Model-") for r in payload["by_model"]))
+                self.assertTrue(all(r["name"].startswith("Project-") for r in payload["by_project"]))
+                self.assertEqual(raw_j.strip(), copied[-1].strip())
+                with open(out_json, "r", encoding="utf-8") as fh:
+                    self.assertEqual(raw_j, fh.read())
+
+                # --compare --day runs cleanly
+                buf_day = io.StringIO()
+                with contextlib.redirect_stdout(buf_day):
+                    rc_day = cli.main(["digest", "--compare", "--day", "--lang", "en"])
+                self.assertEqual(0, rc_day)
+                self.assertIn("### AI Usage Period Comparison", buf_day.getvalue())
+
+    def test_cli_digest_compare_strict_cp1252_stdout(self):
+        records = [
+            _digest_record("2026-12-03", source="claude", session="c1", cwd="/synthetic/proj"),
+            _digest_record("2026-11-28", source="claude", session="p1", cwd="/synthetic/proj"),
+        ]
+        for argv in (
+            ["digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "en"],
+            ["digest", "--compare", "--markdown", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "en"],
+            ["digest", "--compare", "--json", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "en"],
+            ["digest", "--compare", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "zh"],
+            ["digest", "--compare", "--markdown", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "zh"],
+            ["digest", "--compare", "--json", "--since", CURRENT[0], "--until", CURRENT[1], "--lang", "zh"],
+        ):
+            with self.subTest(argv=argv), \
+                    mock.patch.object(outcomes, "_git_executable", return_value=None), \
+                    mock.patch.object(outcomes, "_load_outcomes_cache",
+                                      return_value=outcomes._empty_cache()), \
+                    mock.patch.object(outcomes, "_store_outcomes_cache"), \
+                    mock.patch.object(digest.readers, "read_all", return_value=records), \
+                    mock.patch.object(cli.source_registry, "resolve",
+                                      return_value=(["claude"],
+                                                    [cli.source_registry.BY_NAME["claude"]],
+                                                    [], True)):
+                raw_buf = io.BytesIO()
+                stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+                with mock.patch("sys.stdout", stream):
+                    rc = cli.main(argv)
+                stream.flush()
+                self.assertEqual(0, rc)
+                decoded = raw_buf.getvalue().decode("cp1252")
+                self.assertNotIn("Detected:", decoded)
+                if "--json" in argv:
+                    json.loads(decoded)
+
+    def test_cli_digest_compare_flag_errors_exit_2(self):
+        cases = (
+            (["day", "--compare"], "--compare requires digest mode", "--compare 只能用于 digest 模式"),
+            (["digest", "--compare", "--json", "--markdown"],
+             "--json and --markdown cannot be used together",
+             "--json 和 --markdown 不能同时使用"),
+            (["digest", "--markdown"],
+             "--markdown requires doctor --paths, doctor --ccr, quota, or digest --compare",
+             "--markdown 只能用于 doctor --paths、doctor --ccr、quota 或 digest --compare"),
+            (["digest", "--json"],
+             "--json requires doctor, quota, outcomes, line, top, or digest --compare",
+             "--json 只能用于 doctor、quota、outcomes、line、top 或 digest --compare"),
+        )
+        for argv, en_needle, zh_needle in cases:
+            with self.subTest(argv=argv):
+                for extra, needle in (([], en_needle), (["--lang", "zh"], zh_needle)):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        with self.assertRaises(SystemExit) as caught:
+                            cli.main([*argv, *extra])
+                    self.assertEqual(2, caught.exception.code)
+                    self.assertEqual("", out.getvalue())
+                    self.assertEqual(1, len(err.getvalue().splitlines()))
+                    self.assertIn(needle, err.getvalue())
+
 
 class LineCliTests(unittest.TestCase):
     """Client-side `tokens line` formatting, timeout, error handling, and docs tests."""
@@ -4593,6 +4739,7 @@ class PerCommandHelpTests(unittest.TestCase):
             "--output": ["/tmp/tokens-help-check"],
             "--models": [],
             "--paths": [],
+            "--ccr": [],
             "--markdown": [],
             "--route": [],
             "--exclude": ["codex,opencode"],
@@ -4606,6 +4753,7 @@ class PerCommandHelpTests(unittest.TestCase):
             "--no-bom": [],
             "--format": ["{cost}"],
             "--day": [],
+            "--compare": [],
             "--copy": [],
             "--interval": ["10"],
             "--port": ["8765"],
@@ -4623,6 +4771,8 @@ class PerCommandHelpTests(unittest.TestCase):
                         argv.append("--dashboard")
                     if flag == "--markdown" and command == "doctor":
                         argv.append("--paths")
+                    if flag in ("--markdown", "--json") and command == "digest":
+                        argv.append("--compare")
                     if flag == "--exclude" and command == "quota":
                         argv.append("--route")
                     if flag == "--safety-margin" and command == "quota":

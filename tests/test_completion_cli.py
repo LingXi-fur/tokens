@@ -162,7 +162,7 @@ class CompletionGenerationTests(unittest.TestCase):
                     self.assertIn(psource, out, f"{shell} missing pricing source {psource}")
                 for ov_action in ("set", "list", "remove", "clear", "diff"):
                     self.assertIn(ov_action, out, f"{shell} missing pricing override action {ov_action}")
-                for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--strategy", "--markdown"):
+                for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--strategy", "--markdown", "--ccr", "--compare"):
                     if shell == "fish":
                         self.assertIn(f"-l {flag.lstrip('-')}", out, f"{shell} missing flag {flag}")
                     else:
@@ -270,7 +270,12 @@ class CompletionGenerationTests(unittest.TestCase):
 
             doctor_flags = _complete(["tokens", "doctor", "--"], 2)
             self.assertIn("--paths", doctor_flags)
+            self.assertIn("--ccr", doctor_flags)
             self.assertIn("--markdown", doctor_flags)
+
+            digest_flags = _complete(["tokens", "digest", "--"], 2)
+            for flag in ("--compare", "--markdown", "--json"):
+                self.assertIn(flag, digest_flags)
 
             quota_flags = _complete(["tokens", "quota", "--"], 2)
             for flag in ("--route", "--exclude", "--batch-budget", "--safety-margin", "--markdown"):

@@ -136,6 +136,8 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--models": ("Show Claude model attribution in doctor", False, None),
     "--mix": ("Simulate weighted model mix (MODEL=WEIGHT,...)", True, None),
     "--paths": ("Show privacy-safe source path diagnostics in doctor", False, None),
+    "--ccr": ("Show Claude Code Router SQLite diagnostics in doctor", False, None),
+    "--compare": ("Compare selected window against previous equal-length period", False, None),
     "--cache-roi": ("Show prompt-cache ROI scorecard in audit", False, None),
     "--route": ("Recommend next AI tool from quota headroom", False, None),
     "--exclude": ("Comma-separated tools to exclude from quota routing", True, None),
@@ -254,7 +256,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--interval", "--port", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "doctor": (
-        "--since", "--until", "--source", "--models", "--paths", "--markdown",
+        "--since", "--until", "--source", "--models", "--paths", "--ccr", "--markdown",
         "--json", "--output", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "quota": (
@@ -278,7 +280,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "mcp": ("--print-config", "--client", "--lang", "--help"),
     "digest": (
         "--since", "--until", "--source", "--anonymize", "--output",
-        "--day", "--copy", "--timezone", "--lang", "--no-cache", "--help",
+        "--day", "--compare", "--markdown", "--json", "--copy", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "top": ("--since", "--until", "--source", "--anonymize", "--json", "--limit", "--timezone", "--lang", "--no-cache", "--help"),
     "export": (

@@ -1903,5 +1903,318 @@ def print_source_paths(report, lang="en"):
         print(safe, end="")
 
 
+def _print_with_encoding_fallback(text, *, end="\n"):
+    try:
+        print(text, end=end)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, end=end)
+
+
+def _count_ccr_skipped_anthropic(env=None):
+    """Read-only indexed count of skipped ``/v1/messages`` rows in CCR SQLite."""
+    from . import ccr_usage
+
+    candidate = ccr_usage.resolve_db_path(env=env)
+    if not ccr_usage._is_safe_regular_file(candidate):
+        return None
+    con = None
+    try:
+        con = ccr_usage._connect_ro(candidate)
+        try:
+            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
+            cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
+            if "path" not in cols:
+                return None
+            if "status_code" in cols:
+                row = con.execute(
+                    "SELECT COUNT(*) FROM usage_events WHERE path = ?"
+                    " AND status_code >= 200 AND status_code <= 299",
+                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT COUNT(*) FROM usage_events WHERE path = ?",
+                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            if not ccr_usage._is_ro_wal_open_error(exc):
+                return None
+            con.close()
+            con = ccr_usage._connect_ro(candidate, immutable=True)
+            info = con.execute("PRAGMA table_info(usage_events)").fetchall()
+            cols = {str(row[1]) for row in info if len(row) > 1 and isinstance(row[1], str)}
+            if "path" not in cols:
+                return None
+            if "status_code" in cols:
+                row = con.execute(
+                    "SELECT COUNT(*) FROM usage_events WHERE path = ?"
+                    " AND status_code >= 200 AND status_code <= 299",
+                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT COUNT(*) FROM usage_events WHERE path = ?",
+                    (ccr_usage.ANTHROPIC_MESSAGES_PATH,),
+                ).fetchone()
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    finally:
+        if con is not None:
+            con.close()
+    if row and isinstance(row[0], int) and not isinstance(row[0], bool) and row[0] >= 0:
+        return row[0]
+    return None
+
+
+def _ccr_model_builtin_priced(entry, rates_table):
+    """Return True when built-in reference rates cover every non-zero component."""
+    model = entry.get("model") if isinstance(entry, dict) else None
+    if not isinstance(model, str) or not model:
+        return False
+    rates = rates_table.get(model)
+    if rates is None or len(rates) < 4:
+        return False
+    for key, idx in (("input", 0), ("output", 1), ("cache_read", 2), ("cache_write", 3)):
+        val = entry.get(key)
+        used = isinstance(val, int) and not isinstance(val, bool) and val > 0
+        if rates[idx] is None and used:
+            return False
+    return True
+
+
+def _format_ccr_status_plain(summary, *, lang="en", store_info=None, skipped_anthropic=None):
+    """Render concise bilingual plain-text CCR diagnostics with linear sanitization."""
+    from . import ccr_usage
+
+    is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
+    dash = "\u2014" if is_zh else "-"
+    ansi_7, ansi_8, _, _, _, _ = ccr_usage._get_md_regexes()
+
+    def safe_str(val, fb=""):
+        if isinstance(val, str):
+            val = ansi_8.sub(" ", ansi_7.sub(" ", val))
+        return ccr_usage._strip_and_redact(val, is_zh=is_zh, redact_paths=True) or fb
+    status_labels = (
+        {
+            "ok": "正常",
+            "no_data": "窗口内无数据",
+            "empty": "空数据库",
+            "missing": "未找到",
+            "unreadable": "不可读",
+        }
+        if is_zh
+        else {
+            "ok": "ok",
+            "no_data": "no data",
+            "empty": "empty",
+            "missing": "missing",
+            "unreadable": "unreadable",
+        }
+    )
+
+    payload = summary if isinstance(summary, dict) else {}
+    raw_status = payload.get("status")
+    status_key = raw_status.strip().lower() if isinstance(raw_status, str) else ""
+    status_label = status_labels.get(status_key)
+    if status_label is None:
+        fallback = "未知" if is_zh else "unknown"
+        status_label = safe_str(raw_status, fallback) if raw_status is not None else fallback
+
+    raw_path = payload.get("display_path")
+    if isinstance(raw_path, str) and raw_path in ccr_usage._SAFE_DISPLAY_PATHS:
+        display_path = raw_path
+    elif raw_path is None:
+        display_path = dash
+    else:
+        display_path = safe_str(raw_path, dash)
+
+    raw_inc = payload.get("include_anthropic")
+    skipped_ok = (
+        isinstance(skipped_anthropic, int)
+        and not isinstance(skipped_anthropic, bool)
+        and skipped_anthropic >= 0
+    )
+    if isinstance(raw_inc, bool):
+        if raw_inc:
+            mode_label = (
+                "包含全部路径（含 /v1/messages）"
+                if is_zh
+                else "include all paths (incl. /v1/messages)"
+            )
+        elif skipped_ok:
+            mode_label = (
+                f"跳过 /v1/messages（避免重复统计；已跳过 {skipped_anthropic:,} 条）"
+                if is_zh
+                else f"skip /v1/messages (avoid double-counting; skipped {skipped_anthropic:,})"
+            )
+        else:
+            mode_label = (
+                "跳过 /v1/messages（避免重复统计）"
+                if is_zh
+                else "skip /v1/messages (avoid double-counting)"
+            )
+    else:
+        mode_label = dash
+
+    wal_label = None
+    if isinstance(store_info, dict) and store_info.get("exists"):
+        if store_info.get("wal_exists"):
+            wal_label = "存在" if is_zh else "present"
+        else:
+            wal_label = "无" if is_zh else "none"
+
+    raw_window = payload.get("window_days")
+    win_num = ccr_usage._safe_nonneg_int(raw_window)
+    if raw_window is None:
+        win_label = "全部时间" if is_zh else "all time"
+    elif win_num is not None and win_num > 0:
+        win_label = f"近 {win_num:,} 天" if is_zh else f"last {win_num:,} days"
+    else:
+        win_label = dash
+
+    raw_dr = payload.get("date_range")
+    min_d = max_d = None
+    if isinstance(raw_dr, dict):
+        min_d = safe_str(raw_dr.get("min_date")) or None if raw_dr.get("min_date") is not None else None
+        max_d = safe_str(raw_dr.get("max_date")) or None if raw_dr.get("max_date") is not None else None
+    if min_d and max_d:
+        date_text = f"{min_d} 至 {max_d}" if is_zh else f"{min_d} to {max_d}"
+    elif min_d or max_d:
+        date_text = min_d or max_d or dash
+    else:
+        date_text = dash
+    window_line = (
+        (f"{win_label}（{date_text}）" if is_zh else f"{win_label} ({date_text})")
+        if date_text != dash
+        else win_label
+    )
+
+    rec_count = ccr_usage._fmt_int(payload.get("records_count"), dash)
+    total_all = ccr_usage._fmt_int(payload.get("total_records_all_time"), dash)
+    totals = payload.get("totals")
+    if isinstance(totals, dict):
+        t_in = ccr_usage._fmt_int(totals.get("input"), dash)
+        t_out = ccr_usage._fmt_int(totals.get("output"), dash)
+        t_cr = ccr_usage._fmt_int(totals.get("cache_read"), dash)
+        t_cw = ccr_usage._fmt_int(totals.get("cache_write"), dash)
+        t_tot = ccr_usage._fmt_int(totals.get("total"), dash)
+    else:
+        t_in = t_out = t_cr = t_cw = t_tot = dash
+    cache_pct = ccr_usage._fmt_pct(payload.get("cache_read_pct"), dash)
+
+    if is_zh:
+        lines = [
+            "tokens doctor --ccr",
+            f"  状态：{status_label}",
+            f"  路径：{display_path}",
+        ]
+        if wal_label is not None:
+            lines.append(f"  WAL：{wal_label}")
+        lines.extend([
+            f"  去重模式：{mode_label}",
+            f"  统计窗口：{window_line}",
+            f"  记录数：{rec_count}（全量 {total_all}） | 缓存命中率：{cache_pct}",
+            f"  Token 汇总：总计 {t_tot}（输入 {t_in} / 输出 {t_out} / 缓存读取 {t_cr} / 缓存写入 {t_cw}）",
+        ])
+    else:
+        lines = [
+            "tokens doctor --ccr",
+            f"  Status:  {status_label}",
+            f"  Path:    {display_path}",
+        ]
+        if wal_label is not None:
+            lines.append(f"  WAL:     {wal_label}")
+        lines.extend([
+            f"  Mode:    {mode_label}",
+            f"  Window:  {window_line}",
+            f"  Records: {rec_count} (all-time {total_all}) | Cache hit: {cache_pct}",
+            f"  Tokens:  total {t_tot} (input {t_in} / output {t_out} / cache read {t_cr} / cache write {t_cw})",
+        ])
+
+    partial_val = ccr_usage._safe_nonneg_int(payload.get("partial_records"))
+    if partial_val is not None and partial_val > 0:
+        if is_zh:
+            lines.append(f"  提示：已跳过 {partial_val:,} 条畸形记录（partial_records）。")
+        else:
+            lines.append(f"  Note:    skipped {partial_val:,} malformed rows (partial_records).")
+
+    raw_models = payload.get("by_model")
+    valid_models = [item for item in raw_models if isinstance(item, dict)] if isinstance(raw_models, list) else []
+    if valid_models:
+        rates_table = outcomes._reference_rates(include_overrides=False)
+        priced_flags = [_ccr_model_builtin_priced(entry, rates_table) for entry in valid_models]
+        priced_count = sum(1 for flag in priced_flags if flag)
+        total_models = len(valid_models)
+        unpriced_names = [
+            safe_str(entry.get("model"), dash)
+            for entry, flag in zip(valid_models, priced_flags)
+            if not flag
+        ]
+        if is_zh:
+            if unpriced_names:
+                preview = "、".join(unpriced_names[:5])
+                if len(unpriced_names) > 5:
+                    preview += f"（另 {len(unpriced_names) - 5} 个）"
+                lines.append(f"  内置定价：{priced_count}/{total_models} 个模型已覆盖（未定价：{preview}）")
+            else:
+                lines.append(f"  内置定价：{priced_count}/{total_models} 个模型全部已覆盖")
+            lines.append("  模型明细：")
+        else:
+            if unpriced_names:
+                preview = ", ".join(unpriced_names[:5])
+                if len(unpriced_names) > 5:
+                    preview += f" (+{len(unpriced_names) - 5} more)"
+                lines.append(f"  Pricing: {priced_count}/{total_models} models covered by built-in rates (unpriced: {preview})")
+            else:
+                lines.append(f"  Pricing: {priced_count}/{total_models} models covered by built-in rates")
+            lines.append("  Models:")
+        shown = valid_models[:8]
+        for entry, is_priced in zip(shown, priced_flags[:8]):
+            m_name = safe_str(entry.get("model"), dash)
+            m_rec = ccr_usage._fmt_int(entry.get("records"), dash)
+            m_tot = ccr_usage._fmt_int(entry.get("total"), dash)
+            m_share = ccr_usage._fmt_pct(entry.get("share_pct"), dash)
+            if is_zh:
+                p_label = "已定价" if is_priced else "未定价"
+                lines.append(f"    {m_name}  {m_rec} 条  {m_tot} tokens  {m_share}  {p_label}")
+            else:
+                p_label = "priced" if is_priced else "unpriced"
+                lines.append(f"    {m_name}  {m_rec} records  {m_tot} tokens  {m_share}  {p_label}")
+        remaining = total_models - len(shown)
+        if remaining > 0:
+            lines.append(f"    另有 {remaining:,} 个模型" if is_zh else f"    +{remaining:,} more models")
+
+    out = "\n".join(lines) + "\n"
+    if not is_zh:
+        out = out.encode("cp1252", "replace").decode("cp1252")
+    return out
+
+
+def print_ccr_status(
+    summary,
+    *,
+    lang="en",
+    markdown=False,
+    store_info=None,
+    skipped_anthropic=None,
+):
+    """Render privacy-safe CCR SQLite diagnostics as Markdown or terminal text."""
+    from . import ccr_usage
+
+    if markdown:
+        text = ccr_usage.render_ccr_status_markdown(summary, lang=lang)
+        _print_with_encoding_fallback(text, end="")
+        return
+    text = _format_ccr_status_plain(
+        summary,
+        lang=lang,
+        store_info=store_info,
+        skipped_anthropic=skipped_anthropic,
+    )
+    _print_with_encoding_fallback(text, end="")
+
+
 def _status(ok):
     return "writable" if ok else "not writable"
