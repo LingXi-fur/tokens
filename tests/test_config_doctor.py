@@ -3405,7 +3405,7 @@ class DoctorPathsCliTests(unittest.TestCase):
         cases = (
             (["day", "--paths"], "--paths requires doctor mode"),
             (["doctor", "--paths", "--models"], "--paths and --models cannot be used together"),
-            (["doctor", "--markdown"], "--markdown requires doctor --paths mode"),
+            (["doctor", "--markdown"], "--markdown requires doctor --paths or quota mode"),
             (["doctor", "--paths", "--json", "--markdown"], "--json and --markdown cannot be used together"),
             (["doctor", "--paths", "--models", "--lang", "zh"], "不能同时使用"),
         )

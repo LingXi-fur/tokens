@@ -108,6 +108,14 @@ SOURCES: tuple[str, ...] = (
     "qwen",
 )
 PRICING_SOURCES: tuple[str, ...] = ("official", "litellm", "openrouter", "all")
+PRICING_OVERRIDE_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("set", "Set custom USD/1M rates or mark a model as free"),
+    ("list", "List saved custom model pricing overrides"),
+    ("remove", "Remove one custom model pricing override"),
+    ("clear", "Remove all custom model pricing overrides"),
+    ("diff", "Preview diff/merge of an overrides JSON file (read-only)"),
+)
+PRICING_DIFF_STRATEGIES: tuple[str, ...] = ("keep-existing", "prefer-incoming")
 
 # Flag catalog: flag -> (description, takes_value, choices_key_or_none)
 FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
@@ -128,6 +136,11 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--models": ("Show Claude model attribution in doctor", False, None),
     "--paths": ("Show privacy-safe source path diagnostics in doctor", False, None),
     "--cache-roi": ("Show prompt-cache ROI scorecard in audit", False, None),
+    "--route": ("Recommend next AI tool from quota headroom", False, None),
+    "--exclude": ("Comma-separated tools to exclude from quota routing", True, None),
+    "--batch-budget": ("Evaluate safe parallel batch budget from official quota", False, None),
+    "--safety-margin": ("Reserved safety margin percentage for batch budget", True, None),
+    "--strategy": ("Conflict strategy for pricing override diff", True, "strategy"),
     "--json": ("Print machine-readable JSON", False, None),
     "--limit": ("Maximum number of items to show", True, None),
     "--kind": ("Export dataset kind", True, "kind"),
@@ -186,6 +199,7 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "client": ("claude", "cursor", "generic"),
     "fail_on": ("over", "warn"),
     "sort": ("cost", "tokens", "calls"),
+    "strategy": PRICING_DIFF_STRATEGIES,
 }
 
 # Per-command choice overrides where a flag has narrower choices.
@@ -241,7 +255,10 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
         "--since", "--until", "--source", "--models", "--paths", "--markdown",
         "--json", "--output", "--timezone", "--lang", "--no-cache", "--help",
     ),
-    "quota": ("--source", "--json", "--timezone", "--lang", "--no-cache", "--help"),
+    "quota": (
+        "--source", "--route", "--exclude", "--batch-budget", "--safety-margin",
+        "--markdown", "--json", "--timezone", "--lang", "--no-cache", "--help",
+    ),
     "outcomes": ("--since", "--until", "--source", "--json", "--timezone", "--lang", "--no-cache", "--help"),
     "line": ("--port", "--format", "--json", "--stdin-session", "--lang", "--help"),
     "service": (
@@ -251,7 +268,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "setup": (
         "--dry-run", "--uninstall", "--force", "--print", "--command", "--json", "--lang", "--help",
     ),
-    "pricing": ("--source", "--limit", "--json", "--lang", "--help"),
+    "pricing": ("--source", "--limit", "--strategy", "--markdown", "--json", "--lang", "--help"),
     "budget": (
         "--monthly", "--daily", "--warn-pct", "--warn", "--fail-on", "--format",
         "--allow-unconfigured", "--demo", "--source", "--timezone", "--json", "--lang", "--help",
@@ -394,6 +411,8 @@ def generate_bash() -> str:
 
     source_list = " ".join(SOURCES)
     pricing_source_list = " ".join(PRICING_SOURCES)
+    pricing_override_list = " ".join(name for name, _ in PRICING_OVERRIDE_ACTIONS)
+    strategy_list = " ".join(PRICING_DIFF_STRATEGIES)
     lang_list = " ".join(DEFAULT_CHOICES["lang"])
     kind_list = " ".join(DEFAULT_CHOICES["kind"])
     theme_list = " ".join(DEFAULT_CHOICES["theme"])
@@ -429,9 +448,10 @@ _tokens_completions() {{
         prev="${{COMP_WORDS[COMP_CWORD-1]}}"
     fi
 
-    # Find the first positional command and optional nested sub-action.
+    # Find the first positional command and optional nested sub-actions.
     cmd=""
     sub=""
+    sub2=""
     i=1
     while [ "$i" -lt "$COMP_CWORD" ]; do
         tok="${{COMP_WORDS[i]}}"
@@ -452,6 +472,8 @@ _tokens_completions() {{
                     cmd="$tok"
                 elif [ -z "$sub" ]; then
                     sub="$tok"
+                elif [ -z "$sub2" ]; then
+                    sub2="$tok"
                 fi
                 i=$((i + 1))
                 ;;
@@ -533,6 +555,10 @@ _tokens_completions() {{
             COMPREPLY=( $(compgen -f -- "$cur") )
             return
             ;;
+        --strategy)
+            COMPREPLY=( $(compgen -W "{strategy_list}" -- "$cur") )
+            return
+            ;;
     esac
 
     # Option completion.
@@ -563,6 +589,9 @@ _tokens_completions() {{
                 esac
                 ;;
         esac
+    elif [ "$cmd" = "pricing" ] && [ "$sub" = "override" ] && [ -z "$sub2" ]; then
+        COMPREPLY=( $(compgen -W "{pricing_override_list}" -- "$cur") )
+        return
     fi
 }}
 
@@ -594,7 +623,36 @@ def generate_zsh() -> str:
     for cmd, _ in COMMANDS:
         flags = COMMAND_FLAGS.get(cmd, ("--help",))
         flag_lines = "\n".join(f"                    {_zsh_flag_spec(cmd, flag)} \\" for flag in flags)
-        if cmd in SUBCOMMANDS:
+        if cmd == "pricing":
+            sub_entries = "\n".join(
+                f"                        '{sname}:{_zsh_escape_desc(sdesc)}'"
+                for sname, sdesc in SUBCOMMANDS[cmd]
+            )
+            ov_entries = "\n".join(
+                f"                        '{oname}:{_zsh_escape_desc(odesc)}'"
+                for oname, odesc in PRICING_OVERRIDE_ACTIONS
+            )
+            cmd_cases.append(
+                f"""                pricing)
+                    local -a subcmds override_actions
+                    subcmds=(
+{sub_entries}
+                    )
+                    override_actions=(
+{ov_entries}
+                    )
+                    if (( CURRENT == 2 )); then
+                        _describe -t subcommands 'pricing subcommand' subcmds
+                    elif [[ "${{words[2]}}" == "override" ]] && (( CURRENT == 3 )); then
+                        _describe -t actions 'pricing override action' override_actions
+                    else
+                        _arguments -s \\
+{flag_lines}
+                            '*:argument:'
+                    fi
+                    ;;"""
+            )
+        elif cmd in SUBCOMMANDS:
             sub_entries = "\n".join(
                 f"                        '{sname}:{_zsh_escape_desc(sdesc)}'"
                 for sname, sdesc in SUBCOMMANDS[cmd]
@@ -687,6 +745,13 @@ def generate_fish() -> str:
                 f"complete -c tokens -f -n \"__fish_seen_subcommand_from {cmd}; and not __fish_seen_subcommand_from {all_subs}\" "
                 f"-a {sname} -d '{_fish_escape_desc(sdesc)}'"
             )
+
+    ov_all = " ".join(oname for oname, _ in PRICING_OVERRIDE_ACTIONS)
+    for oname, odesc in PRICING_OVERRIDE_ACTIONS:
+        lines.append(
+            f"complete -c tokens -f -n \"__fish_seen_subcommand_from pricing; and __fish_seen_subcommand_from override; and not __fish_seen_subcommand_from {ov_all}\" "
+            f"-a {oname} -d '{_fish_escape_desc(odesc)}'"
+        )
 
     lines.append("")
     lines.append("# Flags per command")

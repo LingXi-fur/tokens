@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -4342,3 +4343,319 @@ def print_report(report, lang="en"):
     fleet_summary = report.get("fleet_summary")
     if isinstance(fleet_summary, dict):
         _print_fleet_summary(fleet_summary, text, lang, leading_blank=not has_rec)
+
+
+def _display_width(value):
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(value))
+
+
+def _pad(value, width):
+    text = str(value)
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _rpad(value, width):
+    text = str(value)
+    return " " * max(0, width - _display_width(text)) + text
+
+
+def _safe_print_text(text, *, end="\n"):
+    """Print text, replacing unencodable characters on legacy code pages (e.g. cp1252)."""
+    try:
+        print(text, end=end)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, end=end)
+
+
+def extract_official_windows_for_budget(report):
+    """Extract only genuine ``signal == "official"`` windows from a quota report.
+
+    Estimates, limit events, and unavailable entries are strictly excluded so
+    official batch budget math never fabricates or mixes non-official figures.
+    """
+    if not isinstance(report, dict):
+        return []
+    entries = report.get("entries")
+    if not isinstance(entries, (list, tuple)):
+        return []
+    windows = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("signal") != "official":
+            continue
+        raw_source = _text(entry.get("source")) or "unknown"
+        source_label = _SOURCE_LABELS.get(raw_source, raw_source)
+        raw_group = _text(entry.get("group"))
+        raw_win = _text(entry.get("window")) or f"window_{idx}"
+        if raw_group:
+            # Keep ASCII separators so English output stays strictly cp1252-safe.
+            clean_group = raw_group.replace("\u00b7", "/").replace("  ", " ").strip()
+            window_key = f"{raw_source}:{clean_group}:{raw_win}"
+            label = f"{source_label} ({clean_group}) {raw_win}"
+        else:
+            window_key = f"{raw_source}:{raw_win}"
+            label = f"{source_label} {raw_win}"
+        windows.append({
+            "source": raw_source,
+            "window_key": window_key,
+            "window": label,
+            "window_minutes": entry.get("window_minutes"),
+            "used_percent": entry.get("used_percent"),
+            "status": entry.get("status"),
+            "resets_at": entry.get("resets_at"),
+            "observed_at": entry.get("observed_at"),
+            "pace": entry.get("pace"),
+            "signal": "official",
+        })
+    return windows
+
+
+def print_routing_advice(advice, lang="en"):
+    """Print a concise bilingual terminal summary of quota routing advice."""
+    is_zh = _fleet_is_zh(lang)
+    loc = "zh" if is_zh else "en"
+    data = advice if isinstance(advice, dict) else recommend_next_tool(None)
+
+    raw_status = _routing_status_norm(_fleet_str(data.get("status")))
+    status = raw_status if raw_status in _ROUTING_VALID_STATUSES else "no_signal"
+    status_label = _ROUTING_STATUS_LABELS[loc][status]
+    best_tool = _routing_clean_text(_fleet_str(data.get("best_tool"))) or "-"
+    headroom_num = _routing_number(data.get("best_headroom_pct"))
+    headroom_text = _routing_fmt_pct(headroom_num) if headroom_num is not None else None
+
+    lines = ["额度派活建议" if is_zh else "Quota Routing Advice"]
+    if status in ("ready", "caution") and best_tool != "-":
+        if is_zh:
+            rec_part = f"{best_tool}（剩余 {headroom_text}）" if headroom_text is not None else best_tool
+            lines.append(f"  状态：{status_label}  |  推荐工具：{rec_part}")
+        else:
+            rec_part = f"{best_tool} ({headroom_text} headroom)" if headroom_text is not None else best_tool
+            lines.append(f"  Status: {status_label} | Recommended: {rec_part}")
+    elif status == "throttled":
+        next_tool = _routing_clean_text(_fleet_str(data.get("next_reset_tool"))) or "-"
+        next_secs = _routing_number(data.get("next_reset_seconds"))
+        if next_tool != "-" and next_secs is not None:
+            countdown = _routing_fmt_reset(next_secs, lang=lang, is_zh=is_zh)
+            if is_zh:
+                reset_text = f"{next_tool} {countdown}" if countdown == "已到期" else f"{next_tool} 约 {countdown}后"
+            else:
+                reset_text = f"{next_tool} {countdown}" if countdown == "now" else f"{next_tool} in {countdown}"
+        else:
+            reset_text = "-"
+        if is_zh:
+            lines.append(f"  状态：{status_label}  |  推荐工具：-  |  最快重置：{reset_text}")
+        else:
+            lines.append(f"  Status: {status_label} | Recommended: - | Next reset: {reset_text}")
+    else:
+        lines.append(
+            f"  状态：{status_label}  |  推荐工具：-"
+            if is_zh
+            else f"  Status: {status_label} | Recommended: -"
+        )
+
+    tier_labels = _ROUTING_TIER_LABELS[loc]
+    source_labels = _ROUTING_SOURCE_LABELS[loc]
+    rows = []
+    for tier_key in ("recommended", "caution", "avoid"):
+        bucket = data.get(tier_key)
+        if not isinstance(bucket, (list, tuple)):
+            continue
+        for row in bucket:
+            if not isinstance(row, dict):
+                continue
+            tool = _routing_clean_text(_fleet_str(row.get("tool"))) or "-"
+            src_key = _routing_source_type(row.get("source_type"))
+            src_label = source_labels[src_key]
+            used_text = _routing_fmt_pct(row.get("peak_used_pct"), fallback="-")
+            reset_text = _routing_fmt_reset(row.get("reset_seconds"), lang=lang, is_zh=is_zh)
+            rows.append((tier_labels[tier_key], tool, src_label, used_text, reset_text))
+
+    if rows:
+        headers = (
+            ("等级", "工具", "来源", "峰值占用", "下次重置")
+            if is_zh
+            else ("Tier", "Tool", "Source", "Peak Used", "Next Reset")
+        )
+        widths = [
+            max([_display_width(headers[i])] + [_display_width(r[i]) for r in rows])
+            for i in range(5)
+        ]
+        lines.append("")
+        lines.append(
+            f"  {_pad(headers[0], widths[0])}  {_pad(headers[1], widths[1])}  "
+            f"{_pad(headers[2], widths[2])}  {_rpad(headers[3], widths[3])}  {headers[4]}"
+        )
+        for r in rows:
+            lines.append(
+                f"  {_pad(r[0], widths[0])}  {_pad(r[1], widths[1])}  "
+                f"{_pad(r[2], widths[2])}  {_rpad(r[3], widths[3])}  {r[4]}"
+            )
+    else:
+        lines.append("")
+        lines.append(
+            "  暂无可用于排序的额度信号。"
+            if is_zh
+            else "  No comparable quota signals available."
+        )
+
+    unknown_list = data.get("unknown") if isinstance(data.get("unknown"), (list, tuple)) else ()
+    unknown_tools = [
+        _routing_clean_text(_fleet_str(item.get("tool")))
+        for item in unknown_list
+        if isinstance(item, dict) and _routing_clean_text(_fleet_str(item.get("tool")))
+    ]
+    if unknown_tools:
+        sep = "、" if is_zh else ", "
+        lines.append(
+            f"  无信号：{sep.join(unknown_tools)}"
+            if is_zh
+            else f"  No signal: {sep.join(unknown_tools)}"
+        )
+
+    excluded = data.get("excluded") if isinstance(data.get("excluded"), (list, tuple)) else ()
+    excluded_tools = [_routing_clean_text(str(item)) for item in excluded if str(item).strip()]
+    if excluded_tools:
+        sep = "、" if is_zh else ", "
+        lines.append(
+            f"  已排除：{sep.join(excluded_tools)}"
+            if is_zh
+            else f"  Excluded: {sep.join(excluded_tools)}"
+        )
+
+    _safe_print_text("\n".join(lines))
+
+
+def print_batch_budget(budget, lang="en"):
+    """Print a concise bilingual terminal summary of official batch budget."""
+    is_zh = _fleet_is_zh(lang)
+    data = budget if isinstance(budget, dict) else {}
+
+    verdict = quota_official._safe_budget_enum(
+        data.get("verdict"), quota_official._BATCH_VALID_VERDICTS
+    )
+    parallelism = quota_official._safe_budget_enum(
+        data.get("recommended_parallelism"), quota_official._BATCH_VALID_PARALLELISM
+    )
+    def _clean_budget_plain(value):
+        cleaned = _routing_clean_text(str(value or ""))
+        if not cleaned:
+            return "-"
+        redacted = quota_official._redact_md_paths(cleaned)
+        return " ".join(redacted.split()) or "-"
+
+    verdict_text = quota_official._BATCH_VERDICT_LABELS_ZH[verdict] if is_zh else verdict
+    parallel_text = quota_official._BATCH_PARALLELISM_LABELS_ZH[parallelism] if is_zh else parallelism
+    binding_text = _clean_budget_plain(data.get("binding_label") or data.get("binding_window"))
+    usable_text = quota_official._fmt_pct(data.get("usable_headroom_pct"), fallback="-")
+    rate_text = quota_official._fmt_rate(data.get("safe_hourly_budget_pct"), fallback="-")
+    margin_num = _number(data.get("safety_margin_pct"))
+    ceiling_num = _number(data.get("safe_ceiling_pct"))
+    expired_count = quota_official._safe_nonneg_int(data.get("expired_windows"))
+    unusable_count = quota_official._safe_nonneg_int(data.get("unusable_windows"))
+
+    lines = ["官方配额批处理预算" if is_zh else "Official Quota Batch Budget"]
+    if is_zh:
+        parts = [
+            f"结论：{verdict_text}",
+            f"并发建议：{parallel_text}",
+            f"约束窗口：{binding_text}",
+            f"可用余量：{usable_text}",
+            f"安全速率/小时：{rate_text}",
+        ]
+        if margin_num is not None and ceiling_num is not None:
+            parts.append(
+                f"预留：{quota_official._fmt_pct(margin_num, fallback='-')}"
+                f"（上限 {quota_official._fmt_pct(ceiling_num, fallback='-')}）"
+            )
+    else:
+        parts = [
+            f"Verdict: {verdict_text}",
+            f"Parallelism: {parallel_text}",
+            f"Binding: {binding_text}",
+            f"Usable Headroom: {usable_text}",
+            f"Safe Rate/hr: {rate_text}",
+        ]
+        if margin_num is not None and ceiling_num is not None:
+            parts.append(
+                f"Margin: {quota_official._fmt_pct(margin_num, fallback='-')}"
+                f" (ceiling {quota_official._fmt_pct(ceiling_num, fallback='-')})"
+            )
+    lines.append("  " + " | ".join(parts))
+
+    raw_windows = data.get("windows")
+    valid_rows = (
+        [item for item in raw_windows if isinstance(item, dict)]
+        if isinstance(raw_windows, (list, tuple))
+        else []
+    )
+    if not valid_rows:
+        lines.append("")
+        lines.append(
+            "  暂无活跃的官方配额窗口可用于批处理预算评估。"
+            if is_zh
+            else "  No active official quota windows available for batch budgeting."
+        )
+    else:
+        headers = (
+            ("窗口", "已用", "可用余量", "安全速率/小时", "预计结束", "风险", "结论")
+            if is_zh
+            else ("Window", "Used", "Usable", "Safe Rate/hr", "Projected", "Risk", "Verdict")
+        )
+        rows = []
+        for item in valid_rows:
+            label = _clean_budget_plain(item.get("label") or item.get("window") or item.get("window_key"))
+            used_cell = quota_official._fmt_pct(item.get("used_pct"), fallback="-")
+            usable_cell = quota_official._fmt_pct(item.get("usable_headroom_pct"), fallback="-")
+            rate_cell = quota_official._fmt_rate(item.get("safe_hourly_budget_pct"), fallback="-")
+            proj_cell = quota_official._fmt_pct(item.get("projected_end_pct"), fallback="-")
+            risk_key = quota_official._safe_budget_enum(
+                item.get("risk_level"), quota_official._BATCH_VALID_RISK_LEVELS
+            )
+            risk_text = (
+                quota_official._STATUS_LABELS_ZH.get(
+                    risk_key, quota_official._STATUS_LABELS_ZH["unknown"]
+                )
+                if is_zh
+                else risk_key
+            )
+            wv_key = quota_official._safe_budget_enum(
+                item.get("verdict"), quota_official._BATCH_VALID_VERDICTS
+            )
+            wv_text = (
+                quota_official._BATCH_VERDICT_LABELS_ZH.get(
+                    wv_key, quota_official._BATCH_VERDICT_LABELS_ZH["unknown"]
+                )
+                if is_zh
+                else wv_key
+            )
+            rows.append((label, used_cell, usable_cell, rate_cell, proj_cell, risk_text, wv_text))
+
+        widths = [
+            max([_display_width(headers[i])] + [_display_width(r[i]) for r in rows])
+            for i in range(7)
+        ]
+        lines.append("")
+        lines.append(
+            f"  {_pad(headers[0], widths[0])}  {_rpad(headers[1], widths[1])}  "
+            f"{_rpad(headers[2], widths[2])}  {_rpad(headers[3], widths[3])}  "
+            f"{_rpad(headers[4], widths[4])}  {_pad(headers[5], widths[5])}  {headers[6]}"
+        )
+        for r in rows:
+            lines.append(
+                f"  {_pad(r[0], widths[0])}  {_rpad(r[1], widths[1])}  "
+                f"{_rpad(r[2], widths[2])}  {_rpad(r[3], widths[3])}  "
+                f"{_rpad(r[4], widths[4])}  {_pad(r[5], widths[5])}  {r[6]}"
+            )
+
+    skipped_note = quota_official._format_skipped_note(
+        expired_count, unusable_count, is_zh=is_zh
+    )
+    if skipped_note:
+        lines.append("")
+        lines.append("  " + skipped_note.lstrip("> ").strip())
+
+    _safe_print_text("\n".join(lines))

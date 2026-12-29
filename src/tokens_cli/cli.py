@@ -56,6 +56,8 @@ _VALUE_FLAGS = frozenset({
     "--metric",
     "--style",
     "--label",
+    "--exclude",
+    "--safety-margin",
 })
 
 # Bad CLI input must be one localized line on stderr with exit code 2, never
@@ -82,13 +84,19 @@ _CLI_TEXT = {
         "expected_number": "a number >= 1",
         "expected_positive_usd": "a finite positive USD amount",
         "expected_warn_pct": "an integer between 1 and 100",
+        "expected_safety_margin": "a finite number between 0 and 99.9",
         "expected_port": "an integer between {low} and 65535",
         "since_after_until": "--since must not be after --until ({since} > {until})",
         "req_models": "--models requires doctor mode",
         "req_paths": "--paths requires doctor mode",
-        "req_markdown": "--markdown requires doctor --paths mode",
+        "req_markdown": "--markdown requires doctor --paths or quota mode",
+        "req_route": "--route requires quota mode",
+        "req_exclude": "--exclude requires quota --route mode",
+        "req_batch_budget": "--batch-budget requires quota mode",
+        "req_safety_margin": "--safety-margin requires quota --batch-budget mode",
         "conflict_paths_models": "--paths and --models cannot be used together",
         "conflict_json_markdown": "--json and --markdown cannot be used together",
+        "conflict_route_batch_budget": "--route and --batch-budget cannot be used together",
         "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
         "req_format": "--format requires line or export mode",
         "req_limit": "--limit requires top mode",
@@ -124,13 +132,19 @@ _CLI_TEXT = {
         "expected_number": ">= 1 的数字",
         "expected_positive_usd": "有限的正数美元金额",
         "expected_warn_pct": "1 到 100 之间的整数",
+        "expected_safety_margin": "0 到 99.9 之间的有限数字",
         "expected_port": "{low} 到 65535 之间的整数",
         "since_after_until": "--since 不能晚于 --until（{since} 晚于 {until}）",
         "req_models": "--models 只能用于 doctor 模式",
         "req_paths": "--paths 只能用于 doctor 模式",
-        "req_markdown": "--markdown 只能用于 doctor --paths 模式",
+        "req_markdown": "--markdown 只能用于 doctor --paths 或 quota 模式",
+        "req_route": "--route 只能用于 quota 模式",
+        "req_exclude": "--exclude 只能用于 quota --route 模式",
+        "req_batch_budget": "--batch-budget 只能用于 quota 模式",
+        "req_safety_margin": "--safety-margin 只能用于 quota --batch-budget 模式",
         "conflict_paths_models": "--paths 和 --models 不能同时使用",
         "conflict_json_markdown": "--json 和 --markdown 不能同时使用",
+        "conflict_route_batch_budget": "--route 和 --batch-budget 不能同时使用",
         "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
         "req_format": "--format 只能用于 line 或 export 模式",
         "req_limit": "--limit 只能用于 top 模式",
@@ -168,6 +182,7 @@ _INVALID_CHOICE_RE = re.compile(r"^invalid choice: (.+) \(choose from (.+)\)$")
 _TYPE_PATTERNS = (
     (re.compile(r"^expected an integer >= 1 \(got (.+)\)$"), "expected_integer", {}),
     (re.compile(r"^expected a number >= 1 \(got (.+)\)$"), "expected_number", {}),
+    (re.compile(r"^expected a finite number between 0 and 99\.9 \(got (.+)\)$"), "expected_safety_margin", {}),
     (re.compile(r"^expected a finite positive USD amount \(got (.+)\)$"), "expected_positive_usd", {}),
     (re.compile(r"^expected an integer between 1 and 100 \(got (.+)\)$"), "expected_warn_pct", {}),
     (re.compile(r"^expected an integer between 0 and 65535 \(got (.+)\)$"), "expected_port", {"low": "0"}),
@@ -470,7 +485,11 @@ _HELP_TEXT = {
         "no_cache": "ignore the file cache and re-read logs",
         "models": "with doctor, show how Claude request names map to models",
         "paths": "with doctor, show privacy-safe source path diagnostics (read-only)",
-        "markdown": "with doctor --paths, print a GitHub-flavored Markdown diagnostic card",
+        "markdown": "print a GitHub-flavored Markdown card (doctor paths or quota)",
+        "route": "with quota, recommend which AI tool to route the next task to",
+        "exclude": "with quota --route, comma-separated tool names to exclude",
+        "batch_budget": "with quota, evaluate safe parallel batch budget from official windows only",
+        "safety_margin": "with quota --batch-budget, reserve margin percentage in [0, 99.9] (default: 15.0)",
         "json": "with doctor, quota, outcomes, line, or top, print machine-readable JSON",
         "limit": "with top, maximum number of sessions to show (default: 10)",
         "kind": "with export, dataset to export: daily, cost, or sessions (default: daily)",
@@ -508,7 +527,7 @@ _HELP_TEXT = {
         "ex_demo": "Examples:\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "Examples:\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
         "ex_doctor": "Examples:\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
-        "ex_quota": "Examples:\n  tokens quota\n  tokens quota --source codex --json",
+        "ex_quota": "Examples:\n  tokens quota\n  tokens quota --source codex --json\n  tokens quota --route --exclude codex,opencode\n  tokens quota --batch-budget --safety-margin 20 --markdown",
         "ex_outcomes": "Examples:\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "Examples:\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "Examples:\n  tokens top --limit 20\n  tokens top --json --anonymize",
@@ -539,7 +558,11 @@ _HELP_TEXT = {
         "no_cache": "忽略文件缓存，重新读取日志",
         "models": "与 doctor 联用：展示 Claude 请求名到模型的归属",
         "paths": "与 doctor 联用：只读展示隐私安全的数据源路径诊断",
-        "markdown": "与 doctor --paths 联用：输出 GitHub 风格 Markdown 诊断卡片",
+        "markdown": "输出 GitHub 风格 Markdown 卡片（doctor paths 或 quota）",
+        "route": "与 quota 联用：根据额度余量推荐下一个派活工具",
+        "exclude": "与 quota --route 联用：逗号分隔要排除的工具名",
+        "batch_budget": "与 quota 联用：仅基于官方额度窗口评估安全并行批量预算",
+        "safety_margin": "与 quota --batch-budget 联用：预留安全余量百分比，范围 [0, 99.9]（默认 15.0）",
         "json": "与 doctor、quota、outcomes、line 或 top 联用：输出机器可读 JSON",
         "limit": "与 top 联用：最多显示的会话数（默认 10）",
         "kind": "与 export 联用：导出数据集 daily、cost 或 sessions（默认 daily）",
@@ -577,7 +600,7 @@ _HELP_TEXT = {
         "ex_demo": "示例：\n  tokens demo --open\n  tokens demo --lang zh",
         "ex_serve": "示例：\n  tokens serve --open\n  tokens serve --port 0 --interval 5",
         "ex_doctor": "示例：\n  tokens doctor\n  tokens doctor --models --json\n  tokens doctor --paths --markdown",
-        "ex_quota": "示例：\n  tokens quota\n  tokens quota --source codex --json",
+        "ex_quota": "示例：\n  tokens quota\n  tokens quota --source codex --json\n  tokens quota --route --exclude codex,opencode\n  tokens quota --batch-budget --safety-margin 20 --markdown",
         "ex_outcomes": "示例：\n  tokens outcomes --since 2026-10-01\n  tokens outcomes --json",
         "ex_digest": "示例：\n  tokens digest --day --copy\n  tokens digest --since 2026-11-01 --output report.md",
         "ex_top": "示例：\n  tokens top --limit 20\n  tokens top --json --anonymize",
@@ -606,6 +629,10 @@ _OPTION_HELP = (
     ("--models", "models"),
     ("--paths", "paths"),
     ("--markdown", "markdown"),
+    ("--route", "route"),
+    ("--exclude", "exclude"),
+    ("--batch-budget", "batch_budget"),
+    ("--safety-margin", "safety_margin"),
     ("--json", "json"),
     ("--limit", "limit"),
     ("--kind", "kind"),
@@ -639,7 +666,8 @@ _COMMAND_OPTIONS = {
               "--interval", "--port", "--timezone", "--lang", "--no-cache"},
     "doctor": {"--since", "--until", "--source", "--models", "--paths", "--markdown",
                "--json", "--output", "--timezone", "--lang", "--no-cache"},
-    "quota": {"--source", "--json", "--timezone", "--lang", "--no-cache"},
+    "quota": {"--source", "--route", "--exclude", "--batch-budget", "--safety-margin",
+              "--markdown", "--json", "--timezone", "--lang", "--no-cache"},
     "outcomes": {"--since", "--until", "--source", "--json",
                  "--timezone", "--lang", "--no-cache"},
     "digest": {"--since", "--until", "--source", "--anonymize", "--output",
@@ -698,6 +726,15 @@ def _add_options(parser, lang, allowed, command=None):
         parser.add_argument("--paths", action="store_true", help=text("paths"))
     if want("--markdown"):
         parser.add_argument("--markdown", action="store_true", help=text("markdown"))
+    if want("--route"):
+        parser.add_argument("--route", action="store_true", help=text("route"))
+    if want("--exclude"):
+        parser.add_argument("--exclude", default=None, metavar="TOOLS", help=text("exclude"))
+    if want("--batch-budget"):
+        parser.add_argument("--batch-budget", action="store_true", help=text("batch_budget"))
+    if want("--safety-margin"):
+        parser.add_argument("--safety-margin", type=_safety_margin_pct, default=None,
+                            metavar="PCT", help=text("safety_margin"))
     if want("--json"):
         parser.add_argument("--json", action="store_true", help=text("json"))
     if want("--limit"):
@@ -833,6 +870,19 @@ def _positive_float(value):
     if number is None or number != number or number == float("inf") or number < 1:
         raise argparse.ArgumentTypeError(f"expected a number >= 1 (got {value!r})")
     return number
+
+
+def _safety_margin_pct(value):
+    import math
+    try:
+        number = float(value)
+    except ValueError:
+        number = None
+    if number is None or not math.isfinite(number) or number < 0.0 or number > 99.9:
+        raise argparse.ArgumentTypeError(
+            f"expected a finite number between 0 and 99.9 (got {value!r})"
+        )
+    return 0.0 if number == 0.0 else number
 
 
 def _port(value):
@@ -1024,10 +1074,20 @@ def _configure(args, parser):
         _fail(parser, "req_paths")
     if args.paths and args.models:
         _fail(parser, "conflict_paths_models")
-    if args.markdown and not (args.range == "doctor" and args.paths):
+    if args.markdown and not ((args.range == "doctor" and args.paths) or args.range == "quota"):
         _fail(parser, "req_markdown")
     if args.json and args.markdown:
         _fail(parser, "conflict_json_markdown")
+    if args.route and args.range != "quota":
+        _fail(parser, "req_route")
+    if args.batch_budget and args.range != "quota":
+        _fail(parser, "req_batch_budget")
+    if args.route and args.batch_budget:
+        _fail(parser, "conflict_route_batch_budget")
+    if args.exclude is not None and not (args.range == "quota" and args.route):
+        _fail(parser, "req_exclude")
+    if args.safety_margin is not None and not (args.range == "quota" and args.batch_budget):
+        _fail(parser, "req_safety_margin")
     if args.format is not None and args.range not in ("line", "export"):
         _fail(parser, "req_format")
     if args.limit is not None and args.range != "top":
@@ -1059,6 +1119,23 @@ def _configure(args, parser):
         _fail(parser, "req_skin")
     if args.demo and args.range != "card":
         _fail(parser, "req_demo")
+
+
+def _print_text_safe(text, *, flush=False):
+    try:
+        print(text, flush=flush)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, flush=flush)
+
+
+def _print_json_safe(payload):
+    raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    try:
+        print(raw)
+    except UnicodeEncodeError:
+        print(json.dumps(payload, ensure_ascii=True, indent=2, allow_nan=False))
 
 
 def _open_generated(path):
@@ -1296,8 +1373,9 @@ def main(argv=None):
         args.source or config.DEFAULT_SOURCES)
     discovery_text = (source_registry.format_detection(detected, skipped, args.lang)
                       if auto_used else None)
-    if discovery_text and not args.json and args.range not in ("demo", "digest", "export", "card"):
-        print(discovery_text, flush=True)
+    if (discovery_text and not args.json and not args.markdown
+            and args.range not in ("demo", "digest", "export", "card")):
+        _print_text_safe(discovery_text, flush=True)
 
     if args.range == "card":
         return card.run(args, selected_sources, args.lang)
@@ -1417,7 +1495,7 @@ def main(argv=None):
             _no_records_message(selected_sources)
             return 1
         try:
-            with _ColdStartHint(args.lang, enabled=not args.json):
+            with _ColdStartHint(args.lang, enabled=not (args.json or args.markdown)):
                 report = quota.collect(
                     sources=selected_sources,
                     use_cache=not args.no_cache,
@@ -1432,8 +1510,53 @@ def main(argv=None):
         if auto_used:
             report["sources_detected"] = [source.name for source in detected]
             report["sources_skipped"] = skipped
+        if args.route:
+            exclude_list = (
+                [item.strip() for item in args.exclude.split(",") if item.strip()]
+                if args.exclude is not None
+                else None
+            )
+            advice = quota.recommend_next_tool(report, exclude=exclude_list)
+            if args.json:
+                _print_json_safe(advice)
+            elif args.markdown:
+                quota._safe_print_text(
+                    quota.render_routing_advice_markdown(advice, lang=args.lang)
+                )
+            else:
+                quota.print_routing_advice(advice, lang=args.lang)
+            return 0
+        if args.batch_budget:
+            from . import quota_official
+            margin = 15.0 if args.safety_margin is None else args.safety_margin
+            official_windows = quota.extract_official_windows_for_budget(report)
+            try:
+                budget = quota_official.estimate_safe_batch_budget(
+                    {"windows": official_windows},
+                    safety_margin_pct=margin,
+                    now=report.get("generated_at"),
+                )
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            if args.json:
+                _print_json_safe(budget)
+            elif args.markdown:
+                quota._safe_print_text(
+                    quota_official.render_batch_budget_markdown(budget, lang=args.lang)
+                )
+            else:
+                quota.print_batch_budget(budget, lang=args.lang)
+            return 0
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
+        elif args.markdown:
+            fleet = report.get("fleet_summary")
+            if not isinstance(fleet, dict):
+                fleet = quota.summarize_quota_fleet(report.get("entries", []))
+            quota._safe_print_text(
+                quota.render_quota_fleet_markdown(fleet, lang=args.lang)
+            )
         else:
             quota.print_report(report, lang=args.lang)
         return 0

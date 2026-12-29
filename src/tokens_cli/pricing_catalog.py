@@ -13,12 +13,14 @@ Hard guarantees:
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import errno
 import gzip
 import io
 import json
 import os
 import re
 import socket
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -41,6 +43,7 @@ ENV_OFFLINE = "TOKENS_OFFLINE"
 
 FETCH_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_OVERRIDE_DIFF_BYTES = 1 * 1024 * 1024
 MAX_RATE = Decimal("1000000000")
 _PER_MILLION = Decimal("1000000")
 _QUANT_6 = Decimal("0.000001")
@@ -122,6 +125,31 @@ _PRICING_TEXT = {
         "ov_err_rate": "invalid {field} rate: must be a finite number in [0, 100000] with at most 6 decimal places",
         "ov_err_need_rates": "specify --free or both --input and --output",
         "ov_err_free_conflict": "--free cannot be combined with non-zero rate flags",
+        "ov_err_json_markdown": "--json and --markdown cannot be used together",
+        "ov_err_diff_missing": "override diff file not found",
+        "ov_err_diff_symlink": "override diff path must not be a symbolic link",
+        "ov_err_diff_not_regular": "override diff path must be a regular file",
+        "ov_err_diff_too_large": "override diff file exceeds the 1 MiB limit",
+        "ov_err_diff_permission": "permission denied reading override diff file",
+        "ov_err_diff_read": "failed to read override diff file",
+        "ov_err_diff_utf8": "override diff file is not valid UTF-8",
+        "ov_err_diff_json": "override diff file is not valid JSON",
+        "ov_err_diff_object": "override diff JSON top-level value must be an object",
+        "ov_diff_title_changed": "Pricing Overrides Diff [CHANGED]",
+        "ov_diff_title_unchanged": "Pricing Overrides Diff [NO CHANGES]",
+        "ov_diff_summary": (
+            "  Strategy: {strategy} | Base: {base} -> Merged: {merged} | "
+            "Added: {added} | Updated: {updated} | Unchanged: {unchanged} | "
+            "Conflicts: {conflicts} | Rejected: {rej_base}/{rej_inc}"
+        ),
+        "ov_diff_none": "  No changes to apply.",
+        "ov_diff_added": "  Added:",
+        "ov_diff_updated": "  Updated:",
+        "ov_diff_conflicts": "  Skipped conflicts:",
+        "ov_diff_rejected": "  Rejected:",
+        "ov_diff_more": "  ... +{count} more",
+        "ov_diff_src_base": "base",
+        "ov_diff_src_incoming": "incoming",
         "ov_header_type": "mode",
         "ov_mode_free": "free",
         "ov_mode_custom": "custom",
@@ -168,6 +196,31 @@ _PRICING_TEXT = {
         "ov_err_rate": "{field} 单价无效：必须是 [0, 100000] 内的有限数字，最多 6 位小数",
         "ov_err_need_rates": "请指定 --free，或同时指定 --input 和 --output",
         "ov_err_free_conflict": "--free 不能与非零单价参数同时使用",
+        "ov_err_json_markdown": "--json 和 --markdown 不能同时使用",
+        "ov_err_diff_missing": "找不到指定的定价覆盖对比文件",
+        "ov_err_diff_symlink": "定价覆盖对比文件不能是符号链接",
+        "ov_err_diff_not_regular": "定价覆盖对比路径必须是普通文件",
+        "ov_err_diff_too_large": "定价覆盖对比文件超过 1 MiB 大小上限",
+        "ov_err_diff_permission": "无权读取定价覆盖对比文件",
+        "ov_err_diff_read": "读取定价覆盖对比文件失败",
+        "ov_err_diff_utf8": "定价覆盖对比文件不是有效的 UTF-8 文本",
+        "ov_err_diff_json": "定价覆盖对比文件不是有效的 JSON",
+        "ov_err_diff_object": "定价覆盖对比 JSON 顶层必须是对象",
+        "ov_diff_title_changed": "定价覆盖合并预览 [有变更]",
+        "ov_diff_title_unchanged": "定价覆盖合并预览 [无变更]",
+        "ov_diff_summary": (
+            "  策略：{strategy} | 基线：{base} -> 合并后：{merged} | "
+            "新增：{added} | 更新：{updated} | 未变：{unchanged} | "
+            "冲突跳过：{conflicts} | 拒绝：{rej_base}/{rej_inc}"
+        ),
+        "ov_diff_none": "  无变更，合并结果与基线一致。",
+        "ov_diff_added": "  新增：",
+        "ov_diff_updated": "  更新：",
+        "ov_diff_conflicts": "  冲突跳过：",
+        "ov_diff_rejected": "  已拒绝：",
+        "ov_diff_more": "  ... 另有 {count} 项",
+        "ov_diff_src_base": "基线",
+        "ov_diff_src_incoming": "待合并",
         "ov_header_type": "模式",
         "ov_mode_free": "免费",
         "ov_mode_custom": "自定义",
@@ -226,6 +279,10 @@ _PRICING_HELP = {
         "ov_list_help": "list saved custom model pricing overrides",
         "ov_remove_help": "remove one custom model pricing override",
         "ov_clear_help": "remove all custom model pricing overrides",
+        "ov_diff_help": "preview diff/merge of an incoming overrides JSON file (read-only)",
+        "ov_diff_file_help": "path to incoming overrides JSON file (max 1 MiB, regular file)",
+        "ov_diff_strategy_help": "conflict resolution strategy (default: keep-existing)",
+        "ov_diff_markdown_help": "print a GitHub-flavored Markdown diff card",
         "ov_model_help": "exact model identifier (max 160 chars)",
         "ov_input_help": "input rate in USD per 1M tokens (0..100000)",
         "ov_output_help": "output rate in USD per 1M tokens (0..100000)",
@@ -238,6 +295,7 @@ _PRICING_HELP = {
             "  tokens pricing override set gemini-4-helium --input 2.5 --output 10\n"
             "  tokens pricing override set deepseek-v4.1-flash-free --free\n"
             "  tokens pricing override list --json\n"
+            "  tokens pricing override diff incoming.json --strategy prefer-incoming\n"
             "  tokens pricing override remove gemini-4-helium\n"
             "  tokens pricing override clear"
         ),
@@ -258,6 +316,12 @@ _PRICING_HELP = {
         "ex_ov_clear": (
             "Examples:\n"
             "  tokens pricing override clear"
+        ),
+        "ex_ov_diff": (
+            "Examples:\n"
+            "  tokens pricing override diff incoming.json\n"
+            "  tokens pricing override diff incoming.json --strategy prefer-incoming --markdown\n"
+            "  tokens pricing override diff incoming.json --json"
         ),
     },
     "zh": {
@@ -309,6 +373,10 @@ _PRICING_HELP = {
         "ov_list_help": "列出已保存的自定义模型定价覆盖",
         "ov_remove_help": "移除单个自定义模型定价覆盖",
         "ov_clear_help": "清空全部自定义模型定价覆盖",
+        "ov_diff_help": "只读预览导入定价覆盖 JSON 文件的差异与合并结果",
+        "ov_diff_file_help": "待对比的定价覆盖 JSON 文件路径（普通文件，不超过 1 MiB）",
+        "ov_diff_strategy_help": "冲突处理策略（默认：keep-existing）",
+        "ov_diff_markdown_help": "输出 GitHub 风格 Markdown 差异卡片",
         "ov_model_help": "精确模型标识（最多 160 字符）",
         "ov_input_help": "输入单价（美元 / 百万 token，0..100000）",
         "ov_output_help": "输出单价（美元 / 百万 token，0..100000）",
@@ -321,6 +389,7 @@ _PRICING_HELP = {
             "  tokens pricing override set gemini-4-helium --input 2.5 --output 10\n"
             "  tokens pricing override set deepseek-v4.1-flash-free --free\n"
             "  tokens pricing override list --json\n"
+            "  tokens pricing override diff incoming.json --strategy prefer-incoming\n"
             "  tokens pricing override remove gemini-4-helium\n"
             "  tokens pricing override clear"
         ),
@@ -341,6 +410,12 @@ _PRICING_HELP = {
         "ex_ov_clear": (
             "示例：\n"
             "  tokens pricing override clear"
+        ),
+        "ex_ov_diff": (
+            "示例：\n"
+            "  tokens pricing override diff incoming.json\n"
+            "  tokens pricing override diff incoming.json --strategy prefer-incoming --markdown\n"
+            "  tokens pricing override diff incoming.json --json"
         ),
     },
 }
@@ -1386,6 +1461,27 @@ def build_parser(lang="en"):
                             help=text("lang"))
     p_ov_clear.add_argument("-h", "--help", action="help", help=text("help"))
 
+    p_ov_diff = ov_subparsers.add_parser(
+        "diff",
+        help=text("ov_diff_help"),
+        description=text("ov_diff_help"),
+        epilog=text("ex_ov_diff"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_ov_diff.add_argument("file", help=text("ov_diff_file_help"))
+    p_ov_diff.add_argument(
+        "--strategy",
+        choices=("keep-existing", "prefer-incoming"),
+        default="keep-existing",
+        help=text("ov_diff_strategy_help"),
+    )
+    p_ov_diff.add_argument("--markdown", action="store_true", help=text("ov_diff_markdown_help"))
+    p_ov_diff.add_argument("--json", action="store_true", help=text("json"))
+    p_ov_diff.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                           help=text("lang"))
+    p_ov_diff.add_argument("-h", "--help", action="help", help=text("help"))
+
     return parser
 
 
@@ -1554,15 +1650,222 @@ def run_cli(argv, *, stream=None, err_stream=None):
         return 1
 
     if action == "override":
-        return _run_override_cli(args, parser, resolved_lang, out)
+        return _run_override_cli(args, parser, resolved_lang, out, err_stream=err)
 
     parser.error(f"unknown action: {action}")
 
 
-def _run_override_cli(args, parser, resolved_lang, out):
-    """Dispatch ``tokens pricing override <set|list|remove|clear>``."""
+def _write_safe(stream, text):
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        stream.write(safe)
+
+
+def _write_json_safe(stream, payload):
+    raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    try:
+        stream.write(raw)
+    except UnicodeEncodeError:
+        stream.write(json.dumps(payload, ensure_ascii=True, indent=2, allow_nan=False) + "\n")
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _read_override_diff_json(path):
+    """Safely read a regular UTF-8 JSON object file (<= 1 MiB, no symlinks)."""
+    try:
+        if os.path.islink(path):
+            return None, "ov_err_diff_symlink"
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return None, "ov_err_diff_missing"
+    except PermissionError:
+        return None, "ov_err_diff_permission"
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, "ov_err_diff_missing"
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return None, "ov_err_diff_permission"
+        if exc.errno == errno.ELOOP:
+            return None, "ov_err_diff_symlink"
+        return None, "ov_err_diff_read"
+
+    if stat.S_ISLNK(lst.st_mode):
+        return None, "ov_err_diff_symlink"
+    if not stat.S_ISREG(lst.st_mode):
+        return None, "ov_err_diff_not_regular"
+    if lst.st_size > MAX_OVERRIDE_DIFF_BYTES:
+        return None, "ov_err_diff_too_large"
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "ov_err_diff_not_regular"
+        if fst.st_size > MAX_OVERRIDE_DIFF_BYTES:
+            return None, "ov_err_diff_too_large"
+        chunks = []
+        total = 0
+        limit = MAX_OVERRIDE_DIFF_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_OVERRIDE_DIFF_BYTES:
+            return None, "ov_err_diff_too_large"
+        raw = b"".join(chunks)
+    except FileNotFoundError:
+        return None, "ov_err_diff_missing"
+    except IsADirectoryError:
+        return None, "ov_err_diff_not_regular"
+    except PermissionError:
+        return None, "ov_err_diff_permission"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "ov_err_diff_symlink"
+        if exc.errno == errno.EISDIR:
+            return None, "ov_err_diff_not_regular"
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, "ov_err_diff_missing"
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return None, "ov_err_diff_permission"
+        return None, "ov_err_diff_read"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        text_data = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None, "ov_err_diff_utf8"
+
+    try:
+        parsed = json.loads(text_data, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None, "ov_err_diff_json"
+
+    if not isinstance(parsed, dict):
+        return None, "ov_err_diff_object"
+    return parsed, None
+
+
+def _render_override_diff_plain(diff_report, resolved_lang, *, max_rows=20):
     from . import pricing_overrides
 
+    summary = diff_report.get("summary") or {}
+    has_changes = bool(diff_report.get("changed"))
+    title = _text(
+        resolved_lang,
+        "ov_diff_title_changed" if has_changes else "ov_diff_title_unchanged",
+    )
+    lines = [
+        title,
+        _text(
+            resolved_lang,
+            "ov_diff_summary",
+            strategy=diff_report.get("strategy", "-"),
+            base=summary.get("base_models", 0),
+            merged=summary.get("merged_models", 0),
+            added=summary.get("added", 0),
+            updated=summary.get("updated", 0),
+            unchanged=summary.get("unchanged", 0),
+            conflicts=summary.get("skipped_conflicts", 0),
+            rej_base=summary.get("rejected_base", 0),
+            rej_inc=summary.get("rejected_incoming", 0),
+        ),
+    ]
+    added = diff_report.get("added") or []
+    updated = diff_report.get("updated") or []
+    conflicts = diff_report.get("skipped_conflicts") or []
+    rejected = diff_report.get("rejected") or {}
+    rej_rows = [
+        (_text(resolved_lang, "ov_diff_src_base"), item)
+        for item in (rejected.get("base") or [])
+    ] + [
+        (_text(resolved_lang, "ov_diff_src_incoming"), item)
+        for item in (rejected.get("incoming") or [])
+    ]
+    if not added and not updated and not conflicts and not rej_rows:
+        lines.append(_text(resolved_lang, "ov_diff_none"))
+        return "\n".join(lines) + "\n"
+
+    def _entry_summary(entry):
+        if not isinstance(entry, dict):
+            return "-"
+        if entry.get("free") is True:
+            return "free ($0)" if resolved_lang == "en" else "免费 ($0)"
+        parts = []
+        for short, field in (("in", "input"), ("out", "output"), ("cr", "cache_read"), ("cw", "cache_write")):
+            val = entry.get(field)
+            if val is None and field in ("cache_read", "cache_write"):
+                continue
+            raw_rate = pricing_overrides.format_rate_str(val)
+            parts.append(f"{short}=${raw_rate}" if raw_rate else f"{short}=-")
+        return ", ".join(parts) if parts else "-"
+
+    def _clean_plain_token(value):
+        raw = "" if value is None else str(value)
+        cleaned = pricing_overrides._rt_strip_and_redact(raw, resolved_lang, redact_paths=True)
+        return cleaned[:160] or "-"
+
+    if added:
+        lines.append(_text(resolved_lang, "ov_diff_added"))
+        for item in added[:max_rows]:
+            lines.append(f"    + {_clean_plain_token(item.get('model'))}: {_entry_summary(item.get('after'))}")
+        if len(added) > max_rows:
+            lines.append(_text(resolved_lang, "ov_diff_more", count=len(added) - max_rows))
+    if updated:
+        lines.append(_text(resolved_lang, "ov_diff_updated"))
+        for item in updated[:max_rows]:
+            lines.append(
+                f"    ~ {_clean_plain_token(item.get('model'))}: "
+                f"{_entry_summary(item.get('before'))} -> {_entry_summary(item.get('after'))}"
+            )
+        if len(updated) > max_rows:
+            lines.append(_text(resolved_lang, "ov_diff_more", count=len(updated) - max_rows))
+    if conflicts:
+        lines.append(_text(resolved_lang, "ov_diff_conflicts"))
+        for item in conflicts[:max_rows]:
+            lines.append(
+                f"    ! {_clean_plain_token(item.get('model'))}: "
+                f"{_entry_summary(item.get('existing'))} vs {_entry_summary(item.get('incoming'))}"
+            )
+        if len(conflicts) > max_rows:
+            lines.append(_text(resolved_lang, "ov_diff_more", count=len(conflicts) - max_rows))
+    if rej_rows:
+        lines.append(_text(resolved_lang, "ov_diff_rejected"))
+        for src_label, item in rej_rows[:max_rows]:
+            model = _clean_plain_token(item.get("model") if isinstance(item, dict) else None)
+            reason = _clean_plain_token(item.get("reason") if isinstance(item, dict) else "invalid_entry")
+            lines.append(f"    x [{src_label}] {model}: {reason}")
+        if len(rej_rows) > max_rows:
+            lines.append(_text(resolved_lang, "ov_diff_more", count=len(rej_rows) - max_rows))
+
+    return "\n".join(lines) + "\n"
+
+
+def _run_override_cli(args, parser, resolved_lang, out, *, err_stream=None):
+    """Dispatch ``tokens pricing override <set|list|remove|clear|diff>``."""
+    from . import pricing_overrides
+
+    err = sys.stderr if err_stream is None else err_stream
     ov_action = args.override_action
     if ov_action == "set":
         try:
@@ -1745,6 +2048,44 @@ def _run_override_cli(args, parser, resolved_lang, out):
             }, ensure_ascii=False, indent=2) + "\n")
             return 0
         out.write(msg + "\n")
+        return 0
+
+    if ov_action == "diff":
+        if args.json and args.markdown:
+            parser.error(_text(resolved_lang, "ov_err_json_markdown"))
+        incoming_payload, read_err_key = _read_override_diff_json(args.file)
+        if read_err_key is not None:
+            err_msg = _text(resolved_lang, read_err_key)
+            prefix = "参数错误：" if resolved_lang == "zh" else "error: "
+            _write_safe(err, f"{prefix}{err_msg}\n")
+            return 1
+        strategy_map = {
+            "keep-existing": "keep_existing",
+            "prefer-incoming": "prefer_incoming",
+        }
+        strategy = strategy_map[args.strategy]
+        base_store, base_warning = pricing_overrides.load_overrides_with_warning()
+        diff_report = pricing_overrides.diff_and_merge_overrides(
+            base_store,
+            incoming_payload,
+            strategy=strategy,
+        )
+        if args.json:
+            payload = dict(diff_report)
+            if base_warning is not None:
+                payload["base_warning"] = base_warning
+            _write_json_safe(out, payload)
+            return 0
+        if args.markdown:
+            md_card = pricing_overrides.render_override_diff_markdown(
+                diff_report,
+                lang=resolved_lang,
+            )
+            _write_safe(out, md_card)
+            return 0
+        if base_warning is not None:
+            _write_safe(out, _text(resolved_lang, "ov_list_corrupt", warning=base_warning) + "\n")
+        _write_safe(out, _render_override_diff_plain(diff_report, resolved_lang))
         return 0
 
     parser.error(f"unknown override action: {ov_action}")
