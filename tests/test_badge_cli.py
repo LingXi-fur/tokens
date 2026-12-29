@@ -750,6 +750,69 @@ class BadgeCliTests(unittest.TestCase):
                 expect_auto=True,
             )
 
+    def test_demo_source_all_nine_sources_and_static_default_preserved(self):
+        from tokens_cli import sources as source_registry
+
+        anchor = date(2026, 12, 23)
+        contract = json.loads(JSON_CONTRACT_PATH.read_text(encoding="utf-8"))
+
+        with mock.patch.object(readers, "read_all", side_effect=AssertionError("demo must not scan logs")):
+            # --demo --source auto keeps the exact static default values.
+            rc_auto, out_auto, err_auto = self._run(
+                ["badge", "--demo", "--source", "auto", "--metric", "tokens", "--period", "month", "--json"],
+                today=anchor,
+            )
+            self.assertEqual(0, rc_auto, err_auto)
+            self.assertEqual(124_800_000, json.loads(out_auto)["raw"])
+
+            by_source_cost = {}
+            for src in source_registry.NAMES:
+                for metric in badge_cli.VALID_METRICS:
+                    with self.subTest(source=src, metric=metric):
+                        rc1, out1, err1 = self._run(
+                            [
+                                "badge", "--demo", "--source", src,
+                                "--metric", metric, "--period", "month",
+                                "--timezone", "UTC", "--json",
+                            ],
+                            today=anchor,
+                        )
+                        rc2, out2, err2 = self._run(
+                            [
+                                "badge", "--demo", "--source", src,
+                                "--metric", metric, "--period", "month",
+                                "--timezone", "UTC", "--json",
+                            ],
+                            today=anchor,
+                        )
+                        self.assertEqual((0, 0), (rc1, rc2), err1 + err2)
+                        self.assertEqual(out1, out2)
+                        meta = json.loads(out1)
+                        self.assertEqual(set(contract.keys()), set(meta.keys()))
+                        self.assertTrue(meta["demo"])
+                        self.assertEqual(0, meta["unpriced_tokens"])
+                        self.assertIsNotNone(meta["raw"])
+                        self.assertGreater(meta["raw"], 0)
+                        if metric == "cost":
+                            self.assertTrue(meta["value"].startswith("$"))
+                            by_source_cost[src] = meta["raw"]
+
+            # Source filtering genuinely differentiates sources rather than returning static demo values.
+            self.assertNotEqual(by_source_cost["ccr"], by_source_cost["claude"])
+            self.assertNotEqual(by_source_cost["ccr"], float(badge_cli.DEMO_VALUES["cost"]["month"]))
+
+            # SVG renders cleanly for ccr under Asia/Shanghai as well.
+            rc_svg, svg_out, err_svg = self._run(
+                [
+                    "badge", "--demo", "--source", "ccr",
+                    "--metric", "cost", "--style", "glass", "--theme", "auto",
+                    "--timezone", "Asia/Shanghai",
+                ],
+                today=anchor,
+            )
+            self.assertEqual(0, rc_svg, err_svg)
+            _assert_safe_svg(self, svg_out, expected_rx=10, expect_auto=True)
+
 
 if __name__ == "__main__":
     unittest.main()

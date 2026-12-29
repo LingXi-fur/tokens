@@ -6567,13 +6567,29 @@ def run_cli(
         source_filter = opts["sources"] if opts["sources"] and "auto" not in opts["sources"] else None
         if source_filter:
             from . import demo as demo_mod
-            ext_sources = [name for name in source_filter if name in demo_mod.EXTENDED_DEMO_SOURCES]
-            if ext_sources:
-                records = records + demo_mod.generate_records(
+            base_sources = {rec["source"] for rec in records}
+            missing_sources = list(dict.fromkeys(
+                name for name in source_filter
+                if name in demo_mod.ALL_DEMO_SOURCES and name not in base_sources
+            ))
+            if missing_sources:
+                extra_records = demo_mod.generate_records(
                     now=anchor,
                     days=7,
-                    sources=ext_sources,
+                    sources=missing_sources,
                 )
+                for rec in extra_records:
+                    row = dict(rec)
+                    raw_ts = row.get("ts")
+                    if isinstance(raw_ts, str) and raw_ts:
+                        try:
+                            iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                            dt = datetime.fromisoformat(iso).replace(tzinfo=tz_obj)
+                            row["ts"] = dt.isoformat()
+                            row["date"] = dt.date().isoformat()
+                        except ValueError:
+                            pass
+                    records.append(row)
     else:
         selected_sources, _detected, _skipped, _auto = source_registry.resolve(
             opts["sources"] or config.DEFAULT_SOURCES

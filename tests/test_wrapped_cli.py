@@ -542,6 +542,61 @@ class WrappedFormatsAndCliTests(unittest.TestCase):
         self.assertEqual(1, data["schema"])
         self.assertEqual("week", data["period"])
 
+    def test_demo_all_nine_sources_parity_and_default_baseline(self) -> None:
+        from tokens_cli import sources as source_registry
+
+        anchor = date(2026, 12, 23)
+        self.assertEqual(set(source_registry.NAMES), set(wrapped_cli._SOURCE_LABELS.keys()))
+
+        # Default demo (no --source) preserves the original 4-source catalog + unpriced slice.
+        default_recs = wrapped_cli.build_demo_records(period="year", today=anchor, tz="UTC")
+        self.assertEqual({"claude", "codex", "gemini", "opencode"}, {r["source"] for r in default_recs})
+
+        # Unknown source returns empty cleanly without falling back.
+        self.assertEqual([], wrapped_cli.build_demo_records(period="year", today=anchor, tz="UTC", sources=["bogus"]))
+
+        with mock.patch.object(readers, "read_all", side_effect=AssertionError("must not read logs")):
+            for src in source_registry.NAMES:
+                with self.subTest(source=src):
+                    rc1, out1, err1 = _run_cli(
+                        ["wrapped", "--demo", "--source", src, "--format", "json", "--period", "month", "--timezone", "UTC"],
+                        today=anchor,
+                    )
+                    rc2, out2, err2 = _run_cli(
+                        ["wrapped", "--demo", "--source", src, "--format", "json", "--period", "month", "--timezone", "UTC"],
+                        today=anchor,
+                    )
+                    self.assertEqual((0, 0), (rc1, rc2), err1 + err2)
+                    self.assertEqual(out1, out2)
+                    payload = json.loads(out1)
+                    self.assertTrue(payload["demo"])
+                    self.assertEqual([src], payload["sources_filter"])
+                    self.assertGreater(payload["requests"], 0)
+                    self.assertGreater(payload["total_tokens"], 0)
+                    self.assertGreater(payload["cost_usd"], 0)
+                    self.assertGreater(payload["cache_savings_usd"], 0)
+                    self.assertEqual([src], [row["source"] for row in payload["top_sources"]])
+                    self.assertEqual(wrapped_cli._SOURCE_LABELS[src], payload["top_sources"][0]["label"])
+                    if src in ("antigravity", "cline", "pi", "qwen", "ccr"):
+                        self.assertEqual(0, payload["unpriced_tokens"])
+
+            # SVG renders cleanly for ccr alone and for all 9 sources combined.
+            rc_ccr_svg, ccr_svg, err_ccr_svg = _run_cli(
+                ["wrapped", "--demo", "--source", "ccr", "--format", "svg", "--timezone", "UTC"],
+                today=anchor,
+            )
+            self.assertEqual(0, rc_ccr_svg, err_ccr_svg)
+            ET.fromstring(ccr_svg)
+            self.assertIn("Claude Code Router", ccr_svg)
+
+            all_argv = ["wrapped", "--demo", "--format", "svg", "--timezone", "UTC"]
+            for src in source_registry.NAMES:
+                all_argv.extend(["--source", src])
+            rc_all_svg, all_svg, err_all_svg = _run_cli(all_argv, today=anchor)
+            self.assertEqual(0, rc_all_svg, err_all_svg)
+            ET.fromstring(all_svg)
+            self.assertIn("Other", all_svg)
+
 
 if __name__ == "__main__":
     unittest.main()

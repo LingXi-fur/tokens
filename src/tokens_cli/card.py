@@ -1147,10 +1147,17 @@ def run(args, sources, lang):
     today = datetime.now(config.TZ).date()
 
     if use_demo:
-        demo_sources = [
+        demo_sources = list(dict.fromkeys(
             name for name in (getattr(args, "source", None) or []) if name != "auto"
-        ] or list(demo.DEMO_SOURCES)
-        bundle = demo.build_demo(today=today, sources=demo_sources)
+        )) or list(demo.DEMO_SOURCES)
+        include_extended = any(
+            name in demo.EXTENDED_DEMO_SOURCES for name in demo_sources
+        )
+        bundle = demo.build_demo(
+            today=today,
+            sources=demo_sources,
+            include_extended_sources=include_extended,
+        )
         records = bundle["records"]
         since = args.since or bundle["since"]
         until = args.until or bundle["until"]

@@ -727,6 +727,30 @@ def _aggregate_metrics(
     }
 
 
+def _demo_source_records(
+    anchor: date,
+    tz_obj: tzinfo,
+    sources: Sequence[str],
+) -> List[Dict[str, Any]]:
+    from . import demo
+
+    generated = demo.generate_records(now=anchor, days=demo.DEMO_DAYS, sources=sources)
+    normalized: List[Dict[str, Any]] = []
+    for rec in generated:
+        row = dict(rec)
+        raw_ts = row.get("ts")
+        if isinstance(raw_ts, str) and raw_ts:
+            try:
+                iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                dt = datetime.fromisoformat(iso).replace(tzinfo=tz_obj)
+                row["ts"] = dt.isoformat()
+                row["date"] = dt.date().isoformat()
+            except ValueError:
+                pass
+        normalized.append(row)
+    return normalized
+
+
 def build_badge(
     records: Sequence[Dict[str, Any]],
     *,
@@ -753,8 +777,9 @@ def build_badge(
 
     norm_lang = "zh" if lang == "zh" else "en"
     resolved_label = label if label is not None else DEFAULT_LABELS[norm_lang][metric]
+    explicit_sources = list(dict.fromkeys(s for s in (sources or ()) if s != "auto"))
 
-    if demo:
+    if demo and not explicit_sources:
         sample = DEMO_VALUES[metric][period]
         unpriced_tokens = 0
         if metric == "tokens":
@@ -772,10 +797,15 @@ def build_badge(
     else:
         tz_obj, _tz_label = _resolve_tz(tz_name)
         anchor = today or datetime.now(tz_obj).date()
+        agg_records = (
+            records
+            if (not demo or records)
+            else _demo_source_records(anchor, tz_obj, explicit_sources)
+        )
         agg = _aggregate_metrics(
-            records,
+            agg_records,
             period=period,
-            sources=sources,
+            sources=explicit_sources if demo else sources,
             today=anchor,
             tz_obj=tz_obj,
         )
@@ -1022,7 +1052,10 @@ def run_cli(
 
     if opts["demo"]:
         records: List[Dict[str, Any]] = []
-        selected_sources: Optional[List[str]] = None
+        explicit_demo_sources = list(dict.fromkeys(
+            s for s in opts["sources"] if s != "auto"
+        ))
+        selected_sources: Optional[List[str]] = explicit_demo_sources or None
     else:
         resolved_sources, _detected, _skipped, _auto = source_registry.resolve(
             opts["sources"] or config.DEFAULT_SOURCES

@@ -1153,16 +1153,22 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         ccr_models = {entry["model"] for entry in payload["cost"]["models"] if entry["source"] == "ccr"}
         self.assertEqual({"glm-5.4", "deepseek-v4-flash"}, ccr_models)
 
-        # 2. tokens compare --demo --source ccr --json
-        cmp_out, cmp_err = io.StringIO(), io.StringIO()
-        with redirect_stdout(cmp_out), redirect_stderr(cmp_err):
-            rc = compare_cli.run_cli(["compare", "--demo", "--source", "ccr", "--timezone", "UTC", "--json"])
-        self.assertEqual(0, rc, cmp_err.getvalue())
-        cmp_data = json.loads(cmp_out.getvalue())
-        self.assertEqual(["ccr"], cmp_data["sources_filter"])
-        self.assertGreater(cmp_data["workload"]["requests"], 0)
-        self.assertEqual(0, cmp_data["workload"]["actual_unpriced_tokens"])
-        self.assertTrue(set(cmp_data["workload"]["actual_models"]).issubset({"glm-5.4", "deepseek-v4-flash"}))
+        # 2. tokens compare --demo --source <src> --json (incl. ccr and antigravity)
+        for src_name, allowed_models in (
+            ("ccr", {"glm-5.4", "deepseek-v4-flash"}),
+            ("antigravity", {"gemini-4-hydrogen", "gemini-4-neon"}),
+        ):
+            cmp_out, cmp_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(cmp_out), redirect_stderr(cmp_err):
+                rc = compare_cli.run_cli([
+                    "compare", "--demo", "--source", src_name, "--timezone", "UTC", "--json",
+                ])
+            self.assertEqual(0, rc, cmp_err.getvalue())
+            cmp_data = json.loads(cmp_out.getvalue())
+            self.assertEqual([src_name], cmp_data["sources_filter"])
+            self.assertGreater(cmp_data["workload"]["requests"], 0)
+            self.assertEqual(0, cmp_data["workload"]["actual_unpriced_tokens"])
+            self.assertTrue(set(cmp_data["workload"]["actual_models"]).issubset(allowed_models))
 
         # 3. tokens watch --demo --once --summary --json --source ccr (+ --json top_source & invalid error)
         w_sum_out, w_sum_err = io.StringIO(), io.StringIO()

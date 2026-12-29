@@ -935,6 +935,62 @@ class HeatmapMetricsTests(unittest.TestCase):
             mystery_idx = texts.index("mystery-unpriced-99")
             self.assertEqual(texts[mystery_idx + 1], unpriced_label)
 
+    def test_demo_all_nine_sources_no_silent_fallback_and_default_baseline(self) -> None:
+        from tokens_cli import sources as source_registry
+
+        anchor = date(2026, 12, 23)
+        self.assertEqual(set(source_registry.NAMES), set(heatmap_cli._SOURCE_LABELS_FALLBACK.keys()))
+
+        # Default demo (None or ["auto"]) keeps exact original 3-source catalog.
+        default_recs = heatmap_cli.build_demo_records(weeks=8, today=anchor, tz_name="UTC")
+        auto_recs = heatmap_cli.build_demo_records(weeks=8, today=anchor, tz_name="UTC", sources=["auto"])
+        self.assertEqual(default_recs, auto_recs)
+        self.assertEqual({"claude", "codex", "gemini"}, {r["source"] for r in default_recs})
+
+        # Unknown source must NEVER silently fall back to claude/codex/gemini.
+        self.assertEqual([], heatmap_cli.build_demo_records(weeks=8, today=anchor, tz_name="UTC", sources=["bogus"]))
+
+        with mock.patch.object(readers, "read_all", side_effect=AssertionError("must not read logs")):
+            for src in source_registry.NAMES:
+                with self.subTest(source=src):
+                    rc1, out1, err1 = _run_cli(
+                        ["heatmap", "--demo", "--source", src, "--weeks", "8", "--json", "--timezone", "UTC"],
+                        today=anchor,
+                    )
+                    rc2, out2, err2 = _run_cli(
+                        ["heatmap", "--demo", "--source", src, "--weeks", "8", "--json", "--timezone", "UTC"],
+                        today=anchor,
+                    )
+                    self.assertEqual((0, 0), (rc1, rc2), err1 + err2)
+                    self.assertEqual(out1, out2)
+                    data = json.loads(out1)
+                    self.assertTrue(data["demo"])
+                    self.assertGreater(data["totals"]["requests"], 0)
+                    self.assertGreater(data["totals"]["tokens"], 0)
+                    self.assertTrue(data["totals"]["cost_priced"])
+                    self.assertGreater(data["totals"]["cost_usd"], 0)
+                    self.assertEqual(0, data["totals"]["unpriced_tokens"])
+                    self.assertEqual([src], [t["source"] for t in data["top_tools"]])
+                    self.assertEqual(source_registry.BY_NAME[src].label, data["top_tools"][0]["label"])
+
+            # Verify ccr billing contract (fresh input + cache_read, no cache_write/thoughts) and SVG rendering.
+            ccr_recs = heatmap_cli.build_demo_records(weeks=4, today=anchor, tz_name="UTC", sources=["ccr"])
+            self.assertTrue(ccr_recs)
+            self.assertEqual({"ccr"}, {r["source"] for r in ccr_recs})
+            for rec in ccr_recs:
+                self.assertEqual(rec["total"], rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"])
+                self.assertEqual(rec["total"], sum(rec["billing"]["parts"]))
+                self.assertEqual(0, rec["billing"]["parts"][4])
+
+            for metric in ("tokens", "cost", "calls"):
+                rc_s, svg_s, err_s = _run_cli(
+                    ["heatmap", "--demo", "--source", "ccr", "--metric", metric, "--weeks", "8", "--timezone", "UTC"],
+                    today=anchor,
+                )
+                self.assertEqual(0, rc_s, err_s)
+                _assert_safe_svg(self, svg_s)
+                self.assertIn("Claude Code Router", svg_s)
+
 
 if __name__ == "__main__":
     unittest.main()

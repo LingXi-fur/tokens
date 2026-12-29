@@ -342,6 +342,9 @@ _SOURCE_LABELS_FALLBACK = {
     "opencode": "OpenCode",
     "antigravity": "Antigravity",
     "cline": "Cline",
+    "pi": "Pi",
+    "qwen": "Qwen Code",
+    "ccr": "Claude Code Router",
 }
 
 
@@ -625,17 +628,32 @@ def build_demo_records(
     grid_start = week_start - timedelta(weeks=weeks - 1)
 
     components = _demo_billing_components()
-    catalog_specs = [
+    default_specs = [
         ("claude", "claude-sonnet-4.6", 0.44),
         ("codex", "gpt-5.3-codex", 0.28),
         ("gemini", "gemini-2.5-pro", 0.16),
         ("claude", "claude-opus-4.8", 0.12),
     ]
+    extended_specs = [
+        ("opencode", "deepseek-v4.1-flash", 0.18),
+        ("antigravity", "gemini-4-neon", 0.18),
+        ("cline", "claude-sonnet-4.6", 0.18),
+        ("pi", "claude-sonnet-5", 0.16),
+        ("qwen", "glm-5.4", 0.16),
+        ("ccr", "glm-5.4", 0.16),
+        ("ccr", "deepseek-v4-flash", 0.12),
+    ]
     allowed = [s for s in (sources or ()) if s != "auto"]
     if allowed:
-        filtered = [spec for spec in catalog_specs if spec[0] in allowed]
-        if filtered:
-            catalog_specs = filtered
+        allowed_set = set(allowed)
+        catalog_specs = [
+            spec for spec in (*default_specs, *extended_specs)
+            if spec[0] in allowed_set
+        ]
+        if not catalog_specs:
+            return []
+    else:
+        catalog_specs = default_specs
 
     rng = random.Random(20261223)
     records: List[Dict[str, Any]] = []

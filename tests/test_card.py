@@ -535,6 +535,58 @@ class CardTests(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             self.assertIn(expected, lines[0])
 
+    def test_cli_demo_all_nine_sources_and_default_baseline(self):
+        from tokens_cli import sources as source_registry
+
+        fixed_now = datetime(2026, 12, 22, 10, 0, tzinfo=timezone.utc)
+        self.assertEqual(set(source_registry.NAMES), set(card.SOURCE_LABELS.keys()))
+
+        with mock.patch("tokens_cli.card.datetime") as card_dt, \
+             mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read logs")):
+            card_dt.now.return_value = fixed_now
+
+            # Default --demo keeps the 5-source baseline (no extended sources).
+            base_buf = io.StringIO()
+            with redirect_stdout(base_buf):
+                rc_base = cli.main(["card", "--demo", "--output", "-", "--timezone", "UTC", "--lang", "en"])
+            self.assertEqual(rc_base, 0)
+            self.assertNotIn("Claude Code Router", base_buf.getvalue())
+
+            # Every one of the 9 registered sources renders a priced, deterministic SVG.
+            for src in source_registry.NAMES:
+                with self.subTest(source=src):
+                    out1, out2 = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out1):
+                        rc1 = cli.main([
+                            "card", "--demo", "--source", src,
+                            "--output", "-", "--timezone", "UTC", "--lang", "en",
+                        ])
+                    with redirect_stdout(out2):
+                        rc2 = cli.main([
+                            "card", "--demo", "--source", src,
+                            "--output", "-", "--timezone", "UTC", "--lang", "en",
+                        ])
+                    self.assertEqual((rc1, rc2), (0, 0))
+                    svg = out1.getvalue()
+                    self.assertEqual(svg, out2.getvalue())
+                    root = ET.fromstring(svg)
+                    self.assertEqual(root.attrib.get("width"), "1200")
+                    self.assertEqual(root.attrib.get("height"), "630")
+                    self.assertIn("Estimated spend", svg)
+                    self.assertIn(card.SOURCE_LABELS[src], svg)
+
+            # Combined all-9 sources (including duplicate --source ccr) collapses cleanly.
+            all_argv = ["card", "--demo", "--output", "-", "--timezone", "UTC", "--lang", "en"]
+            for src in source_registry.NAMES:
+                all_argv.extend(["--source", src])
+            all_argv.extend(["--source", "ccr"])
+            all_buf = io.StringIO()
+            with redirect_stdout(all_buf):
+                rc_all = cli.main(all_argv)
+            self.assertEqual(rc_all, 0)
+            ET.fromstring(all_buf.getvalue())
+            self.assertIn(">Other<", all_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
