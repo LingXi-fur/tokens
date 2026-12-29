@@ -2982,7 +2982,7 @@ class ConfigSourcePathsTests(unittest.TestCase):
                 "APPDATA": os.path.join(tmp, "win_appdata_ignored_on_darwin"),
             }
             snap = dict(override_env)
-            over_report = config.inspect_source_paths(env=override_env, home=fake_home, platform="darwin")
+            over_report = config.inspect_source_paths(env=override_env, home=fake_home)
             self.assertEqual(snap, override_env)
             over_json = json.dumps(over_report, allow_nan=False)
             for secret in (tmp, "claude_secret_dir", "ccr_secret_dir", "cline_secret_dir", "custom.sqlite"):
@@ -3259,6 +3259,9 @@ class ConfigSourcePathsTests(unittest.TestCase):
                 "PYTHONPATH": str(SRC),
                 "USERPROFILE": tmp,
             }
+            for win_key in ("SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"):
+                if win_key in os.environ:
+                    env[win_key] = os.environ[win_key]
             proc = subprocess.run(
                 [sys.executable, "-c", code],
                 env=env,
