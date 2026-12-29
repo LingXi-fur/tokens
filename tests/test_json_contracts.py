@@ -1846,6 +1846,501 @@ class AlertsWebhookTests(unittest.TestCase):
             self.assertFalse(ok, f"should reject {bad_url!r}, got ok")
             self.assertNotIn(bad_url, reason)
 
+    def _assert_alerts_table_4cols(self, md):
+        self.assertTrue(md.endswith("\n"))
+        table_rows = [
+            line for line in md.splitlines()
+            if line.startswith("|") and line.endswith("|")
+        ]
+        self.assertGreaterEqual(len(table_rows), 3)
+        for row in table_rows:
+            self.assertEqual(5, _count_unescaped_pipes(row), f"broken 4-col Markdown row: {row!r}")
+        return table_rows
+
+    def test_render_alerts_markdown_simulate_and_history_bilingual(self):
+        from datetime import datetime, timedelta, timezone
+        from decimal import Decimal
+        from unittest import mock
+        from tokens_cli import alerts
+
+        now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+        rates = {
+            "claude-sonnet-4": [Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0"), Decimal("0")],
+        }
+
+        def _rec(source, session, ts, usd):
+            tokens = int(Decimal(str(usd)) * Decimal(1_000_000))
+            return {
+                "source": source,
+                "session": session,
+                "model": "claude-sonnet-4",
+                "ts": ts.isoformat(),
+                "input": tokens,
+                "output": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+                "thoughts": 0,
+                "total": tokens,
+                "billing": {"v": 1, "parts": [tokens, 0, 0, 0, 0], "uncertain": False},
+            }
+
+        with tempfile.TemporaryDirectory(prefix="tokens-alerts-md-") as tmp:
+            state_path = Path(tmp) / "alerts-v1.json"
+
+            # 1) All-clear simulate_alerts() -> CLEAR / 正常, no empty table
+            clear_diag = alerts.simulate_alerts([], now, state_path=state_path, rates=rates, ignore_enabled=True)
+            clear_en = alerts.render_alerts_markdown(clear_diag, lang="en")
+            clear_en.encode("cp1252")
+            self.assertIn("`CLEAR`", clear_en)
+            self.assertIn("Events: **0**", clear_en)
+            self.assertNotIn("| Severity |", clear_en)
+            self.assertNotIn("\u2013", clear_en)
+            self.assertNotIn("\u2192", clear_en)
+
+            clear_zh = alerts.render_alerts_markdown(clear_diag, lang="zh")
+            self.assertIn("`正常`", clear_zh)
+            self.assertIn("告警数：**0**", clear_zh)
+            self.assertNotIn("| 级别 |", clear_zh)
+
+            # 2) Triggered warning + critical + cooldown suppression via real simulate_alerts()
+            records = [
+                # baseline peak: $2.00
+                _rec("claude", "base-sess", now - timedelta(days=2), "2.00"),
+                # critical spike: $25.00 (>= 2 * 10.00 absolute threshold)
+                _rec("claude", "raw-crit-session-secret", now - timedelta(minutes=10), "25.00"),
+                # warning spike: $12.00 (> 10.00, < 20.00)
+                _rec("codex", "raw-warn-session-secret", now - timedelta(minutes=5), "12.00"),
+                # cooled-down session: $15.00
+                _rec("gemini", "raw-cool-session-secret", now - timedelta(minutes=2), "15.00"),
+            ]
+            cool_key = alerts._session_key("gemini", "raw-cool-session-secret")
+            alerts.save_state(
+                {"v": 1, "notified": {cool_key: now.timestamp() - 60}, "recent": []},
+                state_path,
+            )
+            with mock.patch.dict(os.environ, {"TOKENS_ALERTS": "1", "TOKENS_ALERT_SESSION_USD": "10"}):
+                sim = alerts.simulate_alerts(records, now, state_path=state_path, rates=rates)
+            sim_en = alerts.render_alerts_markdown(sim, lang="en")
+            sim_en.encode("cp1252")
+            self._assert_alerts_table_4cols(sim_en)
+            self.assertIn("`CRITICAL`", sim_en)
+            self.assertIn("Events: **2**", sim_en)
+            self.assertIn("critical: 1", sim_en)
+            self.assertIn("warn: 1", sim_en)
+            self.assertIn("cooldown suppressed: 1", sim_en)
+            self.assertIn("$25.00", sim_en)
+            self.assertIn("$12.00", sim_en)
+            for raw_sess in ("raw-crit-session-secret", "raw-warn-session-secret", "raw-cool-session-secret"):
+                self.assertNotIn(raw_sess, sim_en)
+
+            sim_zh = alerts.render_alerts_markdown(sim, lang="zh")
+            self._assert_alerts_table_4cols(sim_zh)
+            self.assertIn("`严重`", sim_zh)
+            self.assertIn("冷却抑制：1", sim_zh)
+            self.assertIn("| 级别 | 来源 | 估算花费 | 原因 |", sim_zh)
+            for raw_sess in ("raw-crit-session-secret", "raw-warn-session-secret", "raw-cool-session-secret"):
+                self.assertNotIn(raw_sess, sim_zh)
+
+            # 3) Real summarize_alert_history() integration (empty + populated)
+            empty_hist = alerts.summarize_alert_history(state_path, now=now, window_hours=24)
+            empty_hist_en = alerts.render_alerts_markdown(empty_hist, lang="en")
+            empty_hist_en.encode("cp1252")
+            self.assertIn("`CLEAR`", empty_hist_en)
+            self.assertIn("in window (24h): 0", empty_hist_en)
+
+            alerts.save_state(
+                {
+                    "v": 1,
+                    "notified": {},
+                    "recent": [
+                        {
+                            "source": "claude",
+                            "label": "Claude Code",
+                            "cost": 25.0,
+                            "baseline": 2.0,
+                            "reason": "absolute",
+                            "severity": "critical",
+                            "message": "spike",
+                            "at": now.isoformat(),
+                            "at_ts": now.timestamp() - 60,
+                        },
+                        {
+                            "source": "codex",
+                            "label": "Codex CLI",
+                            "cost": 7.5,
+                            "baseline": 1.0,
+                            "reason": "p99",
+                            "severity": "warning",
+                            "message": "spike",
+                            "at": (now - timedelta(hours=30)).isoformat(),
+                            "at_ts": now.timestamp() - 30 * 3600,
+                        },
+                    ],
+                },
+                state_path,
+            )
+            hist = alerts.summarize_alert_history(state_path, now=now, window_hours=24)
+            hist_en = alerts.render_alerts_markdown(hist, lang="en")
+            hist_en.encode("cp1252")
+            self.assertIn("`CRITICAL`", hist_en)
+            self.assertIn("Events: **2**", hist_en)
+            self.assertIn("in window (24h): 1", hist_en)
+            self.assertIn("max spend: $25.00", hist_en)
+            self.assertNotIn("All clear", hist_en)
+            self.assertNotIn("| Severity |", hist_en)
+
+            hist_zh = alerts.render_alerts_markdown(hist, lang="zh")
+            self.assertIn("`严重`", hist_zh)
+            self.assertIn("窗口内（24h）：1", hist_zh)
+            self.assertIn("最高花费：$25.00", hist_zh)
+
+        # 4) Explicit list / alerts / events / recent containers, high/info badges, max_rows truncation
+        items = [
+            {"severity": "high", "source": "claude", "cost": 14.0, "reason": "p99", "baseline": 2.0},
+            {"severity": "warn", "source": "codex", "cost": 6.0, "reason": "absolute", "threshold_usd": 5.0},
+            {"severity": "info", "source": "gemini", "cost": 2.5, "message": "heads up"},
+        ]
+        for container in (items, {"alerts": items}, {"events": items}, {"recent": items}):
+            md = alerts.render_alerts_markdown(container, lang="en", max_rows=2)
+            md.encode("cp1252")
+            rows = self._assert_alerts_table_4cols(md)
+            self.assertEqual(4, len(rows))  # header + separator + 2 data rows
+            self.assertIn("`ALERT`", md)
+            self.assertIn("high: 1", md)
+            self.assertIn("warn: 1", md)
+            self.assertIn("info: 1", md)
+            self.assertIn("... and 1 more", md)
+
+        md_zh_trunc = alerts.render_alerts_markdown({"alerts": items}, lang="zh", max_rows=1)
+        self._assert_alerts_table_4cols(md_zh_trunc)
+        self.assertIn("`告警`", md_zh_trunc)
+        self.assertIn("... 另有 2 条", md_zh_trunc)
+
+        # Invalid max_rows fall back safely without dropping rows or crashing
+        for bad_max in (0, -5, True, False, float("nan"), float("inf"), float("-inf"), "2", None):
+            with self.subTest(bad_max=bad_max):
+                md_ok = alerts.render_alerts_markdown(items, lang="en", max_rows=bad_max)
+                md_ok.encode("cp1252")
+                self.assertEqual(5, len(self._assert_alerts_table_4cols(md_ok)))
+                self.assertNotIn("more", md_ok)
+
+    def test_render_alerts_markdown_redteam_privacy_ansi_paths_injection_and_redos(self):
+        import copy
+        import time
+        from tokens_cli import alerts
+
+        hostile_event = {
+            "severity": "critical",
+            "source": "claude",
+            "raw_session": "raw-session-canary-777",
+            "session_id": "sid-canary-888",
+            "session": "sess-canary-999",
+            "cost": 42.5,
+            "message": (
+                "\x1b(B\x1b[31mred\x1b[0m \x9b1mbold\x9b0m "
+                "\x1b]0;unterm_osc \x9d0;c1_osc\x9c \x1bP;dcs_leak\x1b\\ "
+                "\x90c1_dcs\x9c \x98c1_sos\x9c \x9ec1_pm\x9c \x9fc1_apc\x9c "
+                "\u202e\u2066\u200b\ufeff "
+                "line1\nline2\tline3\u2028line4\x85line5 "
+                "sk-secret Bearer tok ghp_1234567890 token=tokval99 api_key=keyval88 password=pwval77 "
+                "https://hooks.slack.com/services/T11/B22/SLACKSEC "
+                "raw-session-canary-777 sid-canary-888 sess-canary-999 "
+                "file:/Users/alice/one.db file:///Users/bob/My Folder/two.db "
+                r"\\srv\share\My Team\win_unc.txt //srv2/share2/My Docs/fwd_unc.pdf "
+                r"C:\Program Files\My App.v2\sub dir\win_file.txt "
+                "/Users/John Doe/My Project Folder/posix file.txt "
+                "~/My Documents/tilde_a.key ~carol/Work Files/tilde_b.csv "
+                "keep https://example.com/a/b openai/gpt-5 2026/12/29 "
+                "tbl\\|inject\n| forged | row | `tick`"
+            ),
+        }
+        snapshot = copy.deepcopy(hostile_event)
+        for lang in ("en", "zh"):
+            md = alerts.render_alerts_markdown([hostile_event], lang=lang)
+            self._assert_alerts_table_4cols(md)
+            if lang == "en":
+                md.encode("cp1252")
+                self.assertNotIn("\u2013", md)
+                self.assertNotIn("\u2192", md)
+            for canary in (
+                "sk-secret",
+                "Bearer tok",
+                "ghp_1234567890",
+                "tokval99",
+                "keyval88",
+                "pwval77",
+                "SLACKSEC",
+                "raw-session-canary-777",
+                "sid-canary-888",
+                "sess-canary-999",
+                "alice",
+                "bob",
+                "carol",
+                "John",
+                "Doe",
+                "one.db",
+                "two.db",
+                "win_unc.txt",
+                "fwd_unc.pdf",
+                "win_file.txt",
+                "posix file.txt",
+                "tilde_a.key",
+                "tilde_b.csv",
+                "unterm_osc",
+                "c1_osc",
+                "dcs_leak",
+                "c1_dcs",
+                "c1_sos",
+                "c1_pm",
+                "c1_apc",
+                "\x1b",
+                "\x9b",
+                "\x9d",
+                "\x90",
+                "\x98",
+                "\x9e",
+                "\x9f",
+                "\x85",
+                "\u202e",
+                "\u2066",
+                "\u200b",
+                "\ufeff",
+                "\u2028",
+                "| forged |",
+            ):
+                self.assertNotIn(canary, md, f"canary leaked ({lang}): {canary!r}")
+            # Words separated by line breaks must not glue together
+            self.assertNotIn("line1line2", md)
+            self.assertNotIn("line2line3", md)
+            # Safe public URL, vendor/model, and date are preserved when not truncated
+        # Verify benign URL / vendor/model / date preserved in a focused row
+        benign_md = alerts.render_alerts_markdown(
+            [{"severity": "info", "source": "codex", "cost": 1.25, "message": "see https://example.com/a/b openai/gpt-5 2026/12/29"}],
+            lang="en",
+        )
+        benign_md.encode("cp1252")
+        self._assert_alerts_table_4cols(benign_md)
+        self.assertIn("https://example.com/a/b", benign_md)
+        self.assertIn("openai/gpt-5", benign_md)
+        self.assertIn("2026/12/29", benign_md)
+
+        # Backslash/pipe/backtick escaping preserves strict 4-column structure
+        inj_md = alerts.render_alerts_markdown(
+            [{"severity": "warn", "source": "claude", "cost": 3.0, "message": "a\\|b|c `cmd`"}],
+            lang="en",
+        )
+        self._assert_alerts_table_4cols(inj_md)
+        self.assertIn(r"a\\\|b\|c \`cmd\`", inj_md)
+
+        # Input must not be mutated
+        self.assertEqual(snapshot, hostile_event)
+
+        # Malformed / extreme numeric inputs never crash or emit $-0.00
+        malformed_reports = [
+            None,
+            [],
+            123,
+            "oops",
+            float("nan"),
+            float("inf"),
+            True,
+            {
+                "total": "99",
+                "by_severity": {"critical": True, "high": -5, "warn": float("nan"), "info": "3"},
+                "suppressed_cooldown": float("inf"),
+                "threshold_usd": -0.0,
+                "max_cost": 10**400,
+                "window_hours": -1,
+            },
+            [
+                None,
+                123,
+                "bad",
+                {
+                    "severity": 42,
+                    "source": "/Users/alice/secret",
+                    "cost": -0.0,
+                    "baseline": 10**400,
+                    "threshold_usd": float("nan"),
+                    "message": "check",
+                },
+                {
+                    "severity": "warn",
+                    "cost": 10**400,
+                    "message": "overflow",
+                },
+            ],
+        ]
+        for payload in malformed_reports:
+            for lang in ("en", "zh", None):
+                with self.subTest(payload=payload, lang=lang):
+                    out = alerts.render_alerts_markdown(payload, lang=lang)
+                    self.assertTrue(out.endswith("\n"))
+                    self.assertNotIn("$-0.00", out)
+                    self.assertNotIn("alice", out)
+                    if lang != "zh":
+                        out.encode("cp1252")
+
+        # 20KB & 50KB ReDoS wall-clock budgets (< 0.5s against shared CI VM jitter)
+        redos_payloads = [
+            "~" * 50000,
+            "/Users/a " + "word/seg " * 2500 + "end.txt",
+            "/Users/a " + "word/seg " * 6000 + "end.txt",
+            "/Users/a " + "word " * 10000,
+            "C:\\" + "a b\\c " * 8000,
+            "\x1b]0;" + "x" * 50000,
+            "\x1bP" + "x" * 50000,
+            "\x1b[" + "0;" * 25000,
+            'token="' + r"\a" * 20000,
+        ]
+        for bomb in redos_payloads:
+            t0 = time.perf_counter()
+            alerts.render_alerts_markdown([{"severity": "warn", "cost": 1.0, "message": bomb}], lang="en")
+            self.assertLess(time.perf_counter() - t0, 0.5)
+        t0 = time.perf_counter()
+        alerts._scrub_webhook_text("~" * 50000)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+    def test_preview_webhook_dispatch_offline_targets_and_ssrf(self):
+        import copy
+        import math
+        import socket
+        from unittest import mock
+        from tokens_cli import alerts
+
+        event = alerts.AlertEvent(
+            ("claude", "raw-dispatch-session-secret"),
+            18.5,
+            2.0,
+            "p99",
+            severity="critical",
+        )
+        event_dict = {
+            "source": "codex",
+            "severity": "warning",
+            "rule": "absolute",
+            "cost_usd": 9.25,
+            "threshold_usd": 5.0,
+            "message": "High spend",
+            "raw_session": "raw-dict-session-secret",
+        }
+        snapshot = copy.deepcopy(event_dict)
+
+        valid_targets = [
+            ("generic", "https://alerts.example.org:8443/v1/hook/SECRET_PATH_TOKEN?token=QUERY_SECRET_TOKEN"),
+            ("slack", "https://hooks.slack.com/services/T000/B000/SLACK_PATH_SECRET?sig=SLACK_QUERY_SECRET"),
+            ("discord", "https://discord.com/api/webhooks/123456/DISCORD_PATH_SECRET?thread_id=DISCORD_QUERY_SECRET"),
+        ]
+        with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")), \
+             mock.patch.object(socket, "socket", side_effect=AssertionError("network forbidden")):
+            for target, url in valid_targets:
+                for lang in ("en", "zh"):
+                    with self.subTest(target=target, lang=lang):
+                        preview = alerts.preview_webhook_dispatch(event, url, target=target, lang=lang)
+                        dumped = json.dumps(preview, ensure_ascii=False, allow_nan=False)
+                        self.assertEqual("tokens.alert_webhook_preview.v1", preview["schema"])
+                        self.assertTrue(preview["ready"])
+                        self.assertEqual(target, preview["target"])
+                        self.assertEqual(lang, preview["lang"])
+                        self.assertTrue(preview["url_valid"])
+                        self.assertEqual("ok", preview["url_reason"])
+                        self.assertIsNotNone(preview["target_host"])
+                        self.assertIsNone(preview["error"])
+                        expected_bytes = len(
+                            json.dumps(preview["payload"], ensure_ascii=False, allow_nan=False).encode("utf-8")
+                        )
+                        self.assertEqual(expected_bytes, preview["payload_bytes"])
+                        for secret in (
+                            "SECRET_PATH_TOKEN",
+                            "QUERY_SECRET_TOKEN",
+                            "SLACK_PATH_SECRET",
+                            "SLACK_QUERY_SECRET",
+                            "DISCORD_PATH_SECRET",
+                            "DISCORD_QUERY_SECRET",
+                            "raw-dispatch-session-secret",
+                        ):
+                            self.assertNotIn(secret, dumped)
+
+            # SSRF / private / loopback / metadata / HTTP / embedded-credentials URLs
+            blocked_urls = [
+                "http://hooks.example.com/hook",
+                "https://127.0.0.1/hook",
+                "https://10.0.0.5/hook",
+                "https://192.168.1.1/hook",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://[::1]/hook",
+                "https://localhost/hook",
+                "https://user:supersecretpw@hooks.example.com/hook",
+            ]
+            for url in blocked_urls:
+                with self.subTest(blocked_url=url):
+                    preview = alerts.preview_webhook_dispatch(event_dict, url, target="generic", lang="en")
+                    dumped = json.dumps(preview, allow_nan=False)
+                    self.assertFalse(preview["ready"])
+                    self.assertFalse(preview["url_valid"])
+                    self.assertIsNone(preview["target_host"])
+                    self.assertNotIn("supersecretpw", dumped)
+                    self.assertNotIn("169.254.169.254", dumped)
+                    self.assertNotIn("192.168.1.1", dumped)
+                    self.assertNotIn("raw-dict-session-secret", dumped)
+
+            # Invalid target degrades cleanly without raising or leaking ANSI
+            for bad_target in ("telegram", None, 123, "\x1b[31mbad\x1b[0m"):
+                with self.subTest(bad_target=bad_target):
+                    preview = alerts.preview_webhook_dispatch(
+                        event_dict,
+                        "https://alerts.example.org/hook",
+                        target=bad_target,
+                        lang="en",
+                    )
+                    dumped = json.dumps(preview, allow_nan=False)
+                    self.assertFalse(preview["ready"])
+                    self.assertIsNone(preview["payload"])
+                    self.assertEqual(0, preview["payload_bytes"])
+                    self.assertEqual("unsupported_target", preview["error"])
+                    self.assertNotIn("\x1b", dumped)
+
+            # Numeric edge cases: NaN, Inf, -0.0, bool, 10**400 -> strict JSON, no -0.0
+            weird = {
+                "cost_usd": -0.0,
+                "threshold_usd": float("nan"),
+                "baseline_usd": float("inf"),
+                "severity": True,
+                "message": "ok",
+            }
+            preview_weird = alerts.preview_webhook_dispatch(
+                weird,
+                "https://alerts.example.org/hook",
+                target="generic",
+                lang="en",
+            )
+            json.dumps(preview_weird, allow_nan=False)
+            self.assertEqual(0.0, preview_weird["payload"]["cost_usd"])
+            self.assertEqual(1.0, math.copysign(1.0, preview_weird["payload"]["cost_usd"]))
+
+        self.assertEqual(snapshot, event_dict)
+
+    def test_r165_parenthesized_path_segments_redacted_cleanly(self):
+        from tokens_cli import alerts
+
+        events = [
+            {
+                "severity": "high",
+                "source": "codex",
+                "cost_usd": 12.0,
+                "message": (
+                    r"hit C:\Program Files (x86)\My.App v2\sub dir\my file.json "
+                    "and /Users/alice smith/My (Work)/app/secret.json "
+                    "and (see /Users/bob/private.log)"
+                ),
+            }
+        ]
+        md = alerts.render_alerts_markdown(events, lang="en")
+        md.encode("cp1252")
+        for leaked in ("Program", "x86", "My.App", "my file.json", "alice", "Work", "secret.json", "bob", "private.log"):
+            self.assertNotIn(leaked, md, md)
+        self.assertIn("(see [redacted])", md, md)
+
 
 if __name__ == "__main__":
     unittest.main()
