@@ -86,6 +86,7 @@ class MeterRuntimeTests(unittest.TestCase):
         self.failed_wire = self.anonymous = False
         self.errors = []
         self.requests = []
+        self.observed = []
         self.context.route("**/*", self.route)
 
     def route(self, route):
@@ -95,6 +96,8 @@ class MeterRuntimeTests(unittest.TestCase):
             self.errors.append("unexpected request")
             return route.abort()
         self.requests.append(path)
+        if req.headers.get('x-tokens-observe') == '1':
+            self.observed.append(path)
         data, status = self.fixtures[self.phase]
         status = {**status, **self.flags}
         if self.anonymous:
@@ -515,6 +518,30 @@ class MeterRuntimeTests(unittest.TestCase):
         self.assertEqual(p.inner_text("#meter-total strong"), "595,500")
         self.assertEqual(self.stored(p), start)
         self.assertEqual(self.requests, before + ["/api/recent"])
+
+    def test_progress_and_snapshot_reads_do_not_race_lookback_retry(self):
+        self.phase = 1
+        self.flags = {"on_demand": True}
+        self.lookback = {}
+        p = self.page()
+        p.click("#meter-recent")
+        p.wait_for_selector("#meter-trend:visible")
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,500")
+        self.flags.update(refreshing=True, checked_at="2026-07-02T12:15:00+00:00")
+        self.update(p, 1, "scanning")
+        self.assertTrue(p.is_visible("#meter-again"))
+        self.assertTrue(p.is_disabled("#meter-again"))
+        p.click("#meter-recent")
+        self.assertEqual(self.requests.count("/api/recent"), 1)
+        self.flags = {"on_demand": True}
+        self.update(p, 2)
+        self.assertTrue(p.is_enabled("#meter-again"))
+        self.assertIn("/api/status", self.observed)
+        self.assertIn("/api/snapshot", self.observed)
+        p.click("#meter-again")
+        p.wait_for_selector("#meter-trend:visible")
+        self.assertEqual(p.inner_text("#meter-total strong"), "596,400")
+        self.assertEqual(self.requests.count("/api/recent"), 2)
 
     def test_lookback_validation_retry_and_scan_invalidation(self):
         self.phase = 1

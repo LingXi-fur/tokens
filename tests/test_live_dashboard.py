@@ -480,7 +480,13 @@ class LiveDashboardTests(unittest.TestCase):
         calls = []
         with mock.patch.object(dashboard, "refresh", side_effect=lambda: calls.append(1)):
             server, _ = self.start_server(dashboard)
-            for number, path in enumerate(("/", "/api/snapshot", "/api/line", "/api/recent"), 1):
+            for path in ("/api/status", "/api/snapshot", "/api/recent"):
+                headers = {} if path == "/api/recent" else {"X-Tokens-Observe": "1"}
+                self.assertEqual(self.request(server, path, headers)[0].status, 200)
+            self.assertFalse(dashboard.status()["refreshing"])
+            self.assertFalse(dashboard._read_event.is_set())
+            self.assertEqual(calls, [])
+            for number, path in enumerate(("/", "/api/snapshot", "/api/line", "/api/status"), 1):
                 # Model an expired interval without changing the global clock.
                 with dashboard._lock:
                     dashboard._next_check = time.monotonic() - 1

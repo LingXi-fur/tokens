@@ -290,6 +290,11 @@ const UsageMeterPanel = (() => {
       get('clear').hidden = !raw;
       get('export').hidden = !state;
       get('import').disabled = !canWrite();
+      // An early retry can receive the next packet before the dashboard
+      // accepts its matching wire. Keep the previous result or wait for it.
+      get('again').disabled = busy || pending;
+      set('again', busy || pending ? tr('更新中…', 'Updating…') :
+        recentState === 'stale' ? tr('更新回看', 'Update') : tr('重试', 'Retry'));
       get('round').hidden = !state;
       get('options').hidden = scope === 'recent';
       get('copy').hidden = report?.tokens == null;
@@ -544,7 +549,6 @@ const UsageMeterPanel = (() => {
         button.textContent = n === 15 ? tr('15 分钟', '15 min') : n / 60 + tr(' 小时', ' hr');
         button.setAttribute('aria-pressed', String(n === minutes));
       }
-      set('again', recentState === 'stale' ? tr('更新回看', 'Update') : tr('重试', 'Retry'));
       get('recent-status').hidden = !viewing || !!recent || !current;
       get('time-tools').hidden = !viewing && get('filters').hidden;
       if (get('recent-status').hidden) return;
@@ -562,7 +566,7 @@ const UsageMeterPanel = (() => {
       scope = next;
       action = null;
       limit = 6;
-      if (next === 'recent' && !recent && current && !inflight) readWindow();
+      if (next === 'recent' && !recent && current && !inflight && !pending && !busy) readWindow();
       else paint();
     }
     function ask(next) {

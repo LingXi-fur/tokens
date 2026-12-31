@@ -1218,9 +1218,12 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         path = parsed.path
-        if (getattr(self.server.dashboard, "on_demand", False)
-                and (path in ("/", "/api/status", "/api/line", "/api/snapshot")
-                     or (path == "/api/recent" and not parsed.query))):
+        # Reading progress or the wire for an advertised result must not
+        # immediately schedule another check. Lookback always observes that
+        # result and never advances its own comparison cutoff.
+        observing = path in ("/api/status", "/api/snapshot") and self.headers.get("X-Tokens-Observe") == "1"
+        if (getattr(self.server.dashboard, "on_demand", False) and not observing
+                and path in ("/", "/api/status", "/api/line", "/api/snapshot")):
             self.server.dashboard.request_check()
         if path == "/":
             body = self.server.dashboard.page(self.server.interval).encode("utf-8")

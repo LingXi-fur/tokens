@@ -9,7 +9,7 @@ tokens dashboard --anonymize</code></pre><p>原始输出路径为 <code>out/dash
 <h2 id="on-demand">按需刷新</h2>
 <pre><code>tokens serve --on-demand --interval 600 --open</code></pre>
 <p>偶尔看用量时可以用这个模式。首次访问启动扫描，检查完成 600 秒后，等下次访问再检查。多页同时访问只触发一次。等待时可先看上次完整快照，请留意顶栏的<strong>按需刷新</strong>和上次成功检查时间。检查失败后也会等到间隔结束再重试。</p>
-<p>打开看板和正常读取 <code>/api/status</code>、<code>/api/snapshot</code>、<code>/api/line</code>、<code>/api/recent</code> 都算访问。切到后台或暂停会停止该标签页的轮询。其他标签页或状态栏工具仍可能触发检查。已经开始的扫描和任务板导出会正常结束。任务板导出有变化时，下次访问可提前检查。无人访问时不再定期检查日志和任务板，依赖扫描的提醒可能延后。需要无人值守提醒时请保留默认模式。</p>
+<p>打开看板和正常读取 <code>/api/status</code>、<code>/api/snapshot</code>、<code>/api/line</code> 都算访问。页面查询扫描进度、取回对应结果和读取回看汇总 <code>/api/recent</code> 时不会触发新扫描。切到后台或暂停会停止该标签页的轮询。其他标签页或状态栏工具仍可能触发检查。已经开始的扫描和任务板导出会正常结束。任务板导出有变化时，下次访问可提前检查。无人访问时不再定期检查日志和任务板，依赖扫描的提醒可能延后。需要无人值守提醒时请保留默认模式。</p>
 <h2 id="meter">本轮用量</h2>
 <p>使用带此功能的版本打开本机 <code>tokens serve</code> 看板，点实时状态栏的<strong>本轮用量</strong>，或按 <kbd>⌘ K</kbd>、<kbd>Ctrl K</kbd> 搜索。把末尾为 <code>/?meter=1</code> 的地址加入书签可以直达面板。首次打开需等待一次完整扫描。脱敏视图、离线报告和公开演示不提供计量入口。</p>
 <ol><li><strong>开始计量</strong>保存最近一次完整扫描。请看面板的扫描时间，两次扫描之间、点击之前发生的用量也可能计入。等待时会显示后台扫描间隔，刷新页面只读取现有结果。等待扫描与已确认零增量会分开显示。</li>

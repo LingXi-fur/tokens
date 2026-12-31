@@ -5988,7 +5988,10 @@ function initLiveDashboard(){
     try{
       let payload=null,response=null;
       if(!legacyPolling){
-        response=await fetch('/api/status',{cache:'no-store',signal:active.signal});
+        // A progress poll acknowledges the current scan, even when it took
+        // longer than the configured interval. Only an idle read requests work.
+        const headers=liveConfig.onDemand&&liveConfig.refreshing?{'X-Tokens-Observe':'1'}:{};
+        response=await fetch('/api/status',{cache:'no-store',headers,signal:active.signal});
         if(id!==requestId)return;
         if(response.status===404)legacyPolling=true;
         else{
@@ -6010,7 +6013,9 @@ function initLiveDashboard(){
           statusFromBody(payload);
         }
       }
-      response=await fetch('/api/snapshot',{cache:'no-store',headers:etag?{'If-None-Match':etag}:{},signal:active.signal});
+      const snapshotHeaders=etag?{'If-None-Match':etag}:{};
+      if(liveConfig.onDemand&&!legacyPolling)snapshotHeaders['X-Tokens-Observe']='1';
+      response=await fetch('/api/snapshot',{cache:'no-store',headers:snapshotHeaders,signal:active.signal});
       if(id!==requestId)return;
       const headerEtag=response.headers.get('ETag');
       if(response.status===304){if(headerEtag)etag=headerEtag;failures=0;if(hasSnapshot)refreshRelativeRange();statusFromBody(lastBody);schedule(nextDelay());return;}
@@ -6085,7 +6090,8 @@ function initLiveDashboard(){
     const active=new AbortController();
     const timeout=setTimeout(()=>active.abort(),20000);
     try{
-      const response=await fetch('/api/snapshot',{cache:'no-store',signal:active.signal});
+      const headers=liveConfig.onDemand?{'X-Tokens-Observe':'1'}:{};
+      const response=await fetch('/api/snapshot',{cache:'no-store',headers,signal:active.signal});
       if(!response.ok)return false;
       const headerEtag=response.headers.get('ETag');
       const payload=await response.json();
