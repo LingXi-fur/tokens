@@ -4375,10 +4375,16 @@ class ColdStartHintTests(unittest.TestCase):
             return True
 
     def test_hint_prints_only_on_tty_stderr_when_exceeding_delay(self):
+        import threading
         import time
 
+        flushed = None
+
         def slow_read(**_kwargs):
-            time.sleep(0.06)
+            if flushed is None:  # non-TTY case, where no timer should fire
+                time.sleep(0.06)
+            else:
+                self.assertTrue(flushed.wait(3), "the hint must be flushed during the read")
             return [{"source": "claude", "ts": "2026-07-01T10:00:00Z", "date": "2026-07-01",
                      "model": "claude-sonnet-4", "input": 10, "output": 5,
                      "cache_read": 0, "cache_write": 0, "total": 15,
@@ -4424,6 +4430,10 @@ class ColdStartHintTests(unittest.TestCase):
         ):
             with self.subTest(lang=lang):
                 out_tty, err_tty = io.StringIO(), self._FakeTTY()
+                # Let the real timer fire before completing the synthetic read.
+                # A fixed 60 ms sleep races the scheduler on a busy machine.
+                flushed = threading.Event()
+                err_tty.flush = flushed.set
                 with mock.patch("tokens_cli.cli.source_registry.resolve",
                                 return_value=(["claude"], [], [], False)), \
                         mock.patch.object(cli, "COLD_START_HINT_DELAY", 0.01), \
