@@ -149,7 +149,7 @@ class MeterRuntimeTests(unittest.TestCase):
         self.assertIsNone(self.stored(p))
         before = len(self.requests)
         start = self.start(p)
-        self.assertIn("扫描间隔 10 分钟", p.inner_text("#meter-note"))
+        self.assertIn("常规扫描间隔 10 分钟", p.inner_text("#meter-note"))
         self.assertEqual(start["start"]["rows"][0][:3], ["2026-07-01", None, None])
         self.assertNotIn(SECRET, json.dumps(start))
         self.assertTrue(p.is_disabled("#meter-stop"))

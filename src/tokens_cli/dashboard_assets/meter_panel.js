@@ -31,8 +31,8 @@ const UsageMeterPanel = (() => {
       const minutes = scanSeconds % 60 === 0;
       const n = minutes ? scanSeconds / 60 : scanSeconds;
       const unit = minutes ? tr('分钟', 'minute') : tr('秒', 'second');
-      return tr('后台扫描间隔 ' + n + ' ' + unit + '，刷新页面不会加快扫描。',
-        'Scan interval ' + n + ' ' + unit + (n === 1 ? '' : 's') + '. Reloading won’t trigger a scan.');
+      return tr('常规扫描间隔 ' + n + ' ' + unit + '，刷新页面不会加快扫描。',
+        'Scheduled interval ' + n + ' ' + unit + (n === 1 ? '' : 's') + '. Reloading won’t trigger a scan.');
     }
     const label = id => tr(...labels[id]);
     const get = id => document.getElementById('meter-' + id);

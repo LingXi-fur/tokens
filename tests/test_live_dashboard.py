@@ -854,6 +854,67 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual(1, read_all.call_count)
         self.assertIsNotNone(dashboard.response()["wire"])
 
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_discovering_a_cached_board_does_not_repeat_the_log_scan(self, read_all):
+        tasks = live_dashboard.tasks_module
+        dashboard = live_dashboard.LiveDashboard(["claude"])
+        repo = str(Path(self.tmp.name) / "board")
+        read_all.return_value = [self.record("2026-09-03", cwd=repo)]
+        version = [100]
+        cache = {"repos": {repo: {
+            "signature": 100, "fetched_at": time.time(),
+            "export": {"schema": 1, "tasks": []}, "error": None,
+        }}}
+        with mock.patch.object(dashboard, "_file_signature", return_value=("logs",)), \
+                mock.patch.object(tasks, "_LAST_REPOS", ()), \
+                mock.patch.object(tasks, "_candidate_repos", return_value=[repo]), \
+                mock.patch.object(tasks, "_taskboard_signature", side_effect=lambda _: version[0]), \
+                mock.patch.object(tasks, "_load_cache", return_value=cache), \
+                mock.patch.object(tasks, "_queue_exports") as queue:
+            dashboard.refresh()
+            self.assertIsNone(dashboard.response()["error"])
+            self.assertEqual((repo,), tasks._LAST_REPOS)
+            self.assertEqual([], queue.call_args.args[0])
+            dashboard.refresh()
+            self.assertEqual(1, read_all.call_count)
+            # Editing this board must still invalidate the snapshot even if
+            # the underlying usage files have not changed at all.
+            version[0] += 1
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            self.assertTrue(queue.call_args.args[0])
+
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_change_after_board_lookup_is_not_absorbed_by_this_scan(self, read_all):
+        tasks = live_dashboard.tasks_module
+        dashboard = live_dashboard.LiveDashboard(["claude"])
+        repo = str(Path(self.tmp.name) / "board")
+        read_all.return_value = [self.record("2026-09-03", cwd=repo)]
+        version = [10]
+
+        def change_after_lookup(_pending):
+            version[0] = 11
+
+        with mock.patch.object(dashboard, "_file_signature", return_value=("logs",)), \
+                mock.patch.object(tasks, "_LAST_REPOS", ()), \
+                mock.patch.object(tasks, "_candidate_repos", return_value=[repo]), \
+                mock.patch.object(tasks, "_taskboard_signature", side_effect=lambda _: version[0]), \
+                mock.patch.object(tasks, "_queue_exports", side_effect=change_after_lookup):
+            dashboard.refresh()
+            self.assertIsNone(dashboard.response()["error"])
+            self.assertEqual(11, version[0])
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            # The export generation can advance even if the directory stamp
+            # is fixed. Such a completion must be picked up exactly once.
+            with mock.patch.object(tasks, "_GENERATION", tasks._GENERATION + 1):
+                dashboard.refresh()
+                dashboard.refresh()
+                self.assertEqual(3, read_all.call_count)
+            self.assertIsNone(dashboard.response()["error"])
+
     @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
     def test_changed_atb_state_rebuilds_with_unchanged_logs(self, read_all):
         # #40: a finished background export (or an edited .taskboard/) must

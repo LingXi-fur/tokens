@@ -18,9 +18,12 @@ import shlex
 import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -56,17 +59,31 @@ RUNAWAY_FLOOR_USD = Decimal("5.00")
 RUNAWAY_MEDIAN_MULTIPLIER = Decimal("3")
 
 _RUNNING = set()
+_PENDING = []
 _LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
 # Called (without arguments) after a background export finished and was
 # cached, so ``tokens serve`` can rebuild its snapshot right away instead of
 # showing "refreshing" until the next scheduled scan.
 _LISTENERS = []
-# Bumped after every finished background export, and the repositories the
+# Bumped once per completed batch of exports, and the repositories the
 # last build looked at.  ``refresh_signature`` folds both into the live
 # dashboard's change check, so a finished export or a changed `.taskboard/`
 # forces a rebuild even when no usage log changed.
 _GENERATION = 0
 _LAST_REPOS = ()
+_BOARD_READS = ContextVar("tokens_board_reads", default=None)
+
+
+@contextmanager
+def capture_board_reads():
+    """Observe the exact board versions used by this build, local to its caller."""
+    reads = []
+    token = _BOARD_READS.set(reads)
+    try:
+        yield reads
+    finally:
+        _BOARD_READS.reset(token)
 
 
 def add_refresh_listener(callback):
@@ -106,7 +123,7 @@ def _load_cache():
     try:
         with open(_cache_path(), "r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"v": CACHE_SCHEMA, "repos": {}}
     if (not isinstance(data, dict) or data.get("v") != CACHE_SCHEMA
             or not isinstance(data.get("repos"), dict)):
@@ -114,15 +131,27 @@ def _load_cache():
     return data
 
 
-def _save_cache(data):
-    try:
-        os.makedirs(config.CACHE_DIR, exist_ok=True)
-        temp = _cache_path() + ".tmp"
-        with open(temp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
-        os.replace(temp, _cache_path())
-    except (OSError, ValueError):
-        pass
+def _store_entries(entries):
+    """Merge changed entries only. Never race another export on a fixed temporary file."""
+    with _CACHE_LOCK:
+        temp = None
+        try:
+            data = _load_cache()
+            data["repos"].update(entries)
+            os.makedirs(config.CACHE_DIR, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=config.CACHE_DIR, prefix="atb-", suffix=".tmp",
+                                             encoding="utf-8", delete=False) as handle:
+                temp = handle.name
+                json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp, _cache_path())
+            return True
+        except (OSError, ValueError, TypeError, RecursionError):
+            if temp:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+            return False
 
 
 def _epoch(value):
@@ -237,15 +266,85 @@ def _cache_fresh(entry, signature, now_ts):
             and now_ts - entry["fetched_at"] < CACHE_TTL_SECONDS)
 
 
-def _ensure_export(repo, background, reasons, cache, now_ts):
-    """Export for repo, spawning a worker when background=True.
+def _content(export):
+    """Inputs to _match that can change the published task-cost block.
 
-    Returns (export, loading).  A fresh cache wins; a stale cached export is
-    still shown while a background refresh runs.  Failures keep the stale data
-    when present and record a reason.
+    Keep the full export in cache. Changes confined to e.g. stale timers,
+    file activity or unrelated excluded sessions need no second log scan.
+    Keep sessions intact, including their ordering, bounds and usage.
     """
+    fields = ("id", "title", "agent", "status", "merged", "rework_count", "sessions")
+    return (export.get("schema"), [
+        tuple(task.get(field) for field in fields)
+        for task in export.get("tasks", []) if isinstance(task, dict)
+    ])
+
+
+def _export_batch():
+    """Drain pending repos serially. Publish each batch once and coalesce wakeups."""
+    global _GENERATION
+    changed = False
+    while True:
+        # Reserve all jobs through publication. New requests can still enqueue
+        # other repositories while a subprocess is running, without blocking.
+        with _LOCK:
+            batch = list(_PENDING)
+            _PENDING.clear()
+        updates = {}
+        dirty = False
+        try:
+            for repo, signature, previous in batch:
+                try:
+                    export, error = _run_export(repo)
+                    if (previous is None or error or _taskboard_signature(repo) != signature
+                            or _content(export) != _content(previous)):
+                        dirty = True
+                except Exception:
+                    # One broken adapter must not strand the rest of the queue.
+                    export, error, dirty = None, "atb_failed", True
+                updates[repo] = {
+                    "signature": signature, "fetched_at": time.time(),
+                    "export": export, "error": error,
+                }
+            # A failed write must not trigger an immediate rescan/retry loop.
+            if _store_entries(updates) and dirty:
+                changed = True
+        finally:
+            with _LOCK:
+                _RUNNING.difference_update(repo for repo, _, _ in batch)
+                finished = not _PENDING
+                if finished and changed:
+                    _GENERATION += 1
+        if finished:
+            if changed:
+                _notify_listeners()
+            return
+
+
+def _queue_exports(pending):
+    if not pending:
+        return
+    with _LOCK:
+        idle = not _RUNNING
+        for repo, signature, previous in pending:
+            if repo not in _RUNNING:
+                _RUNNING.add(repo)
+                _PENDING.append((repo, signature, previous))
+        if idle:
+            try:
+                threading.Thread(target=_export_batch, name="tokens-atb-export", daemon=True).start()
+            except RuntimeError:
+                _PENDING.clear()
+                _RUNNING.clear()
+
+
+def _ensure_export(repo, background, reasons, cache, now_ts, pending, updates):
+    """Return cached results while a single background worker handles stale entries."""
     entry = cache["repos"].get(repo)
     signature = _taskboard_signature(repo)
+    reads = _BOARD_READS.get()
+    if reads is not None:
+        reads.append((repo, signature))
     if _cache_fresh(entry, signature, now_ts):
         if entry.get("error"):
             if entry["error"] in ("atb_missing", "atb_failed", "atb_schema"):
@@ -254,7 +353,7 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
         return entry.get("export"), False
     if not background:
         export, error = _run_export(repo)
-        cache["repos"][repo] = {
+        updates[repo] = {
             "signature": signature, "fetched_at": now_ts,
             "export": export, "error": error,
         }
@@ -263,26 +362,14 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
             stale = entry.get("export") if isinstance(entry, dict) else None
             return stale, False
         return export, False
-    with _LOCK:
-        if repo not in _RUNNING:
-            _RUNNING.add(repo)
-
-            def work():
-                global _GENERATION
-                export, error = _run_export(repo)
-                data = _load_cache()
-                data["repos"][repo] = {
-                    "signature": _taskboard_signature(repo),
-                    "fetched_at": time.time(), "export": export, "error": error,
-                }
-                _save_cache(data)
-                with _LOCK:
-                    _RUNNING.discard(repo)
-                    _GENERATION += 1
-                _notify_listeners()
-
-            threading.Thread(target=work, daemon=True).start()
     stale = entry.get("export") if isinstance(entry, dict) else None
+    # With no observed board change, keep the last valid result usable while
+    # revalidating. A timestamp-only renewal need not scan every log again.
+    if (isinstance(stale, dict) and stale.get("schema") == 1 and isinstance(stale.get("tasks"), list)
+            and signature is not None and signature == entry.get("signature") and not entry.get("error")):
+        pending.append((repo, signature, stale))
+        return stale, False
+    pending.append((repo, signature, None))
     if stale is None:
         return None, True
     if isinstance(entry, dict) and entry.get("error") in (
@@ -291,9 +378,11 @@ def _ensure_export(repo, background, reasons, cache, now_ts):
     return stale, True
 
 
-def _record_index(records):
-    """(tokens source, native session id) -> [(epoch, record)] sorted."""
+def _record_index(records, wanted):
+    """Index only sessions with segments, keyed by source and native id."""
     index = defaultdict(list)
+    if not wanted:
+        return index
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -301,13 +390,19 @@ def _record_index(records):
         # Codex keeps its rollout id in ``native_session`` so the dashboard's
         # historical session shape/privacy contract is unchanged.
         session = record.get("native_session") or record.get("session")
-        at = _epoch(record.get("ts"))
-        total = record.get("total")
-        if (source not in ADAPTER_SOURCES.values() or not session
-                or at is None or isinstance(total, bool)
-                or not isinstance(total, int) or total < 0):
+        if not session or not isinstance(source, str):
             continue
-        index[(source, session)].append((at, record))
+        try:
+            if (source, session) not in wanted:
+                continue
+        except TypeError:  # malformed, unhashable session
+            continue
+        total = record.get("total")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        at = _epoch(record.get("ts"))
+        if at is not None:
+            index[(source, session)].append((at, record))
     for rows in index.values():
         rows.sort(key=lambda item: item[0])
     return index
@@ -497,7 +592,7 @@ def _task_completed(task):
     return normalized in COMPLETED_STATUSES or bool(task.get("merged"))
 
 
-def _match_with_meta(exports, index, rates_table):
+def _match_with_meta(exports, records, rates_table):
     tasks_by_id, evidence = [], Counter()
     mismatch = 0
     segment_groups = defaultdict(list)
@@ -505,7 +600,6 @@ def _match_with_meta(exports, index, rates_table):
         for task in export.get("tasks", []):
             if not isinstance(task, dict):
                 continue
-            segments = []
             for segment in task.get("sessions") or []:
                 if not isinstance(segment, dict):
                     continue
@@ -518,7 +612,7 @@ def _match_with_meta(exports, index, rates_table):
                 basis = segment.get("basis")
                 if basis in BASIS_KINDS:
                     evidence[basis] += 1
-            tasks_by_id.append((repo, task, segments))
+            tasks_by_id.append((repo, task))
     # Determine the final segment of each native session after all tasks are
     # known: its ``to`` equals the session's last activity and no other segment
     # starts at that exact time.
@@ -538,6 +632,8 @@ def _match_with_meta(exports, index, rates_table):
             if final:
                 finals[(key, id(segment))] = True
 
+    # Defer timestamp parsing and sorting until we know what can match.
+    index = _record_index(records, segment_groups)
     assigned = defaultdict(list)
     for key, rows in segment_groups.items():
         prepared = [(task, segment, start, end,
@@ -552,7 +648,7 @@ def _match_with_meta(exports, index, rates_table):
     known_sources = frozenset(ADAPTER_SOURCES.values())
     tasks = []
     meta = []
-    for repo, task, _ in tasks_by_id:
+    for repo, task in tasks_by_id:
         cost = Decimal(0)
         tokens = matched_segments = segments_total = 0
         priced_records = 0
@@ -626,9 +722,9 @@ def _match_with_meta(exports, index, rates_table):
     return tasks, meta, evidence, mismatch
 
 
-def _match(exports, index, rates_table):
+def _match(exports, records, rates_table):
     tasks, _meta, evidence, mismatch = _match_with_meta(
-        exports, index, rates_table)
+        exports, records, rates_table)
     return tasks, evidence, mismatch
 
 
@@ -812,15 +908,17 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
     cache = _load_cache()
     now_ts = now.timestamp()
     exports = []
+    pending, updates = [], {}
     loading = False
     for repo in candidates:
         export, running = _ensure_export(repo, background, reasons, cache,
-                                         now_ts)
+                                         now_ts, pending, updates)
         loading = loading or running
         if export is not None:
             exports.append((repo, export))
-    if not background:
-        _save_cache(cache)
+    _queue_exports(pending)
+    if updates:
+        _store_entries(updates)
     if not exports:
         if loading:
             block = {
@@ -837,7 +935,7 @@ def build_tasks(*, records, repos, rates_table, now, anonymize=False,
         return None, reasons
 
     matched, task_meta, evidence, mismatch = _match_with_meta(
-        exports, _record_index(records), rates_table)
+        exports, records, rates_table)
     if mismatch:
         reasons["atb_usage_mismatch"] += mismatch
     tasks = sorted(matched, key=lambda task: (-float(task["cost"]), task["id"] or ""))

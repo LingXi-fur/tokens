@@ -413,18 +413,26 @@ class LiveDashboard:
                     recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
-                payload = dashboard_payload.build_payload(
-                    records,
-                    since=self.since,
-                    until=self.until,
-                    sources=self.sources,
-                    anonymize=self.anonymize,
-                    aliases=self._aliases,
-                    collection_report=collection_report,
-                    # atb export can take tens of seconds; never block the
-                    # live scan thread waiting for it.
-                    atb_background=True,
-                )
+                with tasks_module.capture_board_reads() as board_reads:
+                    payload = dashboard_payload.build_payload(
+                        records,
+                        since=self.since,
+                        until=self.until,
+                        sources=self.sources,
+                        anonymize=self.anonymize,
+                        aliases=self._aliases,
+                        collection_report=collection_report,
+                        # atb export can take tens of seconds; never block the
+                        # live scan thread waiting for it.
+                        atb_background=True,
+                    )
+                if board_reads:
+                    # The first scan discovers repos while building the payload.
+                    # Remember the stamps actually consulted so discovery alone
+                    # does not trigger another full scan at the next 15 s poll.
+                    # Keep the original generation: an export finishing during
+                    # the build must still invalidate this result.
+                    signature = signature[0], (signature[1][0], tuple(board_reads))
                 stage = "encoding"
                 progress.transition(stage)
                 wire = dashboard_wire.encode_payload(payload)

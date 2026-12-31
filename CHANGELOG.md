@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - 实时看板新增本轮用量，可记录起点、按工具或模型对比、锁定结果和下载明细。 / The live dashboard can measure a round, compare tools and models, freeze a result and export its breakdown.
 
+### Changed
+- 实时看板依次处理多个任务板的后台导出。同一批数据只触发一次刷新，单纯更新时间戳无需重新扫描日志。 / Serialize background task board exports, combine refresh notifications and skip redundant log scans when only export timestamps change.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added
