@@ -505,10 +505,27 @@ class CliTests(unittest.TestCase):
             anonymize=True,
             use_cache=True,
             interval=2.0,
+            on_demand=False,
         )
         open_url.assert_called_once_with("http://127.0.0.1:43123/")
         server.serve_forever.assert_called_once_with(poll_interval=0.25)
         server.server_close.assert_called_once()
+
+    @mock.patch("tokens_cli.cli.live_dashboard.create_server")
+    def test_on_demand_is_serve_only_and_preserves_interval(self, create_server):
+        server = create_server.return_value
+        server.server_address = ("127.0.0.1", 43123)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(cli.main(["serve", "--on-demand", "--interval", "600",
+                                       "--lang", "zh", "--source", "claude"]), 0)
+        self.assertTrue(create_server.call_args.kwargs["on_demand"])
+        self.assertEqual(create_server.call_args.kwargs["interval"], 600)
+        self.assertIn("按需扫描", output.getvalue())
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit):
+                cli.main(["day", "--on-demand"])
+            self.assertIn("--on-demand", err.getvalue())
 
     def test_live_dashboard_rejects_invalid_interval_and_port(self):
         for args in (["serve", "--interval", "0"], ["serve", "--port", "65536"]):
@@ -2791,6 +2808,26 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertIn("tokens_cli", proc.stdout)
 
+    def test_on_demand_service_preview_is_explicit_and_read_only(self):
+        self.assertNotIn("--on-demand", service.build_serve_args(interval=600))
+        args = service.build_serve_args(interval=600, on_demand=True)
+        self.assertEqual(args, ["--interval", "600", "--on-demand"])
+        fields = service._parse_serve_args_fields(args)
+        self.assertEqual(fields["flags"], {"--on-demand"})
+        self.assertEqual(fields["extra_args"], [])
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("unexpected scan")):
+            for platform in ("macos", "linux"):
+                with self.subTest(platform=platform), \
+                        mock.patch.object(service, "detect_platform", return_value=platform), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    rc = cli.main(["service", "print", "--interval", "600", "--on-demand"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("--on-demand", out.getvalue())
+                    self.assertIn("600", out.getvalue())
+        self.assertEqual([], self.commands)
+        self.assertFalse((self.fake_home / "Library" / "LaunchAgents").exists())
+        self.assertFalse((self.fake_home / ".config" / "systemd").exists())
+
     def test_cli_dispatches_service_install_through_mocked_runner(self):
         import plistlib
 
@@ -4740,7 +4777,7 @@ class PerCommandHelpTests(unittest.TestCase):
             ("service",): {"--lang", "--help"},
             ("service", "install"): {"--label", "--env", "--port", "--interval", "--source",
                                      "--since", "--until", "--timezone", "--anonymize",
-                                     "--no-cache", "--lang", "--force", "--help"},
+                                     "--no-cache", "--on-demand", "--lang", "--force", "--help"},
             ("service", "status"): {"--label", "--port", "--json", "--tail-logs", "--lang", "--help"},
             ("line",): {"--port", "--format", "--lang", "--stdin-session", "--json", "--help"},
         }
@@ -4825,6 +4862,7 @@ class PerCommandHelpTests(unittest.TestCase):
             "--day": [],
             "--compare": [],
             "--copy": [],
+            "--on-demand": [],
             "--interval": ["10"],
             "--port": ["8765"],
         }

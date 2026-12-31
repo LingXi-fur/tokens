@@ -75,6 +75,7 @@ git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
 ./run serve --open      # live loopback dashboard on 127.0.0.1 (every five minutes, default 300 s)
+./run serve --on-demand --open  # check when read, skip scheduled scans while idle
 ./run demo --open       # synthetic preview without reading local logs
 ./run dashboard --open  # self-contained offline HTML snapshot
 ```
@@ -114,6 +115,8 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 - **Offline custom overrides & optional public price catalogs (`tokens pricing`)** — Built-in official USD reference rates ship with page assets (zero network by default). Set local custom or `--free` model rates (`tokens pricing override set <model> --free`, mode `0600`, applied across CLI & dashboard with an `Override` badge, and one-click `Mark $0 (Free)` / `Save to CLI` / `Remove CLI override` sync inside `tokens serve`), or explicitly run `tokens pricing update` / click **Fetch latest prices** inside `tokens serve` to pull a static catalog with **zero query parameters and zero model names uploaded**. Disable with `TOKENS_OFFLINE=1`.
 
 ### Measure a round on the live dashboard
+
+**Prefer a quieter laptop?** Run `./run serve --on-demand --interval 600 --open`. The first visit starts a scan. After that, a dashboard or API read checks for changes when the interval has elapsed. Unattended alerts wait until a check runs. Tools that keep reading the API also keep it active. [How on-demand checks work](https://lingxi-fur.github.io/tokens/dashboard.html#on-demand)
 
 In a source checkout with this feature, run `./run serve --open` and choose **Usage meter → Start measuring**. After the next complete scan, compare tokens, calls and cache reads by tool, model or day. **Finish** freezes the result. A bookmark ending in `/?meter=1` opens the meter without starting it.
 

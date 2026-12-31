@@ -75,6 +75,7 @@ git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
 ./run serve --open      # 本机回环实时看板，监听 127.0.0.1（默认每 5 分钟扫描一次）
+./run serve --on-demand --open  # 访问时检查，无人访问时暂停定时扫描
 ./run demo --open       # 合成数据预览，不读取任何本机日志
 ./run dashboard --open  # 生成自包含离线 HTML 快照
 ```
@@ -114,6 +115,8 @@ tokens badge --metric tokens --period month --output badge.svg
 - **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。 [定价排查指南](docs/zh/pricing-troubleshooting.md)
 
 ### 在实时看板里看本轮用了多少
+
+**想让电脑空闲时少干点活？** 运行 `./run serve --on-demand --interval 600 --open`。首次访问时开始扫描。以后每次检查完成，等 10 分钟后再有人访问看板或读取接口时检查。提醒也会等到检查时才计算。持续调用接口的客户端仍会触发检查。[查看按需刷新说明](https://lingxi-fur.github.io/tokens/zh/dashboard.html#on-demand)
 
 在带此功能的源码目录运行 `./run serve --open`，点 **本轮用量 → 开始计量**。下一次完整扫描后，就能按工具、模型或日期看 Token、调用次数和缓存读取。点 **结束计量** 可锁定结果。把地址末尾的 `/?meter=1` 加入书签，可以直接打开面板，打开时不会自动开始计量。
 

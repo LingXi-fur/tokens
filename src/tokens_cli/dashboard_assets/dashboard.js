@@ -42,6 +42,7 @@ const liveConfig=(()=>{
   const hasSnapshot=Object.prototype.hasOwnProperty.call(LIVE,'has_snapshot')?!!LIVE.has_snapshot:true;
   return {
     enabled:true,
+    onDemand:LIVE.on_demand===true,
     interval,
     pollInterval:Math.max(1,Math.min(60,Number(
       Object.prototype.hasOwnProperty.call(LIVE,'poll_interval')&&LIVE.poll_interval!=null
@@ -330,6 +331,8 @@ const I18N_LIVE_EXACT = Object.freeze({
   '静态离线快照':'Static offline snapshot',
   '本地实时':'Local live',
   '本地实时（后台按固定间隔扫描）':'Local live (background scan runs on a fixed interval)',
+  '按需刷新':'On demand',
+  '到达检查时间后，下次访问看板或读取接口时扫描。':'The next dashboard or API read after the interval starts a check.',
   '正在检查':'Checking',
   '正在检查后台快照':'Checking the background snapshot',
   '正在准备':'Preparing',
@@ -5897,6 +5900,12 @@ function renderLiveChrome(){
   renderLiveProgress();
   const tr=value=>dashboardLanguage==='en'?englishText(value):value;
   const en=dashboardLanguage==='en',notice=document.getElementById('live-prepare');
+  if(liveConfig.onDemand){
+    const refresh=document.getElementById('live-refresh');
+    const hint=en?'Page refresh rate. When due, a dashboard or API read starts a scan. Pausing stops reads from this tab.':
+      '本页刷新频率。到达检查时间后，访问看板或读取接口时扫描。暂停只停止本页轮询。';
+    if(refresh&&refresh.title!==hint){refresh.title=hint;refresh.setAttribute('aria-label',hint);}
+  }
   if(document.body.dataset.live==='prepare'){
     const sourceText=document.getElementById('source-txt');
     if(sourceText){const value=liveUi.kind==='error'?(en?'No successful snapshot':'尚无成功快照'):(en?'Waiting for first snapshot':'等待首份快照');if(sourceText.textContent!==value)sourceText.textContent=value;}
@@ -5907,7 +5916,7 @@ function renderLiveChrome(){
     notice.setAttribute('aria-hidden',(!failed&&ready)?'true':'false');
     const heading=notice.querySelector('strong'),copy=notice.querySelector('span');
     if(heading){const value=failed?(ready?(en?'Update failed':'更新失败'):(en?'No snapshot available':'尚无可用快照')):(en?'Preparing data':'正在准备数据');if(heading.textContent!==value)heading.textContent=value;}
-    if(copy){const diagnostic=liveDiagnostic(liveUi.errorDetails);const value=failed?((ready?(en?'Showing the last successful snapshot.':'正在显示上次成功快照。'):(en?'No usage totals are available yet.':'目前没有可展示的用量总计。'))+(en?' Collection will retry in the background.':'后台将按扫描周期重试。')+(diagnostic?' '+diagnostic:'')):(en?'The first scan is running in the background; charts appear when it finishes.':'首次扫描正在后台进行，完成后自动显示图表。');if(copy.textContent!==value)copy.textContent=value;}
+    if(copy){const diagnostic=liveDiagnostic(liveUi.errorDetails);const value=failed?((ready?(en?'Showing the last successful snapshot.':'正在显示上次成功快照。'):(en?'No usage totals are available yet.':'目前没有可展示的用量总计。'))+(liveConfig.onDemand?(en?' The next read after the interval will retry.':'下次到期后访问时重试。'):(en?' Collection will retry in the background.':'后台将按扫描周期重试。'))+(diagnostic?' '+diagnostic:'')):(en?'The first scan is running in the background; charts appear when it finishes.':'首次扫描正在后台进行，完成后自动显示图表。');if(copy.textContent!==value)copy.textContent=value;}
   }
   const beacon=document.getElementById('live-beacon');
   const text=document.getElementById('live-text');
@@ -5929,11 +5938,11 @@ function initLiveDashboard(){
   if(!liveConfig.enabled){refresh.hidden=true;liveStatus('static','静态快照','静态离线快照');return;}
   refresh.hidden=false;
   if (typeof UsageMeterPanel !== 'undefined' && !IS_DEMO) {
-    usageMeter = UsageMeterPanel.mount(dashboardLanguage, liveConfig.interval);
+    usageMeter = UsageMeterPanel.mount(dashboardLanguage, liveConfig.interval, liveConfig.onDemand);
     usageMeter.observe(DATA, LIVE);
   }
   // 下拉显式值（60/300/900/1800）真正决定 ready 态空闲检查周期；默认取后端
-  // poll_interval（后端已 <=60）。后台 CLI 扫描间隔不受本页影响。
+  // poll_interval（后端已 <=60）。按需模式也受服务端检查间隔约束。
   const presets=[60,300,900,1800];
   const preferred=Math.round(liveConfig.pollInterval);
   const initialSeconds=presets.includes(preferred)?preferred:60;
@@ -5968,7 +5977,8 @@ function initLiveDashboard(){
     if(payload?.error){liveStatus('error',hasSnapshot?'同步错误':'尚未就绪','本地采集失败');return;}
     if(!hasSnapshot||!readyOf(payload)){liveStatus('prepare','正在准备','正在准备数据');return;}
     if(payload&&payload.refreshing){liveStatus('scanning','后台扫描中','后台正在扫描，稍后自动更新');return;}
-    liveStatus('live','本地实时','本地实时（后台按固定间隔扫描）');
+    if(liveConfig.onDemand)liveStatus('live','按需刷新','到达检查时间后，下次访问看板或读取接口时扫描。');
+    else liveStatus('live','本地实时','本地实时（后台按固定间隔扫描）');
   }
   async function check(){
     if(document.hidden||paused||interval===0)return;

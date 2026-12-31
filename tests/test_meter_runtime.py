@@ -163,6 +163,28 @@ class MeterRuntimeTests(unittest.TestCase):
     def values(self, p):
         return p.locator("#meter-rows summary b").all_text_contents()
 
+    def test_on_demand_explains_read_trigger_in_both_languages(self):
+        self.flags["on_demand"] = True
+        p = self.page()
+        self.assertEqual(p.inner_text("#live-text"), "按需刷新")
+        self.assertIn("访问", p.get_attribute("#live-beacon", "title"))
+        self.assertIn("暂停只停止本页", p.get_attribute("#live-refresh", "aria-label"))
+        self.start(p)
+        self.assertIn("按需刷新", p.inner_text("#usage-meter"))
+        self.assertNotIn("刷新页面不会加快扫描", p.inner_text("#usage-meter"))
+        p.locator("#lang-btn").evaluate("el=>el.click()")
+        p.wait_for_function("document.querySelector('#live-text').textContent==='On demand'")
+        self.assertIn("API read", p.get_attribute("#live-refresh", "title"))
+        self.assertEqual(p.get_attribute("#live-refresh", "title"), p.get_attribute("#live-refresh", "aria-label"))
+        self.assertIn("On demand", p.inner_text("#usage-meter"))
+        p.set_viewport_size({"width": 320, "height": 740})
+        self.assertEqual(p.evaluate("document.documentElement.scrollWidth-innerWidth"), 0)
+        p.select_option("#live-refresh", "0")
+        self.assertEqual(p.inner_text("#live-text"), "Refresh paused")
+        self.assertNotIn("fixed interval", p.get_attribute("#live-refresh", "title"))
+        self.assertNotIn("/api/recent", self.requests)
+        self.assertNotIn("/api/snapshot", self.requests)
+
     def test_round_refresh_freeze_undo_and_no_extra_network(self):
         p = self.page()
         self.assertEqual(p.inner_text("#meter-total strong"), "100")

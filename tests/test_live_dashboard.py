@@ -412,6 +412,124 @@ class LiveDashboardTests(unittest.TestCase):
         connection.close()
         return response, body
 
+    # -- opt-in read-driven collection ---------------------------------------
+    def wait_idle(self, dashboard):
+        deadline = time.monotonic() + _WAIT_TIMEOUT
+        while dashboard.status()["refreshing"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_on_demand_empty_shell_never_restores_sessions_or_queues_exports(self):
+        with mock.patch("tokens_cli.outcomes._load_outcomes_cache") as sessions, \
+                mock.patch("tokens_cli.tasks.build_tasks") as tasks, \
+                mock.patch("tokens_cli.live_dashboard.readers.read_all") as collect:
+            for enabled in (True, False):
+                dashboard = live_dashboard.LiveDashboard(["codex"], on_demand=enabled)
+                with mock.patch.object(live_dashboard.report_dashboard, "render_dashboard") as render:
+                    dashboard.page(300)
+                    self.assertEqual(bool(render.call_args.kwargs["live"].get("on_demand")), enabled)
+                payload = dashboard_wire.decode_payload(dashboard._placeholder_wire)
+                self.assertEqual(payload["outcomes"]["projects"], [])
+                self.assertIsNone(payload["outcomes"]["tasks"])
+            sessions.assert_not_called()
+            tasks.assert_not_called()
+            collect.assert_not_called()
+
+    def test_on_demand_ignores_idle_and_rejected_reads_then_coalesces_tabs(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def blocked():
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(_BLOCK_TIMEOUT)
+
+        with mock.patch.object(dashboard, "refresh", side_effect=blocked) as scan:
+            server, _ = self.start_server(dashboard)
+            try:
+                # A completed export alone does not wake an idle instance.
+                live_dashboard.tasks_module._notify_listeners()
+                for path, headers, status in (
+                        ("/favicon.ico", {}, 404), ("/api/recent?bad", {}, 400),
+                        ("/api/status", {"Sec-Fetch-Site": "cross-site"}, 403),
+                        ("/", {"Host": "example.invalid"}, 403)):
+                    self.assertEqual(self.request(server, path, headers)[0].status, status)
+                self.assertFalse(entered.wait(0.05))
+                self.assertFalse(dashboard.status()["refreshing"])
+                response, raw = self.request(server, "/api/status")
+                self.assertEqual(response.status, 200)
+                self.assertTrue(json.loads(raw)["refreshing"])
+                self.assertTrue(entered.wait(_WAIT_TIMEOUT))
+                self.assertIs(workers[0], dashboard._scan_thread)
+                for path in ("/?meter=1", "/api/snapshot", "/api/status", "/api/recent"):
+                    self.assertEqual(self.request(server, path)[0].status, 200)
+                self.assertTrue(dashboard.response()["refreshing"])
+                self.assertEqual(scan.call_count, 1)
+            finally:
+                release.set()
+            self.wait_idle(dashboard)
+            # Opening another tab within the interval must not start a second scan.
+            self.request(server, "/")
+            self.assertFalse(dashboard.status()["refreshing"])
+            self.assertEqual(scan.call_count, 1)
+            self.assertFalse(dashboard._read_event.is_set())
+
+    def test_on_demand_due_requests_export_completion_and_clean_restart(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        calls = []
+        with mock.patch.object(dashboard, "refresh", side_effect=lambda: calls.append(1)):
+            server, _ = self.start_server(dashboard)
+            for number, path in enumerate(("/", "/api/snapshot", "/api/line", "/api/recent"), 1):
+                # Model an expired interval without changing the global clock.
+                with dashboard._lock:
+                    dashboard._next_check = time.monotonic() - 1
+                self.assertEqual(self.request(server, path)[0].status, 200)
+                self.wait_idle(dashboard)
+                self.assertEqual(len(calls), number)
+            live_dashboard.tasks_module._notify_listeners()
+            self.assertFalse(dashboard._read_event.is_set())
+            self.assertEqual(len(calls), 4)
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertEqual(len(calls), 5)
+            dashboard.stop()
+            self.assertIsNone(dashboard._scan_thread)
+            dashboard.request_check()
+            self.assertFalse(dashboard.status()["refreshing"])
+            dashboard.start(300)
+            self.assertFalse(dashboard._read_event.is_set())
+            dashboard.request_check()
+            self.wait_idle(dashboard)
+            self.assertEqual(len(calls), 6)
+
+    def test_on_demand_failure_is_rate_limited_and_last_snapshot_survives(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        with mock.patch.object(dashboard, "_file_signature", side_effect=[("a",), ("b",), ("b",)]), \
+                mock.patch.object(live_dashboard.readers, "read_all",
+                                  side_effect=[[self.record("2026-07-01")], OSError("private"), []]) as reads:
+            server, _ = self.start_server(dashboard)
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertTrue(dashboard.status()["has_snapshot"])
+            previous = dashboard.response()["wire"]
+            with dashboard._lock:
+                dashboard._next_check = 0
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertTrue(dashboard.status()["error"])
+            self.assertIs(dashboard.response()["wire"], previous)
+            for _ in range(4):
+                _, raw = self.request(server, "/api/status")
+                self.assertNotIn(b"private", raw)
+            self.assertEqual(reads.call_count, 2)
+            with dashboard._lock:
+                dashboard._next_check = 0
+            dashboard.request_check()
+            self.wait_idle(dashboard)
+            self.assertEqual(reads.call_count, 3)
+            self.assertFalse(dashboard.status()["error"])
+
     # -- HTTP surface and security -------------------------------------------
     def test_slow_request_connection_times_out(self):
         server, _ = self.start_server()

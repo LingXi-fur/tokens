@@ -1103,6 +1103,11 @@ def build_outcomes(records, since=None, until=None, anonymize=False,
         "tasks": None,
         "no_commit_sessions": [], "no_repo_sessions": [],
     }
+    # The live shell deliberately passes no records, even when the previous
+    # cache fingerprint still matches. Never rehydrate yesterday's sessions
+    # or trigger Git and task exports while building that empty placeholder.
+    if not records:
+        return _decimals_to_floats(block)
     cache = _load_outcomes_cache(reasons)
     sessions = None
     # "raw" sessions group by canonical_model_name; the key changed when

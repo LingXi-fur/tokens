@@ -1,5 +1,5 @@
-/* The normal meter uses the poller's accepted snapshot. Look back reads
- * bounded in-memory counters on demand. Neither action requests a scan. */
+/* The meter uses the poller's accepted snapshot and the server's bounded
+ * lookback counters. No independent refresh loop or log access here. */
 const UsageMeterPanel = (() => {
   'use strict';
   const core = UsageMeterCore;
@@ -23,7 +23,7 @@ const UsageMeterPanel = (() => {
     if (text != null) el.textContent = text;
     return el;
   }
-  function mount(language, scanSeconds) {
+  function mount(language, scanSeconds, onDemand = false) {
     let en = language === 'en', kind = 'live';
     const tr = (zh, english) => en ? english : zh;
     function cadence() {
@@ -31,6 +31,8 @@ const UsageMeterPanel = (() => {
       const minutes = scanSeconds % 60 === 0;
       const n = minutes ? scanSeconds / 60 : scanSeconds;
       const unit = minutes ? tr('分钟', 'minute') : tr('秒', 'second');
+      if (onDemand) return tr('按需刷新。常规间隔 ' + n + ' ' + unit + '，到期后访问看板或读取接口时检查。',
+        'On demand. After ' + n + ' ' + unit + (n === 1 ? '' : 's') + ', the next dashboard or API read checks usage.');
       return tr('常规扫描间隔 ' + n + ' ' + unit + '，刷新页面不会加快扫描。',
         'Scheduled interval ' + n + ' ' + unit + (n === 1 ? '' : 's') + '. Reloading won’t trigger a scan.');
     }
