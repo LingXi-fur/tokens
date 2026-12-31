@@ -1,30 +1,37 @@
-name: Feature request
-description: Suggest a focused improvement to tokens
+name: 提个建议 / Feature request
+description: 说说你想更方便地完成什么。 / Suggest a focused improvement to tokens.
 title: "[Feature] "
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **这里公开可见。** 请勿附日志、看板截图、起点文件或私人信息。
+        **This issue is public.** Leave out logs, dashboard screenshots, checkpoint files and personal details.
+
+        [私下报告安全漏洞 / Report a vulnerability privately](https://github.com/LingXi-fur/tokens/security/advisories/new)
   - type: textarea
     id: problem
     attributes:
-      label: Problem
-      description: What user problem should this solve?
+      label: 使用场景 / Problem
+      description: 你想做什么？现在有什么不方便？ / What are you trying to do and where do you get stuck?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior
-      description: Describe the smallest useful outcome, not only an implementation.
+      label: 期望结果 / Proposed behavior
+      description: 哪一处小改动对你最有帮助？ / What small change would help you most?
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
+      label: 试过的其他办法（选填） / Alternatives considered (optional)
   - type: checkboxes
     id: constraints
     attributes:
-      label: Project constraints
+      label: 技术约束（选填） / Project constraints (optional)
       options:
-        - label: This can remain local-first and avoid runtime network requests.
-        - label: This can preserve Python 3.9+ compatibility and the standard-library-only runtime.
+        - label: 可在本地离线使用。 / This can work offline.
+        - label: 可兼容 Python 3.9+，仅用标准库。 / This can use only the Python 3.9+ standard library.

@@ -119,6 +119,8 @@ tokens badge --metric tokens --period month --output badge.svg
 
 面板复用全部采集来源的完整扫描，不增加轮询或服务端写入。其他并行任务、迟到的记录都可能影响结果。浏览器只为当前站点保留这一轮。[统计口径、导出与清除](https://lingxi-fur.github.io/tokens/zh/dashboard.html#meter)
 
+在 **显示设置 → 反馈** 中选择入口，或从命令面板搜索「反馈」。[GitHub 问题与建议](https://github.com/LingXi-fur/tokens/issues) 公开可见。看板只在你选择链接后打开 GitHub，不会附带使用数据。安全问题请[私下报告](https://github.com/LingXi-fur/tokens/security/advisories/new)。
+
 ## 命令一览
 
 | 命令 | 用途 |

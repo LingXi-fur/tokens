@@ -335,6 +335,7 @@ const UsageMeterPanel = (() => {
         <div class="um-foot">
           <button type="button" id="meter-copy"></button>
           <button type="button" id="meter-csv"></button>
+          <button type="button" id="meter-report" aria-haspopup="dialog"></button>
           <span id="meter-feedback" role="status"></span>
           <textarea readonly id="meter-plain" hidden></textarea>
           <details id="meter-options">
@@ -403,6 +404,7 @@ const UsageMeterPanel = (() => {
       get('export').onclick = exportStart;
       get('copy').onclick = copy;
       get('csv').onclick = exportRows;
+      get('report').onclick = e => openDashboardFeedback(e.currentTarget);
     }
     function switchScope(next) {
       scope = next;
@@ -540,6 +542,7 @@ const UsageMeterPanel = (() => {
       set('cancel', tr('取消', 'Cancel'));
       set('copy', tr('复制汇总', 'Copy summary'));
       set('csv', tr('下载明细', 'Save CSV'));
+      set('report', tr('反馈', 'Feedback'));
       get('csv').title = tr('CSV 包含日期、工具、型号和各分项，仅供本机使用',
         'Private CSV with dates, tools, models and components');
       get('close').setAttribute('aria-label', tr('收起本轮用量', 'Collapse meter'));

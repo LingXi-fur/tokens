@@ -119,6 +119,8 @@ In a source checkout with this feature, run `./run serve --open` and choose **Us
 
 The meter reuses complete scans across all collected sources. Concurrent activity and late records can affect the result. It adds no polling or server writes. The current round stays in this browser for the same origin. [Scope, exports and clearing a round](https://lingxi-fur.github.io/tokens/dashboard.html#meter)
 
+Use **Settings → Feedback** or search for **feedback** in the command palette. [GitHub issues](https://github.com/LingXi-fur/tokens/issues) are public. The dashboard opens a link only when you choose it and never attaches your data. [Report a security vulnerability privately](https://github.com/LingXi-fur/tokens/security/advisories/new).
+
 ## Commands at a glance
 
 | Command | Purpose |

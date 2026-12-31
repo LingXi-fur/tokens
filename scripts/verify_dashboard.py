@@ -47,7 +47,7 @@ LOGIC_TESTS = (
     "tests.test_model_replay",
     "tests.test_cost_end_to_end.PipelineTests", "tests.test_dashboard",
     "tests.test_dashboard_exports", "tests.test_dashboard_model_colors",
-    "tests.test_docs", "tests.test_docs_demo", "tests.test_live_dashboard",
+    "tests.test_docs", "tests.test_docs_demo", "tests.test_feedback_inbox", "tests.test_live_dashboard",
     "tests.test_live_progress", "tests.test_reader_progress", "tests.test_live_snapshot",
     "tests.test_reader_memo", "tests.test_parse_skip_visibility",
     "tests.test_parser_corrupt_signal",

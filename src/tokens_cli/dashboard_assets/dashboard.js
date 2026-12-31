@@ -2918,6 +2918,53 @@ function projectLinkHTML(label=null,className='project-link'){
   const copy=label||(dashboardLanguage==='zh'?'在 GitHub 查看项目':'View project on GitHub');
   return '<a class="'+className+'" href="'+PROJECT_URL+'" target="_blank" rel="noopener noreferrer">'+esc(copy)+'</a>';
 }
+// All destinations are fixed. Never attach dashboard filters, the current URL,
+// a checkpoint, usage totals or generated diagnostics to a feedback request.
+function openDashboardFeedback(opener) {
+  if (activeModal()) return;
+  const en = dashboardLanguage === 'en';
+  const label = (zh, english) => en ? english : zh;
+  let modal = document.getElementById('feedback-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'feedback-modal';
+    modal.className = 'modal';
+    modal.setAttribute('data-i18n-skip', '');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.append(modal);
+    const hide = () => closeModal(modal);
+    modal.onclick = e => { if (e.target === modal || e.target.id === 'feedback-close') hide(); };
+    modal.onkeydown = e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hide();
+      } else if (e.key === 'Tab') trapModalFocus(e, modal);
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') e.preventDefault();
+    };
+  }
+  // Start with a local explanation, then let the user choose an external link.
+  const heading = label('反馈与建议', 'Send feedback');
+  const privacy = label('GitHub 上的反馈公开可见。请只描述操作、预期和实际结果，勿贴看板截图、日志、起点文件或密钥。',
+    'GitHub issues are public. Describe your steps, expected result and actual result. Leave out screenshots, logs, checkpoint files and secrets.');
+  const help = label('链接会在新标签页打开。看板不会自动发送数据。', 'Links open a new tab. No dashboard data is sent automatically.');
+  const link = (path, text) =>
+    '<a href="' + PROJECT_URL + path + '" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">' +
+      esc(text) + '<span aria-hidden="true"> ↗</span></a>';
+  modal.innerHTML = '<div class="help-sheet feedback-sheet" role="dialog" aria-modal="true" aria-labelledby="feedback-title" aria-describedby="feedback-notice">' +
+    '<div class="help-head"><h3 id="feedback-title">' + heading + '</h3>' +
+    '<button class="help-close" type="button" id="feedback-close" aria-label="' + label('关闭反馈', 'Close feedback') + '">×</button></div>' +
+    '<p id="feedback-notice">' + privacy + '</p><div class="feedback-choices">' +
+    link('/issues/new?template=first-run.yml', label('使用时卡住了', 'I got stuck')) +
+    link('/issues/new?template=bug.yml', label('报告错误', 'Report a bug')) +
+    link('/issues/new?template=feature.yml', label('提个建议', 'Suggest a feature')) +
+    link('/issues', label('查看反馈进度', 'Track issues')) +
+    '</div><p class="feedback-hint">' + help + '</p>' +
+    link('/security/advisories/new', label('私下报告安全漏洞', 'Report a vulnerability privately')) + '</div>';
+  // Escape must reach the dialog even in the same event loop turn as the click.
+  showModal(modal, opener);
+  document.getElementById('feedback-close').focus();
+}
 function renderFooter(){
   const h=DATA.hourly||[], peak=peakHourOf(h), en=dashboardLanguage==='en', lines=en?[
     'by <b>LingXi</b> · the full report holds <b>'+human(sumBy(DATA.day,'total'))+'</b> tokens of traces.',
@@ -2935,7 +2982,10 @@ function renderFooter(){
   banner.hidden=!IS_DEMO;
   if(IS_DEMO)banner.innerHTML=dashboardLanguage==='zh'?'<b>合成 Demo</b><span>仅使用生成的示例数据；未读取本机 AI CLI 日志。</span>'+projectLinkHTML('在 GitHub Star 或 Clone','demo-project-link'):'<b>Synthetic Demo</b><span>Generated sample data only; no local AI CLI logs were read.</span>'+projectLinkHTML('Star or clone on GitHub','demo-project-link');
   const footerScope=dashboardLanguage==='en'?'Full report · footer, almanac and achievements are not filtered by the date range.':'全报告 · 页脚、年鉴与成就按完整报告统计，不受日期范围筛选。';
-  document.getElementById('dynamic-footer').innerHTML='<span>'+lines[(new Date().getDate()+DATA.day.length)%lines.length]+'</span><span class=footer-scope>'+footerScope+'</span><span class=footer-project>'+credit+projectLinkHTML()+'</span>';
+  document.getElementById('dynamic-footer').innerHTML='<span>'+lines[(new Date().getDate()+DATA.day.length)%lines.length]+'</span><span class=footer-scope>'+footerScope+'</span><span class=footer-project>'+credit+projectLinkHTML()+
+    ' · <button type="button" id="feedback-open" aria-haspopup="dialog" data-i18n-skip>' +
+    (en ? 'Feedback' : '反馈与建议') + '</button></span>';
+  document.getElementById('feedback-open').onclick = e => openDashboardFeedback(e.currentTarget);
 }
 
 function shareStats(){
@@ -4045,7 +4095,15 @@ function csvCell(value){
 
 const modalState=new WeakMap();
 function modalFocusables(modal){return [...modal.querySelectorAll('button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])')].filter(x=>!x.disabled&&x.getClientRects().length);}
-function openModal(modal,initialFocus,returnFocus){modalState.set(modal,{returnFocus:returnFocus||document.activeElement});modal.classList.add('open');modal.setAttribute('aria-hidden','false');document.body.classList.add('modal-open');setTimeout(()=>{const target=initialFocus||modalFocusables(modal)[0];if(target)target.focus();},0);}
+function showModal(modal,returnFocus){
+  modalState.set(modal,{returnFocus:returnFocus||document.activeElement});
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden','false');
+  document.body.classList.add('modal-open');
+}
+function openModal(modal,initialFocus,returnFocus){
+  showModal(modal,returnFocus);
+  setTimeout(()=>{const target=initialFocus||modalFocusables(modal)[0];if(target)target.focus();},0);}
 function closeModal(modal){modal.classList.remove('open');modal.setAttribute('aria-hidden','true');if(!document.querySelector('.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open,.modal.open'))document.body.classList.remove('modal-open');const state=modalState.get(modal);modalState.delete(modal);if(state?.returnFocus&&document.contains(state.returnFocus))state.returnFocus.focus();}
 function trapModalFocus(e,modal){if(e.key!=='Tab'||!modal.classList.contains('open'))return;const items=modalFocusables(modal);if(!items.length){e.preventDefault();return;}const first=items[0],last=items[items.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
 function activeModal(){return document.querySelector('.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open,.modal.open');}

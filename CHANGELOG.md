@@ -5,6 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- 看板提供反馈入口，区分公开问题与私密漏洞报告。维护者可按需查看反馈。 / Dashboard links separate public feedback from private security reports. Maintainers can check the inbox on demand.
 - 实时看板新增本轮用量，可记录起点、按工具或模型对比、锁定结果和下载明细。 / The live dashboard can measure a round, compare tools and models, freeze a result and export its breakdown.
 
 ### Changed

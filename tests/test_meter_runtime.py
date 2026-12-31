@@ -349,6 +349,62 @@ class MeterRuntimeTests(unittest.TestCase):
         p.click("#meter-day")
         self.assertTrue(p.is_hidden("#meter-plain"))
 
+    def test_feedback_is_deliberate_public_and_sends_no_dashboard_data(self):
+        p = self.page()
+        dest = "https://github.com/LingXi-fur/tokens"
+        links = [dest + "/issues/new?template=" + name + ".yml"
+                 for name in ("first-run", "bug", "feature")]
+        links += [dest + "/issues", dest + "/security/advisories/new"]
+        self.assertEqual(p.locator("#feedback-modal").count(), 0)
+        self.start(p)
+        before = list(self.requests)
+        p.click("#meter-report")
+        dialog = p.locator("#feedback-modal [role=dialog]")
+        dialog.wait_for()
+        self.assertIn("公开", dialog.inner_text())
+        self.assertNotIn(SECRET, dialog.inner_text())
+        self.assertEqual(p.eval_on_selector_all("#feedback-modal a", "xs=>xs.map(x=>x.href)"), links)
+        self.assertTrue(p.eval_on_selector_all("#feedback-modal a", """xs=>xs.every(x=>
+            x.target==='_blank' && x.rel==='noopener noreferrer' && x.referrerPolicy==='no-referrer')"""))
+        for width in (320, 390, 1120):
+            p.set_viewport_size({"width": width, "height": 660})
+            self.assertTrue(dialog.evaluate("x=>x.scrollWidth<=x.clientWidth+1"))
+        p.focus("#feedback-close")
+        p.keyboard.press("Shift+Tab")
+        self.assertEqual(p.evaluate("document.activeElement.href"), links[-1])
+        p.keyboard.press("Escape")
+        self.assertTrue(p.is_hidden("#feedback-modal"))
+        self.assertEqual(p.evaluate("document.activeElement.id"), "meter-report")
+        p.click("#meter-close")
+        p.click("#mods-btn")
+        p.click("#pop-feedback")
+        dialog.wait_for()
+        p.click("#feedback-close")
+        self.assertEqual(p.evaluate("document.activeElement.id"), "mods-btn")
+        # An immediate Escape must work before any scheduled focus timer.
+        self.assertEqual(p.eval_on_selector("#feedback-open", """button=>{
+            button.focus();
+            button.click();
+            const focused = document.activeElement;
+            focused.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+            return [focused.id, document.activeElement.id];
+        }"""), ["feedback-close", "feedback-open"])
+        self.assertTrue(p.is_hidden("#feedback-modal"))
+        p.locator("#lang-btn").evaluate("el=>el.click()")
+        p.keyboard.press("Control+k")
+        p.fill("#tk-cmdk-input", "feedback")
+        p.locator(".tk-cmdk-item").filter(has_text="Send feedback").first.wait_for()
+        p.keyboard.press("Enter")
+        dialog.wait_for()
+        self.assertIn("public", dialog.inner_text())
+        p.keyboard.press("Control+k")
+        self.assertEqual(p.get_attribute("#tk-cmdk-modal", "aria-hidden"), "true")
+        self.assertEqual(p.locator("#tk-cmdk-modal.open").count(), 0)
+        self.assertEqual(p.evaluate("document.activeElement.id"), "feedback-close")
+        self.assertTrue(dialog.is_visible())
+        self.assertEqual(before, self.requests)
+        self.assertTrue(self.stored(p)["start"])
+
     def test_keyboard_command_palette_language_and_mobile_layout(self):
         p = self.page(link=False)
         self.assertTrue(p.is_hidden("#usage-meter"))
