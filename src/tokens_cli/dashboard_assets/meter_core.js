@@ -32,16 +32,19 @@ const UsageMeterCore = (() => {
   }
   // Use the collector's calendar, including the offset at this particular
   // instant. Browser-local midnight or fall-back DST can be different.
+  let calendar;
   function stamp(value, zone) {
     check(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value));
     date(value.slice(0, 10));
     const time = Date.parse(value);
     check(Number.isFinite(time));
-    const format = new Intl.DateTimeFormat('en-GB', {
-      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-    });
-    const parts = Object.fromEntries(format.formatToParts(time).map(p => [p.type, p.value]));
+    if (calendar?.zone !== zone) {
+      calendar = {zone, format: new Intl.DateTimeFormat('en-GB', {
+        timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      })};
+    }
+    const parts = Object.fromEntries(calendar.format.formatToParts(time).map(p => [p.type, p.value]));
     const wall = parts.year + '-' + parts.month + '-' + parts.day + 'T' +
       parts.hour + ':' + parts.minute + ':' + parts.second;
     const offset = (Date.parse(wall + 'Z') - Math.floor(time / 1000) * 1000) / 60000;
@@ -280,5 +283,123 @@ const UsageMeterCore = (() => {
       Number(a.n == null) - Number(b.n == null) || Math.abs(b.n) - Math.abs(a.n) ||
       a.id.localeCompare(b.id));
   }
-  return Object.freeze({scopeOf, project, compact, validate, compare, rank, amount, timeOrder});
+
+  // A lookback is read only on demand. Resolve the numeric model index
+  // against the *same* accepted wire and bound each count by its daily ledger.
+  function readRecent(packet, data, checkedAt) {
+    check(packet?.snapshot === data.snapshot.id && packet.checked_at === checkedAt, 'stale');
+    const {end, rows, unplaced} = packet;
+    check(packet.v === 1 && Number.isSafeInteger(end) && end * 60000 <= Date.parse(checkedAt));
+    check(Array.isArray(rows) && rows.length <= 2048 && Array.isArray(unplaced) && unplaced.length <= 4);
+    const scope = scopeOf(data), ledger = data.cost;
+    const clock = new Map();
+    function wall(minute) {
+      if (!clock.has(minute)) {
+        const utc = new Date(minute * 60000).toISOString().replace('.000Z', 'Z');
+        clock.set(minute, stamp(utc, scope.timezone));
+      }
+      return clock.get(minute);
+    }
+    const first = wall(end - 360).slice(0, 10), last = wall(end - 1).slice(0, 10);
+    const seen = new Set(), remaining = new Map(), byDay = new Map();
+    const order = fields.map(f => ledger.components.indexOf(f));
+    check(!order.includes(-1));
+    for (const [d, index, pieces, n, c, unknown] of ledger.rows) {
+      if (d < first || d > last) continue;
+      const id = key(d, index);
+      if (!remaining.has(id)) remaining.set(id, [0, 0, zero()]);
+      const pool = remaining.get(id);
+      pool[0] += n;
+      pool[1] += c;
+      if (!unknown && validParts(pieces, n)) order.forEach((i, j) => { pool[2][j] += pieces[i]; });
+      byDay.set(d, (byDay.get(d) || 0) + c);
+    }
+    const activity = rows.map(row => {
+      check(Array.isArray(row) && row.length === 6);
+      const [slot, day, modelId, tokens, calls, parts] = row;
+      const id = key(slot, day, modelId);
+      check(count(slot) < 72 && !seen.has(id) && count(calls) > 0);
+      // A five-minute slot can straddle the collector's midnight. No other
+      // day in the ledger is eligible, even when its counters happen to fit.
+      const stop = end - 5 * slot;
+      check(day === wall(stop - 5).slice(0, 10) || day === wall(stop - 1).slice(0, 10));
+      seen.add(id);
+      const pool = remaining.get(key(day, count(modelId)));
+      check(!!pool && count(tokens) <= pool[0] && calls <= pool[1]);
+      pool[0] -= tokens;
+      pool[1] -= calls;
+      byDay.set(day, byDay.get(day) - calls);
+      if (parts !== null) {
+        check(validParts(parts, tokens));
+        parts.forEach((n, i) => { pool[2][i] = count(pool[2][i] - n); });
+      }
+      const model = ledger.models[modelId];
+      return {day, slot, tool: model.source, model: model.hidden ? 'other' : safeLabel(model.model),
+        calls, tokens, parts, revised: false};
+    });
+    const missing = new Map();
+    for (const row of unplaced) {
+      check(Array.isArray(row) && row.length === 2);
+      const [d, n] = row;
+      check(count(n) > 0);
+      if (date(d) < first || d > last) continue;
+      check(!missing.has(d) && n <= byDay.get(d));
+      missing.set(d, n);
+    }
+    return {end, rows: activity, missing, wall, scope};
+  }
+
+  function matches(row, focus) {
+    return (!focus.tool || focus.tool === row.tool) && (!focus.model || focus.model === row.model);
+  }
+  function sumRows(rows) {
+    if (!rows.length) return {tokens: null, calls: null, parts: null};
+    let tokens = 0, calls = 0, parts = zero();
+    for (const r of rows) {
+      tokens += r.tokens;
+      calls += r.calls;
+      parts = parts && r.parts ? parts.map((v, i) => v + r.parts[i]) : null;
+    }
+    return {tokens, calls, parts};
+  }
+  function focusReport(report, focus) {
+    if (!report || report.status === 'waiting' || !focus || (!focus.tool && !focus.model)) return report;
+    const rows = report.rows.filter(row => matches(row, focus));
+    const totals = sumRows(rows);
+    if (report.status === 'revised') totals.parts = null;
+    return {...report, ...totals, rows, historical: null, filtered: true,
+      status: rows.length ? report.status : 'nomatch'};
+  }
+  function lookback(source, minutes, focus = {}) {
+    check([15, 60, 180].includes(minutes));
+    const size = minutes / 5, {scope, end, wall, missing} = source;
+    function period(offset) {
+      const start = end - offset - minutes, finish = end - offset;
+      const from = wall(start), to = wall(finish);
+      const d0 = from.slice(0, 10), d1 = wall(finish - 1).slice(0, 10);
+      let unplaced = 0;
+      for (const [day, n] of missing) if (day >= d0 && day <= d1) unplaced += n;
+      const limited = !!((scope.since && scope.since > d0) || (scope.until && scope.until < d1));
+      const available = source.rows.filter(r => r.slot >= offset / 5 && r.slot < offset / 5 + size);
+      const selected = available.filter(r => matches(r, focus));
+      const slots = Array.from({length: size}, () => []);
+      const groups = new Map();
+      for (const r of selected) {
+        slots[size - 1 - (r.slot - offset / 5)].push(r);
+        merge(groups, r.day, r.tool, r.model, r.tokens, r.calls, r.parts);
+      }
+      const rows = Array.from(groups.values(), ([day, tool, model, tokens, calls, parts]) =>
+        ({day, tool, model, tokens, calls, parts, revised: false}));
+      const filtered = !!(focus.tool || focus.model);
+      const status = !rows.length ? (filtered ? 'nomatch' : 'unrecorded') :
+        unplaced || limited ? 'recent_partial' : 'recent';
+      return {...sumRows(rows), rows, from, to, timezone: scope.timezone, filtered, status,
+        slots: slots.map(rows => ({...sumRows(rows), rows})), unplaced, limited, minutes};
+    }
+    const report = period(0);
+    report.prior = period(minutes);
+    return report;
+  }
+  return Object.freeze({scopeOf, project, compact, validate, compare, rank, amount, timeOrder,
+    readRecent, lookback, focusReport});
 })();

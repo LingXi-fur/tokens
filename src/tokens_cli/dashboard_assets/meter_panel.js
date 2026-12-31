@@ -1,5 +1,5 @@
-/* Only the local live shell includes this controller. Its sole data feed is
- * the existing poller's accepted snapshot. Never request or scan on click. */
+/* The normal meter uses the poller's accepted snapshot. Look back reads
+ * bounded in-memory counters on demand. Neither action requests a scan. */
 const UsageMeterPanel = (() => {
   'use strict';
   const core = UsageMeterCore;
@@ -58,7 +58,9 @@ const UsageMeterPanel = (() => {
     let state = null, previous = null, historyAvailable = false, memory = false;
     let raw = null, loaded = false, problem = '', active = null, current = null, report = null;
     let scope = 'round', group = 'tool', metric = 'tokens', limit = 6, usedLink = false;
-    let action = null, copyId = 0, cached = null;
+    let action = null, copyId = 0, cached = null, hideReceipt = null;
+    let inflight = null, recent = null, recentState = '', minutes = 60;
+    const focus = {tool: '', model: ''};
     const round = () => scope === 'round' && state !== null;
     const frozen = () => round() && !!state.finish;
     const behind = () => current && state?.finish && core.timeOrder(current.at, state.finish.at) < 0;
@@ -126,6 +128,7 @@ const UsageMeterPanel = (() => {
       previous = historyAvailable ? state : null;
       state = next;
       raw = serialized;
+      focus.tool = focus.model = '';
       problem = '';
       scope = 'round';
       limit = 6;
@@ -137,7 +140,10 @@ const UsageMeterPanel = (() => {
       read();
       state = previous = action = null;
       historyAvailable = false;
-      scope = 'round';
+      if (scope !== 'recent') {
+        focus.tool = focus.model = '';
+        scope = 'round';
+      }
       refresh();
     }
     window.addEventListener('storage', e => {
@@ -183,6 +189,9 @@ const UsageMeterPanel = (() => {
       toggle.hidden = !available;
       if (!available) {
         close();
+        resetRecent();
+        focus.tool = focus.model = '';
+        scope = 'round';
         panel.replaceChildren();
         get('mini').textContent = '';
         data = checked = state = previous = raw = current = active = cached = report = action = null;
@@ -199,6 +208,7 @@ const UsageMeterPanel = (() => {
       busy = meta.refreshing !== false;
       failed = !!(meta.error || meta.error_details);
       if (next !== data || checked !== meta.checked_at) {
+        resetRecent('stale');
         cached = null;
         data = next;
         checked = meta.checked_at;
@@ -231,7 +241,11 @@ const UsageMeterPanel = (() => {
     }
     function close() {
       if (panel.hidden) return;
+      dismissReceipt();
       action = null;
+      if (scope === 'recent') scope = state ? 'round' : 'day';
+      resetRecent();
+      focus.tool = focus.model = '';
       panel.hidden = true;
       toggle.setAttribute('aria-expanded', 'false');
       copyId++;
@@ -266,17 +280,20 @@ const UsageMeterPanel = (() => {
       const warning = message();
       set('warning', warning);
       get('warning').hidden = !warning;
-      get('start').hidden = !!state && !state.finish;
+      get('start').hidden = scope === 'recent' || (!!state && !state.finish);
       get('start').disabled = !canWrite();
       get('stop').hidden = !round() || !!state.finish;
       get('stop').disabled = !canWrite() || active?.tokens == null;
-      get('undo').hidden = !historyAvailable;
+      get('undo').hidden = !historyAvailable || scope === 'recent';
       get('clear').hidden = !raw;
       get('export').hidden = !state;
       get('import').disabled = !canWrite();
-      get('tabs').hidden = !state;
+      get('round').hidden = !state;
+      get('options').hidden = scope === 'recent';
       get('copy').hidden = report?.tokens == null;
       get('csv').hidden = !report?.rows.length;
+      get('receipt').hidden = !canPrint();
+      if (!canPrint()) dismissReceipt();
       get('confirm').hidden = !action;
       if (action) {
         set('confirm-text', action.clear ?
@@ -293,6 +310,7 @@ const UsageMeterPanel = (() => {
           <h2 id="meter-title" tabindex="-1"></h2>
           <div class="um-switch" id="meter-tabs" role="group">
             <button id="meter-round" type="button"></button><button id="meter-day" type="button"></button>
+            <button id="meter-recent" type="button"></button>
           </div>
           <div class="um-buttons">
             <button id="meter-undo" type="button" hidden></button>
@@ -307,10 +325,25 @@ const UsageMeterPanel = (() => {
           <button id="meter-confirm-ok" type="button"></button>
         </div>
         <p id="meter-warning" role="status" hidden></p>
+        <div id="meter-time-tools" hidden>
+          <div class="um-switch" id="meter-durations" role="group" hidden>
+            <button type="button" data-minutes="15"></button>
+            <button type="button" data-minutes="60"></button>
+            <button type="button" data-minutes="180"></button>
+          </div>
+          <div id="meter-filters" hidden>
+            <select id="meter-only-tool"></select>
+            <select id="meter-only-model"></select>
+            <button id="meter-reset-filter" type="button" hidden></button>
+          </div>
+          <span id="meter-recent-status" role="status" hidden></span>
+          <button id="meter-again" type="button" hidden></button>
+        </div>
         <div class="um-body">
           <div class="um-summary">
             <p id="meter-window"></p>
             <div id="meter-total"></div>
+            <div id="meter-trend" hidden></div>
             <div id="meter-breakdown"></div>
             <p id="meter-note"></p>
             <p id="meter-past" hidden></p>
@@ -330,10 +363,12 @@ const UsageMeterPanel = (() => {
             </div>
             <div id="meter-rows"></div>
             <button type="button" id="meter-more" hidden></button>
+            <div id="meter-change" hidden></div>
           </div>
         </div>
         <div class="um-foot">
           <button type="button" id="meter-copy"></button>
+          <button type="button" id="meter-receipt" aria-haspopup="dialog" hidden></button>
           <button type="button" id="meter-csv"></button>
           <button type="button" id="meter-report" aria-haspopup="dialog"></button>
           <span id="meter-feedback" role="status"></span>
@@ -382,6 +417,28 @@ const UsageMeterPanel = (() => {
       };
       get('round').onclick = () => switchScope('round');
       get('day').onclick = () => switchScope('day');
+      get('recent').onclick = () => switchScope('recent');
+      get('again').onclick = readWindow;
+      for (const button of get('durations').children) {
+        button.onclick = () => {
+          minutes = Number(button.dataset.minutes);
+          limit = 6;
+          paint();
+        };
+      }
+      for (const dimension of ['tool', 'model']) {
+        get('only-' + dimension).onchange = e => {
+          focus[dimension] = e.target.value;
+          limit = 6;
+          paint();
+        };
+      }
+      get('reset-filter').onclick = () => {
+        focus.tool = focus.model = '';
+        limit = 6;
+        paint();
+        get('only-tool').focus({preventScroll: true});
+      };
       for (const btn of get('groups').children) {
         btn.onclick = () => {
           if (group !== btn.dataset.by) {
@@ -403,14 +460,108 @@ const UsageMeterPanel = (() => {
       get('file').onchange = importStart;
       get('export').onclick = exportStart;
       get('copy').onclick = copy;
+      get('receipt').onclick = receipt;
       get('csv').onclick = exportRows;
       get('report').onclick = e => openDashboardFeedback(e.currentTarget);
     }
+    // Only entering Look back (or explicitly retrying) can read this small
+    // loopback resource. A normal poll invalidates the view, never fetches it.
+    function resetRecent(reason = '') {
+      if (inflight) inflight.abort();
+      inflight = recent = null;
+      recentState = reason;
+    }
+    async function readWindow() {
+      if (panel.hidden || !current || scope !== 'recent' || inflight) return;
+      resetRecent('loading');
+      const controller = inflight = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      paint();
+      try {
+        const response = await fetch('/api/recent', {
+          cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('failed');
+        const packet = await response.json();
+        if (inflight !== controller || controller.signal.aborted) throw new Error('failed');
+        if (packet.unavailable) throw new Error(packet.unavailable);
+        recent = core.readRecent(packet, data, checked);
+        recentState = '';
+      } catch (err) {
+        if (inflight === controller) {
+          recentState = ['limit', 'incomplete', 'stale'].includes(err.message) ? err.message : 'failed';
+        }
+      } finally {
+        clearTimeout(timer);
+        if (inflight === controller) {
+          inflight = null;
+          paint();
+          if (document.activeElement === document.body) get('recent').focus({preventScroll: true});
+        }
+      }
+    }
+    function renderFilters(rows) {
+      const filtering = !!(focus.tool || focus.model);
+      const visible = (rows.length > 0 || filtering) && (scope !== 'recent' || !!recent);
+      get('filters').hidden = !visible;
+      get('reset-filter').hidden = !filtering;
+      if (!visible) return;
+      set('reset-filter', tr('重置筛选', 'Reset filters'));
+      for (const dimension of ['tool', 'model']) {
+        const select = get('only-' + dimension);
+        const all = dimension === 'tool' ? tr('全部工具', 'All tools') : tr('全部模型', 'All models');
+        const values = new Set(rows.map(row => row[dimension]));
+        const selected = focus[dimension];
+        if (selected) values.add(selected);
+        select.setAttribute('aria-label', dimension === 'tool' ?
+          tr('只看工具', 'Filter by tool') : tr('只看模型', 'Filter by model'));
+        select.replaceChildren(new Option(all, ''));
+        for (const id of Array.from(values).sort()) select.add(new Option(name(dimension, id), id));
+        select.value = selected;
+        select.title = selected ? name(dimension, selected) : all;
+        select.classList.toggle('um-selected', !!selected);
+      }
+    }
+    function selectReport() {
+      if (scope === 'recent') {
+        const choices = recent ? recent.rows.filter(row => row.slot < minutes * 2 / 5) : [];
+        renderFilters(choices);
+        return recent ? core.lookback(recent, minutes, focus) : null;
+      }
+      const base = round() ? active : current ? core.compare(current) : null;
+      renderFilters(base?.rows || []);
+      return core.focusReport(base, focus);
+    }
+    function renderTimeControls() {
+      const viewing = scope === 'recent';
+      get('durations').hidden = !viewing;
+      get('again').hidden = !viewing || !!recent || !!inflight || !current;
+      get('durations').setAttribute('aria-label', tr('回看时长', 'Lookback duration'));
+      for (const button of get('durations').children) {
+        const n = Number(button.dataset.minutes);
+        button.textContent = n === 15 ? tr('15 分钟', '15 min') : n / 60 + tr(' 小时', ' hr');
+        button.setAttribute('aria-pressed', String(n === minutes));
+      }
+      set('again', recentState === 'stale' ? tr('更新回看', 'Update') : tr('重试', 'Retry'));
+      get('recent-status').hidden = !viewing || !!recent || !current;
+      get('time-tools').hidden = !viewing && get('filters').hidden;
+      if (get('recent-status').hidden) return;
+      const notices = {
+        loading: ['正在读取本机汇总…', 'Reading local counters…'],
+        stale: ['有新的扫描结果，请更新回看。', 'A new scan is available. Update this view.'],
+        incomplete: ['这次采集不完整，请等下次扫描。', 'Incomplete scan. Wait for the next one.'],
+        limit: ['活跃组合太多，回看未保留。可查看当日用量。', 'Too many active groups for lookback. See the scan day.'],
+        failed: ['无法核对回看记录。请重试或查看当日用量。', 'Could not verify the records. Retry or see the scan day.'],
+      };
+      set('recent-status', tr(...(notices[recentState] || notices.stale)));
+    }
     function switchScope(next) {
+      if (next !== 'recent' && inflight) resetRecent();
       scope = next;
       action = null;
       limit = 6;
-      paint();
+      if (next === 'recent' && !recent && current && !inflight) readWindow();
+      else paint();
     }
     function ask(next) {
       action = next;
@@ -476,6 +627,25 @@ const UsageMeterPanel = (() => {
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }
+    function canPrint() {
+      return !!(report?.parts && report.calls > 0 && report.status !== 'revised' &&
+        !problem && !report.unplaced && !report.limited && !failed && !pending && !['error', 'offline'].includes(kind));
+    }
+    function dismissReceipt() {
+      if (hideReceipt) hideReceipt();
+      hideReceipt = null;
+    }
+    function receipt() {
+      if (!canPrint()) return;
+      try {
+        hideReceipt = UsageReceipt.open({
+          en, tokens: report.tokens, calls: report.calls, reads: report.parts[2],
+          minutes: report.minutes, round: round(), final: frozen(), filtered: !!report.filtered,
+        }, get('receipt'), download);
+      } catch {
+        feedback(tr('无法预览图片，可复制汇总。', 'Preview unavailable. Try Copy summary.'));
+      }
+    }
     function exportStart() {
       if (state) download(JSON.stringify(state.start) + '\n', 'application/json',
         'tokens-start-' + state.start.at.slice(0, 10) + '.json');
@@ -492,13 +662,15 @@ const UsageMeterPanel = (() => {
           ...(parts || Array(5).fill('')), parts ? r.tokens - parts[2] : ''];
       });
       const text = [fields, ...rows].map(row => row.join(',')).join('\r\n');
-      download(text + '\r\n', 'text/csv;charset=utf-8', 'tokens-meter-' + report.to.slice(0, 10) + '.csv');
+      const subset = (report.minutes ? report.minutes + 'm-' : '') + (report.filtered ? 'filtered-' : '');
+      download(text + '\r\n', 'text/csv;charset=utf-8', 'tokens-meter-' + subset + report.to.slice(0, 10) + '.csv');
       feedback(tr('明细含日期、工具和型号，请留在本机。', 'Private file with dates, tools and models.'));
     }
     async function copy() {
       if (report?.tokens == null) return;
       const id = ++copyId;
-      const lines = [get('title').textContent + ' · ' + fmt(report.tokens) + ' Token · ' +
+      const span = report.minutes ? ' · ' + report.minutes + tr(' 分钟', ' min') : '';
+      const lines = [get('title').textContent + span + ' · ' + fmt(report.tokens) + ' Token · ' +
         fmt(report.calls) + tr(' 次调用', ' calls')];
       if (report.parts) lines.push(label('cache_read') + ' ' + fmt(report.parts[2]) +
         ' · ' + label('nonread') + ' ' + fmt(report.tokens - report.parts[2]));
@@ -523,24 +695,30 @@ const UsageMeterPanel = (() => {
       }
     }
     function paint() {
-      report = round() ? active : (current ? core.compare(current) : null);
+      dismissReceipt();
+      report = selectReport();
+      renderTimeControls();
       copyId++;
       feedback('');
       get('plain').hidden = true;
       get('plain').value = '';
-      const title = !round() ? tr('扫描当日用量', 'Scan day usage') :
+      const title = scope === 'recent' ? tr('回看用量', 'Recent usage') :
+        !round() ? tr('扫描当日用量', 'Scan day usage') :
         report?.status === 'revised' ? tr('记录净变化', 'Net change') :
         frozen() ? tr('本轮用量 · 已结束', 'Usage · Final') : tr('本轮用量', 'Usage meter');
       set('title', title);
       set('round', tr('本轮', 'Round'));
       set('day', tr('当日', 'Scan day'));
+      set('recent', tr('回看', 'Look back'));
       get('tabs').setAttribute('aria-label', tr('统计范围', 'Usage scope'));
-      for (const id of ['round', 'day']) get(id).setAttribute('aria-pressed', String(scope === id));
+      const view = scope === 'recent' ? 'recent' : round() ? 'round' : 'day';
+      for (const id of ['round', 'day', 'recent']) get(id).setAttribute('aria-pressed', String(view === id));
       set('start', raw ? tr('新一轮', 'New round') : tr('开始计量', 'Start measuring'));
       set('stop', tr('结束计量', 'Finish'));
       set('undo', tr('撤销', 'Undo'));
       set('cancel', tr('取消', 'Cancel'));
       set('copy', tr('复制汇总', 'Copy summary'));
+      set('receipt', tr('用量小票', 'Receipt'));
       set('csv', tr('下载明细', 'Save CSV'));
       set('report', tr('反馈', 'Feedback'));
       get('csv').title = tr('CSV 包含日期、工具、型号和各分项，仅供本机使用',
@@ -567,6 +745,7 @@ const UsageMeterPanel = (() => {
       }
       updateControls();
       renderSummary();
+      renderChange();
       renderRows();
     }
     function renderSummary() {
@@ -593,11 +772,14 @@ const UsageMeterPanel = (() => {
           tr('起点只在此标签页，关闭或刷新前请先下载。', 'This tab only. Download the start before closing or reloading.') :
           tr('起点已保存，关闭页面后再回来也能对比。', 'Start saved. Return here to compare after the next scan.');
         note = [saved, cadence()].filter(Boolean).join(' ');
-      } else if (status === 'unrecorded') {
-        total.append(element('strong', 'um-wait', tr('当日暂无记录', 'No records on this day')));
-        note = tr('没有记录的日期无法确认用量。', 'Usage is unknown for days without records.');
+      } else if (status === 'unrecorded' || status === 'nomatch') {
+        const empty = status === 'nomatch' ? tr('没有匹配的记录', 'No matching records') :
+          report.minutes ? tr('这段时间没有记录', 'No records in this period') : tr('当日暂无记录', 'No records on this day');
+        total.append(element('strong', 'um-wait', empty));
+        note = tr('没有记录时无法确认用量。', 'Usage is unknown without records.');
       } else {
-        total.append(element('strong', '', show(tokens)), element('span', '', 'Token'));
+        const unit = report.unplaced || report.limited ? tr('Token · 仅已知记录', 'Tokens · partial') : 'Token';
+        total.append(element('strong', '', show(tokens)), element('span', '', unit));
         if (parts && tokens > 0) {
           const bar = element('div', 'um-bar');
           bar.setAttribute('aria-hidden', 'true');
@@ -624,11 +806,19 @@ const UsageMeterPanel = (() => {
         }
         if (revised) note = tr('有记录被删除或重算，仅显示净变化。', 'Some records were revised. Net changes only.');
         else if (status === 'unchanged') note = tr('扫描已更新，记录未增加。', 'New scan, no recorded increase.');
+        else if (report.minutes) note = tr('按记录时间回看，截止到扫描开始前的完整分钟。', 'By record time, through the last complete minute before the scan.');
+        else if (from && report.filtered) note = tr('计量保存所有来源，含并行工作。', 'The saved round includes all sources and parallel work.');
         else if (from) note = tr('按全部来源的两次扫描计算，含并行工作与迟到的记录。', 'Across all sources, including concurrent and late records.');
+        else if (report.filtered) note = tr('起点仍覆盖所有来源。', 'Checkpoints still cover all sources.');
         else note = tr('所有来源的当日记录。计量从上方扫描时间算起，可能包含点击前的用量。',
           'All sources. Measuring starts at the scan time shown above and may include earlier activity.');
         if (!parts && !revised) note += tr(' 横线表示分项不完整。', ' Dashes indicate missing splits.');
       }
+      if (report.filtered) note = tr('已筛选，汇总与导出仅含当前选择。', 'Summary and export are filtered. ') + note;
+      if (report.limited) note += tr(' 采集范围只覆盖部分时段。', ' The collection covers only part of the interval.');
+      if (report.unplaced) note += tr(' 相关日期全部来源中有 ' + fmt(report.unplaced) + ' 条记录无法定位时间，未计入。',
+        ' ' + fmt(report.unplaced) + ' records across all sources on these dates had no reliable time and were excluded.');
+      get('note').classList.toggle('um-partial', !!(report.unplaced || report.limited));
       set('note', note);
       if (historical?.days) {
         get('past').hidden = false;
@@ -641,7 +831,157 @@ const UsageMeterPanel = (() => {
       if (dimension === 'model' && value === 'other') return tr('其他或已隐藏型号', 'Other / hidden');
       return value;
     }
+    function renderChange() {
+      const root = get('change');
+      root.replaceChildren();
+      const prior = report?.prior;
+      root.hidden = !prior || prior.status !== 'recent' || report.status !== 'recent';
+      if (root.hidden) return;
+      const stamp = (v, to) => (v.slice(0, 10) !== to.slice(0, 10) ? v.slice(5, 10) + ' ' : '') +
+        v.slice(11, 16) + (v.slice(-6) === to.slice(-6) ? '' : ' ' + v.slice(-6));
+      const interval = stamp(prior.from, report.to) + ' → ' + stamp(prior.to, report.to);
+      const head = element('div', 'um-pair');
+      head.append(element('b', '', tr('用量变化', 'Usage changes')),
+        element('span', '', tr('上段 ', 'Previous ') + interval));
+      root.append(head);
+      const stats = element('div', 'um-changes');
+      function add(title, value, prev, avg = false) {
+        const row = element('div', 'um-change');
+        const format = n => avg ? n.toLocaleString('en-US', {maximumFractionDigits: 1}) : fmt(n);
+        row.append(element('span', '', title),
+          element('span', '', format(prev) + ' → ' + format(value)));
+        const diff = value - prev;
+        const tiny = diff !== 0 && Math.abs(diff) < 0.05;
+        const avgDiff = tiny ? (diff > 0 ? '↑ <0.1' : '↓ <0.1') : (diff > 0 ? '+' : '') + format(diff);
+        row.append(element('b', '', avg ? avgDiff : signed(diff)));
+        stats.append(row);
+      }
+      add(label('calls'), report.calls, prior.calls);
+      add(tr('平均每次 Token', 'Tokens per call'), report.tokens / report.calls, prior.tokens / prior.calls, true);
+      if (prior.parts && report.parts) {
+        for (const id of ['cache_read', 'nonread']) add(label(id), core.amount(report, id), core.amount(prior, id));
+      }
+      root.append(stats);
+    }
+    function renderTrend() {
+      const root = get('trend');
+      const wasOpen = !!root.querySelector('details[open]');
+      const hadFocus = root.contains(document.activeElement);
+      root.replaceChildren();
+      root.hidden = !report?.slots || !report.rows.length;
+      if (root.hidden) return;
+      const {prior, slots, minutes} = report;
+      const show = n => core.amount(n, metric);
+      const now = show(report), before = show(prior);
+      const canCompare = report.status === 'recent' && prior.status === 'recent' &&
+        now != null && before != null;
+      const unit = metric === 'calls' ? tr(' 次', ' calls') : ' Token';
+      const info = element('p', 'um-comparison');
+      if (!canCompare) {
+        info.textContent = prior.status === 'unrecorded' || prior.status === 'nomatch' ?
+          tr('上段没有匹配记录，无法对比。', 'No matching records in the preceding period.') :
+          tr('时间或分项不完整，无法对比。', 'Incomplete time or metric coverage. No comparison.');
+      } else {
+        const delta = now - before;
+        const percent = before > 0 && Math.abs(delta / before) >= .0005 ? ' (' + (delta > 0 ? '+' : '−') +
+          (Math.abs(delta / before) * 100).toFixed(1).replace(/\.0$/, '') + '%)' : '';
+        const direction = delta === 0 ? tr('持平', 'Unchanged') : signed(delta) + unit + percent;
+        info.append(element('span', '', label(metric) + tr(' · 上段 ', ' · Previous ') + fmt(before)),
+          element('b', '', direction));
+      }
+      root.append(info);
+      const points = slots.map(show);
+      const other = prior.slots.map(show);
+      const max = Math.max(0, ...points, ...(canCompare ? other : []));
+      const chart = element('details', 'um-plot');
+      const head = element('summary');
+      const bars = element('span', 'um-bars');
+      bars.setAttribute('aria-hidden', 'true');
+      function clock(i, previous) {
+        const t = recent.end - (previous ? minutes : 0) - minutes + 5 * i;
+        const at = recent.wall(t);
+        return at.slice(11, 16) + (at.slice(-6) !== report.to.slice(-6) ? ' ' + at.slice(-6) : '');
+      }
+      const labels = element('span', 'um-axis');
+      const start = clock(0, false), end = report.to.slice(11, 16);
+      const legend = element('span', 'um-legend');
+      if (canCompare) {
+        legend.append(element('span', 'um-key', tr('本段', 'Current')),
+          element('span', 'um-key um-previous-key', tr('上段', 'Prior')), tr('5 分钟明细', '5 min'));
+      } else legend.textContent = tr('每 5 分钟 · 查看明细', 'View 5 min totals');
+      labels.append(element('span', '', start), legend, element('span', '', end));
+      const caption = tr('查看每 5 分钟的', 'View 5-minute totals for ') + label(metric);
+      const peak = report.status === 'recent' && now != null ? Math.max(0, ...points) : 0;
+      const peakAt = points.indexOf(peak);
+      let peakNote;
+      if (peak > 0) {
+        const top = core.rank(slots[peakAt].rows, 'tool', metric)[0];
+        const lead = name('tool', top.id) + tr(' 占 ', ' · ') + (100 * top.n / peak).toFixed(1).replace(/\.0$/, '') + '%';
+        peakNote = element('span', 'um-peak');
+        peakNote.append(element('span', '', tr('峰值 ', 'Peak ') + clock(peakAt, false) + ' · ' + fmt(peak) + unit),
+          element('span', '', lead));
+      }
+      head.setAttribute('aria-label', caption + (peakNote ? '. ' + Array.from(peakNote.children, item => item.textContent).join(' · ') : ''));
+      const table = element('div', 'um-ticks');
+      function series(n, cls) {
+        const bar = element('i', cls);
+        if (n > 0 && max > 0) bar.style.height = Math.max(3, n / max * 100) + '%';
+        return bar;
+      }
+      const tick = (i, isPrev) => clock(i, isPrev) + ' · ' + fmt((isPrev ? other : points)[i]);
+      for (let i = 0; i < slots.length; ++i) {
+        const pair = element('span');
+        pair.append(series(points[i], 'um-now'));
+        if (canCompare) pair.append(series(other[i], 'um-before'));
+        pair.title = tick(i, false) + (canCompare ? ' / ' + tick(i, true) : '');
+        bars.append(pair);
+      }
+      head.append(bars, labels);
+      if (peakNote) head.append(peakNote);
+      chart.append(head, table);
+      chart.ontoggle = () => {
+        if (!chart.open || table.childElementCount || !chart.isConnected) return;
+        const row = (left, right, index) => {
+          const current = slots[index], earlier = canCompare ? prior.slots[index] : null;
+          const active = current?.rows.length || earlier?.rows.length;
+          const line = element(active ? 'summary' : 'div', 'um-pair');
+          line.append(element('span', '', left), element('span', '', right));
+          if (!active) { table.append(line); return; }
+          const slice = element('details', 'um-slice');
+          if (peak > 0 && index === peakAt) line.classList.add('um-high');
+          slice.append(line);
+          table.append(slice);
+          slice.ontoggle = () => {
+            if (!slice.open || slice.children.length > 1 || !slice.isConnected) return;
+            const body = element('div', 'um-sources');
+            for (const segment of [current, earlier]) {
+              if (!segment?.rows.length) continue;
+              const when = segment === current ? tr('本段', 'Current') : tr('上段', 'Previous');
+              body.append(element('b', '', when + ' · ' + clock(index, segment !== current) + ' · ' + label(metric)));
+              for (const tool of core.rank(segment.rows, 'tool', metric)) {
+                for (const model of core.rank(tool.rows, 'model', metric)) {
+                  const entry = element('div');
+                  entry.append(element('span', '', name('tool', tool.id) + ' · ' + name('model', model.id)),
+                    element('b', '', fmt(model.n)));
+                  body.append(entry);
+                }
+              }
+            }
+            slice.append(body);
+          };
+        };
+        const dateLabel = r => r.from.slice(5, 10) === r.to.slice(5, 10) ?
+          r.from.slice(5, 10) : r.from.slice(5, 10) + ' → ' + r.to.slice(5, 10);
+        row(tr('本段 ', 'Current ') + dateLabel(report), canCompare ? tr('上段 ', 'Previous ') + dateLabel(prior) : '');
+        for (let i = 0; i < slots.length; ++i) row(tick(i, false), canCompare ? tick(i, true) : '', i);
+        table.append(element('p', '', tr('展开时段查看工具与模型。按起点列出，横线表示没有记录或分项缺失。', 'Expand a time for tools and models. Dashes mean no record or an unknown split.')));
+      };
+      root.append(chart);
+      chart.open = wasOpen;
+      if (hadFocus) head.focus({preventScroll: true});
+    }
     function renderRows() {
+      renderTrend();
       const root = get('rows'), table = get('table');
       const expanded = new Set(Array.from(root.querySelectorAll('details[open]'), el => el.dataset.key));
       root.replaceChildren();
@@ -707,6 +1047,12 @@ const UsageMeterPanel = (() => {
       set('more', tr('显示更多', 'Show more') + ' · ' + Math.min(limit, buckets.length) + '/' + buckets.length);
     }
     return {observe, activity, open, available: () => !toggle.hidden,
+      lookBack() {
+        if (toggle.hidden) return;
+        open();
+        switchScope('recent');
+        get('recent').focus({preventScroll: true});
+      },
       pending() { pending = true; updateControls(); }};
   }
   return {mount};

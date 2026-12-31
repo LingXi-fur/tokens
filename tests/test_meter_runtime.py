@@ -81,6 +81,7 @@ class MeterRuntimeTests(unittest.TestCase):
             viewport={"width": 1110, "height": 860}, timezone_id="UTC")
         self.addCleanup(self.context.close)
         self.phase = 0
+        self.lookback = None
         self.flags = {}
         self.failed_wire = self.anonymous = False
         self.errors = []
@@ -102,6 +103,25 @@ class MeterRuntimeTests(unittest.TestCase):
         if path == "/":
             return route.fulfill(content_type="text/html; charset=utf-8",
                                  body=report_dashboard.render_dashboard(wire, live=status))
+        if path == "/api/recent" and self.lookback is not None:
+            if urlsplit(req.url).query:
+                self.errors.append("lookback query")
+            end = int(datetime.fromisoformat(status["checked_at"]).timestamp() // 60)
+            packet = dict(v=1, end=end, snapshot=status["snapshot"], checked_at=status["checked_at"],
+                          rows=[], unplaced=[])
+            ids = {(item["source"], item["model"]): i for i, item in enumerate(data["cost"]["models"])}
+            def add(slot, source, model, n, read):
+                index = ids[(source, model)]
+                packet["rows"].append([slot, "2026-07-02", index, n, 1, [n - read - 10, 10, read, 0, 0]])
+
+            add(12, "codex", "gpt-5.4", 100, 60)
+            if self.phase:
+                add(0, "codex", "gpt-5.4", 391000, 322000)
+                add(1, "claude", "gpt-5.4", 132000, 43000)
+                add(4, "gemini", "gemini-2.5-pro", 72500, 25000)
+            if self.phase > 1:
+                add(2, "codex", "gpt-5.4", 900, 300)
+            return route.fulfill(json={**packet, **self.lookback})
         if path == "/api/status":
             return route.fulfill(json=status)
         if path == "/api/snapshot":
@@ -348,6 +368,275 @@ class MeterRuntimeTests(unittest.TestCase):
             "e=>e===document.activeElement && e.selectionEnd===e.value.length"))
         p.click("#meter-day")
         self.assertTrue(p.is_hidden("#meter-plain"))
+
+    def test_receipt_pixel_round_trip_privacy_and_modal_cleanup(self):
+        import base64
+        self.phase = 1
+        self.lookback = {}
+        p = self.page("""window.receiptWords=[];
+            const write=CanvasRenderingContext2D.prototype.fillText;
+            CanvasRenderingContext2D.prototype.fillText=function(...args) {
+                if(this.canvas.closest('#meter-slip'))window.receiptWords.push(String(args[0]));
+                return write.apply(this,args);
+            };""")
+        before = list(self.requests)
+        self.assertEqual(p.locator("#meter-slip").count(), 0)
+        p.evaluate("document.documentElement.dataset.theme='light'")
+        p.click("#meter-recent")
+        p.wait_for_selector("#meter-receipt:visible")
+        p.select_option("#meter-only-tool", "codex")
+        p.tap("#meter-receipt")
+        self.assertEqual(p.evaluate("document.activeElement.id"), "slip-close")
+        p.keyboard.press("Shift+Tab")
+        self.assertEqual(p.evaluate("document.activeElement.id"), "slip-save")
+        words = p.evaluate("window.receiptWords.join(' ')")
+        self.assertIn("391,000", words)
+        self.assertIn("69,000", words)
+        self.assertIn("322,000", words)
+        self.assertIn("已筛选", words)
+        for name in ("2026-", "12:10", "UTC", "Codex", "claude", "gpt-", SECRET):
+            self.assertNotIn(name, words)
+        for i, color in enumerate(([200, 239, 221, 255], [16, 18, 37, 255])):
+            if i:
+                p.click("#slip-theme")
+            with p.expect_download() as download:
+                p.click("#slip-save")
+            self.assertEqual(download.value.suggested_filename, "tokens-receipt.png")
+            image = download.value.path().read_bytes()
+            self.assertTrue(image.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertNotIn(SECRET.encode(), image)
+            # Decode the exported file independently of the preview canvas.
+            actual = p.evaluate("""async b64=>{
+              const img = new Image();
+              img.src='data:image/png;base64,'+b64;
+              await img.decode();
+              const read=document.createElement('canvas').getContext('2d');
+              read.drawImage(img,0,0);
+              return [img.naturalWidth,img.naturalHeight,...read.getImageData(0,0,1,1).data];
+            }""", base64.b64encode(image).decode("ascii"))
+            self.assertEqual(actual, [800, 1000, *color])
+        p.set_viewport_size({"width": 320, "height": 512})
+        self.assertTrue(p.eval_on_selector(".um-slip", "x=>x.scrollWidth<=x.clientWidth+1"))
+        p.keyboard.press("Escape")
+        self.assertEqual(p.locator("#meter-slip").count(), 0)
+        self.assertEqual(p.evaluate("document.activeElement.id"), "meter-receipt")
+        self.assertEqual(self.requests, before + ["/api/recent"])
+        self.assertIsNone(self.stored(p))
+
+    def test_receipt_invalidated_by_scan_and_export_failure_is_explicit(self):
+        self.phase = 1
+        p = self.page()
+        p.click("#meter-receipt")
+        p.eval_on_selector("#meter-slip canvas", "el=>{el.toBlob=done=>done(null)}")
+        p.click("#slip-save")
+        self.assertIn("重试", p.inner_text("#slip-status"))
+        self.assertTrue(p.is_enabled("#slip-save"))
+        self.update(p, 2)
+        self.assertEqual(p.locator("#meter-slip").count(), 0)
+        self.assertEqual(p.inner_text("#meter-total strong"), "596,500")
+        self.assertFalse(p.evaluate("document.body.classList.contains('modal-open')"))
+
+    def test_lookback_pairs_intervals_and_filters_without_mutating_round(self):
+        p = self.page()
+        start = self.start(p)
+        self.update(p, 1)
+        self.lookback = {}
+        before = list(self.requests)
+        p.tap("#meter-recent")
+        p.wait_for_selector("#meter-trend:visible")
+        self.assertEqual(self.requests, before + ["/api/recent"])
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,500")
+        self.assertIn("11:10:00", p.inner_text("#meter-window"))
+        self.assertEqual(p.locator(".um-bars>span").count(), 12)
+        self.assertEqual(p.locator(".um-bars .um-before").count(), 12)
+        self.assertIn("+595,400", p.inner_text(".um-comparison"))
+        self.assertIn("+389,940", p.inner_text("#meter-change"))
+        self.assertIn("峰值 12:05 · 391,000 Token", p.inner_text(".um-peak"))
+        self.assertIn("Codex 占 100%", p.inner_text(".um-peak"))
+        self.assertFalse(p.locator(".um-sources").count())
+        self.assertTrue(p.is_hidden("#meter-stop"))
+        p.click(".um-plot summary")
+        p.wait_for_selector(".um-ticks .um-pair")
+        self.assertEqual(p.locator(".um-ticks .um-pair").count(), 13)
+        self.assertIn("12:05 · 391,000", p.inner_text(".um-ticks"))
+        self.assertIn("11:05 · 100", p.inner_text(".um-ticks"))
+        p.focus(".um-slice .um-high")
+        p.keyboard.press("Enter")
+        p.wait_for_selector(".um-sources:visible")
+        self.assertIn("Codex · gpt-5.4", p.inner_text(".um-sources"))
+        self.assertIn("391,000", p.inner_text(".um-sources"))
+        self.assertIn("11:05", p.inner_text(".um-sources"))
+        self.assertNotIn(SECRET, p.inner_text(".um-sources"))
+        p.click('#meter-durations [data-minutes="15"]')
+        self.assertEqual(p.inner_text("#meter-total strong"), "523,000")
+        self.assertEqual(p.locator(".um-bars>span").count(), 3)
+        self.assertIn("+450,500", p.inner_text(".um-comparison"))
+        p.select_option("#meter-only-tool", "codex")
+        self.assertEqual(p.inner_text("#meter-total strong"), "391,000")
+        self.assertTrue(p.is_hidden("#meter-change"))
+        p.select_option("#meter-only-model", "gemini-2.5-pro")
+        self.assertIn("没有匹配", p.inner_text("#meter-total"))
+        self.assertTrue(p.is_hidden("#meter-copy"))
+        self.assertTrue(p.is_hidden("#meter-csv"))
+        p.click("#meter-reset-filter")
+        p.click('[data-minutes="180"]')
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,600")
+        self.assertEqual(p.locator(".um-bars>span").count(), 36)
+        self.assertEqual(p.locator(".um-bars .um-before").count(), 0)
+        self.assertFalse(p.eval_on_selector(".um-plot", "el=>el.open"))
+        p.tap(".um-plot>summary")
+        p.tap(".um-slice .um-high")
+        p.wait_for_selector(".um-sources:visible")
+        self.assertNotIn("上段", p.inner_text(".um-sources"))
+        self.assertTrue(p.is_hidden("#meter-change"))
+        p.click("#meter-round")
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,500")
+        self.assertEqual(self.stored(p), start)
+        self.assertEqual(self.requests, before + ["/api/recent"])
+
+    def test_lookback_validation_retry_and_scan_invalidation(self):
+        self.phase = 1
+        self.lookback = {"snapshot": "mismatched"}
+        p = self.page()
+        p.click("#meter-recent")
+        p.wait_for_selector("#meter-again:visible")
+        self.assertIn("新", p.inner_text("#meter-recent-status"))
+        self.assertTrue(p.is_hidden("#meter-copy"))
+        self.assertEqual(p.inner_text("#meter-total"), "")
+        self.lookback = {"rows": [[0, "2026-07-02", 0, 9999999999, 1000, None]]}
+        p.click("#meter-again")
+        p.wait_for_selector("#meter-again:visible")
+        self.assertIn("无法核对", p.inner_text("#meter-recent-status"))
+        self.lookback = {"unavailable": "limit"}
+        p.click("#meter-again")
+        p.wait_for_selector("#meter-again:visible")
+        self.assertIn("组合太多", p.inner_text("#meter-recent-status"))
+        self.lookback = {}
+        p.click("#meter-again")
+        p.wait_for_selector("#meter-trend:visible")
+        self.update(p, 2)
+        self.assertTrue(p.is_visible("#meter-again"))
+        self.assertTrue(p.is_hidden("#meter-trend"))
+        self.assertEqual(p.inner_text("#meter-total"), "")
+        self.assertEqual(self.requests.count("/api/recent"), 4)
+        p.click("#meter-again")
+        p.wait_for_selector("#meter-trend:visible")
+        self.assertEqual(p.inner_text("#meter-total strong"), "596,400")
+        self.assertIsNone(self.stored(p))
+
+    def test_lookback_late_response_cannot_replace_a_new_view(self):
+        self.phase = 1
+        self.lookback = {}
+        p = self.page("""const request=window.fetch.bind(window);
+        window.fetch=async (url, opts)=>{
+          if(url!=='/api/recent' || window.releasePacket) return request(url,opts);
+          const response=await request(url,opts);
+          // Hold a parsed response past cancellation, as an outstanding task could.
+          const packet=await response.json();
+          window.outstanding=opts.signal;
+          return {ok:true, json:()=>new Promise(resolve=>{
+            window.releasePacket=()=>resolve({...packet,rows:[]});
+          })};
+        };""")
+        p.click("#meter-recent")
+        p.wait_for_function("typeof window.releasePacket==='function'")
+        p.click("#meter-day")
+        self.assertTrue(p.evaluate("window.outstanding.aborted"))
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,600")
+        p.click("#meter-recent")
+        p.wait_for_selector("#meter-trend:visible")
+        p.click('[data-minutes="15"]')
+        p.evaluate("window.releasePacket()")
+        self.assertEqual(p.inner_text("#meter-total strong"), "523,000")
+        self.assertEqual(self.requests.count("/api/recent"), 2)
+        self.assertTrue(p.is_hidden("#meter-again"))
+        self.assertIsNone(self.stored(p))
+
+    def test_lookback_unplaced_records_are_labelled_and_not_shareable_as_complete(self):
+        self.phase = 1
+        # Omit one of the day's four calls. The three remaining calls are timed.
+        self.lookback = {"unplaced": [["2026-07-02", 1]]}
+        p = self.page("""const request=window.fetch.bind(window);
+        window.fetch=async (url,opts)=>{
+          const response=await request(url,opts);
+          if(url!=='/api/recent') return response;
+          const packet=await response.json();
+          packet.rows=packet.rows.filter(row=>row[0]!==1);
+          return {ok:true, json:async()=>packet};
+        };""")
+        p.click("#meter-recent")
+        p.wait_for_selector("#meter-trend:visible")
+        self.assertEqual(p.inner_text("#meter-total strong"), "463,500")
+        self.assertIn("仅已知", p.inner_text("#meter-total"))
+        self.assertFalse(p.locator(".um-peak").count())
+        self.assertIn("无法定位时间", p.inner_text("#meter-note"))
+        self.assertIn("无法对比", p.inner_text(".um-comparison"))
+        self.assertTrue(p.is_hidden("#meter-change"))
+        self.assertTrue(p.is_hidden("#meter-receipt"))
+        p.click("#meter-day")
+        self.assertTrue(p.is_visible("#meter-receipt"))
+        self.assertIsNone(self.stored(p))
+
+    def test_focus_matches_csv_and_copy_and_keeps_full_checkpoints(self):
+        p = self.page("""Object.defineProperty(navigator,'clipboard',{value:{
+          writeText:async text=>{window.copied=text}
+        }});""")
+        start = self.start(p)
+        self.update(p, 1)
+        before = list(self.requests)
+        p.select_option("#meter-only-model", "gpt-5.4")
+        self.assertEqual(p.inner_text("#meter-total strong"), "523,000")
+        self.assertEqual(self.values(p), ["391,000", "132,000"])
+        p.select_option("#meter-only-tool", "claude")
+        self.assertEqual(self.values(p), ["132,000"])
+        self.assertTrue(p.is_hidden("#meter-past"))
+        self.assertEqual(p.inner_text(".um-summary .um-nonread b"), "89,000")
+        p.click("#meter-copy")
+        p.wait_for_function("!!window.copied")
+        text = p.evaluate("window.copied")
+        self.assertIn("132,000", text)
+        self.assertIn("已筛选", text)
+        for marker in ("Claude", "2026-", "gpt-5.4", SECRET):
+            self.assertNotIn(marker, text)
+        with p.expect_download() as save:
+            p.click("#meter-csv")
+        rows = list(csv.DictReader(save.value.path().read_text(encoding="utf-8").splitlines()))
+        self.assertEqual([(r["tool"], r["model"], r["tokens"]) for r in rows],
+                         [("claude", "gpt-5.4", "132000")])
+        self.assertEqual(self.stored(p), start)
+        self.assertEqual(self.requests, before)
+        p.click("#meter-stop")
+        self.assertEqual(p.inner_text("#meter-total strong"), "595,500")
+        self.assertEqual(self.stored(p)["start"], start["start"])
+        self.assertEqual(p.input_value("#meter-only-tool"), "")
+
+    def test_lookback_keyboard_and_narrow_layout(self):
+        self.phase = 1
+        self.lookback = {}
+        p = self.page(link=False)
+        p.keyboard.press("Control+k")
+        p.fill("#tk-cmdk-input", "回看")
+        p.locator(".tk-cmdk-item").filter(has_text="回看最近用量").first.wait_for()
+        p.keyboard.press("Enter")
+        p.wait_for_selector("#meter-trend:visible")
+        p.focus(".um-plot summary")
+        p.keyboard.press("Enter")
+        p.wait_for_selector(".um-ticks .um-pair")
+        for width in (320, 390, 1150):
+            p.set_viewport_size({"width": width, "height": 800})
+            for _ in range(2):
+                p.locator("#lang-btn").evaluate("el=>el.click()")
+                p.wait_for_selector(".um-ticks .um-pair")
+                self.assertEqual(p.get_attribute("#meter-recent", "aria-pressed"), "true")
+                self.assertEqual(p.evaluate("document.documentElement.scrollWidth-innerWidth"), 0)
+                self.assertTrue(p.eval_on_selector_all(
+                    "#usage-meter button,#meter-change,#meter-trend,#meter-filters",
+                    "els=>els.every(el=>!el.clientWidth||el.scrollWidth<=el.clientWidth+1)"))
+        p.focus("#meter-recent")
+        p.keyboard.press("Escape")
+        self.assertTrue(p.is_hidden("#usage-meter"))
+        self.assertIsNone(self.stored(p))
+        self.assertEqual(self.requests.count("/api/recent"), 1)
 
     def test_feedback_is_deliberate_public_and_sends_no_dashboard_data(self):
         p = self.page()

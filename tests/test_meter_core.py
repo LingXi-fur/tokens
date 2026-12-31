@@ -65,7 +65,7 @@ class MeterAssemblyTests(unittest.TestCase):
     def test_only_live_shell_bundles_meter_assets(self):
         wire = {"v": 1, "s": [], "d": {}}
         live = report_dashboard.render_dashboard(wire, live={"enabled": True})
-        for snippet in ["const UsageMeterCore =", "const UsageMeterPanel =", "--um-read:#6c70ce"]:
+        for snippet in ["const UsageMeterCore =", "const UsageMeterPanel =", "const UsageReceipt =", "--um-read:#6c70ce"]:
             self.assertEqual(live.count(snippet), 1)
             for offline in (report_dashboard.render_dashboard(wire),
                             report_dashboard.render_dashboard(wire, live={"enabled": True}, demo=True)):
@@ -76,6 +76,98 @@ class MeterAssemblyTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required")
 class MeterCoreTests(unittest.TestCase):
+    def test_recent_slots_align_empty_periods_and_filter_both_sides(self):
+        node(r"""
+const data=fixture([old,a,b]); data.snapshot.id='sample';
+const envelope={v:1,snapshot:'sample',checked_at:at,end:Date.parse(at)/60000,unplaced:[],rows:[
+  [0,day,1,60,1,[15,12,33,0,0]], [1,day,1,40,1,[10,0,30,0,0]],
+  [1,day,2,80,2,[55,15,0,10,0]], [4,prev,0,100,1,[75,25,0,0,0]]
+]};
+const checked=C.project(data,at);
+const raw=C.readRecent(envelope,data,at);
+const window=C.lookback(raw,15);
+assert.equal(window.status,'recent');
+assert.equal(window.from,'2026-03-31T23:55:00+08:00');
+assert.equal(window.to,'2026-04-01T00:10:00+08:00');
+assert.equal(window.prior.to,window.from);
+assert.equal(window.tokens,180);
+assert.equal(window.rows.length,2);
+assert.equal(window.calls,4);
+assert.equal(C.amount(window,'nonread'),117);
+assert.deepEqual(window.slots.map(s=>s.tokens),[null,120,60]);
+assert.deepEqual(window.prior.slots.map(s=>s.tokens),[null,100,null]);
+assert.equal(C.lookback(raw,60).tokens,280);
+assert.equal(C.lookback(raw,180).slots.length,36);
+assert.equal(C.lookback(raw,60).prior.tokens,null);
+const picked=C.lookback(raw,15,{tool:'codex',model:'gpt-5.4'});
+assert.deepEqual(picked.parts,a[3]);
+assert.equal(picked.prior.status,'nomatch');
+assert.equal(picked.prior.tokens,null);
+assert.equal(C.lookback(raw,60,{tool:'codex',model:'claude-3'}).tokens,null);
+const regular=C.focusReport(C.compare(checked),{tool:'claude'});
+assert.equal(regular.tokens,80);
+assert.equal(regular.historical,null);
+assert.equal(C.compare(checked).tokens,180);
+assert.throws(()=>C.lookback(raw,90));
+""")
+
+    def test_recent_malformed_stale_and_out_of_ledger_values_rejected(self):
+        node(r"""
+const data=fixture(); data.snapshot.id='first';
+const end=Date.parse(at)/60000;
+const good={v:1,snapshot:'first',checked_at:at,end,rows:[[0,day,1,75,1,[12,0,63,0,0]]],unplaced:[]};
+for (const bad of [
+  {snapshot:'other'}, {checked_at:later}, {end:end+1}, {v:2},
+  {rows:[...good.rows,...good.rows]}, {rows:[[72,day,1,75,1,null]]},
+  {rows:[[0,day,1,75,1,[1,1,1,1,1]]]}, {rows:[[0,day,1,75,1,[75,0,0,0,0]]]},
+  {rows:[[0,day,1,75,3,null]]}, {rows:[[0,day,9,1,1,null]]},
+  {rows:[[0,prev,0,10,1,null]]}, {rows:[[2,day,1,10,1,null]]},
+  {unplaced:[[next,-1]]},
+  {rows:[[0,day,1,75,1,null],[1,day,1,40,1,null]]},
+  {rows:[[0,day,1,NaN,1,null]]}, {unplaced:[[day,2]]}, {unplaced:[[day,1],[day,1]]}
+]) assert.throws(()=>C.readRecent({...good,...bad},data,at));
+const incomplete=C.lookback(C.readRecent({...good,unplaced:[[day,1]]},data,at),15);
+assert.equal(incomplete.unplaced,1);
+assert.equal(incomplete.status,'recent_partial');
+assert.equal(incomplete.tokens,75);
+const empty=C.lookback(C.readRecent({...good,rows:[]},data,at),15);
+assert.equal(empty.tokens,null);
+assert.equal(empty.status,'unrecorded');
+data.range.since=day;
+const short=C.lookback(C.readRecent(good,data,at),15);
+assert.equal(short.limited,true);
+assert.equal(short.status,'recent_partial');
+""")
+
+    def test_one_slot_can_cross_midnight_and_use_both_dates(self):
+        node(r"""
+const data=fixture(); data.snapshot.id='night';
+const when='2026-03-31T16:02:19Z';
+const packet={v:1,snapshot:'night',checked_at:when,end:Math.floor(Date.parse(when)/60000),
+  rows:[[0,day,1,75,1,[12,0,63,0,0]], [0,prev,0,100,1,[75,25,0,0,0]]],unplaced:[]};
+const window=C.lookback(C.readRecent(packet,data,when),15);
+assert.equal(window.slots[2].tokens,175);
+assert.equal(window.slots[2].calls,2);
+assert.equal(window.rows.length,2);
+assert.equal(window.from,'2026-03-31T23:47:00+08:00');
+assert.equal(window.to,'2026-04-01T00:02:00+08:00');
+""")
+
+    def test_recent_hours_use_elapsed_time_across_offset_change(self):
+        node(r"""
+const when='2026-11-01T06:40:00Z',d='2026-11-01';
+const data=fixture([[d,'codex','gpt-5.4',[10,0,0,0,0],2]]);
+data.snapshot={...data.snapshot,id:'new',timezone:'America/New_York'};
+const p={v:1,snapshot:'new',checked_at:when,end:Date.parse(when)/60000,unplaced:[],
+         rows:[[1,d,0,6,1,null],[13,d,0,4,1,null]]};
+const window=C.lookback(C.readRecent(p,data,when),60);
+assert.equal(window.from,'2026-11-01T01:40:00-04:00');
+assert.equal(window.to,'2026-11-01T01:40:00-05:00');
+assert.equal(window.tokens,6);
+assert.equal(window.prior.tokens,4);
+assert.equal(window.parts,null);
+""")
+
     def test_private_v1_checkpoint_matches_compact_format(self):
         node(r"""
 assert.deepEqual(start, {

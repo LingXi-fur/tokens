@@ -104,6 +104,90 @@
 .um-detail{background:var(--surface-2);border-radius:10px;margin:4px 0 12px;padding:11px 13px 6px}
 .um-detail p{margin-bottom:7px}
 .um-detail .um-pair{font-size:12px}
+.um #meter-time-tools,.um #meter-filters{
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;
+}
+.um #meter-time-tools{margin-top:12px;gap:8px 16px}
+.um #meter-filters{flex:1}
+.um #meter-filters select{
+  flex:0 1 auto;min-width:82px;max-width:min(245px,100%);text-overflow:ellipsis;
+  background:var(--surface);border-color:var(--border);padding:6px 9px;
+}
+.um #meter-filters select.um-selected{border-color:var(--um-action);color:var(--um-action)}
+.um #meter-reset-filter{color:var(--um-action);background:transparent;font-size:12px}
+.um #meter-recent-status{color:var(--muted)}
+.um #meter-note.um-partial{color:var(--um-warn)}
+.um #meter-trend{margin:0 0 14px}
+.um .um-comparison,.um .um-axis{
+  display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:3px 8px;
+  color:var(--muted);font-size:12px;line-height:1.5;
+}
+.um-comparison b{color:var(--ink);font-weight:600}
+.um-plot>summary{display:block;padding-top:7px;list-style:none}
+.um-plot summary::-webkit-details-marker{display:none}
+.um-plot>summary:hover .um-legend{text-decoration:underline}
+.um-plot .um-axis{font-size:11px}
+.um-legend{display:inline-flex;gap:6px;align-items:center;color:var(--um-action);flex-wrap:wrap}
+.um-key::before{content:"";display:inline-block;width:7px;height:7px;margin-right:3px;background:currentColor;border-radius:2px}
+.um-previous-key{color:var(--muted)}
+.um-previous-key::before{opacity:.65}
+.um-legend::after{content:"▾"}
+.um-plot[open] .um-legend::after{content:"▴"}
+.um #meter-change{border-top:1px solid var(--border);margin-top:16px;padding-top:13px;font-size:12px}
+.um #meter-change .um-pair b{font-size:13px}
+.um-change{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,.8fr);gap:6px;padding:4px 0;align-items:baseline}
+.um-change span:first-child{color:var(--muted)}
+.um-change span+span,.um-change b{text-align:right;font-weight:540}
+@media(max-width:520px){
+  .um-change{grid-template-columns:minmax(0,1fr) auto;gap:2px 6px}
+  .um-change b{grid-column:2;grid-row:1}
+  .um-change span+span{grid-column:1/-1;grid-row:2;text-align:left}
+}
+.um-bars{
+  display:flex;gap:clamp(2px,.3vw,5px);height:56px;
+  border-bottom:1px solid var(--border);margin:0 0 5px;
+  background:linear-gradient(var(--border),var(--border)) left 50%/100% 1px no-repeat;
+}
+.um-bars>span{flex:1;display:flex;align-items:end;justify-content:center;gap:1px;min-width:0}
+.um-bars i{display:block;flex:1;max-width:28px;min-width:0;height:0;border-radius:3px 3px 0 0}
+.um-bars .um-now{background:var(--um-action)}
+.um-bars .um-before{background:var(--muted);opacity:.65}
+.um-peak,.um-sources div{display:flex;justify-content:space-between;gap:2px 8px;align-items:baseline;flex-wrap:wrap}
+.um-peak{margin-top:5px;font-size:12px;color:var(--muted);font-weight:450}
+.um-peak span:first-child{color:var(--ink)}
+.um-ticks{font-size:12px;padding:8px 0}
+.um-ticks .um-slice summary{list-style:none;min-height:36px;align-items:center;font-size:12px;font-weight:500}
+.um-ticks .um-slice summary span:first-child::before{content:"▸ ";color:var(--um-action)}
+.um-ticks .um-slice[open] summary span:first-child::before{content:"▾ "}
+.um-ticks .um-slice .um-high span:first-child{font-weight:650;color:var(--um-action)}
+.um-ticks .um-slice summary:hover span:first-child{text-decoration:underline}
+.um-sources{padding:2px 10px 8px;background:var(--surface-2);border-radius:8px}
+.um-sources>b{display:block;padding:6px 0 4px;font-weight:600;color:var(--muted)}
+.um-sources div{padding:2px 0}
+.um-sources div span{min-width:0;flex:1;overflow-wrap:anywhere;text-wrap:balance}
+.um-ticks .um-pair{border-bottom:1px solid var(--border);padding:5px 0;min-height:28px}
+.um-ticks .um-pair span:first-child{color:var(--ink)}
+.um-ticks p{margin-top:5px;color:var(--muted)}
+#meter-slip .um-slip{
+  width:min(408px,100%);max-height:calc(100dvh - 40px);overflow:auto;
+  background:var(--surface);color:var(--ink);padding:16px 20px 18px;
+}
+.um-slip canvas{
+  display:block;width:auto;max-height:min(56vh,455px);max-width:100%;
+  margin:10px auto;border-radius:14px;
+}
+.um-slip p{font-size:12px;line-height:1.5;color:var(--muted);margin:10px 0}
+.um-slip #slip-status{margin-bottom:0}
+.um-slip #slip-status:empty{display:none}
+.um-slip-actions{display:flex;flex-wrap:wrap;gap:8px}
+.um-slip-actions button{
+  font:inherit;font-size:13px;line-height:1.4;font-weight:600;color:var(--ink);
+  border:none;cursor:pointer;background:var(--surface-2);flex:1 1 90px;
+  border-radius:10px;min-height:40px;padding:7px 10px;
+}
+.um-slip-actions #slip-save{color:white;background:#075eb9}
+.um-slip-actions button:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+.um-slip button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .um #meter-more{margin-top:8px}
 .um .um-foot{border-top:1px solid var(--border);padding-top:10px}
 .um #meter-options{margin-left:auto}
@@ -117,7 +201,9 @@
   .um{padding:17px 18px 12px}
   .um-body{display:block;margin-top:14px}
   .um-table{border:0;border-top:1px solid var(--border);margin-top:16px;padding:14px 0 0}
-  .um #meter-metric{font-size:16px}
+  .um #meter-metric,.um #meter-filters select{font-size:16px}
+  .um #meter-filters{flex:1 1 100%}
+  .um #meter-filters select{flex:1 1 110px;max-width:100%}
   .um :is(button,select,summary){min-height:40px}
   .um .um-switch button{min-height:36px}
 }
@@ -127,6 +213,10 @@
   .um #meter-title{padding-right:37px;font-size:17px;flex:1 1 100%;min-height:29px}
   .um #meter-close{position:absolute;top:-9px;right:-5px;width:38px}
   .um #meter-total strong{font-size:clamp(26px,7.9vw,35px)}
+  .um #meter-filters select{max-width:calc(50% - 4px);font-size:14px}
+  .um #meter-durations{width:100%}
+  .um #meter-durations button{flex:1 0 auto}
+  .um #meter-filters #meter-reset-filter{padding-inline:0;min-height:28px}
   .um .um-buttons{gap:4px}
   .um button,.um .um-switch button{padding-inline:8px}
   .um #meter-groups{flex:1 0 auto;max-width:100%}

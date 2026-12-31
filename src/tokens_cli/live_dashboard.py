@@ -25,6 +25,7 @@ from . import (
     pricing_catalog,
     pricing_overrides,
     readers,
+    recent_usage,
     report_dashboard,
     sources as source_registry,
 )
@@ -162,6 +163,7 @@ class LiveDashboard:
         self._signature = None
         self._wire = None
         self._session_costs = None
+        self._recent = self._recent_end = None
         self._snapshot_id = None
         self._error = None
         self._error_details = None
@@ -384,6 +386,7 @@ class LiveDashboard:
                 # or a changed `.taskboard/` must rebuild the task-cost block
                 # even when no usage log changed.
                 signature = (self._file_signature(), tasks_module.refresh_signature())
+                cutoff = recent_usage.minute(progress.state["started_at"])
                 with self._lock:
                     unchanged = (not force and self._error is None
                                  and signature == self._signature and self._wire is not None)
@@ -395,6 +398,7 @@ class LiveDashboard:
                         self._error = None
                         self._error_details = None
                         self._checked_at = _utc_timestamp()
+                        self._recent_end = cutoff
                         self._refreshing = False
                         self._revision += 1
                     return False
@@ -413,6 +417,7 @@ class LiveDashboard:
                     recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
+                recent = None if self.anonymize else recent_usage.RecentUsage(cutoff)
                 with tasks_module.capture_board_reads() as board_reads:
                     payload = dashboard_payload.build_payload(
                         records,
@@ -422,6 +427,7 @@ class LiveDashboard:
                         anonymize=self.anonymize,
                         aliases=self._aliases,
                         collection_report=collection_report,
+                        recent=recent,
                         # atb export can take tens of seconds; never block the
                         # live scan thread waiting for it.
                         atb_background=True,
@@ -489,6 +495,9 @@ class LiveDashboard:
                 self._restored = False
                 self._storage_warning = None
                 self._alerts = recent_alerts
+                self._recent_end = cutoff
+                self._recent = (None if payload.get("provenance", {}).get("skipped")
+                                or payload.get("cost", {}).get("total_incomplete") else recent)
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
@@ -565,6 +574,15 @@ class LiveDashboard:
                 "alerts": [dict(item) for item in self._alerts],
                 "scan": self._scan_state_locked(),
             }
+
+    def recent(self):
+        """Group published counters outside the lock. Never read a file here."""
+        with self._lock:
+            if self.anonymize or not self._has_snapshot or self._restored or self._recent is None:
+                return {"unavailable": "incomplete"}
+            recent, end = self._recent, self._recent_end
+            snapshot, checked_at = self._snapshot_id, self._checked_at
+        return {**recent.report(end), "snapshot": snapshot, "checked_at": checked_at}
 
     def line(self, session_id=None):
         """Tiny today summary derived solely from the published in-memory snapshot."""
@@ -1167,6 +1185,13 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
                               separators=(",", ":")).encode("utf-8")
             self._headers(200, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
+            return
+        if path == "/api/recent":
+            # No filter strings or local identifiers in URLs or access logs.
+            if parsed.query:
+                self._send_empty(400)
+                return
+            self._send_json(200, self.server.dashboard.recent())
             return
         if path == "/api/line":
             session_id = None

@@ -64,7 +64,7 @@ def _meter_assets():
     # Reuse the existing head slot. Cache only the small live addition, not
     # a second copy of the multi-megabyte dashboard. No state is read here.
     css = _read_asset("meter_panel.css")
-    js = "\n;\n".join(_read_asset(name) for name in ("meter_core.js", "meter_panel.js"))
+    js = "\n;\n".join(_read_asset(name) for name in ("meter_core.js", "meter_receipt.js", "meter_panel.js"))
     if "</script" in js.lower() or "</style" in css.lower():
         raise ValueError("invalid inline meter assets")
     return f"<style>{css}</style>\n<script>{js}</script>"

@@ -4316,6 +4316,13 @@
         keywords: 'usage meter tokens checkpoint cache scan 本轮 计量 起点 用量 缓存',
         run: () => { closeCmdK(); usageMeter.open(); },
       });
+      items.push({
+        group: gAct,
+        label: en ? 'Look back at recent usage' : '回看最近用量',
+        hint: en ? '15 min · 1 hr · 3 hr' : '15 分钟 · 1 小时 · 3 小时',
+        keywords: 'recent lookback history window rewind 最近 回看 刚才 小时',
+        run: () => { closeCmdK(); usageMeter.lookBack(); },
+      });
     }
     items.push({
       group: gAct,

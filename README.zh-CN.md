@@ -117,6 +117,8 @@ tokens badge --metric tokens --period month --output badge.svg
 
 在带此功能的源码目录运行 `./run serve --open`，点 **本轮用量 → 开始计量**。下一次完整扫描后，就能按工具、模型或日期看 Token、调用次数和缓存读取。点 **结束计量** 可锁定结果。把地址末尾的 `/?meter=1` 加入书签，可以直接打开面板，打开时不会自动开始计量。
 
+忘记点开始？选 **回看**，比较最近 15 分钟、1 小时或 3 小时和前一个等长时段。点开柱状图，再展开峰值所在的 5 分钟，可看到哪些工具和模型在用。同时运行多个工具时，可在面板内按工具和模型组合筛选。复制与 CSV 跟随筛选，保存的起点仍覆盖全部来源。用量分项完整时，可点 **用量小票** 预览和保存 PNG，图片省略工具、模型、金额和时间戳。
+
 面板复用全部采集来源的完整扫描，不增加轮询或服务端写入。其他并行任务、迟到的记录都可能影响结果。浏览器只为当前站点保留这一轮。[统计口径、导出与清除](https://lingxi-fur.github.io/tokens/zh/dashboard.html#meter)
 
 在 **显示设置 → 反馈** 中选择入口，或从命令面板搜索「反馈」。[GitHub 问题与建议](https://github.com/LingXi-fur/tokens/issues) 公开可见。看板只在你选择链接后打开 GitHub，不会附带使用数据。安全问题请[私下报告](https://github.com/LingXi-fur/tokens/security/advisories/new)。

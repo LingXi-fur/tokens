@@ -844,6 +844,57 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual(mock.call(["claude"], None, None, anonymize=False, use_cache=True),
                          store_factory.call_args)
 
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_recent_endpoint_is_opt_in_read_only_and_bound_to_one_snapshot(self, read_all):
+        from datetime import timezone
+        with mock.patch.object(config, "TZ", timezone.utc):
+            dashboard = live_dashboard.LiveDashboard(["claude"])
+            # Control every publication here. The HTTP fixture normally
+            # starts a separate initial scan on construction.
+            with mock.patch.object(dashboard, "start"):
+                server = self.start_real_server(dashboard)
+            path = "/api/recent"
+            self.assertEqual(json.loads(self.request(server, path)[1]), {"unavailable": "incomplete"})
+            self.assertEqual(self.request(server, path, {"Host": "example.invalid"})[0].status, 403)
+            self.assertEqual(self.request(server, path, {"Sec-Fetch-Site": "cross-site"})[0].status, 403)
+            self.assertEqual(self.request(server, path + "?source=claude")[0].status, 400)
+            row = self.record("2026-07-02", model="private-synthetic", session="hidden-synthetic", cwd=None)
+            row["ts"] = "2026-07-02T10:13:00Z"
+            read_all.return_value = [row]
+            with mock.patch.object(dashboard, "_file_signature", return_value=("synthetic",)), \
+                    mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=(0, ())), \
+                    mock.patch.object(live_dashboard, "_utc_timestamp", return_value="2026-07-02T10:17:37+00:00") as clock:
+                self.assertTrue(dashboard.refresh())
+                wire = dashboard.response()["wire"]
+                self.assertEqual(read_all.call_count, 1)
+                response, body = self.request(server, path)
+                data = json.loads(body)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                self.assertEqual(data["snapshot"], dashboard.status()["snapshot"])
+                self.assertEqual(data["checked_at"], dashboard.status()["checked_at"])
+                self.assertEqual(data["rows"][0][:5], [0, "2026-07-02", 0, 100, 1])
+                self.assertNotIn(b"synthetic", body)
+                self.assertNotIn(b"claude", body)
+                self.assertNotIn("recent", dashboard.status())
+                self.assertNotIn("recent", dashboard.response())
+                clock.return_value = "2026-07-02T10:22:11+00:00"
+                self.assertFalse(dashboard.refresh())
+                self.assertEqual(dashboard.status()["scan"]["outcome"], "unchanged")
+                later = json.loads(self.request(server, path)[1])
+                self.assertEqual(later["end"], data["end"] + 5)
+                self.assertEqual(later["rows"][0][0], 1)
+                self.assertIs(wire, dashboard.response()["wire"])
+                self.assertEqual(read_all.call_count, 1)
+                read_all.side_effect = RuntimeError("do not publish a failed scan")
+                self.assertFalse(dashboard.refresh(force=True))
+                self.assertEqual(json.loads(self.request(server, path)[1]), later)
+                dashboard._restored = True
+                self.assertIn("unavailable", dashboard.recent())
+                dashboard._restored = False
+                dashboard.anonymize = True
+                self.assertIn("unavailable", dashboard.recent())
+
     # -- refresh semantics ---------------------------------------------------
     @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
     def test_unchanged_file_signature_skips_reaggregation(self, read_all):

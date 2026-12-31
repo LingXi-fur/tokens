@@ -119,6 +119,7 @@ jobs:
           node --check src/tokens_cli/dashboard_assets/dashboard.js
           node --check src/tokens_cli/dashboard_assets/meter_core.js
           node --check src/tokens_cli/dashboard_assets/meter_panel.js
+          node --check src/tokens_cli/dashboard_assets/meter_receipt.js
           node --check src/tokens_cli/dashboard_assets/bento_main.js
           node --check docs/assets/site.js
 
