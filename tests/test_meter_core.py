@@ -76,6 +76,37 @@ class MeterAssemblyTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required")
 class MeterCoreTests(unittest.TestCase):
+    def test_window_changes_net_to_the_total_without_inventing_missing_splits(self):
+        node(r"""
+const r = (tool,model,n,read=0)=>({tool,model,tokens:n,calls:1,parts:[n-read,0,read,0,0]});
+const current = [r('codex','shared',100,70),r('codex','shared',20,5),r('claude','shared',60,0)];
+const prior = [r('codex','shared',100,90),r('gemini','other',80,0)];
+const brief = groups=>groups.map(b=>[b.id,b.before,b.after,b.n]);
+const tools=C.changes(current,prior,'tool','tokens');
+// Equal totals can hide both increases and decreases.
+assert.deepEqual(brief(tools),[['gemini',80,null,-80],['claude',null,60,60],['codex',100,120,20]]);
+assert.deepEqual(brief(C.changes(current,prior,'model','tokens')),
+                 [['shared',100,180,80],['other',80,null,-80]]);
+assert.deepEqual(brief(C.changes(current,prior,'tool','cache_read')),
+                 [['codex',90,75,-15],['claude',null,0,0],['gemini',0,null,0]]);
+for(const metric of ['tokens','nonread','cache_read','calls','input','output','cache_write','thoughts']){
+  const total=rows=>rows.reduce((n,r)=>n+C.amount(r,metric),0);
+  for(const dimension of ['tool','model']){
+    const entries=C.changes(current,prior,dimension,metric);
+    assert.equal(entries.reduce((n,e)=>n+e.n,0),total(current)-total(prior));
+    for(const e of entries){
+      const sub=C.changes(e.rows,e.previous,dimension==='tool'?'model':'tool',metric);
+      assert.equal(sub.reduce((n,entry)=>n+entry.n,0),e.n);
+    }
+  }
+}
+prior[1].parts=null;
+assert.equal(C.changes(current,prior,'tool','nonread'),null);
+assert.equal(C.changes(prior,current,'model','cache_read'),null);
+assert.deepEqual(C.changes(current,prior,'tool','calls').map(e=>e.n),[1,1,-1]);
+assert.equal(C.changes(current,prior,'tool','tokens')[0].n,-80);
+""")
+
     def test_recent_slots_align_empty_periods_and_filter_both_sides(self):
         node(r"""
 const data=fixture([old,a,b]); data.snapshot.id='sample';

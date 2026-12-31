@@ -270,7 +270,7 @@ const UsageMeterCore = (() => {
     if (metric === 'nonread') return row.tokens - row.parts[2];
     return row.parts[fields.indexOf(metric)];
   }
-  function rank(rows, dimension, metric) {
+  function groupBy(rows, dimension, metric) {
     const buckets = new Map();
     for (const row of rows) {
       const id = row[dimension], n = amount(row, metric);
@@ -279,9 +279,27 @@ const UsageMeterCore = (() => {
       bucket.rows.push(row);
       bucket.n = n == null || bucket.n == null ? null : bucket.n + n;
     }
-    return Array.from(buckets.values()).sort((a, b) =>
+    return buckets;
+  }
+  function rank(rows, dimension, metric) {
+    return Array.from(groupBy(rows, dimension, metric).values()).sort((a, b) =>
       Number(a.n == null) - Number(b.n == null) || Math.abs(b.n) - Math.abs(a.n) ||
       a.id.localeCompare(b.id));
+  }
+
+  // Compare recorded contributions. Retain an absent side separately from
+  // an observed zero so a row present in only one period stays distinguishable.
+  function changes(rows, previous, dimension, metric) {
+    const current = groupBy(rows, dimension, metric);
+    const prior = groupBy(previous, dimension, metric);
+    const result = [];
+    for (const id of new Set([...current.keys(), ...prior.keys()])) {
+      const a = prior.get(id), b = current.get(id);
+      if ((a && a.n == null) || (b && b.n == null)) return null;
+      result.push({id, n: (b?.n ?? 0) - (a?.n ?? 0),
+        before: a?.n ?? null, after: b?.n ?? null, previous: a?.rows || [], rows: b?.rows || []});
+    }
+    return result.sort((a, b) => Math.abs(b.n) - Math.abs(a.n) || b.n - a.n || a.id.localeCompare(b.id));
   }
 
   // A lookback is read only on demand. Resolve the numeric model index
@@ -401,5 +419,5 @@ const UsageMeterCore = (() => {
     return report;
   }
   return Object.freeze({scopeOf, project, compact, validate, compare, rank, amount, timeOrder,
-    readRecent, lookback, focusReport});
+    readRecent, lookback, focusReport, changes});
 })();

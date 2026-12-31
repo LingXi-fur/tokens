@@ -60,6 +60,7 @@ const UsageMeterPanel = (() => {
     let state = null, previous = null, historyAvailable = false, memory = false;
     let raw = null, loaded = false, problem = '', active = null, current = null, report = null;
     let scope = 'round', group = 'tool', metric = 'tokens', limit = 6, usedLink = false;
+    let showChanges = false;
     let action = null, copyId = 0, cached = null, hideReceipt = null;
     let inflight = null, recent = null, recentState = '', minutes = 60;
     const focus = {tool: '', model: ''};
@@ -366,6 +367,7 @@ const UsageMeterPanel = (() => {
             </div>
             <div class="um-line um-explain">
               <span id="meter-answer" role="status"></span>
+              <button type="button" id="meter-moves" aria-controls="meter-rows" hidden></button>
               <button type="button" id="meter-flip"></button>
             </div>
             <div id="meter-rows"></div>
@@ -455,8 +457,13 @@ const UsageMeterPanel = (() => {
           }
         };
       }
-      get('metric').onchange = e => { metric = e.target.value; renderRows(); };
-      get('flip').onclick = () => { metric = metric === 'tokens' ? 'nonread' : 'tokens'; renderRows(); };
+      get('moves').onclick = () => {
+        showChanges = !showChanges;
+        limit = 6;
+        renderRows();
+      };
+      get('metric').onchange = e => { metric = e.target.value; renderMetric(); };
+      get('flip').onclick = () => { metric = metric === 'tokens' ? 'nonread' : 'tokens'; renderMetric(); };
       get('more').onclick = () => {
         const first = limit;
         limit += 20;
@@ -752,7 +759,7 @@ const UsageMeterPanel = (() => {
       updateControls();
       renderSummary();
       renderChange();
-      renderRows();
+      renderMetric();
     }
     function renderSummary() {
       const total = get('total'), breakdown = get('breakdown');
@@ -869,6 +876,25 @@ const UsageMeterPanel = (() => {
       }
       root.append(stats);
     }
+    function comparable() {
+      return report?.status === 'recent' && report.prior?.status === 'recent' &&
+        core.amount(report, metric) != null && core.amount(report.prior, metric) != null;
+    }
+    function comparisonText(bucket) {
+      const show = n => n === null ? tr('无记录', 'No records') : fmt(n);
+      return show(bucket.before) + ' → ' + show(bucket.after);
+    }
+    function changeDetail(bucket, sub, more) {
+      more.append(element('p', '', label(metric) + tr(' · 上段 → 本段', ' · Previous → current')));
+      const parts = core.changes(bucket.rows, bucket.previous, sub, metric);
+      if (parts.length > 1) more.append(element('b', '', comparisonText(bucket)));
+      for (const part of parts) {
+        const line = element('div', 'um-change');
+        line.append(element('span', '', name(sub, part.id)), element('span', '', comparisonText(part)),
+          element('b', '', signed(part.n)));
+        more.append(line);
+      }
+    }
     function renderTrend() {
       const root = get('trend');
       const wasOpen = !!root.querySelector('details[open]');
@@ -879,20 +905,23 @@ const UsageMeterPanel = (() => {
       const {prior, slots, minutes} = report;
       const show = n => core.amount(n, metric);
       const now = show(report), before = show(prior);
-      const canCompare = report.status === 'recent' && prior.status === 'recent' &&
-        now != null && before != null;
+      const canCompare = comparable();
       const unit = metric === 'calls' ? tr(' 次', ' calls') : ' Token';
       const info = element('p', 'um-comparison');
       if (!canCompare) {
-        info.textContent = prior.status === 'unrecorded' || prior.status === 'nomatch' ?
+        const reason = prior.status === 'unrecorded' || prior.status === 'nomatch' ?
           tr('上段没有匹配记录，无法对比。', 'No matching records in the preceding period.') :
           tr('时间或分项不完整，无法对比。', 'Incomplete time or metric coverage. No comparison.');
+        if (metric !== 'tokens') info.append(element('span', '',
+          label(metric) + tr(' · 本段 ', ' · Current ') + fmt(now)));
+        info.append(element('span', '', reason));
       } else {
         const delta = now - before;
         const percent = before > 0 && Math.abs(delta / before) >= .0005 ? ' (' + (delta > 0 ? '+' : '−') +
           (Math.abs(delta / before) * 100).toFixed(1).replace(/\.0$/, '') + '%)' : '';
         const direction = delta === 0 ? tr('持平', 'Unchanged') : signed(delta) + unit + percent;
-        info.append(element('span', '', label(metric) + tr(' · 上段 ', ' · Previous ') + fmt(before)),
+        const values = metric === 'tokens' ? tr('上段 ', 'Previous ') + fmt(before) : fmt(before) + ' → ' + fmt(now);
+        info.append(element('span', '', label(metric) + ' · ' + values),
           element('b', '', direction));
       }
       root.append(info);
@@ -986,26 +1015,41 @@ const UsageMeterPanel = (() => {
       chart.open = wasOpen;
       if (hadFocus) head.focus({preventScroll: true});
     }
-    function renderRows() {
+    function renderMetric() {
       renderTrend();
+      renderRows();
+    }
+    // Switching the ranking leaves an open five-minute detail in place.
+    function renderRows() {
       const root = get('rows'), table = get('table');
       const expanded = new Set(Array.from(root.querySelectorAll('details[open]'), el => el.dataset.key));
       root.replaceChildren();
       table.hidden = !report?.rows.length;
       panel.classList.toggle('um-empty', table.hidden);
+      const allowChanges = group !== 'day' && comparable();
+      if (!allowChanges) showChanges = false;
+      get('moves').hidden = !allowChanges;
       if (table.hidden) return;
+      set('moves', showChanges ? tr('看用量', 'Show usage') : tr('看增减', 'Show changes'));
+      get('moves').title = showChanges ? tr('按本段用量排序', 'Rank by current usage') :
+        tr('按与上段的差额绝对值排序', 'Rank by absolute change from the previous period');
       get('metric').value = metric;
       for (const btn of get('groups').children) btn.setAttribute('aria-pressed', String(group === btn.dataset.by));
-      const buckets = core.rank(report.rows, group, metric);
+      const buckets = showChanges ? core.changes(report.rows, report.prior.rows, group, metric) :
+        core.rank(report.rows, group, metric);
       const top = buckets[0], revised = report.status === 'revised';
-      const show = revised ? signed : fmt;
+      const show = revised || showChanges ? signed : fmt;
       const complete = buckets.every(x => x.n !== null);
       const flip = metric === 'tokens' ? 'nonread' : 'tokens';
       const canFlip = report.parts && report.tokens && ['tokens', 'nonread'].includes(metric);
       get('flip').hidden = !canFlip;
       set('flip', flip === 'nonread' ? tr('扣除读取', 'Exclude reads') : tr('看全部', 'Include reads'));
       let answer;
-      if (revised) answer = tr('按净变化的绝对值排序', 'Sorted by absolute change');
+      if (showChanges) {
+        const net = core.amount(report, metric) - core.amount(report.prior, metric);
+        const total = net ? tr('比上段 ', 'Vs previous ') + signed(net) : tr('总量持平', 'No net change');
+        answer = total + tr(' · 按变化幅度排序', ' · Largest shifts first');
+      } else if (revised) answer = tr('按净变化的绝对值排序', 'Sorted by absolute change');
       else if (!complete) answer = tr('横线表示分项缺失，无法完整排名。', 'Missing splits prevent a full ranking.');
       else if (!top.n) answer = tr('该分项没有新增。', 'No increase in this metric.');
       else {
@@ -1026,16 +1070,26 @@ const UsageMeterPanel = (() => {
         item.dataset.key = group + '/' + bucket.id;
         const head = element('summary');
         head.append(element('span', 'um-name', name(group, bucket.id)), element('b', '', show(bucket.n)));
-        if (complete && !revised && top.n > 0) {
+        if (showChanges) {
+          const fill = element('i');
+          fill.style.width = (top.n ? 50 * Math.abs(bucket.n / top.n) : 0) + '%';
+          head.className = 'um-move' + (bucket.n < 0 ? ' um-decrease' : '');
+          head.append(fill);
+        } else if (complete && !revised && top.n > 0) {
           const fill = element('i');
           fill.style.width = 100 * bucket.n / top.n + '%';
           head.append(fill);
         }
         item.append(head);
         item.ontoggle = () => {
-          if (!item.open || item.children.length > 1) return;
+          if (!item.isConnected || !item.open || item.children.length > 1) return;
           const sub = group === 'tool' ? 'model' : 'tool';
           const more = element('div', 'um-detail');
+          if (showChanges) {
+            changeDetail(bucket, sub, more);
+            item.append(more);
+            return;
+          }
           const n = bucket.rows.reduce((sum, r) => sum + r.tokens, 0);
           const c = bucket.rows.reduce((sum, r) => sum + r.calls, 0);
           more.append(element('p', '', show(n) + ' Token · ' + show(c) + tr(' 次调用', ' calls')));
