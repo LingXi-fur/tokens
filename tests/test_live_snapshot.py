@@ -212,6 +212,8 @@ class SnapshotStoreTests(unittest.TestCase):
                          'requires POSIX snapshot-store capabilities')
     def test_unsafe_directory_is_not_repaired(self):
         self.directory.mkdir(mode=0o755)
+        # A restrictive umask must not silently make this unsafe fixture safe.
+        self.directory.chmod(0o755)
         self.assertIsNone(self.store.load())
         self.assertFalse(self.store.save(self.wire, CHECKED_AT))
         self.assertEqual(0o755, stat.S_IMODE(self.directory.stat().st_mode))

@@ -4296,6 +4296,15 @@
       });
     }
 
+    if (typeof usageMeter !== 'undefined' && usageMeter?.available()) {
+      items.push({
+        group: gAct,
+        label: en ? 'Usage meter' : '本轮用量',
+        hint: en ? 'Local' : '本机',
+        keywords: 'usage meter tokens checkpoint cache scan 本轮 计量 起点 用量 缓存',
+        run: () => { closeCmdK(); usageMeter.open(); },
+      });
+    }
     items.push({
       group: gAct,
       label: en ? 'Share 2× PNG Card' : '分享 2× PNG 匿名卡片',

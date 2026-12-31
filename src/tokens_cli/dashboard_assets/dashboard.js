@@ -5752,6 +5752,7 @@ function reconcileLiveData(next){
   Object.keys(lazyState).forEach(name=>lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false}));
   invalidateDerived();reconcileTrailState();reconcileSignalState();renderSnapshotMeta();renderSourceToggles();renderFilters();render();Object.keys(LAZY_RENDERERS).forEach(name=>{if(lazyState[name]?.visible)renderLazy(name,true);});applyLanguage(dashboardLanguage,false);
 }
+let usageMeter = null;
 const liveUi={kind:'static',text:'静态快照',title:'静态离线快照',checkedAt:null,errorDetails:null,restored:false,storageWarning:null,scan:null};
 const LIVE_SCAN_STAGES=new Set(['discovery','collection','payload','encoding']);
 const LIVE_SCAN_SOURCES=new Set(['claude','gemini','codex','all']);
@@ -5834,6 +5835,7 @@ function renderLiveProgress(){
 function renderLiveChrome(){
   const liveBar=document.getElementById('live-bar');
   if(liveBar)liveBar.hidden=!liveConfig.enabled;
+  usageMeter?.activity(liveUi.kind, dashboardLanguage);
   renderLiveProgress();
   const tr=value=>dashboardLanguage==='en'?englishText(value):value;
   const en=dashboardLanguage==='en',notice=document.getElementById('live-prepare');
@@ -5868,6 +5870,10 @@ function initLiveDashboard(){
   const refresh=document.getElementById('live-refresh');
   if(!liveConfig.enabled){refresh.hidden=true;liveStatus('static','静态快照','静态离线快照');return;}
   refresh.hidden=false;
+  if (typeof UsageMeterPanel !== 'undefined' && !IS_DEMO) {
+    usageMeter = UsageMeterPanel.mount(dashboardLanguage, liveConfig.interval);
+    usageMeter.observe(DATA, LIVE);
+  }
   // 下拉显式值（60/300/900/1800）真正决定 ready 态空闲检查周期；默认取后端
   // poll_interval（后端已 <=60）。后台 CLI 扫描间隔不受本页影响。
   const presets=[60,300,900,1800];
@@ -5926,10 +5932,13 @@ function initLiveDashboard(){
           // A catalog update increments the server revision without changing the usage ID.
           const needsWire=readyOf(payload)&&(!hasSnapshot||payload.snapshot!==current||canRecoverPricing(payload));
           if(!needsWire){
+            usageMeter?.observe(DATA,payload);
             failures=payload.error?failures+1:0;
             if(hasSnapshot)refreshRelativeRange();
             statusFromBody(payload);schedule(payload.error?backoff():nextDelay());return;
           }
+          // An advertised identity cannot advance the meter until its wire arrives.
+          usageMeter?.pending();
           statusFromBody(payload);
         }
       }
@@ -5973,6 +5982,7 @@ function initLiveDashboard(){
         // The snapshot may already be B after status advertised A. Only this
         // successful snapshot response determines our accepted identity/ETag.
         current=nextIdentity||decoded.snapshot.id;hasSnapshot=true;
+        usageMeter?.observe(DATA,payload);
         if(headerEtag)etag=headerEtag;
         failures=0;
         if(wasPrepare){renderCaliberNotes();syncAuxViewFromState();}
@@ -5985,6 +5995,7 @@ function initLiveDashboard(){
         schedule(nextDelay());return;
       }
       if(headerEtag)etag=headerEtag;
+      usageMeter?.observe(DATA,payload);
       failures=payload.error?failures+1:0;
       if(hasSnapshot)refreshRelativeRange();
       statusFromBody(payload);schedule(payload.error?backoff():nextDelay());
@@ -6016,6 +6027,7 @@ function initLiveDashboard(){
       acceptMetadata(payload);lastBody=payload;
       reconcileLiveData(decoded);
       current=payload.snapshot||decoded.snapshot.id;hasSnapshot=true;
+      usageMeter?.observe(DATA,payload);
       if(headerEtag)etag=headerEtag;
       failures=0;
       applyLiveShell(false);

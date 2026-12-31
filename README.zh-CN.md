@@ -113,6 +113,12 @@ tokens badge --metric tokens --period month --output badge.svg
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与模型/工具性价比对比；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算任务成本。
 - **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。 [定价排查指南](docs/zh/pricing-troubleshooting.md)
 
+### 在实时看板里看本轮用了多少
+
+在带此功能的源码目录运行 `./run serve --open`，点 **本轮用量 → 开始计量**。下一次完整扫描后，就能按工具、模型或日期看 Token、调用次数和缓存读取。点 **结束计量** 可锁定结果。把地址末尾的 `/?meter=1` 加入书签，可以直接打开面板，打开时不会自动开始计量。
+
+面板复用全部采集来源的完整扫描，不增加轮询或服务端写入。其他并行任务、迟到的记录都可能影响结果。浏览器只为当前站点保留这一轮。[统计口径、导出与清除](https://lingxi-fur.github.io/tokens/zh/dashboard.html#meter)
+
 ## 命令一览
 
 | 命令 | 用途 |

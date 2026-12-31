@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- 实时看板新增本轮用量，可记录起点、按工具或模型对比、锁定结果和下载明细。 / The live dashboard can measure a round, compare tools and models, freeze a result and export its breakdown.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

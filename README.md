@@ -113,6 +113,12 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 - **Measure what spend actually produced (`tokens outcomes`)** — Read-only git analysis reports commits, 7-day surviving lines per `$1`, rework tax, and model/tool value comparisons. Optionally joins [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) (`.taskboard/`) for exact `[from, to)` per-task cost.
 - **Offline custom overrides & optional public price catalogs (`tokens pricing`)** — Built-in official USD reference rates ship with page assets (zero network by default). Set local custom or `--free` model rates (`tokens pricing override set <model> --free`, mode `0600`, applied across CLI & dashboard with an `Override` badge, and one-click `Mark $0 (Free)` / `Save to CLI` / `Remove CLI override` sync inside `tokens serve`), or explicitly run `tokens pricing update` / click **Fetch latest prices** inside `tokens serve` to pull a static catalog with **zero query parameters and zero model names uploaded**. Disable with `TOKENS_OFFLINE=1`.
 
+### Measure a round on the live dashboard
+
+In a source checkout with this feature, run `./run serve --open` and choose **Usage meter → Start measuring**. After the next complete scan, compare tokens, calls and cache reads by tool, model or day. **Finish** freezes the result. A bookmark ending in `/?meter=1` opens the meter without starting it.
+
+The meter reuses complete scans across all collected sources. Concurrent activity and late records can affect the result. It adds no polling or server writes. The current round stays in this browser for the same origin. [Scope, exports and clearing a round](https://lingxi-fur.github.io/tokens/dashboard.html#meter)
+
 ## Commands at a glance
 
 | Command | Purpose |

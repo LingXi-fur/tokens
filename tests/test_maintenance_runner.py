@@ -313,6 +313,11 @@ class Check(unittest.TestCase):
 
     def test_scope_partition_and_no_world(self):
         self.assertIn("tests.test_dashboard_page_lifecycle", verifier.LOGIC_TESTS)
+        self.assertIn("tests.test_meter_core", verifier.LOGIC_TESTS)
+        self.assertIn("tests.test_meter_runtime", verifier.BROWSER_TESTS)
+        self.assertNotIn("tests.test_capture_readme_preview", verifier.LOGIC_TESTS)
+        self.assertIn("tests.test_capture_readme_preview.CaptureReadmePreviewPlaywrightTests",
+                      verifier.BROWSER_TESTS)
         self.assertIn("tests.test_cost_end_to_end.PipelineTests", verifier.LOGIC_TESTS)
         self.assertIn("tests.test_cost_end_to_end.CostEndToEndUiTests", verifier.BROWSER_TESTS)
         for scope in (verifier.LOGIC_TESTS, verifier.BROWSER_TESTS):
