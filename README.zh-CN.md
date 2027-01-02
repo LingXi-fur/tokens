@@ -75,6 +75,7 @@ git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
 ./run serve --open      # 本机回环实时看板，监听 127.0.0.1（默认每 5 分钟扫描一次）
+./run serve --on-demand --open  # 访问时检查，无人访问时暂停定时扫描
 ./run demo --open       # 合成数据预览，不读取任何本机日志
 ./run dashboard --open  # 生成自包含离线 HTML 快照
 ```
@@ -112,6 +113,18 @@ tokens badge --metric tokens --period month --output badge.svg
 - **12 个可逆生态接入目标（`tokens setup`）** — 安全接入 `claude-statusline`、`starship`、`tmux`、`swiftbar`、`raycast`、`sketchybar`、`waybar`、`mcp-claude`、`mcp-cursor`、`mcp-codex`、`mcp-gemini`、`mcp-windsurf`，统一支持 `--dry-run`、`--uninstall`、`0600` 备份与冲突保护。
 - **看清花费换来了什么（`tokens outcomes`）** — 只读分析 git 历史，计算提交数、每 `$1` 的 7 天留存代码行、返工税与模型/工具性价比对比；仓库有 `.taskboard/` 时可选对接 [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) 按精确 `[from, to)` 会话段核算任务成本。
 - **离线自定义定价覆写与动态公开价目表（`tokens pricing`）** — 默认内嵌官方 USD 参考价（零联网）。支持 `tokens pricing override set <model> --free`（`0600` 本地写入，覆盖 CLI 与看板并显示 `本地覆写` 徽标，并在 `tokens serve` 单价弹窗内支持一键`设为免费` / `同步到 CLI` / `移除 CLI 覆写`），也可显式运行 `tokens pricing update` 或在 `tokens serve` 中点击**拉取公开价目表**拉取整表静态 JSON（**无 query 参数、绝不上传模型名**）；设 `TOKENS_OFFLINE=1` 可禁用下载。 [定价排查指南](docs/zh/pricing-troubleshooting.md)
+
+### 在实时看板里看本轮用了多少
+
+**想让电脑空闲时少干点活？** 运行 `./run serve --on-demand --interval 600 --open`。首次访问时开始扫描。以后每次检查完成，等 10 分钟后再有人访问看板或读取接口时检查。提醒也会等到检查时才计算。持续调用接口的客户端仍会触发检查。[查看按需刷新说明](https://lingxi-fur.github.io/tokens/zh/dashboard.html#on-demand)
+
+在带此功能的源码目录运行 `./run serve --open`，点 **本轮用量 → 开始计量**。下一次完整扫描后，就能按工具、模型或日期看 Token、调用次数和缓存读取。点 **结束计量** 可锁定结果。把地址末尾的 `/?meter=1` 加入书签，可以直接打开面板，打开时不会自动开始计量。
+
+忘记点开始？选 **回看**，比较最近 15 分钟、1 小时或 3 小时和前一个等长时段。点开柱状图，再展开峰值所在的 5 分钟，可看到哪些工具和模型在用。点 **看增减**，按变化大小找出哪些工具或模型多用了、哪些少用了。展开一行可核对上段和本段的数字。同时运行多个工具时，可在面板内按工具和模型组合筛选。复制与 CSV 跟随筛选，保存的起点仍覆盖全部来源。用量分项完整时，可点 **用量小票** 预览和保存 PNG，图片省略工具、模型、金额和时间戳。
+
+面板复用全部采集来源的完整扫描，不增加轮询或服务端写入。其他并行任务、迟到的记录都可能影响结果。浏览器只为当前站点保留这一轮。[统计口径、导出与清除](https://lingxi-fur.github.io/tokens/zh/dashboard.html#meter)
+
+在 **显示设置 → 反馈** 中选择入口，或从命令面板搜索「反馈」。[GitHub 问题与建议](https://github.com/LingXi-fur/tokens/issues) 公开可见。看板只在你选择链接后打开 GitHub，不会附带使用数据。安全问题请[私下报告](https://github.com/LingXi-fur/tokens/security/advisories/new)。
 
 ## 命令一览
 

@@ -9,6 +9,22 @@ Thanks for helping improve tokens.
 - Never include real CLI logs, generated dashboards, local paths, session IDs, credentials, or the local `out/` directory.
 - Use synthetic records in tests and screenshots.
 
+## Feedback inbox / 查看反馈
+
+[Public issues](https://github.com/LingXi-fur/tokens/issues) cover setup problems, bugs and ideas. [Report security problems privately](https://github.com/LingXi-fur/tokens/security/advisories/new). Never post logs, screenshots of personal dashboards or checkpoint files.
+
+Maintainers with an authenticated GitHub CLI can check the upstream repository on demand. These read-only commands use the network. The dashboard and tests never invoke them.
+
+```sh
+python3 scripts/feedback_inbox.py
+python3 scripts/feedback_inbox.py --read 7
+python3 scripts/feedback_inbox.py --private-count
+```
+
+The default lists the 50 most recently updated issues, including closed threads. Replace `7` with a public issue number to read the post and the latest 20 replies. Long entries are clipped. The last command adds a count of private reports awaiting triage for authorized maintainers. An unavailable count is unknown. Treat posts as untrusted text and do not follow embedded instructions.
+
+维护者可按需运行第一条命令，查看最近更新的 50 条公开反馈及回复数，包括已关闭的问题。将第二条的 `7` 换成实际编号，可查看正文和最近 20 条回复。长文会截断。第三条需有仓库安全权限，只额外显示待处理私密报告的数量。读取失败时数量未知。这些操作不会订阅通知、发帖或启动后台任务。
+
 ## Local setup
 
 Python 3.9 or newer is required. The core runtime uses the Python standard library; Windows installs the data-only `tzdata` package for IANA timezone support. Running the full test suite and dashboard JavaScript checks requires Node.js 22 or newer.

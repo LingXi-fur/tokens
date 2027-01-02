@@ -412,6 +412,130 @@ class LiveDashboardTests(unittest.TestCase):
         connection.close()
         return response, body
 
+    # -- opt-in read-driven collection ---------------------------------------
+    def wait_idle(self, dashboard):
+        deadline = time.monotonic() + _WAIT_TIMEOUT
+        while dashboard.status()["refreshing"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_on_demand_empty_shell_never_restores_sessions_or_queues_exports(self):
+        with mock.patch("tokens_cli.outcomes._load_outcomes_cache") as sessions, \
+                mock.patch("tokens_cli.tasks.build_tasks") as tasks, \
+                mock.patch("tokens_cli.live_dashboard.readers.read_all") as collect:
+            for enabled in (True, False):
+                dashboard = live_dashboard.LiveDashboard(["codex"], on_demand=enabled)
+                with mock.patch.object(live_dashboard.report_dashboard, "render_dashboard") as render:
+                    dashboard.page(300)
+                    self.assertEqual(bool(render.call_args.kwargs["live"].get("on_demand")), enabled)
+                payload = dashboard_wire.decode_payload(dashboard._placeholder_wire)
+                self.assertEqual(payload["outcomes"]["projects"], [])
+                self.assertIsNone(payload["outcomes"]["tasks"])
+            sessions.assert_not_called()
+            tasks.assert_not_called()
+            collect.assert_not_called()
+
+    def test_on_demand_ignores_idle_and_rejected_reads_then_coalesces_tabs(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def blocked():
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(_BLOCK_TIMEOUT)
+
+        with mock.patch.object(dashboard, "refresh", side_effect=blocked) as scan:
+            server, _ = self.start_server(dashboard)
+            try:
+                # A completed export alone does not wake an idle instance.
+                live_dashboard.tasks_module._notify_listeners()
+                for path, headers, status in (
+                        ("/favicon.ico", {}, 404), ("/api/recent?bad", {}, 400),
+                        ("/api/status", {"Sec-Fetch-Site": "cross-site"}, 403),
+                        ("/", {"Host": "example.invalid"}, 403)):
+                    self.assertEqual(self.request(server, path, headers)[0].status, status)
+                self.assertFalse(entered.wait(0.05))
+                self.assertFalse(dashboard.status()["refreshing"])
+                response, raw = self.request(server, "/api/status")
+                self.assertEqual(response.status, 200)
+                self.assertTrue(json.loads(raw)["refreshing"])
+                self.assertTrue(entered.wait(_WAIT_TIMEOUT))
+                self.assertIs(workers[0], dashboard._scan_thread)
+                for path in ("/?meter=1", "/api/snapshot", "/api/status", "/api/recent"):
+                    self.assertEqual(self.request(server, path)[0].status, 200)
+                self.assertTrue(dashboard.response()["refreshing"])
+                self.assertEqual(scan.call_count, 1)
+            finally:
+                release.set()
+            self.wait_idle(dashboard)
+            # Opening another tab within the interval must not start a second scan.
+            self.request(server, "/")
+            self.assertFalse(dashboard.status()["refreshing"])
+            self.assertEqual(scan.call_count, 1)
+            self.assertFalse(dashboard._read_event.is_set())
+
+    def test_on_demand_due_requests_export_completion_and_clean_restart(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        calls = []
+        with mock.patch.object(dashboard, "refresh", side_effect=lambda: calls.append(1)):
+            server, _ = self.start_server(dashboard)
+            for path in ("/api/status", "/api/snapshot", "/api/recent"):
+                headers = {} if path == "/api/recent" else {"X-Tokens-Observe": "1"}
+                self.assertEqual(self.request(server, path, headers)[0].status, 200)
+            self.assertFalse(dashboard.status()["refreshing"])
+            self.assertFalse(dashboard._read_event.is_set())
+            self.assertEqual(calls, [])
+            for number, path in enumerate(("/", "/api/snapshot", "/api/line", "/api/status"), 1):
+                # Model an expired interval without changing the global clock.
+                with dashboard._lock:
+                    dashboard._next_check = time.monotonic() - 1
+                self.assertEqual(self.request(server, path)[0].status, 200)
+                self.wait_idle(dashboard)
+                self.assertEqual(len(calls), number)
+            live_dashboard.tasks_module._notify_listeners()
+            self.assertFalse(dashboard._read_event.is_set())
+            self.assertEqual(len(calls), 4)
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertEqual(len(calls), 5)
+            dashboard.stop()
+            self.assertIsNone(dashboard._scan_thread)
+            dashboard.request_check()
+            self.assertFalse(dashboard.status()["refreshing"])
+            dashboard.start(300)
+            self.assertFalse(dashboard._read_event.is_set())
+            dashboard.request_check()
+            self.wait_idle(dashboard)
+            self.assertEqual(len(calls), 6)
+
+    def test_on_demand_failure_is_rate_limited_and_last_snapshot_survives(self):
+        dashboard = live_dashboard.LiveDashboard(["claude"], on_demand=True)
+        with mock.patch.object(dashboard, "_file_signature", side_effect=[("a",), ("b",), ("b",)]), \
+                mock.patch.object(live_dashboard.readers, "read_all",
+                                  side_effect=[[self.record("2026-07-01")], OSError("private"), []]) as reads:
+            server, _ = self.start_server(dashboard)
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertTrue(dashboard.status()["has_snapshot"])
+            previous = dashboard.response()["wire"]
+            with dashboard._lock:
+                dashboard._next_check = 0
+            self.request(server, "/api/status")
+            self.wait_idle(dashboard)
+            self.assertTrue(dashboard.status()["error"])
+            self.assertIs(dashboard.response()["wire"], previous)
+            for _ in range(4):
+                _, raw = self.request(server, "/api/status")
+                self.assertNotIn(b"private", raw)
+            self.assertEqual(reads.call_count, 2)
+            with dashboard._lock:
+                dashboard._next_check = 0
+            dashboard.request_check()
+            self.wait_idle(dashboard)
+            self.assertEqual(reads.call_count, 3)
+            self.assertFalse(dashboard.status()["error"])
+
     # -- HTTP surface and security -------------------------------------------
     def test_slow_request_connection_times_out(self):
         server, _ = self.start_server()
@@ -844,6 +968,57 @@ class LiveDashboardTests(unittest.TestCase):
         self.assertEqual(mock.call(["claude"], None, None, anonymize=False, use_cache=True),
                          store_factory.call_args)
 
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_recent_endpoint_is_opt_in_read_only_and_bound_to_one_snapshot(self, read_all):
+        from datetime import timezone
+        with mock.patch.object(config, "TZ", timezone.utc):
+            dashboard = live_dashboard.LiveDashboard(["claude"])
+            # Control every publication here. The HTTP fixture normally
+            # starts a separate initial scan on construction.
+            with mock.patch.object(dashboard, "start"):
+                server = self.start_real_server(dashboard)
+            path = "/api/recent"
+            self.assertEqual(json.loads(self.request(server, path)[1]), {"unavailable": "incomplete"})
+            self.assertEqual(self.request(server, path, {"Host": "example.invalid"})[0].status, 403)
+            self.assertEqual(self.request(server, path, {"Sec-Fetch-Site": "cross-site"})[0].status, 403)
+            self.assertEqual(self.request(server, path + "?source=claude")[0].status, 400)
+            row = self.record("2026-07-02", model="private-synthetic", session="hidden-synthetic", cwd=None)
+            row["ts"] = "2026-07-02T10:13:00Z"
+            read_all.return_value = [row]
+            with mock.patch.object(dashboard, "_file_signature", return_value=("synthetic",)), \
+                    mock.patch.object(live_dashboard.tasks_module, "refresh_signature", return_value=(0, ())), \
+                    mock.patch.object(live_dashboard, "_utc_timestamp", return_value="2026-07-02T10:17:37+00:00") as clock:
+                self.assertTrue(dashboard.refresh())
+                wire = dashboard.response()["wire"]
+                self.assertEqual(read_all.call_count, 1)
+                response, body = self.request(server, path)
+                data = json.loads(body)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                self.assertEqual(data["snapshot"], dashboard.status()["snapshot"])
+                self.assertEqual(data["checked_at"], dashboard.status()["checked_at"])
+                self.assertEqual(data["rows"][0][:5], [0, "2026-07-02", 0, 100, 1])
+                self.assertNotIn(b"synthetic", body)
+                self.assertNotIn(b"claude", body)
+                self.assertNotIn("recent", dashboard.status())
+                self.assertNotIn("recent", dashboard.response())
+                clock.return_value = "2026-07-02T10:22:11+00:00"
+                self.assertFalse(dashboard.refresh())
+                self.assertEqual(dashboard.status()["scan"]["outcome"], "unchanged")
+                later = json.loads(self.request(server, path)[1])
+                self.assertEqual(later["end"], data["end"] + 5)
+                self.assertEqual(later["rows"][0][0], 1)
+                self.assertIs(wire, dashboard.response()["wire"])
+                self.assertEqual(read_all.call_count, 1)
+                read_all.side_effect = RuntimeError("do not publish a failed scan")
+                self.assertFalse(dashboard.refresh(force=True))
+                self.assertEqual(json.loads(self.request(server, path)[1]), later)
+                dashboard._restored = True
+                self.assertIn("unavailable", dashboard.recent())
+                dashboard._restored = False
+                dashboard.anonymize = True
+                self.assertIn("unavailable", dashboard.recent())
+
     # -- refresh semantics ---------------------------------------------------
     @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
     def test_unchanged_file_signature_skips_reaggregation(self, read_all):
@@ -853,6 +1028,67 @@ class LiveDashboardTests(unittest.TestCase):
             dashboard.refresh()
         self.assertEqual(1, read_all.call_count)
         self.assertIsNotNone(dashboard.response()["wire"])
+
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_discovering_a_cached_board_does_not_repeat_the_log_scan(self, read_all):
+        tasks = live_dashboard.tasks_module
+        dashboard = live_dashboard.LiveDashboard(["claude"])
+        repo = str(Path(self.tmp.name) / "board")
+        read_all.return_value = [self.record("2026-09-03", cwd=repo)]
+        version = [100]
+        cache = {"repos": {repo: {
+            "signature": 100, "fetched_at": time.time(),
+            "export": {"schema": 1, "tasks": []}, "error": None,
+        }}}
+        with mock.patch.object(dashboard, "_file_signature", return_value=("logs",)), \
+                mock.patch.object(tasks, "_LAST_REPOS", ()), \
+                mock.patch.object(tasks, "_candidate_repos", return_value=[repo]), \
+                mock.patch.object(tasks, "_taskboard_signature", side_effect=lambda _: version[0]), \
+                mock.patch.object(tasks, "_load_cache", return_value=cache), \
+                mock.patch.object(tasks, "_queue_exports") as queue:
+            dashboard.refresh()
+            self.assertIsNone(dashboard.response()["error"])
+            self.assertEqual((repo,), tasks._LAST_REPOS)
+            self.assertEqual([], queue.call_args.args[0])
+            dashboard.refresh()
+            self.assertEqual(1, read_all.call_count)
+            # Editing this board must still invalidate the snapshot even if
+            # the underlying usage files have not changed at all.
+            version[0] += 1
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            self.assertTrue(queue.call_args.args[0])
+
+    @mock.patch("tokens_cli.live_dashboard.readers.read_all")
+    def test_change_after_board_lookup_is_not_absorbed_by_this_scan(self, read_all):
+        tasks = live_dashboard.tasks_module
+        dashboard = live_dashboard.LiveDashboard(["claude"])
+        repo = str(Path(self.tmp.name) / "board")
+        read_all.return_value = [self.record("2026-09-03", cwd=repo)]
+        version = [10]
+
+        def change_after_lookup(_pending):
+            version[0] = 11
+
+        with mock.patch.object(dashboard, "_file_signature", return_value=("logs",)), \
+                mock.patch.object(tasks, "_LAST_REPOS", ()), \
+                mock.patch.object(tasks, "_candidate_repos", return_value=[repo]), \
+                mock.patch.object(tasks, "_taskboard_signature", side_effect=lambda _: version[0]), \
+                mock.patch.object(tasks, "_queue_exports", side_effect=change_after_lookup):
+            dashboard.refresh()
+            self.assertIsNone(dashboard.response()["error"])
+            self.assertEqual(11, version[0])
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            dashboard.refresh()
+            self.assertEqual(2, read_all.call_count)
+            # The export generation can advance even if the directory stamp
+            # is fixed. Such a completion must be picked up exactly once.
+            with mock.patch.object(tasks, "_GENERATION", tasks._GENERATION + 1):
+                dashboard.refresh()
+                dashboard.refresh()
+                self.assertEqual(3, read_all.call_count)
+            self.assertIsNone(dashboard.response()["error"])
 
     @mock.patch("tokens_cli.live_dashboard.readers.read_all", return_value=[])
     def test_changed_atb_state_rebuilds_with_unchanged_logs(self, read_all):

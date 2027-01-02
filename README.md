@@ -75,6 +75,7 @@ git clone https://github.com/LingXi-fur/tokens.git
 cd tokens
 ./run doctor
 ./run serve --open      # live loopback dashboard on 127.0.0.1 (every five minutes, default 300 s)
+./run serve --on-demand --open  # check when read, skip scheduled scans while idle
 ./run demo --open       # synthetic preview without reading local logs
 ./run dashboard --open  # self-contained offline HTML snapshot
 ```
@@ -112,6 +113,18 @@ See [Getting started](https://lingxi-fur.github.io/tokens/getting-started.html#q
 - **12 reversible integrations (`tokens setup`)** — Safely wire `claude-statusline`, `starship`, `tmux`, `swiftbar`, `raycast`, `sketchybar`, `waybar`, `mcp-claude`, `mcp-cursor`, `mcp-codex`, `mcp-gemini`, and `mcp-windsurf` with `--dry-run`, `--uninstall`, `0600` backups, and conflict guards.
 - **Measure what spend actually produced (`tokens outcomes`)** — Read-only git analysis reports commits, 7-day surviving lines per `$1`, rework tax, and model/tool value comparisons. Optionally joins [agent-taskboard](https://github.com/LingXi-fur/agent-taskboard) (`.taskboard/`) for exact `[from, to)` per-task cost.
 - **Offline custom overrides & optional public price catalogs (`tokens pricing`)** — Built-in official USD reference rates ship with page assets (zero network by default). Set local custom or `--free` model rates (`tokens pricing override set <model> --free`, mode `0600`, applied across CLI & dashboard with an `Override` badge, and one-click `Mark $0 (Free)` / `Save to CLI` / `Remove CLI override` sync inside `tokens serve`), or explicitly run `tokens pricing update` / click **Fetch latest prices** inside `tokens serve` to pull a static catalog with **zero query parameters and zero model names uploaded**. Disable with `TOKENS_OFFLINE=1`.
+
+### Measure a round on the live dashboard
+
+**Prefer a quieter laptop?** Run `./run serve --on-demand --interval 600 --open`. The first visit starts a scan. After that, a dashboard or API read checks for changes when the interval has elapsed. Unattended alerts wait until a check runs. Tools that keep reading the API also keep it active. [How on-demand checks work](https://lingxi-fur.github.io/tokens/dashboard.html#on-demand)
+
+In a source checkout with this feature, run `./run serve --open` and choose **Usage meter → Start measuring**. After the next complete scan, compare tokens, calls and cache reads by tool, model or day. **Finish** freezes the result. A bookmark ending in `/?meter=1` opens the meter without starting it.
+
+Forgot to start? Choose **Look back** to compare 15 minutes, one hour or three hours with the preceding interval. Expand the chart and open the peak five-minute interval to see which tools and models contributed. Select **Show changes** to rank tools or models by how much their recorded usage rose or fell. Expand a row to compare both periods. Filter by both tool and model to focus on one slice. The summary and CSV follow the selection. Checkpoints keep all sources. Choose **Receipt** to preview a PNG of verified totals without tool or model names, costs or timestamps.
+
+The meter reuses complete scans across all collected sources. Concurrent activity and late records can affect the result. It adds no polling or server writes. The current round stays in this browser for the same origin. [Scope, exports and clearing a round](https://lingxi-fur.github.io/tokens/dashboard.html#meter)
+
+Use **Settings → Feedback** or search for **feedback** in the command palette. [GitHub issues](https://github.com/LingXi-fur/tokens/issues) are public. The dashboard opens a link only when you choose it and never attaches your data. [Report a security vulnerability privately](https://github.com/LingXi-fur/tokens/security/advisories/new).
 
 ## Commands at a glance
 

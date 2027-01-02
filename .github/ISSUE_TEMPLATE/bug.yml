@@ -1,50 +1,53 @@
-name: Bug report
-description: Report a reproducible problem using sanitized or synthetic data
+name: 报告错误 / Bug report
+description: 描述可复现的问题，请使用虚构数据。 / Report a reproducible problem with synthetic data.
 title: "[Bug] "
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Do not attach real logs or dashboards. Remove usernames, paths, session IDs, prompts, credentials, and tokens.
+        **这里公开可见。** 勿附真实日志、截图、起点文件、路径、会话 ID、提示词或密钥。
+        **This issue is public.** Leave out logs, screenshots, checkpoint files, paths, session IDs, prompts and credentials.
+
+        [私下报告安全漏洞 / Report a vulnerability privately](https://github.com/LingXi-fur/tokens/security/advisories/new)
   - type: input
     id: version
     attributes:
-      label: tokens version
-      description: Output from `tokens --version`.
-      placeholder: "tokens 0.2.0"
+      label: 版本 / tokens version
+      description: 填写版本号或分支名。 / Version from `tokens --version` or the branch name.
+      placeholder: "tokens 0.6.0"
     validations:
       required: true
   - type: dropdown
     id: platform
     attributes:
-      label: Platform
+      label: 系统 / Platform
       options: [macOS, Linux, Windows, Other]
     validations:
       required: true
   - type: textarea
     id: reproduction
     attributes:
-      label: Minimal reproduction
-      description: Use synthetic data and include the exact command.
+      label: 复现步骤 / Steps to reproduce
+      description: 用虚构数据描述你点了什么或运行了什么命令。 / Describe the clicks or commands using synthetic data.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: 你期待看到什么？ / Expected behavior
     validations:
       required: true
   - type: textarea
     id: observed
     attributes:
-      label: Observed behavior
+      label: 实际发生了什么？ / Observed behavior
     validations:
       required: true
   - type: checkboxes
     id: privacy
     attributes:
-      label: Privacy check
+      label: 公开前确认 / Before posting
       options:
-        - label: I removed real logs, dashboards, local paths, session IDs, prompts, and credentials.
+        - label: 我已去掉附件、日志和私人信息。 / I removed attachments, logs and private information.
           required: true

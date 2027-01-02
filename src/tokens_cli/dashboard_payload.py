@@ -412,7 +412,11 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
                   aliases=None, generated_at=None, session_titles=None,
                   collection_report=None, include_quota=True,
                   atb_background=False, include_budget=True,
-                  include_pricing_overrides=True):
+                  include_pricing_overrides=True, recent=None):
+    # An optional in-memory observer for the loopback server. Nothing from it
+    # is serialized in the common wire, offline report or saved snapshot.
+    if anonymize:
+        recent = None
     records = tuple(records)
     model_registry, model_slots = _model_registry(records)
     overflow_names = {
@@ -597,6 +601,9 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         cache_write = record.get("cache_write", 0) or 0
 
         local_dt = readers.parse_local_dt(record.get("ts"))
+        if recent is not None and day >= recent.first_day:
+            recent.add(day, local_dt, catalog_key, raw_total,
+                       None if cost_uncertain else cost_parts)
         source_provenance = provenance["sources"].setdefault(source, {
             "records": 0,
             "total": 0,
@@ -873,6 +880,8 @@ def build_payload(records, since=None, until=None, sources=None, anonymize=False
         (entry["source"], entry["model"]): index
         for index, entry in enumerate(cost_models_list)
     }
+    if recent is not None:
+        recent.seal(cost_model_index)
     cost_sorted_groups = sorted(
         (
             (day, cost_model_index[(source, cost_model)], uncertain, cost_mask, row)

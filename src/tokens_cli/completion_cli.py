@@ -173,6 +173,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--day": ("Report only today in digest mode", False, None),
     "--copy": ("Copy Markdown digest to clipboard", False, None),
     "--once": ("Print a single snapshot", False, None),
+    "--on-demand": ("Check logs only on dashboard or API reads when due", False, None),
     "--interval": ("Live dashboard scan interval in seconds", True, None),
     "--port": ("Live dashboard loopback port", True, None),
     "--period": ("Time period window", True, "period"),
@@ -277,7 +278,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     ),
     "serve": (
         "--since", "--until", "--source", "--anonymize", "--open",
-        "--interval", "--port", "--timezone", "--lang", "--no-cache", "--help",
+        "--on-demand", "--interval", "--port", "--timezone", "--lang", "--no-cache", "--help",
     ),
     "doctor": (
         "--since", "--until", "--source", "--models", "--paths", "--ccr", "--markdown",
@@ -290,7 +291,7 @@ COMMAND_FLAGS: dict[str, tuple[str, ...]] = {
     "outcomes": ("--since", "--until", "--source", "--json", "--timezone", "--lang", "--no-cache", "--help"),
     "line": ("--port", "--format", "--json", "--stdin-session", "--lang", "--help"),
     "service": (
-        "--label", "--env", "--port", "--interval", "--source", "--since", "--until",
+        "--label", "--env", "--port", "--interval", "--on-demand", "--source", "--since", "--until",
         "--timezone", "--anonymize", "--no-cache", "--force", "--json", "--lang", "--help",
     ),
     "setup": (

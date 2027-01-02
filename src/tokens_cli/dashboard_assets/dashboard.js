@@ -42,6 +42,7 @@ const liveConfig=(()=>{
   const hasSnapshot=Object.prototype.hasOwnProperty.call(LIVE,'has_snapshot')?!!LIVE.has_snapshot:true;
   return {
     enabled:true,
+    onDemand:LIVE.on_demand===true,
     interval,
     pollInterval:Math.max(1,Math.min(60,Number(
       Object.prototype.hasOwnProperty.call(LIVE,'poll_interval')&&LIVE.poll_interval!=null
@@ -330,6 +331,8 @@ const I18N_LIVE_EXACT = Object.freeze({
   '静态离线快照':'Static offline snapshot',
   '本地实时':'Local live',
   '本地实时（后台按固定间隔扫描）':'Local live (background scan runs on a fixed interval)',
+  '按需刷新':'On demand',
+  '到达检查时间后，下次访问看板或读取接口时扫描。':'The next dashboard or API read after the interval starts a check.',
   '正在检查':'Checking',
   '正在检查后台快照':'Checking the background snapshot',
   '正在准备':'Preparing',
@@ -2918,6 +2921,53 @@ function projectLinkHTML(label=null,className='project-link'){
   const copy=label||(dashboardLanguage==='zh'?'在 GitHub 查看项目':'View project on GitHub');
   return '<a class="'+className+'" href="'+PROJECT_URL+'" target="_blank" rel="noopener noreferrer">'+esc(copy)+'</a>';
 }
+// All destinations are fixed. Never attach dashboard filters, the current URL,
+// a checkpoint, usage totals or generated diagnostics to a feedback request.
+function openDashboardFeedback(opener) {
+  if (activeModal()) return;
+  const en = dashboardLanguage === 'en';
+  const label = (zh, english) => en ? english : zh;
+  let modal = document.getElementById('feedback-modal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'feedback-modal';
+    modal.className = 'modal';
+    modal.setAttribute('data-i18n-skip', '');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.append(modal);
+    const hide = () => closeModal(modal);
+    modal.onclick = e => { if (e.target === modal || e.target.id === 'feedback-close') hide(); };
+    modal.onkeydown = e => {
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        hide();
+      } else if (e.key === 'Tab') trapModalFocus(e, modal);
+      else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') e.preventDefault();
+    };
+  }
+  // Start with a local explanation, then let the user choose an external link.
+  const heading = label('反馈与建议', 'Send feedback');
+  const privacy = label('GitHub 上的反馈公开可见。请只描述操作、预期和实际结果，勿贴看板截图、日志、起点文件或密钥。',
+    'GitHub issues are public. Describe your steps, expected result and actual result. Leave out screenshots, logs, checkpoint files and secrets.');
+  const help = label('链接会在新标签页打开。看板不会自动发送数据。', 'Links open a new tab. No dashboard data is sent automatically.');
+  const link = (path, text) =>
+    '<a href="' + PROJECT_URL + path + '" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">' +
+      esc(text) + '<span aria-hidden="true"> ↗</span></a>';
+  modal.innerHTML = '<div class="help-sheet feedback-sheet" role="dialog" aria-modal="true" aria-labelledby="feedback-title" aria-describedby="feedback-notice">' +
+    '<div class="help-head"><h3 id="feedback-title">' + heading + '</h3>' +
+    '<button class="help-close" type="button" id="feedback-close" aria-label="' + label('关闭反馈', 'Close feedback') + '">×</button></div>' +
+    '<p id="feedback-notice">' + privacy + '</p><div class="feedback-choices">' +
+    link('/issues/new?template=first-run.yml', label('使用时卡住了', 'I got stuck')) +
+    link('/issues/new?template=bug.yml', label('报告错误', 'Report a bug')) +
+    link('/issues/new?template=feature.yml', label('提个建议', 'Suggest a feature')) +
+    link('/issues', label('查看反馈进度', 'Track issues')) +
+    '</div><p class="feedback-hint">' + help + '</p>' +
+    link('/security/advisories/new', label('私下报告安全漏洞', 'Report a vulnerability privately')) + '</div>';
+  // Escape must reach the dialog even in the same event loop turn as the click.
+  showModal(modal, opener);
+  document.getElementById('feedback-close').focus();
+}
 function renderFooter(){
   const h=DATA.hourly||[], peak=peakHourOf(h), en=dashboardLanguage==='en', lines=en?[
     'by <b>LingXi</b> · the full report holds <b>'+human(sumBy(DATA.day,'total'))+'</b> tokens of traces.',
@@ -2935,7 +2985,10 @@ function renderFooter(){
   banner.hidden=!IS_DEMO;
   if(IS_DEMO)banner.innerHTML=dashboardLanguage==='zh'?'<b>合成 Demo</b><span>仅使用生成的示例数据；未读取本机 AI CLI 日志。</span>'+projectLinkHTML('在 GitHub Star 或 Clone','demo-project-link'):'<b>Synthetic Demo</b><span>Generated sample data only; no local AI CLI logs were read.</span>'+projectLinkHTML('Star or clone on GitHub','demo-project-link');
   const footerScope=dashboardLanguage==='en'?'Full report · footer, almanac and achievements are not filtered by the date range.':'全报告 · 页脚、年鉴与成就按完整报告统计，不受日期范围筛选。';
-  document.getElementById('dynamic-footer').innerHTML='<span>'+lines[(new Date().getDate()+DATA.day.length)%lines.length]+'</span><span class=footer-scope>'+footerScope+'</span><span class=footer-project>'+credit+projectLinkHTML()+'</span>';
+  document.getElementById('dynamic-footer').innerHTML='<span>'+lines[(new Date().getDate()+DATA.day.length)%lines.length]+'</span><span class=footer-scope>'+footerScope+'</span><span class=footer-project>'+credit+projectLinkHTML()+
+    ' · <button type="button" id="feedback-open" aria-haspopup="dialog" data-i18n-skip>' +
+    (en ? 'Feedback' : '反馈与建议') + '</button></span>';
+  document.getElementById('feedback-open').onclick = e => openDashboardFeedback(e.currentTarget);
 }
 
 function shareStats(){
@@ -4045,7 +4098,15 @@ function csvCell(value){
 
 const modalState=new WeakMap();
 function modalFocusables(modal){return [...modal.querySelectorAll('button,input,select,textarea,a[href],[tabindex]:not([tabindex="-1"])')].filter(x=>!x.disabled&&x.getClientRects().length);}
-function openModal(modal,initialFocus,returnFocus){modalState.set(modal,{returnFocus:returnFocus||document.activeElement});modal.classList.add('open');modal.setAttribute('aria-hidden','false');document.body.classList.add('modal-open');setTimeout(()=>{const target=initialFocus||modalFocusables(modal)[0];if(target)target.focus();},0);}
+function showModal(modal,returnFocus){
+  modalState.set(modal,{returnFocus:returnFocus||document.activeElement});
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden','false');
+  document.body.classList.add('modal-open');
+}
+function openModal(modal,initialFocus,returnFocus){
+  showModal(modal,returnFocus);
+  setTimeout(()=>{const target=initialFocus||modalFocusables(modal)[0];if(target)target.focus();},0);}
 function closeModal(modal){modal.classList.remove('open');modal.setAttribute('aria-hidden','true');if(!document.querySelector('.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open,.modal.open'))document.body.classList.remove('modal-open');const state=modalState.get(modal);modalState.delete(modal);if(state?.returnFocus&&document.contains(state.returnFocus))state.returnFocus.focus();}
 function trapModalFocus(e,modal){if(e.key!=='Tab'||!modal.classList.contains('open'))return;const items=modalFocusables(modal);if(!items.length){e.preventDefault();return;}const first=items[0],last=items[items.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
 function activeModal(){return document.querySelector('.share-modal.open,.almanac-modal.open,.ach-modal.open,.help-modal.open,.modal.open');}
@@ -5752,6 +5813,7 @@ function reconcileLiveData(next){
   Object.keys(lazyState).forEach(name=>lazyState[name]=Object.assign({},lazyState[name],{dirty:true,rendered:false}));
   invalidateDerived();reconcileTrailState();reconcileSignalState();renderSnapshotMeta();renderSourceToggles();renderFilters();render();Object.keys(LAZY_RENDERERS).forEach(name=>{if(lazyState[name]?.visible)renderLazy(name,true);});applyLanguage(dashboardLanguage,false);
 }
+let usageMeter = null;
 const liveUi={kind:'static',text:'静态快照',title:'静态离线快照',checkedAt:null,errorDetails:null,restored:false,storageWarning:null,scan:null};
 const LIVE_SCAN_STAGES=new Set(['discovery','collection','payload','encoding']);
 const LIVE_SCAN_SOURCES=new Set(['claude','gemini','codex','all']);
@@ -5834,9 +5896,16 @@ function renderLiveProgress(){
 function renderLiveChrome(){
   const liveBar=document.getElementById('live-bar');
   if(liveBar)liveBar.hidden=!liveConfig.enabled;
+  usageMeter?.activity(liveUi.kind, dashboardLanguage);
   renderLiveProgress();
   const tr=value=>dashboardLanguage==='en'?englishText(value):value;
   const en=dashboardLanguage==='en',notice=document.getElementById('live-prepare');
+  if(liveConfig.onDemand){
+    const refresh=document.getElementById('live-refresh');
+    const hint=en?'Page refresh rate. When due, a dashboard or API read starts a scan. Pausing stops reads from this tab.':
+      '本页刷新频率。到达检查时间后，访问看板或读取接口时扫描。暂停只停止本页轮询。';
+    if(refresh&&refresh.title!==hint){refresh.title=hint;refresh.setAttribute('aria-label',hint);}
+  }
   if(document.body.dataset.live==='prepare'){
     const sourceText=document.getElementById('source-txt');
     if(sourceText){const value=liveUi.kind==='error'?(en?'No successful snapshot':'尚无成功快照'):(en?'Waiting for first snapshot':'等待首份快照');if(sourceText.textContent!==value)sourceText.textContent=value;}
@@ -5847,7 +5916,7 @@ function renderLiveChrome(){
     notice.setAttribute('aria-hidden',(!failed&&ready)?'true':'false');
     const heading=notice.querySelector('strong'),copy=notice.querySelector('span');
     if(heading){const value=failed?(ready?(en?'Update failed':'更新失败'):(en?'No snapshot available':'尚无可用快照')):(en?'Preparing data':'正在准备数据');if(heading.textContent!==value)heading.textContent=value;}
-    if(copy){const diagnostic=liveDiagnostic(liveUi.errorDetails);const value=failed?((ready?(en?'Showing the last successful snapshot.':'正在显示上次成功快照。'):(en?'No usage totals are available yet.':'目前没有可展示的用量总计。'))+(en?' Collection will retry in the background.':'后台将按扫描周期重试。')+(diagnostic?' '+diagnostic:'')):(en?'The first scan is running in the background; charts appear when it finishes.':'首次扫描正在后台进行，完成后自动显示图表。');if(copy.textContent!==value)copy.textContent=value;}
+    if(copy){const diagnostic=liveDiagnostic(liveUi.errorDetails);const value=failed?((ready?(en?'Showing the last successful snapshot.':'正在显示上次成功快照。'):(en?'No usage totals are available yet.':'目前没有可展示的用量总计。'))+(liveConfig.onDemand?(en?' The next read after the interval will retry.':'下次到期后访问时重试。'):(en?' Collection will retry in the background.':'后台将按扫描周期重试。'))+(diagnostic?' '+diagnostic:'')):(en?'The first scan is running in the background; charts appear when it finishes.':'首次扫描正在后台进行，完成后自动显示图表。');if(copy.textContent!==value)copy.textContent=value;}
   }
   const beacon=document.getElementById('live-beacon');
   const text=document.getElementById('live-text');
@@ -5868,8 +5937,12 @@ function initLiveDashboard(){
   const refresh=document.getElementById('live-refresh');
   if(!liveConfig.enabled){refresh.hidden=true;liveStatus('static','静态快照','静态离线快照');return;}
   refresh.hidden=false;
+  if (typeof UsageMeterPanel !== 'undefined' && !IS_DEMO) {
+    usageMeter = UsageMeterPanel.mount(dashboardLanguage, liveConfig.interval, liveConfig.onDemand);
+    usageMeter.observe(DATA, LIVE);
+  }
   // 下拉显式值（60/300/900/1800）真正决定 ready 态空闲检查周期；默认取后端
-  // poll_interval（后端已 <=60）。后台 CLI 扫描间隔不受本页影响。
+  // poll_interval（后端已 <=60）。按需模式也受服务端检查间隔约束。
   const presets=[60,300,900,1800];
   const preferred=Math.round(liveConfig.pollInterval);
   const initialSeconds=presets.includes(preferred)?preferred:60;
@@ -5904,7 +5977,8 @@ function initLiveDashboard(){
     if(payload?.error){liveStatus('error',hasSnapshot?'同步错误':'尚未就绪','本地采集失败');return;}
     if(!hasSnapshot||!readyOf(payload)){liveStatus('prepare','正在准备','正在准备数据');return;}
     if(payload&&payload.refreshing){liveStatus('scanning','后台扫描中','后台正在扫描，稍后自动更新');return;}
-    liveStatus('live','本地实时','本地实时（后台按固定间隔扫描）');
+    if(liveConfig.onDemand)liveStatus('live','按需刷新','到达检查时间后，下次访问看板或读取接口时扫描。');
+    else liveStatus('live','本地实时','本地实时（后台按固定间隔扫描）');
   }
   async function check(){
     if(document.hidden||paused||interval===0)return;
@@ -5914,7 +5988,10 @@ function initLiveDashboard(){
     try{
       let payload=null,response=null;
       if(!legacyPolling){
-        response=await fetch('/api/status',{cache:'no-store',signal:active.signal});
+        // A progress poll acknowledges the current scan, even when it took
+        // longer than the configured interval. Only an idle read requests work.
+        const headers=liveConfig.onDemand&&liveConfig.refreshing?{'X-Tokens-Observe':'1'}:{};
+        response=await fetch('/api/status',{cache:'no-store',headers,signal:active.signal});
         if(id!==requestId)return;
         if(response.status===404)legacyPolling=true;
         else{
@@ -5926,14 +6003,19 @@ function initLiveDashboard(){
           // A catalog update increments the server revision without changing the usage ID.
           const needsWire=readyOf(payload)&&(!hasSnapshot||payload.snapshot!==current||canRecoverPricing(payload));
           if(!needsWire){
+            usageMeter?.observe(DATA,payload);
             failures=payload.error?failures+1:0;
             if(hasSnapshot)refreshRelativeRange();
             statusFromBody(payload);schedule(payload.error?backoff():nextDelay());return;
           }
+          // An advertised identity cannot advance the meter until its wire arrives.
+          usageMeter?.pending();
           statusFromBody(payload);
         }
       }
-      response=await fetch('/api/snapshot',{cache:'no-store',headers:etag?{'If-None-Match':etag}:{},signal:active.signal});
+      const snapshotHeaders=etag?{'If-None-Match':etag}:{};
+      if(liveConfig.onDemand&&!legacyPolling)snapshotHeaders['X-Tokens-Observe']='1';
+      response=await fetch('/api/snapshot',{cache:'no-store',headers:snapshotHeaders,signal:active.signal});
       if(id!==requestId)return;
       const headerEtag=response.headers.get('ETag');
       if(response.status===304){if(headerEtag)etag=headerEtag;failures=0;if(hasSnapshot)refreshRelativeRange();statusFromBody(lastBody);schedule(nextDelay());return;}
@@ -5973,6 +6055,7 @@ function initLiveDashboard(){
         // The snapshot may already be B after status advertised A. Only this
         // successful snapshot response determines our accepted identity/ETag.
         current=nextIdentity||decoded.snapshot.id;hasSnapshot=true;
+        usageMeter?.observe(DATA,payload);
         if(headerEtag)etag=headerEtag;
         failures=0;
         if(wasPrepare){renderCaliberNotes();syncAuxViewFromState();}
@@ -5985,6 +6068,7 @@ function initLiveDashboard(){
         schedule(nextDelay());return;
       }
       if(headerEtag)etag=headerEtag;
+      usageMeter?.observe(DATA,payload);
       failures=payload.error?failures+1:0;
       if(hasSnapshot)refreshRelativeRange();
       statusFromBody(payload);schedule(payload.error?backoff():nextDelay());
@@ -6006,7 +6090,8 @@ function initLiveDashboard(){
     const active=new AbortController();
     const timeout=setTimeout(()=>active.abort(),20000);
     try{
-      const response=await fetch('/api/snapshot',{cache:'no-store',signal:active.signal});
+      const headers=liveConfig.onDemand?{'X-Tokens-Observe':'1'}:{};
+      const response=await fetch('/api/snapshot',{cache:'no-store',headers,signal:active.signal});
       if(!response.ok)return false;
       const headerEtag=response.headers.get('ETag');
       const payload=await response.json();
@@ -6016,6 +6101,7 @@ function initLiveDashboard(){
       acceptMetadata(payload);lastBody=payload;
       reconcileLiveData(decoded);
       current=payload.snapshot||decoded.snapshot.id;hasSnapshot=true;
+      usageMeter?.observe(DATA,payload);
       if(headerEtag)etag=headerEtag;
       failures=0;
       applyLiveShell(false);

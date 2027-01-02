@@ -2109,6 +2109,7 @@
     setText('pop-deep-label', '深度分析与数据体检', 'Deep Analysis');
     setText('pop-deep-sub', '归因 · 热力图 · 项目 · ATB 任务', 'Attribution · Heatmap · Projects · ATB');
     setText('pop-deep-btn', '打开', 'Open');
+    setText('pop-feedback', '反馈', 'Feedback');
     setText('bento-share-btn-label', '分享卡片', 'Share card');
     setText('bento-share-title', '分享匿名卡片', 'Share anonymous card');
     setText('bento-share-sub', '纯本地生成 PNG，不含项目路径、会话标题或备注', 'Generated locally as PNG — no project paths, session titles, or notes');
@@ -2346,6 +2347,10 @@
   document.getElementById('close-deep-analysis-btn')?.addEventListener('click', () => {
     if (typeof setDeepAnalysisOpen === 'function') setDeepAnalysisOpen(false, true);
     syncDockVisibility();
+  });
+  document.getElementById('pop-feedback')?.addEventListener('click', () => {
+    closeModsPopover();
+    openDashboardFeedback(document.getElementById('mods-btn'));
   });
   document.getElementById('pop-deep-btn')?.addEventListener('click', () => {
     closeModsPopover();
@@ -4296,6 +4301,29 @@
       });
     }
 
+    items.push({
+      group: gAct,
+      label: en ? 'Send feedback' : '反馈与建议',
+      hint: 'GitHub',
+      keywords: 'feedback feature bug issue suggestion 反馈 建议 问题 报错',
+      run: () => { closeCmdK(); openDashboardFeedback(); },
+    });
+    if (typeof usageMeter !== 'undefined' && usageMeter?.available()) {
+      items.push({
+        group: gAct,
+        label: en ? 'Usage meter' : '本轮用量',
+        hint: en ? 'Local' : '本机',
+        keywords: 'usage meter tokens checkpoint cache scan 本轮 计量 起点 用量 缓存',
+        run: () => { closeCmdK(); usageMeter.open(); },
+      });
+      items.push({
+        group: gAct,
+        label: en ? 'Look back at recent usage' : '回看最近用量',
+        hint: en ? '15 min · 1 hr · 3 hr' : '15 分钟 · 1 小时 · 3 小时',
+        keywords: 'recent lookback history window rewind 最近 回看 刚才 小时',
+        run: () => { closeCmdK(); usageMeter.lookBack(); },
+      });
+    }
     items.push({
       group: gAct,
       label: en ? 'Share 2× PNG Card' : '分享 2× PNG 匿名卡片',

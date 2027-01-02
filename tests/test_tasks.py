@@ -110,6 +110,22 @@ class TasksTests(unittest.TestCase):
             rates_table=outcomes._reference_rates(), now=kwargs.pop("now", NOW),
             **kwargs)
 
+    def test_index_parses_only_sessions_used_by_a_board_and_keeps_order(self):
+        expected = {("codex", "native-1")}
+        def unused():
+            self.fail("A board with no segments should never walk the records")
+            yield None
+        self.assertFalse(tasks._record_index(unused(), {}))
+        first = dict(record("redacted", "2026-11-19T12:00:01Z", source="codex"), native_session="native-1")
+        later = dict(first, ts="2026-11-19T12:00:02Z")
+        other = [dict(first, native_session="other"), dict(first, source="opencode"),
+                 dict(first, native_session=["bad"]), None, dict(first, total=True)]
+        with mock.patch.object(tasks, "_epoch", wraps=tasks._epoch) as clock:
+            index = tasks._record_index(iter([later, *other, first]), expected)
+            self.assertEqual(clock.call_count, 2)
+        self.assertEqual(set(index), expected)
+        self.assertEqual([x for _, x in index["codex", "native-1"]], [first, later])
+
     def test_adapter_mapping_and_agent_rows(self):
         self.fake_command(export([
             task("T1", "opencode", [

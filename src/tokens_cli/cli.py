@@ -106,6 +106,7 @@ _CLI_TEXT = {
         "conflict_ccr_models": "--ccr and --models cannot be used together",
         "conflict_json_markdown": "--json and --markdown cannot be used together",
         "conflict_route_batch_budget": "--route and --batch-budget cannot be used together",
+        "req_on_demand": "--on-demand requires serve mode",
         "req_anonymize": "--anonymize requires dashboard, demo, serve, digest, top, or export mode",
         "req_format": "--format requires line or export mode",
         "req_limit": "--limit requires top mode",
@@ -158,6 +159,7 @@ _CLI_TEXT = {
         "conflict_ccr_models": "--ccr 和 --models 不能同时使用",
         "conflict_json_markdown": "--json 和 --markdown 不能同时使用",
         "conflict_route_batch_budget": "--route 和 --batch-budget 不能同时使用",
+        "req_on_demand": "--on-demand 只能用于 serve 模式",
         "req_anonymize": "--anonymize 只能用于 dashboard、demo、serve、digest、top 或 export 模式",
         "req_format": "--format 只能用于 line 或 export 模式",
         "req_limit": "--limit 只能用于 top 模式",
@@ -523,6 +525,7 @@ _HELP_TEXT = {
         "day": "with digest, report only today",
         "compare": "with digest, compare the selected window against the previous equal-length period",
         "copy": "with digest, copy the Markdown to the clipboard",
+        "on_demand": "check logs only on dashboard or API reads when due (serve only)",
         "interval": "live Dashboard check interval in seconds (default: 300)",
         "port": "live Dashboard loopback port for serve/line; 0 chooses a free port (default: 8765)",
         "cmd_day": "Daily terminal report for the last N days (default 14).",
@@ -598,6 +601,7 @@ _HELP_TEXT = {
         "day": "与 digest 联用：只统计今天",
         "compare": "与 digest 联用：将选定时间窗口与紧邻的前一个等长周期自动对比",
         "copy": "与 digest 联用：把 Markdown 复制到剪贴板",
+        "on_demand": "仅在访问看板或读取接口且到达检查时间时扫描（仅限 serve）",
         "interval": "实时 Dashboard 检查间隔秒数（默认 300）",
         "port": "serve/line 的实时 Dashboard 本机回环端口；0 表示自动选空闲端口（默认 8765）",
         "cmd_day": "按天汇总的终端报告，默认最近 14 天。",
@@ -669,6 +673,7 @@ _OPTION_HELP = (
     ("--day", "day"),
     ("--compare", "compare"),
     ("--copy", "copy"),
+    ("--on-demand", "on_demand"),
     ("--interval", "interval"),
     ("--port", "port"),
     ("--version", "version"),
@@ -687,7 +692,7 @@ _COMMAND_OPTIONS = {
     "demo": {"--since", "--until", "--source", "--anonymize", "--open",
              "--output", "--timezone", "--lang", "--no-cache"},
     "serve": {"--since", "--until", "--source", "--anonymize", "--open",
-              "--interval", "--port", "--timezone", "--lang", "--no-cache"},
+              "--on-demand", "--interval", "--port", "--timezone", "--lang", "--no-cache"},
     "doctor": {"--since", "--until", "--source", "--models", "--paths", "--ccr", "--markdown",
                "--json", "--output", "--timezone", "--lang", "--no-cache"},
     "quota": {"--source", "--route", "--exclude", "--batch-budget", "--safety-margin",
@@ -791,6 +796,8 @@ def _add_options(parser, lang, allowed, command=None):
         parser.add_argument("--compare", action="store_true", help=text("compare"))
     if want("--copy"):
         parser.add_argument("--copy", action="store_true", help=text("copy"))
+    if want("--on-demand"):
+        parser.add_argument("--on-demand", action="store_true", help=text("on_demand"))
     if want("--interval"):
         parser.add_argument("--interval", type=_positive_float, default=300.0,
                             help=text("interval"))
@@ -1096,6 +1103,8 @@ def _configure(args, parser):
         args.dashboard or args.range in ("dashboard", "demo", "serve", "digest", "top", "export")
     ):
         _fail(parser, "req_anonymize")
+    if args.on_demand and args.range != "serve":
+        _fail(parser, "req_on_demand")
     if args.models and args.range != "doctor":
         _fail(parser, "req_models")
     if args.paths and args.range != "doctor":
@@ -1645,6 +1654,7 @@ def main(argv=None):
                 anonymize=args.anonymize,
                 use_cache=not args.no_cache,
                 interval=args.interval,
+                on_demand=args.on_demand,
             )
         except OSError as exc:
             print(f"Could not start the live Dashboard: {exc}", file=sys.stderr)
@@ -1652,8 +1662,14 @@ def main(argv=None):
         host, port = server.server_address
         url = f"http://{host}:{port}/"
         print(f"Live Dashboard: {url}", flush=True)
-        print(f"Checking local logs every {args.interval:g} seconds. Press Ctrl+C to stop.",
-              flush=True)
+        if args.on_demand:
+            hint = (f"按需扫描已开启。访问时检查用量，常规间隔 {args.interval:g} 秒。按 Ctrl+C 停止。"
+                    if args.lang == "zh" else
+                    f"Checking on read when due (interval {args.interval:g}s). Press Ctrl+C to stop.")
+            print(hint, flush=True)
+        else:
+            print(f"Checking local logs every {args.interval:g} seconds. Press Ctrl+C to stop.",
+                  flush=True)
         if args.open:
             try:
                 opened = open_url(url)

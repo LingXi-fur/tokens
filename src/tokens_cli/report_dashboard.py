@@ -8,6 +8,7 @@
 - 微交互有目的：KPI 数字 count-up、总量迷你折线、柱子生长动画、悬停/聚焦反馈。
 - 按日/周/月均为堆叠柱状图（带数值标签与背景轨道）。
 """
+import functools
 import json
 import os
 import tempfile
@@ -56,6 +57,19 @@ def _dashboard_template():
             .replace("__SCRIPT__", script))
 
 _TEMPLATE = _dashboard_template()
+
+
+@functools.lru_cache(maxsize=1)
+def _meter_assets():
+    # Reuse the existing head slot. Cache only the small live addition, not
+    # a second copy of the multi-megabyte dashboard. No state is read here.
+    css = _read_asset("meter_panel.css")
+    js = "\n;\n".join(_read_asset(name) for name in ("meter_core.js", "meter_receipt.js", "meter_panel.js"))
+    if "</script" in js.lower() or "</style" in css.lower():
+        raise ValueError("invalid inline meter assets")
+    return f"<style>{css}</style>\n<script>{js}</script>"
+
+
 _LANGUAGE_TAGS = {
     "zh": "zh-CN",
     "en": "en",
@@ -80,6 +94,8 @@ def render_dashboard(wire, live=None, demo=False, language="zh", head_meta=""):
     except KeyError as exc:
         raise ValueError("dashboard language must be 'zh' or 'en'") from exc
     live_config = live or {"enabled": False, "interval": 0}
+    if live_config.get("enabled") and not demo:
+        head_meta += _meter_assets()
     return (_TEMPLATE
             .replace("__LANG__", language_tag)
             .replace("__HEAD_META__", head_meta)

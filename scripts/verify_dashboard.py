@@ -47,13 +47,14 @@ LOGIC_TESTS = (
     "tests.test_model_replay",
     "tests.test_cost_end_to_end.PipelineTests", "tests.test_dashboard",
     "tests.test_dashboard_exports", "tests.test_dashboard_model_colors",
-    "tests.test_docs", "tests.test_docs_demo", "tests.test_live_dashboard",
+    "tests.test_docs", "tests.test_docs_demo", "tests.test_feedback_inbox", "tests.test_live_dashboard",
     "tests.test_live_progress", "tests.test_reader_progress", "tests.test_live_snapshot",
     "tests.test_reader_memo", "tests.test_parse_skip_visibility",
     "tests.test_parser_corrupt_signal",
-    "tests.test_outcomes", "tests.test_tasks",
+    "tests.test_outcomes", "tests.test_tasks", "tests.test_board_exports",
     "tests.test_release_contracts", "tests.test_report_term_sorting",
-    "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle",
+    "tests.test_maintenance_runner", "tests.test_dashboard_page_lifecycle", "tests.test_meter_core",
+    "tests.test_recent_usage",
     "tests.test_audit_opencode",
     "tests.test_json_contracts",
     "tests.test_compare_outputs",
@@ -71,11 +72,13 @@ LOGIC_TESTS = (
     "tests.test_mcp_project_privacy",
     "tests.test_pricing_sync_script",
     "tests.test_homebrew_formula_script",
-    "tests.test_capture_readme_preview",
+    "tests.test_capture_readme_preview.CaptureReadmePreviewUnitTests",
+    "tests.test_capture_readme_preview.BenchColdScanMarkdownTests",
+    "tests.test_capture_readme_preview.BenchColdScanCcrTests",
 )
 BROWSER_TESTS = (
     "tests.test_dashboard_runtime", "tests.test_dashboard_crossbrowser",
-    "tests.test_dashboard_live_runtime", "tests.test_dashboard_cost",
+    "tests.test_dashboard_live_runtime", "tests.test_dashboard_cost", "tests.test_meter_runtime",
     "tests.test_dashboard_cost_actions",
     "tests.test_dashboard_insights_runtime",
     "tests.test_dashboard_source_visibility",
@@ -89,6 +92,7 @@ BROWSER_TESTS = (
     "tests.test_liquid_glass_ui",
     "tests.test_dashboard_mountain.DashboardMountainRuntimeTests",
     "tests.test_pricing_ui.PricingUiBrowserTests",
+    "tests.test_capture_readme_preview.CaptureReadmePreviewPlaywrightTests",
 )
 TIMEOUTS = {"logic": 900, "browser": 1800}
 # Tests that can only run on one platform. Skipping them elsewhere is expected

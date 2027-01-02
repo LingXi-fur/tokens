@@ -76,7 +76,7 @@ jobs:
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
       - name: Run Dashboard runtime tests
-        run: python -m unittest tests.test_dashboard_runtime
+        run: python -m unittest tests.test_dashboard_runtime tests.test_meter_runtime
         env:
           PYTHONPATH: src
 
@@ -98,7 +98,7 @@ jobs:
       - name: Install ${{ matrix.browser }}
         run: python -m playwright install --with-deps ${{ matrix.browser }}
       - name: Run cross-browser Dashboard tests
-        run: python -m unittest tests.test_dashboard_crossbrowser
+        run: python -m unittest tests.test_dashboard_crossbrowser tests.test_meter_runtime
         env:
           PYTHONPATH: src
           TOKENS_DASHBOARD_BROWSER: ${{ matrix.browser }}
@@ -117,6 +117,10 @@ jobs:
       - name: Check JavaScript
         run: |
           node --check src/tokens_cli/dashboard_assets/dashboard.js
+          node --check src/tokens_cli/dashboard_assets/meter_core.js
+          node --check src/tokens_cli/dashboard_assets/meter_panel.js
+          node --check src/tokens_cli/dashboard_assets/meter_receipt.js
+          node --check src/tokens_cli/dashboard_assets/bento_main.js
           node --check docs/assets/site.js
 
   package:

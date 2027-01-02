@@ -25,6 +25,7 @@ from . import (
     pricing_catalog,
     pricing_overrides,
     readers,
+    recent_usage,
     report_dashboard,
     sources as source_registry,
 )
@@ -152,7 +153,7 @@ def _last_taskboard_signature(dashboard):
 
 class LiveDashboard:
     def __init__(self, sources, since=None, until=None, anonymize=False, use_cache=True,
-                 snapshot_store=None):
+                 snapshot_store=None, on_demand=False):
         self.sources = list(sources)
         self.since = since
         self.until = until
@@ -162,6 +163,7 @@ class LiveDashboard:
         self._signature = None
         self._wire = None
         self._session_costs = None
+        self._recent = self._recent_end = None
         self._snapshot_id = None
         self._error = None
         self._error_details = None
@@ -189,6 +191,12 @@ class LiveDashboard:
         # scan loop wakes early so the task-cost block does not stay in its
         # "refreshing" state for a whole interval.
         self._wake_event = threading.Event()
+        # In on-demand mode the export listener only marks a change. A
+        # separate event lets eligible loopback reads wake the same worker.
+        self.on_demand = on_demand
+        self._read_event = threading.Event() if on_demand else None
+        self._read_pending = False
+        self._next_check = 0.0
         self._scan_thread = None
         # Render shell for the very first page before any real scan succeeded.
         # Built with explicit empty records and an explicit empty title map, so
@@ -241,14 +249,18 @@ class LiveDashboard:
 
     # -- background lifecycle -------------------------------------------------
     def start(self, interval):
-        """Start the single scan thread; the first scan runs immediately."""
+        """Start one worker. Only on-demand dashboards wait for a reader."""
         if self._scan_thread is not None and self._scan_thread.is_alive():
             return
         self._stop_event.clear()
         self._wake_event.clear()
+        if self.on_demand:
+            self._read_event.clear()
+            self._read_pending = False
+            self._next_check = 0.0
         tasks_module.add_refresh_listener(self._wake_event.set)
         self._scan_thread = threading.Thread(
-            target=self._scan_loop,
+            target=self._read_loop if self.on_demand else self._scan_loop,
             args=(float(interval),),
             name=_SCAN_THREAD_NAME,
             daemon=True,
@@ -264,6 +276,8 @@ class LiveDashboard:
         """
         self._stop_event.set()
         self._wake_event.set()
+        if self.on_demand:
+            self._read_event.set()
         tasks_module.remove_refresh_listener(self._wake_event.set)
         thread = self._scan_thread
         if thread is not None:
@@ -272,6 +286,35 @@ class LiveDashboard:
             # ``start`` cannot clear the stop event and spawn a second loop.
             if not thread.is_alive():
                 self._scan_thread = None
+
+    def request_check(self):
+        """Coalesce readers without doing file or adapter work in an HTTP thread."""
+        if not self.on_demand:
+            return
+        with self._lock:
+            if self._stop_event.is_set() or self._read_pending or self._refreshing:
+                return
+            if time.monotonic() < self._next_check and not self._wake_event.is_set():
+                return
+            # A change published after this point remains visible on the next read.
+            self._wake_event.clear()
+            self._read_pending = True
+            self._read_event.set()
+
+    def _read_loop(self, interval):
+        # No timer, file stats, or board polls between reads. A completed
+        # export can make the next read due early, never wake an idle Mac.
+        while not self._stop_event.is_set():
+            self._read_event.wait()
+            self._read_event.clear()
+            if self._stop_event.is_set():
+                return
+            try:
+                self.refresh()
+            finally:
+                with self._lock:
+                    self._next_check = time.monotonic() + interval
+                    self._read_pending = False
 
     def _scan_loop(self, interval):
         # The atb signature that already triggered an early rescan.  If that
@@ -384,6 +427,7 @@ class LiveDashboard:
                 # or a changed `.taskboard/` must rebuild the task-cost block
                 # even when no usage log changed.
                 signature = (self._file_signature(), tasks_module.refresh_signature())
+                cutoff = recent_usage.minute(progress.state["started_at"])
                 with self._lock:
                     unchanged = (not force and self._error is None
                                  and signature == self._signature and self._wire is not None)
@@ -395,6 +439,7 @@ class LiveDashboard:
                         self._error = None
                         self._error_details = None
                         self._checked_at = _utc_timestamp()
+                        self._recent_end = cutoff
                         self._refreshing = False
                         self._revision += 1
                     return False
@@ -413,18 +458,28 @@ class LiveDashboard:
                     recent_alerts = []
                 stage = "payload"
                 progress.transition(stage)
-                payload = dashboard_payload.build_payload(
-                    records,
-                    since=self.since,
-                    until=self.until,
-                    sources=self.sources,
-                    anonymize=self.anonymize,
-                    aliases=self._aliases,
-                    collection_report=collection_report,
-                    # atb export can take tens of seconds; never block the
-                    # live scan thread waiting for it.
-                    atb_background=True,
-                )
+                recent = None if self.anonymize else recent_usage.RecentUsage(cutoff)
+                with tasks_module.capture_board_reads() as board_reads:
+                    payload = dashboard_payload.build_payload(
+                        records,
+                        since=self.since,
+                        until=self.until,
+                        sources=self.sources,
+                        anonymize=self.anonymize,
+                        aliases=self._aliases,
+                        collection_report=collection_report,
+                        recent=recent,
+                        # atb export can take tens of seconds; never block the
+                        # live scan thread waiting for it.
+                        atb_background=True,
+                    )
+                if board_reads:
+                    # The first scan discovers repos while building the payload.
+                    # Remember the stamps actually consulted so discovery alone
+                    # does not trigger another full scan at the next 15 s poll.
+                    # Keep the original generation: an export finishing during
+                    # the build must still invalidate this result.
+                    signature = signature[0], (signature[1][0], tuple(board_reads))
                 stage = "encoding"
                 progress.transition(stage)
                 wire = dashboard_wire.encode_payload(payload)
@@ -481,6 +536,9 @@ class LiveDashboard:
                 self._restored = False
                 self._storage_warning = None
                 self._alerts = recent_alerts
+                self._recent_end = cutoff
+                self._recent = (None if payload.get("provenance", {}).get("skipped")
+                                or payload.get("cost", {}).get("total_incomplete") else recent)
                 if changed or self._wire is None:
                     self._wire = wire
                     self._snapshot_id = snapshot_id
@@ -510,7 +568,7 @@ class LiveDashboard:
                 "interval": interval,
                 "poll_interval": min(_MAX_CLIENT_POLL_SECONDS, interval),
                 "has_snapshot": self._has_snapshot,
-                "refreshing": self._refreshing,
+                "refreshing": self._refreshing or self._read_pending,
                 "checked_at": self._checked_at,
                 "error": self._error,
                 "error_details": dict(self._error_details) if self._error_details else None,
@@ -521,6 +579,8 @@ class LiveDashboard:
                 "revision": self._revision,
                 "etag": f'"live-{self._revision}"',
             }
+            if self.on_demand:
+                live["on_demand"] = True
         # Rendering happens outside the state lock, on an already-captured wire.
         return report_dashboard.render_dashboard(wire, live=live)
 
@@ -535,7 +595,7 @@ class LiveDashboard:
                 "restored": self._restored,
                 "storage_warning": self._storage_warning,
                 "has_snapshot": self._has_snapshot,
-                "refreshing": self._refreshing,
+                "refreshing": self._refreshing or self._read_pending,
                 "checked_at": self._checked_at,
                 "revision": revision,
                 "etag": f'"live-{revision}"',
@@ -549,7 +609,7 @@ class LiveDashboard:
                 "error": self._error,
                 "error_details": dict(self._error_details) if self._error_details else None,
                 "has_snapshot": self._has_snapshot,
-                "refreshing": self._refreshing,
+                "refreshing": self._refreshing or self._read_pending,
                 "checked_at": self._checked_at,
                 "revision": self._revision,
                 "restored": self._restored,
@@ -557,6 +617,15 @@ class LiveDashboard:
                 "alerts": [dict(item) for item in self._alerts],
                 "scan": self._scan_state_locked(),
             }
+
+    def recent(self):
+        """Group published counters outside the lock. Never read a file here."""
+        with self._lock:
+            if self.anonymize or not self._has_snapshot or self._restored or self._recent is None:
+                return {"unavailable": "incomplete"}
+            recent, end = self._recent, self._recent_end
+            snapshot, checked_at = self._snapshot_id, self._checked_at
+        return {**recent.report(end), "snapshot": snapshot, "checked_at": checked_at}
 
     def line(self, session_id=None):
         """Tiny today summary derived solely from the published in-memory snapshot."""
@@ -1149,6 +1218,13 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         path = parsed.path
+        # Reading progress or the wire for an advertised result must not
+        # immediately schedule another check. Lookback always observes that
+        # result and never advances its own comparison cutoff.
+        observing = path in ("/api/status", "/api/snapshot") and self.headers.get("X-Tokens-Observe") == "1"
+        if (getattr(self.server.dashboard, "on_demand", False) and not observing
+                and path in ("/", "/api/status", "/api/line", "/api/snapshot")):
+            self.server.dashboard.request_check()
         if path == "/":
             body = self.server.dashboard.page(self.server.interval).encode("utf-8")
             self._headers(200, "text/html; charset=utf-8", len(body))
@@ -1159,6 +1235,13 @@ class LiveDashboardHandler(BaseHTTPRequestHandler):
                               separators=(",", ":")).encode("utf-8")
             self._headers(200, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
+            return
+        if path == "/api/recent":
+            # No filter strings or local identifiers in URLs or access logs.
+            if parsed.query:
+                self._send_empty(400)
+                return
+            self._send_json(200, self.server.dashboard.recent())
             return
         if path == "/api/line":
             session_id = None
@@ -1199,13 +1282,14 @@ def create_snapshot_store(sources, since=None, until=None, anonymize=False, use_
 
 
 def create_server(port, sources, since=None, until=None, anonymize=False,
-                  use_cache=True, interval=300.0):
+                  use_cache=True, interval=300.0, on_demand=False):
     dashboard = LiveDashboard(
         sources,
         since=since,
         until=until,
         anonymize=anonymize,
         use_cache=use_cache,
+        on_demand=on_demand,
         snapshot_store=create_snapshot_store(sources, since, until,
                                              anonymize=anonymize, use_cache=use_cache),
     )
