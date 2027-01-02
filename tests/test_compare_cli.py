@@ -4959,12 +4959,82 @@ class CompareMixCliTests(unittest.TestCase):
                 self.assertAlmostEqual(5.0, rep["actual_cost_usd"], places=6)
                 self.assertTrue(rep["mix_complete"])
                 self.assertAlmostEqual(8.0, rep["mix_cost_usd"], places=6)
-                # Target model name alone never inherits antigravity neon_reference or LiteLLM gemini/ alias.
+                # Target model name alone never inherits antigravity neon_reference or zen_free,
+                # whereas legitimate LiteLLM gemini/ alias targets price identically across
+                # rates_table=None, injected _RatesTable, and plain dict.
                 rep_target_blocked = compare_cli.simulate_model_mix(
-                    records[:1], {"gemini-4-neon-s": 50, "gemini-4-alias": 50}, rates_table=rates_now,
+                    records[:1], {"gemini-4-neon-s": 50, "deepseek-v4.1-flash-free": 50}, rates_table=rates_now,
                 )
+                alloc_by_model = {row["model"]: row for row in rep_target_blocked["allocations"]}
                 self.assertFalse(rep_target_blocked["mix_complete"])
-                self.assertTrue(all(not row["priced"] for row in rep_target_blocked["allocations"]))
+                self.assertFalse(alloc_by_model["gemini-4-neon-s"]["priced"])
+                # deepseek-v4.1-flash-free uses OpenRouter catalog ($0.5/M * 0.5M = $0.25), never zen_free ($0).
+                self.assertTrue(alloc_by_model["deepseek-v4.1-flash-free"]["priced"])
+                self.assertAlmostEqual(0.25, alloc_by_model["deepseek-v4.1-flash-free"]["cost_usd"], places=6)
+
+                gem_rec = {
+                    "source": "gemini", "model": "gemini-4-alias",
+                    "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                    "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                }
+                mix_default_gem = compare_cli.simulate_model_mix([gem_rec], {"gemini-4-alias": 100})
+                mix_injected_gem = compare_cli.simulate_model_mix(
+                    [gem_rec], {"gemini-4-alias": 100}, rates_table=rates_now,
+                )
+                mix_plain_gem = compare_cli.simulate_model_mix(
+                    [gem_rec], {"gemini-4-alias": 100}, rates_table=dict(rates_now),
+                )
+                for res in (mix_default_gem, mix_injected_gem, mix_plain_gem):
+                    self.assertTrue(res["actual_complete"])
+                    self.assertAlmostEqual(1.5, res["actual_cost_usd"], places=6)
+                    self.assertTrue(res["mix_complete"])
+                    self.assertAlmostEqual(1.5, res["mix_cost_usd"], places=6)
+                    self.assertAlmostEqual(0.0, res["savings_usd"], places=6)
+
+                # Malformed _RatesTable: orphan catalog_bare_entries and all-None catalog entries
+                # are dropped during sanitization and never shadow neon_reference or price 0-token rows.
+                from decimal import Decimal
+                corrupt_table = outcomes._RatesTable(
+                    {
+                        "gpt-orphan": "CORRUPT",
+                        "gemini-4-neon-s": ["bad", -1, float("nan"), True, None],
+                        "bad-bare": ["bad", None, None, None, None],
+                        "claude-opus-5.5": [Decimal("4"), Decimal("20"), None, None, None],
+                    },
+                    catalog_keys={"gpt-orphan", "gemini-4-neon-s", "bad-bare"},
+                    gemini_alias_keys={"gemini-4-neon-s"},
+                    catalog_bare_entries={
+                        "gpt-orphan": ("openai", [Decimal("2"), Decimal("8"), None, None, None], False),
+                        "bad-bare": ("openai", ["bad", None, None, None, None], False),
+                    },
+                )
+                sanitized_corrupt = compare_cli._sanitize_injected_rates_table(corrupt_table)
+                self.assertNotIn("gpt-orphan", sanitized_corrupt)
+                self.assertNotIn("gpt-orphan", sanitized_corrupt.catalog_bare_entries)
+                self.assertNotIn("gemini-4-neon-s", sanitized_corrupt)
+                self.assertNotIn("gemini-4-neon-s", sanitized_corrupt.catalog_keys)
+                self.assertNotIn("bad-bare", sanitized_corrupt)
+                self.assertNotIn("bad-bare", sanitized_corrupt.catalog_bare_entries)
+
+                # Orphan bare entry stays unpriced; valid neon_reference is NOT shadowed by all-None catalog.
+                orphan_rec = {
+                    "source": "codex", "model": "openai/gpt-orphan",
+                    "input": 1_000_000, "output": 0, "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                    "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                }
+                zero_bad_bare = {
+                    "source": "codex", "model": "openai/bad-bare",
+                    "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 0,
+                    "billing": {"v": 1, "uncertain": False, "parts": [0, 0, 0, 0, 0]},
+                }
+                rep_corrupt = compare_cli.simulate_model_mix(
+                    [records[0], orphan_rec, zero_bad_bare],
+                    {"claude-opus-5.5": 100},
+                    rates_table=corrupt_table,
+                )
+                self.assertEqual(1, rep_corrupt["actual_priced_records"])
+                self.assertEqual(2, rep_corrupt["actual_unpriced_records"])
+                self.assertAlmostEqual(3.0, rep_corrupt["actual_cost_usd"], places=6)
             finally:
                 config.CACHE_DIR = orig_cache_dir
                 outcomes._reference_rates._catalog_sig = None

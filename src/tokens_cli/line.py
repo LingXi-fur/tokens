@@ -183,9 +183,11 @@ def _valid_hourly(values):
 
 def _price_cost_row(model_entry, parts, uncertain, part_indices, rates_table, decimal_cls):
     """Return Decimal USD for one cost row, or None when the row is unpriced."""
+    from collections.abc import Mapping
+
     if uncertain is True or model_entry.get("hidden"):
         return None
-    if not isinstance(parts, list) or rates_table is None:
+    if not isinstance(parts, list) or not isinstance(rates_table, Mapping):
         return None
     from . import outcomes
 
@@ -232,7 +234,11 @@ def _compute_cost_and_sources(payload, today):
             for name in _COST_COMPONENTS
         ]
         models = cost["models"]
-        rates_table = outcomes._reference_rates()
+        include_overrides = payload.get("anonymized") is not True
+        try:
+            rates_table = outcomes._reference_rates(include_overrides=include_overrides)
+        except TypeError:
+            rates_table = outcomes._reference_rates()
         for row in cost["rows"]:
             if not isinstance(row, list) or len(row) < 6:
                 continue

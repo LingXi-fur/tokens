@@ -2055,7 +2055,9 @@ def _count_ccr_skipped_anthropic(env=None):
 
 def _ccr_model_builtin_priced(entry, rates_table):
     """Return True when built-in reference rates cover every non-zero component."""
-    if not isinstance(entry, dict) or rates_table is None:
+    from collections.abc import Mapping
+
+    if not isinstance(entry, dict) or not isinstance(rates_table, Mapping):
         return False
     model = entry.get("model")
     if not isinstance(model, str) or not model:

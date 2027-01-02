@@ -4970,34 +4970,81 @@ def _sanitize_injected_rates_table(rates_table: Any) -> Dict[str, List[Optional[
 
     if not isinstance(rates_table, Mapping):
         raise ValueError("invalid rates_table: expected mapping or None")
+    is_rates_table = isinstance(rates_table, outcomes._RatesTable)
+    raw_override_keys = (
+        rates_table.override_keys
+        if is_rates_table and isinstance(getattr(rates_table, "override_keys", None), (set, frozenset))
+        else frozenset()
+    )
+    raw_catalog_keys = (
+        rates_table.catalog_keys
+        if is_rates_table and isinstance(getattr(rates_table, "catalog_keys", None), (set, frozenset))
+        else frozenset()
+    )
+    raw_gemini_alias_keys = (
+        rates_table.gemini_alias_keys
+        if is_rates_table and isinstance(getattr(rates_table, "gemini_alias_keys", None), (set, frozenset))
+        else frozenset()
+    )
+    raw_bare_entries = (
+        rates_table.catalog_bare_entries
+        if is_rates_table and isinstance(getattr(rates_table, "catalog_bare_entries", None), Mapping)
+        else {}
+    )
+
     cleaned: Dict[str, List[Optional[Decimal]]] = {}
     for model_key, raw_rates in rates_table.items():
         if not isinstance(model_key, str) or not isinstance(raw_rates, (list, tuple)):
             continue
         if len(raw_rates) != len(PART_NAMES):
             continue
-        cleaned[model_key] = [_sanitize_mix_rate_slot(slot) for slot in raw_rates]
-    if isinstance(rates_table, outcomes._RatesTable):
+        sanitized = [_sanitize_mix_rate_slot(slot) for slot in raw_rates]
+        # Mirror outcomes._parse_catalog_rates: never retain all-None catalog
+        # entries that would shadow step-4 family estimates or price 0-token rows.
+        if (
+            is_rates_table
+            and model_key in raw_catalog_keys
+            and model_key not in raw_override_keys
+            and not any(slot is not None for slot in sanitized)
+        ):
+            continue
+        cleaned[model_key] = sanitized
+
+    if is_rates_table:
+        cleaned_override_keys = frozenset(k for k in raw_override_keys if k in cleaned)
+        cleaned_catalog_keys = frozenset(
+            k for k in raw_catalog_keys if k in cleaned and k not in cleaned_override_keys
+        )
+        cleaned_gemini_alias_keys = frozenset(
+            k for k in raw_gemini_alias_keys if k in cleaned_catalog_keys
+        )
+        valid_bare_keys = cleaned_catalog_keys | cleaned_override_keys
         cleaned_bare: Dict[str, Tuple[str, List[Optional[Decimal]], bool]] = {}
-        for bare_key, entry in rates_table.catalog_bare_entries.items():
+        for bare_key, entry in raw_bare_entries.items():
             if (
-                isinstance(bare_key, str)
-                and isinstance(entry, tuple)
-                and len(entry) == 3
-                and isinstance(entry[0], str)
-                and isinstance(entry[1], (list, tuple))
-                and len(entry[1]) == len(PART_NAMES)
+                not isinstance(bare_key, str)
+                or not bare_key
+                or "/" in bare_key
+                or bare_key not in valid_bare_keys
+                or not isinstance(entry, tuple)
+                or len(entry) != 3
+                or not isinstance(entry[0], str)
+                or not isinstance(entry[1], (list, tuple))
+                or len(entry[1]) != len(PART_NAMES)
             ):
-                cleaned_bare[bare_key] = (
-                    entry[0],
-                    [_sanitize_mix_rate_slot(slot) for slot in entry[1]],
-                    bool(entry[2]),
-                )
+                continue
+            vendor = entry[0].strip().lower()
+            if not vendor:
+                continue
+            bare_rates = [_sanitize_mix_rate_slot(slot) for slot in entry[1]]
+            if not any(slot is not None for slot in bare_rates):
+                continue
+            cleaned_bare[bare_key] = (vendor, bare_rates, bool(entry[2]))
         return outcomes._RatesTable(
             cleaned,
-            override_keys=rates_table.override_keys & cleaned.keys(),
-            catalog_keys=rates_table.catalog_keys & cleaned.keys(),
-            gemini_alias_keys=rates_table.gemini_alias_keys & cleaned.keys(),
+            override_keys=cleaned_override_keys,
+            catalog_keys=cleaned_catalog_keys,
+            gemini_alias_keys=cleaned_gemini_alias_keys,
             catalog_bare_entries=cleaned_bare,
         )
     return cleaned
@@ -5204,8 +5251,11 @@ def simulate_model_mix(
         alloc_bucket["total"] = sum(alloc_bucket.values())
 
         if use_injected:
+            target_rec: Dict[str, Any] = {"model": model_name}
+            if outcomes._GEMINI_ALIAS_MODEL_RE.match(model_name):
+                target_rec["source"] = "gemini"
             rates: Optional[List[Optional[Decimal]]] = outcomes._record_rates(
-                {"model": model_name}, active_rates,
+                target_rec, active_rates,
             )
         else:
             rates, _rate_source, _vendor = _resolve_model_rates(

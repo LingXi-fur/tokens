@@ -343,12 +343,14 @@ def _price_buckets(
     priced_buckets: Dict[Any, List[int]],
     rates_table: Optional[Dict[str, Tuple[Optional[Decimal], ...]]] = None,
 ) -> Decimal:
+    from collections.abc import Mapping
+
     million = Decimal(1_000_000)
     total = Decimal(0)
     for key, part_sums in priced_buckets.items():
         if isinstance(key, tuple) and len(key) == 2:
             _model, rates = key
-        elif rates_table is None:
+        elif not isinstance(rates_table, Mapping):
             rates = None
         elif isinstance(key, dict):
             rates = outcomes._record_rates(key, rates_table)

@@ -1623,12 +1623,19 @@ class CrossEnginePricingParityTests(unittest.TestCase):
         self.assertAlmostEqual(expected_total_cost, mix_injected["actual_cost_usd"], places=6)
         self.assertTrue(mix_injected["mix_complete"])
         self.assertAlmostEqual(11.0, mix_injected["mix_cost_usd"], places=6)
-        # Target candidate model name alone must NOT falsely inherit zen_free or neon_reference.
+        # Target candidate model name alone must NOT falsely inherit zen_free or neon_reference,
+        # while a legitimate LiteLLM gemini/ alias target matches rates_table=None identically.
         mix_no_leak = compare_cli.simulate_model_mix(
             records[:1], {"gemini-4-neon-s": 100}, rates_table=rates_now,
         )
         self.assertFalse(mix_no_leak["mix_complete"])
         self.assertFalse(mix_no_leak["allocations"][0]["priced"])
+        mix_gem_default = compare_cli.simulate_model_mix([records[4]], {"gemini-4-alias": 100})
+        mix_gem_injected = compare_cli.simulate_model_mix(
+            [records[4]], {"gemini-4-alias": 100}, rates_table=rates_now,
+        )
+        self.assertEqual(mix_gem_default["mix_cost_usd"], mix_gem_injected["mix_cost_usd"])
+        self.assertAlmostEqual(1.65, mix_gem_injected["mix_cost_usd"], places=6)
 
         # 9. doctor._ccr_model_builtin_priced
         self.assertTrue(doctor._ccr_model_builtin_priced({"model": "openai/gpt-bare-only", "input": 100, "output": 50}, rates_now))

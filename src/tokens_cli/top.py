@@ -150,8 +150,10 @@ def _resolve_range(since, until, today):
     return None, until, False
 
 
-def _price_buckets(priced_buckets, rates_table):
+def _price_buckets(priced_buckets, rates_table=None):
     """Compute exact USD cost per model from accumulated integer part sums."""
+    from collections.abc import Mapping
+
     model_costs = {}
     million = Decimal(1_000_000)
     for key, part_sums in priced_buckets.items():
@@ -159,7 +161,7 @@ def _price_buckets(priced_buckets, rates_table):
             model, rates = key
         else:
             model = key.get("model") if isinstance(key, dict) else key
-            if rates_table is None:
+            if not isinstance(rates_table, Mapping):
                 rates = None
             elif isinstance(key, dict):
                 rates = outcomes._record_rates(key, rates_table)
@@ -195,7 +197,10 @@ def build_top(records, since=None, until=None, limit=DEFAULT_LIMIT,
         if eff_until else None
     )
 
-    rates_table = outcomes._reference_rates()
+    try:
+        rates_table = outcomes._reference_rates(include_overrides=not anonymize)
+    except TypeError:
+        rates_table = outcomes._reference_rates()
 
     sessions = {}
     range_priced_buckets = {}

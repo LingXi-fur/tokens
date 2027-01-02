@@ -184,6 +184,13 @@ def _resolve_model(record, anonymize, overflow_names):
     return raw_model, False
 
 
+def _default_rates_table(anonymize):
+    try:
+        return outcomes._reference_rates(include_overrides=not anonymize)
+    except TypeError:
+        return outcomes._reference_rates()
+
+
 def build_daily_rows(records, *, since=None, until=None, anonymize=False,
                      rates_table=None):
     """Aggregate records by (date, source, model) with 5-part tokens and cost."""
@@ -193,7 +200,7 @@ def build_daily_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     buckets = {}
 
     for record in filtered:
@@ -314,7 +321,7 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     period = _period_label(since, until)
     granularity = "day"
 
@@ -336,17 +343,13 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
         total_calls += 1
         total_tokens += reported
 
-        if hidden or bad_total:
+        if hidden:
             unknown_calls += 1
             unknown_tokens += reported
             continue
 
-        parts, uncertain = readers.billing_view(record)
-        if uncertain:
-            unknown_calls += 1
-            unknown_tokens += reported
-            continue
-
+        # Update unanimous bucket evidence before bad_total / uncertain early
+        # continues so mixed buckets strictly match dashboard_payload.py.
         key = (source, model)
         bucket = by_model.get(key)
         if bucket is None:
@@ -372,14 +375,23 @@ def build_cost_rows(records, *, since=None, until=None, anonymize=False,
         else:
             if record.get("hidden"):
                 bucket["record_hidden"] = True
-            # One source/model bucket may mix providers; require unanimous evidence
-            # matching dashboard_payload.py.
             if record.get("zen_free") is not True:
                 bucket["zen_free"] = False
             if record.get("hydrogen_reference") is not True:
                 bucket["hydrogen_reference"] = False
             if record.get("neon_reference") is not True:
                 bucket["neon_reference"] = False
+
+        if bad_total:
+            unknown_calls += 1
+            unknown_tokens += reported
+            continue
+
+        parts, uncertain = readers.billing_view(record)
+        if uncertain:
+            unknown_calls += 1
+            unknown_tokens += reported
+            continue
 
         for idx, value in enumerate(parts):
             bucket["parts"][idx] += value
@@ -548,7 +560,7 @@ def build_session_rows(records, *, since=None, until=None, anonymize=False,
     if not filtered:
         return []
 
-    rates_table = outcomes._reference_rates() if rates_table is None else rates_table
+    rates_table = _default_rates_table(anonymize) if rates_table is None else rates_table
     if anonymize and aliases is None:
         aliases = dashboard_payload._ReportAliases()
 

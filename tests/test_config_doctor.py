@@ -3800,6 +3800,8 @@ class DoctorPathsCliTests(unittest.TestCase):
                     {"custom-ccr": [Decimal("1"), Decimal("2"), None, None, None]},
                 ))
                 self.assertFalse(doctor._ccr_model_builtin_priced({"model": "claude-opus-5.5", "input": 100}, None))
+                for bad_table in (123, ["bad"], "bad"):
+                    self.assertFalse(doctor._ccr_model_builtin_priced({"model": "claude-opus-5.5", "input": 100}, bad_table))
             finally:
                 config.CACHE_DIR = orig_cache_dir
                 outcomes._reference_rates._catalog_sig = None

@@ -4985,6 +4985,88 @@ class UnifiedRecordRatesDownstreamTests(unittest.TestCase):
                         {"custom": [Decimal("4"), Decimal("8"), None, None, None]},
                     ),
                 )
+                # Non-Mapping rates_table degrades cleanly to unpriced without raising.
+                self.assertIsNone(
+                    line._price_cost_row(
+                        {"source": "claude", "model": "claude-opus-5.5", "hidden": False},
+                        [1_000_000, 0, 0, 0, 0], False, [0, 1, 2, 3, 4], 123, Decimal,
+                    )
+                )
+                self.assertEqual({}, top._price_buckets({"custom": [1_000_000, 0, 0, 0, 0]}))
+                self.assertEqual({}, top._price_buckets({"custom": [1_000_000, 0, 0, 0, 0]}, 123))
+
+                # P1-2: Unanimous evidence in export_cli.build_cost_rows must revoke neon_reference
+                # when a same-bucket uncertain=True or bad_total record lacks the flag (both orders),
+                # matching dashboard_payload + line.summarize_snapshot.
+                neon_good = records[0]
+                neon_uncertain = {
+                    "source": "antigravity", "model": "gemini-4-neon-s",
+                    "date": day, "ts": f"{day}T10:30:00Z", "session": "ffff6666-unc",
+                    "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "total": 500,
+                    "billing": {"v": 1, "uncertain": True, "parts": [0, 0, 0, 0, 0]},
+                }
+                neon_bad_total = {
+                    "source": "antigravity", "model": "gemini-4-neon-s",
+                    "date": day, "ts": f"{day}T10:31:00Z", "session": "ffff7777-bad",
+                    "input": 100, "output": 0, "cache_read": 0, "cache_write": 0, "total": -1,
+                    "billing": {"v": 1, "uncertain": False, "parts": [100, 0, 0, 0, 0]},
+                }
+                for pair in (
+                    [neon_good, neon_uncertain],
+                    [neon_uncertain, neon_good],
+                    [neon_good, neon_bad_total],
+                    [neon_bad_total, neon_good],
+                ):
+                    dp_mix = dashboard_payload.build_payload(
+                        pair, since=day, until=day, sources=["antigravity"],
+                        generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                        session_titles={}, include_quota=False,
+                    )
+                    self.assertNotIn("neon_reference", dp_mix["cost"]["models"][0])
+                    self.assertIsNone(line.summarize_snapshot(dp_mix)["cost_usd"])
+                    exp_entries = [r for r in export_cli.build_cost_rows(pair, since=day, until=day) if r["row_type"] == "entry"]
+                    self.assertEqual(1, len(exp_entries))
+                    self.assertEqual("pending", exp_entries[0]["status"])
+                    self.assertIsNone(exp_entries[0]["estimated_cost"])
+                    self.assertIsNone(exp_entries[0]["input_rate"])
+
+                # P2-2: anonymize=True must ignore local pricing-overrides-v1.json in line, export_cli, and top.
+                from tokens_cli import pricing_overrides
+                pricing_overrides.set_override(
+                    "claude-opus-5.5", input_rate="9.99", output_rate="20", cache_dir=tmp,
+                )
+                outcomes._reference_rates._catalog_sig = None
+                outcomes._reference_rates._cache = None
+                opus_rec = {
+                    "source": "claude", "model": "claude-opus-5.5",
+                    "date": day, "ts": f"{day}T11:00:00Z", "session": "99990000-opus",
+                    "cwd": "/synthetic/opus", "input": 1_000_000, "output": 0,
+                    "cache_read": 0, "cache_write": 0, "total": 1_000_000,
+                    "billing": {"v": 1, "uncertain": False, "parts": [1_000_000, 0, 0, 0, 0]},
+                }
+                dp_normal = dashboard_payload.build_payload(
+                    [opus_rec], since=day, until=day, sources=["claude"], anonymize=False,
+                    generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                    session_titles={}, include_quota=False,
+                )
+                dp_anon = dashboard_payload.build_payload(
+                    [opus_rec], since=day, until=day, sources=["claude"], anonymize=True,
+                    generated_at=datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc),
+                    session_titles={}, include_quota=False,
+                )
+                self.assertAlmostEqual(9.99, line.summarize_snapshot(dp_normal)["cost_usd"], places=6)
+                self.assertAlmostEqual(4.0, line.summarize_snapshot(dp_anon)["cost_usd"], places=6)
+
+                self.assertEqual("9.99", export_cli.build_daily_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_daily_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+                self.assertEqual("9.99", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_cost_rows([opus_rec], since=day, until=day, anonymize=True)[0]["input_rate"])
+                self.assertEqual("9.99", export_cli.build_session_rows([opus_rec], since=day, until=day, anonymize=False)[0]["estimated_cost"])
+                self.assertEqual("4", export_cli.build_session_rows([opus_rec], since=day, until=day, anonymize=True)[0]["estimated_cost"])
+
+                self.assertAlmostEqual(9.99, top.build_top([opus_rec], since=day, until=day, anonymize=False, today=date(2026, 12, 26))["totals"]["cost_usd"], places=6)
+                self.assertAlmostEqual(4.0, top.build_top([opus_rec], since=day, until=day, anonymize=True, today=date(2026, 12, 26))["totals"]["cost_usd"], places=6)
             finally:
                 config.CACHE_DIR = orig_cache_dir
                 outcomes._reference_rates._catalog_sig = None
