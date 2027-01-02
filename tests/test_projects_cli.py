@@ -249,6 +249,73 @@ class ProjectsCliTests(unittest.TestCase):
         self.assertEqual(30.0, payload["projects"][0]["cost_usd"])
         self.assertEqual(30.0, payload["totals"]["cost_usd"])
 
+    def test_demo_all_nine_sources_and_ccr_unassigned_contract(self):
+        from zoneinfo import ZoneInfo
+        from tokens_cli import sources as source_registry
+
+        anchor = date(2026, 12, 23)
+        tz_utc = ZoneInfo("UTC")
+
+        # Default --demo without sources keeps the exact 8-record baseline.
+        default_recs = projects_cli._demo_records(anchor, tz_utc)
+        self.assertEqual(8, len(default_recs))
+        self.assertEqual({"claude", "codex", "gemini", "opencode", "pi", "qwen"}, {r["source"] for r in default_recs})
+
+        # CCR synthetic records must never fabricate cwd or session.
+        ccr_recs = [r for r in projects_cli._demo_records(anchor, tz_utc, sources=["ccr"]) if r["source"] == "ccr"]
+        self.assertEqual(2, len(ccr_recs))
+        for rec in ccr_recs:
+            self.assertNotIn("cwd", rec)
+            self.assertIsNone(rec["session"])
+            self.assertEqual(rec["total"], rec["input"] + rec["output"] + rec["cache_read"] + rec["cache_write"])
+
+        with mock.patch("tokens_cli.readers.read_all", side_effect=AssertionError("must not read")):
+            for src in source_registry.NAMES:
+                with self.subTest(source=src):
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        rc = projects_cli.run_cli(
+                            ["projects", "--demo", "--source", src, "--json", "--timezone", "UTC"],
+                            today=anchor,
+                        )
+                    self.assertEqual(0, rc)
+                    data = json.loads(buf.getvalue())
+                    self.assertTrue(data["demo"])
+                    self.assertEqual([src], data["sources_filter"])
+                    self.assertGreater(data["totals"]["calls"], 0)
+                    self.assertGreater(data["totals"]["tokens"], 0)
+                    self.assertTrue(data["projects"])
+                    self.assertTrue(all(p["top_tool"] == src for p in data["projects"]))
+                    if src in ("antigravity", "cline", "ccr"):
+                        self.assertGreater(data["totals"]["cost_usd"], 0)
+                        self.assertEqual(0, data["totals"]["unpriced_tokens"])
+                    if src == "ccr":
+                        self.assertEqual(1, len(data["projects"]))
+                        self.assertTrue(data["projects"][0]["unassigned"])
+                        self.assertEqual(0, data["projects"][0]["sessions"])
+
+            # CCR works for --period day and --anonymize without leaking source/model.
+            day_buf = io.StringIO()
+            with mock.patch("sys.stdout", day_buf):
+                rc_day = projects_cli.run_cli(
+                    ["projects", "--demo", "--source", "ccr", "--period", "day", "--json", "--timezone", "UTC"],
+                    today=anchor,
+                )
+            self.assertEqual(0, rc_day)
+            day_data = json.loads(day_buf.getvalue())
+            self.assertEqual(1, day_data["totals"]["calls"])
+            self.assertTrue(day_data["projects"][0]["unassigned"])
+
+            anon_buf = io.StringIO()
+            with mock.patch("sys.stdout", anon_buf):
+                rc_anon = projects_cli.run_cli(
+                    ["projects", "--demo", "--source", "ccr", "--anonymize", "--json", "--timezone", "UTC"],
+                    today=anchor,
+                )
+            self.assertEqual(0, rc_anon)
+            self.assertNotIn("ccr", anon_buf.getvalue())
+            self.assertNotIn("glm-5.4", anon_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

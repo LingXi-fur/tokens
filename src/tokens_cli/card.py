@@ -534,9 +534,13 @@ def _source_label(source):
     return SOURCE_LABELS.get(source, source or "unknown")
 
 
-def build_summary(records, since, until):
+def build_summary(records, since, until, *, demo=False):
     """Aggregate strictly anonymized metrics from ``records`` in ``[since, until]``."""
-    rates_table = outcomes._reference_rates()
+    rates_table = (
+        outcomes._builtin_reference_rates()
+        if demo
+        else outcomes._reference_rates()
+    )
 
     total_tokens = 0
     total_calls = 0
@@ -1134,7 +1138,7 @@ def build_card(
 ):
     """Build and render the anonymized SVG card from ``records``."""
     start, end = _resolve_range(since=since, until=until, today=today)
-    summary = build_summary(records, start, end)
+    summary = build_summary(records, start, end, demo=demo)
     return render_svg(summary, theme=theme, lang=lang, demo=demo, skin=skin)
 
 
@@ -1147,10 +1151,17 @@ def run(args, sources, lang):
     today = datetime.now(config.TZ).date()
 
     if use_demo:
-        demo_sources = [
+        demo_sources = list(dict.fromkeys(
             name for name in (getattr(args, "source", None) or []) if name != "auto"
-        ] or list(demo.DEMO_SOURCES)
-        bundle = demo.build_demo(today=today, sources=demo_sources)
+        )) or list(demo.DEMO_SOURCES)
+        include_extended = any(
+            name in demo.EXTENDED_DEMO_SOURCES for name in demo_sources
+        )
+        bundle = demo.build_demo(
+            today=today,
+            sources=demo_sources,
+            include_extended_sources=include_extended,
+        )
         records = bundle["records"]
         since = args.since or bundle["since"]
         until = args.until or bundle["until"]

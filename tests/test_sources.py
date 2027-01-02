@@ -1153,16 +1153,36 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         ccr_models = {entry["model"] for entry in payload["cost"]["models"] if entry["source"] == "ccr"}
         self.assertEqual({"glm-5.4", "deepseek-v4-flash"}, ccr_models)
 
-        # 2. tokens compare --demo --source ccr --json
-        cmp_out, cmp_err = io.StringIO(), io.StringIO()
-        with redirect_stdout(cmp_out), redirect_stderr(cmp_err):
-            rc = compare_cli.run_cli(["compare", "--demo", "--source", "ccr", "--timezone", "UTC", "--json"])
-        self.assertEqual(0, rc, cmp_err.getvalue())
-        cmp_data = json.loads(cmp_out.getvalue())
-        self.assertEqual(["ccr"], cmp_data["sources_filter"])
-        self.assertGreater(cmp_data["workload"]["requests"], 0)
-        self.assertEqual(0, cmp_data["workload"]["actual_unpriced_tokens"])
-        self.assertTrue(set(cmp_data["workload"]["actual_models"]).issubset({"glm-5.4", "deepseek-v4-flash"}))
+        # 2. tokens compare --demo --source <src> --json (incl. ccr, antigravity, auto+explicit, dedup)
+        for src_name, allowed_models in (
+            ("ccr", {"glm-5.4", "deepseek-v4-flash"}),
+            ("antigravity", {"gemini-4-hydrogen", "gemini-4-neon"}),
+        ):
+            cmp_out, cmp_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(cmp_out), redirect_stderr(cmp_err):
+                rc = compare_cli.run_cli([
+                    "compare", "--demo", "--source", src_name, "--timezone", "UTC", "--json",
+                ])
+            self.assertEqual(0, rc, cmp_err.getvalue())
+            cmp_data = json.loads(cmp_out.getvalue())
+            self.assertEqual([src_name], cmp_data["sources_filter"])
+            self.assertGreater(cmp_data["workload"]["requests"], 0)
+            self.assertEqual(0, cmp_data["workload"]["actual_unpriced_tokens"])
+            self.assertTrue(set(cmp_data["workload"]["actual_models"]).issubset(allowed_models))
+
+            # Combining --source auto with explicit source or repeating source must preserve exact filtering.
+            for extra_argv in (
+                ["--source", "auto", "--source", src_name],
+                ["--source", src_name, "--source", "auto"],
+                ["--source", src_name, "--source", src_name],
+            ):
+                alt_out, alt_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(alt_out), redirect_stderr(alt_err):
+                    rc_alt = compare_cli.run_cli(
+                        ["compare", "--demo", *extra_argv, "--timezone", "UTC", "--json"]
+                    )
+                self.assertEqual(0, rc_alt, alt_err.getvalue())
+                self.assertEqual(cmp_data, json.loads(alt_out.getvalue()))
 
         # 3. tokens watch --demo --once --summary --json --source ccr (+ --json top_source & invalid error)
         w_sum_out, w_sum_err = io.StringIO(), io.StringIO()
@@ -1202,6 +1222,121 @@ class DemoLazyAndExtendedSourcesTests(unittest.TestCase):
         self.assertTrue(al_data["demo"])
         self.assertEqual(["ccr"], al_data["sources"])
         self.assertIn("ccr", {item["source"] for item in al_data["would_fire"]})
+
+    def test_demo_pricing_isolated_from_local_overrides_and_catalog_across_clis(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from datetime import date, datetime, timezone
+        from tokens_cli import (
+            audit_cli,
+            badge_cli,
+            cli,
+            compare_cli,
+            config,
+            heatmap_cli,
+            outcomes,
+            pricing_catalog,
+            pricing_overrides,
+            projects_cli,
+            wrapped_cli,
+        )
+
+        self.addCleanup(setattr, config, "TZ", config.TZ)
+        anchor = date(2026, 12, 23)
+        fixed_now = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
+
+        def _capture_all():
+            results = {}
+            with mock.patch("tokens_cli.card.datetime") as card_dt:
+                card_dt.now.return_value = fixed_now
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["card", "--demo", "--source", "ccr", "--output", "-", "--timezone", "UTC"])
+                self.assertEqual(0, rc)
+                results["card"] = buf.getvalue()
+
+            cases = (
+                ("badge_cost", badge_cli.run_cli, ["badge", "--demo", "--source", "ccr", "--metric", "cost", "--timezone", "UTC", "--json"]),
+                ("wrapped", wrapped_cli.run_cli, ["wrapped", "--demo", "--source", "ccr", "--format", "json", "--timezone", "UTC"]),
+                ("heatmap", heatmap_cli.run_cli, ["heatmap", "--demo", "--source", "ccr", "--metric", "cost", "--json", "--timezone", "UTC"]),
+                ("projects_ccr", projects_cli.run_cli, ["projects", "--demo", "--source", "ccr", "--json", "--timezone", "UTC"]),
+                ("projects_qwen", projects_cli.run_cli, ["projects", "--demo", "--source", "qwen", "--json", "--timezone", "UTC"]),
+                ("audit_month", audit_cli.run_cli, ["audit", "--demo", "--source", "ccr", "--period", "month", "--json", "--timezone", "UTC"]),
+                ("audit_roi", audit_cli.run_cli, ["audit", "--cache-roi", "--demo", "--source", "ccr", "--json", "--timezone", "UTC"]),
+                ("compare", compare_cli.run_cli, ["compare", "--demo", "--source", "ccr", "--json", "--timezone", "UTC"]),
+                ("compare_opt", compare_cli.run_cli, ["compare", "--demo", "--source", "ccr", "--optimize", "--json", "--timezone", "UTC"]),
+                ("compare_route", compare_cli.run_cli, ["compare", "--demo", "--source", "ccr", "--route", "deepseek-v4-flash", "--json", "--timezone", "UTC"]),
+                ("compare_mix", compare_cli.run_cli, ["compare", "--demo", "--source", "ccr", "--mix", "glm-5.4=50,deepseek-v4-flash=50", "--json", "--timezone", "UTC"]),
+            )
+            for key, fn, argv in cases:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = fn(argv, today=anchor)
+                self.assertEqual(0, rc, f"{key}: {err_buf.getvalue()}")
+                results[key] = out_buf.getvalue()
+            return results
+
+        # Zero reads of local pricing overrides/catalog in --demo across all 7 CLIs.
+        with mock.patch.object(
+            pricing_overrides, "override_file_signature",
+            side_effect=AssertionError("demo must not stat local overrides"),
+        ), mock.patch.object(
+            pricing_overrides, "to_decimal_rates",
+            side_effect=AssertionError("demo must not load local overrides"),
+        ), mock.patch.object(
+            pricing_catalog, "catalog_cache_path",
+            side_effect=AssertionError("demo must not stat local catalog"),
+        ), mock.patch.object(
+            pricing_catalog, "load_catalog",
+            side_effect=AssertionError("demo must not load local catalog"),
+        ):
+            clean = _capture_all()
+
+        # Poisoned local overrides ($999 full + partial cache_read=None) and poisoned catalog
+        # must leave every --demo output completely unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            ov_path = Path(tmp) / "pricing-overrides-v1.json"
+            cat_path = Path(tmp) / "pricing-catalog-v1.json"
+            cat_path.write_text(
+                json.dumps({
+                    "schema": pricing_catalog.CATALOG_SCHEMA,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "sources": ["poison"],
+                    "prices": {
+                        "demo-unpriced-preview": {
+                            "vendor": "poison",
+                            "rates": ["99", "99", "99", "99", "99"],
+                            "catalog": "poison",
+                            "catalog_label": "Poison",
+                            "date": "2026-12-23",
+                            "tier": "Poison",
+                        },
+                        "local-eval-preview": {
+                            "vendor": "poison",
+                            "rates": ["99", "99", "99", "99", "99"],
+                            "catalog": "poison",
+                            "catalog_label": "Poison",
+                            "date": "2026-12-23",
+                            "tier": "Poison",
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {pricing_overrides.ENV_OVERRIDES_FILE: str(ov_path)}), \
+                 mock.patch.object(pricing_catalog, "catalog_cache_path", return_value=str(cat_path)):
+                try:
+                    pricing_overrides.set_override(
+                        "glm-5.4", input_rate=999, output_rate=999, cache_read=999, cache_write=999,
+                    )
+                    outcomes._reference_rates._catalog_sig = None
+                    self.assertEqual(clean, _capture_all())
+
+                    pricing_overrides.set_override("glm-5.4", input_rate=1.0, output_rate=2.0)
+                    outcomes._reference_rates._catalog_sig = None
+                    self.assertEqual(clean, _capture_all())
+                finally:
+                    outcomes._reference_rates._catalog_sig = None
 
 
 _CCR_SCHEMA = """

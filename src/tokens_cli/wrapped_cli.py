@@ -932,8 +932,22 @@ def build_demo_records(
         ("opencode", "deepseek-v4.1-flash", 9),
         ("gemini", "local-eval-preview", 5),  # unpriced slice for honesty check
     )
-    allowed = set(sources) if sources else None
-    catalog = [row for row in default_catalog if allowed is None or row[0] in allowed]
+    extended_catalog = (
+        ("antigravity", "gemini-4-neon", 12),
+        ("cline", "claude-sonnet-5.5", 12),
+        ("pi", "claude-opus-5.5", 10),
+        ("qwen", "glm-5.4", 10),
+        ("ccr", "glm-5.4", 10),
+        ("ccr", "deepseek-v4-flash", 8),
+    )
+    allowed = {s for s in sources if s != "auto"} if sources else None
+    if not allowed:
+        catalog = list(default_catalog)
+    else:
+        catalog = [
+            row for row in (*default_catalog, *extended_catalog)
+            if row[0] in allowed
+        ]
     if not catalog:
         return []
     weights = [row[2] for row in catalog]
@@ -967,9 +981,24 @@ def build_demo_records(
 
             inp = rng.randint(4_000, 48_000)
             out = rng.randint(1_200, 14_000)
-            cache_read = rng.randint(20_000, 160_000) if source in ("claude", "codex", "opencode") else rng.randint(4_000, 32_000)
-            cache_write = rng.randint(0, 12_000) if source == "claude" else 0
-            reasoning = rng.randint(0, 4_000) if model in ("gemini-2.5-pro", "deepseek-v4.1-flash") else 0
+            cache_read = (
+                rng.randint(20_000, 160_000)
+                if source in ("claude", "codex", "opencode", "cline", "pi", "ccr")
+                else rng.randint(4_000, 32_000)
+            )
+            cache_write = (
+                rng.randint(0, 12_000)
+                if (source in ("claude", "cline", "pi") or (source == "ccr" and model == "glm-5.4"))
+                else 0
+            )
+            reasoning = (
+                rng.randint(0, 4_000)
+                if (
+                    source != "ccr"
+                    and model in ("gemini-2.5-pro", "deepseek-v4.1-flash", "gemini-4-neon", "glm-5.4")
+                )
+                else 0
+            )
             total = inp + out + cache_read + cache_write + reasoning
             records.append({
                 "ts": utc_ts,
@@ -1009,7 +1038,11 @@ def build_wrapped(
     tz_obj, tz_label = _resolve_tz(tz)
     start_bound, end_bound, anchor = resolve_period_bounds(period, today=today, tz=tz_obj)
     allowed_sources = set(sources) if sources else None
-    rates_table = outcomes._reference_rates()
+    rates_table = (
+        outcomes._builtin_reference_rates()
+        if demo
+        else outcomes._reference_rates()
+    )
 
     total_tokens = 0
     input_tokens = 0

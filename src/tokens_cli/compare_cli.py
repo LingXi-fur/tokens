@@ -3332,7 +3332,8 @@ def build_compare(
         effective_period = period
     allowed_sources = set(sources) if sources else None
 
-    rates_table = outcomes._reference_rates()
+    builtin_rates = outcomes._builtin_reference_rates()
+    rates_table = builtin_rates if demo else outcomes._reference_rates()
     matched, min_day, max_day = _filter_window_records(
         records, allowed_sources=allowed_sources, since=since, until=until, tz_obj=tz_obj,
     )
@@ -3361,10 +3362,9 @@ def build_compare(
         )
 
     if optimize:
-        builtin_rates = outcomes._builtin_reference_rates()
         builtin_entries = pricing_catalog.builtin_reference_entries()
-        catalog = pricing_catalog.load_catalog()
-        override_rates = pricing_overrides.to_decimal_rates()
+        catalog = None if demo else pricing_catalog.load_catalog()
+        override_rates = {} if demo else pricing_overrides.to_decimal_rates()
         return _build_optimize_report(
             matched,
             ratio_dec=ratio_dec,
@@ -3389,10 +3389,9 @@ def build_compare(
         )
 
     if route_model is not None:
-        builtin_rates = outcomes._builtin_reference_rates()
         builtin_entries = pricing_catalog.builtin_reference_entries()
-        catalog = pricing_catalog.load_catalog()
-        override_rates = pricing_overrides.to_decimal_rates()
+        catalog = None if demo else pricing_catalog.load_catalog()
+        override_rates = {} if demo else pricing_overrides.to_decimal_rates()
         target_rates, target_rate_source, target_vendor = _resolve_route_target(
             route_model, rates_table, builtin_rates, builtin_entries, catalog,
             overrides=override_rates,
@@ -3507,10 +3506,9 @@ def build_compare(
             "top": top,
         }
 
-    builtin_rates = outcomes._builtin_reference_rates()
     builtin_entries = pricing_catalog.builtin_reference_entries()
-    catalog = pricing_catalog.load_catalog()
-    override_rates = pricing_overrides.to_decimal_rates()
+    catalog = None if demo else pricing_catalog.load_catalog()
+    override_rates = {} if demo else pricing_overrides.to_decimal_rates()
 
     parts_acc = [0, 0, 0, 0, 0]
     total_tokens = 0
@@ -5017,6 +5015,7 @@ def simulate_model_mix(
     allocations: Union[Dict[str, Union[float, int, Decimal]], Sequence[Tuple[str, Union[float, int, Decimal]]]],
     *,
     rates_table: Optional[Dict[str, Any]] = None,
+    demo: bool = False,
 ) -> Dict[str, Any]:
     """Simulate a weighted multi-model routing mix using exact ``Decimal`` math.
 
@@ -5060,6 +5059,12 @@ def simulate_model_mix(
         builtin_entries: Dict[str, Dict[str, Any]] = {}
         catalog: Optional[Dict[str, Any]] = None
         override_rates: Optional[Dict[str, List[Optional[Decimal]]]] = None
+    elif demo:
+        builtin_rates = outcomes._builtin_reference_rates()
+        active_rates = builtin_rates
+        builtin_entries = pricing_catalog.builtin_reference_entries()
+        catalog = None
+        override_rates = {}
     else:
         active_rates = outcomes._reference_rates()
         builtin_rates = outcomes._builtin_reference_rates()
@@ -6550,30 +6555,48 @@ def run_cli(
 
     if opts["route"] is not None:
         from . import outcomes, pricing_catalog, pricing_overrides
+        builtin_rates = outcomes._builtin_reference_rates()
         try:
             _resolve_route_target(
                 opts["route"],
-                outcomes._reference_rates(),
-                outcomes._builtin_reference_rates(),
+                builtin_rates if opts["demo"] else outcomes._reference_rates(),
+                builtin_rates,
                 pricing_catalog.builtin_reference_entries(),
-                pricing_catalog.load_catalog(),
-                overrides=pricing_overrides.to_decimal_rates(),
+                None if opts["demo"] else pricing_catalog.load_catalog(),
+                overrides={} if opts["demo"] else pricing_overrides.to_decimal_rates(),
             )
         except _UnpricedRouteError:
             return _fail(opts["lang"], "err_unpriced_route", model=repr(opts["route"]))
 
     if opts["demo"]:
         records = _demo_records(anchor, tz_obj)
-        source_filter = opts["sources"] if opts["sources"] and "auto" not in opts["sources"] else None
+        explicit_sources = list(dict.fromkeys(s for s in opts["sources"] if s != "auto"))
+        source_filter = explicit_sources or None
         if source_filter:
             from . import demo as demo_mod
-            ext_sources = [name for name in source_filter if name in demo_mod.EXTENDED_DEMO_SOURCES]
-            if ext_sources:
-                records = records + demo_mod.generate_records(
+            base_sources = {rec["source"] for rec in records}
+            missing_sources = list(dict.fromkeys(
+                name for name in source_filter
+                if name in demo_mod.ALL_DEMO_SOURCES and name not in base_sources
+            ))
+            if missing_sources:
+                extra_records = demo_mod.generate_records(
                     now=anchor,
                     days=7,
-                    sources=ext_sources,
+                    sources=missing_sources,
                 )
+                for rec in extra_records:
+                    row = dict(rec)
+                    raw_ts = row.get("ts")
+                    if isinstance(raw_ts, str) and raw_ts:
+                        try:
+                            iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                            dt = datetime.fromisoformat(iso).replace(tzinfo=tz_obj)
+                            row["ts"] = dt.isoformat()
+                            row["date"] = dt.date().isoformat()
+                        except ValueError:
+                            pass
+                    records.append(row)
     else:
         selected_sources, _detected, _skipped, _auto = source_registry.resolve(
             opts["sources"] or config.DEFAULT_SOURCES
@@ -6601,7 +6624,7 @@ def run_cli(
         )
         matched_records = [rec for rec, _src, _day in matched]
         try:
-            mix_report = simulate_model_mix(matched_records, opts["mix"])
+            mix_report = simulate_model_mix(matched_records, opts["mix"], demo=opts["demo"])
         except ValueError as exc:
             return _fail(
                 opts["lang"],

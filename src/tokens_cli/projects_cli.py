@@ -262,7 +262,11 @@ def _source_label(source: str) -> str:
     return entry.label if entry is not None else _sanitize_label(source, 32) or "unknown"
 
 
-def _demo_records(today_date: date, tz: tzinfo) -> List[Dict[str, Any]]:
+def _demo_records(
+    today_date: date,
+    tz: tzinfo,
+    sources: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
     """Deterministic offline synthetic multi-project workload (never reads disk)."""
     specs = [
         ("payments-api", "claude", "claude-sonnet-4.6", 0, 180_000, 32_000, 920_000, 45_000, "demo-s1"),
@@ -274,6 +278,18 @@ def _demo_records(today_date: date, tz: tzinfo) -> List[Dict[str, Any]]:
         ("ml-pipeline", "pi", "claude-sonnet-4.6", 4, 90_000, 15_000, 240_000, 10_000, "demo-s7"),
         (None, "qwen", "demo-unpriced-preview", 0, 40_000, 8_000, 0, 0, "demo-s8"),
     ]
+    if sources:
+        # Extended synthetic sources are included only when explicitly requested
+        # so the default `--demo` 8-record baseline stays unchanged. CCR has no
+        # cwd/session in real ccr_usage.py, so keep proj=None and session=None.
+        extended_specs = [
+            ("orbit-notes", "antigravity", "gemini-4-neon", 0, 95_000, 17_000, 210_000, 0, "demo-s9"),
+            ("quiet-api", "cline", "claude-sonnet-5.5", 0, 110_000, 21_000, 320_000, 18_000, "demo-s10"),
+            (None, "ccr", "glm-5.4", 0, 85_000, 16_000, 260_000, 12_000, None),
+            (None, "ccr", "deepseek-v4-flash", 1, 60_000, 12_000, 140_000, 0, None),
+        ]
+        requested = {str(s).strip().lower() for s in sources}
+        specs = specs + [row for row in extended_specs if row[1] in requested]
     out: List[Dict[str, Any]] = []
     for idx, (proj, src, model, offset, non_cached_inp, out_tok, cr, cw, sid) in enumerate(specs):
         day = today_date - timedelta(days=offset)
@@ -285,7 +301,11 @@ def _demo_records(today_date: date, tz: tzinfo) -> List[Dict[str, Any]]:
             "ts": ts,
             "date": day.isoformat(),
             "model": model,
-            "input": non_cached_inp if src in ("claude", "opencode", "pi") else (non_cached_inp + cr),
+            "input": (
+                non_cached_inp
+                if src in ("claude", "opencode", "pi", "antigravity", "cline", "ccr")
+                else (non_cached_inp + cr)
+            ),
             "output": out_tok,
             "cache_read": cr,
             "cache_write": cw,
@@ -373,10 +393,13 @@ def build_projects(
                 allowed_sources.add(key)
                 normalized_sources.append(key)
 
-    try:
-        rates_table = outcomes._reference_rates(include_overrides=not (demo or anonymize))
-    except TypeError:
-        rates_table = outcomes._reference_rates()
+    if demo:
+        rates_table = outcomes._builtin_reference_rates()
+    else:
+        try:
+            rates_table = outcomes._reference_rates(include_overrides=not anonymize)
+        except TypeError:
+            rates_table = outcomes._reference_rates()
 
     buckets: Dict[str, Dict[str, Any]] = {}
     total_tokens = 0
@@ -936,7 +959,7 @@ def run_cli(
         return 2
 
     if opts["demo"]:
-        records = _demo_records(today_date, tz)
+        records = _demo_records(today_date, tz, sources=opts["sources"] or None)
     else:
         if records_loader is not None:
             records = records_loader(

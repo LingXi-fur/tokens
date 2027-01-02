@@ -22,9 +22,25 @@ from .audit_core import (
 )
 
 
-def build_audit(records, *, period="week", sources=None, today=None, tz_name=None, anonymize=False):
-    diff = diff_cli.build_diff(records, period=period, sources=sources, today=today,
-                               tz_name=tz_name, anonymize=anonymize)
+def build_audit(
+    records,
+    *,
+    period="week",
+    sources=None,
+    today=None,
+    tz_name=None,
+    anonymize=False,
+    demo=False,
+):
+    diff = diff_cli.build_diff(
+        records,
+        period=period,
+        sources=sources,
+        today=today,
+        tz_name=tz_name,
+        anonymize=anonymize,
+        demo=demo,
+    )
     # Only pass through aggregate fields. The per-model and per-tool rows
     # may contain identifiers, even when the caller set anonymize.
     findings = findings_for(diff, anonymize=anonymize)
@@ -40,20 +56,47 @@ def build_audit(records, *, period="week", sources=None, today=None, tz_name=Non
     }
 
 
-def _demo(today, period, tz):
+def _demo_source_records(anchor_day, tz, sources):
+    from . import demo
+
+    generated = demo.generate_records(now=anchor_day, days=1, sources=sources)
+    normalized = []
+    for rec in generated:
+        row = dict(rec)
+        raw_ts = row.get("ts")
+        if isinstance(raw_ts, str) and raw_ts:
+            try:
+                iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                dt = datetime.fromisoformat(iso).replace(tzinfo=tz)
+                row["ts"] = dt.isoformat()
+                row["date"] = dt.date().isoformat()
+            except ValueError:
+                pass
+        normalized.append(row)
+    return normalized
+
+
+def _demo(today, period, tz, sources=None):
     from .compare_cli import _demo_records
 
     days = diff_cli.PERIOD_DAYS[period]
-    current = _demo_records(today, tz)
-    previous = _demo_records(today - timedelta(days=days), tz)
-    # Keep the two synthetic samples disjoint even for a single-day window.
-    return [current[0], current[0].copy(), previous[0]]
+    if not sources:
+        current = _demo_records(today, tz)
+        previous = _demo_records(today - timedelta(days=days), tz)
+        # Keep the two synthetic samples disjoint even for a single-day window.
+        return [current[0], current[0].copy(), previous[0]]
+    current = _demo_source_records(today, tz, sources)
+    previous = _demo_source_records(today - timedelta(days=days), tz, sources)
+    # Keep current strictly heavier than previous and disjoint across windows.
+    return current + [current[0].copy()] + [previous[0]]
 
 
-def _demo_cache_roi(today, tz):
+def _demo_cache_roi(today, tz, sources=None):
     from .compare_cli import _demo_records
 
-    return _demo_records(today, tz)
+    if not sources:
+        return _demo_records(today, tz)
+    return _demo_source_records(today, tz, sources)
 
 
 def _filter_period_records(records, *, period="week", sources=None, today=None, tz=None):
@@ -252,7 +295,11 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
     today = today or datetime.now(tz).date()
     selected = [args.source] if args.source else None
     if args.demo:
-        records = _demo_cache_roi(today, tz) if args.cache_roi else _demo(today, args.period, tz)
+        records = (
+            _demo_cache_roi(today, tz, sources=selected)
+            if args.cache_roi
+            else _demo(today, args.period, tz, sources=selected)
+        )
     elif records_loader is not None:
         records = records_loader()
     else:
@@ -268,7 +315,11 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
         period_records, cur_window = _filter_period_records(
             records, period=args.period, sources=selected, today=today, tz=tz,
         )
-        rates_table = outcomes._reference_rates()
+        rates_table = (
+            outcomes._builtin_reference_rates()
+            if args.demo
+            else outcomes._reference_rates()
+        )
         roi_report = analyze_cache_efficiency(
             period_records, rates_table=rates_table, anonymize=args.anonymize,
         )
@@ -292,7 +343,7 @@ def run_cli(raw_argv, *, records_loader=None, today=None):
             )
         return 0
     report = build_audit(records, period=args.period, today=today, sources=selected,
-                         tz_name=args.timezone, anonymize=args.anonymize)
+                         tz_name=args.timezone, anonymize=args.anonymize, demo=args.demo)
     report["demo"] = args.demo
     if args.json:
         enc = (getattr(sys.stdout, "encoding", None) or "utf-8").lower().replace("_", "-")

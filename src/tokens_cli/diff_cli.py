@@ -393,6 +393,7 @@ def build_diff(
     anonymize: bool = False,
     today: Optional[date] = None,
     tz_name: Optional[str] = None,
+    demo: bool = False,
 ) -> Dict[str, Any]:
     """Build the structured period-over-period comparison payload."""
     from . import outcomes, sources as source_registry
@@ -409,7 +410,11 @@ def build_diff(
     max_guard = (date.fromisoformat(cur_until) + timedelta(days=1)).isoformat()
 
     allowed_sources = set(sources) if sources else None
-    rates_table = outcomes._reference_rates()
+    rates_table = (
+        outcomes._builtin_reference_rates()
+        if demo
+        else outcomes._reference_rates()
+    )
 
     cur_total = _empty_bucket()
     prev_total = _empty_bucket()
