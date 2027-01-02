@@ -219,15 +219,31 @@ class AlertsCliStatusTests(unittest.TestCase):
             ("https://user:pass@discord.com/api/webhooks/123/DISCORD_UINFO_SECRET", "DISCORD_UINFO_SECRET"),
             ("https://open.larksuite.com/open-apis/bot/v2/hook/LARK_SECRET_9999", "LARK_SECRET_9999"),
             ("https://user:pass@discordapp.com.:443/api/webhooks/123/DCAPP_FULL_SECRET", "DCAPP_FULL_SECRET"),
+            ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_STD_SECRET", "WECOM_STD_SECRET"),
+            ("https://qyapi.weixin.qq.com:443/cgi-bin/webhook/send?key=WECOM_PORT_SECRET", "WECOM_PORT_SECRET"),
+            ("https://user:pass@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_UINFO_SECRET", "WECOM_UINFO_SECRET"),
+            ("https://qyapi.weixin.qq.com./cgi-bin/webhook/send?KEY=WECOM_DOT_SECRET", "WECOM_DOT_SECRET"),
+            ("https://oapi.dingtalk.com/robot/send?access_token=DING_STD_TOK&timestamp=1700000000000&sign=DING_STD_SIGN%3D", "DING_STD_TOK"),
+            ("https://oapi.dingtalk.com/robot/send?access_token=DING_STD_TOK2&timestamp=1700000000000&sign=DING_SIGN_ONLY_SECRET%3D", "DING_SIGN_ONLY_SECRET"),
+            ("https://oapi.dingtalk.com:443/robot/send?access_token=DING_PORT_TOK&sign=DING_PORT_SIGN", "DING_PORT_TOK"),
+            ("https://user:pass@oapi.dingtalk.com.:443/robot/send?ACCESS_TOKEN=DING_FULL_TOK&SIGN=DING_FULL_SIGN", "DING_FULL_SIGN"),
+            ("https://relay.example.org/webhook/send?KEY=RELAY_WECOM_KEY&SIGN=RELAY_DING_SIGN", "RELAY_WECOM_KEY"),
+            ("https://relay.example.org/webhook/send?key=RELAY_K2&sign=RELAY_SIGN_CHECK", "RELAY_SIGN_CHECK"),
         ]
         # Verify linear-time ReDoS safety on 100k adversarial inputs
         for sample in (
             "https://" + "a" * 100_000,
             "https://a@" * 10_000,
             "https://open.feishu.cn/open-apis/bot/v2/hook/" + "x" * 100_000,
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + "x" * 100_000,
+            "https://oapi.dingtalk.com/robot/send?access_token=" + "x" * 100_000 + "&sign=" + "y" * 20_000,
+            "?key" * 25_000,
+            "&sign" * 25_000,
         ):
             t0 = time.monotonic()
             alerts._WEBHOOK_URL_SECRET_RE.sub("[redacted]", sample)
+            alerts._WEBHOOK_QUERY_SECRET_RE.sub(r"\g<prefix>\g<key>\g<sep>[redacted]", sample)
+            alerts._WEBHOOK_KV_SECRET_RE.sub(alerts._replace_webhook_kv_secret, sample)
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 0.5, f"ReDoS regression: {elapsed:.3f}s")
 
@@ -399,7 +415,7 @@ class AlertsCliPreviewTests(unittest.TestCase):
             mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("must not resolve DNS")),
         ):
             url = "https://alerts.example.org/hooks/SECRET_PATH_TOKEN?api_key=TOPSECRET"
-            for target in ("generic", "slack", "discord", "feishu"):
+            for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
                 for severity in ("warning", "critical"):
                     for lang in ("en", "zh"):
                         with self.subTest(target=target, severity=severity, lang=lang):
@@ -424,6 +440,119 @@ class AlertsCliPreviewTests(unittest.TestCase):
                                 self.assertEqual(data["payload"]["msg_type"], "interactive")
                                 expected_tmpl = "red" if severity == "critical" else "orange"
                                 self.assertEqual(data["payload"]["card"]["header"]["template"], expected_tmpl)
+                            elif target == "wecom":
+                                self.assertEqual(data["payload"]["msgtype"], "markdown")
+                                content = data["payload"]["markdown"]["content"]
+                                self.assertIn('<font color="warning">', content)
+                                self.assertLess(len(content.encode("utf-8")), 4096)
+                                self.assertNotIn("mentioned_list", out)
+                                self.assertNotIn("mentioned_mobile_list", out)
+                                if lang == "en":
+                                    self.assertTrue(out.isascii())
+                            elif target == "dingtalk":
+                                self.assertEqual(data["payload"]["msgtype"], "markdown")
+                                self.assertEqual(data["payload"]["at"], {"isAtAll": False})
+                                self.assertIs(data["payload"]["at"]["isAtAll"], False)
+                                self.assertIn("title", data["payload"]["markdown"])
+                                self.assertIn("text", data["payload"]["markdown"])
+                                if lang == "en":
+                                    self.assertTrue(out.isascii())
+
+    def test_preview_wecom_and_dingtalk_official_urls_all_modes(self) -> None:
+        cases = [
+            (
+                "wecom",
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_CLI_KEY_123",
+                "qyapi.weixin.qq.com",
+                ("WECOM_CLI_KEY_123",),
+            ),
+            (
+                "wecom",
+                "https://qyapi.weixin.qq.com.:443/cgi-bin/webhook/send?KEY=WECOM_CLI_DOTPORT_456",
+                "qyapi.weixin.qq.com",
+                ("WECOM_CLI_DOTPORT_456",),
+            ),
+            (
+                "dingtalk",
+                "https://oapi.dingtalk.com/robot/send?access_token=DING_CLI_TOK_123&timestamp=1700000000000&sign=DING_CLI_SIGN_456%3D",
+                "oapi.dingtalk.com",
+                ("DING_CLI_TOK_123", "DING_CLI_SIGN_456"),
+            ),
+            (
+                "dingtalk",
+                "https://oapi.dingtalk.com.:443/robot/send?ACCESS_TOKEN=DING_CLI_DP_TOK&SIGN=DING_CLI_DP_SIGN",
+                "oapi.dingtalk.com",
+                ("DING_CLI_DP_TOK", "DING_CLI_DP_SIGN"),
+            ),
+        ]
+        with (
+            mock.patch.object(socket, "socket", side_effect=AssertionError("must not open socket")),
+            mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("must not resolve DNS")),
+        ):
+            for target, url, expected_host, secrets in cases:
+                for mode in ("plain", "--json", "--markdown"):
+                    for lang in ("en", "zh"):
+                        with self.subTest(target=target, host=expected_host, mode=mode, lang=lang):
+                            argv = [
+                                "alerts", "preview", "--webhook", url,
+                                "--target", target, "--lang", lang,
+                            ]
+                            if mode != "plain":
+                                argv.append(mode)
+                            rc, out, err = _run_alerts(argv)
+                            self.assertEqual(rc, 0, err)
+                            self.assertEqual(err, "")
+                            self.assertIn(expected_host, out)
+                            for secret in secrets:
+                                self.assertNotIn(secret, out)
+                            if mode == "--json":
+                                data = json.loads(out)
+                                self.assertTrue(data["ok"])
+                                self.assertTrue(data["ready"])
+                                self.assertEqual(data["target"], target)
+                                self.assertEqual(data["target_host"], expected_host)
+                            if lang == "en":
+                                out.encode("cp1252")
+                                self.assertTrue(out.isascii(), out)
+
+            # Rejected WeCom/DingTalk URLs (HTTP / userinfo) must never leak credentials or keys.
+            rejected_cases = [
+                ("wecom", "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_HTTP_KEY", "scheme_not_https", ("WECOM_HTTP_KEY",)),
+                ("wecom", "https://user:WECOM_PW@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_UI_KEY", "embedded_credentials", ("WECOM_PW", "WECOM_UI_KEY")),
+                ("dingtalk", "http://oapi.dingtalk.com/robot/send?access_token=DT_HTTP_TOK&sign=DT_HTTP_SIGN", "scheme_not_https", ("DT_HTTP_TOK", "DT_HTTP_SIGN")),
+                ("dingtalk", "https://user:DT_PW@oapi.dingtalk.com/robot/send?access_token=DT_UI_TOK&sign=DT_UI_SIGN", "embedded_credentials", ("DT_PW", "DT_UI_TOK", "DT_UI_SIGN")),
+            ]
+            for target, url, reason, secrets in rejected_cases:
+                for mode in ("plain", "--json", "--markdown"):
+                    with self.subTest(rejected_target=target, reason=reason, mode=mode):
+                        argv = ["alerts", "preview", "--webhook", url, "--target", target, "--lang", "en"]
+                        if mode != "plain":
+                            argv.append(mode)
+                        rc, out, err = _run_alerts(argv)
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(err, "")
+                        self.assertIn(reason, out)
+                        for secret in secrets:
+                            self.assertNotIn(secret, out)
+
+            # Help output and invalid --target error list wecom and dingtalk, and scrub swapped URLs.
+            for lang in ("en", "zh"):
+                rc_h, out_h, err_h = _run_alerts(["alerts", "preview", "--help", "--lang", lang])
+                self.assertEqual(rc_h, 0, err_h)
+                self.assertIn("wecom", out_h)
+                self.assertIn("dingtalk", out_h)
+
+                rc_bad, _, err_bad = _run_alerts([
+                    "alerts", "preview",
+                    "--webhook", "https://alerts.example.org/hook",
+                    "--target", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SWAPPED_SECRET_KEY",
+                    "--lang", lang,
+                ])
+                self.assertEqual(rc_bad, 2)
+                self.assertEqual(len(err_bad.splitlines()), 1)
+                self.assertIn("wecom", err_bad)
+                self.assertIn("dingtalk", err_bad)
+                self.assertNotIn("SWAPPED_SECRET_KEY", err_bad)
 
     def test_preview_blocks_ssrf_http_private_and_credentials(self) -> None:
         blocked = [
@@ -521,6 +650,8 @@ class AlertsCliFormatAndEncodingTests(unittest.TestCase):
                 ["alerts", "status"],
                 ["alerts", "simulate", "--demo", "--threshold", "0.01"],
                 ["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", "feishu"],
+                ["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", "wecom"],
+                ["alerts", "preview", "--webhook", "https://alerts.example.org/hook", "--target", "dingtalk"],
             ]
             with mock.patch.object(config, "CACHE_DIR", cache_dir):
                 for base in cmds:

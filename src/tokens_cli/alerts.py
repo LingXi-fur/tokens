@@ -84,10 +84,17 @@ MINIMUM_USD = Decimal("2")
 WINDOW = timedelta(hours=1)
 NOTIFY_AGAIN = timedelta(hours=24)
 
+SEVERITY_INFO = "info"
 SEVERITY_WARNING = "warning"
 SEVERITY_CRITICAL = "critical"
 SEVERITY_NONE = "none"
 _VALID_SEVERITIES = (SEVERITY_WARNING, SEVERITY_CRITICAL)
+_WEBHOOK_SEVERITY_MAP = {
+    "critical": SEVERITY_CRITICAL,
+    "warning": SEVERITY_WARNING,
+    "warn": SEVERITY_WARNING,
+    "info": SEVERITY_INFO,
+}
 
 STATE_VERSION = 1
 STATE_FILENAME = "alerts-v1.json"
@@ -1091,7 +1098,7 @@ def doctor_status():
 
 WEBHOOK_SCHEMA_VERSION = 1
 _MAX_WEBHOOK_URL_LEN = 2048
-_WEBHOOK_TARGETS = ("generic", "slack", "discord", "feishu")
+_WEBHOOK_TARGETS = ("generic", "slack", "discord", "feishu", "wecom", "dingtalk")
 _FORBIDDEN_HOST_SUFFIXES = (
     ".localhost",
     ".local",
@@ -1107,9 +1114,10 @@ _WEBHOOK_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9
 _WEBHOOK_DCS_APC_PM_RE = re.compile(
     r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
 )
-_WEBHOOK_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_WEBHOOK_CHARSET_RE = re.compile(r"\x1b[()*+][ -~]")
+_WEBHOOK_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
 _WEBHOOK_SINGLE_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_WEBHOOK_LINE_BREAKS_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
+_WEBHOOK_LINE_BREAKS_RE = re.compile(r"[\r\n\t\x85\u2028\u2029]+")
 _WEBHOOK_FILE_URI_RE = re.compile(
     r"(?i)\bfile:[^\s'\"<>|;,)\]}]*(?:\s+[^\s'\"<>|;,)\]}]+/[^\s'\"<>|;,)\]}]*)*(?:\s+[^\s'\"<>|;,)\]}]+\.[A-Za-z0-9]{1,8})?"
 )
@@ -1138,10 +1146,12 @@ _WEBHOOK_AUTH_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)(?!\[r
 _WEBHOOK_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)(?!\[redacted\])([^\s\"',;)\]}]+)")
 _WEBHOOK_URL_SECRET_RE = re.compile(
     r"(?i)https?://(?:[^\s/@?#\"'<>|;,)\]`]+@)?"
-    r"(?:hooks\.slack\.com\.?(?::\d{1,5})?/services"
-    r"|discord(?:app)?\.com\.?(?::\d{1,5})?/api/webhooks"
-    r"|open\.(?:feishu\.cn|larksuite\.com)\.?(?::\d{1,5})?/open-apis/bot/v2/hook)"
-    r"/[^\s'\"<>|;,)\]`]+"
+    r"(?:hooks\.slack\.com\.?(?::\d{1,5})?/services/"
+    r"|discord(?:app)?\.com\.?(?::\d{1,5})?/api/webhooks/"
+    r"|open\.(?:feishu\.cn|larksuite\.com)\.?(?::\d{1,5})?/open-apis/bot/v2/hook/"
+    r"|qyapi\.weixin\.qq\.com\.?(?::\d{1,5})?/cgi-bin/webhook/"
+    r"|oapi\.dingtalk\.com\.?(?::\d{1,5})?/robot/)"
+    r"[^\s'\"<>|;,)\]`]+"
 )
 _WEBHOOK_KNOWN_SECRET_RE = re.compile(
     r"\b(?:"
@@ -1154,17 +1164,40 @@ _WEBHOOK_KNOWN_SECRET_RE = re.compile(
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")\b"
 )
+_WEBHOOK_QUERY_SECRET_RE = re.compile(
+    r"(?i)(?P<prefix>[?&])"
+    r"(?P<key>(?:[A-Za-z0-9_-]{0,64}(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|webhook[_-]?key|bot[_-]?key"
+    r"|secret|password|passwd|token|signature)|key|sign|sig))"
+    r"(?P<sep>=)(?!\[redacted\])"
+    r"(?P<val>[^\s\"'&<>|;,)`}{]+)"
+)
 _WEBHOOK_KV_SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?P<kq>[\"']?)"
-    r"(?P<key>[A-Za-z0-9_]*(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
-    r"|auth[_-]?token|client[_-]?secret|webhook[_-]?url|secret|password|passwd|token))"
+    r"(?P<key>(?:[A-Za-z0-9_]{0,64}(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|webhook[_-]?url|webhook[_-]?key|bot[_-]?key"
+    r"|secret|password|passwd|token|signature)|key|sign))"
     r"(?P=kq)(?P<sep>\s*[:=]\s*)"
-    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?P<bare>[^\s\"'&,;}{]+))"
+    r"(?:(?P<dq>\"(?:\\.|[^\"\\])*\")|(?P<sq>'(?:\\.|[^'\\])*')|(?!\[redacted\])(?P<bare>[^\s\"'&,;}{<>|)`]+))"
 )
 _DISCORD_COLORS = {
     SEVERITY_CRITICAL: 0xD93025,
     SEVERITY_WARNING: 0xF29900,
+    SEVERITY_INFO: 0x1A73E8,
 }
+_FEISHU_TEMPLATES = {
+    SEVERITY_CRITICAL: "red",
+    SEVERITY_WARNING: "orange",
+    SEVERITY_INFO: "blue",
+}
+_WECOM_SEVERITY_COLORS = {
+    SEVERITY_CRITICAL: "warning",
+    SEVERITY_WARNING: "warning",
+    SEVERITY_INFO: "info",
+}
+_WECOM_MAX_CONTENT_BYTES = 3584
+_DINGTALK_MAX_TEXT_BYTES = 4096
+_TRAILING_PARTIAL_ENTITY_RE = re.compile(r"&[a-z]{0,4}$")
 
 
 def _is_public_ip_address(ip_obj, ipaddress_mod):
@@ -1354,6 +1387,7 @@ def _scrub_webhook_text(value, *, max_len=_MAX_TEXT_LEN, raw_session=None):
     cleaned = str(value)
     cleaned = _WEBHOOK_OSC_RE.sub("", cleaned)
     cleaned = _WEBHOOK_DCS_APC_PM_RE.sub("", cleaned)
+    cleaned = _WEBHOOK_CHARSET_RE.sub("", cleaned)
     cleaned = _WEBHOOK_CSI_RE.sub("", cleaned)
     cleaned = _WEBHOOK_SINGLE_ESC_RE.sub("", cleaned)
     cleaned = _WEBHOOK_LINE_BREAKS_RE.sub(" ", cleaned)
@@ -1373,6 +1407,7 @@ def _scrub_webhook_text(value, *, max_len=_MAX_TEXT_LEN, raw_session=None):
     cleaned = _WEBHOOK_AUTH_BEARER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _WEBHOOK_BEARER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _WEBHOOK_KNOWN_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_QUERY_SECRET_RE.sub(r"\g<prefix>\g<key>\g<sep>[redacted]", cleaned)
     cleaned = _WEBHOOK_KV_SECRET_RE.sub(_replace_webhook_kv_secret, cleaned)
     if isinstance(raw_session, str) and raw_session:
         cleaned = cleaned.replace(raw_session, "[redacted]")
@@ -1384,6 +1419,45 @@ def _scrub_webhook_text(value, *, max_len=_MAX_TEXT_LEN, raw_session=None):
 
 def _escape_slack_mrkdwn(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _ensure_ascii_text(text):
+    """Normalize common Unicode punctuation and enforce strict ASCII output."""
+    normalized = (
+        str(text)
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace("\u2192", "->")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2026", "...")
+    )
+    return normalized.encode("ascii", errors="replace").decode("ascii")
+
+
+def _escape_webhook_markdown(text):
+    """Escape Markdown, HTML, and mention syntax in untrusted alert fields."""
+    out = str(text)
+    out = out.replace("\\", "\\\\")
+    out = out.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for ch in ("`", "*", "_", "~", "[", "]", "!", "#", "|"):
+        out = out.replace(ch, "\\" + ch)
+    return out
+
+
+def _truncate_utf8_bytes(text, max_bytes):
+    """Truncate ``text`` cleanly on a UTF-8 char boundary without broken escapes."""
+    raw = str(text).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return str(text)
+    trimmed = raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    trimmed = _TRAILING_PARTIAL_ENTITY_RE.sub("", trimmed)
+    bs_count = len(trimmed) - len(trimmed.rstrip("\\"))
+    if bs_count % 2 == 1:
+        trimmed = trimmed[:-1]
+    return trimmed.rstrip()
 
 
 def _norm_webhook_usd(raw, *, default=None):
@@ -1436,7 +1510,10 @@ def _extract_webhook_alert(alert_event, *, is_zh):
         raw = {}
 
     sev_raw = raw.get("severity")
-    severity = sev_raw if isinstance(sev_raw, str) and sev_raw in _VALID_SEVERITIES else SEVERITY_WARNING
+    if isinstance(sev_raw, str):
+        severity = _WEBHOOK_SEVERITY_MAP.get(sev_raw.strip().lower(), SEVERITY_WARNING)
+    else:
+        severity = SEVERITY_WARNING
 
     rule_raw = raw.get("rule") if raw.get("rule") is not None else raw.get("reason")
     rule = "p99"
@@ -1533,18 +1610,23 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
     """Format a spend alert into a strict, privacy-scrubbed webhook payload.
 
     Supports ``target`` values ``"generic"`` (``schema_version: 1``),
-    ``"slack"`` (Block Kit), ``"discord"`` (Embed), and ``"feishu"``
-    (interactive card with ``plain_text`` fields) in ``"en"`` or ``"zh"``.
+    ``"slack"`` (Block Kit), ``"discord"`` (Embed), ``"feishu"``
+    (interactive card with ``plain_text`` fields), ``"wecom"`` (WeCom
+    Markdown), and ``"dingtalk"`` (DingTalk Markdown with
+    ``at.isAtAll: False``) in ``"en"`` or ``"zh"``.
     Performs zero network I/O and guarantees strict JSON serializability
     (``json.dumps(..., allow_nan=False)``).
     """
     if not isinstance(target, str):
-        raise ValueError("unsupported webhook target: expected 'generic', 'slack', 'discord', or 'feishu'")
+        raise ValueError(
+            "unsupported webhook target: expected 'generic', 'slack', 'discord', 'feishu', 'wecom', or 'dingtalk'"
+        )
     norm_target = target.strip().lower()
     if norm_target not in _WEBHOOK_TARGETS:
         safe_target = _scrub_webhook_text(norm_target, max_len=32)
         raise ValueError(
-            f"unsupported webhook target {safe_target!r}: expected 'generic', 'slack', 'discord', or 'feishu'"
+            f"unsupported webhook target {safe_target!r}: "
+            "expected 'generic', 'slack', 'discord', 'feishu', 'wecom', or 'dingtalk'"
         )
 
     is_zh = isinstance(lang, str) and lang.strip().lower().startswith("zh")
@@ -1569,9 +1651,12 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
             "lang": lang_code,
         }
 
-    is_crit = summary["severity"] == SEVERITY_CRITICAL
     if is_zh:
-        sev_label = "严重" if is_crit else "警告"
+        sev_label = {
+            SEVERITY_CRITICAL: "严重",
+            SEVERITY_WARNING: "警告",
+            SEVERITY_INFO: "提示",
+        }.get(summary["severity"], "警告")
         title = f"Tokens 费用告警（{sev_label}）"
         pairs = [
             ("级别", sev_label),
@@ -1590,7 +1675,11 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
         if summary["timestamp"] is not None:
             pairs.append(("时间", summary["timestamp"]))
     else:
-        sev_label = "Critical" if is_crit else "Warning"
+        sev_label = {
+            SEVERITY_CRITICAL: "Critical",
+            SEVERITY_WARNING: "Warning",
+            SEVERITY_INFO: "Info",
+        }.get(summary["severity"], "Warning")
         title = f"Tokens Spend Alert ({sev_label})"
         pairs = [
             ("Severity", sev_label),
@@ -1647,7 +1736,7 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
                 "config": {"wide_screen_mode": True},
                 "header": {
                     "title": {"tag": "plain_text", "content": title[:150]},
-                    "template": "red" if is_crit else "orange",
+                    "template": _FEISHU_TEMPLATES.get(summary["severity"], "orange"),
                 },
                 "elements": [
                     {
@@ -1671,11 +1760,63 @@ def format_webhook_payload(alert_event, *, target="generic", lang="en"):
             },
         }
 
+    if norm_target == "wecom":
+        wecom_color = _WECOM_SEVERITY_COLORS.get(summary["severity"], "comment")
+        raw_msg = summary["message"] if is_zh else _ensure_ascii_text(summary["message"])
+        escaped_msg = _truncate_utf8_bytes(_escape_webhook_markdown(raw_msg), 1200)
+        if is_zh:
+            header_line = f'### Tokens 费用告警（<font color="{wecom_color}">{sev_label}</font>）'
+            sep = "："
+        else:
+            header_line = f'### Tokens Spend Alert (<font color="{wecom_color}">{sev_label}</font>)'
+            sep = ": "
+        lines = [header_line, escaped_msg]
+        for label, val in pairs[:10]:
+            safe_val = val if is_zh else _ensure_ascii_text(val)
+            escaped_val = _truncate_utf8_bytes(_escape_webhook_markdown(safe_val), 256)
+            lines.append(f"> {label}{sep}{escaped_val}")
+        content = _truncate_utf8_bytes("\n".join(lines), _WECOM_MAX_CONTENT_BYTES)
+        if not is_zh:
+            content = _ensure_ascii_text(content)
+        return {
+            "msgtype": "markdown",
+            "markdown": {
+                "content": content,
+            },
+        }
+
+    if norm_target == "dingtalk":
+        dt_title = title if is_zh else _ensure_ascii_text(title)
+        dt_title = _scrub_webhook_text(dt_title, max_len=128)
+        dt_title_escaped = _escape_webhook_markdown(dt_title)
+        raw_msg = summary["message"] if is_zh else _ensure_ascii_text(summary["message"])
+        escaped_msg = _truncate_utf8_bytes(_escape_webhook_markdown(raw_msg), 1500)
+        sep = "：" if is_zh else ": "
+        lines = [f"### {dt_title_escaped}", "", escaped_msg, ""]
+        for label, val in pairs[:10]:
+            safe_val = val if is_zh else _ensure_ascii_text(val)
+            escaped_val = _truncate_utf8_bytes(_escape_webhook_markdown(safe_val), 256)
+            lines.append(f"- **{label}**{sep}{escaped_val}")
+        text = _truncate_utf8_bytes("\n".join(lines), _DINGTALK_MAX_TEXT_BYTES)
+        if not is_zh:
+            dt_title = _ensure_ascii_text(dt_title)
+            text = _ensure_ascii_text(text)
+        return {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": dt_title,
+                "text": text,
+            },
+            "at": {
+                "isAtAll": False,
+            },
+        }
+
     # target == "discord"
     embed = {
         "title": title[:256],
         "description": summary["message"][:4096],
-        "color": _DISCORD_COLORS[summary["severity"]],
+        "color": _DISCORD_COLORS.get(summary["severity"], _DISCORD_COLORS[SEVERITY_WARNING]),
         "fields": [
             {
                 "name": label[:256],
@@ -1703,7 +1844,7 @@ _MD_PATH_CONNECTORS = frozenset({
     "is", "was", "by", "of", "see", "via", "then", "also",
 })
 _MD_PATH_PREFIX_STOP = re.compile(
-    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|api[_-]?key=|password=|secret=)"
+    r"(?i)^(?:https?://|file:|sk-|gh[pousr]_|Bearer\b|token=|access[_-]?token=|api[_-]?key=|key=|sign(?:ature)?=|password=|secret=)"
 )
 _MD_PATH_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _MD_ANSI_CHARSET_RE = re.compile(r"\x1b[()*+][ -~]")
@@ -1929,6 +2070,7 @@ def _scrub_markdown_text(value, *, max_len=_MAX_TEXT_LEN, raw_secrets=()):
     cleaned = _WEBHOOK_AUTH_BEARER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _WEBHOOK_BEARER_RE.sub(r"\1[redacted]", cleaned)
     cleaned = _MD_KNOWN_SECRET_RE.sub("[redacted]", cleaned)
+    cleaned = _WEBHOOK_QUERY_SECRET_RE.sub(r"\g<prefix>\g<key>\g<sep>[redacted]", cleaned)
     cleaned = _WEBHOOK_KV_SECRET_RE.sub(_replace_webhook_kv_secret, cleaned)
     for secret in raw_secrets:
         if isinstance(secret, str) and secret:

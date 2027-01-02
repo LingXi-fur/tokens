@@ -199,7 +199,7 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--hours": ("History window in hours for alerts status (1-8760)", True, None),
     "--threshold": ("Absolute hourly USD alert threshold for simulation", True, None),
     "--webhook": ("HTTPS webhook URL for offline preview", True, None),
-    "--target": ("Webhook payload format (generic, slack, discord, or feishu)", True, "target"),
+    "--target": ("Webhook payload format (generic, slack, discord, feishu, wecom, or dingtalk)", True, "target"),
     "--severity": ("Sample alert severity (warning or critical)", True, "severity"),
     "--unpriced": ("Show only unpriced models in pricing coverage", False, None),
     "--strict": ("Exit 1 when any unpriced usage is found", False, None),
@@ -225,7 +225,7 @@ DEFAULT_CHOICES: dict[str, tuple[str, ...]] = {
     "fail_on": ("over", "warn"),
     "sort": ("cost", "tokens", "calls"),
     "strategy": PRICING_DIFF_STRATEGIES,
-    "target": ("generic", "slack", "discord", "feishu"),
+    "target": ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"),
     "severity": ("warning", "critical"),
 }
 

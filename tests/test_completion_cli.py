@@ -142,6 +142,10 @@ class CompletionDriftTests(unittest.TestCase):
             {name for name, _ in completion_cli.SUBCOMMANDS["alerts"]},
             set(_subparser_choices(alerts_cli.build_parser(), "action")),
         )
+        self.assertEqual(
+            completion_cli.DEFAULT_CHOICES["target"],
+            alerts_cli.TARGETS,
+        )
 
 
 class CompletionGenerationTests(unittest.TestCase):
@@ -181,6 +185,8 @@ class CompletionGenerationTests(unittest.TestCase):
                         self.assertIn(flag, out, f"{shell} missing flag {flag}")
                 for strat in ("keep-existing", "prefer-incoming"):
                     self.assertIn(strat, out, f"{shell} missing strategy {strat}")
+                for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
+                    self.assertIn(target, out, f"{shell} missing webhook target {target}")
 
     def test_shell_headers_and_registration(self) -> None:
         bash = completion_cli.generate("bash")
@@ -330,6 +336,12 @@ class CompletionGenerationTests(unittest.TestCase):
 
             ov_strategies = _complete(["tokens", "pricing", "override", "diff", "--strategy", ""], 5)
             self.assertEqual(set(ov_strategies), {"keep-existing", "prefer-incoming"})
+
+            alerts_targets = _complete(["tokens", "alerts", "preview", "--target", ""], 4)
+            self.assertEqual(
+                set(alerts_targets),
+                {"generic", "slack", "discord", "feishu", "wecom", "dingtalk"},
+            )
 
     def test_zsh_and_fish_distinguish_pricing_coverage_source_choices(self) -> None:
         zsh = completion_cli.generate("zsh")

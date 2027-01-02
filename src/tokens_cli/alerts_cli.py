@@ -8,7 +8,7 @@ Subcommands:
     zero state writes, OS notifications, or network calls.
   * ``tokens alerts preview``: offline webhook URL validation (SSRF/private/HTTP
     blocking) and redacted payload preview for ``generic``, ``slack``,
-    ``discord``, and ``feishu``.
+    ``discord``, ``feishu``, ``wecom``, and ``dingtalk``.
 
 Zero external dependencies, Python 3.9+, strictly offline and read-only.
 """
@@ -25,7 +25,7 @@ from typing import Any
 from . import lang as lang_module
 
 ACTIONS: tuple[str, ...] = ("status", "simulate", "preview")
-TARGETS: tuple[str, ...] = ("generic", "slack", "discord", "feishu")
+TARGETS: tuple[str, ...] = ("generic", "slack", "discord", "feishu", "wecom", "dingtalk")
 SEVERITIES: tuple[str, ...] = ("warning", "critical")
 
 DEFAULT_HOURS = 24
@@ -67,7 +67,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "  --source NAME                          Filter log source for simulate (repeatable)\n"
             "  --demo                                 Use synthetic demo records for simulate\n"
             "  --webhook URL                          Target HTTPS webhook URL (required for preview)\n"
-            "  --target {generic,slack,discord,feishu} Payload format for preview (default: generic)\n"
+            "  --target {generic,slack,discord,feishu,wecom,dingtalk}\n"
+            "                                         Payload format for preview (default: generic)\n"
             "  --severity {warning,critical}          Sample event severity for preview (default: warning)\n"
             "  --markdown                             Print GitHub-flavored Markdown output\n"
             "  --json                                 Print strict machine-readable JSON\n"
@@ -80,6 +81,7 @@ _TEXT: dict[str, dict[str, str]] = {
             "  tokens alerts status --hours 24\n"
             "  tokens alerts simulate --demo --threshold 0.05 --markdown\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook --target slack --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target wecom --json\n"
         ),
         "help_status": (
             "usage: tokens alerts status [--hours N] [--markdown | --json] [--lang {en,zh}]\n"
@@ -120,7 +122,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "  tokens alerts simulate --source claude --source ccr --json\n"
         ),
         "help_preview": (
-            "usage: tokens alerts preview --webhook URL [--target {generic,slack,discord,feishu}]\n"
+            "usage: tokens alerts preview --webhook URL\n"
+            "                             [--target {generic,slack,discord,feishu,wecom,dingtalk}]\n"
             "                             [--severity {warning,critical}]\n"
             "                             [--markdown | --json] [--lang {en,zh}]\n"
             "\n"
@@ -128,7 +131,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "\n"
             "options:\n"
             "  --webhook URL                            HTTPS webhook URL to validate (required)\n"
-            "  --target {generic,slack,discord,feishu}  Webhook payload format (default: generic)\n"
+            "  --target {generic,slack,discord,feishu,wecom,dingtalk}\n"
+            "                                           Webhook payload format (default: generic)\n"
             "  --severity {warning,critical}            Sample alert severity (default: warning)\n"
             "  --markdown                               Print GitHub-flavored Markdown output\n"
             "  --json                                   Print strict machine-readable JSON\n"
@@ -138,6 +142,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "Examples:\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook --target feishu --severity critical --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target wecom --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target dingtalk --markdown\n"
         ),
         "missing_value": "missing value for {flag}",
         "unexpected_args": "unrecognized argument: {args}",
@@ -147,7 +153,7 @@ _TEXT: dict[str, dict[str, str]] = {
         "invalid_threshold": "invalid value for --threshold: {value!r}; expected a finite positive USD amount (0.000001..1000000)",
         "invalid_source": "invalid value for --source: {value!r}; choose from {choices}",
         "invalid_timezone": "invalid value for --timezone: {value!r}; expected an IANA zone name such as Europe/Berlin",
-        "invalid_target": "invalid value for --target: {value!r}; choose from generic, slack, discord, feishu",
+        "invalid_target": "invalid value for --target: {value!r}; choose from generic, slack, discord, feishu, wecom, dingtalk",
         "invalid_severity": "invalid value for --severity: {value!r}; choose from warning, critical",
         "missing_webhook": "missing required argument: --webhook",
         "conflict_json_markdown": "--json and --markdown cannot be used together",
@@ -212,7 +218,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "  --source NAME                          simulate 日志来源（可重复，含 ccr 等全部 9 源）\n"
             "  --demo                                 simulate 使用离线合成示例数据\n"
             "  --webhook URL                          preview 目标 HTTPS Webhook URL（必需）\n"
-            "  --target {generic,slack,discord,feishu} preview 载荷格式（默认：generic）\n"
+            "  --target {generic,slack,discord,feishu,wecom,dingtalk}\n"
+            "                                         preview 载荷格式（默认：generic）\n"
             "  --severity {warning,critical}          preview 示例告警级别（默认：warning）\n"
             "  --markdown                             输出 GitHub 风格 Markdown\n"
             "  --json                                 输出严格机器可读 JSON\n"
@@ -225,6 +232,7 @@ _TEXT: dict[str, dict[str, str]] = {
             "  tokens alerts status --hours 24\n"
             "  tokens alerts simulate --demo --threshold 0.05 --markdown\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook --target feishu --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target wecom --json\n"
         ),
         "help_status": (
             "用法：tokens alerts status [--hours N] [--markdown | --json] [--lang {en,zh}]\n"
@@ -265,7 +273,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "  tokens alerts simulate --source claude --source ccr --json\n"
         ),
         "help_preview": (
-            "用法：tokens alerts preview --webhook URL [--target {generic,slack,discord,feishu}]\n"
+            "用法：tokens alerts preview --webhook URL\n"
+            "                            [--target {generic,slack,discord,feishu,wecom,dingtalk}]\n"
             "                            [--severity {warning,critical}]\n"
             "                            [--markdown | --json] [--lang {en,zh}]\n"
             "\n"
@@ -273,7 +282,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "\n"
             "选项：\n"
             "  --webhook URL                            待校验的 HTTPS Webhook URL（必需）\n"
-            "  --target {generic,slack,discord,feishu}  Webhook 载荷格式（默认：generic）\n"
+            "  --target {generic,slack,discord,feishu,wecom,dingtalk}\n"
+            "                                           Webhook 载荷格式（默认：generic）\n"
             "  --severity {warning,critical}            示例告警级别（默认：warning）\n"
             "  --markdown                               输出 GitHub 风格 Markdown\n"
             "  --json                                   输出严格机器可读 JSON\n"
@@ -283,6 +293,8 @@ _TEXT: dict[str, dict[str, str]] = {
             "示例：\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook\n"
             "  tokens alerts preview --webhook https://alerts.example.org/hook --target feishu --severity critical --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target wecom --json\n"
+            "  tokens alerts preview --webhook https://alerts.example.org/hook --target dingtalk --markdown\n"
         ),
         "missing_value": "{flag} 缺少参数值",
         "unexpected_args": "无法识别的参数：{args}",
@@ -292,7 +304,7 @@ _TEXT: dict[str, dict[str, str]] = {
         "invalid_threshold": "--threshold 的值 {value!r} 无效；应为有限的正数美元金额（0.000001..1000000）",
         "invalid_source": "--source 的值 {value!r} 无效；可选值：{choices}",
         "invalid_timezone": "--timezone 的值 {value!r} 无效；应为 IANA 时区名称，例如 Europe/Berlin",
-        "invalid_target": "--target 的值 {value!r} 无效；可选值：generic、slack、discord、feishu",
+        "invalid_target": "--target 的值 {value!r} 无效；可选值：generic、slack、discord、feishu、wecom、dingtalk",
         "invalid_severity": "--severity 的值 {value!r} 无效；可选值：warning、critical",
         "missing_webhook": "缺少必需参数：--webhook",
         "conflict_json_markdown": "--json 和 --markdown 不能同时使用",
@@ -1199,7 +1211,12 @@ def run_cli(argv: list[str], *, stream: Any = None, err_stream: Any = None) -> i
         return 2
     target = DEFAULT_TARGET if target_raw is None else target_raw.strip().lower()
     if target not in TARGETS:
-        err.write(_err_line(active_lang, "invalid_target", value=_scrub_err_token(target_raw or "")))
+        bad_target = target_raw or ""
+        if "://" in bad_target or "=" in bad_target:
+            from . import alerts
+
+            bad_target = alerts._scrub_webhook_text(bad_target, max_len=64)
+        err.write(_err_line(active_lang, "invalid_target", value=_scrub_err_token(bad_target)))
         return 2
     severity = DEFAULT_SEVERITY if severity_raw is None else severity_raw.strip().lower()
     if severity not in SEVERITIES:
