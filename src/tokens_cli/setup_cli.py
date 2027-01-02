@@ -47,6 +47,7 @@ TARGET_MCP_CLAUDE_DESKTOP = "mcp-claude-desktop"
 TARGET_MCP_OPENCODE = "mcp-opencode"
 TARGET_MCP_CLINE = "mcp-cline"
 TARGET_MCP_ROO = "mcp-roo"
+TARGET_MCP_ANTIGRAVITY = "mcp-antigravity"
 TARGET_SWIFTBAR = "swiftbar"
 TARGET_RAYCAST = "raycast"
 TARGET_SKETCHYBAR = "sketchybar"
@@ -105,6 +106,7 @@ _EXPORT_SAFE_TARGETS = frozenset({
     TARGET_MCP_OPENCODE,
     TARGET_MCP_CLINE,
     TARGET_MCP_ROO,
+    TARGET_MCP_ANTIGRAVITY,
 })
 
 STARSHIP_MARKER_START = "# >>> tokens-managed starship >>>"
@@ -726,10 +728,10 @@ _SETUP_HELP = {
     "en": {
         "description": "Configure local integrations safely and reversibly.",
         "target_help": "integration to configure",
-        "status_help": "show read-only detection status for all 16 integrations",
-        "doctor_help": "run read-only health diagnostics across all 16 integrations",
+        "status_help": "show read-only detection status for all 17 integrations",
+        "doctor_help": "run read-only health diagnostics across all 17 integrations",
         "doctor_desc": (
-            "Strictly read-only health checker for all 16 setup targets. "
+            "Strictly read-only health checker for all 17 setup targets. "
             "Checks whether `tokens` is on PATH, detects corrupt JSON/TOML/marker "
             "syntax, unexpected config shapes, unreadable/broken symlinks, "
             "unmanaged conflicts, and missing executable bits on managed plugin "
@@ -739,7 +741,7 @@ _SETUP_HELP = {
         ),
         "doctor_markdown": "print a compact GitHub Markdown diagnostic card",
         "status_desc": (
-            "Strictly read-only inspector for all 16 setup targets (alias: list). "
+            "Strictly read-only inspector for all 17 setup targets (alias: list). "
             "Makes zero network calls and zero file writes, never prints file paths, "
             "secrets, or unrelated config entries, and classifies each target as "
             "configured, available, conflict, or not_detected. Optionally filter "
@@ -848,6 +850,13 @@ _SETUP_HELP = {
             "All other top-level keys and sibling MCP servers are preserved, and a private "
             "0600 timestamped backup is created before modifying an existing file."
         ),
+        "mcp_antigravity_help": "register the read-only `tokens mcp` server in Google Antigravity",
+        "mcp_antigravity_desc": (
+            "Safely add or remove the tokens-managed `mcpServers.tokens` entry in "
+            "~/.gemini/config/mcp_config.json (honoring TOKENS_ANTIGRAVITY_MCP_CONFIG). "
+            "All other top-level keys and sibling MCP servers are preserved, and a private "
+            "0600 timestamped backup is created before modifying an existing file."
+        ),
         "swiftbar_help": "install a managed SwiftBar/xbar menu bar plugin (`tokens.5m.sh`)",
         "swiftbar_desc": (
             "Safely install or remove an executable tokens-managed SwiftBar plugin "
@@ -912,6 +921,7 @@ _SETUP_HELP = {
             "  tokens setup mcp-opencode --dry-run\n"
             "  tokens setup mcp-cline --dry-run\n"
             "  tokens setup mcp-roo --dry-run\n"
+            "  tokens setup mcp-antigravity --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
@@ -1035,6 +1045,13 @@ _SETUP_HELP = {
             "  tokens setup mcp-roo\n"
             "  tokens setup mcp-roo --uninstall"
         ),
+        "ex_mcp_antigravity": (
+            "Examples:\n"
+            "  tokens setup mcp-antigravity --print\n"
+            "  tokens setup mcp-antigravity --dry-run\n"
+            "  tokens setup mcp-antigravity\n"
+            "  tokens setup mcp-antigravity --uninstall"
+        ),
         "ex_sketchybar": (
             "Examples:\n"
             "  tokens setup sketchybar --print\n"
@@ -1053,10 +1070,10 @@ _SETUP_HELP = {
     "zh": {
         "description": "安全、可逆地配置本地集成。",
         "target_help": "要配置的集成目标",
-        "status_help": "只读检测全部 16 项集成的配置状态",
-        "doctor_help": "对全部 16 项集成执行只读健康体检",
+        "status_help": "只读检测全部 17 项集成的配置状态",
+        "doctor_help": "对全部 17 项集成执行只读健康体检",
         "doctor_desc": (
-            "严格只读的集成健康体检命令，覆盖全部 16 个受支持目标。"
+            "严格只读的集成健康体检命令，覆盖全部 17 个受支持目标。"
             "检查 `tokens` 是否位于 PATH、检测损坏的 JSON/TOML/标记块语法、"
             "异常配置根结构、不可读文件或失效符号链接、未托管冲突配置以及"
             "托管插件脚本缺失可执行位。绝不修改文件、绝不读取 AI 对话日志、"
@@ -1065,7 +1082,7 @@ _SETUP_HELP = {
         "doctor_markdown": "输出紧凑的 GitHub Markdown 诊断卡片",
         "status_desc": (
             "严格只读的集成状态检测命令（别名：list）。不发起任何网络请求、不写入任何文件、"
-            "不输出文件路径、密钥或无关配置项，并将全部 16 个目标归类为 "
+            "不输出文件路径、密钥或无关配置项，并将全部 17 个目标归类为 "
             "configured、available、conflict 或 not_detected。支持可选 --category statusbar|mcp 筛选、"
             "--fix-hints 输出可复制修复建议、--strict 冲突门禁（有冲突时退出码 1），"
             "--export-script [bash|powershell] 导出可移植的 dotfiles 引导脚本（可联动 --include-available），"
@@ -1155,6 +1172,12 @@ _SETUP_HELP = {
             "globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json）。"
             "完整保留所有其他顶层键及兄弟 MCP 服务；修改现有文件前会先创建 0600 私有权限的时间戳备份。"
         ),
+        "mcp_antigravity_help": "在 Google Antigravity 中注册只读 `tokens mcp` 服务",
+        "mcp_antigravity_desc": (
+            "安全地向 ~/.gemini/config/mcp_config.json 添加或移除由 tokens 管理的 `mcpServers.tokens` 条目"
+            "（遵循 TOKENS_ANTIGRAVITY_MCP_CONFIG）。完整保留所有其他顶层键及兄弟 MCP 服务；"
+            "修改现有文件前会先创建 0600 私有权限的时间戳备份。"
+        ),
         "swiftbar_help": "安装由 tokens 管理的 SwiftBar/xbar 菜单栏插件（`tokens.5m.sh`）",
         "swiftbar_desc": (
             "安全地在 ~/Library/Application Support/SwiftBar/Plugins 安装或移除可执行的 "
@@ -1213,6 +1236,7 @@ _SETUP_HELP = {
             "  tokens setup mcp-opencode --dry-run\n"
             "  tokens setup mcp-cline --dry-run\n"
             "  tokens setup mcp-roo --dry-run\n"
+            "  tokens setup mcp-antigravity --dry-run\n"
             "  tokens setup swiftbar --dry-run\n"
             "  tokens setup raycast --dry-run\n"
             "  tokens setup sketchybar --dry-run\n"
@@ -1335,6 +1359,13 @@ _SETUP_HELP = {
             "  tokens setup mcp-roo --dry-run\n"
             "  tokens setup mcp-roo\n"
             "  tokens setup mcp-roo --uninstall"
+        ),
+        "ex_mcp_antigravity": (
+            "示例：\n"
+            "  tokens setup mcp-antigravity --print\n"
+            "  tokens setup mcp-antigravity --dry-run\n"
+            "  tokens setup mcp-antigravity\n"
+            "  tokens setup mcp-antigravity --uninstall"
         ),
         "ex_sketchybar": (
             "示例：\n"
@@ -1528,6 +1559,14 @@ def roo_mcp_config_path():
         "settings",
         "mcp_settings.json",
     )
+
+
+def antigravity_mcp_config_path():
+    """Return the Google Antigravity MCP config path, honoring ``TOKENS_ANTIGRAVITY_MCP_CONFIG``."""
+    override = os.environ.get("TOKENS_ANTIGRAVITY_MCP_CONFIG", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "config", "mcp_config.json")
 
 
 def swiftbar_plugins_dir():
@@ -3815,6 +3854,33 @@ def plan_mcp_roo(
     )
 
 
+def plan_mcp_antigravity(
+    *,
+    path=None,
+    command=DEFAULT_MCP_COMMAND,
+    uninstall=False,
+    force=False,
+    dry_run=False,
+    print_snippet=False,
+    lang="en",
+    stamp=None,
+):
+    """Execute (or dry-run/print) Google Antigravity MCP registration in ``~/.gemini/config/mcp_config.json``."""
+    return _plan_mcp(
+        target=TARGET_MCP_ANTIGRAVITY,
+        client_label="Antigravity",
+        default_path_fn=antigravity_mcp_config_path,
+        path=path,
+        command=command,
+        uninstall=uninstall,
+        force=force,
+        dry_run=dry_run,
+        print_snippet=print_snippet,
+        lang=lang,
+        stamp=stamp,
+    )
+
+
 def plan_mcp_codex(
     *,
     path=None,
@@ -4629,7 +4695,7 @@ def _inspect_script_state(
 
 
 def inspect_setup_status(*, which=None, category=None, fix_hints=False):
-    """Inspect all 16 setup targets strictly read-only without exposing paths or secrets.
+    """Inspect all 17 setup targets strictly read-only without exposing paths or secrets.
 
     Optionally filter by *category* (``"statusbar"`` or ``"mcp"``).
     When *fix_hints* is true, attach ``suggested_command`` per target and a
@@ -4835,6 +4901,20 @@ def inspect_setup_status(*, which=None, category=None, fix_hints=False):
                 has_override=_env_has_value("ROO_MCP_SETTINGS_PATH"),
                 host_dirs=(roo_settings_dir, os.path.dirname(roo_settings_dir)),
                 binary=None,
+                which=which,
+            ),
+        ),
+        (
+            TARGET_MCP_ANTIGRAVITY,
+            STATUS_CATEGORY_MCP,
+            lambda: _inspect_json_mcp_state(
+                antigravity_mcp_config_path(),
+                has_override=_env_has_value("TOKENS_ANTIGRAVITY_MCP_CONFIG"),
+                host_dirs=(
+                    os.path.join(home, ".gemini", "antigravity"),
+                    os.path.join(home, ".gemini", "antigravity-cli"),
+                ),
+                binary="agy",
                 which=which,
             ),
         ),
@@ -5542,7 +5622,7 @@ def _diagnose_script(target, path, marker, lang):
 
 
 def diagnose_setup_health(*, which=None, lang="en"):
-    """Run strictly read-only health diagnostics across all 16 setup targets.
+    """Run strictly read-only health diagnostics across all 17 setup targets.
 
     Never modifies files, never reads AI CLI logs, and never exposes local file
     paths, secrets, or raw exception strings. Returns a JSON-safe dictionary
@@ -5686,6 +5766,13 @@ def diagnose_setup_health(*, which=None, lang="en"):
             STATUS_CATEGORY_MCP,
             lambda: _diagnose_json_mcp(
                 TARGET_MCP_ROO, roo_mcp_config_path(), lang
+            ),
+        ),
+        (
+            TARGET_MCP_ANTIGRAVITY,
+            STATUS_CATEGORY_MCP,
+            lambda: _diagnose_json_mcp(
+                TARGET_MCP_ANTIGRAVITY, antigravity_mcp_config_path(), lang
             ),
         ),
     )
@@ -6111,6 +6198,8 @@ def _emit_result(exit_code, payload, *, lang="en", as_json=False, stream=None, e
             out.write(_text(lang, "mcp_installed_next", client="Cline") + "\n")
         elif target == TARGET_MCP_ROO:
             out.write(_text(lang, "mcp_installed_next", client="Roo Code") + "\n")
+        elif target == TARGET_MCP_ANTIGRAVITY:
+            out.write(_text(lang, "mcp_installed_next", client="Antigravity") + "\n")
         elif target == TARGET_SWIFTBAR:
             out.write(_text(lang, "swiftbar_installed_next") + "\n")
         elif target == TARGET_RAYCAST:
@@ -6401,6 +6490,19 @@ def build_parser(lang="en", *, include_doctor=False):
     )
     _add_common_flags(
         p_mcp_roo, text, default_command=DEFAULT_MCP_COMMAND,
+        command_help_key="mcp_command", include_print=True,
+    )
+
+    p_mcp_antigravity = subparsers.add_parser(
+        TARGET_MCP_ANTIGRAVITY,
+        help=text("mcp_antigravity_help"),
+        description=text("mcp_antigravity_desc"),
+        epilog=text("ex_mcp_antigravity"),
+        add_help=False,
+        formatter_class=formatter_cls,
+    )
+    _add_common_flags(
+        p_mcp_antigravity, text, default_command=DEFAULT_MCP_COMMAND,
         command_help_key="mcp_command", include_print=True,
     )
 
@@ -6718,6 +6820,15 @@ def run_cli(argv, *, stream=None, err_stream=None):
         )
     elif args.target == TARGET_MCP_ROO:
         exit_code, payload = plan_mcp_roo(
+            command=cmd,
+            uninstall=args.uninstall,
+            force=args.force,
+            dry_run=args.dry_run,
+            print_snippet=args.print_snippet,
+            lang=resolved_lang,
+        )
+    elif args.target == TARGET_MCP_ANTIGRAVITY:
+        exit_code, payload = plan_mcp_antigravity(
             command=cmd,
             uninstall=args.uninstall,
             force=args.force,

@@ -35,6 +35,7 @@ EXPECTED_SUBCOMMANDS = {
         "mcp-opencode",
         "mcp-cline",
         "mcp-roo",
+        "mcp-antigravity",
         "swiftbar",
         "raycast",
         "sketchybar",
