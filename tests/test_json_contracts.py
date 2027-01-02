@@ -1668,6 +1668,42 @@ class AlertsWebhookTests(unittest.TestCase):
             else:
                 self.assertIn("Critical", embed["title"])
 
+            feishu = alerts.format_webhook_payload(event, target="feishu", lang=lang)
+            json.dumps(feishu, allow_nan=False)
+            self.assertEqual("interactive", feishu["msg_type"])
+            self.assertEqual("red", feishu["card"]["header"]["template"])
+
+            wecom = alerts.format_webhook_payload(event, target="wecom", lang=lang)
+            wecom_raw = json.dumps(wecom, ensure_ascii=False, allow_nan=False)
+            self.assertEqual("markdown", wecom["msgtype"])
+            self.assertIn("content", wecom["markdown"])
+            self.assertNotIn("mentioned_list", wecom_raw)
+            self.assertNotIn("mentioned_mobile_list", wecom_raw)
+            self.assertLess(len(wecom["markdown"]["content"].encode("utf-8")), 4096)
+            self.assertIn('<font color="warning">', wecom["markdown"]["content"])
+            if lang == "zh":
+                self.assertIn("严重", wecom["markdown"]["content"])
+            else:
+                self.assertIn("Critical", wecom["markdown"]["content"])
+                self.assertTrue(wecom_raw.isascii())
+                wecom_raw.encode("cp1252")
+
+            dingtalk = alerts.format_webhook_payload(event, target="dingtalk", lang=lang)
+            dt_raw = json.dumps(dingtalk, ensure_ascii=False, allow_nan=False)
+            self.assertEqual("markdown", dingtalk["msgtype"])
+            self.assertEqual({"isAtAll": False}, dingtalk["at"])
+            self.assertIs(dingtalk["at"]["isAtAll"], False)
+            self.assertIn("title", dingtalk["markdown"])
+            self.assertIn("text", dingtalk["markdown"])
+            if lang == "zh":
+                self.assertIn("严重", dingtalk["markdown"]["title"])
+                self.assertIn("严重", dingtalk["markdown"]["text"])
+            else:
+                self.assertIn("Critical", dingtalk["markdown"]["title"])
+                self.assertIn("Critical", dingtalk["markdown"]["text"])
+                self.assertTrue(dt_raw.isascii())
+                dt_raw.encode("cp1252")
+
         # Warning color and native recent-alert dict compatibility
         native = {
             "source": "codex",
@@ -1732,11 +1768,13 @@ class AlertsWebhookTests(unittest.TestCase):
                 "Authorization: Bearer tok_secret_999 "
                 "token=mysecretvalue123 "
                 "https://hooks.slack.com/services/T11/B22/SECRETKEY "
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_SECRET_999 "
+                "https://oapi.dingtalk.com/robot/send?access_token=DING_TOK_999&timestamp=1700000000000&sign=DING_SIGN_999%3D "
                 "raw-session-id-canary "
                 "<!channel> <https://spoof.example|spoof>"
             ),
         }
-        for target in ("generic", "slack", "discord"):
+        for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
             for lang in ("en", "zh"):
                 payload = alerts.format_webhook_payload(hostile, target=target, lang=lang)
                 dumped = json.dumps(payload, allow_nan=False)
@@ -1752,6 +1790,9 @@ class AlertsWebhookTests(unittest.TestCase):
                     "tok_secret_999",
                     "mysecretvalue123",
                     "SECRETKEY",
+                    "WECOM_SECRET_999",
+                    "DING_TOK_999",
+                    "DING_SIGN_999",
                     "DCS_CANARY",
                     "APC_CANARY",
                     "osc-evil.example",
@@ -1807,7 +1848,7 @@ class AlertsWebhookTests(unittest.TestCase):
             },
         ]
         for raw in malformed_inputs:
-            for target in ("generic", "slack", "discord"):
+            for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
                 with self.subTest(raw=raw, target=target):
                     payload = alerts.format_webhook_payload(raw, target=target, lang="en")
                     json.dumps(payload, allow_nan=False)
@@ -2227,13 +2268,16 @@ class AlertsWebhookTests(unittest.TestCase):
         snapshot = copy.deepcopy(event_dict)
 
         valid_targets = [
-            ("generic", "https://alerts.example.org:8443/v1/hook/SECRET_PATH_TOKEN?token=QUERY_SECRET_TOKEN"),
-            ("slack", "https://hooks.slack.com/services/T000/B000/SLACK_PATH_SECRET?sig=SLACK_QUERY_SECRET"),
-            ("discord", "https://discord.com/api/webhooks/123456/DISCORD_PATH_SECRET?thread_id=DISCORD_QUERY_SECRET"),
+            ("generic", "https://alerts.example.org:8443/v1/hook/SECRET_PATH_TOKEN?token=QUERY_SECRET_TOKEN", "alerts.example.org"),
+            ("slack", "https://hooks.slack.com/services/T000/B000/SLACK_PATH_SECRET?sig=SLACK_QUERY_SECRET", "hooks.slack.com"),
+            ("discord", "https://discord.com/api/webhooks/123456/DISCORD_PATH_SECRET?thread_id=DISCORD_QUERY_SECRET", "discord.com"),
+            ("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/FEISHU_PATH_SECRET", "open.feishu.cn"),
+            ("wecom", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WECOM_QUERY_SECRET", "qyapi.weixin.qq.com"),
+            ("dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=DING_QUERY_SECRET&timestamp=1700000000000&sign=DING_SIGN_SECRET%3D", "oapi.dingtalk.com"),
         ]
         with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")), \
              mock.patch.object(socket, "socket", side_effect=AssertionError("network forbidden")):
-            for target, url in valid_targets:
+            for target, url, expected_host in valid_targets:
                 for lang in ("en", "zh"):
                     with self.subTest(target=target, lang=lang):
                         preview = alerts.preview_webhook_dispatch(event, url, target=target, lang=lang)
@@ -2244,7 +2288,7 @@ class AlertsWebhookTests(unittest.TestCase):
                         self.assertEqual(lang, preview["lang"])
                         self.assertTrue(preview["url_valid"])
                         self.assertEqual("ok", preview["url_reason"])
-                        self.assertIsNotNone(preview["target_host"])
+                        self.assertEqual(expected_host, preview["target_host"])
                         self.assertIsNone(preview["error"])
                         expected_bytes = len(
                             json.dumps(preview["payload"], ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -2257,6 +2301,10 @@ class AlertsWebhookTests(unittest.TestCase):
                             "SLACK_QUERY_SECRET",
                             "DISCORD_PATH_SECRET",
                             "DISCORD_QUERY_SECRET",
+                            "FEISHU_PATH_SECRET",
+                            "WECOM_QUERY_SECRET",
+                            "DING_QUERY_SECRET",
+                            "DING_SIGN_SECRET",
                             "raw-dispatch-session-secret",
                         ):
                             self.assertNotIn(secret, dumped)
@@ -2340,6 +2388,265 @@ class AlertsWebhookTests(unittest.TestCase):
         for leaked in ("Program", "x86", "My.App", "my file.json", "alice", "Work", "secret.json", "bob", "private.log"):
             self.assertNotIn(leaked, md, md)
         self.assertIn("(see [redacted])", md, md)
+
+    def test_wecom_and_dingtalk_severities_structure_byte_caps_and_ascii_en(self):
+        from tokens_cli import alerts
+
+        sev_cases = [
+            ("info", "Info", "提示", "info"),
+            ("warn", "Warning", "警告", "warning"),
+            ("warning", "Warning", "警告", "warning"),
+            ("critical", "Critical", "严重", "warning"),
+        ]
+        for sev_in, en_label, zh_label, wecom_color in sev_cases:
+            event = {
+                "rule": "session_usd",
+                "severity": sev_in,
+                "session_key": "0123456789abcdef01234567",
+                "cost_usd": 18.75,
+                "threshold_usd": 10.0,
+                "baseline_usd": 2.5,
+                "tool": "claude",
+                "model": "claude-sonnet-4",
+                "message": "Spend spike — check quota → ok",
+                "timestamp": "2026-12-27T05:00:00+00:00",
+            }
+            for lang, expected_label in (("en", en_label), ("zh", zh_label)):
+                with self.subTest(sev=sev_in, lang=lang):
+                    wc = alerts.format_webhook_payload(event, target="wecom", lang=lang)
+                    wc_raw = json.dumps(wc, ensure_ascii=False, allow_nan=False)
+                    self.assertEqual(set(wc.keys()), {"msgtype", "markdown"})
+                    self.assertEqual("markdown", wc["msgtype"])
+                    self.assertEqual(set(wc["markdown"].keys()), {"content"})
+                    content = wc["markdown"]["content"]
+                    self.assertIn(f'<font color="{wecom_color}">{expected_label}</font>', content)
+                    self.assertEqual(1, content.count("<font "))
+                    self.assertIn("Claude Code", content)
+                    self.assertIn("$18.75", content)
+                    self.assertIn("$10.00", content)
+                    self.assertIn("$2.50", content)
+                    self.assertIn("claude-sonnet-4", content)
+                    self.assertIn("0123456789abcdef01234567", content)
+                    self.assertIn("2026-12-27T05:00:00+00:00", content)
+                    self.assertNotIn("mentioned_list", wc_raw)
+                    self.assertNotIn("mentioned_mobile_list", wc_raw)
+                    self.assertLess(len(content.encode("utf-8")), 4096)
+
+                    dt = alerts.format_webhook_payload(event, target="dingtalk", lang=lang)
+                    dt_raw = json.dumps(dt, ensure_ascii=False, allow_nan=False)
+                    self.assertEqual(set(dt.keys()), {"msgtype", "markdown", "at"})
+                    self.assertEqual("markdown", dt["msgtype"])
+                    self.assertEqual({"isAtAll": False}, dt["at"])
+                    self.assertIs(dt["at"]["isAtAll"], False)
+                    self.assertEqual(set(dt["markdown"].keys()), {"title", "text"})
+                    self.assertNotIn("\n", dt["markdown"]["title"])
+                    self.assertNotIn("\r", dt["markdown"]["title"])
+                    self.assertIn(expected_label, dt["markdown"]["title"])
+                    self.assertIn(expected_label, dt["markdown"]["text"])
+                    self.assertIn("Claude Code", dt["markdown"]["text"])
+                    self.assertIn("$18.75", dt["markdown"]["text"])
+                    self.assertIn("claude-sonnet-4", dt["markdown"]["text"])
+                    self.assertIn("0123456789abcdef01234567", dt["markdown"]["text"])
+
+                    if lang == "en":
+                        self.assertTrue(wc_raw.isascii(), wc_raw)
+                        wc_raw.encode("cp1252")
+                        self.assertTrue(dt_raw.isascii(), dt_raw)
+                        dt_raw.encode("cp1252")
+
+        # Non-ASCII/CJK message in EN mode still stays strictly pure ASCII / cp1252,
+        # and oversized CJK + entity-expanding input stays safely under WeCom's 4096-byte cap.
+        heavy = {
+            "rule": "p99",
+            "severity": "critical",
+            "source": "codex",
+            "cost_usd": 99.0,
+            "message": ("中文超长告警<tag>*bold*" * 100),
+        }
+        for target in ("wecom", "dingtalk"):
+            en_payload = alerts.format_webhook_payload(heavy, target=target, lang="en")
+            en_raw = json.dumps(en_payload, ensure_ascii=False, allow_nan=False)
+            self.assertTrue(en_raw.isascii(), en_raw)
+            en_raw.encode("cp1252")
+            zh_payload = alerts.format_webhook_payload(heavy, target=target, lang="zh")
+            json.dumps(zh_payload, ensure_ascii=False, allow_nan=False)
+            if target == "wecom":
+                self.assertLess(len(zh_payload["markdown"]["content"].encode("utf-8")), 4096)
+
+        # P2-3: AlertEvent and dict inputs normalize info/warn/warning/critical symmetrically.
+        self.assertEqual(alerts.SEVERITY_INFO, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="info").severity)
+        self.assertEqual(alerts.SEVERITY_WARNING, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="warn").severity)
+        self.assertEqual(alerts.SEVERITY_WARNING, alerts.AlertEvent(("claude", "s1"), 2.0, 1.0, "p99", severity="bogus").severity)
+        info_ev = alerts.AlertEvent(("claude", "raw-info-session"), 2.5, 1.0, "p99", severity=alerts.SEVERITY_INFO)
+        info_dict = {
+            "source": "claude",
+            "session_key": alerts._session_key("claude", "raw-info-session"),
+            "cost_usd": 2.5,
+            "baseline_usd": 1.0,
+            "reason": "p99",
+            "severity": "info",
+        }
+        for target in ("generic", "slack", "discord", "feishu", "wecom", "dingtalk"):
+            for lang in ("en", "zh"):
+                with self.subTest(symmetry_target=target, lang=lang):
+                    from_ev = alerts.format_webhook_payload(info_ev, target=target, lang=lang)
+                    from_dict = alerts.format_webhook_payload(info_dict, target=target, lang=lang)
+                    self.assertEqual(from_ev, from_dict)
+                    self.assertNotIn("raw-info-session", json.dumps(from_ev, ensure_ascii=False, allow_nan=False))
+                    if target == "generic":
+                        self.assertEqual("info", from_ev["severity"])
+                    elif target == "wecom":
+                        self.assertIn('<font color="info">', from_ev["markdown"]["content"])
+                    elif target == "feishu":
+                        self.assertEqual("blue", from_ev["card"]["header"]["template"])
+                    elif target == "discord":
+                        self.assertEqual(0x1A73E8, from_ev["embeds"][0]["color"])
+
+    def test_wecom_and_dingtalk_injection_redaction_and_redos(self):
+        import time
+        from tokens_cli import alerts
+
+        secret_urls = [
+            ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WC_BASE_SECRET", ("WC_BASE_SECRET",)),
+            ("https://qyapi.weixin.qq.com:443/cgi-bin/webhook/send?key=WC_PORT_SECRET", ("WC_PORT_SECRET",)),
+            ("https://user:WC_PASS@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=WC_UINFO_SECRET", ("WC_PASS", "WC_UINFO_SECRET")),
+            ("https://qyapi.weixin.qq.com./cgi-bin/webhook/send?key=WC_DOT_SECRET", ("WC_DOT_SECRET",)),
+            ("https://user:WC_PASS2@qyapi.weixin.qq.com.:443/cgi-bin/webhook/send/extra?KEY=WC_UPPER_SECRET&x=1", ("WC_PASS2", "WC_UPPER_SECRET")),
+            ("https://oapi.dingtalk.com/robot/send?access_token=DT_BASE_TOK&timestamp=1700000000000&sign=DT_BASE_SIGN%3D", ("DT_BASE_TOK", "DT_BASE_SIGN")),
+            ("https://oapi.dingtalk.com:443/robot/send?access_token=DT_PORT_TOK&sign=DT_PORT_SIGN", ("DT_PORT_TOK", "DT_PORT_SIGN")),
+            ("https://user:DT_PASS@oapi.dingtalk.com/robot/send?access_token=DT_UINFO_TOK&sign=DT_UINFO_SIGN", ("DT_PASS", "DT_UINFO_TOK", "DT_UINFO_SIGN")),
+            ("https://oapi.dingtalk.com./robot/send?access_token=DT_DOT_TOK&sign=DT_DOT_SIGN", ("DT_DOT_TOK", "DT_DOT_SIGN")),
+            ("https://user:DT_PASS2@oapi.dingtalk.com.:443/robot/send/v2?ACCESS_TOKEN=DT_UPPER_TOK&SIGN=DT_UPPER_SIGN", ("DT_PASS2", "DT_UPPER_TOK", "DT_UPPER_SIGN")),
+            ("https://relay.example.org/webhook/send?KEY=RELAY_KEY_77&ACCESS_TOKEN=RELAY_TOK_77&SIGN=RELAY_SIGN_77", ("RELAY_KEY_77", "RELAY_TOK_77", "RELAY_SIGN_77")),
+            ("send?KEY=MIX_KEY_88&ACCESS_TOKEN=MIX_TOK_88&SIGN=MIX_SIGN_88", ("MIX_KEY_88", "MIX_TOK_88", "MIX_SIGN_88")),
+            ("https://user:UINFO_PASS_99@evil.example?key=UINFO_KEY_99", ("UINFO_PASS_99", "UINFO_KEY_99")),
+            ("https://user:UINFO_PASS_WC@qyapi.weixin.qq.com?key=UINFO_KEY_WC", ("UINFO_PASS_WC", "UINFO_KEY_WC")),
+            ("my-api-key=HYPH_API_99 x-auth-token: HYPH_TOK_99 --key=FLAG_KEY_99 --sign=FLAG_SIGN_99", ("HYPH_API_99", "HYPH_TOK_99", "FLAG_KEY_99", "FLAG_SIGN_99")),
+        ]
+        for raw_text, canaries in secret_urls:
+            s_wh = alerts._scrub_webhook_text(raw_text, max_len=2048)
+            s_md = alerts._scrub_markdown_text(raw_text, max_len=2048)
+            md_doc = alerts.render_alerts_markdown(
+                [{"severity": "warn", "source": "claude", "cost_usd": 3.5, "message": raw_text}],
+                lang="en",
+            )
+            md_doc.encode("cp1252")
+            for canary in canaries:
+                self.assertNotIn(canary, s_wh, f"webhook scrub leaked {canary}: {s_wh}")
+                self.assertNotIn(canary, s_md, f"md scrub leaked {canary}: {s_md}")
+                self.assertNotIn(canary, md_doc, f"render_alerts_markdown leaked {canary}: {md_doc}")
+
+        # P2-1 idempotency: already-redacted userinfo stays single [redacted]@.
+        once_ui = alerts._scrub_webhook_text("https://user:PASS123@evil.example?key=SEC123")
+        self.assertEqual("https://[redacted]@evil.example?key=[redacted]", once_ui)
+        self.assertEqual(once_ui, alerts._scrub_webhook_text(once_ui))
+
+        # P2-2: legitimate underscore/hyphenated non-secret keys must not be falsely redacted.
+        for benign in (
+            "session_key=0123456789abcdef01234567",
+            "session-key=abc",
+            "co-sign=true",
+            "token_count=100",
+            "monkey=1",
+            "design=foo",
+        ):
+            self.assertEqual(benign, alerts._scrub_webhook_text(benign))
+            self.assertEqual(benign, alerts._scrub_markdown_text(benign))
+        benign_url = "https://example.org/docs?session-key=abc&co-sign=true"
+        self.assertEqual(benign_url, alerts._scrub_markdown_text(benign_url))
+
+        # P3-1: closing bracket ']' around URL/KV values is preserved without swallowing outer ']'.
+        bracketed = "[https://evil.example/hook?key=BRACKET_SECRET]"
+        scrubbed_md_br = alerts._scrub_markdown_text(bracketed)
+        self.assertEqual("[https://evil.example/hook?key=[redacted]]", scrubbed_md_br)
+        self.assertEqual(scrubbed_md_br, alerts._scrub_markdown_text(scrubbed_md_br))
+        self.assertEqual("[key=[redacted]]", alerts._scrub_webhook_text("[key=BRACKET_SECRET]"))
+        self.assertEqual("key=[redacted]", alerts._scrub_webhook_text("key=[redacted]"))
+
+        # Markdown / HTML / mention / ANSI / C1 / CRLF / Unicode Cf adversarial injection
+        hostile = {
+            "rule": "bad_rule_1",
+            "severity": "critical",
+            "tool": "<@all> **evil** `cmd`",
+            "model": "<img src=x> [m](a) _m_",
+            "cost_usd": -0.0,
+            "message": (
+                "<@all> <@userid> <font color=\"red\">PWN</font> <img src=x onerror=1> "
+                "[click](https://evil.example) ![pic](https://evil.example/a.png) "
+                "`rm` **bold** _it_ ~~strike~~ # H1 a\\b "
+                "\x1b[31mRED\x1b[0m \x9b31mC1 \x1b]8;;https://osc.example\x07OSC\x1b]8;;\x07 "
+                "line1\r\nline2\x85line3 \u202e\u2066\u200b\ufeff "
+                "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=INJ_WC_KEY "
+                "https://oapi.dingtalk.com/robot/send?access_token=INJ_DT_TOK&sign=INJ_DT_SIGN"
+            ),
+        }
+        for target in ("wecom", "dingtalk"):
+            for lang in ("en", "zh"):
+                with self.subTest(target=target, lang=lang):
+                    payload = alerts.format_webhook_payload(hostile, target=target, lang=lang)
+                    dumped = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+                    body = (
+                        payload["markdown"]["content"]
+                        if target == "wecom"
+                        else payload["markdown"]["text"]
+                    )
+                    for forbidden in (
+                        "<@all>",
+                        "<@userid>",
+                        '<font color="red"',
+                        "<img",
+                        "[click](",
+                        "![pic](",
+                        "osc.example",
+                        "INJ_WC_KEY",
+                        "INJ_DT_TOK",
+                        "INJ_DT_SIGN",
+                        "\x1b",
+                        "\x9b",
+                        "\x85",
+                        "\r",
+                        "\u202e",
+                        "\u2066",
+                        "\u200b",
+                        "\ufeff",
+                        "$-0.00",
+                    ):
+                        self.assertNotIn(forbidden, body, f"{target}/{lang} leaked {forbidden!r}")
+                    self.assertIn("&lt;@all&gt;", body)
+                    self.assertIn("&lt;img src=x onerror=1&gt;", body)
+                    self.assertIn("\\[click\\](https://evil.example)", body)
+                    if target == "wecom":
+                        self.assertEqual(1, body.count("<font "))
+                        self.assertNotIn("mentioned_list", dumped)
+                        self.assertNotIn("mentioned_mobile_list", dumped)
+                    else:
+                        self.assertEqual({"isAtAll": False}, payload["at"])
+                        self.assertNotIn("\n", payload["markdown"]["title"])
+                    if lang == "en":
+                        self.assertTrue(dumped.isascii(), dumped)
+                        dumped.encode("cp1252")
+
+        # 100KB linear-time ReDoS checks (< 0.5s each)
+        redos_inputs = (
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + "x" * 100_000,
+            "https://oapi.dingtalk.com/robot/send?access_token=" + "x" * 100_000 + "&sign=" + "y" * 20_000,
+            "https://" + "a" * 100_000 + "@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET",
+            "https://" + "a" * 100_000 + "@evil.example",
+            "?" + "a" * 100_000,
+            "?key" * 25_000,
+            "&sign" * 25_000,
+            "&access_token" * 8_000,
+            "key_" * 25_000,
+            "-" * 100_000,
+            "session-key=" * 8_000,
+        )
+        for sample in redos_inputs:
+            t0 = time.perf_counter()
+            alerts._scrub_webhook_text(sample)
+            self.assertLess(time.perf_counter() - t0, 0.5)
+            t0 = time.perf_counter()
+            alerts._scrub_markdown_text(sample)
+            self.assertLess(time.perf_counter() - t0, 0.5)
 
 
 if __name__ == "__main__":
