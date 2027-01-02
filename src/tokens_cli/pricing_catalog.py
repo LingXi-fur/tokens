@@ -156,6 +156,8 @@ _PRICING_TEXT = {
         "ov_header_type": "mode",
         "ov_mode_free": "free",
         "ov_mode_custom": "custom",
+        "cov_err_days": "invalid --days {value}; expected an integer between 1 and 3650",
+        "cov_incomplete": "Local log collection is incomplete; pricing coverage audit was skipped.",
     },
     "zh": {
         "offline_disabled": "已设置 TOKENS_OFFLINE=1，已禁止拉取公开价目表。",
@@ -227,6 +229,8 @@ _PRICING_TEXT = {
         "ov_header_type": "模式",
         "ov_mode_free": "免费",
         "ov_mode_custom": "自定义",
+        "cov_err_days": "--days 的值 {value} 无效；应为 1 到 3650 之间的整数",
+        "cov_incomplete": "本地日志采集不完整，已跳过定价覆盖审计。",
     },
 }
 
@@ -252,6 +256,7 @@ _PRICING_HELP = {
         "ex_pricing": (
             "Examples:\n"
             "  tokens pricing status\n"
+            "  tokens pricing coverage --demo\n"
             "  tokens pricing search claude\n"
             "  tokens pricing update\n"
             "  tokens pricing clear"
@@ -326,6 +331,21 @@ _PRICING_HELP = {
             "  tokens pricing override diff incoming.json --strategy prefer-incoming --markdown\n"
             "  tokens pricing override diff incoming.json --json"
         ),
+        "coverage_help": "audit offline model pricing coverage by tier (read-only)",
+        "cov_days_help": "look back over the last N days, 1..3650 (default: 30)",
+        "cov_source_help": "filter log source (repeatable; supports all 9 sources incl. ccr)",
+        "cov_demo_help": "use deterministic synthetic demo data (no local logs, catalog, or overrides)",
+        "cov_unpriced_help": "show only unpriced model rows while keeping total coverage summary",
+        "cov_strict_help": "exit 1 when any unpriced usage or unpriced model is present",
+        "cov_no_cache_help": "bypass local reader cache when scanning logs (ignored with --demo)",
+        "cov_markdown_help": "print GitHub-flavored Markdown tables",
+        "ex_coverage": (
+            "Examples:\n"
+            "  tokens pricing coverage\n"
+            "  tokens pricing coverage --demo --markdown\n"
+            "  tokens pricing coverage --days 7 --source claude --source ccr --unpriced --strict\n"
+            "  tokens pricing coverage --demo --json"
+        ),
     },
     "zh": {
         "description": (
@@ -346,6 +366,7 @@ _PRICING_HELP = {
         "ex_pricing": (
             "示例：\n"
             "  tokens pricing status\n"
+            "  tokens pricing coverage --demo\n"
             "  tokens pricing search claude\n"
             "  tokens pricing update\n"
             "  tokens pricing clear"
@@ -419,6 +440,21 @@ _PRICING_HELP = {
             "  tokens pricing override diff incoming.json\n"
             "  tokens pricing override diff incoming.json --strategy prefer-incoming --markdown\n"
             "  tokens pricing override diff incoming.json --json"
+        ),
+        "coverage_help": "离线审计本地或演示用量中各模型的定价覆盖分层（只读）",
+        "cov_days_help": "统计最近 N 天，范围 1..3650（默认：30）",
+        "cov_source_help": "按日志来源筛选（可重复，支持含 ccr 在内的全部 9 个来源）",
+        "cov_demo_help": "使用确定性合成演示数据（不读取本机日志、缓存价目表或自定义覆盖）",
+        "cov_unpriced_help": "仅展示待定价模型明细（仍保留总覆盖率摘要）",
+        "cov_strict_help": "存在任何待定价用量或模型时返回退出码 1（便于 CI 门禁）",
+        "cov_no_cache_help": "扫描日志时忽略本地解析缓存（--demo 下忽略）",
+        "cov_markdown_help": "输出 GitHub 风格 Markdown 表格",
+        "ex_coverage": (
+            "示例：\n"
+            "  tokens pricing coverage\n"
+            "  tokens pricing coverage --demo --markdown\n"
+            "  tokens pricing coverage --days 7 --source claude --source ccr --unpriced --strict\n"
+            "  tokens pricing coverage --demo --json"
         ),
     },
 }
@@ -1387,8 +1423,40 @@ def _positive_int(raw):
     return value
 
 
+def _scrub_cli_token(raw, max_len=64):
+    text = re.sub(
+        r"\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[PX^_][^\x1b]*(?:\x1b\\)?|[@-Z\\-_])",
+        "",
+        str(raw),
+    )
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", text).strip()
+    if len(text) > max_len:
+        text = text[:max_len] + "..."
+    return repr(text)
+
+
+def _make_coverage_days_type(lang):
+    import argparse
+
+    def _parse_days(raw):
+        text = str(raw).strip()
+        if not text or len(text) > 12 or not re.fullmatch(r"[0-9]+", text, re.ASCII):
+            raise argparse.ArgumentTypeError(
+                _text(lang, "cov_err_days", value=_scrub_cli_token(raw))
+            )
+        value = int(text)
+        if value < 1 or value > 3650:
+            raise argparse.ArgumentTypeError(
+                _text(lang, "cov_err_days", value=_scrub_cli_token(raw))
+            )
+        return value
+
+    return _parse_days
+
+
 def build_parser(lang="en"):
     import argparse
+    from . import sources as source_registry
     from .cli import parser_class
 
     text = lambda key: _help(lang, key)  # noqa: E731
@@ -1554,6 +1622,37 @@ def build_parser(lang="en"):
     p_ov_diff.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
                            help=text("lang"))
     p_ov_diff.add_argument("-h", "--help", action="help", help=text("help"))
+
+    p_coverage = subparsers.add_parser(
+        "coverage",
+        help=text("coverage_help"),
+        description=text("coverage_help"),
+        epilog=text("ex_coverage"),
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_coverage.add_argument(
+        "--days",
+        type=_make_coverage_days_type(lang),
+        default=30,
+        help=text("cov_days_help"),
+    )
+    p_coverage.add_argument(
+        "--source",
+        action="append",
+        choices=source_registry.NAMES,
+        default=None,
+        help=text("cov_source_help"),
+    )
+    p_coverage.add_argument("--demo", action="store_true", help=text("cov_demo_help"))
+    p_coverage.add_argument("--unpriced", action="store_true", help=text("cov_unpriced_help"))
+    p_coverage.add_argument("--strict", action="store_true", help=text("cov_strict_help"))
+    p_coverage.add_argument("--no-cache", action="store_true", help=text("cov_no_cache_help"))
+    p_coverage.add_argument("--markdown", action="store_true", help=text("cov_markdown_help"))
+    p_coverage.add_argument("--json", action="store_true", help=text("json"))
+    p_coverage.add_argument("--lang", choices=lang_module.SUPPORTED, default=argparse.SUPPRESS,
+                            help=text("lang"))
+    p_coverage.add_argument("-h", "--help", action="help", help=text("help"))
 
     return parser
 
@@ -1724,6 +1823,9 @@ def run_cli(argv, *, stream=None, err_stream=None):
 
     if action == "override":
         return _run_override_cli(args, parser, resolved_lang, out, err_stream=err)
+
+    if action == "coverage":
+        return _run_coverage_cli(args, parser, resolved_lang, out, err_stream=err)
 
     parser.error(f"unknown action: {action}")
 
@@ -2162,3 +2264,38 @@ def _run_override_cli(args, parser, resolved_lang, out, *, err_stream=None):
         return 0
 
     parser.error(f"unknown override action: {ov_action}")
+
+
+def _run_coverage_cli(args, parser, resolved_lang, out, *, err_stream=None):
+    """Dispatch ``tokens pricing coverage`` (100% offline, read-only)."""
+    from . import pricing_coverage, readers
+
+    err = sys.stderr if err_stream is None else err_stream
+    if args.json and args.markdown:
+        parser.error(_text(resolved_lang, "ov_err_json_markdown"))
+
+    sources_filter = list(dict.fromkeys(args.source)) if args.source else None
+    try:
+        report = pricing_coverage.collect_coverage(
+            sources=sources_filter,
+            days=args.days,
+            demo=bool(args.demo),
+            unpriced_only=bool(args.unpriced),
+            use_cache=not bool(args.no_cache),
+        )
+    except readers.CollectionIncompleteError:
+        _write_safe(err, f"tokens pricing coverage: {_text(resolved_lang, 'cov_incomplete')}\n")
+        return 1
+
+    if args.json:
+        _write_json_safe(out, report)
+    elif args.markdown:
+        _write_safe(out, pricing_coverage.render_markdown(report, lang=resolved_lang))
+    else:
+        _write_safe(out, pricing_coverage.render_plain(report, lang=resolved_lang))
+
+    has_unpriced = (
+        report["totals"]["unpriced_tokens"] > 0
+        or report["totals"]["unpriced_model_count"] > 0
+    )
+    return 1 if (args.strict and has_unpriced) else 0

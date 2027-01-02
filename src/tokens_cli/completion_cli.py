@@ -76,6 +76,7 @@ SUBCOMMANDS: dict[str, tuple[tuple[str, str], ...]] = {
         ("search", "Search built-in and cached model prices offline"),
         ("clear", "Delete the local pricing catalog cache"),
         ("override", "Manage local custom model pricing overrides"),
+        ("coverage", "Audit offline model pricing coverage by tier"),
     ),
     "budget": (
         ("status", "Show current monthly and daily budget progress"),
@@ -114,6 +115,13 @@ SOURCES: tuple[str, ...] = (
     "qwen",
 )
 PRICING_SOURCES: tuple[str, ...] = ("official", "litellm", "openrouter", "all")
+PRICING_COVERAGE_SOURCES: tuple[str, ...] = tuple(
+    name for name in SOURCES if name != "auto"
+)
+PRICING_COVERAGE_FLAGS: tuple[str, ...] = (
+    "--days", "--demo", "--unpriced", "--strict", "--no-cache",
+    "--source", "--markdown", "--json", "--lang", "--help",
+)
 PRICING_OVERRIDE_ACTIONS: tuple[tuple[str, str], ...] = (
     ("set", "Set custom USD/1M rates or mark a model as free"),
     ("list", "List saved custom model pricing overrides"),
@@ -193,6 +201,8 @@ FLAG_DEFS: dict[str, tuple[str, bool, str | None]] = {
     "--webhook": ("HTTPS webhook URL for offline preview", True, None),
     "--target": ("Webhook payload format (generic, slack, discord, or feishu)", True, "target"),
     "--severity": ("Sample alert severity (warning or critical)", True, "severity"),
+    "--unpriced": ("Show only unpriced models in pricing coverage", False, None),
+    "--strict": ("Exit 1 when any unpriced usage is found", False, None),
     "--version": ("Show program version and exit", False, None),
     "--help": ("Show help message and exit", False, None),
 }
@@ -428,14 +438,23 @@ def generate_bash() -> str:
         )
 
     flag_cases = []
+    pricing_coverage_flag_str = " ".join(PRICING_COVERAGE_FLAGS)
     for cmd in sorted(COMMAND_FLAGS):
         flags = " ".join(COMMAND_FLAGS[cmd])
-        flag_cases.append(
-            f"            {cmd}) COMPREPLY=( $(compgen -W \"{flags}\" -- \"$cur\") ); return ;;"
-        )
+        if cmd == "pricing":
+            flag_cases.append(
+                f"            pricing) if [ \"$sub\" = \"coverage\" ]; then "
+                f"COMPREPLY=( $(compgen -W \"{pricing_coverage_flag_str}\" -- \"$cur\") ); "
+                f"else COMPREPLY=( $(compgen -W \"{flags}\" -- \"$cur\") ); fi; return ;;"
+            )
+        else:
+            flag_cases.append(
+                f"            {cmd}) COMPREPLY=( $(compgen -W \"{flags}\" -- \"$cur\") ); return ;;"
+            )
 
     source_list = " ".join(SOURCES)
     pricing_source_list = " ".join(PRICING_SOURCES)
+    pricing_coverage_source_list = " ".join(PRICING_COVERAGE_SOURCES)
     pricing_override_list = " ".join(name for name, _ in PRICING_OVERRIDE_ACTIONS)
     strategy_list = " ".join(PRICING_DIFF_STRATEGIES)
     lang_list = " ".join(DEFAULT_CHOICES["lang"])
@@ -515,7 +534,11 @@ _tokens_completions() {{
             ;;
         --source)
             if [ "$cmd" = "pricing" ]; then
-                COMPREPLY=( $(compgen -W "{pricing_source_list}" -- "$cur") )
+                if [ "$sub" = "coverage" ]; then
+                    COMPREPLY=( $(compgen -W "{pricing_coverage_source_list}" -- "$cur") )
+                else
+                    COMPREPLY=( $(compgen -W "{pricing_source_list}" -- "$cur") )
+                fi
             else
                 COMPREPLY=( $(compgen -W "{source_list}" -- "$cur") )
             fi
@@ -634,14 +657,19 @@ complete -F _tokens_completions tokens
 """
 
 
-def _zsh_flag_spec(command: str | None, flag: str) -> str:
+def _zsh_flag_spec(
+    command: str | None,
+    flag: str,
+    *,
+    choices_override: tuple[str, ...] | None = None,
+) -> str:
     desc, takes_value, key = FLAG_DEFS[flag]
     esc_desc = _zsh_escape_desc(desc)
     if not takes_value:
         return f"'{flag}[{esc_desc}]'"
     if key == "file":
         return f"'{flag}[{esc_desc}]:path:_files'"
-    choices = _choices_for(command, flag)
+    choices = choices_override if choices_override is not None else _choices_for(command, flag)
     if choices:
         choice_str = " ".join(choices)
         return f"'{flag}[{esc_desc}]:value:({choice_str})'"
@@ -667,6 +695,10 @@ def generate_zsh() -> str:
                 f"                        '{oname}:{_zsh_escape_desc(odesc)}'"
                 for oname, odesc in PRICING_OVERRIDE_ACTIONS
             )
+            cov_flag_lines = "\n".join(
+                f"                    {_zsh_flag_spec(cmd, flag, choices_override=PRICING_COVERAGE_SOURCES if flag == '--source' else None)} \\"
+                for flag in PRICING_COVERAGE_FLAGS
+            )
             cmd_cases.append(
                 f"""                pricing)
                     local -a subcmds override_actions
@@ -680,6 +712,10 @@ def generate_zsh() -> str:
                         _describe -t subcommands 'pricing subcommand' subcmds
                     elif [[ "${{words[2]}}" == "override" ]] && (( CURRENT == 3 )); then
                         _describe -t actions 'pricing override action' override_actions
+                    elif [[ "${{words[2]}}" == "coverage" ]]; then
+                        _arguments -s \\
+{cov_flag_lines}
+                            '*:argument:'
                     else
                         _arguments -s \\
 {flag_lines}
@@ -815,7 +851,11 @@ def generate_fish() -> str:
         for flag in COMMAND_FLAGS.get(cmd, ()):
             desc, takes_value, key = FLAG_DEFS[flag]
             long_name = flag.lstrip("-")
-            base = f"complete -c tokens -n \"__fish_seen_subcommand_from {cmd}\" -l {long_name}"
+            if cmd == "pricing" and (flag == "--source" or flag not in PRICING_COVERAGE_FLAGS):
+                cond = "__fish_seen_subcommand_from pricing; and not __fish_seen_subcommand_from coverage"
+            else:
+                cond = f"__fish_seen_subcommand_from {cmd}"
+            base = f"complete -c tokens -n \"{cond}\" -l {long_name}"
             if flag == "--help":
                 base += " -s h"
             if takes_value:
@@ -831,6 +871,30 @@ def generate_fish() -> str:
                 base += " -f"
             base += f" -d '{_fish_escape_desc(desc)}'"
             lines.append(base)
+
+    # pricing coverage-specific flags (distinguishes log --source from catalog --source)
+    cov_cond = "__fish_seen_subcommand_from pricing; and __fish_seen_subcommand_from coverage"
+    for flag in PRICING_COVERAGE_FLAGS:
+        if flag in COMMAND_FLAGS["pricing"] and flag != "--source":
+            continue
+        desc, takes_value, key = FLAG_DEFS[flag]
+        long_name = flag.lstrip("-")
+        base = f"complete -c tokens -n \"{cov_cond}\" -l {long_name}"
+        if flag == "--help":
+            base += " -s h"
+        if takes_value:
+            if key == "file":
+                base += " -r -F"
+            else:
+                choices = PRICING_COVERAGE_SOURCES if flag == "--source" else _choices_for("pricing", flag)
+                if choices:
+                    base += f" -x -a \"{' '.join(choices)}\""
+                else:
+                    base += " -x"
+        else:
+            base += " -f"
+        base += f" -d '{_fish_escape_desc(desc)}'"
+        lines.append(base)
 
     return "\n".join(lines) + "\n"
 
