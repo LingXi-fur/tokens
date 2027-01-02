@@ -5580,8 +5580,8 @@ class SetupMcpAntigravityTests(unittest.TestCase):
             self.assertEqual(str(explicit), setup_cli.antigravity_mcp_config_path())
         with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": "~/alt-agy/mcp_config.json"}):
             self.assertEqual(
-                str(self.fake_home / "alt-agy" / "mcp_config.json"),
-                setup_cli.antigravity_mcp_config_path(),
+                self.fake_home / "alt-agy" / "mcp_config.json",
+                Path(setup_cli.antigravity_mcp_config_path()),
             )
         with mock.patch.dict(os.environ, {"TOKENS_ANTIGRAVITY_MCP_CONFIG": "   "}):
             self.assertEqual(str(expected_default), setup_cli.antigravity_mcp_config_path())
