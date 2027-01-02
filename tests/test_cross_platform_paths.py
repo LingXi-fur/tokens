@@ -959,8 +959,55 @@ class StartupBenchScriptTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual([item["name"] for item in payload["commands"]], list(expected))
         for item in payload["commands"]:
-            self.assertEqual(item["exit_code"], 0)
+            allowed = self.mod.PRESET_ALLOWED_EXIT_CODES.get(item["name"], (0,))
+            self.assertIn(item["exit_code"], allowed)
             self.assertGreater(item["modules_count"], 0)
+
+    def test_preset_allowed_exit_codes_contract(self):
+        import io
+        import json
+
+        for rc in (0, 10, 11):
+            with self.subTest(allowed_rc=rc):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(self.mod, "_run_timing_sample", return_value=(rc, 12.5)), \
+                        mock.patch.object(self.mod, "_run_probe", return_value=(rc, 42, 18.0, [])), \
+                        mock.patch("sys.stdout", out), \
+                        mock.patch("sys.stderr", err):
+                    code = self.mod.main([
+                        "--commands", "budget_check_forecast_demo",
+                        "--runs", "1", "--top-imports", "0", "--json",
+                    ])
+                self.assertEqual(code, 0, msg=err.getvalue())
+                self.assertEqual(err.getvalue(), "")
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["commands"][0]["exit_code"], rc)
+
+        for bad_rc in (1, 2):
+            with self.subTest(budget_bad_rc=bad_rc):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(self.mod, "_run_timing_sample", return_value=(bad_rc, 12.5)), \
+                        mock.patch("sys.stdout", out), \
+                        mock.patch("sys.stderr", err):
+                    code = self.mod.main([
+                        "--commands", "budget_check_forecast_demo",
+                        "--runs", "1", "--top-imports", "0", "--json",
+                    ])
+                self.assertEqual(code, 1)
+                self.assertIn(f"exited with code {bad_rc}", err.getvalue())
+
+        for non_zero in (10, 11):
+            with self.subTest(version_rejects=non_zero):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(self.mod, "_run_timing_sample", return_value=(non_zero, 12.5)), \
+                        mock.patch("sys.stdout", out), \
+                        mock.patch("sys.stderr", err):
+                    code = self.mod.main([
+                        "--commands", "version",
+                        "--runs", "1", "--top-imports", "0", "--json",
+                    ])
+                self.assertEqual(code, 1)
+                self.assertIn(f"exited with code {non_zero}", err.getvalue())
 
     def test_compare_against_baseline_unit_edge_cases(self):
         import copy
